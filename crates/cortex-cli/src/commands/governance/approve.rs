@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::advisory::maybe_emit_local_only_cloud_advisory;
 use super::approve_tx::{execute_approve_tx, ApproveTxOutcome, ApproveTxParams};
 use super::sig_verify::{
     canonical_hitl_approve_payload, resolve_sig_material, verify_hitl_approval_sshsig,
@@ -134,6 +135,9 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
     };
+    let locked_egress_mode = policy_lock_opt
+        .as_ref()
+        .map(|lock| lock.effective_controls.egress_mode.as_str());
 
     // Fail closed (`EXIT 78`) on ANY `_genesis/maintainers.toml` symlink/tamper/parse error (`#3`).
     let registry_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
@@ -462,6 +466,14 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             {
                 eprintln!("{e}");
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            if pre_row.requested_action == "PROMOTE_TEACH_RULE" {
+                maybe_emit_local_only_cloud_advisory(
+                    &ws,
+                    "cortex approve",
+                    rec.sensitivity,
+                    locked_egress_mode,
+                );
             }
             if args.json {
                 println!(

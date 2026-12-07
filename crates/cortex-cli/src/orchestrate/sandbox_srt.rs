@@ -5,10 +5,12 @@
 
 pub use super::srt_profile::CANONICAL_SRT_SETTINGS_JSON;
 
+use super::agent_presets::OrchestrateAgentHarness;
 use super::srt_profile::{
-    augment_git_base_srt_settings_with_5_harness_paths, inject_dynamic_cortex_home_deny_read,
+    apply_staged_srt_network_policy, augment_git_base_srt_settings_with_5_harness_paths,
+    inject_dynamic_cortex_home_deny_read,
 };
-use crate::doctor::validate_srt_settings_json_str;
+use crate::doctor::{SrtAllowedDomainsMode, validate_srt_settings_json_str_with_mode};
 use crate::exit_codes::{
     CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED,
 };
@@ -58,14 +60,20 @@ impl StagedReadOnlyFile {
         let mut f = opts.open(&file_path).map_err(|e| {
             (
                 CORTEX_ERR_SANDBOX_UNAVAILABLE,
-                format!("failed creating staged settings `{}`: {e}", file_path.display()),
+                format!(
+                    "failed creating staged settings `{}`: {e}",
+                    file_path.display()
+                ),
             )
         })?;
         if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&file_path);
             return Err((
                 CORTEX_ERR_SANDBOX_UNAVAILABLE,
-                format!("failed writing staged settings `{}`: {e}", file_path.display()),
+                format!(
+                    "failed writing staged settings `{}`: {e}",
+                    file_path.display()
+                ),
             ));
         }
         drop(f);
@@ -249,23 +257,63 @@ pub(crate) fn read_regular_nofollow_utf8(
     })
 }
 
-pub(crate) fn load_trusted_srt_settings_bytes(
-    workspace: &Path,
-    task_base_oid: &str,
-    explicit_override: Option<&Path>,
-    cortex_home: &Path,
-) -> Result<Vec<u8>, (u8, String)> {
-    let raw_json = if let Some(override_path) = explicit_override {
-        read_regular_nofollow_utf8(override_path, 256 * 1024)?
+/// Parameters governing ephemeral `0400` SRT profile staging (`ADR-0011`, `ADR-0026`).
+#[derive(Debug, Clone, Copy)]
+pub struct SrtStagingConfig<'a> {
+    pub workspace: &'a Path,
+    pub task_base_oid: &'a str,
+    pub explicit_override: Option<&'a Path>,
+    pub cortex_home: &'a Path,
+    pub policy: &'a RepoPathPolicy,
+    pub resolved_agent: Option<OrchestrateAgentHarness>,
+    pub strictly_local: bool,
+    pub force_zero_egress: bool,
+}
+
+/// Validated ephemeral `0400` SRT settings bytes plus the effective staged `allowedDomains`.
+#[derive(Debug, Clone)]
+pub struct StagedSrtSettingsResult {
+    pub bytes: Vec<u8>,
+    pub staged_allowed_domains: Vec<String>,
+}
+
+/// Build and validate staged `.srt-settings.json` bytes according to `ADR-0026` §2.3 & §3:
+/// 1. `strictly_local` (or `force_zero_egress` for `--test-cmd`) always forces `allowedDomains: []`
+///    and rejects non-empty explicit `--srt-settings` overrides (`EXIT 78`).
+/// 2. Explicit `--srt-settings` validates against `ExplicitOverrideCuratedSubset` (`EXIT 78`),
+///    and if combined with `--agent` / `preset:` verifies it is a subset of that runner's curated
+///    hosts (`EXIT 64` otherwise).
+/// 3. Without `--srt-settings`, a resolved harness unconditionally replaces base `allowedDomains`
+///    with strictly that runner's curated hosts.
+/// 4. Without `--srt-settings` and without a resolved harness, retains validated base
+///    `allowedDomains` (`[]` on canonical templates, N-1 `["api.anthropic.com"]` on un-upgraded).
+/// 5. Unconditionally normalizes staged `deniedDomains` to `[]` for real `srt` compatibility,
+///    injects dynamic `cortex_home` + custom `policy` `denyWrite`, and re-validates fail-closed.
+pub fn build_staged_srt_settings(
+    cfg: &SrtStagingConfig<'_>,
+) -> Result<StagedSrtSettingsResult, (u8, String)> {
+    let raw_json = if let Some(override_path) = cfg.explicit_override {
+        let raw = read_regular_nofollow_utf8(override_path, 256 * 1024)?;
+        validate_srt_settings_json_str_with_mode(
+            &raw,
+            SrtAllowedDomainsMode::ExplicitOverrideCuratedSubset,
+        )
+        .map_err(|e| {
+            (
+                POLICY_TAMPER_DETECTED,
+                format!("POLICY_TAMPER_DETECTED: invalid `--srt-settings` policy: {e}"),
+            )
+        })?;
+        raw
     } else {
-        let spec = format!("{task_base_oid}:profiles/.srt-settings.json");
+        let spec = format!("{}:profiles/.srt-settings.json", cfg.task_base_oid);
         let show = Command::new("git")
             .arg("-C")
-            .arg(workspace)
+            .arg(cfg.workspace)
             .args(["show", &spec])
             .output()
             .ok();
-        if let Some(out) = show.filter(|o| o.status.success()) {
+        let raw = if let Some(out) = show.filter(|o| o.status.success()) {
             let from_git = String::from_utf8(out.stdout).map_err(|_| {
                 (
                     POLICY_TAMPER_DETECTED,
@@ -276,25 +324,80 @@ pub(crate) fn load_trusted_srt_settings_bytes(
             augment_git_base_srt_settings_with_5_harness_paths(&from_git)
         } else {
             CANONICAL_SRT_SETTINGS_JSON.to_string()
-        }
+        };
+        validate_srt_settings_json_str_with_mode(&raw, SrtAllowedDomainsMode::StaticTrackable)
+            .map_err(|e| {
+                (
+                    POLICY_TAMPER_DETECTED,
+                    format!("POLICY_TAMPER_DETECTED: invalid `.srt-settings.json` policy: {e}"),
+                )
+            })?;
+        raw
     };
 
-    validate_srt_settings_json_str(&raw_json).map_err(|e| {
-        (
-            POLICY_TAMPER_DETECTED,
-            format!("POLICY_TAMPER_DETECTED: invalid `.srt-settings.json` policy: {e}"),
-        )
-    })?;
+    let (normalized_json, staged_allowed_domains, final_mode) = apply_staged_srt_network_policy(
+        &raw_json,
+        cfg.explicit_override.is_some(),
+        cfg.resolved_agent,
+        cfg.strictly_local,
+        cfg.force_zero_egress,
+    )?;
+    let with_home = inject_dynamic_cortex_home_deny_read(&normalized_json, cfg.cortex_home)?;
+    let final_json = if cfg.policy.has_custom_protected_paths() {
+        inject_custom_policy_deny_write(&with_home, cfg.policy)?
+    } else {
+        with_home
+    };
 
-    let final_json = inject_dynamic_cortex_home_deny_read(&raw_json, cortex_home)?;
-    validate_srt_settings_json_str(&final_json).map_err(|e| {
+    validate_srt_settings_json_str_with_mode(&final_json, final_mode).map_err(|e| {
         (
             POLICY_TAMPER_DETECTED,
             format!("POLICY_TAMPER_DETECTED: invalid staged `.srt-settings.json` policy: {e}"),
         )
     })?;
+    let final_val: serde_json::Value = serde_json::from_str(&final_json).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: failed re-parsing staged `.srt-settings.json`: {e}"),
+        )
+    })?;
+    if !final_val
+        .pointer("/network/deniedDomains")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            "POLICY_TAMPER_DETECTED: staged `.srt-settings.json` must normalize `network.deniedDomains` to `[]`"
+                .to_string(),
+        ));
+    }
 
-    Ok(final_json.into_bytes())
+    Ok(StagedSrtSettingsResult {
+        bytes: final_json.into_bytes(),
+        staged_allowed_domains,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn load_trusted_srt_settings_bytes(
+    workspace: &Path,
+    task_base_oid: &str,
+    explicit_override: Option<&Path>,
+    cortex_home: &Path,
+) -> Result<Vec<u8>, (u8, String)> {
+    let empty_policy = RepoPathPolicy::empty();
+    build_staged_srt_settings(&SrtStagingConfig {
+        workspace,
+        task_base_oid,
+        explicit_override,
+        cortex_home,
+        policy: &empty_policy,
+        resolved_agent: None,
+        strictly_local: false,
+        force_zero_egress: false,
+    })
+    .map(|staged| staged.bytes)
 }
 
 /// Inject verified custom `protected_paths_tier1` and `protected_paths_tier2a` patterns from
@@ -353,27 +456,15 @@ pub fn load_trusted_srt_settings_bytes_with_policy(
     cortex_home: &Path,
     policy: &RepoPathPolicy,
 ) -> Result<Vec<u8>, (u8, String)> {
-    let base_bytes = load_trusted_srt_settings_bytes(
+    build_staged_srt_settings(&SrtStagingConfig {
         workspace,
         task_base_oid,
         explicit_override,
         cortex_home,
-    )?;
-    if !policy.has_custom_protected_paths() {
-        return Ok(base_bytes);
-    }
-    let base_str = String::from_utf8(base_bytes).map_err(|e| {
-        (
-            POLICY_TAMPER_DETECTED,
-            format!("POLICY_TAMPER_DETECTED: invalid UTF-8 staged SRT profile: {e}"),
-        )
-    })?;
-    let augmented = inject_custom_policy_deny_write(&base_str, policy)?;
-    validate_srt_settings_json_str(&augmented).map_err(|e| {
-        (
-            POLICY_TAMPER_DETECTED,
-            format!("POLICY_TAMPER_DETECTED: invalid staged `.srt-settings.json` policy: {e}"),
-        )
-    })?;
-    Ok(augmented.into_bytes())
+        policy,
+        resolved_agent: None,
+        strictly_local: false,
+        force_zero_egress: false,
+    })
+    .map(|staged| staged.bytes)
 }

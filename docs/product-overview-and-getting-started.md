@@ -198,8 +198,9 @@ Existing 10-year-old repositories are never blocked by pre-existing technical de
 
 ### Zero-Friction OSS Contributor Setup
 External contributors forking your repository do not need team maintainer keys, embedding model downloads, or background daemons:
-- `cortex init --contributor` (alias: `cortex init --oss-contributor`) sets up a zero-friction contributor workspace (`DeterministicEmbedder` fallback + `Stateless Read-Only` context fallback).
-- `cortex bootstrap --oss-contributor` generates contributor-friendly hook commands that run safely without requiring local `cortex serve` or model weights (preserved automatically by future `cortex upgrade` runs; toggle explicitly with `--oss-contributor` or `--no-oss-contributor`; note: `--oss-contributor` is a flag on `init`, `bootstrap`, and `upgrade`, not on `cortex hook-*` subcommands).
+- `cortex init --contributor` (alias: `cortex init --oss-contributor`) skips tracked repository governance writes (`_genesis/constitution.yaml`, `.cortex/managed.lock.json`) and hydrates local SQLite without requiring maintainer keys.
+- `cortex bootstrap --oss-contributor` wraps generated hook commands so contributors without `cortex` on `PATH` are not blocked (preserved automatically by future `cortex upgrade` runs; toggle explicitly with `--oss-contributor` or `--no-oss-contributor`; note: `--oss-contributor` is a flag on `init`, `bootstrap`, and `upgrade`, not on `cortex hook-*` subcommands).
+- Zero-download `DeterministicEmbedder` and `Stateless Read-Only` offline hook fallback are automatic runtime defaults whenever local neural weights or `cortex serve` are absent.
 - `git commit -s` attaches DCO `Signed-off-by:` trailers per [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ---

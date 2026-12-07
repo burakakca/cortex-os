@@ -16,13 +16,16 @@ use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_utc;
 use cortex_core::ipc_auth::ensure_ws_cap_token;
 use cortex_core::policy_ratchet::{
-    ExternalHostPolicy, GitLocalWritePolicy, POLICY_LOCK_SCHEMA_VERSION, PersonalProfile,
-    PolicyControls, PolicyTemplateKind, build_constitution_from_template, check_required_axioms,
-    compute_policy_lock_with_parent_floor, merge_personal_profile_into_constitution,
-    merge_policy_ratchet, verify_policy_lock_nofollow, write_policy_lock_nofollow,
+    ConstitutionPreset, ExternalHostPolicy, GitLocalWritePolicy, POLICY_LOCK_FILENAME,
+    POLICY_LOCK_SCHEMA_VERSION, PersonalProfile, PolicyControls, PolicyTemplateKind,
+    build_constitution_from_template, build_constitution_from_template_and_preset,
+    check_required_axioms, compute_policy_lock_with_parent_floor,
+    merge_personal_profile_into_constitution, merge_policy_ratchet, verify_policy_lock_nofollow,
+    write_policy_lock_nofollow,
 };
 use cortex_core::{Constitution, MAX_CONSTITUTION_BYTES, MaintainersRegistry};
 use serde_json::json;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -69,12 +72,39 @@ pub fn run_init_with_template(
         },
         None => None,
     };
+    let preset_opt: Option<ConstitutionPreset> = args.preset.map(ConstitutionPreset::from);
+    let effective_template_opt: Option<PolicyTemplateKind> =
+        template_opt.or_else(|| preset_opt.map(|_| PolicyTemplateKind::Balanced));
+    let will_generate_constitution = template_opt.is_some() || preset_opt.is_some();
 
     let external_host_override = args.external_host.map(ExternalHostPolicy::from);
     let git_local_write_override = args.git_local_write.map(GitLocalWritePolicy::from);
 
-    let preserved_lock_opt = if write_policy_lock && template_opt.is_none() && !args.force_reset_policy
+    // Upfront clobber-before-fail guard (`ADR-0024` §3.3): never mutate `_genesis/constitution.yaml`
+    // via `--template`/`--preset` when `policy.lock.json` exists on disk without `--write-policy-lock`,
+    // regardless of `--force-reset-policy` (exempting `--contributor` and custom output overrides).
+    if will_generate_constitution
+        && !write_policy_lock
+        && !is_contributor
+        && output_constitution_override.is_none()
     {
+        let lock_path = ws.join(POLICY_LOCK_FILENAME);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(_) => {
+                eprintln!(
+                    "POLICY_TAMPER_DETECTED: refusing to mutate `_genesis/constitution.yaml` via `--template`/`--preset` while `{POLICY_LOCK_FILENAME}` exists without `--write-policy-lock` (pass `--write-policy-lock` to monotonically update `{POLICY_LOCK_FILENAME}`)"
+                );
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("POLICY_TAMPER_DETECTED: failed checking `{POLICY_LOCK_FILENAME}`: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
+    }
+
+    let preserved_lock_opt = if write_policy_lock && !args.force_reset_policy {
         match verify_policy_lock_nofollow(&ws) {
             Ok(opt) => opt,
             Err(msg) => {
@@ -87,43 +117,109 @@ pub fn run_init_with_template(
     };
 
     let (base_controls, mut base_hierarchy, existing_floor) = if let Some(existing) = preserved_lock_opt {
-        let mut controls = existing.effective_controls;
+        let mut prior_controls = existing.effective_controls;
         let mut floor = existing.parent_controls_floor;
         if existing.schema_version.trim() != POLICY_LOCK_SCHEMA_VERSION {
-            controls.materialize_v1_3_defaults();
+            prior_controls.materialize_v1_3_defaults();
             if let Some(ref mut f) = floor {
                 f.materialize_v1_3_defaults();
             }
         }
-        if let Some(next_host) = external_host_override {
-            let prev_host = controls.effective_external_host_policy();
-            if next_host.rank() < prev_host.rank() {
+        let controls = if let Some(kind) = effective_template_opt {
+            let mut candidate = PolicyControls::from_template_and_preset(kind, preset_opt);
+            if let Some(next_host) = external_host_override {
+                candidate.external_host_policy = Some(next_host);
+            }
+            if let Some(next_git) = git_local_write_override {
+                candidate.git_local_write_policy = Some(next_git);
+            }
+            let ratcheted = match merge_policy_ratchet(&prior_controls, &candidate) {
+                Ok(m) => m,
+                Err(violations) => {
+                    eprintln!(
+                        "POLICY_RATCHET_VIOLATION: candidate policy relaxes existing `policy.lock.json` without `--force-reset-policy`: {}",
+                        violations.join("; ")
+                    );
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            };
+            if let Some(ref f) = floor
+                && let Err(violations) = merge_policy_ratchet(f, &ratcheted)
+            {
                 eprintln!(
-                    "POLICY_RATCHET_VIOLATION: `--external-host {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
-                    next_host.as_str(),
-                    prev_host.as_str(),
+                    "POLICY_RATCHET_VIOLATION: candidate policy violates recorded `parent_controls_floor`: {}",
+                    violations.join("; ")
                 );
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
-            controls.external_host_policy = Some(next_host);
-        }
-        if let Some(next_git) = git_local_write_override {
-            let prev_git = controls.effective_git_local_write_policy();
-            if next_git.rank() < prev_git.rank() {
-                eprintln!(
-                    "POLICY_RATCHET_VIOLATION: `--git-local-write {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
-                    next_git.as_str(),
-                    prev_git.as_str(),
-                );
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            ratcheted
+        } else {
+            let mut controls = prior_controls;
+            if let Some(next_host) = external_host_override {
+                let prev_host = controls.effective_external_host_policy();
+                if next_host.rank() < prev_host.rank() {
+                    eprintln!(
+                        "POLICY_RATCHET_VIOLATION: `--external-host {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
+                        next_host.as_str(),
+                        prev_host.as_str(),
+                    );
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+                controls.external_host_policy = Some(next_host);
             }
-            controls.git_local_write_policy = Some(next_git);
-        }
+            if let Some(next_git) = git_local_write_override {
+                let prev_git = controls.effective_git_local_write_policy();
+                if next_git.rank() < prev_git.rank() {
+                    eprintln!(
+                        "POLICY_RATCHET_VIOLATION: `--git-local-write {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
+                        next_git.as_str(),
+                        prev_git.as_str(),
+                    );
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+                controls.git_local_write_policy = Some(next_git);
+            }
+            controls
+        };
         (controls, existing.hierarchy, floor)
     } else {
-        let mut controls = template_opt
-            .map(PolicyControls::from_template)
-            .unwrap_or_default();
+        let mut controls = if let Some(kind) = effective_template_opt {
+            PolicyControls::from_template_and_preset(kind, preset_opt)
+        } else if write_policy_lock {
+            let disk_preset = if let Some(out_override) = output_constitution_override
+                && out_override.exists()
+            {
+                match read_nofollow_utf8_with_tamper_code(out_override, MAX_CONSTITUTION_BYTES as u64) {
+                    Ok(raw) => match Constitution::from_yaml_str(&raw) {
+                        Ok(c) => c.preset,
+                        Err(msg) => {
+                            eprintln!("cortex init invalid constitution override: {msg}");
+                            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                        }
+                    },
+                    Err((code, msg)) => {
+                        eprintln!("{msg}");
+                        return code;
+                    }
+                }
+            } else {
+                match Constitution::load_from_workspace(&ws) {
+                    Ok((c, true)) => c.preset,
+                    Ok((_, false)) => None,
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                    }
+                    Err(e) => {
+                        eprintln!("cortex init failed reading constitution: {e}");
+                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                    }
+                }
+            };
+            PolicyControls::from_template_and_preset(PolicyTemplateKind::Balanced, disk_preset)
+        } else {
+            PolicyControls::default()
+        };
         if let Some(next_host) = external_host_override {
             controls.external_host_policy = Some(next_host);
         }
@@ -155,7 +251,7 @@ pub fn run_init_with_template(
                 next_hierarchy.push(parent_tag);
             }
             next_hierarchy.append(&mut base_hierarchy);
-            let next_floor = Some(match existing_floor {
+            let next_floor = match existing_floor {
                 Some(prev) => match merge_policy_ratchet(&prev, &parent_controls) {
                     Ok(tighter) => tighter,
                     Err(violations) => {
@@ -167,8 +263,8 @@ pub fn run_init_with_template(
                     }
                 },
                 None => parent_controls.clone(),
-            });
-            let merged = match merge_policy_ratchet(&parent_controls, &base_controls) {
+            };
+            let merged = match merge_policy_ratchet(&next_floor, &base_controls) {
                 Ok(m) => m,
                 Err(violations) => {
                     eprintln!(
@@ -178,7 +274,7 @@ pub fn run_init_with_template(
                     return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
                 }
             };
-            (merged, next_hierarchy, next_floor)
+            (merged, next_hierarchy, Some(next_floor))
         } else {
             if let Some(ref floor) = existing_floor
                 && let Err(violations) = merge_policy_ratchet(floor, &base_controls)
@@ -191,21 +287,24 @@ pub fn run_init_with_template(
             }
             (base_controls, base_hierarchy, existing_floor)
         };
-    if hierarchy.is_empty() {
-        if let Some(kind) = template_opt {
-            hierarchy.push(format!("template:{}", kind.as_str()));
-        } else {
-            hierarchy.push("repo:default".to_string());
-        }
-    } else if let Some(kind) = template_opt {
+    if let Some(kind) = effective_template_opt {
         let tag = format!("template:{}", kind.as_str());
         if !hierarchy.iter().any(|h| h == &tag) {
             hierarchy.push(tag);
         }
     }
+    if let Some(preset) = preset_opt {
+        let tag = format!("preset:{}", preset.as_str());
+        if !hierarchy.iter().any(|h| h == &tag) {
+            hierarchy.push(tag);
+        }
+    }
+    if hierarchy.is_empty() {
+        hierarchy.push("repo:default".to_string());
+    }
 
     let mut generated_managed_paths: Vec<PathBuf> = Vec::new();
-    if let Some(kind) = template_opt {
+    if let Some(kind) = effective_template_opt {
         if output_constitution_override.is_none()
             && !is_contributor
             && let Err(e) = crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(&ws)
@@ -217,7 +316,10 @@ pub fn run_init_with_template(
             eprintln!("cortex init failed checking managed.lock.json: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
-        let tpl_doc = build_constitution_from_template(kind, None);
+        let tpl_doc = match preset_opt {
+            Some(preset) => build_constitution_from_template_and_preset(kind, preset, None),
+            None => build_constitution_from_template(kind, None),
+        };
         let write_res = if let Some(out_override) = output_constitution_override {
             write_constitution_override_nofollow(out_override, &tpl_doc).map(|()| out_override.to_path_buf())
         } else if !is_contributor {
@@ -433,7 +535,8 @@ pub fn run_init_with_template(
                 "status": "ok",
                 "mode": mode_str,
                 "namespace": ns,
-                "template": template_opt.map(|t| t.as_str()),
+                "template": effective_template_opt.map(|t| t.as_str()),
+                "preset": preset_opt.map(|p| p.as_str()),
                 "constitution_loaded": constitution_on_disk,
                 "personal_profile_loaded": personal_profile_loaded,
                 "policy_lock_written": write_policy_lock,

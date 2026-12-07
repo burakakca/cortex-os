@@ -22,6 +22,8 @@ pub mod mcp_scan;
 pub mod sandbox_profiles;
 #[path = "scip_checks.rs"]
 pub(crate) mod scip_checks;
+#[path = "srt_domains.rs"]
+pub mod srt_domains;
 #[path = "storage_checks.rs"]
 pub mod storage_checks;
 #[path = "upgrade_checks.rs"]
@@ -29,6 +31,11 @@ pub mod upgrade_checks;
 
 pub use env_checks::{
     find_binary_in_path, validate_container_use_env_json_str, validate_srt_settings_json_str,
+};
+pub use sandbox_profiles::validate_srt_settings_json_str_with_mode;
+pub use srt_domains::{
+    CURATED_SRT_ALLOWED_DOMAINS, MAX_CURATED_SRT_ALLOWED_DOMAINS, SrtAllowedDomainsMode,
+    curated_srt_allowed_domains_for_harness,
 };
 pub use grants_checks::{Doc12Result, run_doc12_access_grants_check};
 pub use mcp_scan::{

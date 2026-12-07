@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::doctor::srt_domains::{
+    SrtAllowedDomainsMode, validate_srt_schema_and_network_policy,
+};
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
 use crate::orchestrate::{CANONICAL_CONTAINER_USE_ENV_JSON, CANONICAL_SRT_SETTINGS_JSON};
@@ -31,6 +34,7 @@ const REQUIRED_SRT_DENY_WRITE: &[&str] = &[
     ".git", ".git/**",
     ".cortex", ".cortex/**", "**/.cortex", "**/.cortex/**",
     ".cortex/rules", ".cortex/rules/**",
+    "_cortex", "_cortex/**", "**/_cortex", "**/_cortex/**",
     "_cortex/decisions", "_cortex/decisions/**", "_genesis", "_genesis/**",
     "~/.gemini", "~/.gemini/**", ".gemini", ".gemini/**", "**/.gemini", "**/.gemini/**",
     "~/.config/opencode", "~/.config/opencode/**", "~/.pi", "~/.pi/**",
@@ -63,105 +67,23 @@ const REQUIRED_SRT_DENY_WRITE: &[&str] = &[
     ".env", ".env.*", "**/.env", "**/.env.*",
 ];
 
-/// Validate `profiles/.srt-settings.json` JSON structure (`DOC-07` & `cortex orchestrate`),
-/// including a strict schema key allowlist rejecting unknown sandbox-escape keys (`ADR-0018` §3).
+/// Validate static tracked `profiles/.srt-settings.json` (`DOC-07` & `task_base` Git blob),
+/// permitting strictly `[]` or N-1 `["api.anthropic.com"]` in `network.allowedDomains` and
+/// strictly `[]` or N-1 `["*"]` in `network.deniedDomains` (`ADR-0018` §3, `ADR-0026` §1).
 pub fn validate_srt_settings_json_str(raw: &str) -> Result<usize, String> {
+    validate_srt_settings_json_str_with_mode(raw, SrtAllowedDomainsMode::StaticTrackable)
+}
+
+/// Validate `profiles/.srt-settings.json` JSON structure under a specific [`SrtAllowedDomainsMode`]
+/// (`DOC-07` static mode, `orchestrate` per-runner runtime mode, or explicit `--srt-settings`
+/// curated-subset override mode) (`ADR-0018` §3, `ADR-0026` §1).
+pub fn validate_srt_settings_json_str_with_mode(
+    raw: &str,
+    mode: SrtAllowedDomainsMode,
+) -> Result<usize, String> {
     let val: Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid .srt-settings.json JSON: {e}"))?;
-    let root_obj = val
-        .as_object()
-        .ok_or_else(|| ".srt-settings.json root must be a JSON object".to_string())?;
-    for key in root_obj.keys() {
-        if !matches!(
-            key.as_str(),
-            "network"
-                | "filesystem"
-                | "allowUnixSockets"
-                | "allowAllUnixSockets"
-                | "allowLocalBinding"
-                | "enableWeakerNestedSandbox"
-        ) {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: .srt-settings.json contains forbidden unknown root key `{key}`"
-            ));
-        }
-    }
-    if let Some(net_obj) = val.get("network").and_then(Value::as_object) {
-        for key in net_obj.keys() {
-            if !matches!(
-                key.as_str(),
-                "allowedDomains"
-                    | "deniedDomains"
-                    | "allowUnixSockets"
-                    | "allowAllUnixSockets"
-                    | "allowLocalBinding"
-            ) {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: .srt-settings.json contains forbidden unknown `network.{key}` key"
-                ));
-            }
-        }
-    }
-    if let Some(fs_obj) = val.get("filesystem").and_then(Value::as_object) {
-        for key in fs_obj.keys() {
-            if !matches!(
-                key.as_str(),
-                "denyRead" | "allowWrite" | "denyWrite" | "enableWeakerNestedSandbox"
-            ) {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: .srt-settings.json contains forbidden unknown `filesystem.{key}` key"
-                ));
-            }
-        }
-    }
-    let allowed_domains = val
-        .pointer("/network/allowedDomains")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ".srt-settings.json missing `network.allowedDomains` array".to_string())?;
-    if allowed_domains.len() > 1
-        || !allowed_domains
-            .iter()
-            .all(|v| v.as_str() == Some("api.anthropic.com"))
-    {
-        return Err(
-            ".srt-settings.json `network.allowedDomains` must be `[]` or `[\"api.anthropic.com\"]`"
-                .to_string(),
-        );
-    }
-
-    let denied_domains = val
-        .pointer("/network/deniedDomains")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ".srt-settings.json missing `network.deniedDomains` array".to_string())?;
-    if !denied_domains.iter().any(|v| v.as_str() == Some("*")) {
-        return Err(
-            ".srt-settings.json `network.deniedDomains` must include wildcard \"*\"".to_string(),
-        );
-    }
-
-    for ptr in ["/allowUnixSockets", "/network/allowUnixSockets"] {
-        if let Some(v) = val.pointer(ptr)
-            && !v.as_array().is_some_and(Vec::is_empty)
-        {
-            return Err(format!(".srt-settings.json `{ptr}` must be `[]` when specified"));
-        }
-    }
-    for ptr in [
-        "/allowAllUnixSockets",
-        "/network/allowAllUnixSockets",
-        "/allowLocalBinding",
-        "/network/allowLocalBinding",
-        "/enableWeakerNestedSandbox",
-        "/filesystem/enableWeakerNestedSandbox",
-    ] {
-        if let Some(v) = val.pointer(ptr)
-            && v != &Value::Bool(false)
-        {
-            return Err(format!(
-                ".srt-settings.json `{ptr}` must be `false` (weakened sandbox forbidden)"
-            ));
-        }
-    }
+    validate_srt_schema_and_network_policy(&val, mode)?;
 
     let allow_write = val
         .pointer("/filesystem/allowWrite")
@@ -366,12 +288,48 @@ pub fn validate_container_use_env_json_str(raw: &str) -> Result<(), String> {
         .get("env")
         .and_then(Value::as_array)
         .ok_or_else(|| ".container-use/environment.json missing `env` array".to_string())?;
-    for required_env in ["CORTEX_SUBAGENT_HARNESS=container-use", "HOME=/home/agent"] {
-        if !env_arr.iter().any(|v| v.as_str() == Some(required_env)) {
-            return Err(format!(
-                ".container-use/environment.json `env` missing required entry `{required_env}`"
-            ));
+    let mut env_entries = Vec::with_capacity(env_arr.len());
+    for (idx, item) in env_arr.iter().enumerate() {
+        let entry = item.as_str().ok_or_else(|| {
+            format!(".container-use/environment.json `env[{idx}]` must be a string")
+        })?;
+        env_entries.push(entry);
+    }
+    let require_unique_env = |key_prefix: &str, expected: &str, err_msg: &str| -> Result<(), String> {
+        let matches: Vec<&str> = env_entries
+            .iter()
+            .copied()
+            .filter(|entry| entry.starts_with(key_prefix))
+            .collect();
+        if matches.len() != 1 || matches[0] != expected {
+            return Err(err_msg.to_string());
         }
+        Ok(())
+    };
+    require_unique_env(
+        "CORTEX_SUBAGENT_HARNESS=",
+        "CORTEX_SUBAGENT_HARNESS=container-use",
+        ".container-use/environment.json `env` must contain exactly one canonical `CORTEX_SUBAGENT_HARNESS=container-use` entry",
+    )?;
+    require_unique_env(
+        "HOME=",
+        "HOME=/home/agent",
+        ".container-use/environment.json `env` must contain exactly one canonical `HOME=/home/agent` entry",
+    )?;
+    if let Some(canon_ro) = canonical
+        .get("env")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .find(|entry| entry.starts_with("CORTEX_PROTECTED_RO_PATHS="))
+        })
+    {
+        require_unique_env(
+            "CORTEX_PROTECTED_RO_PATHS=",
+            canon_ro,
+            ".container-use/environment.json `env` must contain exactly one canonical `CORTEX_PROTECTED_RO_PATHS` lockdown entry",
+        )?;
     }
 
     Ok(())
@@ -685,5 +643,31 @@ mod tests {
             on_disk_val, canonical_val,
             ".container-use/environment.json drifted from CANONICAL_CONTAINER_USE_ENV_JSON (apply target/v36/protected/container-use-environment.json.patch)"
         );
+    }
+
+    #[test]
+    fn container_use_env_rejects_shadowing_duplicate_or_non_string_env_entries() {
+        let canonical: Value = serde_json::from_str(CANONICAL_CONTAINER_USE_ENV_JSON)
+            .expect("parse CANONICAL_CONTAINER_USE_ENV_JSON");
+        assert!(validate_container_use_env_json_str(CANONICAL_CONTAINER_USE_ENV_JSON).is_ok());
+
+        for extra in [
+            Value::String("CORTEX_PROTECTED_RO_PATHS=".to_string()),
+            Value::String("HOME=/root".to_string()),
+            Value::String("CORTEX_SUBAGENT_HARNESS=none".to_string()),
+            Value::Number(123.into()),
+        ] {
+            let mut tampered = canonical.clone();
+            tampered
+                .get_mut("env")
+                .and_then(Value::as_array_mut)
+                .expect("env array")
+                .push(extra.clone());
+            let raw = serde_json::to_string(&tampered).expect("serialize tampered env");
+            assert!(
+                validate_container_use_env_json_str(&raw).is_err(),
+                "shadowing/non-string env entry `{extra}` must fail closed"
+            );
+        }
     }
 }

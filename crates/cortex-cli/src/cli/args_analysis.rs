@@ -251,6 +251,9 @@ pub struct SynthesizeRuleArgs {
 pub struct OrchestrateArgs {
     #[arg(long)]
     pub runner: String,
+    /// Target agent harness (`agy`, `claude`, `codex`, `opencode`, `pi`; accepts `antigravity`, `claude-code`) for curated `--runner srt` API egress staging (`ADR-0026`).
+    #[arg(long, value_name = "HARNESS")]
+    pub agent: Option<String>,
     #[arg(long)]
     pub cmd: String,
     #[arg(long)]

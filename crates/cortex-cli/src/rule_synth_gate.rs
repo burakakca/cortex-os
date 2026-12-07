@@ -17,12 +17,12 @@ use cortex_core::ast_synthesis::{
 };
 use cortex_core::fs_safe::verify_no_symlink_chain_full;
 use cortex_core::{
-    BlindAdversarialTestSuite, BlindSynthesisGateReport, PolicyLockfile, ProducerRuleDraft,
-    detect_ast_language_from_path, verify_and_stage_blind_synthesized_rule,
+    BlindAdversarialTestSuite, BlindSynthesisGateReport, INVALID_YAML_RULE_SEVERITY,
+    PolicyLockfile, ProducerRuleDraft, detect_ast_language_from_path,
+    extract_yaml_rule_severities_from_str, verify_and_stage_blind_synthesized_rule,
     verify_blind_dual_agent_synthesis,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -112,48 +112,9 @@ impl From<BlindSynthesisGateReport> for RuleSynthesisReport {
     }
 }
 
-fn check_locked_rule_entry(
-    locked_severities: &BTreeMap<String, String>,
-    m: &serde_yaml::Mapping,
-    violations: &mut Vec<String>,
-) {
-    let Some(id) = m
-        .get(serde_yaml::Value::String("id".to_string()))
-        .and_then(serde_yaml::Value::as_str)
-    else {
-        return;
-    };
-    let Some(req_sev) = locked_severities.get(id) else {
-        return;
-    };
-    let Some(req_rank) = cortex_core::rule_severity_rank(req_sev) else {
-        violations.push(format!(
-            "POLICY_RULE_SEVERITY_INVALID: locked rule `{id}` has invalid severity `{req_sev}`"
-        ));
-        return;
-    };
-    if req_rank == 0 {
-        return;
-    }
-    let actual_sev = match m.get(serde_yaml::Value::String("severity".to_string())) {
-        None | Some(serde_yaml::Value::Null) => "hint",
-        Some(serde_yaml::Value::String(s)) => s.as_str(),
-        Some(_) => "<invalid>",
-    };
-    match cortex_core::rule_severity_rank(actual_sev) {
-        Some(actual_rank) if actual_rank < req_rank => violations.push(format!(
-            "POLICY_RULE_DOWNGRADED: rule `{id}` severity `{actual_sev}` is below locked floor `{req_sev}`"
-        )),
-        None => violations.push(format!(
-            "POLICY_RULE_SEVERITY_INVALID: rule `{id}` has invalid severity `{actual_sev}`"
-        )),
-        Some(_) => {}
-    }
-}
-
 /// Verify that no rule across single-doc, multi-doc (`---`), or `rules: [...]` YAML weakens
-/// a locked `policy.lock.json` `rule_severities` floor (`ADR-0003`, `DF-314-37`).
-/// Fails closed on malformed YAML documents when locked severities exist.
+/// a locked `policy.lock.json` `rule_severities` floor (`ADR-0003`, `ADR-0025` §2.4, `DF-314-37`).
+/// Fails closed on malformed YAML documents or invalid empty/non-string `severity:` values.
 pub(crate) fn check_draft_yaml_locked_rule_severities(
     policy_lock_opt: Option<&PolicyLockfile>,
     rule_yaml: &str,
@@ -165,26 +126,41 @@ pub(crate) fn check_draft_yaml_locked_rule_severities(
     if locked_severities.is_empty() {
         return Ok(());
     }
-    let mut violations = Vec::new();
-    for doc in serde_yaml::Deserializer::from_str(rule_yaml) {
-        let val = <serde_yaml::Value as Deserialize>::deserialize(doc).map_err(|e| {
+    let extracted = extract_yaml_rule_severities_from_str(rule_yaml, "draft-rule.yml").map_err(
+        |err| {
             format!(
-                "POLICY_TAMPER_DETECTED: invalid draft rule YAML while policy.lock.json locks rule_severities: {e}"
+                "POLICY_TAMPER_DETECTED: invalid draft rule YAML while policy.lock.json locks rule_severities: {err}"
             )
-        })?;
-        if let Some(map) = val.as_mapping() {
-            if let Some(seq) = map
-                .get(serde_yaml::Value::String("rules".to_string()))
-                .and_then(serde_yaml::Value::as_sequence)
-            {
-                for item in seq {
-                    if let Some(sub) = item.as_mapping() {
-                        check_locked_rule_entry(locked_severities, sub, &mut violations);
-                    }
-                }
-            } else {
-                check_locked_rule_entry(locked_severities, map, &mut violations);
-            }
+        },
+    )?;
+    let mut violations = Vec::new();
+    for (id, actual_sev) in extracted {
+        if actual_sev == INVALID_YAML_RULE_SEVERITY {
+            violations.push(format!(
+                "POLICY_RULE_SEVERITY_INVALID: rule `{id}` has invalid empty or non-string severity"
+            ));
+            continue;
+        }
+        let Some(req_sev) = locked_severities.get(&id) else {
+            continue;
+        };
+        let Some(req_rank) = cortex_core::rule_severity_rank(req_sev) else {
+            violations.push(format!(
+                "POLICY_RULE_SEVERITY_INVALID: locked rule `{id}` has invalid severity `{req_sev}`"
+            ));
+            continue;
+        };
+        if req_rank == 0 {
+            continue;
+        }
+        match cortex_core::rule_severity_rank(&actual_sev) {
+            Some(actual_rank) if actual_rank < req_rank => violations.push(format!(
+                "POLICY_RULE_DOWNGRADED: rule `{id}` severity `{actual_sev}` is below locked floor `{req_sev}`"
+            )),
+            None => violations.push(format!(
+                "POLICY_RULE_SEVERITY_INVALID: rule `{id}` has invalid severity `{actual_sev}`"
+            )),
+            Some(_) => {}
         }
     }
     if violations.is_empty() {
@@ -710,6 +686,41 @@ rule:
         assert!(
             err_malformed.contains("POLICY_TAMPER_DETECTED"),
             "{err_malformed}"
+        );
+
+        // ADR-0025 §2.4: null severity defaults to `hint` for Tier-1 AST (< warn) and `block` for Tier-2 SCIP.
+        let ast_null_sev =
+            "id: LOCKED-R1\nlanguage: Rust\nseverity: null\nrule:\n  pattern: foo()\n";
+        let err_ast_null = check_draft_yaml_locked_rule_severities(Some(&lock), ast_null_sev)
+            .expect_err("Tier-1 AST null severity (defaults hint < warn) must fail closed");
+        assert!(
+            err_ast_null.contains("POLICY_TAMPER_DETECTED"),
+            "{err_ast_null}"
+        );
+
+        let scip_omitted_sev = "id: LOCKED-R1\ntype: scip_path_assertion\nfrom:\n  symbol_pattern: a\nto:\n  symbol_pattern: b\n";
+        check_draft_yaml_locked_rule_severities(Some(&lock), scip_omitted_sev)
+            .expect("Tier-2 scip_path_assertion omitted severity defaults to `block` (>= warn)");
+
+        let scip_null_sev = "id: LOCKED-R1\ntype: scip_path_assertion\nseverity: null\nfrom:\n  symbol_pattern: a\nto:\n  symbol_pattern: b\n";
+        check_draft_yaml_locked_rule_severities(Some(&lock), scip_null_sev)
+            .expect("Tier-2 scip_path_assertion null severity defaults to `block` (>= warn)");
+
+        let blank_sev = "id: LOCKED-R1\nlanguage: Rust\nseverity: \"\"\nrule:\n  pattern: foo()\n";
+        let err_blank = check_draft_yaml_locked_rule_severities(Some(&lock), blank_sev)
+            .expect_err("blank severity must fail closed");
+        assert!(
+            err_blank.contains("POLICY_RULE_SEVERITY_INVALID"),
+            "{err_blank}"
+        );
+
+        let non_string_sev =
+            "id: LOCKED-R1\nlanguage: Rust\nseverity: 123\nrule:\n  pattern: foo()\n";
+        let err_non_str = check_draft_yaml_locked_rule_severities(Some(&lock), non_string_sev)
+            .expect_err("non-string severity must fail closed");
+        assert!(
+            err_non_str.contains("POLICY_RULE_SEVERITY_INVALID"),
+            "{err_non_str}"
         );
 
         // 5. `collect_clean_corpus_files_nofollow` rejects symlinked ancestor directory.

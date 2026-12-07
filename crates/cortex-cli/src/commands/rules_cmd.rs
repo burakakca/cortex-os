@@ -10,8 +10,9 @@ use crate::cli::{RulesArgs, RulesPackSubcommand, RulesSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use crate::runtime_init::verify_in_process_ast_engine;
 use cortex_core::{
-    load_ast_rules_from_yaml_str, load_scip_assertions_from_yaml_str, scip_symbol_matches_glob,
-    MAX_POLICY_RULE_YAML_BYTES, MAX_SCIP_ASSERTION_HOPS,
+    INVALID_YAML_RULE_SEVERITY, MAX_POLICY_RULE_YAML_BYTES, MAX_SCIP_ASSERTION_HOPS,
+    effective_yaml_rule_severity, is_scip_path_assertion_mapping, load_ast_rules_from_yaml_str,
+    load_scip_assertions_from_yaml_str, scip_symbol_matches_glob,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -165,18 +166,15 @@ fn lint_single_rule_mapping(
             "{file_label}: duplicate rule ID `{rule_id}` (already defined in `{prev_file}`)"
         ));
     }
-    let sev_str = map
-        .get(serde_yaml::Value::String("severity".to_string()))
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("error");
-    loaded_severities.insert(rule_id.to_string(), sev_str.to_string());
+    let sev_str = effective_yaml_rule_severity(map);
+    if sev_str == INVALID_YAML_RULE_SEVERITY {
+        errors.push(format!(
+            "{file_label} (`{rule_id}`): invalid empty or non-string `severity`"
+        ));
+    }
+    loaded_severities.insert(rule_id.to_string(), sev_str);
 
-    let is_tier2 = map
-        .get(serde_yaml::Value::String("type".to_string()))
-        .and_then(serde_yaml::Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("scip_path_assertion"));
+    let is_tier2 = is_scip_path_assertion_mapping(map);
 
     let doc_yaml = match serde_yaml::to_string(&serde_yaml::Value::Mapping(map.clone())) {
         Ok(s) => s,
@@ -477,35 +475,64 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
             }
         }
         RulesSubcommand::Pack { action } => match action {
+            RulesPackSubcommand::List {
+                workspace,
+                builtin,
+                installed,
+                json,
+            } => super::pack_cmd::run_rules_pack_list_cli(workspace, builtin, installed, json),
             RulesPackSubcommand::Verify {
                 pack,
+                builtin,
                 workspace,
                 require_signature,
                 allow_unsigned,
                 json,
-            } => super::audit_pack_cmd::run_rules_pack_verify_cli_impl(
+            } => super::pack_cmd::run_rules_pack_verify_cli(
                 pack,
+                builtin,
                 workspace,
                 require_signature || !allow_unsigned,
                 json,
             ),
             RulesPackSubcommand::Install {
                 pack,
+                builtin,
                 workspace,
                 rules_dir,
                 adr_dir,
+                force,
                 require_signature,
                 allow_unsigned,
-                force,
                 json,
-            } => super::audit_pack_cmd::run_rules_pack_install_cli_with_force(
-                pack,
+            } => super::pack_cmd::run_rules_pack_install_cli(
+                super::pack_cmd::PackInstallCliRequest {
+                    pack_path: pack,
+                    builtin_id: builtin,
+                    workspace,
+                    rules_dir,
+                    adr_dir,
+                    require_signature: require_signature || !allow_unsigned,
+                    allow_overwrite: force,
+                    origin_trace_id: None,
+                    emit_json: json,
+                },
+            ),
+            RulesPackSubcommand::Uninstall {
+                pack_id,
                 workspace,
-                rules_dir,
-                adr_dir,
-                require_signature || !allow_unsigned,
                 force,
                 json,
+            } => super::pack_cmd::run_rules_pack_uninstall_cli(pack_id, workspace, force, json),
+            RulesPackSubcommand::Sign {
+                pack,
+                signer,
+                sign_key,
+                out,
+                workspace,
+                json,
+            } => super::pack_cmd::run_rules_pack_sign_cli(
+                pack, signer, sign_key, out, workspace, json,
             ),
         },
     }

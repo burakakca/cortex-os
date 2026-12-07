@@ -6,9 +6,11 @@
 
 use crate::upgrade::read_regular_bytes_nofollow;
 use crate::upgrade::types::{PendingProvisionalAdr, UpgradeError};
+use cortex_core::adr_registry::AdrLockfile;
 use cortex_core::db::migrations::{PendingMigrationInfo, pending_migrations};
 use cortex_core::is_ci_protected_tamper_path;
 use rusqlite::{Connection, OpenFlags};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -23,6 +25,17 @@ const MAX_ADR_SCAN_BYTES: u64 = 512 * 1024;
 /// unsealed `PROVISIONAL` ADRs (files with `epistemic_status: PROVISIONAL` or missing
 /// `stamped_blake3`/`body_blake3`). Never fails CI or mutates disk.
 pub fn scan_pending_provisional_adrs_nofollow(workspace_root: &Path) -> Vec<PendingProvisionalAdr> {
+    let locked_decision_files: BTreeSet<String> =
+        AdrLockfile::load_nofollow(&workspace_root.join("_cortex").join("adr.lock"))
+            .ok()
+            .flatten()
+            .map(|lock| {
+                lock.entries
+                    .values()
+                    .map(|entry| entry.file_name.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
     let mut found = Vec::new();
     for dir_segs in [&["docs", "adr"][..], &["_cortex", "decisions"][..]] {
         if !matches!(
@@ -85,10 +98,19 @@ pub fn scan_pending_provisional_adrs_nofollow(workspace_root: &Path) -> Vec<Pend
             };
 
             if let Some(reason) = reason_opt {
-                found.push(PendingProvisionalAdr {
-                    remediation: format!(
+                let is_locked_quarantine = dir_segs == ["_cortex", "decisions"]
+                    && locked_decision_files.contains(&name.to_ascii_lowercase());
+                let remediation = if is_locked_quarantine {
+                    format!(
+                        "copy and adapt `{rel}` into `docs/adr/ADR-XXXX-<slug>.md` with a repo-local UID, keep `{rel}` intact in `_cortex/adr.lock`, then run `git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged`"
+                    )
+                } else {
+                    format!(
                         "git add {rel} && cortex adr stamp --staged && git commit -m \"docs(adr): seal {name}\""
-                    ),
+                    )
+                };
+                found.push(PendingProvisionalAdr {
+                    remediation,
                     path: rel,
                     reason,
                 });

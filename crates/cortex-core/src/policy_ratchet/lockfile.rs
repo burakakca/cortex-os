@@ -8,7 +8,9 @@ use crate::fs_safe::{
 };
 use crate::ipc_auth::constant_time_eq;
 use crate::path_policy_glob::RepoPathPolicy;
-use crate::policy_ratchet::controls::{PolicyControls, validate_policy_controls_paths};
+use crate::policy_ratchet::controls::{
+    PolicyControls, egress_strictness_rank_exact, validate_policy_controls_paths,
+};
 use crate::policy_ratchet::io::{
     read_regular_utf8_nofollow, snapshot_workspace_policy_digests,
     verify_workspace_target_no_symlink_chain,
@@ -623,6 +625,36 @@ pub fn verify_legacy_v1_policy_lock_for_upgrade(
         Some(UpgradePolicyLockState::LegacyV1(lock)) => Ok(Some(lock)),
         Some(UpgradePolicyLockState::CurrentV1_1(_)) | None => Ok(None),
     }
+}
+
+/// Evaluate BOTH `effective_controls.egress_mode` and `parent_controls_floor.egress_mode` on a
+/// verified [`PolicyLockfile`] via [`egress_strictness_rank_exact`] (`ADR-0026` §3).
+/// Never discards `parent_controls_floor` and never short-circuits malformed floor values.
+pub fn policy_lock_egress_strictly_local(lock: &PolicyLockfile) -> Result<bool, String> {
+    let effective_rank = egress_strictness_rank_exact(&lock.effective_controls.egress_mode)?;
+    let floor_rank = match lock.parent_controls_floor.as_ref() {
+        Some(floor) => Some(egress_strictness_rank_exact(&floor.egress_mode)?),
+        None => None,
+    };
+    Ok(effective_rank >= 2 || floor_rank.is_some_and(|rank| rank >= 2))
+}
+
+/// Resolve the fail-closed `task_base ∪ caller_workspace` `strictly_local` union across two
+/// optional verified [`PolicyLockfile`]s (`ADR-0026` §3), evaluating both `effective_controls`
+/// and `parent_controls_floor` on each side without short-circuiting invalid values.
+pub fn resolve_policy_lock_union_egress_strictly_local(
+    task_base_lock: Option<&PolicyLockfile>,
+    caller_workspace_lock: Option<&PolicyLockfile>,
+) -> Result<bool, String> {
+    let base_strict = match task_base_lock {
+        Some(lock) => policy_lock_egress_strictly_local(lock)?,
+        None => false,
+    };
+    let caller_strict = match caller_workspace_lock {
+        Some(lock) => policy_lock_egress_strictly_local(lock)?,
+        None => false,
+    };
+    Ok(base_strict || caller_strict)
 }
 
 /// Locate and verify `policy.lock.json` at the nearest Git repository root containing `start_path`.

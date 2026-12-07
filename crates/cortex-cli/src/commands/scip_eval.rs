@@ -63,6 +63,7 @@ pub fn run_orchestrate_cli(args: OrchestrateArgs) -> ExitCode {
         workspace: ws,
         cortex_home,
         runner: args.runner,
+        agent: args.agent,
         cmd: args.cmd,
         base: args.base,
         worktree: args.worktree,

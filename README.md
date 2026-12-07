@@ -124,12 +124,16 @@ Install the single canonical `cortex` binary via `mise` + `Cargo` (or download a
 # 1. Install pinned toolchains and the canonical cortex binary (~/.cargo/bin/cortex)
 mise install && mise exec -- cargo install --path crates/cortex-cli --locked --force
 
-# 2. Calibrate the project constitution, start the local daemon, and bootstrap all 5 first-class harnesses
+# 2. (Optional) Install verified local multilingual-e5-small weights for offline neural recall & passive U-Gate v2
+#    (Skip for zero-download setup: CORTEX-OS falls back automatically to DeterministicEmbedder)
+cortex toolchain install multilingual-e5-small
+
+# 3. Calibrate the project constitution, start the local daemon, and bootstrap all 5 first-class harnesses
 cortex calibrate --defaults
 cortex serve --verify-local-endpoint &
 cortex bootstrap --target all --git-hooks
 
-# 3. Record a verified architectural decision (/dev/tty 4-digit PIN) and run preflight + Tier 1 PR checks
+# 4. Record a verified architectural decision (/dev/tty 4-digit PIN) and run preflight + Tier 1 PR checks
 cortex decide --uid ADR-0001 --title 'Database Deletion Policy' \
   --body 'Physical DELETE on nodes and edges is forbidden; use DEPRECATED lifecycle transitions.' \
   --reversibility one_way_door --sensitivity shareable

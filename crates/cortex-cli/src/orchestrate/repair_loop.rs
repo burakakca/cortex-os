@@ -57,7 +57,9 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
         ci_tier: session.ci_tier,
         max_attempts: session.max_attempts,
         staged_srt: &session.staged_srt,
+        staged_test_srt: session.staged_test_srt.as_ref(),
         staged_cu_env: session.staged_cu_env.as_ref(),
+        initial_orch_policy: &session.initial_orch_policy,
         ignored_baseline: &session.ignored_baseline,
         secret_sanitizer: &secret_sanitizer,
     };
@@ -131,6 +133,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             &last_feedback,
             (!initial_sarif_feedback.is_empty()).then_some(initial_sarif_feedback.as_str()),
             Some(&secret_sanitizer),
+            session.strictly_local,
         ) {
             Ok(res) => res,
             Err((code, msg)) => {
@@ -176,19 +179,24 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
         if mechanical_reasons.is_empty()
             && let Some(tcmd) = opts.test_cmd.as_ref().filter(|s| !s.trim().is_empty())
         {
+            let test_srt_path = session
+                .staged_test_srt
+                .as_ref()
+                .map_or(session.staged_srt.path.as_path(), |staged| staged.path.as_path());
             match invoke_isolated_shell_cmd(
                 session.runner_kind,
                 &session.canon_workspace,
                 tcmd,
                 opts.srt_bin.as_deref(),
                 opts.container_use_bin.as_deref(),
-                &session.staged_srt.path,
+                test_srt_path,
                 session.staged_cu_env.as_ref().map(|s| s.path.as_path()),
                 &session.trace_id,
                 attempt,
                 &last_feedback,
                 None,
                 Some(&secret_sanitizer),
+                session.strictly_local,
             ) {
                 Ok(tres) => {
                     test_exit_opt = Some(tres.exit_code);
@@ -288,6 +296,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             trace_id: session.trace_id.clone(),
             task_base_oid: session.task_base_oid.clone(),
             runner: session.runner_kind.as_str().to_string(),
+            agent: session.resolved_agent,
             attempt,
             last_feedback: last_feedback.clone(),
             last_tree_oid: Some(snap_tree_oid.clone()),

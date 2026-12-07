@@ -6,6 +6,8 @@
 mod cmd_classifier;
 mod cmd_flag_rules;
 mod cortex_cli_policy;
+mod cortex_cli_policy_confinement;
+mod cortex_cli_policy_table;
 mod deobfuscate;
 pub mod git_local;
 mod git_local_inline;
@@ -63,19 +65,19 @@ pub(crate) use git_local::{
 };
 pub(crate) use git_local_inline::scan_workflow_script_git;
 
-pub(crate) use governance_bypass::{
-    detect_governance_bypass_parsed, scan_host_inline_script_governance,
-};
 #[cfg(test)]
 pub(crate) use cortex_cli_policy::{
     CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS, CortexCliClass, MUTATING_FORBIDDEN_CLI_PATHS,
     READ_ONLY_SAFE_SPECS, TOP_LEVEL_ALLOWED_BOOL_FLAGS, classify_cortex_cli_tokens, is_cli_flag,
     is_forbidden_or_conditional_cortex_subcmd,
 };
+pub(crate) use governance_bypass::{
+    detect_governance_bypass_parsed, scan_host_inline_script_governance,
+};
 pub(crate) use payload_and_patch::{
     collect_file_targets_and_contents_with_cmds, extract_unified_patch_target_paths_for_ws,
 };
-pub(crate) use protected_targets::{ScanIntent, scan_workflow_script_paths};
 #[cfg(test)]
 pub(crate) use protected_targets::scan_shell_targets_and_checks;
+pub(crate) use protected_targets::{ScanIntent, scan_workflow_script_paths};
 pub(crate) use shell_lexer::parse_shell_command;

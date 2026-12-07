@@ -57,7 +57,10 @@ pub fn enrich_steelman_with_packs_scoped_bounded(
     resp.dropped_pack_ids = routing.dropped.iter().map(|s| s.pack_id.clone()).collect();
     let mut blind_spots = Vec::new();
     for sel in &routing.selected {
-        if let Some(pack) = packs.iter().find(|p| p.pack_id == sel.pack_id) {
+        if let Some(pack) = packs
+            .iter()
+            .find(|p| p.pack_id.eq_ignore_ascii_case(&sel.pack_id))
+        {
             for bs in &pack.blind_spots {
                 blind_spots.push(format!("[{}] {}", pack.pack_id, bs));
             }

@@ -26,28 +26,28 @@ pub const CORE_SKILL_NAMES: [&str; 3] = [
 const CORE_GOVERNANCE_BODY_SOCRATIC: &str = concat!(
     "## Cognitive & Epistemic Gates\n",
     "- **Irreversible (`one_way_door`):** Before arch/schema/auth/trust changes, call `cortex_steelman_challenge`, answer blind spots, draft `PROVISIONAL` ADR in `docs/adr/` (never edit sealed ADRs; see `cortex-adr-and-decisions`), await approval.\n",
-    "- **Unfamiliar Domains (`active_growth`):** Call `cortex_socratic_explain` to bridge `mastery` domains & SCIP symbols.\n",
-    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture rules in any language via `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
-    "## Tamper, Grants & Suppression Boundaries (`EXIT 78`/`79`/`80`)\n",
-    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX files (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
-    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is workspace-allowed unless `policy.lock.json` locks `git_local_write_policy = \"grant_required\"`.\n",
+    "- **Unfamiliar Domains (`active_growth`):** Use `cortex_socratic_explain` to bridge `mastery` & SCIP symbols.\n",
+    "- **Standing Rules (primary):** Stage rules in any language via `cortex_teach_rule` (`PROVISIONAL`; opt. `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>` (add `--sensitivity shareable` for cloud recall). Never claim `HUMAN_VERIFIED`.\n\n",
+    "## Tamper, Grants & Suppression Gates (`EXIT 78`/`79`/`80`)\n",
+    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
+    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is allowed unless `policy.lock.json` sets `git_local_write_policy = \"grant_required\"`.\n",
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials; see `cortex-workflow` & `cortex-diagnostics`.\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 const CORE_GOVERNANCE_BODY_LEAN: &str = concat!(
     "## Cognitive & Epistemic Gates (`--profile lean`)\n",
     "- **Irreversible (`one_way_door`):** Before arch/schema/auth/trust changes, call `cortex_steelman_challenge`, answer blind spots, draft `PROVISIONAL` ADR in `docs/adr/` (never edit sealed ADRs; see `cortex-adr-and-decisions`), await approval.\n",
-    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture rules in any language via `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>`. Call `cortex_socratic_explain` only on request. Never claim `HUMAN_VERIFIED`.\n\n",
-    "## Tamper, Grants & Suppression Boundaries (`EXIT 78`/`79`/`80`)\n",
-    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX files (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
-    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is workspace-allowed unless `policy.lock.json` locks `git_local_write_policy = \"grant_required\"`.\n",
+    "- **Standing Rules (primary):** Stage rules in any language via `cortex_teach_rule` (`PROVISIONAL`; opt. `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>` (add `--sensitivity shareable` for cloud recall). Use `cortex_socratic_explain` only on request. Never claim `HUMAN_VERIFIED`.\n\n",
+    "## Tamper, Grants & Suppression Gates (`EXIT 78`/`79`/`80`)\n",
+    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
+    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is allowed unless `policy.lock.json` sets `git_local_write_policy = \"grant_required\"`.\n",
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials; see `cortex-workflow` & `cortex-diagnostics`.\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 /// Antigravity runtime boundary clarification covering all 4 runtime directories and RO skills carve-out.
@@ -58,15 +58,15 @@ pub const ANTIGRAVITY_AGENTS_MD: &str = concat!(
     "Follow these non-negotiable safeguards across Google Antigravity (`agy` CLI, Antigravity IDE, and Antigravity 2.0 — powered by Gemini models):\n\n",
     "## Cognitive & Epistemic Gates\n",
     "- **Irreversible (`one_way_door`):** Before arch/schema/auth/trust changes, call `cortex_steelman_challenge`, answer blind spots, draft `PROVISIONAL` ADR in `docs/adr/` (never edit sealed ADRs; see `cortex-adr-and-decisions`), await approval.\n",
-    "- **Unfamiliar Domains (`active_growth`):** Call `cortex_socratic_explain` to bridge `mastery` domains & SCIP symbols.\n",
-    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture rules in any language via `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
-    "## Tamper, Grants & Suppression Boundaries (`EXIT 78`/`79`/`80`)\n",
-    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX files (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
-    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is workspace-allowed unless `policy.lock.json` locks `git_local_write_policy = \"grant_required\"`.\n",
+    "- **Unfamiliar Domains (`active_growth`):** Use `cortex_socratic_explain` to bridge `mastery` & SCIP symbols.\n",
+    "- **Standing Rules (primary):** Stage rules in any language via `cortex_teach_rule` (`PROVISIONAL`; opt. `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>` (add `--sensitivity shareable` for cloud recall). Never claim `HUMAN_VERIFIED`.\n\n",
+    "## Tamper, Grants & Suppression Gates (`EXIT 78`/`79`/`80`)\n",
+    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
+    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is allowed unless `policy.lock.json` sets `git_local_write_policy = \"grant_required\"`.\n",
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials; see `cortex-workflow` & `cortex-diagnostics`.\n",
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n",
     "- **Antigravity Runtime:** `~/.gemini/antigravity{,-cli,-ide,-acp}/{brain/<convId>/**,mcp/*.json}` (R/W brain; RO `output.txt`, `tasks/*.log`, `mcp/*.json`, `~/.gemini/config/skills/**`); other `~/.gemini/config/**`, `settings.json`, `oauth*` stay denied.\n"
 );
 
@@ -75,15 +75,15 @@ pub const CLAUDE_RULES_MD: &str = concat!(
     "Follow these non-negotiable safeguards across Claude Code (`claude`) sessions:\n\n",
     "## Cognitive & Epistemic Gates\n",
     "- **Irreversible (`one_way_door`):** Before arch/schema/auth/trust changes, call `cortex_steelman_challenge`, answer blind spots, draft `PROVISIONAL` ADR in `docs/adr/` (never edit sealed ADRs; see `cortex-adr-and-decisions`), await approval.\n",
-    "- **Unfamiliar Domains (`active_growth`):** Call `cortex_socratic_explain` to bridge `mastery` domains & SCIP symbols.\n",
-    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture rules in any language via `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
-    "## Tamper, Grants & Suppression Boundaries (`EXIT 78`/`79`/`80`)\n",
-    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX files (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
-    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is workspace-allowed unless `policy.lock.json` locks `git_local_write_policy = \"grant_required\"`.\n",
+    "- **Unfamiliar Domains (`active_growth`):** Use `cortex_socratic_explain` to bridge `mastery` & SCIP symbols.\n",
+    "- **Standing Rules (primary):** Stage rules in any language via `cortex_teach_rule` (`PROVISIONAL`; opt. `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>` (add `--sensitivity shareable` for cloud recall). Never claim `HUMAN_VERIFIED`.\n\n",
+    "## Tamper, Grants & Suppression Gates (`EXIT 78`/`79`/`80`)\n",
+    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
+    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is allowed unless `policy.lock.json` sets `git_local_write_policy = \"grant_required\"`.\n",
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials; see `cortex-workflow` & `cortex-diagnostics`.\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 pub const CURSOR_RULES_MDC: &str = concat!(
@@ -95,15 +95,15 @@ pub const CURSOR_RULES_MDC: &str = concat!(
     "Follow these non-negotiable safeguards across Cursor Agent sessions:\n\n",
     "## Cognitive & Epistemic Gates\n",
     "- **Irreversible (`one_way_door`):** Before arch/schema/auth/trust changes, call `cortex_steelman_challenge`, answer blind spots, draft `PROVISIONAL` ADR in `docs/adr/` (never edit sealed ADRs; see `cortex-adr-and-decisions`), await approval.\n",
-    "- **Unfamiliar Domains (`active_growth`):** Call `cortex_socratic_explain` to bridge `mastery` domains & SCIP symbols.\n",
-    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture rules in any language via `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
-    "## Tamper, Grants & Suppression Boundaries (`EXIT 78`/`79`/`80`)\n",
-    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX files (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
-    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is workspace-allowed unless `policy.lock.json` locks `git_local_write_policy = \"grant_required\"`.\n",
+    "- **Unfamiliar Domains (`active_growth`):** Use `cortex_socratic_explain` to bridge `mastery` & SCIP symbols.\n",
+    "- **Standing Rules (primary):** Stage rules in any language via `cortex_teach_rule` (`PROVISIONAL`; opt. `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>` (add `--sensitivity shareable` for cloud recall). Never claim `HUMAN_VERIFIED`.\n\n",
+    "## Tamper, Grants & Suppression Gates (`EXIT 78`/`79`/`80`)\n",
+    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
+    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is allowed unless `policy.lock.json` sets `git_local_write_policy = \"grant_required\"`.\n",
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials; see `cortex-workflow` & `cortex-diagnostics`.\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 pub const GEMINI_RULES_MD: &str = concat!(
@@ -111,15 +111,15 @@ pub const GEMINI_RULES_MD: &str = concat!(
     "Note: Consumer Gemini CLI retired June 18, 2026 in favor of Google Antigravity (`agy`). Follow these safeguards in legacy enterprise/Vertex `gemini` sessions:\n\n",
     "## Cognitive & Epistemic Gates\n",
     "- **Irreversible (`one_way_door`):** Before arch/schema/auth/trust changes, call `cortex_steelman_challenge`, answer blind spots, draft `PROVISIONAL` ADR in `docs/adr/` (never edit sealed ADRs; see `cortex-adr-and-decisions`), await approval.\n",
-    "- **Unfamiliar Domains (`active_growth`):** Call `cortex_socratic_explain` to bridge `mastery` domains & SCIP symbols.\n",
-    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture rules in any language via `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
-    "## Tamper, Grants & Suppression Boundaries (`EXIT 78`/`79`/`80`)\n",
-    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX files (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
-    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is workspace-allowed unless `policy.lock.json` locks `git_local_write_policy = \"grant_required\"`.\n",
+    "- **Unfamiliar Domains (`active_growth`):** Use `cortex_socratic_explain` to bridge `mastery` & SCIP symbols.\n",
+    "- **Standing Rules (primary):** Stage rules in any language via `cortex_teach_rule` (`PROVISIONAL`; opt. `supersedes_uid`/`polarity_hint`); share `mutation_id` for `/dev/tty` `cortex approve <ID>` (add `--sensitivity shareable` for cloud recall). Never claim `HUMAN_VERIFIED`.\n\n",
+    "## Tamper, Grants & Suppression Gates (`EXIT 78`/`79`/`80`)\n",
+    "- **Tier-1 Write-Denied:** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
+    "- **Tier-2A & Local Git:** Non-`cortex-ci.yml` `.github/workflows/**` & custom Tier-2A need `cortex_request_access` + `cortex grant approve <ID>`. Local Git (`add|commit|branch|switch -c|stash`) is allowed unless `policy.lock.json` sets `git_local_write_policy = \"grant_required\"`.\n",
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials; see `cortex-workflow` & `cortex-diagnostics`.\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
@@ -142,8 +142,8 @@ pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
     "- **Passive `Stop`-Hook Safety Net Only:** Passive transcript harvesting acts only as a secondary safety net on supported harnesses and fails closed when real `multilingual-e5-small` weights are unavailable; never rely on passive hooks instead of calling `cortex_teach_rule`.\n",
     "1. Call MCP `cortex_teach_rule` (`title`, `body`, `reversibility`, plus optional `supersedes_uid` and `polarity_hint` — `\"affirmative\"`, `\"negative\"`, or `\"revocation\"` — when replacing or revoking an existing rule) to stage the candidate as `PROVISIONAL` and inspect any returned `related_candidates`.\n",
     "2. Present the returned `mutation_id` (and any conflicting `related_candidates`) to the user and ask them to run in their interactive terminal:\n",
-    "   ```sh\n   cortex approve <MUTATION_ID>\n   ```\n",
-    "   (Pass `--supersede <EXISTING_UID>` if the user chooses to atomically deprecate a conflicting verified rule during approval.)\n",
+    "   ```sh\n   cortex approve <MUTATION_ID> --sensitivity shareable\n   ```\n",
+    "   (`cortex approve <MUTATION_ID>` defaults fail-closed to `sensitivity=local_only`, which hides the rule from default `cloud_llm` harnesses; pass `--sensitivity shareable` or `public` when cloud-harness agents should recall it, and `--supersede <EXISTING_UID>` to atomically deprecate a conflicting verified rule during approval.)\n",
     "3. Never invoke mutating governance CLI commands (`cortex approve`, `cortex decide`, `cortex adr stamp|veto|supersede|revoke|add|update`, `cortex grant`, `cortex policy`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, `cortex calibrate`, or `gh pr edit --add-label`) from an agent shell tool. Read-only inspection commands (`cortex adr lint`, `cortex adr audit`, `cortex rules lint`, `cortex rules pack verify`, `cortex status`, `cortex doctor`, `cortex ci-check`) are agent-callable.\n\n",
     "## 4. Loop-Free `Stop` Gate Remediation\n",
     "- If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.\n",
@@ -440,6 +440,7 @@ mod tests {
             assert!(root_md.contains("supersedes_uid"));
             assert!(root_md.contains("polarity_hint"));
             assert!(root_md.contains("any language"));
+            assert!(root_md.contains("--sensitivity shareable"));
 
             for harness in [
                 HarnessId::Antigravity,
@@ -459,6 +460,7 @@ mod tests {
                 assert!(md.contains("supersedes_uid"));
                 assert!(md.contains("polarity_hint"));
                 assert!(md.contains("any language"));
+                assert!(md.contains("--sensitivity shareable"));
                 assert!(md.contains("toolchains.lock.json"));
                 assert!(md.contains("policy.lock.json"));
                 assert!(md.contains("|policy|"));
@@ -482,6 +484,7 @@ mod tests {
             assert!(text.contains("cortex_teach_rule"));
             assert!(text.contains("supersedes_uid"));
             assert!(text.contains("polarity_hint"));
+            assert!(text.contains("--sensitivity shareable"));
             assert!(text.contains("never edit sealed ADRs"));
             assert!(!text.contains("profiles/**"));
             assert!(!text.contains("scripts/**"));
@@ -507,6 +510,9 @@ mod tests {
             "\"negative\"",
             "\"revocation\"",
             "related_candidates",
+            "cortex approve <MUTATION_ID> --sensitivity shareable",
+            "sensitivity=local_only",
+            "cloud_llm",
             "--supersede <EXISTING_UID>",
             "secondary safety net",
             "multilingual-e5-small",

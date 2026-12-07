@@ -16,6 +16,7 @@ use crate::exit_codes::{
     CORTEX_ERR_SHALLOW_REPO, CanonicalExitCode, HITL_BYPASS_REVIEW, POLICY_TAMPER_DETECTED,
     SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
 };
+use cortex_core::RepoPathPolicy;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -28,7 +29,9 @@ pub(crate) struct LoopAttemptCtx<'a> {
     pub(crate) ci_tier: u8,
     pub(crate) max_attempts: u8,
     pub(crate) staged_srt: &'a StagedReadOnlyFile,
+    pub(crate) staged_test_srt: Option<&'a StagedReadOnlyFile>,
     pub(crate) staged_cu_env: Option<&'a StagedReadOnlyFile>,
+    pub(crate) initial_orch_policy: &'a RepoPathPolicy,
     pub(crate) ignored_baseline: &'a BTreeMap<String, String>,
     pub(crate) secret_sanitizer: &'a SecretEnvSanitizer,
 }
@@ -133,6 +136,19 @@ impl LoopAttemptCtx<'_> {
                 msg,
             ));
         }
+        if let Some(test_srt) = self.staged_test_srt
+            && let Err((code, msg)) = test_srt.verify_intact_0400()
+        {
+            let paths = vec![test_srt.path.display().to_string()];
+            return Err(self.abort_tamper(
+                code,
+                attempt,
+                last_tree_oid.clone(),
+                paths,
+                attempt_history.to_vec(),
+                msg,
+            ));
+        }
         if let Some(cu_staged) = self.staged_cu_env
             && let Err((code, msg)) = cu_staged.verify_intact_0400()
         {
@@ -161,7 +177,7 @@ impl LoopAttemptCtx<'_> {
     ) -> Result<(String, CiCheckReport), OrchestrateReport> {
         self.verify_staged_profiles(attempt, last_tree_oid, attempt_history)?;
 
-        let orch_policy = match load_orchestrate_repo_path_policy(
+        let live_policy = match load_orchestrate_repo_path_policy(
             self.canon_workspace,
             self.task_base_oid,
         ) {
@@ -177,6 +193,7 @@ impl LoopAttemptCtx<'_> {
                 ));
             }
         };
+        let orch_policy = self.initial_orch_policy.strictest_union(&live_policy);
 
         if let Err((code, msg)) =
             verify_no_symlinks_on_untracked_or_modified_protected_paths_with_policy(

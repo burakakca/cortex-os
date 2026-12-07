@@ -243,6 +243,14 @@ impl PolicyControls {
         }
     }
 
+    /// Reconcile governance template strictness with an optional domain archetype preset (`ADR-0024` §3.2).
+    pub fn from_template_and_preset(
+        kind: PolicyTemplateKind,
+        preset: Option<crate::policy_ratchet::presets::ConstitutionPreset>,
+    ) -> Self {
+        crate::policy_ratchet::presets::policy_controls_from_template_and_preset(kind, preset)
+    }
+
     /// Solo-safe initial baseline when minting a repository's first `policy.lock.json` via
     /// `cortex policy` (`ADR-0011` §4, `ADR-0020` §3, `ADR-0021` §3): leaves `required_axiom_ids`
     /// empty when `_genesis/constitution.yaml` is absent on disk, uses `quorum_one_way_door.max(1)`,
@@ -375,6 +383,20 @@ pub fn egress_strictness_rank(mode: &str) -> Option<u8> {
         "strictly_local" => Some(2),
         "cloud_llm" => Some(1),
         _ => None,
+    }
+}
+
+/// Untrimmed exact `egress_mode` matcher (`ADR-0026` §3): accepts strictly `"strictly_local"`
+/// (`Ok(2)`) or `"cloud_llm"` (`Ok(1)`), failing closed with `POLICY_TAMPER_DETECTED` on any
+/// uppercase, leading/trailing whitespace, newline, or unrecognized value.
+pub fn egress_strictness_rank_exact(mode: &str) -> Result<u8, String> {
+    match mode {
+        "strictly_local" => Ok(2),
+        "cloud_llm" => Ok(1),
+        other => Err(format!(
+            "POLICY_TAMPER_DETECTED: invalid or non-canonical egress_mode `{}` (expected exact `strictly_local` or `cloud_llm`)",
+            other.escape_debug()
+        )),
     }
 }
 
@@ -728,5 +750,36 @@ mod tests {
                 .any(|m| m.contains("POLICY_AXIOM_EMPTY_STATEMENT")),
             "stub statement must still be rejected even under Startup"
         );
+    }
+
+    #[test]
+    fn adr0026_egress_strictness_rank_exact_rejects_untrimmed_uppercase_and_unknown() {
+        assert_eq!(egress_strictness_rank_exact("strictly_local"), Ok(2));
+        assert_eq!(egress_strictness_rank_exact("cloud_llm"), Ok(1));
+
+        for invalid in [
+            "STRICTLY_LOCAL",
+            "CLOUD_LLM",
+            " strictly_local ",
+            " strictly_local",
+            "strictly_local ",
+            "strictly_local\n",
+            " cloud_llm\n",
+            "\tcloud_llm",
+            "",
+            "local",
+            "offline",
+        ] {
+            let err = match egress_strictness_rank_exact(invalid) {
+                Err(err) => err,
+                Ok(rank) => {
+                    panic!("expected exact matcher rejection for `{invalid:?}`, got Ok({rank})")
+                }
+            };
+            assert!(
+                err.contains("POLICY_TAMPER_DETECTED"),
+                "expected POLICY_TAMPER_DETECTED for `{invalid:?}`, got: {err}"
+            );
+        }
     }
 }

@@ -627,6 +627,13 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
             eprintln!("{}: .cortex-pack '{pack_id}' BLAKE3 mismatch (expected={expected}, actual={actual})", CanonicalExitCode::PolicyTamperDetected.symbol());
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
+        Err(CriticPackError::DuplicatePackId(pack_id)) => {
+            eprintln!(
+                "{}: duplicate `.cortex-pack` pack_id `{pack_id}` detected across `.cortex-pack/**/*.pack`",
+                CanonicalExitCode::PolicyTamperDetected.symbol()
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
         Err(CriticPackError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied => {
             eprintln!("{}: .cortex-pack access rejected: {io_err}", CanonicalExitCode::PolicyTamperDetected.symbol());
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);

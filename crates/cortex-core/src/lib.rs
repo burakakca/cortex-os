@@ -47,6 +47,7 @@ pub mod critic;
 pub mod db;
 pub mod ears_spec;
 pub mod exocortex;
+pub mod exocortex_calibrate;
 pub(crate) mod exocortex_cognitive;
 pub(crate) mod exocortex_socratic;
 pub mod exocortex_teach;
@@ -83,6 +84,7 @@ pub mod ugate;
 pub mod util;
 pub mod xml_safe;
 pub mod yaml_lite;
+pub mod yaml_rule_severity;
 pub use adr_registry::{
     ADR_LOCKFILE_SCHEMA_VERSION, ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT,
     ADR_WARN_STALE_STATUS_PROSE, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,
@@ -93,8 +95,10 @@ pub use adr_registry::{
 };
 pub use ast_synthesis::{
     AstRuleViolation, BlindAdversarialTestSuite, BlindSynthesisGateReport, CompiledAstPolicyRule,
-    MAX_POLICY_RULE_YAML_BYTES, MIN_BLIND_MUST_CATCH_SHAPES, ProducerRuleDraft,
-    compute_ast_structural_shape_fingerprint, detect_ast_language_from_path,
+    INVALID_YAML_RULE_SEVERITY, MAX_POLICY_RULE_YAML_BYTES, MIN_BLIND_MUST_CATCH_SHAPES,
+    ProducerRuleDraft, collect_yaml_rule_mappings, compute_ast_structural_shape_fingerprint,
+    detect_ast_language_from_path, effective_yaml_rule_severity,
+    extract_yaml_rule_severities_from_str, is_scip_path_assertion_mapping,
     load_ast_rules_from_dir_nofollow, load_ast_rules_from_yaml_str, parse_support_lang_name,
     scan_files_with_ast_rules_parallel, scan_source_with_ast_rules,
     verify_and_stage_blind_synthesized_rule, verify_blind_dual_agent_synthesis,
@@ -127,19 +131,23 @@ pub use ci_ast_diff::{
     reconcile_tier1_ast_diff,
 };
 pub use critic::{
-    ChessCriticContext, CortexPack, CriticDropReason, CriticEvaluationReport, CriticFilterOutcome,
-    CriticFinding, CriticPackError, DEFAULT_STEELMAN_SCIP_DEADLINE, DroppedCriticCandidate,
-    MAX_ACTIVE_PACKS, MAX_CRITIC_SCIP_BFS_HOPS, MAX_CRITIC_SCIP_BFS_NODES,
-    MAX_FILE_GLOB_SCORE_PER_PACK, MAX_FILE_TAG_SCORE_PER_PACK, MAX_PACK_FILE_BYTES,
-    MIN_CRITIC_CONFIDENCE, PackRoutingOutcome, PackRule, RoutedPackSelection, ScipThreeHopSummary,
-    SynthesizedCriticRuleDraft, compute_pack_blake3_digest, enrich_steelman_with_packs,
-    enrich_steelman_with_packs_scoped, enrich_steelman_with_packs_scoped_bounded,
-    evaluate_chess_critic, evaluate_chess_critic_for_namespace, evaluate_chess_critic_scoped,
-    filter_critic_candidates, glob_matches_path, load_pack_from_file_nofollow,
+    ALLOWED_CORTEX_PACK_SCHEMA_VERSIONS, ALLOWED_PACK_RULE_SEVERITIES, ChessCriticContext,
+    CortexPack, CriticDropReason, CriticEvaluationReport, CriticFilterOutcome, CriticFinding,
+    CriticPackError, DEFAULT_STEELMAN_SCIP_DEADLINE, DroppedCriticCandidate, MAX_ACTIVE_PACKS,
+    MAX_CRITIC_SCIP_BFS_HOPS, MAX_CRITIC_SCIP_BFS_NODES, MAX_FILE_GLOB_SCORE_PER_PACK,
+    MAX_FILE_TAG_SCORE_PER_PACK, MAX_PACK_DIR_DEPTH, MAX_PACK_FILE_BYTES, MAX_PACK_FILES_CAP,
+    MAX_PACK_LIST_ITEMS, MAX_PACK_PROSE_LEN, MAX_PACK_RULES, MAX_PACK_TOKEN_LEN,
+    MIN_CRITIC_CONFIDENCE, PackRoutingGuards, PackRoutingOutcome, PackRule, RoutedPackSelection,
+    ScipThreeHopSummary, SynthesizedCriticRuleDraft, collect_pack_files_recursive_nofollow,
+    compute_cortex_pack_canonical_json_and_digest, compute_pack_blake3_digest,
+    enrich_steelman_with_packs, enrich_steelman_with_packs_scoped,
+    enrich_steelman_with_packs_scoped_bounded, evaluate_chess_critic,
+    evaluate_chess_critic_for_namespace, evaluate_chess_critic_scoped, filter_critic_candidates,
+    glob_matches_path, is_valid_cortex_pack_id, load_pack_from_file_nofollow,
     load_packs_from_dir_nofollow, parse_and_filter_candidates_json, parse_pack_str,
     query_three_hop_scip_neighbors_scoped, route_packs_for_context,
     route_packs_for_context_with_dropped, synthesize_rule_drafts_from_findings,
-    validate_critic_finding,
+    validate_cortex_pack_schema, validate_critic_finding,
 };
 pub use db::{
     ApprovalAttestation, CodeContextSymbolHit, ConnectionPragmaState,
@@ -231,21 +239,23 @@ pub use ipc_auth::{
 pub use ipc_auth::{HelloHandshake, VerifiedSession, verify_hello_handshake};
 pub use maintainers::{
     AdrSignatureAuditResult, AdrSignatureEntry, AdrSignedMetadata, ApprovalPolicy,
-    CORTEX_ADR_VETO_SSHSIG_NAMESPACE, CORTEX_HITL_REJECT_SSHSIG_NAMESPACE,
-    CORTEX_SSHSIG_NAMESPACE, DecisionScopeTarget, EffectiveApprovalPolicy, GovernanceVerdict,
-    MAX_ADR_SIGNATURES, MAX_APPROVAL_POLICIES, MAX_MAINTAINERS_TOML_BYTES, MAX_POLICY_LIST_ITEMS,
-    MaintainerEntry, MaintainersRegistry, SignatureDecision, UNSATISFIABLE_QUORUM,
+    CORTEX_ADR_VETO_SSHSIG_NAMESPACE, CORTEX_HITL_REJECT_SSHSIG_NAMESPACE, CORTEX_SSHSIG_NAMESPACE,
+    DecisionScopeTarget, EffectiveApprovalPolicy, GovernanceVerdict, MAX_ADR_SIGNATURES,
+    MAX_APPROVAL_POLICIES, MAX_MAINTAINERS_TOML_BYTES, MAX_POLICY_LIST_ITEMS, MaintainerEntry,
+    MaintainersRegistry, RULE_PACK_V1_1_SSHSIG_NAMESPACE, SignatureDecision, UNSATISFIABLE_QUORUM,
     adr_frontmatter_bound_digest, canonical_adr_signing_payload,
     canonical_adr_veto_signing_payload, canonical_hitl_reject_signing_payload,
-    find_ancestor_maintainers_nofollow, globs_overlap, maintainer_scope_covers_target,
-    sign_adr_ssh_keygen, sign_adr_veto_sshsig, sign_hitl_reject_sshsig, verify_adr_signature,
+    canonical_rule_pack_v1_1_signing_payload, find_ancestor_maintainers_nofollow, globs_overlap,
+    maintainer_scope_covers_target, sign_adr_ssh_keygen, sign_adr_veto_sshsig,
+    sign_hitl_reject_sshsig, sign_rule_pack_v1_1_ssh_keygen, verify_adr_signature,
     verify_adr_signatures_against_policy, verify_adr_veto_sshsig, verify_hitl_reject_sshsig,
+    verify_rule_pack_v1_1_sshsig,
 };
 #[cfg(test)]
 pub use maintainers::{
-    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_SIG_PREFIX,
-    TEST_RING_VETO_SIG_PREFIX, format_test_ring_pubkey, sign_adr_test_ring,
-    sign_adr_veto_test_ring, sign_hitl_reject_test_ring,
+    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_RULE_PACK_V1_1_SIG_PREFIX,
+    TEST_RING_SIG_PREFIX, TEST_RING_VETO_SIG_PREFIX, format_test_ring_pubkey, sign_adr_test_ring,
+    sign_adr_veto_test_ring, sign_hitl_reject_test_ring, sign_rule_pack_v1_1_test_ring,
 };
 pub use md_sync::{
     AdrStampError, AdrStampOutcome, MarkdownFrontmatter, MdSyncResult, ParsedAdrDocument,
@@ -289,15 +299,18 @@ pub use path_policy_glob::{
     validate_path_policy_pattern, validate_relaxed_default_tier2a_pattern,
 };
 pub use policy_ratchet::{
-    ExternalHostPolicy, GitLocalWritePolicy, MAX_PERSONAL_PROFILE_BYTES, MAX_POLICY_CONTROLS_BYTES,
-    MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, POLICY_LOCK_LEGACY_SCHEMA_VERSION,
-    POLICY_LOCK_SCHEMA_VERSION, POLICY_LOCK_V1_1_SCHEMA_VERSION, POLICY_LOCK_V1_2_SCHEMA_VERSION,
-    PersonalExpertiseOverlay, PersonalProfile, PolicyControls, PolicyLockfile, PolicyTemplateKind,
-    UpgradePolicyLockState, build_constitution_from_template, check_egress_allowed,
-    check_required_axioms, check_rule_severities, compute_policy_lock,
-    compute_policy_lock_with_parent_floor, effective_quorum_floor, egress_strictness_rank,
+    ConstitutionPreset, ExternalHostPolicy, GitLocalWritePolicy, MAX_PERSONAL_PROFILE_BYTES,
+    MAX_POLICY_CONTROLS_BYTES, MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME,
+    POLICY_LOCK_LEGACY_SCHEMA_VERSION, POLICY_LOCK_SCHEMA_VERSION, POLICY_LOCK_V1_1_SCHEMA_VERSION,
+    POLICY_LOCK_V1_2_SCHEMA_VERSION, PersonalExpertiseOverlay, PersonalProfile, PolicyControls,
+    PolicyLockfile, PolicyTemplateKind, UpgradePolicyLockState, build_constitution_from_template,
+    build_constitution_from_template_and_preset, check_egress_allowed, check_required_axioms,
+    check_rule_severities, compute_policy_lock, compute_policy_lock_with_parent_floor,
+    effective_quorum_floor, egress_strictness_rank, egress_strictness_rank_exact,
     find_ancestor_policy_lock_nofollow, load_verified_repo_path_policy_fast,
-    merge_personal_profile_into_constitution, merge_policy_ratchet, rule_severity_rank,
+    merge_personal_profile_into_constitution, merge_policy_ratchet,
+    policy_controls_from_template_and_preset, policy_lock_egress_strictly_local,
+    resolve_policy_lock_union_egress_strictly_local, rule_severity_rank,
     validate_policy_controls_paths, verify_legacy_v1_policy_lock_for_upgrade,
     verify_policy_lock_for_upgrade, verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
     verify_workspace_target_no_symlink_chain, write_policy_lock_nofollow,
@@ -338,11 +351,20 @@ pub use retrieval::{
     fts5_joined_search, rrf_fuse_ranked_lists, sanitize_fts5_query,
 };
 pub use rule_packs::{
-    InstalledPackArtifact, MAX_RULE_PACK_BYTES, PackAdrEntry, PackAstFixture, PackAstRule,
-    PackInstallReceipt, RULE_PACK_SCHEMA_VERSION, RuleEvalSummary, RulePackError, RulePackManifest,
-    RulePackVerifyReport, canonical_pack_signing_payload,
-    install_rule_pack_provisional_with_options, load_rule_pack_nofollow,
-    sign_rule_pack_ssh_keygen, verify_rule_pack,
+    BuiltinRulePackSummary, InstalledPackArtifact, MAX_PACK_RECEIPT_BYTES, MAX_RULE_PACK_ADRS,
+    MAX_RULE_PACK_BYTES, MAX_RULE_PACK_CRITIC_PACKS, MAX_RULE_PACK_RULES, MAX_RULE_PACK_TAG_LEN,
+    MAX_RULE_PACK_TAGS, MAX_RULE_PACK_VERSION_LEN, PACK_ADR_SOURCE_PREFIX, PackAdrEntry,
+    PackAstFixture, PackAstRule, PackInstallReceipt, PackUninstallReport, RULE_PACK_SCHEMA_VERSION,
+    RULE_PACK_SCHEMA_VERSION_V1, RULE_PACK_SOURCE_BUILTIN, RULE_PACK_SOURCE_EXTERNAL,
+    RuleEvalSummary, RulePackError, RulePackInstallOptions, RulePackManifest, RulePackVerifyReport,
+    builtin_rule_pack_summaries, canonical_pack_digest, canonical_pack_signing_payload,
+    collect_pack_on_disk_rule_ids_nofollow, get_builtin_rule_pack,
+    install_rule_pack_provisional_with_options, install_rule_pack_v1_1_nofollow,
+    is_safe_leaf_filename, is_valid_builtin_pack_slug, is_valid_pack_id, is_valid_pack_tag,
+    is_valid_pack_version, is_valid_rule_slug, list_installed_pack_receipts_nofollow,
+    load_rule_pack_nofollow, pack_receipt_path, parse_rule_pack_manifest_str,
+    sign_rule_pack_ssh_keygen, uninstall_rule_pack_nofollow, verify_rule_pack,
+    verify_rule_pack_str_with_policy, verify_rule_pack_with_policy,
 };
 #[cfg(test)]
 pub use rule_packs::sign_rule_pack_test_ring;

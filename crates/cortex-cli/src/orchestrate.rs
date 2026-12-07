@@ -49,10 +49,13 @@ pub use git_snapshot::snapshot_working_tree_to_oid;
 pub use runners::{
     OrchestrateAgentHarness, OrchestrateRunnerKind, build_agy_agent_cmd, build_claude_agent_cmd,
     build_codex_agent_cmd, build_opencode_agent_cmd, build_pi_agent_cmd,
-    resolve_orchestrate_agent_cmd,
+    resolve_orchestrate_agent_cmd, resolve_orchestrate_agent_cmd_and_harness,
 };
 pub use sandbox_container::CANONICAL_CONTAINER_USE_ENV_JSON;
-pub use sandbox_srt::CANONICAL_SRT_SETTINGS_JSON;
+pub use sandbox_srt::{
+    CANONICAL_SRT_SETTINGS_JSON, SrtStagingConfig, StagedSrtSettingsResult,
+    build_staged_srt_settings,
+};
 pub use sarif_repair::{
     MAX_SARIF_REPAIR_BYTES, SarifRepairFinding, format_sarif_repair_feedback,
     parse_sarif_findings_for_repair,
@@ -94,6 +97,7 @@ pub struct OrchestrateOptions {
     pub workspace: PathBuf,
     pub cortex_home: PathBuf,
     pub runner: String,
+    pub agent: Option<String>,
     pub cmd: String,
     pub base: Option<String>,
     pub worktree: bool,

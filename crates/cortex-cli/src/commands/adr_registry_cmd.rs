@@ -12,6 +12,7 @@ use cortex_core::adr_registry::{
     MAX_ADR_FILE_BYTES, audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, lint_adr_markdown,
     normalize_external_adr_to_provisional, read_adr_bytes_nofollow, write_adr_bytes_atomic_nofollow,
 };
+use cortex_core::rule_packs::PACK_ADR_SOURCE_PREFIX;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,6 +27,14 @@ impl Drop for ScopedCloneDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn is_pack_adr_source(source: &str) -> bool {
+    let normalized = source.trim().replace('\\', "/");
+    let stripped = normalized.trim_start_matches("./");
+    stripped
+        .to_ascii_lowercase()
+        .starts_with(PACK_ADR_SOURCE_PREFIX)
 }
 
 fn is_git_clone_url(source: &str) -> bool {
@@ -236,6 +245,11 @@ pub fn run_adr_add_impl(
     let now_iso = monotonic_iso8601_utc();
 
     let res = (|| -> Result<(Vec<String>, Option<String>), AdrRegistryError> {
+        if is_pack_adr_source(&source) {
+            return Err(AdrRegistryError::Tamper(format!(
+                "source prefix `{PACK_ADR_SOURCE_PREFIX}` is reserved for `cortex rules pack install`; refusing `{source}` in `cortex adr add`"
+            )));
+        }
         let (_guard, commit, candidates) = resolve_source_candidates(&source)?;
         if candidates.is_empty() {
             return Err(AdrRegistryError::Usage(format!("no `.md` ADR files found in `{source}`")));
@@ -255,6 +269,19 @@ pub fn run_adr_add_impl(
         }
 
         let mut lock = AdrLockfile::load_nofollow(&eff_lock)?.unwrap_or_default();
+        for (uid, _, _) in &prepared {
+            let file_name = format!("{uid}.md");
+            if let Some(existing) = lock.entries.values().find(|entry| {
+                is_pack_adr_source(&entry.source)
+                    && (entry.uid.eq_ignore_ascii_case(uid)
+                        || entry.file_name.eq_ignore_ascii_case(&file_name))
+            }) {
+                return Err(AdrRegistryError::Tamper(format!(
+                    "refusing to overwrite pack-owned ADR `{}` (source `{}`) via `cortex adr add`; manage it with `cortex rules pack install --force` or `cortex rules pack uninstall`",
+                    existing.uid, existing.source
+                )));
+            }
+        }
         let mut uids = Vec::with_capacity(prepared.len());
         for (uid, upstream_rel_path, normalized) in prepared {
             let file_name = format!("{uid}.md");
@@ -429,23 +456,46 @@ pub fn run_adr_update_impl(
     };
     let now_iso = monotonic_iso8601_utc();
 
-    let res = (|| -> Result<Vec<String>, AdrRegistryError> {
+    let res = (|| -> Result<(Vec<String>, Vec<String>), AdrRegistryError> {
         let mut lock = AdrLockfile::load_nofollow(&eff_lock)?.ok_or_else(|| {
             AdrRegistryError::NotFound(format!("lockfile not found: {}", eff_lock.display()))
         })?;
-        let target_uids: Vec<String> = match uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let explicit_uid = uid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let target_uids: Vec<String> = match explicit_uid {
             Some(u) => {
-                if !lock.entries.contains_key(u) {
-                    return Err(AdrRegistryError::Usage(format!("UID `{u}` not in {}", eff_lock.display())));
+                let Some(entry) = lock.entries.get(u) else {
+                    return Err(AdrRegistryError::Usage(format!(
+                        "UID `{u}` not in {}",
+                        eff_lock.display()
+                    )));
+                };
+                if is_pack_adr_source(&entry.source) {
+                    let pack_id = entry
+                        .source
+                        .trim()
+                        .strip_prefix(PACK_ADR_SOURCE_PREFIX)
+                        .unwrap_or(entry.source.trim());
+                    return Err(AdrRegistryError::Usage(format!(
+                        "ADR `{u}` is owned by rule pack `{pack_id}` (`{}`); update it via `cortex rules pack install --force` instead of `cortex adr update`",
+                        entry.source
+                    )));
                 }
                 vec![u.to_string()]
             }
             None => lock.entries.keys().cloned().collect(),
         };
         let mut by_source: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut skipped_pack_uids = Vec::new();
         for u in &target_uids {
-            if let Some(e) = lock.entries.get(u) {
-                by_source.entry(e.source.clone()).or_default().push(u.clone());
+            if let Some(entry) = lock.entries.get(u) {
+                if is_pack_adr_source(&entry.source) {
+                    skipped_pack_uids.push(u.clone());
+                } else {
+                    by_source
+                        .entry(entry.source.clone())
+                        .or_default()
+                        .push(u.clone());
+                }
             }
         }
         let mut updated = Vec::new();
@@ -491,16 +541,33 @@ pub fn run_adr_update_impl(
         if !failed.is_empty() {
             return Err(AdrRegistryError::LintViolation(failed));
         }
-        lock.write_atomic_nofollow(&eff_lock)?;
-        Ok(updated)
+        if !updated.is_empty() {
+            lock.write_atomic_nofollow(&eff_lock)?;
+        }
+        Ok((updated, skipped_pack_uids))
     })();
 
     match res {
-        Ok(updated) => {
+        Ok((updated, skipped_pack_uids)) => {
             if emit_json {
-                println!("{}", json!({ "ok": true, "updated_uids": updated, "lockfile": eff_lock }));
-            } else {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "updated_uids": updated,
+                        "skipped_pack_uids": skipped_pack_uids,
+                        "lockfile": eff_lock,
+                    })
+                );
+            } else if skipped_pack_uids.is_empty() {
                 println!("cortex adr update: refreshed {} ADR(s)", updated.len());
+            } else {
+                println!(
+                    "cortex adr update: refreshed {} ADR(s) (skipped {} pack-owned ADR(s): {}; update packs via `cortex rules pack install --force`)",
+                    updated.len(),
+                    skipped_pack_uids.len(),
+                    skipped_pack_uids.join(", ")
+                );
             }
             ExitCode::from(EXIT_OK)
         }
@@ -508,7 +575,7 @@ pub fn run_adr_update_impl(
     }
 }
 
-const ADR_LOCKFILE_MISSING_HINT: &str = "_cortex/adr.lock is created only when importing external ADRs via `cortex adr add`; to lint local ADRs in `docs/adr/`, run `cortex adr lint docs/adr`.";
+const ADR_LOCKFILE_MISSING_HINT: &str = "_cortex/adr.lock is created when importing external ADRs via `cortex adr add` or installing packs with ADRs via `cortex rules pack install`; to lint local ADRs in `docs/adr/`, run `cortex adr lint docs/adr`.";
 
 fn enrich_adr_audit_error(err: AdrRegistryError) -> AdrRegistryError {
     match err {

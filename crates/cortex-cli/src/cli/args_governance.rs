@@ -1,11 +1,39 @@
-//! Governance, contributor `init`, calibration, HITL `decide`/`approve`, team `adr`, `rules`,
+//! Governance, contributor `init`, calibration, HITL `decide`/`approve`, team `adr`,
 //! `export-rule`, `outbox`, `feedback`, and `ingest-hook` CLI argument structs.
 
 #![forbid(unsafe_code)]
 
 use super::args_policy::{ExternalHostPolicyArg, GitLocalWritePolicyArg};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
+use cortex_core::policy_ratchet::ConstitutionPreset;
 use std::path::PathBuf;
+
+/// Canonical repository archetype preset CLI argument (`ADR-0024` §1–§2; zero aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConstitutionPresetArg {
+    #[value(name = "web-saas")]
+    WebSaas,
+    #[value(name = "systems-security")]
+    SystemsSecurity,
+    #[value(name = "library-sdk")]
+    LibrarySdk,
+    #[value(name = "data-ml")]
+    DataMl,
+    #[value(name = "minimal")]
+    Minimal,
+}
+
+impl From<ConstitutionPresetArg> for ConstitutionPreset {
+    fn from(arg: ConstitutionPresetArg) -> Self {
+        match arg {
+            ConstitutionPresetArg::WebSaas => Self::WebSaas,
+            ConstitutionPresetArg::SystemsSecurity => Self::SystemsSecurity,
+            ConstitutionPresetArg::LibrarySdk => Self::LibrarySdk,
+            ConstitutionPresetArg::DataMl => Self::DataMl,
+            ConstitutionPresetArg::Minimal => Self::Minimal,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct InitArgs {
@@ -15,9 +43,12 @@ pub struct InitArgs {
     /// Alias for `--contributor` (`--oss-contributor`).
     #[arg(long = "oss-contributor")]
     pub oss_contributor: bool,
-    /// Governance constitution preset (`strict`, `balanced`, or `startup`).
+    /// Governance rigor template (`strict`, `balanced`, or `startup`; defaults to `balanced` when `--preset` is supplied alone).
     #[arg(long)]
     pub template: Option<String>,
+    /// Domain archetype constitution preset (`web-saas`, `systems-security`, `library-sdk`, `data-ml`, or `minimal`; orthogonal to `--template`).
+    #[arg(long, value_enum)]
+    pub preset: Option<ConstitutionPresetArg>,
     /// Parent policy file enforced via monotonic strictness ratchet (`PolicyControls`).
     #[arg(long = "parent-policy")]
     pub parent_policy: Option<PathBuf>,
@@ -41,7 +72,7 @@ pub struct InitArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct CalibrateArgs {
     #[arg(long)]
     pub workspace: Option<PathBuf>,
@@ -69,6 +100,21 @@ pub struct CalibrateArgs {
     /// Explicit `$CORTEX_HOME` directory override for `--personal` profile output.
     #[arg(long = "cortex-home")]
     pub cortex_home: Option<PathBuf>,
+    /// Personal role/profile title for non-interactive `--personal` calibration.
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Primary natural language tag (BCP-47, e.g. `en`, `tr`, `en-US`) for non-interactive `--personal` calibration.
+    #[arg(long)]
+    pub lang: Option<String>,
+    /// Disable preserving English technical terms in non-interactive `--personal` calibration.
+    #[arg(long = "no-preserve-english-terms")]
+    pub no_preserve_english_terms: bool,
+    /// Repeatable mastery domain (`<DOMAIN[:LEVEL]>`, default `SENIOR_PLUS`) for non-interactive `--personal` calibration.
+    #[arg(long)]
+    pub mastery: Vec<String>,
+    /// Repeatable active-growth domain (`<DOMAIN[:TARGET_LEVEL]>`, default `ARCHITECT`) for non-interactive `--personal` calibration.
+    #[arg(long)]
+    pub growth: Vec<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -366,69 +412,6 @@ pub struct ExportRuleArgs {
     pub db: Option<PathBuf>,
     #[arg(long)]
     pub json: bool,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct RulesArgs {
-    #[command(subcommand)]
-    pub action: RulesSubcommand,
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum RulesSubcommand {
-    /// Statically lint `.cortex/rules/*.yml` for duplicate IDs, invalid `ast-grep` YAML, and conflicting Tier 2 targets.
-    Lint {
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long = "rules-dir")]
-        rules_dir: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify or install acceptance-tested rule/ADR cartridges (`PROVISIONAL` quarantine).
-    Pack {
-        #[command(subcommand)]
-        action: RulesPackSubcommand,
-    },
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum RulesPackSubcommand {
-    /// Verify signature (required by default), run `must_catch`/`must_pass` `ast-grep` acceptance fixtures, and lint ADRs.
-    Verify {
-        pack: PathBuf,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        /// Explicitly require a verified active maintainer signature (default behavior).
-        #[arg(long = "require-signature")]
-        require_signature: bool,
-        /// Explicitly opt into verifying an unsigned rule pack without `_genesis/maintainers.toml` signature verification.
-        #[arg(long = "allow-unsigned", conflicts_with = "require_signature")]
-        allow_unsigned: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify (signature required by default) and install rules + `PROVISIONAL` quarantined ADRs (`CORTEX_ORIGIN_TRACE_ID` blocked).
-    Install {
-        pack: PathBuf,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long = "rules-dir")]
-        rules_dir: Option<PathBuf>,
-        #[arg(long = "adr-dir")]
-        adr_dir: Option<PathBuf>,
-        /// Explicitly require a verified active maintainer signature (default behavior).
-        #[arg(long = "require-signature")]
-        require_signature: bool,
-        /// Explicitly opt into installing an unsigned rule pack without `_genesis/maintainers.toml` signature verification.
-        #[arg(long = "allow-unsigned", conflicts_with = "require_signature")]
-        allow_unsigned: bool,
-        /// Allow overwriting existing `.cortex/rules/<id>.yml` files (requires `/dev/tty` human PIN confirmation).
-        #[arg(long)]
-        force: bool,
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Debug, Clone, Args)]

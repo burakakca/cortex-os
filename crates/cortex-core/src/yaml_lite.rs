@@ -503,8 +503,18 @@ fn parse_sequence(
             let k = clean_key(raw_k)?;
             *cursor += 1;
             let v = if raw_v.is_empty() {
-                if *cursor < lines.len() && lines[*cursor].indent > item_prop_indent {
-                    parse_node(lines, cursor, item_prop_indent + 1, depth + 1)?
+                if *cursor < lines.len()
+                    && (lines[*cursor].indent > item_prop_indent
+                        || (lines[*cursor].indent == item_prop_indent
+                            && (lines[*cursor].text == "-"
+                                || lines[*cursor].text.starts_with("- "))))
+                {
+                    let child_min = if lines[*cursor].indent == item_prop_indent {
+                        item_prop_indent
+                    } else {
+                        item_prop_indent + 1
+                    };
+                    parse_node(lines, cursor, child_min, depth + 1)?
                 } else {
                     Value::Null
                 }
@@ -573,8 +583,17 @@ fn parse_mapping(
         *cursor += 1;
 
         let val = if raw_v.is_empty() {
-            if *cursor < lines.len() && lines[*cursor].indent > map_indent {
-                parse_node(lines, cursor, map_indent + 1, depth + 1)?
+            if *cursor < lines.len()
+                && (lines[*cursor].indent > map_indent
+                    || (lines[*cursor].indent == map_indent
+                        && (lines[*cursor].text == "-" || lines[*cursor].text.starts_with("- "))))
+            {
+                let child_min = if lines[*cursor].indent == map_indent {
+                    map_indent
+                } else {
+                    map_indent + 1
+                };
+                parse_node(lines, cursor, child_min, depth + 1)?
             } else {
                 Value::Null
             }
@@ -744,5 +763,29 @@ second_doc_key: must_not_leak
         let err3 = parse_yaml_to_json_value(mixed_map)
             .expect_err("trailing mapping after sequence must fail");
         assert!(err3.contains("trailing"), "unexpected error: {err3}");
+    }
+
+    #[test]
+    fn yaml_lite_accepts_yaml12_indentless_block_sequences_under_mapping_keys() {
+        // Matches canonical output emitted by `serde_yaml::to_string` during ADR normalization.
+        let doc = "\
+uid: ADR-PACK-SQL-001
+risk_tags:
+- security
+- sql-injection
+sensitivity: shareable
+nested:
+  items:
+  - alpha
+  - beta
+";
+        let val = parse_yaml_to_json_value(doc).expect("indentless block sequences must parse");
+        assert_eq!(val["uid"], "ADR-PACK-SQL-001");
+        assert_eq!(
+            val["risk_tags"],
+            serde_json::json!(["security", "sql-injection"])
+        );
+        assert_eq!(val["sensitivity"], "shareable");
+        assert_eq!(val["nested"]["items"], serde_json::json!(["alpha", "beta"]));
     }
 }

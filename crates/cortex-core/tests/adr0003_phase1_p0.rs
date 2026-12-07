@@ -132,6 +132,7 @@ fn build_pack(
             confidence: 0.90,
             axiom_refs: vec!["AX-001".to_string()],
         }],
+        routing_guards: None,
         blake3: None,
     }
 }

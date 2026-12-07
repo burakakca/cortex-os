@@ -9,7 +9,7 @@ use crate::doctor::{DoctorOptions, SANDBOX_EPERM_REMEDIATION, is_os_sandbox_eper
 use crate::exit_codes::CanonicalExitCode;
 use crate::model_install::{
     EMBEDDED_TOOLCHAINS_LOCK_JSON, ModelLockfile, current_model_target_triple,
-    parse_model_lockfile_str,
+    load_model_lockfile_nofollow, parse_model_lockfile_str,
 };
 use crate::neural_embed::artifacts::is_valid_pinned_sha256;
 use cortex_core::fs_safe::{open_read_nofollow, verify_no_symlink_chain_full};
@@ -18,6 +18,7 @@ use cortex_core::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fmt::Write as _;
+use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -283,7 +284,7 @@ fn inspect_scip_index_staleness(
         Err(err) => {
             return outcome.record_warning(
                 format!("scip_index=unreadable({err})"),
-                Some("Rebuild SCIP code index with `cortex scip run`."),
+                Some("Rebuild SCIP code index with `cortex scip index`."),
             );
         }
     };
@@ -313,13 +314,43 @@ fn inspect_scip_index_staleness(
             format!(
                 "scip_index=stale(indexed={indexed_label}, head={head_short}, indexed_at={timestamp})"
             ),
-            Some("SCIP index is stale relative to Git HEAD; refresh with `cortex scip run`."),
+            Some("SCIP index is stale relative to Git HEAD; refresh with `cortex scip index`."),
         );
     }
 }
 
-fn inspect_embedded_lockfile_placeholders(outcome: &mut Doc05AdvisoryOutcome) {
-    let target_triple = current_model_target_triple();
+fn inspect_lockfile_placeholders_for_target(
+    workspace: &Path,
+    target_triple: &str,
+    outcome: &mut Doc05AdvisoryOutcome,
+) {
+    let workspace_lock_path = workspace.join("toolchains.lock.json");
+    if let Ok(meta) = fs::symlink_metadata(&workspace_lock_path)
+        && !meta.file_type().is_symlink()
+        && let Ok(workspace_lock) = load_model_lockfile_nofollow(&workspace_lock_path)
+    {
+        let workspace_placeholders =
+            find_active_target_lockfile_placeholders(&workspace_lock, target_triple);
+        if workspace_placeholders.is_empty() {
+            outcome.note(format!(
+                "workspace_toolchains_lock_target({target_triple})=pinned"
+            ));
+        } else {
+            let joined = workspace_placeholders.join(",");
+            let detail = format!(
+                "workspace_toolchains_lock_target({target_triple})=placeholders_unpinned({joined})"
+            );
+            if outcome.warn {
+                outcome.record_warning(detail, None);
+            } else {
+                let remediation = format!(
+                    "Workspace `toolchains.lock.json` has `REPLACE_WITH_*` placeholder(s) for `{target_triple}` ({joined}); pin SHA-256 digests before `cortex toolchain install multilingual-e5-small` (`--embedder auto` falls back cleanly)."
+                );
+                outcome.record_warning(detail, Some(&remediation));
+            }
+        }
+    }
+
     let Ok(lock) = parse_model_lockfile_str(EMBEDDED_TOOLCHAINS_LOCK_JSON, "embedded lockfile")
     else {
         return;
@@ -341,7 +372,7 @@ fn inspect_embedded_lockfile_placeholders(outcome: &mut Doc05AdvisoryOutcome) {
 }
 
 /// Run strictly read-only `DOC-05` SCIP sensitivity, immutable-URI staleness, and
-/// embedded `toolchains.lock.json` placeholder checks (`0` writes, `0` heavy inits).
+/// workspace + embedded `toolchains.lock.json` placeholder checks (`0` writes, `0` heavy inits).
 pub(crate) fn run_doc05_scip_and_lockfile_advisories(
     opts: &DoctorOptions,
     euid: u32,
@@ -349,7 +380,11 @@ pub(crate) fn run_doc05_scip_and_lockfile_advisories(
     let mut outcome = Doc05AdvisoryOutcome::default();
     inspect_scip_sensitivity_advisory(&opts.workspace, &mut outcome);
     inspect_scip_index_staleness(opts, euid, &mut outcome);
-    inspect_embedded_lockfile_placeholders(&mut outcome);
+    inspect_lockfile_placeholders_for_target(
+        &opts.workspace,
+        current_model_target_triple(),
+        &mut outcome,
+    );
     outcome
 }
 
@@ -358,7 +393,6 @@ mod tests {
     use super::*;
     use crate::doctor::execute_doctor_checks;
     use cortex_core::db::code_search::upsert_scip_meta_for_namespace;
-    use std::fs;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
 
@@ -578,5 +612,146 @@ mod tests {
             !linux_hits.is_empty(),
             "linux-gnu-x86_64 currently has REPLACE_WITH_* placeholders prior to DF-314-18"
         );
+    }
+
+    #[test]
+    fn df31701_doc05_stale_and_unreadable_remediation_use_cortex_scip_index() {
+        let root = fresh_temp_dir("cx-df31701");
+        let ws = root.join("ws");
+        let ch = root.join("ch");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&ch)
+            .expect("mkdir ch");
+        let _head_sha = init_git_repo_with_commit(&ws);
+        let ws_ns = compute_workspace_namespace_readonly(&ws);
+        let code_db = ch.join("cortex_code.sqlite");
+
+        // 1. Stale SCIP index remediation must recommend `cortex scip index` (never `cortex scip run`).
+        {
+            let conn = Connection::open(&code_db).expect("open seed code db");
+            conn.execute_batch(cortex_core::CORTEX_CODE_SQLITE_DDL)
+                .expect("init DDL");
+            upsert_scip_meta_for_namespace(
+                &conn,
+                &ws_ns,
+                "0.4.0",
+                "1111111111111111111111111111111111111111",
+                "2026-12-01T00:00:00Z",
+            )
+            .expect("upsert stale meta");
+        }
+        let stale_opts = DoctorOptions {
+            workspace: ws.clone(),
+            cortex_home: ch.clone(),
+            socket_override: Some(root.join("missing.sock")),
+            heavy_inits: 0,
+        };
+        let stale_adv =
+            run_doc05_scip_and_lockfile_advisories(&stale_opts, crate::ipc::current_euid());
+        assert!(stale_adv.failure.is_none());
+        assert!(stale_adv.warn);
+        let stale_rem = stale_adv
+            .remediation
+            .as_deref()
+            .expect("stale SCIP remediation present");
+        assert!(stale_rem.contains("cortex scip index"), "{stale_rem}");
+        assert!(!stale_rem.contains("cortex scip run"), "{stale_rem}");
+
+        // 2. Unreadable/corrupt SCIP index remediation must also recommend `cortex scip index`.
+        fs::write(&code_db, b"not-a-valid-sqlite-database").expect("write corrupt db");
+        let corrupt_adv =
+            run_doc05_scip_and_lockfile_advisories(&stale_opts, crate::ipc::current_euid());
+        assert!(corrupt_adv.failure.is_none());
+        assert!(corrupt_adv.warn);
+        let corrupt_detail = corrupt_adv.detail_parts.join("; ");
+        assert!(
+            corrupt_detail.contains("scip_index=unreadable("),
+            "{corrupt_detail}"
+        );
+        let corrupt_rem = corrupt_adv
+            .remediation
+            .as_deref()
+            .expect("unreadable SCIP remediation present");
+        assert!(corrupt_rem.contains("cortex scip index"), "{corrupt_rem}");
+        assert!(!corrupt_rem.contains("cortex scip run"), "{corrupt_rem}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn df31418_doc05_active_target_placeholder_matrix_and_zero_writes() {
+        let root = fresh_temp_dir("cx-df31418");
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        let lock_path = ws.join("toolchains.lock.json");
+        fs::write(&lock_path, EMBEDDED_TOOLCHAINS_LOCK_JSON).expect("write workspace lockfile");
+        let before_entries: Vec<_> = fs::read_dir(&ws)
+            .expect("read_dir before")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+
+        for linux_target in ["linux-gnu-x86_64", "linux-gnu-arm64", "linux-musl-x86_64"] {
+            let mut outcome = Doc05AdvisoryOutcome::default();
+            inspect_lockfile_placeholders_for_target(&ws, linux_target, &mut outcome);
+            assert!(
+                outcome.failure.is_none(),
+                "{linux_target} placeholder warning must stay non-fatal: {:?}",
+                outcome.failure
+            );
+            assert!(
+                outcome.warn,
+                "{linux_target} workspace placeholders must trigger non-fatal DOC-05 warn"
+            );
+            let detail = outcome.detail_parts.join("; ");
+            assert!(
+                detail.contains(&format!(
+                    "workspace_toolchains_lock_target({linux_target})=placeholders_unpinned("
+                )),
+                "{linux_target}: {detail}"
+            );
+            assert!(
+                detail.contains(&format!(
+                    "toolchains_lock_target({linux_target})=placeholders_unpinned("
+                )),
+                "{linux_target}: {detail}"
+            );
+            let rem = outcome
+                .remediation
+                .as_deref()
+                .expect("placeholder remediation present");
+            assert!(
+                rem.contains("REPLACE_WITH_*") && rem.contains("--embedder auto"),
+                "{linux_target}: {rem}"
+            );
+        }
+
+        // Pinned-clean macOS (`aarch64-apple-darwin` -> `darwin-arm64`) stays ok with zero warning.
+        let mut darwin_outcome = Doc05AdvisoryOutcome::default();
+        inspect_lockfile_placeholders_for_target(&ws, "darwin-arm64", &mut darwin_outcome);
+        assert!(darwin_outcome.failure.is_none());
+        assert!(!darwin_outcome.warn);
+        let darwin_detail = darwin_outcome.detail_parts.join("; ");
+        assert!(
+            darwin_detail.contains("workspace_toolchains_lock_target(darwin-arm64)=pinned"),
+            "{darwin_detail}"
+        );
+        assert!(
+            darwin_detail.contains("toolchains_lock_target(darwin-arm64)=pinned"),
+            "{darwin_detail}"
+        );
+
+        let after_entries: Vec<_> = fs::read_dir(&ws)
+            .expect("read_dir after")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(before_entries, after_entries, "DOC-05 must create 0 files");
+        assert_eq!(
+            fs::read_to_string(&lock_path).expect("read lockfile after"),
+            EMBEDDED_TOOLCHAINS_LOCK_JSON
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

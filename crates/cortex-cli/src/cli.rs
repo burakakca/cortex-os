@@ -10,6 +10,7 @@ pub mod args_daemon;
 pub mod args_governance;
 pub mod args_hooks;
 pub mod args_policy;
+pub mod args_rules;
 pub mod args_upgrade;
 
 pub use args_analysis::*;
@@ -17,6 +18,7 @@ pub use args_daemon::*;
 pub use args_governance::*;
 pub use args_hooks::*;
 pub use args_policy::*;
+pub use args_rules::*;
 pub use args_upgrade::*;
 
 use crate::runtime_init::CommandInitPolicy;
@@ -118,7 +120,7 @@ pub enum Commands {
     /// Export a `HUMAN_VERIFIED` rule or decision node to `.cortex/rules/<slug>.yml` or `docs/adr/<uid>.md`.
     #[command(name = "export-rule")]
     ExportRule(ExportRuleArgs),
-    /// Statically lint `.cortex/rules/*.yml` policy contracts (`cortex rules lint`).
+    /// Statically lint `.cortex/rules/*.yml` and manage rule/ADR/critic packs (`cortex rules lint|pack`).
     Rules(RulesArgs),
     /// Inspect or resolve `outbox_queue` items (`cortex outbox list|resolve`).
     Outbox(OutboxArgs),
@@ -144,8 +146,8 @@ pub enum Commands {
 impl Commands {
     /// Enforce the 3-tier runtime capability policy (`ADR-0006` §2, `M2`):
     /// - `StatelessZeroDb`: strictly 0 `SqlitePool` opens AND 0 ML model loads (`ci-check`,
-    ///   `synthesize-rule`, `doctor`, `calibrate`, `rules lint`, `rules pack verify`, `toolchain`,
-    ///   `spec`, `devcontainer`, `service`, `adr lint`/`audit`/`add`/`stamp` without `--db`,
+    ///   `synthesize-rule`, `doctor`, `calibrate`, `rules lint`, `rules pack list|verify|install|uninstall|sign`,
+    ///   `toolchain`, `spec`, `devcontainer`, `service`, `adr lint`/`audit`/`add`/`stamp` without `--db`,
     ///   and all tool/prompt/`--self-test` hooks).
     /// - `SqliteOnlyZeroModel`: SQLite read/write allowed, strictly 0 ML model loads (`upgrade`,
     ///   `grant`, `audit`, `stats`, `tui --snapshot|--json`, `adr site`, `mcp-stdio`).
@@ -161,7 +163,7 @@ impl Commands {
             | Self::Spec(_)
             | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroDb,
             Self::Calibrate(a) => {
-                if a.db.is_some() {
+                if a.db.is_some() && !a.personal {
                     CommandInitPolicy::LazyStatefulAllowed
                 } else {
                     CommandInitPolicy::StatelessZeroDb
@@ -183,11 +185,13 @@ impl Commands {
             Self::Rules(rules) => match &rules.action {
                 RulesSubcommand::Lint { .. }
                 | RulesSubcommand::Pack {
-                    action: RulesPackSubcommand::Verify { .. },
+                    action:
+                        RulesPackSubcommand::List { .. }
+                        | RulesPackSubcommand::Verify { .. }
+                        | RulesPackSubcommand::Install { .. }
+                        | RulesPackSubcommand::Uninstall { .. }
+                        | RulesPackSubcommand::Sign { .. },
                 } => CommandInitPolicy::StatelessZeroDb,
-                RulesSubcommand::Pack {
-                    action: RulesPackSubcommand::Install { .. },
-                } => CommandInitPolicy::LazyStatefulAllowed,
             },
             Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::SqliteOnlyZeroModel,
             Self::Adr(adr) => match &adr.action {
@@ -517,12 +521,123 @@ mod tests {
 
     #[test]
     fn p2_subcommand_policies_and_flags_parse() {
-        let pack_verify = Cli::try_parse_from(["cortex", "rules", "pack", "verify", "pack.yml"])
-            .expect("parse rules pack verify");
-        assert_eq!(
-            pack_verify.command.unwrap().init_policy(),
-            CommandInitPolicy::StatelessZeroDb
-        );
+        for stateless_pack_cmd in [
+            &["cortex", "rules", "pack", "list"][..],
+            &["cortex", "rules", "pack", "list", "--builtin", "--json"][..],
+            &["cortex", "rules", "pack", "list", "--installed"][..],
+            &["cortex", "rules", "pack", "verify", "pack.yml"][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "verify",
+                "--builtin",
+                "sql-injection-guard",
+            ][..],
+            &["cortex", "rules", "pack", "install", "pack.yml"][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "install",
+                "--builtin",
+                "sql-injection-guard",
+            ][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "uninstall",
+                "sql-injection-guard",
+            ][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "sign",
+                "pack.yml",
+                "--signer",
+                "alice",
+                "--sign-key",
+                "/tmp/id_ed25519",
+            ][..],
+        ] {
+            let parsed = Cli::try_parse_from(stateless_pack_cmd)
+                .unwrap_or_else(|e| panic!("parse {stateless_pack_cmd:?}: {e}"));
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::StatelessZeroDb,
+                "expected StatelessZeroDb for {stateless_pack_cmd:?}"
+            );
+        }
+
+        // `ADR-0025`: mutual exclusion & slug validation for `rules pack verify|install`.
+        for invalid_pack_cmd in [
+            &["cortex", "rules", "pack", "verify"][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "verify",
+                "pack.yml",
+                "--builtin",
+                "sql-injection-guard",
+            ][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "verify",
+                "--builtin",
+                "sql-injection-guard",
+                "--require-signature",
+            ][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "verify",
+                "--builtin",
+                "sql-injection-guard",
+                "--allow-unsigned",
+            ][..],
+            &["cortex", "rules", "pack", "verify", "--builtin", "../evil"][..],
+            &["cortex", "rules", "pack", "verify", "--builtin", "BAD_SLUG"][..],
+            &["cortex", "rules", "pack", "install"][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "install",
+                "pack.yml",
+                "--builtin",
+                "sql-injection-guard",
+            ][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "install",
+                "--builtin",
+                "sql-injection-guard",
+                "--require-signature",
+            ][..],
+            &[
+                "cortex",
+                "rules",
+                "pack",
+                "install",
+                "--builtin",
+                "sql-injection-guard",
+                "--allow-unsigned",
+            ][..],
+            &["cortex", "rules", "pack", "install", "--builtin", "../evil"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid_pack_cmd).is_err(),
+                "expected Clap error for {invalid_pack_cmd:?}"
+            );
+        }
 
         for sqlite_only_cmd in [
             &["cortex", "adr", "site", "--out", "portal"][..],
@@ -549,7 +664,6 @@ mod tests {
                 "org/repo",
             ][..],
             &["cortex", "consolidate"][..],
-            &["cortex", "rules", "pack", "install", "pack.yml"][..],
         ] {
             let parsed = Cli::try_parse_from(lazy_cmd).expect("parse P2 lazy cmd");
             assert_eq!(
@@ -874,6 +988,114 @@ mod tests {
                 assert_eq!(a.db, Some(PathBuf::from("/tmp/cortex.sqlite")));
             }
             _ => panic!("expected Calibrate"),
+        }
+    }
+
+    #[test]
+    fn adr0024_preset_and_personal_calibrate_cli_flags_and_policies() {
+        let parsed_personal_db = Cli::try_parse_from([
+            "cortex",
+            "calibrate",
+            "--personal",
+            "--db",
+            "/tmp/cortex.sqlite",
+        ])
+        .expect("parse calibrate --personal --db");
+        assert_eq!(
+            parsed_personal_db.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroDb,
+            "calibrate --personal must remain StatelessZeroDb even if --db is supplied"
+        );
+
+        let parsed_preset = Cli::try_parse_from([
+            "cortex",
+            "init",
+            "--template",
+            "strict",
+            "--preset",
+            "systems-security",
+            "--write-policy-lock",
+        ])
+        .expect("parse init --template --preset");
+        if let Some(Commands::Init(init_args)) = parsed_preset.command {
+            assert_eq!(init_args.template.as_deref(), Some("strict"));
+            assert_eq!(init_args.preset, Some(ConstitutionPresetArg::SystemsSecurity));
+            assert!(init_args.write_policy_lock);
+        } else {
+            panic!("expected Init subcommand");
+        }
+
+        let parsed_personal_flags = Cli::try_parse_from([
+            "cortex",
+            "calibrate",
+            "--personal",
+            "--profile",
+            "Staff Engineer",
+            "--lang",
+            "tr",
+            "--no-preserve-english-terms",
+            "--mastery",
+            "Rust:STAFF",
+            "--mastery",
+            "SQLite",
+            "--growth",
+            "Formal Verification",
+        ])
+        .expect("parse calibrate --personal ZPD flags");
+        if let Some(Commands::Calibrate(cal_args)) = parsed_personal_flags.command {
+            assert!(cal_args.personal);
+            assert_eq!(cal_args.profile.as_deref(), Some("Staff Engineer"));
+            assert_eq!(cal_args.lang.as_deref(), Some("tr"));
+            assert!(cal_args.no_preserve_english_terms);
+            assert_eq!(cal_args.mastery, vec!["Rust:STAFF", "SQLite"]);
+            assert_eq!(cal_args.growth, vec!["Formal Verification"]);
+        } else {
+            panic!("expected Calibrate subcommand");
+        }
+    }
+
+    #[test]
+    fn adr0026_orchestrate_agent_flag_parses_without_clap_aliases() {
+        let omitted = Cli::try_parse_from([
+            "cortex",
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--cmd",
+            "true",
+        ])
+        .expect("parse orchestrate without --agent");
+        match omitted.command {
+            Some(Commands::Orchestrate(args)) => assert_eq!(args.agent, None),
+            other => panic!("expected Orchestrate, got {other:?}"),
+        }
+
+        for raw_agent in [
+            "agy",
+            "antigravity",
+            "claude",
+            "claude-code",
+            "codex",
+            "opencode",
+            "pi",
+        ] {
+            let parsed = Cli::try_parse_from([
+                "cortex",
+                "orchestrate",
+                "--runner",
+                "srt",
+                "--agent",
+                raw_agent,
+                "--cmd",
+                "true",
+            ])
+            .unwrap_or_else(|err| panic!("parse --agent {raw_agent}: {err}"));
+            match parsed.command {
+                Some(Commands::Orchestrate(args)) => {
+                    assert_eq!(args.agent.as_deref(), Some(raw_agent));
+                }
+                other => panic!("expected Orchestrate, got {other:?}"),
+            }
         }
     }
 }

@@ -6,7 +6,7 @@
 pub use super::agent_presets::{
     OrchestrateAgentHarness, OrchestrateRunnerKind, build_agy_agent_cmd, build_claude_agent_cmd,
     build_codex_agent_cmd, build_opencode_agent_cmd, build_pi_agent_cmd,
-    resolve_orchestrate_agent_cmd,
+    resolve_orchestrate_agent_cmd, resolve_orchestrate_agent_cmd_and_harness,
 };
 
 use super::secret_proxy::SecretEnvSanitizer;
@@ -59,6 +59,7 @@ pub(crate) fn invoke_isolated_shell_cmd(
     last_feedback: &str,
     sarif_feedback: Option<&str>,
     secret_sanitizer: Option<&SecretEnvSanitizer>,
+    force_strictly_local_egress: bool,
 ) -> Result<SubprocessExecResult, (u8, String)> {
     invoke_isolated_shell_cmd_with_timeout(
         runner,
@@ -73,6 +74,7 @@ pub(crate) fn invoke_isolated_shell_cmd(
         last_feedback,
         sarif_feedback,
         secret_sanitizer,
+        force_strictly_local_egress,
         resolve_orchestrate_cmd_timeout(),
     )
 }
@@ -91,6 +93,7 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
     last_feedback: &str,
     sarif_feedback: Option<&str>,
     secret_sanitizer: Option<&SecretEnvSanitizer>,
+    force_strictly_local_egress: bool,
     timeout: Duration,
 ) -> Result<SubprocessExecResult, (u8, String)> {
     let mut command = match runner {
@@ -149,6 +152,9 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
         .env("CORTEX_ORCHESTRATE_ATTEMPT", attempt.to_string())
         .env("CORTEX_ORCHESTRATE_LAST_FEEDBACK", last_feedback)
         .env("CORTEX_SRT_SETTINGS_PATH", ro_srt_settings);
+    if force_strictly_local_egress {
+        command.env("CORTEX_EGRESS_MODE", "strictly_local");
+    }
     if let Some(sf) = sarif_feedback.filter(|s| !s.is_empty()) {
         command.env("CORTEX_REPAIR_SARIF_FEEDBACK", sf);
     }
@@ -301,6 +307,7 @@ mod tests {
             "",
             None,
             None,
+            false,
             Duration::from_millis(300),
         );
         let elapsed = started.elapsed();
@@ -326,6 +333,7 @@ mod tests {
             "",
             None,
             None,
+            false,
             Duration::from_secs(5),
         )
         .expect("normal command must succeed");
