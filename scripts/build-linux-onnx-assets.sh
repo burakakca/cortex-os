@@ -2509,12 +2509,12 @@ new_test_1 = r"""    const SYNTHETIC_UNPINNED_LINUX_LOCK_JSON: &str = r#"{
           "max_bytes": 16777216
         },
         "model_qint8.onnx": {
-          "url": "https://github.com/cortex-os/cortex-os/releases/download/REPLACE_WITH_IMMUTABLE_ASSET_TAG/multilingual-e5-small-model_qint8.onnx",
+          "url": "https://github.com/burakakca/cortex-os/releases/download/REPLACE_WITH_IMMUTABLE_ASSET_TAG/multilingual-e5-small-model_qint8.onnx",
           "sha256": "REPLACE_WITH_SHA256_E5_SMALL_ORT_PORTABLE_QINT8_ONNX",
           "max_bytes": 536870912
         },
         "model_unfused_qint8.onnx": {
-          "url": "https://github.com/cortex-os/cortex-os/releases/download/REPLACE_WITH_IMMUTABLE_ASSET_TAG/multilingual-e5-small-model_unfused_qint8.onnx",
+          "url": "https://github.com/burakakca/cortex-os/releases/download/REPLACE_WITH_IMMUTABLE_ASSET_TAG/multilingual-e5-small-model_unfused_qint8.onnx",
           "sha256": "REPLACE_WITH_SHA256_E5_SMALL_TRACT_UNFUSED_QINT8_ONNX",
           "max_bytes": 536870912
         },
