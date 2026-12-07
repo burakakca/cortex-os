@@ -28,139 +28,13 @@ pub struct CodeContextSymbolHit {
     pub outgoing_relations: Vec<String>,
 }
 
-pub(super) const SELECT_OUTGOING_RELS_SQL: &str =
-    "SELECT r.rel_kind, r.dst_file_path, r.dst_symbol
-     FROM scip_relationships r
-     LEFT JOIN scip_symbols dst
-       ON dst.namespace = r.namespace
-      AND dst.file_path = r.dst_file_path
-      AND dst.symbol = r.dst_symbol
-     WHERE r.namespace = ?1
-       AND r.src_file_path = ?2
-       AND r.src_symbol = ?3
-       AND (?4 = 'strictly_local' OR dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
-     ORDER BY
-       CASE WHEN r.dst_file_path != '<external>' THEN 0 ELSE 1 END ASC,
-       CASE r.rel_kind
-         WHEN 'CALLS' THEN 0
-         WHEN 'IMPLEMENTS' THEN 1
-         WHEN 'EXPORTS' THEN 2
-         WHEN 'TYPE_DEF' THEN 3
-         WHEN 'TYPE_REF' THEN 4
-         ELSE 5
-       END ASC,
-       r.dst_file_path ASC,
-       r.dst_symbol ASC
-     LIMIT 16";
-
-fn build_combined_fts5_query(
-    tokens: &[String],
-    allow_prefix_for: impl Fn(&str) -> bool,
-) -> Option<String> {
-    let mut token_clauses = Vec::with_capacity(tokens.len());
-    for tok in tokens {
-        let parts: Vec<&str> = tok
-            .split('_')
-            .filter(|p| !p.is_empty() && p.chars().all(char::is_alphanumeric))
-            .collect();
-        if parts.is_empty() {
-            continue;
-        }
-        let tok_prefix = allow_prefix_for(tok);
-        let part_clauses: Vec<String> = parts
-            .iter()
-            .map(|p| {
-                if tok_prefix && p.chars().count() >= 4 {
-                    format!("\"{p}\"*")
-                } else {
-                    format!("\"{p}\"")
-                }
-            })
-            .collect();
-        if part_clauses.len() == 1 {
-            token_clauses.push(part_clauses.into_iter().next().unwrap_or_default());
-        } else {
-            token_clauses.push(format!("({})", part_clauses.join(" AND ")));
-        }
-    }
-    if token_clauses.is_empty() {
-        None
-    } else {
-        Some(token_clauses.join(" OR "))
-    }
-}
-
-pub(super) fn collect_outgoing_rels(
-    rel_stmt: &mut rusqlite::Statement<'_>,
-    namespace: &str,
-    file_path: &str,
-    symbol: &str,
-    effective_egress: &str,
-) -> rusqlite::Result<Vec<String>> {
-    rel_stmt
-        .query_map(params![namespace, file_path, symbol, effective_egress], |r| {
-            let rk: String = r.get(0)?;
-            let df: String = r.get(1)?;
-            let ds: String = r.get(2)?;
-            Ok(format!("{rk} -> {df}::{ds}"))
-        })?
-        .collect()
-}
-
 struct CodeSearchCtx<'a> {
     namespace: &'a str,
     effective_egress: &'a str,
-    limit: usize,
     sql_candidate_cap: usize,
+    norm_active: &'a [String],
     spec: &'a crate::scip_prune::CodeSearchQuerySpec,
     ubiquitous_path_tokens: &'a HashSet<String>,
-}
-
-struct WorkspacePathStats {
-    ubiquitous_path_tokens: HashSet<String>,
-    indexed_paths_lower: Vec<String>,
-}
-
-/// Deterministically scan all distinct indexed file paths in `namespace` (`ORDER BY file_path ASC`,
-/// `DF-314-23`) and identify path segments appearing in `>= 50%` of files (when `>= 4` distinct
-/// files exist) so workspace/crate-prefix tokens (e.g., `crates`, `cortex`, `src`) never flood
-/// SCIP FTS or defeat multi-word coherence (`Wave 1 / DF-B`, language-agnostic per `ADR-0008`).
-fn compute_workspace_path_stats(
-    conn: &Connection,
-    namespace: &str,
-) -> rusqlite::Result<WorkspacePathStats> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT file_path FROM scip_symbols WHERE namespace = ?1 ORDER BY file_path ASC",
-    )?;
-    let paths: Vec<String> = stmt
-        .query_map(params![namespace], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let indexed_paths_lower: Vec<String> = paths
-        .iter()
-        .map(|p| p.trim().replace('\\', "/").to_ascii_lowercase())
-        .collect();
-    let total = paths.len();
-    if total < 4 {
-        return Ok(WorkspacePathStats {
-            ubiquitous_path_tokens: HashSet::new(),
-            indexed_paths_lower,
-        });
-    }
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for path in &paths {
-        for seg in crate::scip_prune::extract_path_segments_for_df(path) {
-            *counts.entry(seg).or_insert(0) += 1;
-        }
-    }
-    let ubiquitous_path_tokens = counts
-        .into_iter()
-        .filter(|(_, c)| c * 2 >= total)
-        .map(|(seg, _)| seg)
-        .collect();
-    Ok(WorkspacePathStats {
-        ubiquitous_path_tokens,
-        indexed_paths_lower,
-    })
 }
 
 /// Returns `true` when `(symbol, display_name)` is a synthetic Rust root-`crate` placeholder
@@ -171,25 +45,33 @@ pub(super) fn is_synthetic_rust_crate_placeholder(symbol: &str, display_name: &s
         && (symbol.starts_with("rust-analyzer ") || symbol.starts_with("scip-rust "))
 }
 
-fn append_symbol_rows(
-    rows: Vec<(String, String, String, String, Option<String>)>,
-    rel_stmt: &mut rusqlite::Statement<'_>,
+fn is_valid_scip_candidate_row(
+    symbol: &str,
+    kind: &str,
+    display_name: &str,
+    allow_reference: bool,
+) -> bool {
+    !display_name.trim().is_empty()
+        && !is_synthetic_rust_crate_placeholder(symbol, display_name)
+        && !crate::scip_prune::is_synthetic_rust_slice_impl_symbol(symbol, display_name, kind)
+        && (allow_reference || !kind.eq_ignore_ascii_case("Reference"))
+}
+
+fn append_candidate_rows(
+    rows: Vec<RawSymbolRow>,
     ctx: &CodeSearchCtx<'_>,
-    seen: &mut HashSet<(String, String)>,
-    hits: &mut Vec<CodeContextSymbolHit>,
-) -> rusqlite::Result<()> {
+    group: TargetGroup,
+    max_add: usize,
+    enforce_active_prose_guard: bool,
+    collector: &mut CandidateCollector,
+) -> usize {
+    let mut added = 0usize;
+    let allow_reference = !ctx.spec.primary_code_tokens.is_empty();
     for (file_path, symbol, kind, display_name, doc_summary) in rows {
-        if hits.len() >= ctx.limit {
+        if added >= max_add {
             break;
         }
-        // `DF-Q5a` / `DF-314-03b`: never emit synthetic Rust root `crate` placeholders, empty
-        // display names, or synthetic `rust-analyzer` slice-impl `TypeAlias` duplicates
-        // (`impl#[Type]`); allow `Reference` rows only when an explicit code identifier was queried.
-        if display_name.trim().is_empty()
-            || is_synthetic_rust_crate_placeholder(&symbol, &display_name)
-            || crate::scip_prune::is_synthetic_rust_slice_impl_symbol(&symbol, &display_name, &kind)
-            || (kind.eq_ignore_ascii_case("Reference") && ctx.spec.primary_code_tokens.is_empty())
-        {
+        if !is_valid_scip_candidate_row(&symbol, &kind, &display_name, allow_reference) {
             continue;
         }
         if !ctx.spec.candidate_passes_with_ubiquitous(
@@ -200,107 +82,157 @@ fn append_symbol_rows(
         ) {
             continue;
         }
-        if !seen.insert((file_path.clone(), symbol.clone())) {
+        if enforce_active_prose_guard
+            && !ctx.norm_active.is_empty()
+            && ctx.spec.ws_word_count >= 4
+            && !ctx.spec.is_mixed_long_prompt
+            && !ctx.spec.is_multiword_non_code_prose
+            && active_path_boost_rank(&file_path, ctx.norm_active) > 0
+            && !ctx.spec.passes_prose_coherence(
+                &file_path,
+                &symbol,
+                &display_name,
+                ctx.ubiquitous_path_tokens,
+            )
+        {
             continue;
         }
-        let rels = collect_outgoing_rels(
-            rel_stmt,
-            ctx.namespace,
+        if collector.push_unique(file_path, symbol, kind, display_name, doc_summary, group) {
+            added += 1;
+        }
+    }
+    added
+}
+
+fn effective_sql_fetch_cap(ctx: &CodeSearchCtx<'_>, max_add: usize, seen_len: usize) -> i64 {
+    let min_cap = max_add.saturating_add(seen_len);
+    if ctx.spec.needs_candidate_overfetch() {
+        ctx.sql_candidate_cap.max(min_cap) as i64
+    } else {
+        min_cap.max(16) as i64
+    }
+}
+
+fn run_fts_candidates(
+    stmt: &mut rusqlite::Statement<'_>,
+    fts_expr: &str,
+    ctx: &CodeSearchCtx<'_>,
+    group: TargetGroup,
+    max_add: usize,
+    enforce_active_prose_guard: bool,
+    collector: &mut CandidateCollector,
+) -> rusqlite::Result<usize> {
+    if max_add == 0 {
+        return Ok(0);
+    }
+    let fetch_cap = effective_sql_fetch_cap(ctx, max_add, collector.seen_len());
+    let rows = stmt
+        .query_map(
+            params![fts_expr, ctx.namespace, ctx.effective_egress, fetch_cap],
+            read_symbol_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(append_candidate_rows(
+        rows,
+        ctx,
+        group,
+        max_add,
+        enforce_active_prose_guard,
+        collector,
+    ))
+}
+
+fn run_secondary_prose_fts(
+    stmt: &mut rusqlite::Statement<'_>,
+    fts_expr: &str,
+    secondary_tokens: &[String],
+    ctx: &CodeSearchCtx<'_>,
+    max_add: usize,
+    collector: &mut CandidateCollector,
+) -> rusqlite::Result<usize> {
+    if max_add == 0 || secondary_tokens.len() < 2 {
+        return Ok(0);
+    }
+    let fetch_cap = effective_sql_fetch_cap(ctx, max_add, collector.seen_len());
+    let rows = stmt
+        .query_map(
+            params![fts_expr, ctx.namespace, ctx.effective_egress, fetch_cap],
+            read_symbol_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut added = 0usize;
+    for (file_path, symbol, kind, display_name, doc_summary) in rows {
+        if added >= max_add {
+            break;
+        }
+        if !is_valid_scip_candidate_row(&symbol, &kind, &display_name, false) {
+            continue;
+        }
+        if !ctx.spec.passes_secondary_prose_coherence(
             &file_path,
             &symbol,
-            ctx.effective_egress,
-        )?;
-        hits.push(CodeContextSymbolHit {
+            &display_name,
+            secondary_tokens,
+            ctx.ubiquitous_path_tokens,
+        ) {
+            continue;
+        }
+        if collector.push_unique(
             file_path,
             symbol,
             kind,
             display_name,
             doc_summary,
-            outgoing_relations: rels,
-        });
+            TargetGroup::SecondaryProse,
+        ) {
+            added += 1;
+        }
     }
-    Ok(())
+    Ok(added)
 }
 
-fn run_fts_code_query(
+fn run_like_candidates(
     stmt: &mut rusqlite::Statement<'_>,
-    rel_stmt: &mut rusqlite::Statement<'_>,
-    fts_expr: &str,
-    ctx: &CodeSearchCtx<'_>,
-    seen: &mut HashSet<(String, String)>,
-    hits: &mut Vec<CodeContextSymbolHit>,
-) -> rusqlite::Result<()> {
-    if hits.len() >= ctx.limit {
-        return Ok(());
-    }
-    let min_cap = (ctx.limit - hits.len()) + seen.len();
-    let fetch_cap = if ctx.spec.needs_candidate_overfetch() {
-        ctx.sql_candidate_cap.max(min_cap) as i64
-    } else {
-        min_cap as i64
-    };
-    let rows = stmt
-        .query_map(
-            params![fts_expr, ctx.namespace, ctx.effective_egress, fetch_cap],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    append_symbol_rows(rows, rel_stmt, ctx, seen, hits)
-}
-
-fn run_like_code_query(
-    stmt: &mut rusqlite::Statement<'_>,
-    rel_stmt: &mut rusqlite::Statement<'_>,
     tokens: &[String],
     ctx: &CodeSearchCtx<'_>,
-    seen: &mut HashSet<(String, String)>,
-    hits: &mut Vec<CodeContextSymbolHit>,
-) -> rusqlite::Result<()> {
+    max_add: usize,
+    collector: &mut CandidateCollector,
+) -> rusqlite::Result<usize> {
+    let mut added_total = 0usize;
     for tok in tokens {
-        if hits.len() >= ctx.limit {
+        if added_total >= max_add {
             break;
         }
+        let remaining = max_add - added_total;
         let pattern = format!("%{tok}%");
-        let min_cap = (ctx.limit - hits.len()) + seen.len();
-        let fetch_cap = if ctx.spec.needs_candidate_overfetch() {
-            ctx.sql_candidate_cap.max(min_cap) as i64
-        } else {
-            min_cap as i64
-        };
+        let fetch_cap = effective_sql_fetch_cap(ctx, remaining, collector.seen_len());
         let rows = stmt
             .query_map(
                 params![ctx.namespace, ctx.effective_egress, pattern, fetch_cap],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                },
+                read_symbol_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        append_symbol_rows(rows, rel_stmt, ctx, seen, hits)?;
+        added_total +=
+            append_candidate_rows(rows, ctx, TargetGroup::General, remaining, true, collector);
     }
-    Ok(())
+    Ok(added_total)
 }
 
 pub use super::code_search_paths::lookup_scip_symbol_exact_or_query;
 use super::code_search_paths::{
-    active_path_boost_rank, normalize_rel_path, query_symbols_for_active_paths,
+    RawSymbolRow, active_path_boost_rank, collect_explicit_path_candidates,
+    compute_workspace_path_stats, normalize_rel_path, query_symbols_for_active_paths,
+    read_symbol_row,
+};
+use super::code_search_rank::{
+    CandidateCollector, TargetGroup, build_combined_fts5_query, hydrate_ranked_hits,
+    rank_and_interleave_candidates,
 };
 
-/// Fast (`<= 15 ms` sub-budget) namespace-, egress-, and `active_paths`-aware SCIP symbol +
-/// workspace-first 1-hop relationship lookup on `cortex_code.sqlite` (`#11`, `Track 3`, `P1.1`).
+/// Fast (`<= 15 ms` sub-budget) namespace-, egress-, `active_paths`-, polyglot kind-priority-, and
+/// multi-topic compound-target-aware SCIP symbol + deferred 1-hop relationship lookup on
+/// `cortex_code.sqlite` (`#11`, `Track 3`, `P1.1`, `DF-317-04`).
 pub fn search_code_symbols_for_paths(
     conn: &Connection,
     namespace: &str,
@@ -315,8 +247,8 @@ pub fn search_code_symbols_for_paths(
     let effective_egress = normalize_retrieval_egress(egress_mode);
     let norm_active: Vec<String> = active_paths
         .iter()
-        .map(|p| normalize_rel_path(p))
-        .filter(|p| !p.is_empty())
+        .map(|path| normalize_rel_path(path))
+        .filter(|path| !path.is_empty())
         .collect();
     let spec = crate::scip_prune::analyze_code_search_query(raw_query, &norm_active);
     if spec.tokens.is_empty() && norm_active.is_empty() {
@@ -328,8 +260,9 @@ pub fn search_code_symbols_for_paths(
     } else {
         limit.saturating_mul(2).max(limit)
     };
+    let collect_cap = fetch_limit.saturating_mul(3).clamp(16, 32);
     let path_stats = compute_workspace_path_stats(conn, namespace)?;
-    let ubiquitous_path_tokens = path_stats.ubiquitous_path_tokens;
+    let ubiquitous_path_tokens = &path_stats.ubiquitous_path_tokens;
     let unindexed_slash_tokens = spec.unindexed_slash_only_tokens(&path_stats.indexed_paths_lower);
     let filter_search_tokens = |raw_toks: &[String]| -> Vec<String> {
         let indexed_toks: Vec<String> = if unindexed_slash_tokens.is_empty() {
@@ -337,7 +270,7 @@ pub fn search_code_symbols_for_paths(
         } else {
             raw_toks
                 .iter()
-                .filter(|t| !unindexed_slash_tokens.contains(t.as_str()))
+                .filter(|tok| !unindexed_slash_tokens.contains(tok.as_str()))
                 .cloned()
                 .collect()
         };
@@ -346,7 +279,7 @@ pub fn search_code_symbols_for_paths(
         }
         let filtered: Vec<String> = indexed_toks
             .iter()
-            .filter(|t| !ubiquitous_path_tokens.contains(t.as_str()))
+            .filter(|tok| !ubiquitous_path_tokens.contains(tok.as_str()))
             .cloned()
             .collect();
         if filtered.is_empty() {
@@ -361,27 +294,24 @@ pub fn search_code_symbols_for_paths(
         Vec::new()
     };
     let fts_tokens = filter_search_tokens(&spec.tokens);
-    let sql_candidate_cap = fetch_limit.saturating_mul(6).clamp(24, 64);
+    let sql_candidate_cap = collect_cap.saturating_mul(2).clamp(24, 64);
     let ctx = CodeSearchCtx {
         namespace,
         effective_egress,
-        limit: fetch_limit,
         sql_candidate_cap,
+        norm_active: &norm_active,
         spec: &spec,
-        ubiquitous_path_tokens: &ubiquitous_path_tokens,
+        ubiquitous_path_tokens,
     };
-    let mut seen: HashSet<(String, String)> = HashSet::with_capacity(fetch_limit);
-    let mut hits: Vec<CodeContextSymbolHit> = Vec::with_capacity(fetch_limit);
+    let mut collector = CandidateCollector::with_capacity(collect_cap);
 
     let has_fts: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'scip_symbols_fts')",
         [],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
 
-    let mut rel_stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL)?;
-
-    // `DF-Q5b`: directly surface top-level definitions from `active_paths` first (egress-isolated).
+    // Phase 0 (`ActivePath`): directly surface primary definitions from `active_paths` first.
     if !norm_active.is_empty() {
         let active_cap = (limit / 2).clamp(1, 3).min(limit);
         query_symbols_for_active_paths(
@@ -390,18 +320,15 @@ pub fn search_code_symbols_for_paths(
             effective_egress,
             &norm_active,
             spec.allow_test_symbols,
-            &mut rel_stmt,
-            &mut seen,
-            &mut hits,
+            &mut collector,
             active_cap,
         )?;
     }
 
-    let pre_fts_hits = hits.len();
-    let mut matched_primary_code_identifier = false;
-
-    if has_fts && !spec.tokens.is_empty() {
-        let mut fts_primary_stmt = conn.prepare(
+    let pre_query_hits = collector.len();
+    let mut matched_explicit_target = false;
+    let mut fts_primary_stmt = if has_fts && !spec.tokens.is_empty() {
+        Some(conn.prepare(
             "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
              FROM scip_symbols_fts f
              JOIN scip_symbols s ON s.rowid = f.rowid
@@ -415,40 +342,115 @@ pub fn search_code_symbols_for_paths(
                  AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
              ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
              LIMIT ?4",
-        )?;
+        )?)
+    } else {
+        None
+    };
 
-        if !primary_fts_tokens.is_empty()
-            && let Some(primary_expr) =
-                build_combined_fts5_query(&primary_fts_tokens, |t| spec.token_allows_prefix(t))
+    // Phase 1 (`PrimaryIdent`): per-token FTS5 when `>= 2` explicit primary code identifiers exist,
+    // excluding `::`-only module/crate prefixes so qualified leaves stay Rank #1 (`DF-317-04`).
+    if let Some(stmt) = fts_primary_stmt.as_mut()
+        && !primary_fts_tokens.is_empty()
+    {
+        let filtered_primary: Vec<String> = primary_fts_tokens
+            .iter()
+            .filter(|tok| !spec.is_only_double_colon_segment(tok, false))
+            .cloned()
+            .collect();
+        let phase1_tokens: &[String] = if filtered_primary.is_empty() {
+            &primary_fts_tokens
+        } else {
+            &filtered_primary
+        };
+        if phase1_tokens.len() >= 2 {
+            let target_tokens = &phase1_tokens[..phase1_tokens.len().min(6)];
+            let per_target_cap = (collect_cap / target_tokens.len()).clamp(4, 12);
+            for (idx, tok) in target_tokens.iter().enumerate() {
+                if let Some(expr) = build_combined_fts5_query(std::slice::from_ref(tok), |token| {
+                    spec.token_allows_prefix(token)
+                }) {
+                    run_fts_candidates(
+                        stmt,
+                        &expr,
+                        &ctx,
+                        TargetGroup::PrimaryIdent(idx),
+                        per_target_cap,
+                        false,
+                        &mut collector,
+                    )?;
+                }
+            }
+        } else if let Some(primary_expr) =
+            build_combined_fts5_query(phase1_tokens, |tok| spec.token_allows_prefix(tok))
         {
-            run_fts_code_query(
-                &mut fts_primary_stmt,
-                &mut rel_stmt,
+            run_fts_candidates(
+                stmt,
                 &primary_expr,
                 &ctx,
-                &mut seen,
-                &mut hits,
+                TargetGroup::PrimaryIdent(0),
+                collect_cap,
+                false,
+                &mut collector,
             )?;
-            if hits.len() > pre_fts_hits {
-                matched_primary_code_identifier = true;
+        }
+        if collector.len() > pre_query_hits {
+            matched_explicit_target = true;
+        }
+    }
+
+    // Phase 2 (`ExplicitPath`): load primary definitions for uncovered unambiguous indexed paths.
+    if collect_explicit_path_candidates(
+        conn,
+        namespace,
+        effective_egress,
+        &spec,
+        &path_stats,
+        collect_cap,
+        &mut collector,
+    )? > 0
+    {
+        matched_explicit_target = true;
+    }
+
+    // Phase 3 (`SecondaryProse` when Phase 1/2 matched explicit targets, else general fallback).
+    if matched_explicit_target {
+        if let Some(stmt) = fts_primary_stmt.as_mut()
+            && spec.ws_word_count >= 4
+        {
+            let covered_files_lower = collector.covered_files_lower();
+            let secondary_tokens =
+                spec.secondary_prose_tokens(&primary_fts_tokens, &covered_files_lower, &fts_tokens);
+            if secondary_tokens.len() >= 2
+                && let Some(sec_expr) = build_combined_fts5_query(&secondary_tokens, |_| false)
+            {
+                let secondary_cap = (collect_cap / 2).clamp(4, 12);
+                run_secondary_prose_fts(
+                    stmt,
+                    &sec_expr,
+                    &secondary_tokens,
+                    &ctx,
+                    secondary_cap,
+                    &mut collector,
+                )?;
             }
         }
-
-        if hits.len() == pre_fts_hits
+    } else {
+        if let Some(stmt) = fts_primary_stmt.as_mut()
             && let Some(fts_expr) =
-                build_combined_fts5_query(&fts_tokens, |t| spec.token_allows_prefix(t))
+                build_combined_fts5_query(&fts_tokens, |tok| spec.token_allows_prefix(tok))
         {
-            run_fts_code_query(
-                &mut fts_primary_stmt,
-                &mut rel_stmt,
+            run_fts_candidates(
+                stmt,
                 &fts_expr,
                 &ctx,
-                &mut seen,
-                &mut hits,
+                TargetGroup::General,
+                collect_cap.saturating_sub(collector.len()),
+                true,
+                &mut collector,
             )?;
 
             // Secondary definition fallback keeps `Reference` excluded (`DF-Q5a`).
-            if hits.len() == pre_fts_hits {
+            if collector.len() == pre_query_hits {
                 let mut fts_defs_stmt = conn.prepare(
                     "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
                      FROM scip_symbols_fts f
@@ -464,19 +466,19 @@ pub fn search_code_symbols_for_paths(
                      ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
                      LIMIT ?4",
                 )?;
-                run_fts_code_query(
+                run_fts_candidates(
                     &mut fts_defs_stmt,
-                    &mut rel_stmt,
                     &fts_expr,
                     &ctx,
-                    &mut seen,
-                    &mut hits,
+                    TargetGroup::General,
+                    collect_cap.saturating_sub(collector.len()),
+                    true,
+                    &mut collector,
                 )?;
             }
 
-            // Explicit-identifier-only `Reference` fallback (never on prose, never synthetic Rust
-            // `crate`; `DF-Q5a`).
-            if hits.len() == pre_fts_hits && !spec.primary_code_tokens.is_empty() {
+            // Explicit-identifier-only `Reference` fallback (never on prose; `DF-Q5a`).
+            if collector.len() == pre_query_hits && !spec.primary_code_tokens.is_empty() {
                 let mut fts_refs_stmt = conn.prepare(
                     "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
                      FROM scip_symbols_fts f
@@ -492,75 +494,50 @@ pub fn search_code_symbols_for_paths(
                      ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
                      LIMIT ?4",
                 )?;
-                run_fts_code_query(
+                run_fts_candidates(
                     &mut fts_refs_stmt,
-                    &mut rel_stmt,
                     &fts_expr,
                     &ctx,
-                    &mut seen,
-                    &mut hits,
+                    TargetGroup::General,
+                    collect_cap.saturating_sub(collector.len()),
+                    false,
+                    &mut collector,
                 )?;
             }
         }
-    }
 
-    if !matched_primary_code_identifier
-        && hits.len() < fetch_limit
-        && !spec.tokens.is_empty()
-        && (spec.allow_prefix || !has_fts)
-    {
-        let like_tokens: Vec<String> = if has_fts {
-            fts_tokens
-                .iter()
-                .filter(|t| t.chars().count() >= 4 && spec.token_allows_prefix(t))
-                .cloned()
-                .collect()
-        } else {
-            fts_tokens.clone()
-        };
-        let exceeds_small_cap: bool = if like_tokens.is_empty() {
-            true
-        } else if has_fts {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM scip_symbols WHERE namespace = ?1 LIMIT 1 OFFSET ?2)",
-                params![namespace, SMALL_REPO_LIKE_FALLBACK_MAX_ROWS],
-                |r| r.get(0),
-            )?
-        } else {
-            false
-        };
+        if collector.len() < collect_cap
+            && !spec.tokens.is_empty()
+            && (spec.allow_prefix || !has_fts)
+        {
+            let like_tokens: Vec<String> = if has_fts {
+                fts_tokens
+                    .iter()
+                    .filter(|tok| tok.chars().count() >= 4 && spec.token_allows_prefix(tok))
+                    .cloned()
+                    .collect()
+            } else {
+                fts_tokens.clone()
+            };
+            let exceeds_small_cap: bool = if like_tokens.is_empty() {
+                true
+            } else if has_fts {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scip_symbols WHERE namespace = ?1 LIMIT 1 OFFSET ?2)",
+                    params![namespace, SMALL_REPO_LIKE_FALLBACK_MAX_ROWS],
+                    |row| row.get(0),
+                )?
+            } else {
+                false
+            };
 
-        if !exceeds_small_cap {
-            let mut sym_primary_stmt = conn.prepare(
-                "SELECT file_path, symbol, kind, display_name, doc_summary
-                 FROM scip_symbols
-                 WHERE namespace = ?1
-                   AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-                   AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
-                   AND symbol NOT LIKE 'local %'
-                   AND symbol NOT LIKE '%/impl#[%]'
-                   AND NOT (lower(display_name) = 'crate'
-                     AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
-                   AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
-                 ORDER BY rowid ASC
-                 LIMIT ?4",
-            )?;
-            run_like_code_query(
-                &mut sym_primary_stmt,
-                &mut rel_stmt,
-                &like_tokens,
-                &ctx,
-                &mut seen,
-                &mut hits,
-            )?;
-
-            if hits.len() == pre_fts_hits {
-                let mut sym_defs_stmt = conn.prepare(
+            if !exceeds_small_cap {
+                let mut sym_primary_stmt = conn.prepare(
                     "SELECT file_path, symbol, kind, display_name, doc_summary
                      FROM scip_symbols
                      WHERE namespace = ?1
                        AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-                       AND kind NOT IN ('Reference', 'Local', 'Parameter')
+                       AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
                        AND symbol NOT LIKE 'local %'
                        AND symbol NOT LIKE '%/impl#[%]'
                        AND NOT (lower(display_name) = 'crate'
@@ -569,23 +546,46 @@ pub fn search_code_symbols_for_paths(
                      ORDER BY rowid ASC
                      LIMIT ?4",
                 )?;
-                run_like_code_query(
-                    &mut sym_defs_stmt,
-                    &mut rel_stmt,
+                run_like_candidates(
+                    &mut sym_primary_stmt,
                     &like_tokens,
                     &ctx,
-                    &mut seen,
-                    &mut hits,
+                    collect_cap.saturating_sub(collector.len()),
+                    &mut collector,
                 )?;
+
+                if collector.len() == pre_query_hits {
+                    let mut sym_defs_stmt = conn.prepare(
+                        "SELECT file_path, symbol, kind, display_name, doc_summary
+                         FROM scip_symbols
+                         WHERE namespace = ?1
+                           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+                           AND kind NOT IN ('Reference', 'Local', 'Parameter')
+                           AND symbol NOT LIKE 'local %'
+                           AND symbol NOT LIKE '%/impl#[%]'
+                           AND NOT (lower(display_name) = 'crate'
+                             AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
+                           AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
+                         ORDER BY rowid ASC
+                         LIMIT ?4",
+                    )?;
+                    run_like_candidates(
+                        &mut sym_defs_stmt,
+                        &like_tokens,
+                        &ctx,
+                        collect_cap.saturating_sub(collector.len()),
+                        &mut collector,
+                    )?;
+                }
             }
         }
     }
 
-    if !norm_active.is_empty() && hits.len() > 1 {
-        hits.sort_by_key(|h| active_path_boost_rank(&h.file_path, &norm_active));
-    }
-    hits.truncate(limit);
-    Ok(hits)
+    // Phase 4: polyglot kind-priority ranking + multi-target round-robin interleaving, then
+    // deferred 1-hop relationship lookup strictly for the winning `<= limit` hits (`DF-317-04`).
+    let winners =
+        rank_and_interleave_candidates(collector.into_candidates(), &norm_active, &spec, limit);
+    hydrate_ranked_hits(conn, namespace, effective_egress, winners)
 }
 
 /// Fast (`<= 15 ms` sub-budget) namespace- & egress-isolated SCIP symbol + 1-hop relationship lookup
@@ -1787,5 +1787,406 @@ mod tests {
             "expected polyglot multi-token prose recall: {poly_prose:?}"
         );
         assert_eq!(poly_prose[0].display_name, "resolve_acme_db_no_create");
+    }
+
+    #[test]
+    fn df317_04_file_scoped_kind_priority_explicit_constant_override_and_polyglot_ts() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:df317-04-kind";
+
+        // Seed Constants and Modules BEFORE Functions/Structs/Classes/Interfaces (adversarial rowid).
+        let seed = [
+            (
+                "crates/cortex-core/src/scip_query.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 scip_query/MAX_SCIP_QUERY_TOKENS.",
+                "Constant",
+                "MAX_SCIP_QUERY_TOKENS",
+            ),
+            (
+                "crates/cortex-core/src/scip_query.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 scip_query/TIMEOUT.",
+                "Constant",
+                "TIMEOUT",
+            ),
+            (
+                "crates/cortex-core/src/scip_query.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 scip_query/",
+                "Module",
+                "scip_query",
+            ),
+            (
+                "crates/cortex-core/src/scip_query.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 scip_query/CodeSearchQuerySpec#",
+                "Struct",
+                "CodeSearchQuerySpec",
+            ),
+            (
+                "crates/cortex-core/src/scip_query.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 scip_query/analyze_code_search_query().",
+                "Function",
+                "analyze_code_search_query",
+            ),
+            (
+                "crates/cortex-core/src/scip_query.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 scip_query/is_code_shaped_raw_word().",
+                "Function",
+                "is_code_shaped_raw_word",
+            ),
+            (
+                "services/payments/ledger.ts",
+                "scip-typescript npm payments 1.0.0 src/`ledger.ts`/LEDGER_MAX_RETRIES.",
+                "Constant",
+                "LEDGER_MAX_RETRIES",
+            ),
+            (
+                "services/payments/ledger.ts",
+                "scip-typescript npm payments 1.0.0 src/`ledger.ts`/",
+                "Module",
+                "ledger",
+            ),
+            (
+                "services/payments/ledger.ts",
+                "scip-typescript npm payments 1.0.0 src/`ledger.ts`/settleInvoice().",
+                "Function",
+                "settleInvoice",
+            ),
+            (
+                "services/payments/ledger.ts",
+                "scip-typescript npm payments 1.0.0 src/`ledger.ts`/LedgerService#",
+                "Class",
+                "LedgerService",
+            ),
+            (
+                "services/payments/ledger.ts",
+                "scip-typescript npm payments 1.0.0 src/`ledger.ts`/PaymentAdapter#",
+                "Interface",
+                "PaymentAdapter",
+            ),
+        ];
+        for (file_path, symbol, kind, display_name) in seed {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: file_path.to_string(),
+                    symbol: symbol.to_string(),
+                    kind: kind.to_string(),
+                    display_name: display_name.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert seed");
+        }
+
+        // 1. File-scoped query surfaces primary definitions ahead of early Constant/Module rows.
+        let file_hits = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "check crates/cortex-core/src/scip_query.rs",
+            3,
+        )
+        .expect("file query");
+        let file_names: Vec<&str> = file_hits.iter().map(|h| h.display_name.as_str()).collect();
+        assert_eq!(
+            file_names,
+            vec![
+                "analyze_code_search_query",
+                "is_code_shaped_raw_word",
+                "CodeSearchQuerySpec",
+            ],
+            "primary Rust defs must surface ahead of early Constants/Modules: {file_names:?}"
+        );
+
+        // 2. Explicit constant override preserves snake_case and ALL-CAPS constants at slot 0.
+        let const_hits = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "what is MAX_SCIP_QUERY_TOKENS in crates/cortex-core/src/scip_query.rs",
+            4,
+        )
+        .expect("explicit const query");
+        assert_eq!(
+            const_hits.len(),
+            1,
+            "expected only MAX_SCIP_QUERY_TOKENS: {const_hits:?}"
+        );
+        assert_eq!(const_hits[0].display_name, "MAX_SCIP_QUERY_TOKENS");
+
+        let caps_hits = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "what is TIMEOUT in crates/cortex-core/src/scip_query.rs",
+            3,
+        )
+        .expect("all-caps const query");
+        assert_eq!(
+            caps_hits[0].display_name, "TIMEOUT",
+            "case-sensitive ALL-CAPS constant must override kind tier: {caps_hits:?}"
+        );
+
+        // 3. Polyglot TypeScript file query surfaces Function/Class/Interface ahead of Constant/Module.
+        let ts_hits = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "inspect services/payments/ledger.ts",
+            3,
+        )
+        .expect("ts file query");
+        let ts_names: Vec<&str> = ts_hits.iter().map(|h| h.display_name.as_str()).collect();
+        assert_eq!(
+            ts_names,
+            vec!["settleInvoice", "LedgerService", "PaymentAdapter"],
+            "polyglot TS primary defs must surface ahead of Constant/Module: {ts_names:?}"
+        );
+    }
+
+    #[test]
+    fn df317_04_multi_topic_compound_recall_interleaves_idents_paths_and_prose() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:df317-04-compound";
+
+        let seed = [
+            (
+                "crates/cortex-core/src/bpe_budget.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 bpe_budget/DEFAULT_HOOK_TOKEN_BUDGET.",
+                "Constant",
+                "DEFAULT_HOOK_TOKEN_BUDGET",
+            ),
+            (
+                "crates/cortex-core/src/bpe_budget.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 bpe_budget/distill_stage2_body_bytes_detailed().",
+                "Function",
+                "distill_stage2_body_bytes_detailed",
+            ),
+            (
+                "crates/cortex-cli/src/xml_envelope.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 xml_envelope/render_cortex_context_xml_with_report().",
+                "Function",
+                "render_cortex_context_xml_with_report",
+            ),
+            (
+                "crates/cortex-cli/src/scip_runner/exec.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 scip_runner/exec/execute_macos_seatbelt_scip().",
+                "Function",
+                "execute_macos_seatbelt_scip",
+            ),
+            (
+                "crates/cortex-cli/src/harnesses/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 harnesses/HookEvent#PreInvocation.",
+                "EnumMember",
+                "PreInvocation",
+            ),
+            (
+                "crates/cortex-cli/src/harnesses/tests/stateless_and_stop.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 harnesses/tests/stateless_and_stop/preinvocation_dedup_edge_cases().",
+                "Function",
+                "preinvocation_dedup_edge_cases",
+            ),
+            (
+                "crates/cortex-core/src/retrieval.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 retrieval/execute_hybrid_recall_for_paths().",
+                "Function",
+                "execute_hybrid_recall_for_paths",
+            ),
+            (
+                "crates/cortex-cli/src/commands/hooks_stop.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 commands/hooks_stop/maybe_sync_transcript_turn().",
+                "Function",
+                "maybe_sync_transcript_turn",
+            ),
+            (
+                "crates/cortex-core/src/ugate/route.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 ugate/route/route_ugate_v2().",
+                "Function",
+                "route_ugate_v2",
+            ),
+        ];
+        for (file_path, symbol, kind, display_name) in seed {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: file_path.to_string(),
+                    symbol: symbol.to_string(),
+                    kind: kind.to_string(),
+                    display_name: display_name.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert compound seed");
+        }
+
+        // 1. Compound ident + secondary prose query recalls BOTH topics with 0 test leakage.
+        let prose_compound = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "how does PreInvocation work and how does macos seatbelt scip indexing work",
+            4,
+        )
+        .expect("compound prose");
+        let prose_names: Vec<&str> = prose_compound
+            .iter()
+            .map(|h| h.display_name.as_str())
+            .collect();
+        assert_eq!(
+            prose_names,
+            vec!["PreInvocation", "execute_macos_seatbelt_scip"],
+            "compound ident + prose must surface both topics: {prose_names:?}"
+        );
+
+        // 2. 3-target mixed (2 explicit files + 1 ident) surfaces all 3 targets in top-3.
+        let three_target = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "check crates/cortex-core/src/bpe_budget.rs, crates/cortex-cli/src/xml_envelope.rs, and execute_macos_seatbelt_scip",
+            3,
+        )
+        .expect("3-target compound");
+        let three_names: HashSet<&str> = three_target
+            .iter()
+            .map(|h| h.display_name.as_str())
+            .collect();
+        for expected in [
+            "distill_stage2_body_bytes_detailed",
+            "render_cortex_context_xml_with_report",
+            "execute_macos_seatbelt_scip",
+        ] {
+            assert!(
+                three_names.contains(expected),
+                "3-target top-3 missing `{expected}`: {three_target:?}"
+            );
+        }
+
+        // 3. 3-ident compound recalls all 3 idents via per-token FTS5 + round-robin.
+        let three_idents = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "compare execute_hybrid_recall_for_paths, maybe_sync_transcript_turn, and route_ugate_v2",
+            3,
+        )
+        .expect("3-ident compound");
+        let ident_names: HashSet<&str> = three_idents
+            .iter()
+            .map(|h| h.display_name.as_str())
+            .collect();
+        for expected in [
+            "execute_hybrid_recall_for_paths",
+            "maybe_sync_transcript_turn",
+            "route_ugate_v2",
+        ] {
+            assert!(
+                ident_names.contains(expected),
+                "3-ident top-3 missing `{expected}`: {three_idents:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn df317_04_qualified_double_colon_query_ranks_leaf_symbol_first_even_at_limit_1() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:df317-04-qualified";
+
+        let seed = [
+            (
+                "crates/cortex-cli/src/scip_runner/dirs.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 scip_runner/dirs/detect_scip_runner_root().",
+                "Function",
+                "detect_scip_runner_root",
+            ),
+            (
+                "crates/cortex-cli/src/scip_runner/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 scip_runner/",
+                "Module",
+                "scip_runner",
+            ),
+            (
+                "crates/cortex-cli/src/scip_runner/exec.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 scip_runner/exec/execute_macos_seatbelt_scip().",
+                "Function",
+                "execute_macos_seatbelt_scip",
+            ),
+            (
+                "crates/cortex-core/src/lib.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 init_cortex_core().",
+                "Function",
+                "init_cortex_core",
+            ),
+            (
+                "crates/cortex-core/src/retrieval.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 retrieval/execute_hybrid_recall_for_paths().",
+                "Function",
+                "execute_hybrid_recall_for_paths",
+            ),
+        ];
+        for (file_path, symbol, kind, display_name) in seed {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: file_path.to_string(),
+                    symbol: symbol.to_string(),
+                    kind: kind.to_string(),
+                    display_name: display_name.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert qualified seed");
+        }
+
+        let scip_leaf = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "scip_runner::exec::execute_macos_seatbelt_scip",
+            1,
+        )
+        .expect("qualified scip leaf");
+        assert_eq!(scip_leaf.len(), 1);
+        assert_eq!(
+            scip_leaf[0].display_name, "execute_macos_seatbelt_scip",
+            "qualified :: prefix must not hijack Rank #1: {scip_leaf:?}"
+        );
+
+        let core_leaf = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "cortex_core::execute_hybrid_recall_for_paths",
+            1,
+        )
+        .expect("qualified core leaf");
+        assert_eq!(core_leaf.len(), 1);
+        assert_eq!(
+            core_leaf[0].display_name, "execute_hybrid_recall_for_paths",
+            "qualified crate::leaf must keep leaf at Rank #1: {core_leaf:?}"
+        );
+
+        let both_leaves = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "compare scip_runner::exec::execute_macos_seatbelt_scip and cortex_core::execute_hybrid_recall_for_paths",
+            2,
+        )
+        .expect("qualified compound");
+        let both_names: HashSet<&str> = both_leaves
+            .iter()
+            .map(|h| h.display_name.as_str())
+            .collect();
+        assert!(both_names.contains("execute_macos_seatbelt_scip"));
+        assert!(both_names.contains("execute_hybrid_recall_for_paths"));
     }
 }

@@ -8,7 +8,8 @@
     "max_test_symbol_leak_rate": 0.0,
     "min_prompt_tail_recall": 0.70,
     "min_abstention_precision": 0.85,
-    "min_active_paths_recall": 0.85
+    "min_active_paths_recall": 0.85,
+    "min_compound_multi_topic_recall": 0.85
   },
   "symbols": [
     {
@@ -306,6 +307,126 @@
       "display_name": "resolve_cortex_db_path_no_create",
       "doc_summary": "Resolves workspace cortex.sqlite path without creating directories or database files.",
       "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/scip_query.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.17.0 scip_query/MAX_SCIP_QUERY_TOKENS.",
+      "kind": "Constant",
+      "display_name": "MAX_SCIP_QUERY_TOKENS",
+      "doc_summary": "Maximum specificity-ranked query tokens passed to SCIP FTS5.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/scip_query.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.17.0 scip_query/",
+      "kind": "Module",
+      "display_name": "scip_query",
+      "doc_summary": "SCIP search query analysis module.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/scip_query.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.17.0 scip_query/CodeSearchQuerySpec#",
+      "kind": "Struct",
+      "display_name": "CodeSearchQuerySpec",
+      "doc_summary": "Parsed language-agnostic SCIP search query specification.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/scip_query.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.17.0 scip_query/analyze_code_search_query().",
+      "kind": "Function",
+      "display_name": "analyze_code_search_query",
+      "doc_summary": "Analyzes a raw query and active paths into a SCIP search specification.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/scip_query.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.17.0 scip_query/is_code_shaped_raw_word().",
+      "kind": "Function",
+      "display_name": "is_code_shaped_raw_word",
+      "doc_summary": "Classifies whether a word exhibits code identifier or path syntax.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/bpe_budget.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.17.0 bpe_budget/DEFAULT_HOOK_TOKEN_BUDGET.",
+      "kind": "Constant",
+      "display_name": "DEFAULT_HOOK_TOKEN_BUDGET",
+      "doc_summary": "Default hook envelope token cap.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/bpe_budget.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.17.0 bpe_budget/distill_stage2_body_bytes_detailed().",
+      "kind": "Function",
+      "display_name": "distill_stage2_body_bytes_detailed",
+      "doc_summary": "Distills active decision body text cleanly within stage-2 byte caps.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/commands/hooks_stop.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.17.0 commands/hooks_stop/ALLOWED_ANTIGRAVITY_SURFACES.",
+      "kind": "Constant",
+      "display_name": "ALLOWED_ANTIGRAVITY_SURFACES",
+      "doc_summary": "Allowed Antigravity hook surface identifiers.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/commands/hooks_stop.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.17.0 commands/hooks_stop/",
+      "kind": "Module",
+      "display_name": "hooks_stop",
+      "doc_summary": "Stop hook lifecycle module.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/commands/hooks_stop.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.17.0 commands/hooks_stop/maybe_sync_transcript_turn().",
+      "kind": "Function",
+      "display_name": "maybe_sync_transcript_turn",
+      "doc_summary": "Incrementally syncs completed transcript turns at stop boundary.",
+      "is_test": false
+    },
+    {
+      "file_path": "services/payments/ledger.ts",
+      "symbol": "scip-typescript npm payments 1.0.0 src/`ledger.ts`/LEDGER_MAX_RETRIES.",
+      "kind": "Constant",
+      "display_name": "LEDGER_MAX_RETRIES",
+      "doc_summary": "Maximum retry attempts for ledger settlement.",
+      "is_test": false
+    },
+    {
+      "file_path": "services/payments/ledger.ts",
+      "symbol": "scip-typescript npm payments 1.0.0 src/`ledger.ts`/",
+      "kind": "Module",
+      "display_name": "ledger",
+      "doc_summary": "Payments ledger module.",
+      "is_test": false
+    },
+    {
+      "file_path": "services/payments/ledger.ts",
+      "symbol": "scip-typescript npm payments 1.0.0 src/`ledger.ts`/settleInvoice().",
+      "kind": "Function",
+      "display_name": "settleInvoice",
+      "doc_summary": "Settles an invoice entry in the payments ledger.",
+      "is_test": false
+    },
+    {
+      "file_path": "services/payments/ledger.ts",
+      "symbol": "scip-typescript npm payments 1.0.0 src/`ledger.ts`/LedgerService#",
+      "kind": "Class",
+      "display_name": "LedgerService",
+      "doc_summary": "Coordinates ledger postings and settlement persistence.",
+      "is_test": false
+    },
+    {
+      "file_path": "services/payments/ledger.ts",
+      "symbol": "scip-typescript npm payments 1.0.0 src/`ledger.ts`/PaymentAdapter#",
+      "kind": "Interface",
+      "display_name": "PaymentAdapter",
+      "doc_summary": "Adapter interface for external payment settlement rails.",
+      "is_test": false
     }
   ],
   "queries": [
@@ -597,6 +718,60 @@
       "active_paths": [],
       "expected_display_names": ["resolve_cortex_db_path_no_create"],
       "forbidden_display_names": ["TRACKED_LOCKFILES", "ProjectMarkerKind"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF317-04-KIND-FILE-01",
+      "bucket": "file_scoped_kind_priority",
+      "query": "check crates/cortex-core/src/scip_query.rs",
+      "active_paths": [],
+      "expected_display_names": ["analyze_code_search_query", "is_code_shaped_raw_word", "CodeSearchQuerySpec"],
+      "forbidden_display_names": ["TRACKED_LOCKFILES", "crate"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF317-04-KIND-EXPLICIT-CONST-01",
+      "bucket": "code_identifier",
+      "query": "what is MAX_SCIP_QUERY_TOKENS in crates/cortex-core/src/scip_query.rs",
+      "active_paths": [],
+      "expected_display_names": ["MAX_SCIP_QUERY_TOKENS"],
+      "forbidden_display_names": ["TRACKED_LOCKFILES", "crate"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF317-04-KIND-POLYGLOT-01",
+      "bucket": "file_scoped_kind_priority",
+      "query": "inspect services/payments/ledger.ts",
+      "active_paths": [],
+      "expected_display_names": ["settleInvoice", "LedgerService", "PaymentAdapter"],
+      "forbidden_display_names": ["verifyStripeWebhookSignature", "crate"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF317-04-COMPOUND-PROSE-01",
+      "bucket": "compound_multi_topic",
+      "query": "how does PreInvocation work and how does macos seatbelt scip indexing work",
+      "active_paths": [],
+      "expected_display_names": ["PreInvocation", "execute_macos_seatbelt_scip"],
+      "forbidden_display_names": ["preinvocation_dedup_edge_cases_and_truncation", "TRACKED_LOCKFILES", "crate"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF317-04-COMPOUND-3TARGET-01",
+      "bucket": "compound_multi_topic",
+      "query": "check crates/cortex-core/src/bpe_budget.rs, crates/cortex-cli/src/xml_envelope.rs, and execute_macos_seatbelt_scip",
+      "active_paths": [],
+      "expected_display_names": ["distill_stage2_body_bytes_detailed", "render_cortex_context_xml_with_report", "execute_macos_seatbelt_scip"],
+      "forbidden_display_names": ["TRACKED_LOCKFILES", "crate"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF317-04-COMPOUND-3IDENT-01",
+      "bucket": "compound_multi_topic",
+      "query": "compare execute_hybrid_recall_for_paths, maybe_sync_transcript_turn, and route_ugate_v2",
+      "active_paths": [],
+      "expected_display_names": ["execute_hybrid_recall_for_paths", "maybe_sync_transcript_turn", "route_ugate_v2"],
+      "forbidden_display_names": ["ALLOWED_ANTIGRAVITY_SURFACES", "hooks_stop", "crate"],
       "expect_empty": false
     }
   ]

@@ -6,6 +6,7 @@
 pub mod code_migrations;
 pub mod code_search;
 pub(crate) mod code_search_paths;
+pub(crate) mod code_search_rank;
 pub(crate) mod code_search_store;
 pub mod edges_ops;
 pub mod events_store;

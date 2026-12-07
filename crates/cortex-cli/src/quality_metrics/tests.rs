@@ -1,5 +1,5 @@
 //! Unit tests for Layer 5 local quality telemetry (`DF-314-08`, `DF-314-09`, `DF-314-27`,
-//! `DF-314-32`, `DF-314-43`).
+//! `DF-314-32`, `DF-314-43`, `DF-317-04`).
 
 #![forbid(unsafe_code)]
 
@@ -38,7 +38,12 @@ fn wave2_local_metrics_append_summarize_alerts_and_reject_symlinks() {
     let now = current_unix_secs();
 
     for i in 0..10u64 {
-        let mut ev = sample_event(now - i, "pre_invocation", "antigravity", if i < 6 { 0.4 } else { 18.0 });
+        let mut ev = sample_event(
+            now - i,
+            "pre_invocation",
+            "antigravity",
+            if i < 6 { 0.4 } else { 18.0 },
+        );
         ev.fastpath_skipped = i < 6;
         ev.active_count = if i >= 8 { 2 } else { 0 };
         ev.scip_count = if i == 9 { 3 } else { 0 };
@@ -61,9 +66,17 @@ fn wave2_local_metrics_append_summarize_alerts_and_reject_symlinks() {
         Some(&1)
     );
     assert!(
-        rep.alerts.iter().any(|a| a.contains("0 MCP tool calls")),
-        "expected 0-MCP alert when >=10 PreInvocation calls have 0 MCP calls: {:?}",
+        !rep.alerts.iter().any(|alert| alert.contains("0 MCP")),
+        "0-MCP must not fire as an ALERT in routine sessions: {:?}",
         rep.alerts
+    );
+    assert!(
+        !rep.advisories
+            .iter()
+            .any(|advisory| advisory.contains("0 MCP")),
+        "4 non-skipped calls (< {}) must not emit 0-MCP advisory: {:?}",
+        ZERO_MCP_ADVISORY_MIN_RECALLS,
+        rep.advisories
     );
 
     // Symlink tamper must fail closed.
@@ -85,7 +98,10 @@ fn p02_inspect_recall_xml_metrics_reads_active_decisions_and_detects_truncation(
         </cortex_context_0123456789abcdef0123456789abcdef>";
     let (active, revoked, scip, truncated, tokens) = inspect_recall_xml_metrics(clean);
     assert_eq!((active, revoked, scip), (1, 1, 1));
-    assert!(!truncated, "revoked/symbol ellipsis must NOT mark active_decisions truncated");
+    assert!(
+        !truncated,
+        "revoked/symbol ellipsis must NOT mark active_decisions truncated"
+    );
     assert!(tokens > 0);
 
     let trunc_attr = clean.replace(
@@ -176,7 +192,9 @@ fn step6_telemetry_splits_fastpath_vs_recall_latency_non_skipped_ipc_rate_and_mc
     // IPC error rate MUST be 1/12 = 8.33% (non-skipped), NOT 1/102 < 1%!
     assert!((rep.pre_invocation_ipc_error_rate - (1.0 / 12.0)).abs() < 1e-6);
     assert!(
-        rep.alerts.iter().any(|a| a.contains("8.3% of 12 non-skipped")),
+        rep.alerts
+            .iter()
+            .any(|a| a.contains("8.3% of 12 non-skipped")),
         "8.3% non-skipped IPC error rate must alert despite fast-path skips: {:?}",
         rep.alerts
     );
@@ -201,7 +219,10 @@ fn step6_telemetry_splits_fastpath_vs_recall_latency_non_skipped_ipc_rate_and_mc
     let null_err_reply =
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": null, "result": {}});
     assert!(
-        null_err_reply.get("error").filter(|e| !e.is_null()).is_none(),
+        null_err_reply
+            .get("error")
+            .filter(|e| !e.is_null())
+            .is_none(),
         "JSON-RPC explicit `error: null` must not classify as an MCP error"
     );
     assert_eq!(rep.mcp_errors, 1);
@@ -248,7 +269,10 @@ fn p02_summary_distinguishes_dedup_ood_ipc_errors_and_tracks_stop_events() {
 
     let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
     assert_eq!(rep.pre_invocation_calls, 5);
-    assert_eq!(rep.pre_invocation_abstentions, 1, "only true OOD counts as abstention");
+    assert_eq!(
+        rep.pre_invocation_abstentions, 1,
+        "only true OOD counts as abstention"
+    );
     assert_eq!(rep.pre_invocation_dedup_suppressed, 1);
     assert_eq!(rep.pre_invocation_ipc_errors, 1);
     assert!((rep.active_truncation_rate - 0.5).abs() < 1e-6);
@@ -283,7 +307,8 @@ fn df314_09_recall_p95_alert_threshold_400ms_control_and_trigger() {
         ev.outcome_kind = Some("emitted".to_string());
         append_quality_metric_to_path(&control_path, &ev).unwrap();
     }
-    let ctrl_rep = summarize_metrics_file_nofollow(&control_path, 7, now + 1).expect("summarize ctrl");
+    let ctrl_rep =
+        summarize_metrics_file_nofollow(&control_path, 7, now + 1).expect("summarize ctrl");
     assert!((ctrl_rep.pre_invocation_recall_latency_ms_p95 - 250.0).abs() < 1e-6);
     assert!(
         !ctrl_rep
@@ -302,7 +327,8 @@ fn df314_09_recall_p95_alert_threshold_400ms_control_and_trigger() {
         ev.outcome_kind = Some("emitted".to_string());
         append_quality_metric_to_path(&trigger_path, &ev).unwrap();
     }
-    let trig_rep = summarize_metrics_file_nofollow(&trigger_path, 7, now + 1).expect("summarize trig");
+    let trig_rep =
+        summarize_metrics_file_nofollow(&trigger_path, 7, now + 1).expect("summarize trig");
     assert!((trig_rep.pre_invocation_recall_latency_ms_p95 - 420.0).abs() < 1e-6);
     assert!(
         trig_rep
@@ -366,18 +392,24 @@ fn df314_08_debug_build_default_cortex_home_guard_and_canonicalization() {
 
     // Decision matrix:
     // Debug build, default home, no opt-in -> SKIP even if initialized.
-    assert!(!should_record_local_metrics(true, false, false, false, true));
+    assert!(!should_record_local_metrics(
+        true, false, false, false, true
+    ));
     // Debug build, default home, explicit CORTEX_LOCAL_METRICS=1 -> ALLOW.
     assert!(should_record_local_metrics(true, false, true, false, false));
     // Debug build, isolated non-default CORTEX_HOME, initialized -> ALLOW.
     assert!(should_record_local_metrics(true, false, false, true, true));
     // Debug build, isolated non-default CORTEX_HOME, uninitialized, no opt-in -> SKIP (0 files created).
-    assert!(!should_record_local_metrics(true, false, false, true, false));
+    assert!(!should_record_local_metrics(
+        true, false, false, true, false
+    ));
     // CORTEX_DISABLE_LOCAL_METRICS=1 always wins over opt-in and non-default home.
     assert!(!should_record_local_metrics(false, true, true, true, true));
     assert!(!should_record_local_metrics(true, true, true, true, true));
     // Release build, default home, initialized -> ALLOW.
-    assert!(should_record_local_metrics(false, false, false, false, true));
+    assert!(should_record_local_metrics(
+        false, false, false, false, true
+    ));
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -416,8 +448,13 @@ fn df314_32_prev_metrics_combined_aggregation_freshness_budget_and_symlink_rejec
     let fresh_prev = prev_metrics_path(&fresh_path);
     let prev_line = format!(
         "{}\n",
-        serde_json::to_string(&sample_event(now - 120, "pre_tool_use", "prev-harness", 1.0))
-            .unwrap()
+        serde_json::to_string(&sample_event(
+            now - 120,
+            "pre_tool_use",
+            "prev-harness",
+            1.0
+        ))
+        .unwrap()
     );
     {
         let mut f = fs::File::create(&fresh_prev).unwrap();
@@ -485,10 +522,28 @@ fn df314_27_and_43_stop_continue_transcript_sync_outcomes_and_legacy_compat() {
         ("synced", Some(3usize), true, 1usize, "stop_violation"),
         ("synced", Some(2usize), false, 0usize, "stop_clean"),
         ("skipped_stop_active", None, false, 0usize, "stop_clean"),
-        ("skipped_missing_workspace", None, false, 0usize, "stop_clean"),
+        (
+            "skipped_missing_workspace",
+            None,
+            false,
+            0usize,
+            "stop_clean",
+        ),
         ("skipped_missing_path", None, true, 1usize, "stop_violation"),
-        ("skipped_unverified_session", None, false, 0usize, "stop_clean"),
-        ("skipped_daemon_offline", None, true, 2usize, "stop_violation"),
+        (
+            "skipped_unverified_session",
+            None,
+            false,
+            0usize,
+            "stop_clean",
+        ),
+        (
+            "skipped_daemon_offline",
+            None,
+            true,
+            2usize,
+            "stop_violation",
+        ),
         ("error_or_timeout", None, false, 0usize, "stop_clean"),
     ];
     for (sync_out, accepted, cont, viols, kind) in cases {
@@ -518,7 +573,8 @@ fn df314_27_and_43_stop_continue_transcript_sync_outcomes_and_legacy_compat() {
         Some(&1)
     );
     assert_eq!(
-        rep.stop_transcript_sync_outcomes.get("skipped_missing_path"),
+        rep.stop_transcript_sync_outcomes
+            .get("skipped_missing_path"),
         Some(&1)
     );
     assert_eq!(
@@ -534,6 +590,177 @@ fn df314_27_and_43_stop_continue_transcript_sync_outcomes_and_legacy_compat() {
     assert_eq!(
         rep.stop_transcript_sync_outcomes.get("error_or_timeout"),
         Some(&1)
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn df317_04_zero_mcp_thresholded_advisory_and_legacy_json_compat() {
+    assert_eq!(ZERO_MCP_ADVISORY_MIN_RECALLS, 20);
+
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-df31704-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let session_path = base.join("session.jsonl");
+    let error_path = base.join("errors.jsonl");
+    let now = current_unix_secs();
+
+    // 1. `< 20` non-skipped clean `two_way_door` session (even with 25 fast-path skips pushing
+    //    total `pre_invocation_calls` to 44): 0 alerts and 0 advisories.
+    for skip_idx in 0..25u64 {
+        let mut skip_event = sample_event(now - skip_idx, "pre_invocation", "antigravity", 0.4);
+        skip_event.fastpath_skipped = true;
+        skip_event.outcome_kind = Some("fastpath_skipped".to_string());
+        append_quality_metric_to_path(&session_path, &skip_event).expect("append fastpath skip");
+    }
+    for recall_idx in 0..(ZERO_MCP_ADVISORY_MIN_RECALLS - 1) {
+        let mut recall_event = sample_event(
+            now - (recall_idx as u64),
+            "pre_invocation",
+            "antigravity",
+            24.0,
+        );
+        recall_event.active_count = 1;
+        recall_event.tokens_est = 260;
+        recall_event.outcome_kind = Some("emitted".to_string());
+        append_quality_metric_to_path(&session_path, &recall_event).expect("append clean recall");
+    }
+
+    let below_threshold =
+        summarize_metrics_file_nofollow(&session_path, 7, now + 1).expect("summarize below");
+    assert_eq!(below_threshold.pre_invocation_calls, 44);
+    assert_eq!(below_threshold.pre_invocation_fastpath_skips, 25);
+    assert!(
+        below_threshold.alerts.is_empty(),
+        "clean <20 non-skipped session must have 0 alerts: {:?}",
+        below_threshold.alerts
+    );
+    assert!(
+        below_threshold.advisories.is_empty(),
+        "clean <20 non-skipped session must have 0 advisories: {:?}",
+        below_threshold.advisories
+    );
+
+    // 2. `>= 20` non-skipped with `0` MCP: 0 alerts, 1 non-alarmist advisory mentioning
+    //    `non-skipped` and `two_way_door`.
+    let mut twentieth_recall = sample_event(now, "pre_invocation", "antigravity", 26.0);
+    twentieth_recall.active_count = 1;
+    twentieth_recall.tokens_est = 280;
+    twentieth_recall.outcome_kind = Some("emitted".to_string());
+    append_quality_metric_to_path(&session_path, &twentieth_recall).expect("append 20th recall");
+
+    let at_threshold =
+        summarize_metrics_file_nofollow(&session_path, 7, now + 1).expect("summarize threshold");
+    assert!(
+        at_threshold.alerts.is_empty(),
+        "0 MCP calls at >=20 non-skipped must NOT fire alerts: {:?}",
+        at_threshold.alerts
+    );
+    assert_eq!(at_threshold.advisories.len(), 1);
+    let advisory_text = &at_threshold.advisories[0];
+    assert!(
+        advisory_text.contains("20 non-skipped")
+            && advisory_text.contains("two_way_door")
+            && advisory_text.contains("cortex doctor"),
+        "unexpected advisory message: {advisory_text}"
+    );
+
+    // 3. `>= 20` non-skipped with `>= 1` MCP call: 0 alerts and 0 advisories.
+    let mut mcp_call = sample_event(now, "mcp_tool", "mcp-stdio", 35.0);
+    mcp_call.mcp_tool_name = Some("recall_context".to_string());
+    append_quality_metric_to_path(&session_path, &mcp_call).expect("append mcp call");
+
+    let with_mcp =
+        summarize_metrics_file_nofollow(&session_path, 7, now + 1).expect("summarize with mcp");
+    assert_eq!(with_mcp.mcp_calls, 1);
+    assert!(with_mcp.alerts.is_empty());
+    assert!(
+        with_mcp.advisories.is_empty(),
+        "recording >=1 MCP call must clear 0-MCP advisory: {:?}",
+        with_mcp.advisories
+    );
+
+    // 4. Real IPC and MCP failures MUST still fire in `alerts` (not downgraded to `advisories`).
+    for recall_idx in 0..18u64 {
+        let mut ok_recall = sample_event(now - recall_idx, "pre_invocation", "antigravity", 20.0);
+        ok_recall.active_count = 1;
+        ok_recall.tokens_est = 200;
+        ok_recall.outcome_kind = Some("emitted".to_string());
+        append_quality_metric_to_path(&error_path, &ok_recall).expect("append ok recall");
+    }
+    for err_idx in 0..2u64 {
+        let mut ipc_err = sample_event(now - err_idx, "pre_invocation", "antigravity", 25.0);
+        ipc_err.outcome_kind = Some("ipc_error_or_timeout".to_string());
+        append_quality_metric_to_path(&error_path, &ipc_err).expect("append ipc err");
+    }
+    let ipc_err_report =
+        summarize_metrics_file_nofollow(&error_path, 7, now + 1).expect("summarize ipc err");
+    assert!(
+        ipc_err_report
+            .alerts
+            .iter()
+            .any(|alert| alert.contains("Elevated PreInvocation IPC error/timeout rate")),
+        "real IPC error must still fire in alerts: {:?}",
+        ipc_err_report.alerts
+    );
+    assert!(
+        !ipc_err_report
+            .alerts
+            .iter()
+            .any(|alert| alert.contains("0 MCP")),
+        "0-MCP must remain out of alerts even when other alerts fire: {:?}",
+        ipc_err_report.alerts
+    );
+    assert_eq!(ipc_err_report.advisories.len(), 1);
+
+    for mcp_idx in 0..5u64 {
+        let mut mcp_event = sample_event(now - mcp_idx, "mcp_tool", "mcp-stdio", 30.0);
+        mcp_event.mcp_tool_name = Some("recall_context".to_string());
+        if mcp_idx == 0 {
+            mcp_event.denied_rule_id = Some("ERR_DAEMON_OFFLINE".to_string());
+        }
+        append_quality_metric_to_path(&error_path, &mcp_event).expect("append mcp event");
+    }
+    let mcp_err_report =
+        summarize_metrics_file_nofollow(&error_path, 7, now + 1).expect("summarize mcp err");
+    assert!(
+        mcp_err_report
+            .alerts
+            .iter()
+            .any(|alert| alert.contains("Elevated MCP tool error rate")),
+        "real MCP error rate must still fire in alerts: {:?}",
+        mcp_err_report.alerts
+    );
+    assert!(mcp_err_report.advisories.is_empty());
+
+    // 5. JSON schema compatibility: new `--json` always emits `"advisories": [...]`, and legacy
+    //    JSON lacking `"advisories"` deserializes cleanly to `advisories: []`.
+    let serialized_empty = serde_json::to_value(&with_mcp).expect("serialize empty advisories");
+    assert_eq!(
+        serialized_empty.get("advisories"),
+        Some(&serde_json::json!([])),
+        "new JSON output must always include `advisories` array"
+    );
+    let mut legacy_json = serde_json::to_value(&at_threshold).expect("serialize threshold report");
+    assert!(
+        legacy_json
+            .as_object_mut()
+            .expect("report object")
+            .remove("advisories")
+            .is_some(),
+        "serialized report must include `advisories`"
+    );
+    let legacy_raw = serde_json::to_string(&legacy_json).expect("encode legacy json");
+    let decoded_legacy: QualityStatsReport =
+        serde_json::from_str(&legacy_raw).expect("deserialize legacy QualityStatsReport");
+    assert!(
+        decoded_legacy.advisories.is_empty(),
+        "legacy JSON without `advisories` must default to empty vec"
+    );
+    assert_eq!(
+        decoded_legacy.pre_invocation_calls,
+        at_threshold.pre_invocation_calls
     );
 
     let _ = fs::remove_dir_all(&base);

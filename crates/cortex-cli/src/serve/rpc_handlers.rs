@@ -165,7 +165,12 @@ impl CortexCoreBackend {
                 .saturating_sub(cortex_core::HEX_NONCE_PAIR_TOKENS);
             let has_tail = !code_symbols.is_empty() || !review_reminders.is_empty();
             let active_budget_tokens = if has_tail {
-                (effective_body_tokens * 85) / 100
+                let active_pct = crate::xml_envelope::effective_active_budget_pct(
+                    params.token_budget,
+                    Some(params.query.as_str()),
+                    &code_symbols,
+                );
+                (effective_body_tokens * active_pct) / 100
             } else {
                 effective_body_tokens
             };

@@ -173,4 +173,60 @@ mod tests {
         assert!(xml.contains("&lt;ffi&gt;"));
         assert!(xml.contains("name=\"execute_hybrid_recall\""));
     }
+
+    #[test]
+    fn df317_04_to_xml_envelope_preserves_multi_target_and_kind_priority_order() {
+        let resp = RecallResponse {
+            namespace: "ws:xml-multi".to_string(),
+            effective_egress_mode: "cloud_llm".to_string(),
+            snapshot_epoch: 2,
+            cache_hit: false,
+            chatter_abstained: false,
+            total_latency_micros: 35,
+            code_db_latency_micros: 8,
+            active_hits: Vec::new(),
+            revoked_decisions: Vec::new(),
+            code_symbols: vec![
+                CodeContextSymbolHit {
+                    file_path: "crates/cortex-core/src/bpe_budget.rs".to_string(),
+                    symbol: "bpe_budget/distill_stage2_body_bytes_detailed().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "distill_stage2_body_bytes_detailed".to_string(),
+                    doc_summary: None,
+                    outgoing_relations: Vec::new(),
+                },
+                CodeContextSymbolHit {
+                    file_path: "crates/cortex-cli/src/xml_envelope/render.rs".to_string(),
+                    symbol: "xml_envelope/render_cortex_context_xml_with_report().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "render_cortex_context_xml_with_report".to_string(),
+                    doc_summary: None,
+                    outgoing_relations: Vec::new(),
+                },
+                CodeContextSymbolHit {
+                    file_path: "crates/cortex-cli/src/scip_runner/exec.rs".to_string(),
+                    symbol: "scip_runner/exec/execute_macos_seatbelt_scip().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "execute_macos_seatbelt_scip".to_string(),
+                    doc_summary: None,
+                    outgoing_relations: Vec::new(),
+                },
+            ],
+        };
+
+        let xml = resp.to_xml_envelope("fedcba9876543210fedcba9876543210");
+        let idx_bpe = xml
+            .find("name=\"distill_stage2_body_bytes_detailed\"")
+            .expect("target 1 present");
+        let idx_xml = xml
+            .find("name=\"render_cortex_context_xml_with_report\"")
+            .expect("target 2 present");
+        let idx_scip = xml
+            .find("name=\"execute_macos_seatbelt_scip\"")
+            .expect("target 3 present");
+        assert!(
+            idx_bpe < idx_xml && idx_xml < idx_scip,
+            "core RecallResponse::to_xml_envelope must preserve multi-target priority order: {xml}"
+        );
+    }
 }

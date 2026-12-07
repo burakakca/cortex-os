@@ -6,6 +6,7 @@
 mod analyze;
 mod classify;
 mod coherence;
+mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +21,7 @@ pub(crate) use classify::{
 };
 #[cfg(test)]
 pub(crate) use coherence::count_distinct_matched_query_tokens_with_ubiquitous;
+pub use targets::count_matched_explicit_scip_targets;
 
 /// Maximum number of specificity-ranked query tokens passed to SCIP FTS5 (`Wave 1 / DF-B`).
 pub(crate) const MAX_SCIP_QUERY_TOKENS: usize = 16;
@@ -37,7 +39,7 @@ pub(crate) struct CodeSearchQuerySpec {
     pub(crate) is_multiword_non_code_prose: bool,
     pub(crate) is_mixed_long_prompt: bool,
     pub(crate) allow_test_symbols: bool,
-    pub(super) ws_word_count: usize,
+    pub(crate) ws_word_count: usize,
     pub(super) raw_trimmed: String,
     pub(super) code_shaped_cores: Vec<String>,
     pub(super) prose_coherence_tokens: Vec<String>,

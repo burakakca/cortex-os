@@ -14,7 +14,9 @@ mod summarize;
 #[cfg(test)]
 mod tests;
 
-pub use summarize::{summarize_metrics_file_nofollow, RECALL_P95_ALERT_THRESHOLD_MS};
+pub use summarize::{
+    RECALL_P95_ALERT_THRESHOLD_MS, ZERO_MCP_ADVISORY_MIN_RECALLS, summarize_metrics_file_nofollow,
+};
 
 use crate::commands::common::{
     resolve_canonical_preserving_tail, resolve_cortex_home_dir, resolve_home_dir_opt,
@@ -145,6 +147,8 @@ pub struct QualityStatsReport {
     pub mcp_tools_breakdown: BTreeMap<String, usize>,
     pub by_harness: BTreeMap<String, usize>,
     pub alerts: Vec<String>,
+    #[serde(default)]
+    pub advisories: Vec<String>,
 }
 
 /// Shared sibling path for the rotated ring-buffer file (`metrics.jsonl` -> `metrics.jsonl.prev`).
@@ -340,7 +344,10 @@ fn ensure_private_parent_dir(path: &Path, euid: u32) -> io::Result<()> {
             "metrics parent dir failed non-symlink/UID check",
         )),
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            DirBuilder::new().mode(0o700).recursive(true).create(parent)?;
+            DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(parent)?;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             Ok(())
         }
@@ -368,8 +375,8 @@ pub fn append_quality_metric_to_path(path: &Path, event: &QualityMetricEvent) ->
         }
     }
 
-    let mut line = serde_json::to_string(event)
-        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    let mut line =
+        serde_json::to_string(event).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
     line.push('\n');
 
     let mut file = OpenOptions::new()
@@ -494,7 +501,9 @@ mod df31441_fallback_tests {
             None,
             custom,
         ));
-        assert!(!is_explicit_non_default_cortex_home_with(None, None, custom));
+        assert!(!is_explicit_non_default_cortex_home_with(
+            None, None, custom
+        ));
         assert!(!is_explicit_non_default_cortex_home_with(
             Some(OsStr::new("")),
             None,

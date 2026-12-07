@@ -3,9 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{
-    prev_metrics_path, QualityMetricEvent, QualityStatsReport, MAX_READ_METRICS_LINES,
-};
+use super::{MAX_READ_METRICS_LINES, QualityMetricEvent, QualityStatsReport, prev_metrics_path};
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -16,6 +14,10 @@ use std::path::Path;
 /// Calibrated PreInvocation recall p95 latency alert threshold (`DF-314-09`).
 /// Accounts for cold/idle local neural E5 CPU inference without masking real regressions.
 pub const RECALL_P95_ALERT_THRESHOLD_MS: f64 = 400.0;
+
+/// Minimum non-skipped PreInvocation recalls before emitting a non-alarmist `0 MCP tool calls`
+/// advisory (`DF-317-04`). Measured on `non_skipped`, excluding fast-path continuation skips.
+pub const ZERO_MCP_ADVISORY_MIN_RECALLS: usize = 20;
 
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
@@ -247,11 +249,7 @@ pub fn summarize_metrics_file_nofollow(
                 if ev.denied_rule_id.is_some() {
                     mcp_errors += 1;
                 }
-                let name = ev
-                    .mcp_tool_name
-                    .as_deref()
-                    .unwrap_or("unknown")
-                    .to_string();
+                let name = ev.mcp_tool_name.as_deref().unwrap_or("unknown").to_string();
                 *mcp_tools_breakdown.entry(name).or_insert(0) += 1;
             }
             _ => {}
@@ -313,11 +311,6 @@ pub fn summarize_metrics_file_nofollow(
     let mcp_p95 = percentile_sorted(&mcp_latencies, 0.95);
 
     let mut alerts = Vec::new();
-    if pre_inv_calls >= 10 && mcp_calls == 0 {
-        alerts.push(
-            "0 MCP tool calls recorded while PreInvocation hooks are active (check IDE MCP connection / `cortex bootstrap --pin-bin`)".to_string(),
-        );
-    }
     if non_skipped >= 5 && pre_invocation_ipc_error_rate > 0.05 {
         alerts.push(format!(
             "Elevated PreInvocation IPC error/timeout rate ({:.1}% of {} non-skipped calls): check daemon health / BUILD_HASH_MISMATCH",
@@ -353,6 +346,15 @@ pub fn summarize_metrics_file_nofollow(
             "Elevated MCP tool error rate ({:.1}% of {} calls)",
             mcp_error_rate * 100.0,
             mcp_calls
+        ));
+    }
+
+    let mut advisories = Vec::new();
+    if non_skipped >= ZERO_MCP_ADVISORY_MIN_RECALLS && mcp_calls == 0 {
+        advisories.push(format!(
+            "0 MCP tool calls recorded across {non_skipped} non-skipped PreInvocation recalls \
+             (normal for routine two_way_door hook-only sessions; if MCP tools are expected, \
+             check IDE MCP connection or run `cortex doctor` / `cortex bootstrap --pin-bin`)"
         ));
     }
 
@@ -403,5 +405,6 @@ pub fn summarize_metrics_file_nofollow(
         mcp_tools_breakdown,
         by_harness,
         alerts,
+        advisories,
     })
 }

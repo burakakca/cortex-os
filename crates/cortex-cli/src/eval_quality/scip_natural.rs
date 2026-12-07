@@ -33,9 +33,15 @@ struct ScipNaturalThresholds {
     min_abstention_precision: f64,
     #[serde(default = "default_min_active_paths_recall")]
     min_active_paths_recall: f64,
+    #[serde(default = "default_min_compound_multi_topic_recall")]
+    min_compound_multi_topic_recall: f64,
 }
 
 fn default_min_active_paths_recall() -> f64 {
+    0.85
+}
+
+fn default_min_compound_multi_topic_recall() -> f64 {
     0.85
 }
 
@@ -73,6 +79,8 @@ pub struct ScipNaturalBenchmarkSummary {
     pub prompt_tail_recall: f64,
     pub abstention_precision: f64,
     pub active_paths_recall: f64,
+    #[serde(default)]
+    pub compound_multi_topic_recall: f64,
     pub meta_prompt_scip_abstention: f64,
     pub enum_member_kind_accuracy: f64,
     pub reference_noise_hits: usize,
@@ -335,6 +343,8 @@ pub fn run_scip_natural_prompt_eval(
     let mut tail_recalled = 0usize;
     let mut active_paths_total = 0usize;
     let mut active_paths_recalled = 0usize;
+    let mut compound_total = 0usize;
+    let mut compound_recalled = 0usize;
     let mut abstain_total = 0usize;
     let mut abstain_ok = 0usize;
     let mut meta_ood_total = 0usize;
@@ -435,6 +445,30 @@ pub fn run_scip_natural_prompt_eval(
                     active_paths_recalled += 1;
                 }
             }
+            if q.bucket == "compound_multi_topic" {
+                compound_total += 1;
+                let top_k = 3usize.max(exp_set.len());
+                let top_names: HashSet<&str> = hits
+                    .iter()
+                    .take(top_k)
+                    .map(|hit| hit.display_name.as_str())
+                    .collect();
+                let mut missing: Vec<&str> = exp_set
+                    .iter()
+                    .copied()
+                    .filter(|name| !top_names.contains(name))
+                    .collect();
+                missing.sort_unstable();
+                if !exp_set.is_empty() && missing.is_empty() {
+                    compound_recalled += 1;
+                } else {
+                    diagnostics.push(format!(
+                        "{}: compound_multi_topic missing {missing:?} from top-{top_k} (expected_unique={}, all={hit_names:?})",
+                        q.id,
+                        exp_set.len()
+                    ));
+                }
+            }
         }
     }
 
@@ -457,6 +491,11 @@ pub fn run_scip_natural_prompt_eval(
         1.0
     } else {
         (active_paths_recalled as f64) / (active_paths_total as f64)
+    };
+    let compound_multi_topic_recall = if compound_total == 0 {
+        1.0
+    } else {
+        (compound_recalled as f64) / (compound_total as f64)
     };
     let abstention_precision = if abstain_total == 0 {
         1.0
@@ -507,6 +546,12 @@ pub fn run_scip_natural_prompt_eval(
             active_paths_recall, t.min_active_paths_recall
         ));
     }
+    if compound_multi_topic_recall < t.min_compound_multi_topic_recall {
+        failures.push(format!(
+            "Layer 2 SCIP compound_multi_topic_recall {:.3} < {:.3}",
+            compound_multi_topic_recall, t.min_compound_multi_topic_recall
+        ));
+    }
     if abstention_precision < t.min_abstention_precision {
         failures.push(format!(
             "Layer 2 SCIP abstention_precision {:.3} < {:.3}",
@@ -540,6 +585,7 @@ pub fn run_scip_natural_prompt_eval(
         prompt_tail_recall,
         abstention_precision,
         active_paths_recall,
+        compound_multi_topic_recall,
         meta_prompt_scip_abstention,
         enum_member_kind_accuracy,
         reference_noise_hits,

@@ -21,6 +21,7 @@ use std::hash::Hash;
 use std::io::Read;
 use std::path::Path;
 
+pub use crate::scip_query::count_matched_explicit_scip_targets;
 pub(crate) use crate::scip_query::{
     CodeSearchQuerySpec, analyze_code_search_query, extract_path_segments_for_df,
     is_test_scip_symbol, query_has_code_shaped_token,

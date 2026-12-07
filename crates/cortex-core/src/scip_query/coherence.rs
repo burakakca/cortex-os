@@ -12,7 +12,7 @@ use super::{CodeSearchQuerySpec, LONG_PROSE_ESSAY_MIN_WORDS, is_test_scip_symbol
 use crate::scip_prune::strip_scip_symbol_prefix;
 use std::collections::HashSet;
 
-fn candidate_segments(
+pub(super) fn candidate_segments(
     file_path: &str,
     sym_stripped: &str,
     display_name: &str,
@@ -146,7 +146,7 @@ impl CodeSearchQuerySpec {
         drop_set
     }
 
-    fn passes_prose_coherence(
+    pub(crate) fn passes_prose_coherence(
         &self,
         file_path: &str,
         symbol: &str,

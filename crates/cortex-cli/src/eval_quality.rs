@@ -212,6 +212,7 @@ mod tests {
         assert!(l2.precision_at_3 >= 0.70);
         assert!(l2.prompt_tail_recall >= 0.70);
         assert!(l2.active_paths_recall >= 0.85);
+        assert!(l2.compound_multi_topic_recall >= 0.85);
         assert!((l2.meta_prompt_scip_abstention - 1.0).abs() < 1e-9);
         assert!(l2.default_sensitivity_gating_verified);
 

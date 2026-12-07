@@ -3,12 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd};
+use super::common::{
+    resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd,
+};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::runtime_init::build_tokio_runtime;
 use crate::tui::{run_tui_interactive, run_tui_snapshot_for_namespace};
-use crate::ui::{start_ui_server, validate_loopback_bind_addr, UiServerConfig};
+use crate::ui::{UiServerConfig, start_ui_server, validate_loopback_bind_addr};
 use cortex_admin::AdminReadStore;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -343,6 +345,9 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
     for alert in &report.alerts {
         let _ = writeln!(out, "  ALERT: {alert}");
     }
+    for advisory in &report.advisories {
+        let _ = writeln!(out, "  ADVISORY: {advisory}");
+    }
     out
 }
 
@@ -414,9 +419,7 @@ pub fn run_gc_cli_impl(
                     }
                 }
             } else {
-                println!(
-                    "cortex gc complete (retention_days={retention_days}): {report:?}"
-                );
+                println!("cortex gc complete (retention_days={retention_days}): {report:?}");
             }
             ExitCode::from(EXIT_OK)
         }
@@ -431,8 +434,8 @@ pub fn run_gc_cli_impl(
 mod tests {
     use super::*;
     use crate::quality_metrics::{
-        append_quality_metric_to_path, current_unix_secs, summarize_metrics_file_nofollow,
-        QualityMetricEvent,
+        QualityMetricEvent, append_quality_metric_to_path, current_unix_secs,
+        summarize_metrics_file_nofollow,
     };
     use std::fs;
 
@@ -477,6 +480,97 @@ mod tests {
         assert!(
             rendered.contains("Stop transcript:    synced=1 (accepted=4)"),
             "missing stop transcript sync summary in output:\n{rendered}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df317_04_stats_quality_formatter_renders_advisory_vs_alert_and_clean_empty_output() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-admin-df31704-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let metrics_path = base.join("metrics.jsonl");
+        let now = current_unix_secs();
+
+        let make_pre_invocation = |outcome_kind: &str, active_count: usize| QualityMetricEvent {
+            ts_unix: now,
+            event_kind: "pre_invocation".to_string(),
+            harness: "antigravity".to_string(),
+            latency_ms: 18.0,
+            fastpath_skipped: false,
+            active_count,
+            revoked_count: 0,
+            scip_count: 0,
+            active_truncated: false,
+            tokens_est: if active_count > 0 { 220 } else { 0 },
+            denied_rule_id: None,
+            mcp_tool_name: None,
+            outcome_kind: Some(outcome_kind.to_string()),
+            stop_violations: None,
+            stop_continue: None,
+            transcript_sync_outcome: None,
+            transcript_sync_accepted: None,
+        };
+
+        // 1. Clean session below advisory threshold: neither `ALERT:` nor `ADVISORY:` rendered.
+        for _ in 0..5 {
+            append_quality_metric_to_path(&metrics_path, &make_pre_invocation("emitted", 1))
+                .expect("append clean recall");
+        }
+        let clean_report =
+            summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize clean");
+        assert!(clean_report.alerts.is_empty());
+        assert!(clean_report.advisories.is_empty());
+        let clean_rendered = format_stats_quality_report(&clean_report);
+        assert!(
+            !clean_rendered.contains("  ALERT: ") && !clean_rendered.contains("  ADVISORY: "),
+            "clean report must render neither ALERT nor ADVISORY:\n{clean_rendered}"
+        );
+
+        // 2. Reach threshold (20 non-skipped recalls, 0 MCP): renders `ADVISORY:` only.
+        for _ in 5..crate::quality_metrics::ZERO_MCP_ADVISORY_MIN_RECALLS {
+            append_quality_metric_to_path(&metrics_path, &make_pre_invocation("emitted", 1))
+                .expect("append threshold recall");
+        }
+        let advisory_report =
+            summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize advisory");
+        assert!(advisory_report.alerts.is_empty());
+        assert_eq!(advisory_report.advisories.len(), 1);
+        let advisory_rendered = format_stats_quality_report(&advisory_report);
+        assert!(
+            !advisory_rendered.contains("  ALERT: "),
+            "0-MCP advisory must not render as ALERT:\n{advisory_rendered}"
+        );
+        assert!(
+            advisory_rendered.contains(
+                "  ADVISORY: 0 MCP tool calls recorded across 20 non-skipped PreInvocation recalls"
+            ),
+            "missing ADVISORY line in formatted report:\n{advisory_rendered}"
+        );
+
+        // 3. Real IPC error + 0 MCP: renders both `ALERT:` and `ADVISORY:` with `ALERT:` first.
+        for _ in 0..2 {
+            append_quality_metric_to_path(
+                &metrics_path,
+                &make_pre_invocation("ipc_error_or_timeout", 0),
+            )
+            .expect("append ipc error");
+        }
+        let combined_report =
+            summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize combined");
+        let combined_rendered = format_stats_quality_report(&combined_report);
+        let alert_pos = combined_rendered
+            .find("  ALERT: Elevated PreInvocation IPC error/timeout rate")
+            .expect("expected ALERT line for IPC error");
+        let advisory_pos = combined_rendered
+            .find(
+                "  ADVISORY: 0 MCP tool calls recorded across 22 non-skipped PreInvocation recalls",
+            )
+            .expect("expected ADVISORY line for 0 MCP calls");
+        assert!(
+            alert_pos < advisory_pos,
+            "ALERT lines must render before ADVISORY lines:\n{combined_rendered}"
         );
 
         let _ = fs::remove_dir_all(&base);
