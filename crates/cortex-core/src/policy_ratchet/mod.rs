@@ -7,6 +7,7 @@
 mod controls;
 mod io;
 mod lockfile;
+pub mod presets;
 mod profile;
 
 pub use controls::{
@@ -24,6 +25,10 @@ pub use lockfile::{
     load_verified_repo_path_policy_fast, verify_legacy_v1_policy_lock_for_upgrade,
     verify_policy_lock_for_upgrade, verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
     write_policy_lock_nofollow,
+};
+pub use presets::{
+    ConstitutionPreset, build_constitution_from_template_and_preset,
+    policy_controls_from_template_and_preset,
 };
 pub use profile::{
     MAX_PERSONAL_PROFILE_BYTES, PersonalExpertiseOverlay, PersonalProfile,

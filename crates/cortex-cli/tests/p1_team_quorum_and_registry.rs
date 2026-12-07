@@ -848,6 +848,7 @@ fn init_with_template_ratchet_and_personal_profile_overlay_preserves_repo_axioms
             contributor: false,
             oss_contributor: false,
             template: None,
+            preset: None,
             parent_policy: None,
             write_policy_lock: false,
             force_reset_policy: false,

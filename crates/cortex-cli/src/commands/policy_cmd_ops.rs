@@ -20,7 +20,7 @@ use cortex_core::policy_ratchet::{
     verify_policy_lock_str_canonical, verify_workspace_target_no_symlink_chain,
     write_policy_lock_nofollow,
 };
-use cortex_core::{Constitution, MaintainersRegistry};
+use cortex_core::{Constitution, MaintainersRegistry, Reversibility};
 use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader};
@@ -173,9 +173,15 @@ pub(crate) fn load_or_init_controls_for_mutation(
                     ));
                 }
             };
-            let (controls, hierarchy) = match baseline {
+            let disk_preset = constitution_on_disk.then_some(constitution.preset).flatten();
+            let (controls, mut hierarchy) = match baseline {
                 PolicyInitBaseline::Minimal => {
-                    let axioms = constitution.axioms.iter().map(|a| a.id.clone()).collect();
+                    let axioms = constitution
+                        .axioms
+                        .iter()
+                        .filter(|a| a.reversibility == Reversibility::OneWayDoor)
+                        .map(|a| a.id.clone())
+                        .collect();
                     (
                         PolicyControls::minimal_solo_baseline(
                             constitution_on_disk,
@@ -186,18 +192,30 @@ pub(crate) fn load_or_init_controls_for_mutation(
                     )
                 }
                 PolicyInitBaseline::Startup => (
-                    PolicyControls::from_template(PolicyTemplateKind::Startup),
+                    PolicyControls::from_template_and_preset(
+                        PolicyTemplateKind::Startup,
+                        disk_preset,
+                    ),
                     vec!["template:startup".to_string()],
                 ),
                 PolicyInitBaseline::Balanced => (
-                    PolicyControls::from_template(PolicyTemplateKind::Balanced),
+                    PolicyControls::from_template_and_preset(
+                        PolicyTemplateKind::Balanced,
+                        disk_preset,
+                    ),
                     vec!["template:balanced".to_string()],
                 ),
                 PolicyInitBaseline::Strict => (
-                    PolicyControls::from_template(PolicyTemplateKind::Strict),
+                    PolicyControls::from_template_and_preset(
+                        PolicyTemplateKind::Strict,
+                        disk_preset,
+                    ),
                     vec!["template:strict".to_string()],
                 ),
             };
+            if let Some(p) = disk_preset {
+                hierarchy.push(format!("preset:{}", p.as_str()));
+            }
             Ok(LoadedMutationBase {
                 controls,
                 hierarchy,
@@ -419,6 +437,11 @@ pub(crate) struct MutationFinishCtx<'a> {
 }
 
 pub(crate) fn finish_policy_mutation(ctx: MutationFinishCtx<'_>) -> ExitCode {
+    if ctx.created_new
+        && let Err((code, msg)) = verify_workspace_axioms_for_controls(ctx.ws, ctx.controls)
+    {
+        return emit_policy_err(ctx.json, code, &msg);
+    }
     let lock = match compute_policy_lock_with_parent_floor(
         ctx.ws,
         ctx.controls,

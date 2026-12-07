@@ -243,6 +243,14 @@ impl PolicyControls {
         }
     }
 
+    /// Reconcile governance template strictness with an optional domain archetype preset (`ADR-0024` §3.2).
+    pub fn from_template_and_preset(
+        kind: PolicyTemplateKind,
+        preset: Option<crate::policy_ratchet::presets::ConstitutionPreset>,
+    ) -> Self {
+        crate::policy_ratchet::presets::policy_controls_from_template_and_preset(kind, preset)
+    }
+
     /// Solo-safe initial baseline when minting a repository's first `policy.lock.json` via
     /// `cortex policy` (`ADR-0011` §4, `ADR-0020` §3, `ADR-0021` §3): leaves `required_axiom_ids`
     /// empty when `_genesis/constitution.yaml` is absent on disk, uses `quorum_one_way_door.max(1)`,

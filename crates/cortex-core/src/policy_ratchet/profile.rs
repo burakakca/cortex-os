@@ -103,8 +103,8 @@ pub struct PersonalExpertiseOverlay {
 }
 
 /// Developer-local ZPD & language overlay (`$CORTEX_HOME/profile.yaml` or `~/.cortex/profile.yaml`,
-/// `<= 32 KiB`, `O_NOFOLLOW`, `ADR-0003`). Rejects `guardian_watch`, `axioms`, `project_id`, and
-/// any unknown/normative fields fail-closed.
+/// `<= 32 KiB`, `O_NOFOLLOW`, `ADR-0003`, `ADR-0024`). Rejects `guardian_watch`, `axioms`, `preset`,
+/// `project_id`, `scip_sensitivity`, and any unknown/normative fields fail-closed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersonalProfile {
@@ -166,7 +166,8 @@ impl PersonalProfile {
 }
 
 /// Overlay personal `identity`, `mastery`, and `active_growth` onto `repo_constitution` without
-/// modifying repository `guardian_watch`, `axioms`, `project_id`, or `version` (`ADR-0003`).
+/// modifying repository `guardian_watch`, `axioms`, `preset`, `project_id`, `scip_sensitivity`,
+/// or `version` (`ADR-0003`, `ADR-0024`).
 pub fn merge_personal_profile_into_constitution(
     repo_constitution: &Constitution,
     personal: &PersonalProfile,

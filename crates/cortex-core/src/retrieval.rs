@@ -2264,27 +2264,7 @@ path_globs: [\"src/auth/**\"]\n\
         let rcu = crate::rcu::RcuIndex::new(embedder.model_id());
         let cache = QueryLruCache::new(64);
 
-        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("workspace root");
-        let adr_dir = workspace_root.join("docs/adr");
-        let mut adr_files: Vec<std::path::PathBuf> = std::fs::read_dir(&adr_dir)
-            .expect("read docs/adr")
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("ADR-") && n.ends_with(".md"))
-            })
-            .collect();
-        adr_files.sort();
-        assert!(
-            adr_files.len() >= 18,
-            "expected >= 18 workspace ADRs, found {}",
-            adr_files.len()
-        );
+        let adr_files = load_sealed_18_adr_corpus_paths();
 
         let ns = "ws:step4-18adr";
         {
@@ -2717,13 +2697,7 @@ path_globs: [\"services/legacy/**\"]\n\
         );
     }
 
-    #[test]
-    fn step5_real_18_adr_dev_ood_abstains_and_stealth_p3_catches_adr0008() {
-        let pool = crate::db::SqlitePool::open_cortex_in_memory(2).expect("open pool");
-        let embedder = crate::tensor::DeterministicEmbedder::default();
-        let rcu = crate::rcu::RcuIndex::new(embedder.model_id());
-        let cache = QueryLruCache::new(64);
-
+    fn load_sealed_18_adr_corpus_paths() -> Vec<std::path::PathBuf> {
         let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|p| p.parent())
@@ -2734,12 +2708,33 @@ path_globs: [\"services/legacy/**\"]\n\
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("ADR-") && n.ends_with(".md"))
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.ends_with(".md")
+                        && n.strip_prefix("ADR-")
+                            .and_then(|rest| rest.get(..4))
+                            .and_then(|digits| digits.parse::<u32>().ok())
+                            .is_some_and(|num| (1..=18).contains(&num))
+                })
             })
             .collect();
         adr_files.sort();
+        assert_eq!(
+            adr_files.len(),
+            18,
+            "expected exact sealed 18-ADR corpus (ADR-0001..ADR-0018), found {}",
+            adr_files.len()
+        );
+        adr_files
+    }
+
+    #[test]
+    fn step5_real_18_adr_dev_ood_abstains_and_stealth_p3_catches_adr0008() {
+        let pool = crate::db::SqlitePool::open_cortex_in_memory(2).expect("open pool");
+        let embedder = crate::tensor::DeterministicEmbedder::default();
+        let rcu = crate::rcu::RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+
+        let adr_files = load_sealed_18_adr_corpus_paths();
 
         let ns = "ws:step5-18adr";
         {

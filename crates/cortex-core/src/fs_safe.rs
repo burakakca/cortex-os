@@ -9,7 +9,7 @@
 use crate::ipc_auth::fill_os_csprng_bytes;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Return `true` only for macOS's standard OS-level root symlinks
@@ -97,6 +97,53 @@ pub fn verify_dir_chain_nofollow(root: &Path, rel_segments: &[&str]) -> io::Resu
         }
     }
     Ok(Some(cur))
+}
+
+/// If `path` exists (via `symlink_metadata`), verify it is not a symlink, matches `expect_dir`
+/// (directory vs regular file), and is owned by `expected_uid`. Missing paths return `Ok(())`;
+/// all non-`NotFound` metadata errors propagate fail-closed.
+pub fn verify_path_euid_if_exists(
+    path: &Path,
+    expected_uid: u32,
+    expect_dir: bool,
+    label: &str,
+) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let perm_err = |detail: String| io::Error::new(io::ErrorKind::PermissionDenied, detail);
+    if meta.file_type().is_symlink() {
+        return Err(perm_err(format!(
+            "POLICY_TAMPER_DETECTED: {label} must not be a symlink: {}",
+            path.display()
+        )));
+    }
+    let valid_kind = if expect_dir {
+        meta.is_dir()
+    } else {
+        meta.file_type().is_file()
+    };
+    if !valid_kind {
+        let expected_kind = if expect_dir {
+            "a real directory"
+        } else {
+            "a regular file"
+        };
+        return Err(perm_err(format!(
+            "POLICY_TAMPER_DETECTED: {label} must be {expected_kind}: {}",
+            path.display()
+        )));
+    }
+    if meta.uid() != expected_uid {
+        return Err(perm_err(format!(
+            "POLICY_TAMPER_DETECTED: {label} UID mismatch (expected {expected_uid}, got {}): {}",
+            meta.uid(),
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Open a regular file strictly via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, rejecting FIFOs,

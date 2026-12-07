@@ -9,17 +9,17 @@
 
 #![forbid(unsafe_code)]
 
+pub use crate::calibrate_personal::{render_personal_profile_yaml, write_personal_profile_yaml};
 pub use cortex_core::exocortex::{CALIBRATION_DILEMMAS, CalibrationDilemma};
 
+use crate::calibrate_personal::resolve_personal_cortex_home_path;
 use cortex_core::exocortex::calibrate_constitution_from_answers;
-use cortex_core::rule_packs::verify_no_symlink_chain;
 use cortex_core::{
-    MAX_PERSONAL_PROFILE_BYTES, POLICY_LOCK_FILENAME, PersonalExpertiseOverlay, PersonalProfile,
+    ConstitutionPreset, POLICY_LOCK_FILENAME, PersonalExpertiseOverlay, PersonalProfile,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const MAX_CONSTITUTION_BYTES: usize = cortex_core::MAX_CONSTITUTION_BYTES;
@@ -58,6 +58,8 @@ pub struct ConstitutionDoc {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<ConstitutionPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scip_sensitivity: Option<cortex_core::Sensitivity>,
     pub identity: ConstitutionIdentity,
@@ -124,6 +126,7 @@ fn constitution_doc_from_core(core: &cortex_core::Constitution) -> ConstitutionD
     ConstitutionDoc {
         version: core.version.clone(),
         project_id: core.project_id.clone(),
+        preset: core.preset,
         scip_sensitivity: core.scip_sensitivity,
         identity: ConstitutionIdentity {
             profile: core.identity.profile.clone(),
@@ -192,15 +195,19 @@ fn preserve_existing_team_fields(
     let mut preserved_axioms = false;
     let mut preserved_guardians = false;
     if !reset_axioms {
-        if !existing.axioms.is_empty() {
+        calibrated.preset = existing.preset;
+        let is_minimal = existing.preset == Some(ConstitutionPreset::Minimal);
+        if !existing.axioms.is_empty() || is_minimal {
             calibrated.axioms = existing.axioms.clone();
             preserved_axioms = true;
         }
-        if !existing.expertise_map.guardian_watch.is_empty() {
+        if !existing.expertise_map.guardian_watch.is_empty() || is_minimal {
             calibrated.expertise_map.guardian_watch =
                 existing.expertise_map.guardian_watch.clone();
             preserved_guardians = true;
         }
+    } else {
+        calibrated.preset = None;
     }
     (calibrated, preserved_axioms, preserved_guardians)
 }
@@ -315,86 +322,6 @@ pub fn build_personal_profile_from_choices(
     }
 }
 
-fn yaml_quote_scalar(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn render_personal_profile_yaml(profile: &PersonalProfile) -> String {
-    let mut out = String::with_capacity(1024);
-    out.push_str("# $CORTEX_HOME/profile.yaml (personal ZPD & language overlay; non-normative)\n");
-    out.push_str(&format!("version: {}\n", yaml_quote_scalar(&profile.version)));
-    if let Some(ref id) = profile.identity {
-        out.push_str("identity:\n");
-        out.push_str(&format!("  profile: {}\n", yaml_quote_scalar(&id.profile)));
-        out.push_str(&format!(
-            "  primary_language: {}\n",
-            yaml_quote_scalar(&id.primary_language)
-        ));
-        out.push_str(&format!(
-            "  preserve_english_terms: {}\n",
-            id.preserve_english_terms
-        ));
-    }
-    if let Some(ref exp) = profile.expertise_map {
-        out.push_str("expertise_map:\n");
-        if exp.mastery.is_empty() {
-            out.push_str("  mastery: []\n");
-        } else {
-            out.push_str("  mastery:\n");
-            for m in &exp.mastery {
-                out.push_str(&format!("    - domain: {}\n", yaml_quote_scalar(&m.domain)));
-                out.push_str(&format!("      level: {}\n", yaml_quote_scalar(&m.level)));
-            }
-        }
-        if exp.active_growth.is_empty() {
-            out.push_str("  active_growth: []\n");
-        } else {
-            out.push_str("  active_growth:\n");
-            for ag in &exp.active_growth {
-                out.push_str(&format!(
-                    "    - domain: {}\n",
-                    yaml_quote_scalar(&ag.domain)
-                ));
-                out.push_str(&format!(
-                    "      target_level: {}\n",
-                    yaml_quote_scalar(&ag.target_level)
-                ));
-            }
-        }
-    }
-    out
-}
-
-fn resolve_personal_cortex_home(opts: &CalibrateOptions) -> io::Result<PathBuf> {
-    if let Some(ref explicit) = opts.cortex_home {
-        return Ok(explicit.clone());
-    }
-    if let Some(ch) = std::env::var_os("CORTEX_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(ch));
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return Ok(PathBuf::from(home).join(".cortex"));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "cannot resolve personal profile directory: neither --cortex-home, $CORTEX_HOME, nor $HOME is set",
-    ))
-}
-
 fn detect_team_governance_markers(workspace_root: &Path) -> io::Result<Vec<&'static str>> {
     let mut markers = Vec::new();
     let genesis_dir = workspace_root.join("_genesis");
@@ -426,96 +353,9 @@ fn detect_team_governance_markers(workspace_root: &Path) -> io::Result<Vec<&'sta
     Ok(markers)
 }
 
-/// Atomically write `<cortex_home>/profile.yaml` (`0700` dir, `0600` file, `O_NOFOLLOW`,
-/// strict [`PersonalProfile`] schema without `guardian_watch`, `axioms`, or `project_id`).
-pub fn write_personal_profile_yaml(
-    cortex_home: &Path,
-    profile: &PersonalProfile,
-) -> io::Result<PathBuf> {
-    if let Err(msg) =
-        crate::ipc::peer_process::ensure_human_non_subagent_process("write_personal_profile_yaml")
-    {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
-    }
-
-    let content = render_personal_profile_yaml(profile);
-    if content.len() > MAX_PERSONAL_PROFILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "generated personal profile.yaml exceeds {MAX_PERSONAL_PROFILE_BYTES} bytes limit"
-            ),
-        ));
-    }
-
-    // Verify strict `deny_unknown_fields` round-trip through `PersonalProfile::from_yaml_str`.
-    PersonalProfile::from_yaml_str(&content).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("personal profile.yaml round-trip failed: {e}"),
-        )
-    })?;
-
-    let out_path = cortex_home.join("profile.yaml");
-    verify_no_symlink_chain(&out_path)
-        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
-
-    match fs::symlink_metadata(cortex_home) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(cortex_home)?;
-            fs::set_permissions(cortex_home, fs::Permissions::from_mode(0o700))?;
-        }
-        Err(e) => return Err(e),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "personal profile directory must be a real directory (not a symlink): {}",
-                        cortex_home.display()
-                    ),
-                ));
-            }
-            fs::set_permissions(cortex_home, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-
-    if let Ok(meta) = fs::symlink_metadata(&out_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} must not be a symlink", out_path.display()),
-        ));
-    }
-
-    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
-        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
-    let tmp_path = cortex_home.join(format!(
-        ".profile.yaml.tmp.{}.{}",
-        std::process::id(),
-        &nonce[..12]
-    ));
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp_path, &out_path)?;
-    Ok(out_path)
-}
-
-/// Write `_genesis/constitution.yaml` safely (`O_NOFOLLOW`, `< 50 KB` cap, verified against both
-/// `serde_yaml` and `cortex_core::Constitution::from_yaml_str`).
+/// Write `_genesis/constitution.yaml` safely (`O_NOFOLLOW | O_NONBLOCK`, `< 50 KB` cap,
+/// full ancestor symlink-chain & EUID verification, verified against both `serde_yaml` and
+/// `cortex_core::Constitution::from_yaml_str`).
 ///
 /// When `_genesis/constitution.yaml` already exists in `workspace_root`, existing `project_id` and
 /// `scip_sensitivity` are always preserved. Existing `axioms` and `guardian_watch` entries are
@@ -567,50 +407,7 @@ pub fn write_constitution_yaml_with_options(
         )
     })?;
 
-    let genesis_dir = workspace_root.join("_genesis");
-    if let Ok(meta) = fs::symlink_metadata(&genesis_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "_genesis must be a real directory (not a symlink)",
-            ));
-        }
-    } else {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(&genesis_dir)?;
-    }
-
-    let out_path = genesis_dir.join("constitution.yaml");
-    if let Ok(meta) = fs::symlink_metadata(&out_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "_genesis/constitution.yaml must not be a symlink",
-        ));
-    }
-
-    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
-        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
-    let tmp_path = genesis_dir.join(format!(
-        ".constitution.yaml.tmp.{}.{}",
-        std::process::id(),
-        &nonce[..12]
-    ));
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW);
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))?;
-    fs::rename(&tmp_path, &out_path)?;
+    let out_path = core_const.write_to_workspace_nofollow(workspace_root)?;
     Ok((out_path, preserved_axioms, preserved_guardians))
 }
 
@@ -648,9 +445,15 @@ pub fn run_calibrate_with_options(
             "cannot combine `--personal` and `--reset-axioms`; `--personal` writes `$CORTEX_HOME/profile.yaml` which never contains `axioms` or `guardian_watch`",
         ));
     }
+    if opts.personal && opts.force {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot combine `--personal` and `--force`; `--force` only applies to team `--project` constitution writes",
+        ));
+    }
 
     if opts.personal {
-        let cortex_home = resolve_personal_cortex_home(opts)?;
+        let cortex_home = resolve_personal_cortex_home_path(opts.cortex_home.as_deref())?;
         let profile = build_personal_profile_from_choices(choices);
         let primary_language = profile
             .identity
@@ -1184,6 +987,65 @@ axioms:
         assert_eq!(team_after.scip_sensitivity, Some(cortex_core::Sensitivity::Public));
         assert_eq!(team_after.axioms.len(), 3);
         assert_eq!(team_after.axioms[0].id, "AX-001");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn adr0024_calibrate_project_preserves_minimal_empty_axioms_and_clears_preset_on_reset() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-adr24-cal-proj-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let minimal = cortex_core::build_constitution_from_template_and_preset(
+            cortex_core::PolicyTemplateKind::Strict,
+            ConstitutionPreset::Minimal,
+            Some("acme/minimal".to_string()),
+        );
+        minimal.write_to_workspace_nofollow(&ws).unwrap();
+
+        // 1. Without `--reset-axioms`: keeps `preset: minimal`, empty `axioms: []`, empty `guardian_watch: []`.
+        let kept = run_calibrate_with_options(
+            &ws,
+            &default_dilemma_choices(),
+            &CalibrateOptions {
+                project: true,
+                force: true,
+                reset_axioms: false,
+                ..CalibrateOptions::default()
+            },
+        )
+        .expect("calibrate preserving minimal");
+        assert!(kept.preserved_existing_axioms);
+        assert!(kept.preserved_existing_guardians);
+        assert_eq!(kept.axioms_count, 0);
+        let (after_keep, _) = cortex_core::Constitution::load_from_workspace(&ws).unwrap();
+        assert_eq!(after_keep.project_id.as_deref(), Some("acme/minimal"));
+        assert_eq!(after_keep.preset, Some(ConstitutionPreset::Minimal));
+        assert!(after_keep.axioms.is_empty());
+        assert!(after_keep.expertise_map.guardian_watch.is_empty());
+
+        // 2. With `--reset-axioms`: replaces with 12-dilemma axioms AND clears `preset = None` while keeping `project_id`.
+        let reset = run_calibrate_with_options(
+            &ws,
+            &default_dilemma_choices(),
+            &CalibrateOptions {
+                project: true,
+                force: true,
+                reset_axioms: true,
+                ..CalibrateOptions::default()
+            },
+        )
+        .expect("calibrate with --reset-axioms");
+        assert!(!reset.preserved_existing_axioms);
+        assert!(!reset.preserved_existing_guardians);
+        assert_eq!(reset.axioms_count, 3);
+        let (after_reset, _) = cortex_core::Constitution::load_from_workspace(&ws).unwrap();
+        assert_eq!(after_reset.project_id.as_deref(), Some("acme/minimal"));
+        assert_eq!(after_reset.preset, None);
+        assert_eq!(after_reset.axioms.len(), 3);
 
         let _ = fs::remove_dir_all(&base);
     }

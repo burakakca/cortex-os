@@ -4,6 +4,7 @@
 //! implementing `AC-03.1`, `AC-03.2`, and `AC-03.3` (§5.1–§5.2).
 
 use crate::db::{self, ApprovalAttestation, SqlitePool, insert_node_attested};
+use crate::policy_ratchet::ConstitutionPreset;
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::retrieval::generate_csprng_nonce_hex;
 use crate::schema::{
@@ -15,7 +16,7 @@ use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -81,11 +82,29 @@ pub struct ConstitutionAxiom {
     pub review_horizon_days: i64,
 }
 
+fn deserialize_present_preset<'de, D>(
+    deserializer: D,
+) -> Result<Option<ConstitutionPreset>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    ConstitutionPreset::parse_str(&raw)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Constitution {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_preset"
+    )]
+    pub preset: Option<ConstitutionPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scip_sensitivity: Option<Sensitivity>,
     pub identity: IdentityProfile,
@@ -146,6 +165,7 @@ impl Constitution {
         Self {
             version: "3.3".to_string(),
             project_id: None,
+            preset: None,
             scip_sensitivity: None,
             identity: IdentityProfile {
                 profile: "Principal-Track Full-Stack, Distributed Systems & DevOps Engineer"
@@ -228,6 +248,9 @@ impl Constitution {
         out.push_str(&format!("version: {}\n", yaml_quote_string(&self.version)));
         if let Some(pid) = self.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.push_str(&format!("project_id: {}\n", yaml_quote_string(pid)));
+        }
+        if let Some(preset) = self.preset {
+            out.push_str(&format!("preset: {}\n", yaml_quote_string(preset.as_str())));
         }
         if let Some(scip_sens) = self.scip_sensitivity {
             out.push_str(&format!(
@@ -395,337 +418,35 @@ impl Constitution {
         Ok((parsed, true))
     }
 
-    /// Atomically write `<workspace_root>/_genesis/constitution.yaml` (`O_NOFOLLOW` + `sync_all` + `rename`)
-    /// for `cortex calibrate`.
+    /// Atomically write `<workspace_root>/_genesis/constitution.yaml` with full ancestor
+    /// symlink-chain verification, EUID ownership verification, and `O_NOFOLLOW | O_NONBLOCK`
+    /// `create_new` CSPRNG atomic temp-file rename (`ADR-0024` §4.2).
     pub fn write_to_workspace_nofollow(&self, workspace_root: &Path) -> io::Result<PathBuf> {
-        let genesis_dir = workspace_root.join("_genesis");
-        if let Ok(meta) = fs::symlink_metadata(&genesis_dir) {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "_genesis must not be a symlink",
-                ));
-            }
-        } else {
-            fs::create_dir_all(&genesis_dir)?;
-        }
-
-        let final_path = genesis_dir.join("constitution.yaml");
-        if let Ok(meta) = fs::symlink_metadata(&final_path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "_genesis/constitution.yaml must not be a symlink",
-            ));
-        }
-
-        let yaml_bytes = self.to_yaml_string();
-        if yaml_bytes.len() > MAX_CONSTITUTION_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "rendered constitution.yaml exceeds 50 KiB limit",
-            ));
-        }
-
-        let tmp_path = genesis_dir.join(format!("constitution.yaml.tmp.{}", std::process::id()));
-        {
-            let mut opts = OpenOptions::new();
-            opts.write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW);
-            let mut f = opts.open(&tmp_path)?;
-            f.write_all(yaml_bytes.as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp_path, &final_path)?;
-        if let Ok(dir_fd) = FileOpenDir::open(&genesis_dir) {
-            let _ = dir_fd.sync_all();
-        }
-        Ok(final_path)
+        self.write_to_workspace_nofollow_for_uid(workspace_root, cortex_sys::uid::current_euid())
     }
-}
 
-struct FileOpenDir;
-impl FileOpenDir {
-    fn open(p: &Path) -> io::Result<std::fs::File> {
-        std::fs::File::open(p)
+    /// EUID-parameterized atomic writer backing [`Self::write_to_workspace_nofollow`] so tests
+    /// can deterministically exercise UID-mismatch rejection without root privileges.
+    pub fn write_to_workspace_nofollow_for_uid(
+        &self,
+        workspace_root: &Path,
+        expected_uid: u32,
+    ) -> io::Result<PathBuf> {
+        crate::exocortex_calibrate::write_constitution_to_workspace_nofollow_for_uid(
+            self,
+            workspace_root,
+            expected_uid,
+        )
     }
 }
 
 // ============================================================================
-// `cortex calibrate`: 12 Scenario-Based Engineering Dilemmas (§5.1) — Single Source of Truth
+// `cortex calibrate`: 12 Scenario-Based Engineering Dilemmas (§5.1) — Re-exported SSOT
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct CalibrationDilemma {
-    pub index: u8,
-    pub code: &'static str,
-    pub category: &'static str,
-    pub prompt: &'static str,
-    pub option_a: &'static str,
-    pub option_b: &'static str,
-}
-
-pub const CALIBRATION_DILEMMAS: [CalibrationDilemma; 12] = [
-    CalibrationDilemma {
-        index: 1,
-        code: "DIL-01",
-        category: "Distributed Side Effects & SQL Safety",
-        prompt: "When shipping payment or auth mutations under tight deadlines:",
-        option_a: "Enforce idempotency keys, explicit timeouts, fault isolation, and strictly bound SQL parameters.",
-        option_b: "Allow optimistic retries and dynamic query builders when behind internal VPCs.",
-    },
-    CalibrationDilemma {
-        index: 2,
-        code: "DIL-02",
-        category: "Protocol Openness & Tenant Isolation",
-        prompt: "When integrating external auth, telemetry, and agent protocols:",
-        option_a: "Mandate open standards (MCP, OIDC, OpenTelemetry) and derive tenant_id strictly from verified session claims.",
-        option_b: "Accept vendor-specific SDKs and client-supplied tenant headers behind API gateways.",
-    },
-    CalibrationDilemma {
-        index: 3,
-        code: "DIL-03",
-        category: "Premature Abstraction Threshold",
-        prompt: "When two modules share similar workflow plumbing:",
-        option_a: "Wait until three concrete production use-cases exist before extracting a shared framework (Rule of Three).",
-        option_b: "Design a generic plugin abstraction early to anticipate future product lines.",
-    },
-    CalibrationDilemma {
-        index: 4,
-        code: "DIL-04",
-        category: "Frontend & UI State Architecture",
-        prompt: "How would you classify your experience with Frontend Architecture, State Machines, TypeScript & Modern UI Systems?",
-        option_a: "Mastery (SENIOR_PLUS) — skip boilerplate tutorials; challenge edge-case state transitions.",
-        option_b: "Active Growth — provide Socratic walkthroughs on state machine invariants.",
-    },
-    CalibrationDilemma {
-        index: 5,
-        code: "DIL-05",
-        category: "Container Orchestration & Zero-Trust IAM",
-        prompt: "How would you classify your experience with Container Orchestration, Observability, CI/CD & Zero-Trust IAM?",
-        option_a: "Mastery (SENIOR_PLUS) — assume deep familiarity with isolation, OIDC, and telemetry pipelines.",
-        option_b: "Active Growth — guide step-by-step through container hardening and IAM boundaries.",
-    },
-    CalibrationDilemma {
-        index: 6,
-        code: "DIL-06",
-        category: "Neuro-Symbolic Systems & Rust Kernel Design",
-        prompt: "How should the Exocortex assist on Neuro-Symbolic Agentic Systems, Rust Systems Programming & Protocol Design?",
-        option_a: "Active Growth (target ARCHITECT) — use Socratic analogies bridging existing systems mastery.",
-        option_b: "Mastery (SENIOR_PLUS) — treat low-level Rust concurrency and protocol framing as routine.",
-    },
-    CalibrationDilemma {
-        index: 7,
-        code: "DIL-07",
-        category: "Multi-Tenant Privacy & Cryptographic Lifecycle",
-        prompt: "What guardian sensitivity should apply to Multi-Tenant Data Privacy, Cryptographic Lifecycle & Compliance?",
-        option_a: "STRICT — require Steelman counter-theses and explicit BOLA/key-rotation verification.",
-        option_b: "HIGH — flag major tenant boundary changes without blocking exploratory prototypes.",
-    },
-    CalibrationDilemma {
-        index: 8,
-        code: "DIL-08",
-        category: "Inference Token Economics & Cloud Egress",
-        prompt: "What guardian sensitivity should apply to Inference Token Economics, Cloud Egress & Runaway SaaS Costs?",
-        option_a: "HIGH — enforce bounded context budgets, fail-closed cloud_llm egress, and cartridge caps (<= 2).",
-        option_b: "STRICT — treat every external token or SaaS call as a one-way door.",
-    },
-    CalibrationDilemma {
-        index: 9,
-        code: "DIL-09",
-        category: "Primary Engineering Language",
-        prompt: "Which primary natural language should anchor team axioms and explanations?",
-        option_a: "English ('en') across all architectural records and prompts.",
-        option_b: "Turkish ('tr') while preserving canonical English technical terms.",
-    },
-    CalibrationDilemma {
-        index: 10,
-        code: "DIL-10",
-        category: "Schema & Migration Reversibility",
-        prompt: "When modifying persistent SQLite/PostgreSQL tables or IPC wire frames:",
-        option_a: "Classify as one_way_door requiring Steelman challenge and explicit migration/rollback proof.",
-        option_b: "Classify additive nullable columns as two_way_door during early sprints.",
-    },
-    CalibrationDilemma {
-        index: 11,
-        code: "DIL-11",
-        category: "Subagent Autonomy & Epistemic Quarantine",
-        prompt: "When background coding agents propose new architectural conventions:",
-        option_a: "Quarantine as PROVISIONAL + local_only until local human terminal approval (PROMOTE_TEACH_RULE).",
-        option_b: "Allow verified CI green runs to auto-promote two_way_door style conventions.",
-    },
-    CalibrationDilemma {
-        index: 12,
-        code: "DIL-12",
-        category: "Axiom Review Horizon",
-        prompt: "How frequently should constitutional axioms surface non-destructive review reminders?",
-        option_a: "180 days — semi-annual architectural hygiene without auto-deleting active axioms.",
-        option_b: "90 days — quarterly re-validation for fast-moving platform teams.",
-    },
-];
-
-/// Synthesize a calibrated [`Constitution`] from 12 dilemma choices (`0` = Option A, `1` = Option B).
-///
-/// Every dilemma `DIL-01`..`DIL-12` applies an independent, observable effect, with `DIL-09`
-/// selecting `primary_language` (`A` = `"en"`, `B` = `"tr"`), `DIL-10` controlling schema/migration
-/// reversibility and `AX-001` strictness, `DIL-11` controlling convention reversibility, `AX-002`
-/// weight, and subagent auto-promotion guardian watch, and `DIL-12` controlling `review_horizon_days`.
-pub fn calibrate_constitution_from_answers(
-    answers: &[u8; 12],
-    primary_language_override: Option<&str>,
-    profile_override: Option<&str>,
-) -> Constitution {
-    let lang = primary_language_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if answers[8] == 0 { "en" } else { "tr" });
-
-    let horizon_days = if answers[11] == 0 { 180 } else { 90 };
-
-    let mut mastery = Vec::new();
-    let mut active_growth = Vec::new();
-
-    let fe_domain =
-        "Frontend Architecture, State Machines, TypeScript & Modern UI Systems".to_string();
-    if answers[3] == 0 {
-        mastery.push(MasteryEntry {
-            domain: fe_domain,
-            level: "SENIOR_PLUS".to_string(),
-        });
-    } else {
-        active_growth.push(ActiveGrowthEntry {
-            domain: fe_domain,
-            target_level: "SENIOR_PLUS".to_string(),
-        });
-    }
-
-    let ops_domain = "Container Orchestration, Observability, CI/CD & Zero-Trust IAM".to_string();
-    if answers[4] == 0 {
-        mastery.push(MasteryEntry {
-            domain: ops_domain,
-            level: "SENIOR_PLUS".to_string(),
-        });
-    } else {
-        active_growth.push(ActiveGrowthEntry {
-            domain: ops_domain,
-            target_level: "SENIOR_PLUS".to_string(),
-        });
-    }
-
-    let rust_domain =
-        "Neuro-Symbolic Agentic Systems, Rust Systems Programming & Protocol Design".to_string();
-    if answers[5] == 0 {
-        active_growth.push(ActiveGrowthEntry {
-            domain: rust_domain,
-            target_level: "ARCHITECT".to_string(),
-        });
-    } else {
-        mastery.push(MasteryEntry {
-            domain: rust_domain,
-            level: "SENIOR_PLUS".to_string(),
-        });
-    }
-
-    let mut guardian_watch = vec![
-        GuardianWatchEntry {
-            domain: "Multi-Tenant Data Privacy, Cryptographic Lifecycle & Compliance".to_string(),
-            sensitivity: if answers[6] == 0 {
-                "STRICT".to_string()
-            } else {
-                "HIGH".to_string()
-            },
-        },
-        GuardianWatchEntry {
-            domain: "Inference Token Economics, Cloud Egress & Runaway SaaS Costs".to_string(),
-            sensitivity: if answers[7] == 0 {
-                "HIGH".to_string()
-            } else {
-                "STRICT".to_string()
-            },
-        },
-    ];
-    if answers[10] != 0 {
-        guardian_watch.push(GuardianWatchEntry {
-            domain: "Subagent Auto-Promotion & Epistemic Quarantine".to_string(),
-            sensitivity: "HIGH".to_string(),
-        });
-    }
-
-    let ax1_weight = match (answers[0] == 0, answers[9] == 0) {
-        (true, true) => 0.98,
-        (true, false) => 0.93,
-        (false, true) => 0.85,
-        (false, false) => 0.80,
-    };
-    let ax2_weight = match (answers[1] == 0, answers[10] == 0) {
-        (true, true) => 0.92,
-        (true, false) => 0.88,
-        (false, true) => 0.82,
-        (false, false) => 0.78,
-    };
-    let ax3_weight = if answers[2] == 0 { 0.95 } else { 0.80 };
-
-    let ax1_reversibility = if answers[9] == 0 {
-        Reversibility::OneWayDoor
-    } else {
-        Reversibility::TwoWayDoor
-    };
-    let ax3_reversibility = if answers[10] == 0 {
-        Reversibility::OneWayDoor
-    } else {
-        Reversibility::TwoWayDoor
-    };
-
-    let [ax1_stmt, ax2_stmt, ax3_stmt] = Constitution::default_axiom_statements(lang);
-    let profile = profile_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Principal-Track Full-Stack, Distributed Systems & DevOps Engineer")
-        .to_string();
-
-    Constitution {
-        version: "3.3".to_string(),
-        project_id: None,
-        scip_sensitivity: None,
-        identity: IdentityProfile {
-            profile,
-            primary_language: lang.to_string(),
-            preserve_english_terms: true,
-        },
-        expertise_map: ExpertiseMap {
-            mastery,
-            active_growth,
-            guardian_watch,
-        },
-        axioms: vec![
-            ConstitutionAxiom {
-                id: "AX-001".to_string(),
-                statement: ax1_stmt.to_string(),
-                reversibility: ax1_reversibility,
-                weight: ax1_weight,
-                review_horizon_days: horizon_days,
-            },
-            ConstitutionAxiom {
-                id: "AX-002".to_string(),
-                statement: ax2_stmt.to_string(),
-                reversibility: Reversibility::OneWayDoor,
-                weight: ax2_weight,
-                review_horizon_days: horizon_days,
-            },
-            ConstitutionAxiom {
-                id: "AX-003".to_string(),
-                statement: ax3_stmt.to_string(),
-                reversibility: ax3_reversibility,
-                weight: ax3_weight,
-                review_horizon_days: horizon_days,
-            },
-        ],
-    }
-}
+pub use crate::exocortex_calibrate::{
+    CALIBRATION_DILEMMAS, CalibrationDilemma, calibrate_constitution_from_answers,
+};
 
 // ============================================================================
 // §5.2 Tool 2 & Tool 4: `cortex_steelman_challenge` & `cortex_socratic_explain` (`P1.3`)
@@ -1739,5 +1460,86 @@ mod tests {
             reactivated_recall.active_hits.iter().any(|h| h.uid == "AX-002"),
             "re-added AX-002 must be recallable again"
         );
+    }
+
+    #[test]
+    fn adr0024_preset_yaml_validation_default_profile_stability_and_hardened_writer() {
+        let def = Constitution::default_profile();
+        assert_eq!(def.preset, None);
+        let def_yaml = def.to_yaml_string();
+        assert!(
+            !def_yaml.contains("\npreset:"),
+            "default_profile() must omit preset key: {def_yaml}"
+        );
+        let roundtrip = Constitution::from_yaml_str(&def_yaml).expect("parse default yaml");
+        assert_eq!(roundtrip.preset, None);
+        assert_eq!(roundtrip.canonical_blake3(), def.canonical_blake3());
+
+        // Quoted and unquoted canonical kebab-case preset values succeed.
+        let mut with_preset = def.clone();
+        with_preset.preset = Some(ConstitutionPreset::SystemsSecurity);
+        let quoted_yaml = with_preset.to_yaml_string();
+        assert!(quoted_yaml.contains("preset: \"systems-security\"\n"));
+        assert_eq!(
+            Constitution::from_yaml_str(&quoted_yaml).expect("quoted").preset,
+            Some(ConstitutionPreset::SystemsSecurity)
+        );
+        let unquoted_yaml =
+            quoted_yaml.replace("preset: \"systems-security\"", "preset: systems-security");
+        assert_eq!(
+            Constitution::from_yaml_str(&unquoted_yaml).expect("unquoted").preset,
+            Some(ConstitutionPreset::SystemsSecurity)
+        );
+
+        // Empty, null, uppercase, snake_case, or unknown preset values MUST fail closed.
+        for bad_line in [
+            "preset:",
+            "preset: null",
+            "preset: ~",
+            "preset: \"\"",
+            "preset: \"unknown\"",
+            "preset: \"web_saas\"",
+            "preset: \"Web-Saas\"",
+            "preset: 42",
+        ] {
+            let bad_yaml = quoted_yaml.replace("preset: \"systems-security\"", bad_line);
+            assert!(
+                Constitution::from_yaml_str(&bad_yaml).is_err(),
+                "yaml_lite must fail closed on `{bad_line}`"
+            );
+            assert!(
+                serde_yaml::from_str::<Constitution>(&bad_yaml).is_err(),
+                "serde_yaml must fail closed on `{bad_line}`"
+            );
+        }
+
+        // Hardened writer rejects symlinked ancestor, symlinked _genesis, and UID mismatch.
+        let base = std::env::temp_dir().join(format!("cx-exo-hardened-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_ws = base.join("real_ws");
+        fs::create_dir_all(&real_ws).unwrap();
+
+        let uid_err = def
+            .write_to_workspace_nofollow_for_uid(&real_ws, u32::MAX)
+            .expect_err("UID mismatch must fail closed");
+        assert_eq!(uid_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(uid_err.to_string().contains("UID mismatch"));
+
+        let sym_ws = base.join("sym_ws");
+        std::os::unix::fs::symlink(&real_ws, &sym_ws).unwrap();
+        let sym_err = def
+            .write_to_workspace_nofollow(&sym_ws)
+            .expect_err("symlinked workspace_root must fail closed");
+        assert_eq!(sym_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let written = with_preset
+            .write_to_workspace_nofollow(&real_ws)
+            .expect("hardened write succeeds");
+        let (reloaded, existed) = Constitution::load_from_workspace(&real_ws).unwrap();
+        assert!(existed);
+        assert_eq!(reloaded.preset, Some(ConstitutionPreset::SystemsSecurity));
+        assert_eq!(written, real_ws.join("_genesis/constitution.yaml"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

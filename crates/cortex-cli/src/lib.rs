@@ -9,6 +9,8 @@
 pub mod adr;
 pub mod bootstrap;
 pub mod calibrate;
+pub mod calibrate_personal;
+pub mod calibrate_personal_io;
 pub mod ci_check;
 pub mod cli;
 pub mod commands;

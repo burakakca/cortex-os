@@ -47,6 +47,7 @@ pub mod critic;
 pub mod db;
 pub mod ears_spec;
 pub mod exocortex;
+pub mod exocortex_calibrate;
 pub(crate) mod exocortex_cognitive;
 pub(crate) mod exocortex_socratic;
 pub mod exocortex_teach;
@@ -289,15 +290,16 @@ pub use path_policy_glob::{
     validate_path_policy_pattern, validate_relaxed_default_tier2a_pattern,
 };
 pub use policy_ratchet::{
-    ExternalHostPolicy, GitLocalWritePolicy, MAX_PERSONAL_PROFILE_BYTES, MAX_POLICY_CONTROLS_BYTES,
-    MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, POLICY_LOCK_LEGACY_SCHEMA_VERSION,
-    POLICY_LOCK_SCHEMA_VERSION, POLICY_LOCK_V1_1_SCHEMA_VERSION, POLICY_LOCK_V1_2_SCHEMA_VERSION,
-    PersonalExpertiseOverlay, PersonalProfile, PolicyControls, PolicyLockfile, PolicyTemplateKind,
-    UpgradePolicyLockState, build_constitution_from_template, check_egress_allowed,
-    check_required_axioms, check_rule_severities, compute_policy_lock,
-    compute_policy_lock_with_parent_floor, effective_quorum_floor, egress_strictness_rank,
-    find_ancestor_policy_lock_nofollow, load_verified_repo_path_policy_fast,
-    merge_personal_profile_into_constitution, merge_policy_ratchet, rule_severity_rank,
+    ConstitutionPreset, ExternalHostPolicy, GitLocalWritePolicy, MAX_PERSONAL_PROFILE_BYTES,
+    MAX_POLICY_CONTROLS_BYTES, MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME,
+    POLICY_LOCK_LEGACY_SCHEMA_VERSION, POLICY_LOCK_SCHEMA_VERSION, POLICY_LOCK_V1_1_SCHEMA_VERSION,
+    POLICY_LOCK_V1_2_SCHEMA_VERSION, PersonalExpertiseOverlay, PersonalProfile, PolicyControls,
+    PolicyLockfile, PolicyTemplateKind, UpgradePolicyLockState, build_constitution_from_template,
+    build_constitution_from_template_and_preset, check_egress_allowed, check_required_axioms,
+    check_rule_severities, compute_policy_lock, compute_policy_lock_with_parent_floor,
+    effective_quorum_floor, egress_strictness_rank, find_ancestor_policy_lock_nofollow,
+    load_verified_repo_path_policy_fast, merge_personal_profile_into_constitution,
+    merge_policy_ratchet, policy_controls_from_template_and_preset, rule_severity_rank,
     validate_policy_controls_paths, verify_legacy_v1_policy_lock_for_upgrade,
     verify_policy_lock_for_upgrade, verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
     verify_workspace_target_no_symlink_chain, write_policy_lock_nofollow,

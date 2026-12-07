@@ -161,7 +161,7 @@ impl Commands {
             | Self::Spec(_)
             | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroDb,
             Self::Calibrate(a) => {
-                if a.db.is_some() {
+                if a.db.is_some() && !a.personal {
                     CommandInitPolicy::LazyStatefulAllowed
                 } else {
                     CommandInitPolicy::StatelessZeroDb
@@ -874,6 +874,69 @@ mod tests {
                 assert_eq!(a.db, Some(PathBuf::from("/tmp/cortex.sqlite")));
             }
             _ => panic!("expected Calibrate"),
+        }
+    }
+
+    #[test]
+    fn adr0024_preset_and_personal_calibrate_cli_flags_and_policies() {
+        let parsed_personal_db = Cli::try_parse_from([
+            "cortex",
+            "calibrate",
+            "--personal",
+            "--db",
+            "/tmp/cortex.sqlite",
+        ])
+        .expect("parse calibrate --personal --db");
+        assert_eq!(
+            parsed_personal_db.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroDb,
+            "calibrate --personal must remain StatelessZeroDb even if --db is supplied"
+        );
+
+        let parsed_preset = Cli::try_parse_from([
+            "cortex",
+            "init",
+            "--template",
+            "strict",
+            "--preset",
+            "systems-security",
+            "--write-policy-lock",
+        ])
+        .expect("parse init --template --preset");
+        if let Some(Commands::Init(init_args)) = parsed_preset.command {
+            assert_eq!(init_args.template.as_deref(), Some("strict"));
+            assert_eq!(init_args.preset, Some(ConstitutionPresetArg::SystemsSecurity));
+            assert!(init_args.write_policy_lock);
+        } else {
+            panic!("expected Init subcommand");
+        }
+
+        let parsed_personal_flags = Cli::try_parse_from([
+            "cortex",
+            "calibrate",
+            "--personal",
+            "--profile",
+            "Staff Engineer",
+            "--lang",
+            "tr",
+            "--no-preserve-english-terms",
+            "--mastery",
+            "Rust:STAFF",
+            "--mastery",
+            "SQLite",
+            "--growth",
+            "Formal Verification",
+        ])
+        .expect("parse calibrate --personal ZPD flags");
+        if let Some(Commands::Calibrate(cal_args)) = parsed_personal_flags.command {
+            assert!(cal_args.personal);
+            assert_eq!(cal_args.profile.as_deref(), Some("Staff Engineer"));
+            assert_eq!(cal_args.lang.as_deref(), Some("tr"));
+            assert!(cal_args.no_preserve_english_terms);
+            assert_eq!(cal_args.mastery, vec!["Rust:STAFF", "SQLite"]);
+            assert_eq!(cal_args.growth, vec!["Formal Verification"]);
+        } else {
+            panic!("expected Calibrate subcommand");
         }
     }
 }

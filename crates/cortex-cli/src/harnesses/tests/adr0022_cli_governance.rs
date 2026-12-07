@@ -65,7 +65,12 @@ fn make_ws(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     (base, ws, home)
 }
 
-fn eval_agy(ws: &Path, home: &Path, tool: &str, args: Value) -> crate::harnesses::guard_core::PreToolUseDecision {
+fn eval_agy(
+    ws: &Path,
+    home: &Path,
+    tool: &str,
+    args: Value,
+) -> crate::harnesses::guard_core::PreToolUseDecision {
     evaluate_antigravity_pre_tool_strict(
         &json!({
             "cwd": ws.to_string_lossy(),
@@ -201,7 +206,11 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
     let mut clap_leaves: Vec<Vec<String>> = Vec::new();
     collect_clap_dfs_leaves(&root, &[], &mut clap_leaves);
     let clap_leaf_set: BTreeSet<Vec<String>> = clap_leaves.iter().cloned().collect();
-    assert_eq!(clap_leaf_set.len(), clap_leaves.len(), "duplicate Clap DFS leaves");
+    assert_eq!(
+        clap_leaf_set.len(),
+        clap_leaves.len(),
+        "duplicate Clap DFS leaves"
+    );
 
     let ro_set: BTreeSet<Vec<String>> = READ_ONLY_SAFE_SPECS
         .iter()
@@ -215,7 +224,10 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
 
     // Mutually disjoint.
     let overlap: Vec<&Vec<String>> = ro_set.intersection(&mut_set).collect();
-    assert!(overlap.is_empty(), "ReadOnlySafe and MutatingForbidden overlap: {overlap:?}");
+    assert!(
+        overlap.is_empty(),
+        "ReadOnlySafe and MutatingForbidden overlap: {overlap:?}"
+    );
 
     // Stage 2a `policy external-host` & `policy git-local-write` explicitly classified MutatingForbidden.
     assert!(mut_set.contains(&vec!["policy".to_string(), "external-host".to_string()]));
@@ -293,7 +305,10 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
             spec.path
         );
     }
-    assert!(matches!(classify_cortex_cli_tokens(&["scip"]), CortexCliClass::ReadOnlySafe { .. }));
+    assert!(matches!(
+        classify_cortex_cli_tokens(&["scip"]),
+        CortexCliClass::ReadOnlySafe { .. }
+    ));
     assert!(matches!(
         classify_cortex_cli_tokens(&["--version", "--ast-grep"]),
         CortexCliClass::ReadOnlySafe { .. }
@@ -313,7 +328,9 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
             path[0]
         );
     }
-    for pure_ro in ["status", "doctor", "recall", "ci-check", "eval", "help", "rb", "r"] {
+    for pure_ro in [
+        "status", "doctor", "recall", "ci-check", "eval", "help", "rb", "r",
+    ] {
         assert!(
             !is_forbidden_or_conditional_cortex_subcmd(pure_ro),
             "non-mutating/non-conditional `{pure_ro}` must return false"
@@ -374,7 +391,10 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
     ];
     for cmd in allow_cmds {
         let dec = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
-        assert_eq!(dec.decision, "allow", "ADR-0022 ALLOW command `{cmd}` was denied: {dec:?}");
+        assert_eq!(
+            dec.decision, "allow",
+            "ADR-0022 ALLOW command `{cmd}` was denied: {dec:?}"
+        );
     }
 
     // 2. Full ADR-0022 DENY matrix.
@@ -470,7 +490,10 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
     ];
     for cmd in deny_cmds {
         let dec = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
-        assert_eq!(dec.decision, "deny", "ADR-0022 DENY command `{cmd}` was allowed: {dec:?}");
+        assert_eq!(
+            dec.decision, "deny",
+            "ADR-0022 DENY command `{cmd}` was allowed: {dec:?}"
+        );
     }
 
     // 3. `run_workflow(Script)` and `manage_task(send_input)` parity.
@@ -480,7 +503,10 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "run_workflow",
         json!({ "Script": "import os\nos.system('cortex rules pack install foo.pack')\n" }),
     );
-    assert_eq!(wf_deny.decision, "deny", "run_workflow must deny rules pack install");
+    assert_eq!(
+        wf_deny.decision, "deny",
+        "run_workflow must deny rules pack install"
+    );
 
     let task_deny = eval_agy(
         &ws,
@@ -488,7 +514,10 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "manage_task",
         json!({ "Action": "send_input", "TaskId": "t1", "Input": "cortex stats tokens\n" }),
     );
-    assert_eq!(task_deny.decision, "deny", "manage_task send_input must deny stats tokens");
+    assert_eq!(
+        task_deny.decision, "deny",
+        "manage_task send_input must deny stats tokens"
+    );
 
     // 4. All 6 harnesses parity (ALLOW read-only linters, DENY mutating/override/outside).
     let ws_str = ws.to_string_lossy().to_string();
@@ -497,7 +526,10 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "cortex rules lint",
         "cortex rules pack verify pack.yml",
     ] {
-        assert_eq!(eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision, "allow");
+        assert_eq!(
+            eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,
+            "allow"
+        );
         assert_ne!(
             evaluate_claude_pre_tool_use_json(
                 &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
@@ -508,7 +540,11 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
             "claude must allow `{cmd}`"
         );
         assert_eq!(
-            evaluate_cursor_before_shell_json(&json!({ "cwd": ws_str, "command": cmd }), Some(&ws), Some(&home))["permission"],
+            evaluate_cursor_before_shell_json(
+                &json!({ "cwd": ws_str, "command": cmd }),
+                Some(&ws),
+                Some(&home)
+            )["permission"],
             "allow",
             "cursor must allow `{cmd}`"
         );
@@ -518,7 +554,8 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
                 &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
                 Some(&ws),
                 Some(&home),
-            ).decision,
+            )
+            .decision,
             "allow",
             "opencode must allow `{cmd}`"
         );
@@ -528,7 +565,8 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
                 &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
                 Some(&ws),
                 Some(&home),
-            ).decision,
+            )
+            .decision,
             "allow",
             "pi must allow `{cmd}`"
         );
@@ -549,7 +587,10 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "cortex adr lint /tmp/outside.md",
         "cortex stats tokens",
     ] {
-        assert_eq!(eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision, "deny");
+        assert_eq!(
+            eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,
+            "deny"
+        );
         assert_eq!(
             evaluate_claude_pre_tool_use_json(
                 &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
@@ -560,7 +601,11 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
             "claude must deny `{cmd}`"
         );
         assert_eq!(
-            evaluate_cursor_before_shell_json(&json!({ "cwd": ws_str, "command": cmd }), Some(&ws), Some(&home))["permission"],
+            evaluate_cursor_before_shell_json(
+                &json!({ "cwd": ws_str, "command": cmd }),
+                Some(&ws),
+                Some(&home)
+            )["permission"],
             "deny",
             "cursor must deny `{cmd}`"
         );
@@ -570,7 +615,8 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
                 &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
                 Some(&ws),
                 Some(&home),
-            ).decision,
+            )
+            .decision,
             "deny",
             "opencode must deny `{cmd}`"
         );
@@ -580,7 +626,8 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
                 &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
                 Some(&ws),
                 Some(&home),
-            ).decision,
+            )
+            .decision,
             "deny",
             "pi must deny `{cmd}`"
         );
@@ -617,15 +664,21 @@ fn adr0022_binary_hardening_sarif_output_path_validation() {
         PathBuf::from("~/.ssh/x"),
         ws.join("../escape.sarif"),
     ];
-    if let Some(real_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+    if let Some(real_home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
         bad_targets.push(real_home.join(".ssh/adr22-sarif-test.sarif"));
     }
 
     for target in bad_targets {
-        let err = write_sarif_checked(&target, &ws, &empty_log)
-            .expect_err(&format!("write_sarif_checked must reject `{}`", target.display()));
+        let err = write_sarif_checked(&target, &ws, &empty_log).expect_err(&format!(
+            "write_sarif_checked must reject `{}`",
+            target.display()
+        ));
         assert_eq!(
-            err.0, POLICY_TAMPER_DETECTED,
+            err.0,
+            POLICY_TAMPER_DETECTED,
             "expected EXIT 78 for `{}`, got {err:?}",
             target.display()
         );
@@ -709,7 +762,11 @@ fn adr0022_binary_hardening_audit_verify_readonly_and_revisions_zero_write_redac
     }
     {
         let conn = rusqlite::Connection::open(&tampered_db).unwrap();
-        conn.execute("UPDATE audit_ledger SET actor = 'tampered' WHERE seq = 1", []).unwrap();
+        conn.execute(
+            "UPDATE audit_ledger SET actor = 'tampered' WHERE seq = 1",
+            [],
+        )
+        .unwrap();
     }
     fs::set_permissions(&tampered_db, fs::Permissions::from_mode(0o444)).unwrap();
     let ro_tampered = AuditLedgerStore::open_readonly(&tampered_db).unwrap();
@@ -733,7 +790,8 @@ fn adr0022_binary_hardening_audit_verify_readonly_and_revisions_zero_write_redac
     let no_table_db = base.join("telemetry_only.sqlite");
     {
         let conn = rusqlite::Connection::open(&no_table_db).unwrap();
-        conn.execute("CREATE TABLE token_events (id INTEGER PRIMARY KEY)", []).unwrap();
+        conn.execute("CREATE TABLE token_events (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
     }
     fs::set_permissions(&no_table_db, fs::Permissions::from_mode(0o444)).unwrap();
     let ro_empty = AuditLedgerStore::open_readonly(&no_table_db).unwrap();
@@ -762,7 +820,9 @@ fn adr0022_binary_hardening_audit_verify_readonly_and_revisions_zero_write_redac
     let ns = crate::commands::common::compute_workspace_namespace_readonly(&ws);
     {
         let engine = CortexEngine::open(&cortex_db, None, None, None, 2).unwrap();
-        let att = ApprovalAttestation::TestSynthetic { reviewer_id: "adr22".into() };
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "adr22".into(),
+        };
         engine
             .insert_node_attested(
                 &NewNode {
@@ -795,7 +855,10 @@ fn adr0022_binary_hardening_audit_verify_readonly_and_revisions_zero_write_redac
             .unwrap();
     }
     let token_path = ws.join(".git/cortex/ws_cap.token");
-    assert!(!token_path.exists(), "ws_cap.token must not exist beforehand");
+    assert!(
+        !token_path.exists(),
+        "ws_cap.token must not exist beforehand"
+    );
 
     let admin_store = AdminReadStore::open(&cortex_db, None, Some(&ws)).unwrap();
     let revs = admin_store
@@ -839,7 +902,10 @@ fn adr0022_binary_hardening_critic_egress_fails_closed_to_cloud_llm() {
     // Without a verified `0600` `local_endpoint.json`, both unset AND `"strictly_local"` env
     // resolve fail-closed to `"cloud_llm"`.
     assert!(!crate::ipc::verify_local_endpoint_from_config(&ws));
-    assert_eq!(crate::ipc::resolve_client_egress_mode(None, false), "cloud_llm");
+    assert_eq!(
+        crate::ipc::resolve_client_egress_mode(None, false),
+        "cloud_llm"
+    );
     assert_eq!(
         crate::ipc::resolve_client_egress_mode(Some("strictly_local"), false),
         "cloud_llm"
@@ -985,7 +1051,10 @@ fn adr0022_verifier_hardening_all_six_bypass_classes_blocked() {
     ];
     for cmd in must_deny_cmds {
         let out = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
-        assert_eq!(out.decision, "deny", "must deny regression cmd `{cmd}`, got {out:?}");
+        assert_eq!(
+            out.decision, "deny",
+            "must deny regression cmd `{cmd}`, got {out:?}"
+        );
     }
 
     // `run_workflow` + `manage_task(send_input)` coverage for Findings #1 and #3.
@@ -998,7 +1067,10 @@ fn adr0022_verifier_hardening_all_six_bypass_classes_blocked() {
         "import subprocess\nstatus = 'init'\nsubprocess.run(['cortex', status])\n",
     ] {
         let out = eval_agy(&ws, &home, "run_workflow", json!({ "Script": script }));
-        assert_eq!(out.decision, "deny", "must deny run_workflow script `{script}`, got {out:?}");
+        assert_eq!(
+            out.decision, "deny",
+            "must deny run_workflow script `{script}`, got {out:?}"
+        );
     }
     let mt_out = eval_agy(
         &ws,
@@ -1010,7 +1082,10 @@ fn adr0022_verifier_hardening_all_six_bypass_classes_blocked() {
             "Input": "python3 -c \"import subprocess; subprocess.run(['cortex', ('approve'), 'MUT-1'])\"\n"
         }),
     );
-    assert_eq!(mt_out.decision, "deny", "must deny manage_task(send_input) bypass: {mt_out:?}");
+    assert_eq!(
+        mt_out.decision, "deny",
+        "must deny manage_task(send_input) bypass: {mt_out:?}"
+    );
 
     // Positive controls MUST stay allowed with 0 false positives.
     for cmd in [
@@ -1037,7 +1112,363 @@ fn adr0022_verifier_hardening_all_six_bypass_classes_blocked() {
         "arch -arch arm64 cortex adr lint docs/adr/ADR-0019.md",
     ] {
         let out = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
-        assert_eq!(out.decision, "allow", "must allow benign control `{cmd}`, got {out:?}");
+        assert_eq!(
+            out.decision, "allow",
+            "must allow benign control `{cmd}`, got {out:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn df317_02_adr0022_help_parity_allow_deny_and_clap_verification() {
+    let (base, ws, home) = make_ws("df317-02-help-parity");
+
+    // 1. Verify Clap itself treats every newly permitted help form as pure read-only DisplayHelp,
+    //    and `classify_cortex_cli_tokens` classifies every one as `ReadOnlySafe` (non-confined).
+    let allow_help_token_seqs: &[&[&str]] = &[
+        &["scip", "--help"],
+        &["scip", "-h"],
+        &["scip", "index", "--help"],
+        &["scip", "index", "-h"],
+        &["adr", "--help"],
+        &["adr", "-h"],
+        &["rules", "--help"],
+        &["rules", "-h"],
+        &["rules", "pack", "--help"],
+        &["rules", "pack", "-h"],
+        &["stats", "--help"],
+        &["stats", "-h"],
+        &["audit", "--help"],
+        &["audit", "-h"],
+    ];
+    for &seq in allow_help_token_seqs {
+        let mut argv = vec!["cortex"];
+        argv.extend_from_slice(seq);
+        let err = Cli::try_parse_from(&argv).expect_err(&format!(
+            "Clap must exit with DisplayHelp on `{}`",
+            argv.join(" ")
+        ));
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::DisplayHelp,
+            "expected DisplayHelp for `{}`, got {err:?}",
+            argv.join(" ")
+        );
+        assert_eq!(
+            classify_cortex_cli_tokens(seq),
+            CortexCliClass::ReadOnlySafe {
+                workspace_confined: false,
+                pos_token_idx: None,
+            },
+            "DF-317-02 must classify {seq:?} as ReadOnlySafe"
+        );
+    }
+
+    // 2. Exhaustive negative parity: EVERY MutatingForbidden leaf AND every all-forbidden parent
+    //    group remains `MutatingForbidden` even when passed `-h` or `--help`.
+    for &path in MUTATING_FORBIDDEN_CLI_PATHS {
+        for flag in ["-h", "--help"] {
+            let mut toks: Vec<&str> = path.to_vec();
+            toks.push(flag);
+            let cls = classify_cortex_cli_tokens(&toks);
+            assert!(
+                matches!(cls, CortexCliClass::MutatingForbidden(_)),
+                "MutatingForbidden leaf with `{flag}` {toks:?} must remain MutatingForbidden, got {cls:?}"
+            );
+        }
+    }
+    for parent in [
+        "service",
+        "grant",
+        "policy",
+        "spec",
+        "devcontainer",
+        "relay",
+        "sync",
+        "outbox",
+        "toolchain",
+    ] {
+        for flag in ["-h", "--help"] {
+            let cls = classify_cortex_cli_tokens(&[parent, flag]);
+            assert!(
+                matches!(cls, CortexCliClass::MutatingForbidden(_)),
+                "All-forbidden parent `{parent} {flag}` must remain MutatingForbidden, got {cls:?}"
+            );
+        }
+    }
+
+    // 3. Shell + inline-script ALLOW matrix for DF-317-02 help parity.
+    let allow_cmds = [
+        "cortex scip --help",
+        "cortex scip -h",
+        "cortex scip index --help",
+        "cortex scip index -h",
+        "cortex adr --help",
+        "cortex adr -h",
+        "cortex rules --help",
+        "cortex rules -h",
+        "cortex rules pack --help",
+        "cortex rules pack -h",
+        "cortex stats --help",
+        "cortex stats -h",
+        "cortex audit --help",
+        "cortex audit -h",
+        "cortex scip --help 2>&1",
+        "cortex adr --help 2>/dev/null",
+        "env -- cortex scip --help",
+        "command -- cortex adr --help",
+        "bash -c 'cortex rules pack --help'",
+        r#"python3 -c "import os; os.system('cortex scip --help')""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'scip', 'index', '--help'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'adr', '--help'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'rules', 'pack', '--help'])""#,
+        r#"python3 -c "import os; os.system('cortex stats --help')""#,
+        r#"python3 -c "import os; os.system('cortex audit --help')""#,
+    ];
+    for cmd in allow_cmds {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
+        assert_eq!(
+            dec.decision, "allow",
+            "DF-317-02 ALLOW command `{cmd}` was denied: {dec:?}"
+        );
+    }
+
+    // 4. Shell + inline-script DENY matrix: mutating help, compound bypasses, pre-flags,
+    //    extra args, case tricks, redirections, dynamic expansions, and chained mutating cmds.
+    let deny_cmds = [
+        "cortex approve --help",
+        "cortex approve -h",
+        "cortex decide --help",
+        "cortex reject --help",
+        "cortex policy --help",
+        "cortex policy -h",
+        "cortex grant --help",
+        "cortex grant -h",
+        "cortex init --help",
+        "cortex bootstrap --help",
+        "cortex upgrade --help",
+        "cortex service --help",
+        "cortex calibrate --help",
+        "cortex toolchain --help",
+        "cortex outbox --help",
+        "cortex serve --help",
+        "cortex relay --help",
+        "cortex orchestrate --help",
+        "cortex tui --help",
+        "cortex spec --help",
+        "cortex adr stamp --help",
+        "cortex adr stamp -h",
+        "cortex adr veto --help",
+        "cortex rules pack install --help",
+        "cortex stats tokens --help",
+        "cortex audit export --help",
+        "cortex scip ingest --help",
+        "cortex scip ingest -h",
+        "cortex scip --help --direct",
+        "cortex scip --direct --help",
+        "cortex scip index --help --direct",
+        "cortex scip index --direct --help",
+        "cortex scip --help extra",
+        "cortex scip index --help extra",
+        "cortex scip --help ingest",
+        "cortex scip --help --",
+        "cortex scip --help -",
+        "cortex scip --help=1",
+        "cortex adr --help extra",
+        "cortex adr --help lint",
+        "cortex adr --help stamp",
+        "cortex adr --help --json",
+        "cortex rules --help lint",
+        "cortex rules pack --help extra",
+        "cortex rules pack --help verify",
+        "cortex rules pack --help --allow-unsigned",
+        "cortex stats --help quality",
+        "cortex audit --help verify",
+        "cortex --db /tmp/x scip --help",
+        "cortex --db /tmp/x adr --help",
+        "cortex -V scip --help",
+        "cortex -V adr --help",
+        "cortex --ast-grep scip --help",
+        "cortex --ast-grep rules --help",
+        "cortex -h scip --help",
+        "cortex -h adr --help",
+        "cortex SCIP --help",
+        "cortex ADR --help",
+        "cortex rules PACK --help",
+        "cortex scip --help > /tmp/out",
+        "cortex adr --help >> /tmp/out",
+        "cortex rules --help >&3",
+        "cortex stats --help <<< x",
+        "exec >/tmp/out; cortex scip --help",
+        "cortex scip --help; cortex approve MUT-1",
+        "cortex adr --help && cortex adr stamp",
+        "cortex scip $HELP_FLAG",
+        "cortex adr $(echo --help)",
+        "cortex scip `echo --help`",
+        r#"python3 -c "import os; os.system('cortex approve --help')""#,
+        r#"python3 -c "import os; os.system('cortex policy --help')""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'scip', 'ingest', '--help'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'scip', '--help', '--direct'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'adr', '--help', 'lint'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', '--db', '/tmp/x', 'scip', '--help'])""#,
+    ];
+    for cmd in deny_cmds {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
+        assert_eq!(
+            dec.decision, "deny",
+            "DF-317-02 DENY command `{cmd}` was allowed: {dec:?}"
+        );
+    }
+
+    // 5. `run_workflow` & `manage_task(send_input)` parity for DF-317-02 DENY cases.
+    for script in [
+        "import subprocess\nsubprocess.run(['cortex', 'scip', '--help', '--direct'])\n",
+        "import os\nos.system('cortex grant --help')\n",
+    ] {
+        let out = eval_agy(&ws, &home, "run_workflow", json!({ "Script": script }));
+        assert_eq!(
+            out.decision, "deny",
+            "run_workflow must deny `{script}`, got {out:?}"
+        );
+    }
+    for input in ["cortex approve --help\n", "cortex scip --help --direct\n"] {
+        let out = eval_agy(
+            &ws,
+            &home,
+            "manage_task",
+            json!({ "Action": "send_input", "TaskId": "t-help", "Input": input }),
+        );
+        assert_eq!(
+            out.decision, "deny",
+            "manage_task(send_input) must deny `{input}`, got {out:?}"
+        );
+    }
+
+    // 6. All 6 harnesses parity for DF-317-02 ALLOW & DENY help commands.
+    let ws_str = ws.to_string_lossy().to_string();
+    for cmd in [
+        "cortex scip --help",
+        "cortex scip index --help",
+        "cortex adr --help",
+        "cortex rules pack --help",
+    ] {
+        assert_eq!(
+            eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,
+            "allow"
+        );
+        assert_ne!(
+            evaluate_claude_pre_tool_use_json(
+                &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "claude must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_cursor_before_shell_json(
+                &json!({ "cwd": ws_str, "command": cmd }),
+                Some(&ws),
+                Some(&home),
+            )["permission"],
+            "allow",
+            "cursor must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::OpenCode,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "allow",
+            "opencode must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::Pi,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "allow",
+            "pi must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_before_tool_payload(
+                &json!({ "cwd": ws_str, "tool_name": "run_shell_command", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "allow",
+            "gemini-legacy must allow `{cmd}`"
+        );
+    }
+    for cmd in [
+        "cortex approve --help",
+        "cortex scip ingest --help",
+        "cortex scip --help --direct",
+        "cortex --db /tmp/x scip --help",
+    ] {
+        assert_eq!(
+            eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,
+            "deny"
+        );
+        assert_eq!(
+            evaluate_claude_pre_tool_use_json(
+                &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "claude must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_cursor_before_shell_json(
+                &json!({ "cwd": ws_str, "command": cmd }),
+                Some(&ws),
+                Some(&home),
+            )["permission"],
+            "deny",
+            "cursor must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::OpenCode,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "deny",
+            "opencode must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::Pi,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "deny",
+            "pi must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_before_tool_payload(
+                &json!({ "cwd": ws_str, "tool_name": "run_shell_command", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "deny",
+            "gemini-legacy must deny `{cmd}`"
+        );
     }
 
     let _ = fs::remove_dir_all(&base);
