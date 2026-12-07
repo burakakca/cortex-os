@@ -98,6 +98,17 @@ export const CortexOsPlugin = {
     const lastPromptBySession = new Map<string, string>();
     const activePathsBySession = new Map<string, string[]>();
     const stopActiveBySession = new Map<string, boolean>();
+    const stepCountBySession = new Map<string, number>();
+    const warnedSessionHooks = new Set<string>();
+    const warnSessionHookOnce = (hookName: string, err: unknown) => {
+      if (warnedSessionHooks.has(hookName)) return;
+      if (warnedSessionHooks.size >= 32) warnedSessionHooks.clear();
+      warnedSessionHooks.add(hookName);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[CORTEX-OS WARNING] OpenCode session hook "${hookName}" unavailable (${msg}); PreToolUse security guard remains active.`
+      );
+    };
     const recordActivePath = (sid: string, raw: unknown) => {
       if (typeof raw !== "string") return;
       const p = raw.trim();
@@ -137,60 +148,8 @@ export const CortexOsPlugin = {
       }
     };
 
-    if (typeof ctx?.session?.hook === "function") {
-      await ctx.session.hook("prompt", (event: any) => {
-        const sid = String(event?.sessionID || "");
-        stopActiveBySession.delete(sid);
-        const files = Array.isArray(event?.prompt?.files) ? event.prompt.files : [];
-        for (const f of files) {
-          if (f && typeof f === "object") {
-            recordFileUri(sid, f.uri);
-            recordActivePath(sid, f.path ?? f.filePath ?? f.filename);
-          }
-        }
-        const text = typeof event?.prompt?.text === "string" ? event.prompt.text.trim() : "";
-        if (text) {
-          if (lastPromptBySession.size >= 256) lastPromptBySession.clear();
-          lastPromptBySession.set(sid, text);
-        }
-      });
-
-      await ctx.session.hook("context", (event: any) => {
-        const sid = String(event?.sessionID || "");
-        const prompt = (lastPromptBySession.get(sid) || latestUserPrompt(event?.messages)).trim();
-        if (!prompt) return;
-        collectPathsFromObj(sid, event);
-        const active_paths = activePathsBySession.get(sid) ?? [];
-        const reply = invokeCortexHook("pre-invocation", { cwd: ws, session_id: sid, prompt, active_paths }, 5000);
-        if (typeof reply.additionalContext === "string" && reply.additionalContext.length > 0 && Array.isArray(event?.system)) {
-          event.system.push({ type: "text", text: reply.additionalContext });
-        }
-      });
-
-      await ctx.session.hook("experimental.idle", async (event: any) => {
-        const sid = String(event?.sessionID || "");
-        if (!sid || typeof ctx?.session?.synthetic !== "function") return;
-        if (Array.isArray(event?.background) && event.background.some((w: any) => w?.sessionID === sid)) return;
-        const transcriptPath = String(
-          event?.transcriptPath || event?.transcript_path || ""
-        );
-        const stopHookActive = stopActiveBySession.get(sid) === true;
-        const reply = invokeCortexHook("stop", {
-          cwd: ws,
-          session_id: sid,
-          transcript_path: transcriptPath,
-          stop_hook_active: stopHookActive,
-        }, 20000);
-        if (!stopHookActive && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0) {
-          if (stopActiveBySession.size >= 256) stopActiveBySession.clear();
-          stopActiveBySession.set(sid, true);
-          await ctx.session.synthetic({ sessionID: sid, text: reply.reason });
-        } else {
-          stopActiveBySession.delete(sid);
-        }
-      });
-    }
-
+    // Register security enforcement FIRST so any error in optional/experimental session hooks
+    // can never disable `PreToolUse` protection.
     await ctx.tool.hook("execute.before", (event: any) => {
       const toolName = String(event?.tool ?? "");
       const args = event?.input ?? {};
@@ -207,6 +166,99 @@ export const CortexOsPlugin = {
         throw new Error(reply?.reason || "POLICY_TAMPER_DETECTED: blocked by CORTEX-OS hook-opencode");
       }
     });
+
+    if (typeof ctx?.session?.hook === "function") {
+      try {
+        await ctx.session.hook("prompt", (event: any) => {
+          const sid = String(event?.sessionID || "");
+          stopActiveBySession.delete(sid);
+          if (sid) {
+            if (stepCountBySession.size >= 256) stepCountBySession.clear();
+            stepCountBySession.set(sid, 0);
+          }
+          const files = Array.isArray(event?.prompt?.files) ? event.prompt.files : [];
+          for (const f of files) {
+            if (f && typeof f === "object") {
+              recordFileUri(sid, f.uri);
+              recordActivePath(sid, f.path ?? f.filePath ?? f.filename);
+            }
+          }
+          const text = typeof event?.prompt?.text === "string" ? event.prompt.text.trim() : "";
+          if (text) {
+            if (lastPromptBySession.size >= 256) lastPromptBySession.clear();
+            lastPromptBySession.set(sid, text);
+          }
+        });
+      } catch (err) {
+        warnSessionHookOnce("prompt", err);
+      }
+
+      try {
+        await ctx.session.hook("context", (event: any) => {
+          const sid = String(event?.sessionID || "");
+          const prompt = (lastPromptBySession.get(sid) || latestUserPrompt(event?.messages)).trim();
+          if (!prompt) return;
+          collectPathsFromObj(sid, event);
+          const active_paths = activePathsBySession.get(sid) ?? [];
+          let invocationNum: number | undefined;
+          if (sid) {
+            if (stepCountBySession.size >= 256) stepCountBySession.clear();
+            invocationNum = (stepCountBySession.get(sid) ?? 0) + 1;
+            stepCountBySession.set(sid, invocationNum);
+          }
+          const reply = invokeCortexHook("pre-invocation", {
+            cwd: ws,
+            session_id: sid,
+            prompt,
+            active_paths,
+            ...(invocationNum !== undefined ? { invocationNum } : {}),
+          }, 5000);
+          if (typeof reply.additionalContext === "string" && reply.additionalContext.length > 0 && Array.isArray(event?.system)) {
+            event.system.push({ type: "text", text: reply.additionalContext });
+          }
+        });
+      } catch (err) {
+        warnSessionHookOnce("context", err);
+      }
+
+      try {
+        await ctx.session.hook("experimental.idle", async (event: any) => {
+          const sid = String(event?.sessionID || "");
+          if (!sid) return;
+          if (Array.isArray(event?.background) && event.background.some((w: any) => w?.sessionID === sid)) return;
+          const transcriptPath = String(
+            event?.transcriptPath || event?.transcript_path || ""
+          );
+          const stopHookActive = stopActiveBySession.get(sid) === true;
+          const reply = invokeCortexHook("stop", {
+            cwd: ws,
+            session_id: sid,
+            transcript_path: transcriptPath,
+            stop_hook_active: stopHookActive,
+          }, 20000);
+          if (!stopHookActive && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0) {
+            if (typeof ctx?.session?.synthetic === "function") {
+              if (stopActiveBySession.size >= 256) stopActiveBySession.clear();
+              stopActiveBySession.set(sid, true);
+              await ctx.session.synthetic({ sessionID: sid, text: reply.reason });
+            } else {
+              warnSessionHookOnce(
+                "session.synthetic",
+                "ctx.session.synthetic unavailable; Stop continuation printed to stderr"
+              );
+              console.error(reply.reason);
+              stopActiveBySession.delete(sid);
+            }
+          } else {
+            stopActiveBySession.delete(sid);
+          }
+        });
+      } catch (err) {
+        warnSessionHookOnce("experimental.idle", err);
+      }
+    } else {
+      warnSessionHookOnce("session.hook", "ctx.session.hook is not a function");
+    }
   },
 };
 
