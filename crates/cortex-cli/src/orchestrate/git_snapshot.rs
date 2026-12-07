@@ -12,8 +12,8 @@ use crate::toolchain::sha256_file;
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::{
     MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, RepoPathPolicy,
-    is_orchestrate_protected_path_with_policy, load_verified_repo_path_policy_fast,
-    verify_policy_lock_str_canonical,
+    is_orchestrate_protected_path_with_policy, resolve_policy_lock_union_egress_strictly_local,
+    verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -329,34 +329,64 @@ fn split_nul_paths(stdout: &[u8]) -> Result<Vec<String>, (u8, String)> {
     Ok(out)
 }
 
-/// Load verified `task_base_oid:policy.lock.json ∪ worktree` [`RepoPathPolicy`] (`ADR-0011` §3),
-/// failing closed (`EXIT 78`) on any symlink, tamper, invalid glob, or unreadable lockfile blob.
+/// Verified `task_base_oid ∪ workspace` policy union (`ADR-0011` §3, `ADR-0026` §3).
+pub(crate) struct OrchestratePolicyUnion {
+    pub(crate) repo_path_policy: RepoPathPolicy,
+    pub(crate) strictly_local: bool,
+}
+
+/// Load and verify BOTH `task_base_oid:policy.lock.json` and `<workspace>/policy.lock.json`
+/// (`verify_policy_lock_nofollow`, never discarding `parent_controls_floor`), computing both
+/// the strictest custom path-policy union (`ADR-0011`) and the fail-closed `strictly_local`
+/// egress union (`ADR-0026` §3). Fails closed (`EXIT 78`) on any symlink, tamper, invalid glob,
+/// or non-canonical/untrimmed `egress_mode`.
+pub(crate) fn load_orchestrate_policy_union(
+    workspace: &Path,
+    task_base_oid: &str,
+) -> Result<OrchestratePolicyUnion, (u8, String)> {
+    let mut batch = GitBatchBlobReader::new(workspace);
+    let base_lock =
+        match batch.inspect_blob(task_base_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
+            GitTreeBlobOutcome::RegularUtf8(raw) => Some(
+                verify_policy_lock_str_canonical(&raw).map_err(|m| (POLICY_TAMPER_DETECTED, m))?,
+            ),
+            GitTreeBlobOutcome::Missing => None,
+            other => {
+                return Err((
+                    POLICY_TAMPER_DETECTED,
+                    format!(
+                        "POLICY_TAMPER_DETECTED: `{task_base_oid}:{POLICY_LOCK_FILENAME}` invalid ({other:?})"
+                    ),
+                ));
+            }
+        };
+    let caller_lock =
+        verify_policy_lock_nofollow(workspace).map_err(|m| (POLICY_TAMPER_DETECTED, m))?;
+    let strictly_local =
+        resolve_policy_lock_union_egress_strictly_local(base_lock.as_ref(), caller_lock.as_ref())
+            .map_err(|m| (POLICY_TAMPER_DETECTED, m))?;
+    let base_pol = match base_lock.as_ref() {
+        Some(lock) => RepoPathPolicy::from_controls(&lock.effective_controls)
+            .map_err(|m| (POLICY_TAMPER_DETECTED, m))?,
+        None => RepoPathPolicy::empty(),
+    };
+    let caller_pol = match caller_lock.as_ref() {
+        Some(lock) => RepoPathPolicy::from_controls(&lock.effective_controls)
+            .map_err(|m| (POLICY_TAMPER_DETECTED, m))?,
+        None => RepoPathPolicy::empty(),
+    };
+    Ok(OrchestratePolicyUnion {
+        repo_path_policy: base_pol.strictest_union(&caller_pol),
+        strictly_local,
+    })
+}
+
+/// Load verified `task_base_oid:policy.lock.json ∪ worktree` [`RepoPathPolicy`] (`ADR-0011` §3).
 pub(crate) fn load_orchestrate_repo_path_policy(
     workspace: &Path,
     task_base_oid: &str,
 ) -> Result<RepoPathPolicy, (u8, String)> {
-    let mut batch = GitBatchBlobReader::new(workspace);
-    let base_pol = match batch.inspect_blob(task_base_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES)
-    {
-        GitTreeBlobOutcome::RegularUtf8(raw) => {
-            let lock = verify_policy_lock_str_canonical(&raw)
-                .map_err(|m| (POLICY_TAMPER_DETECTED, m))?;
-            RepoPathPolicy::from_controls(&lock.effective_controls)
-                .map_err(|m| (POLICY_TAMPER_DETECTED, m))?
-        }
-        GitTreeBlobOutcome::Missing => RepoPathPolicy::empty(),
-        other => {
-            return Err((
-                POLICY_TAMPER_DETECTED,
-                format!(
-                    "POLICY_TAMPER_DETECTED: `{task_base_oid}:{POLICY_LOCK_FILENAME}` invalid ({other:?})"
-                ),
-            ));
-        }
-    };
-    let wt_pol = load_verified_repo_path_policy_fast(workspace)
-        .map_err(|m| (POLICY_TAMPER_DETECTED, m))?;
-    Ok(base_pol.strictest_union(&wt_pol))
+    load_orchestrate_policy_union(workspace, task_base_oid).map(|union| union.repo_path_policy)
 }
 
 /// Inspect all paths touched between `task_base_oid` and `snap_tree_oid` (`--no-renames` so both

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod advisory;
 pub mod approve;
 mod approve_tx;
 pub mod calibrate_cmd;

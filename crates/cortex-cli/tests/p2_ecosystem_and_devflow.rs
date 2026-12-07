@@ -539,6 +539,7 @@ fn secret_proxy_sanitizes_env_redacts_output_and_persists_0600_resume_checkpoint
         trace_id: "orch-trace-p2-001".to_string(),
         task_base_oid: "deadbeef".repeat(5),
         runner: "srt".to_string(),
+        agent: None,
         attempt: 2,
         last_feedback: "fix route guard".to_string(),
         last_tree_oid: Some("cafebabe".repeat(5)),

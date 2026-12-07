@@ -45,6 +45,7 @@ pub enum OrchestrateAgentHarness {
     /// OpenAI Codex CLI (`codex`).
     Codex,
     /// OpenCode CLI (`opencode run "<task>" --format json`).
+    #[serde(rename = "opencode")]
     OpenCode,
     /// Pi Coding Agent CLI (`pi -p "<task>"`).
     Pi,
@@ -130,13 +131,32 @@ pub fn build_pi_agent_cmd(task: &str) -> Result<String, String> {
     OrchestrateAgentHarness::Pi.build_command(task)
 }
 
-/// Resolve an `orchestrate --cmd` specification: expands optional `preset:<harness>:<task>`
-/// shorthand while preserving arbitrary raw `--cmd` shell strings 100% unchanged.
-pub fn resolve_orchestrate_agent_cmd(raw_cmd: &str) -> Result<String, String> {
+/// Resolve an `orchestrate --cmd` specification together with an optional explicit `--agent`
+/// harness flag (`ADR-0026` §2.3):
+/// - Expands `preset:<harness>:<task>` shorthand and infers `Some(harness)`.
+/// - Parses optional `--agent` (`antigravity == agy`, `claude-code == claude`).
+/// - Fails closed with `CLI_USAGE_ERROR` if both `--agent` and `preset:<harness>:` resolve to
+///   different harnesses.
+pub fn resolve_orchestrate_agent_cmd_and_harness(
+    raw_cmd: &str,
+    explicit_agent: Option<&str>,
+) -> Result<(String, Option<OrchestrateAgentHarness>), String> {
     let trimmed = raw_cmd.trim();
     if trimmed.is_empty() {
         return Err("`--cmd` must not be empty".to_string());
     }
+    let explicit_harness = match explicit_agent {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return Err(
+                    "CLI_USAGE_ERROR: `--agent` must not be empty (expected `agy`, `claude`, `codex`, `opencode`, or `pi`)"
+                        .to_string(),
+                );
+            }
+            Some(OrchestrateAgentHarness::parse(raw)?)
+        }
+        None => None,
+    };
     if let Some(rest) = trimmed.strip_prefix("preset:") {
         let Some((harness_str, task_str)) = rest.split_once(':') else {
             return Err(
@@ -144,8 +164,46 @@ pub fn resolve_orchestrate_agent_cmd(raw_cmd: &str) -> Result<String, String> {
                     .to_string(),
             );
         };
-        let harness = OrchestrateAgentHarness::parse(harness_str)?;
-        return harness.build_command(task_str);
+        let preset_harness = OrchestrateAgentHarness::parse(harness_str)?;
+        if let Some(explicit) = explicit_harness
+            && explicit != preset_harness
+        {
+            return Err(format!(
+                "CLI_USAGE_ERROR: conflicting `--agent {}` and `--cmd preset:{}:...` (harnesses must match)",
+                explicit.as_str(),
+                preset_harness.as_str()
+            ));
+        }
+        let expanded = preset_harness.build_command(task_str)?;
+        return Ok((expanded, Some(preset_harness)));
     }
-    Ok(raw_cmd.to_string())
+    Ok((raw_cmd.to_string(), explicit_harness))
+}
+
+/// Resolve an `orchestrate --cmd` specification: expands optional `preset:<harness>:<task>`
+/// shorthand while preserving arbitrary raw `--cmd` shell strings 100% unchanged.
+pub fn resolve_orchestrate_agent_cmd(raw_cmd: &str) -> Result<String, String> {
+    resolve_orchestrate_agent_cmd_and_harness(raw_cmd, None).map(|(cmd, _)| cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_harness_serde_tags_match_canonical_as_str_for_all_five_harnesses() {
+        for harness in [
+            OrchestrateAgentHarness::Agy,
+            OrchestrateAgentHarness::Claude,
+            OrchestrateAgentHarness::Codex,
+            OrchestrateAgentHarness::OpenCode,
+            OrchestrateAgentHarness::Pi,
+        ] {
+            let encoded = serde_json::to_value(harness).expect("serialize harness");
+            assert_eq!(encoded, serde_json::json!(harness.as_str()));
+            let decoded: OrchestrateAgentHarness =
+                serde_json::from_value(encoded).expect("deserialize harness");
+            assert_eq!(decoded, harness);
+        }
+    }
 }

@@ -1053,4 +1053,49 @@ mod tests {
             panic!("expected Calibrate subcommand");
         }
     }
+
+    #[test]
+    fn adr0026_orchestrate_agent_flag_parses_without_clap_aliases() {
+        let omitted = Cli::try_parse_from([
+            "cortex",
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--cmd",
+            "true",
+        ])
+        .expect("parse orchestrate without --agent");
+        match omitted.command {
+            Some(Commands::Orchestrate(args)) => assert_eq!(args.agent, None),
+            other => panic!("expected Orchestrate, got {other:?}"),
+        }
+
+        for raw_agent in [
+            "agy",
+            "antigravity",
+            "claude",
+            "claude-code",
+            "codex",
+            "opencode",
+            "pi",
+        ] {
+            let parsed = Cli::try_parse_from([
+                "cortex",
+                "orchestrate",
+                "--runner",
+                "srt",
+                "--agent",
+                raw_agent,
+                "--cmd",
+                "true",
+            ])
+            .unwrap_or_else(|err| panic!("parse --agent {raw_agent}: {err}"));
+            match parsed.command {
+                Some(Commands::Orchestrate(args)) => {
+                    assert_eq!(args.agent.as_deref(), Some(raw_agent));
+                }
+                other => panic!("expected Orchestrate, got {other:?}"),
+            }
+        }
+    }
 }

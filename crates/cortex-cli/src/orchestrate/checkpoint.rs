@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::agent_presets::OrchestrateAgentHarness;
 use super::sandbox_srt::{ensure_private_run_dir_0700, read_regular_nofollow_utf8};
 use crate::exit_codes::{
     CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED,
@@ -22,6 +23,8 @@ pub struct OrchestrateResumeCheckpoint {
     pub trace_id: String,
     pub task_base_oid: String,
     pub runner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<OrchestrateAgentHarness>,
     pub attempt: u8,
     pub last_feedback: String,
     pub last_tree_oid: Option<String>,
@@ -381,6 +384,7 @@ mod tests {
             trace_id: "trace-flag-inj-1".to_string(),
             task_base_oid: "0123456789abcdef".to_string(),
             runner: "srt".to_string(),
+            agent: None,
             attempt: 1,
             last_feedback: String::new(),
             last_tree_oid: None,

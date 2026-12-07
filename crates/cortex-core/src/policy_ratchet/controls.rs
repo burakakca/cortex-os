@@ -386,6 +386,20 @@ pub fn egress_strictness_rank(mode: &str) -> Option<u8> {
     }
 }
 
+/// Untrimmed exact `egress_mode` matcher (`ADR-0026` §3): accepts strictly `"strictly_local"`
+/// (`Ok(2)`) or `"cloud_llm"` (`Ok(1)`), failing closed with `POLICY_TAMPER_DETECTED` on any
+/// uppercase, leading/trailing whitespace, newline, or unrecognized value.
+pub fn egress_strictness_rank_exact(mode: &str) -> Result<u8, String> {
+    match mode {
+        "strictly_local" => Ok(2),
+        "cloud_llm" => Ok(1),
+        other => Err(format!(
+            "POLICY_TAMPER_DETECTED: invalid or non-canonical egress_mode `{}` (expected exact `strictly_local` or `cloud_llm`)",
+            other.escape_debug()
+        )),
+    }
+}
+
 /// Fail-closed check ensuring `effective_egress_mode` satisfies the locked `PolicyControls.egress_mode` floor.
 pub fn check_egress_allowed(
     controls: &PolicyControls,
@@ -736,5 +750,36 @@ mod tests {
                 .any(|m| m.contains("POLICY_AXIOM_EMPTY_STATEMENT")),
             "stub statement must still be rejected even under Startup"
         );
+    }
+
+    #[test]
+    fn adr0026_egress_strictness_rank_exact_rejects_untrimmed_uppercase_and_unknown() {
+        assert_eq!(egress_strictness_rank_exact("strictly_local"), Ok(2));
+        assert_eq!(egress_strictness_rank_exact("cloud_llm"), Ok(1));
+
+        for invalid in [
+            "STRICTLY_LOCAL",
+            "CLOUD_LLM",
+            " strictly_local ",
+            " strictly_local",
+            "strictly_local ",
+            "strictly_local\n",
+            " cloud_llm\n",
+            "\tcloud_llm",
+            "",
+            "local",
+            "offline",
+        ] {
+            let err = match egress_strictness_rank_exact(invalid) {
+                Err(err) => err,
+                Ok(rank) => {
+                    panic!("expected exact matcher rejection for `{invalid:?}`, got Ok({rank})")
+                }
+            };
+            assert!(
+                err.contains("POLICY_TAMPER_DETECTED"),
+                "expected POLICY_TAMPER_DETECTED for `{invalid:?}`, got: {err}"
+            );
+        }
     }
 }

@@ -543,6 +543,7 @@ fn orchestrate_quarantines_custom_tier2a_and_relaxed_github_and_injects_srt_deny
         workspace: repo.clone(),
         cortex_home: cortex_home.clone(),
         runner: "srt".to_string(),
+        agent: None,
         cmd: cmd.to_string(),
         base: Some(base_oid.clone()),
         worktree: false,

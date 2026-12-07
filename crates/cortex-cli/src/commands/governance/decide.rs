@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::advisory::maybe_emit_local_only_cloud_advisory;
 use super::sig_verify::{
     canonical_hitl_decide_payload, resolve_decide_sig_material, verify_hitl_decide_sshsig,
     OwnedDecisionScopeTarget, CORTEX_HITL_DECIDE_NAMESPACE, MAINTAINER_SSHSIG_CHANNEL,
@@ -246,6 +247,9 @@ pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptio
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
     };
+    let locked_egress_mode = policy_lock_opt
+        .as_ref()
+        .map(|lock| lock.effective_controls.egress_mode.as_str());
 
     // Fail closed on any `_genesis/maintainers.toml` tamper/parse error.
     let registry_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
@@ -366,6 +370,12 @@ pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptio
             if let Some(hint) = format_missing_adr_uid_hint(explicit_uid, &args.title, &rec.uid) {
                 eprintln!("{hint}");
             }
+            maybe_emit_local_only_cloud_advisory(
+                &ws,
+                "cortex decide",
+                rec.sensitivity,
+                locked_egress_mode,
+            );
             if args.json {
                 println!(
                     "{}",
@@ -381,9 +391,10 @@ pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptio
                 );
             } else {
                 println!(
-                    "cortex decide: recorded {} ({}, namespace={})",
+                    "cortex decide: recorded {} ({}, sensitivity={}, namespace={})",
                     rec.uid,
                     rec.epistemic_status.as_str(),
+                    rec.sensitivity.as_str(),
                     rec.namespace
                 );
             }

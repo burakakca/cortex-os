@@ -5,12 +5,14 @@
 use super::checkpoint::{OrchestrateResumeCheckpoint, append_resume_hint_to_cmd};
 use super::git_snapshot::{
     check_not_shallow_workspace, collect_ignored_protected_digests_with_policy,
-    load_orchestrate_repo_path_policy, resolve_task_base_oid,
+    load_orchestrate_policy_union, resolve_task_base_oid,
 };
-use super::runners::{OrchestrateRunnerKind, resolve_orchestrate_agent_cmd};
+use super::runners::{
+    OrchestrateAgentHarness, OrchestrateRunnerKind, resolve_orchestrate_agent_cmd_and_harness,
+};
 use super::sandbox_container::stage_container_use_env_if_needed;
 use super::sandbox_srt::{
-    StagedReadOnlyFile, ensure_private_run_dir_0700, load_trusted_srt_settings_bytes_with_policy,
+    SrtStagingConfig, StagedReadOnlyFile, build_staged_srt_settings, ensure_private_run_dir_0700,
 };
 use super::worktree::IsolatedWorktreeGuard;
 use super::{OrchestrateOptions, OrchestrateReport, generate_origin_trace_id};
@@ -19,6 +21,7 @@ use crate::exit_codes::{
     NEEDS_HUMAN_INTERVENTION, POLICY_TAMPER_DETECTED,
 };
 use crate::ipc::current_euid;
+use cortex_core::RepoPathPolicy;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -28,10 +31,14 @@ pub(crate) struct PreparedSandboxSession {
     pub(crate) max_attempts: u8,
     pub(crate) trace_id: String,
     pub(crate) runner_kind: OrchestrateRunnerKind,
+    pub(crate) resolved_agent: Option<OrchestrateAgentHarness>,
+    pub(crate) strictly_local: bool,
     pub(crate) effective_cmd: String,
     pub(crate) canon_workspace: PathBuf,
     pub(crate) task_base_oid: String,
+    pub(crate) initial_orch_policy: RepoPathPolicy,
     pub(crate) staged_srt: StagedReadOnlyFile,
+    pub(crate) staged_test_srt: Option<StagedReadOnlyFile>,
     pub(crate) staged_cu_env: Option<StagedReadOnlyFile>,
     pub(crate) ignored_baseline: BTreeMap<String, String>,
     pub(crate) ci_tier: u8,
@@ -127,6 +134,7 @@ fn validate_resume_checkpoint_binding(
     ckpt: &OrchestrateResumeCheckpoint,
     task_base_oid: &str,
     runner_kind: OrchestrateRunnerKind,
+    resolved_agent: Option<OrchestrateAgentHarness>,
     max_attempts: u8,
 ) -> Result<(), (u8, &'static str, String)> {
     if let Ok(env_trace) = std::env::var("CORTEX_ORIGIN_TRACE_ID") {
@@ -179,6 +187,17 @@ fn validate_resume_checkpoint_binding(
             ),
         ));
     }
+    if ckpt.agent != resolved_agent {
+        let ckpt_agent = ckpt.agent.map_or("none", OrchestrateAgentHarness::as_str);
+        let req_agent = resolved_agent.map_or("none", OrchestrateAgentHarness::as_str);
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            "POLICY_TAMPER_DETECTED",
+            format!(
+                "POLICY_TAMPER_DETECTED: checkpoint agent `{ckpt_agent}` does not match requested agent `{req_agent}`"
+            ),
+        ));
+    }
     if ckpt.attempt >= max_attempts {
         return Err((
             NEEDS_HUMAN_INTERVENTION,
@@ -226,12 +245,13 @@ impl PreparedSandboxSession {
             )
         };
 
-        // 1. Validate runner, command, workspace, shallow repo, and base OID BEFORE checkpoint load (`#64`).
+        // 1. Validate runner, agent/command, workspace, shallow repo, and base OID BEFORE checkpoint load (`#64`, `ADR-0026`).
         let runner_kind = OrchestrateRunnerKind::parse(&opts.runner)
             .map_err(|m| fail(&opts.runner, &prov, "", "", CORTEX_ERR_SHALLOW_REPO, "CLI_USAGE_ERROR", m))?;
         let rstr = runner_kind.as_str();
-        let mut effective_cmd = resolve_orchestrate_agent_cmd(&opts.cmd)
-            .map_err(|m| fail(rstr, &prov, "", "", CORTEX_ERR_SHALLOW_REPO, "CLI_USAGE_ERROR", m))?;
+        let (mut effective_cmd, resolved_agent) =
+            resolve_orchestrate_agent_cmd_and_harness(&opts.cmd, opts.agent.as_deref())
+                .map_err(|m| fail(rstr, &prov, "", "", CORTEX_ERR_SHALLOW_REPO, "CLI_USAGE_ERROR", m))?;
         let mut canon_workspace = fs::canonicalize(&opts.workspace).map_err(|e| {
             fail(rstr, &prov, "", "", CORTEX_ERR_SHALLOW_REPO, "CLI_USAGE_ERROR", format!("failed canonicalizing workspace `{}`: {e}", opts.workspace.display()))
         })?;
@@ -276,7 +296,14 @@ impl PreparedSandboxSession {
                 .map_err(|(c, m)| fail(rstr, rt_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
             let ckpt = OrchestrateResumeCheckpoint::load_nofollow(&crd, rt_id)
                 .map_err(|(c, m)| fail(rstr, rt_id, &task_base_oid, "", c, sym_for(c, "RESUME_CHECKPOINT_ERROR"), m))?;
-            if let Err((c, st, m)) = validate_resume_checkpoint_binding(opts, &ckpt, &task_base_oid, runner_kind, max_attempts) {
+            if let Err((c, st, m)) = validate_resume_checkpoint_binding(
+                opts,
+                &ckpt,
+                &task_base_oid,
+                runner_kind,
+                resolved_agent,
+                max_attempts,
+            ) {
                 let mut rep = fail(rstr, &ckpt.trace_id, &task_base_oid, "", c, st, m);
                 rep.attempts_used = ckpt.attempt;
                 return Err(rep);
@@ -299,6 +326,12 @@ impl PreparedSandboxSession {
         if let Some(sid) = resume_checkpoint.as_ref().and_then(|c| c.agent_session_id.as_deref()) {
             effective_cmd = append_resume_hint_to_cmd(&effective_cmd, sid);
         }
+
+        // 2.5. Load verified `task_base ∪ caller_workspace` policy & `strictly_local` union
+        //      BEFORE `--worktree` switches `canon_workspace` to a detached `task_base_oid`
+        //      checkout so uncommitted local tightening is never bypassed (`ADR-0026` §3).
+        let pre_worktree_policy = load_orchestrate_policy_union(&canon_workspace, &task_base_oid)
+            .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
 
         // 3. Optional isolated detached `git worktree` (re-verify run_dir outside worktree & `/tmp`).
         let worktree_guard = if opts.worktree {
@@ -327,20 +360,102 @@ impl PreparedSandboxSession {
             None
         };
 
-        // 4. Load verified `task_base ∪ worktree` path policy, stage immutable `0400` sandbox
-        //    profiles (injecting custom Tier-1/2A into SRT `denyWrite`), and record pre-run ignored baseline.
-        let orch_policy = load_orchestrate_repo_path_policy(&canon_workspace, &task_base_oid)
-            .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
-        let srt_bytes = load_trusted_srt_settings_bytes_with_policy(
-            &canon_workspace,
-            &task_base_oid,
-            opts.srt_settings_override.as_deref(),
-            &opts.cortex_home,
-            &orch_policy,
+        // 4. Combine `task_base ∪ caller_workspace ∪ worktree` policy, stage immutable `0400`
+        //    sandbox profiles (plus separate zero-egress `--test-cmd` profile for `--runner srt`),
+        //    and record pre-run ignored baseline (`ADR-0011`, `ADR-0026`).
+        let (orch_policy, strictly_local) = if worktree_guard.is_some() {
+            let wt_policy = load_orchestrate_policy_union(&canon_workspace, &task_base_oid)
+                .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
+            (
+                pre_worktree_policy
+                    .repo_path_policy
+                    .strictest_union(&wt_policy.repo_path_policy),
+                pre_worktree_policy.strictly_local || wt_policy.strictly_local,
+            )
+        } else {
+            (
+                pre_worktree_policy.repo_path_policy,
+                pre_worktree_policy.strictly_local,
+            )
+        };
+        let stage_err_state = |code: u8| {
+            if code == CORTEX_ERR_SHALLOW_REPO {
+                "CLI_USAGE_ERROR"
+            } else {
+                sym_for(code, "POLICY_TAMPER_DETECTED")
+            }
+        };
+        let primary_srt = build_staged_srt_settings(&SrtStagingConfig {
+            workspace: &canon_workspace,
+            task_base_oid: &task_base_oid,
+            explicit_override: opts.srt_settings_override.as_deref(),
+            cortex_home: &opts.cortex_home,
+            policy: &orch_policy,
+            resolved_agent,
+            strictly_local,
+            force_zero_egress: false,
+        })
+        .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, stage_err_state(c), m))?;
+        if runner_kind == OrchestrateRunnerKind::Srt
+            && !strictly_local
+            && opts.srt_settings_override.is_none()
+            && resolved_agent.is_none()
+            && primary_srt.staged_allowed_domains.is_empty()
+        {
+            eprintln!(
+                "ADVISORY: `cortex orchestrate --runner srt` staged zero-egress `network.allowedDomains: []` because no `--agent`, `preset:<harness>:`, or `--srt-settings` was provided. Pass `--agent <agy|claude|codex|opencode|pi>` or `--cmd \"preset:<harness>:<task>\"` to allow curated LLM API egress."
+            );
+        }
+        let staged_srt = StagedReadOnlyFile::stage_0400_in_run_dir(
+            &canon_run_dir,
+            "cortex-srt-settings",
+            &primary_srt.bytes,
         )
-        .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
-        let staged_srt = StagedReadOnlyFile::stage_0400_in_run_dir(&canon_run_dir, "cortex-srt-settings", &srt_bytes)
-            .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "SANDBOX_SETUP_FAILED", m))?;
+        .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "SANDBOX_SETUP_FAILED", m))?;
+        let staged_test_srt = if runner_kind == OrchestrateRunnerKind::Srt
+            && opts.test_cmd.as_ref().is_some_and(|s| !s.trim().is_empty())
+        {
+            let test_srt = build_staged_srt_settings(&SrtStagingConfig {
+                workspace: &canon_workspace,
+                task_base_oid: &task_base_oid,
+                explicit_override: opts.srt_settings_override.as_deref(),
+                cortex_home: &opts.cortex_home,
+                policy: &orch_policy,
+                resolved_agent,
+                strictly_local,
+                force_zero_egress: true,
+            })
+            .map_err(|(c, m)| {
+                fail(
+                    rstr,
+                    &trace_id,
+                    &task_base_oid,
+                    &staged_srt.expected_sha256,
+                    c,
+                    stage_err_state(c),
+                    m,
+                )
+            })?;
+            let staged_test = StagedReadOnlyFile::stage_0400_in_run_dir(
+                &canon_run_dir,
+                "cortex-srt-test-settings",
+                &test_srt.bytes,
+            )
+            .map_err(|(c, m)| {
+                fail(
+                    rstr,
+                    &trace_id,
+                    &task_base_oid,
+                    &staged_srt.expected_sha256,
+                    c,
+                    "SANDBOX_SETUP_FAILED",
+                    m,
+                )
+            })?;
+            Some(staged_test)
+        } else {
+            None
+        };
         let staged_cu_env = stage_container_use_env_if_needed(runner_kind, &canon_workspace, &task_base_oid, &canon_run_dir)
             .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, &staged_srt.expected_sha256, c, "SANDBOX_SETUP_FAILED", m))?;
         let ignored_baseline = collect_ignored_protected_digests_with_policy(&canon_workspace, &orch_policy)
@@ -352,10 +467,14 @@ impl PreparedSandboxSession {
             max_attempts,
             trace_id,
             runner_kind,
+            resolved_agent,
+            strictly_local,
             effective_cmd,
             canon_workspace,
             task_base_oid,
+            initial_orch_policy: orch_policy,
             staged_srt,
+            staged_test_srt,
             staged_cu_env,
             ignored_baseline,
             ci_tier,
