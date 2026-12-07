@@ -416,7 +416,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "cortex-admin"
-version = "3.16.0"
+version = "3.17.0"
 dependencies = [
  "anyhow",
  "cortex-core",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-cli"
-version = "3.16.0"
+version = "3.17.0"
 dependencies = [
  "anyhow",
  "ast-grep-config",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-core"
-version = "3.16.0"
+version = "3.17.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-sys"
-version = "3.16.0"
+version = "3.17.0"
 dependencies = [
  "libc",
 ]
