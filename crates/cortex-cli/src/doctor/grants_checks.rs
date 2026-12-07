@@ -15,6 +15,7 @@
 use crate::commands::common::compute_workspace_namespace_readonly;
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
+use crate::grants::reauth::audit_reauth_store_readonly;
 use crate::grants::{audit_grants_store_readonly, current_unix_secs};
 use cortex_core::grants::{
     ActiveGrant, GrantDuration, GrantStatus, is_grant_currently_valid, is_standing_grant_overdue,
@@ -38,6 +39,57 @@ fn is_grant_active_for_audit(g: &ActiveGrant, now_unix: u64) -> bool {
     is_grant_currently_valid(g, now_unix, sid_opt)
 }
 
+fn doc12_error_result(
+    err_str: String,
+    first_failure: &mut Option<(CanonicalExitCode, String)>,
+) -> Doc12Result {
+    if crate::doctor::is_os_sandbox_eperm_msg(&err_str) {
+        let msg = format!(
+            "SANDBOX_EPERM: cannot audit `$CORTEX_HOME/grants` under OS sandbox: {err_str}"
+        );
+        if first_failure.is_none() {
+            *first_failure = Some((CanonicalExitCode::SandboxUnavailable, msg.clone()));
+        }
+        Doc12Result {
+            summary_label: "sandbox_restricted".to_string(),
+            active_grants: 0,
+            standing_grants: 0,
+            overdue_standing_grants: 0,
+            check: DoctorCheckResult {
+                id: "DOC-12".to_string(),
+                title: "Scoped Access Grants Audit".to_string(),
+                status: "sandbox_restricted".to_string(),
+                detail: msg,
+                remediation: Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string()),
+            },
+        }
+    } else {
+        let msg = format!("GRANT_STORE_TAMPERED: {err_str}");
+        if first_failure
+            .as_ref()
+            .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
+        {
+            *first_failure = Some((CanonicalExitCode::PolicyTamperDetected, msg.clone()));
+        }
+        Doc12Result {
+            summary_label: "fail".to_string(),
+            active_grants: 0,
+            standing_grants: 0,
+            overdue_standing_grants: 0,
+            check: DoctorCheckResult {
+                id: "DOC-12".to_string(),
+                title: "Scoped Access Grants Audit".to_string(),
+                status: "fail".to_string(),
+                detail: msg,
+                remediation: Some(
+                    "Inspect `$CORTEX_HOME/grants/` permissions (0700 dir / 0600 files), symlinks, and MAC integrity, or remove `$CORTEX_HOME/grants/` to reset to strict default-deny."
+                        .to_string(),
+                ),
+            },
+        }
+    }
+}
+
 /// Evaluate `DOC-12` ("Scoped Access Grants Audit") at deterministic timestamp `now_unix`.
 pub fn run_doc12_access_grants_check(
     workspace: &Path,
@@ -48,67 +100,39 @@ pub fn run_doc12_access_grants_check(
     let grants_dir = cortex_home.join("grants");
     let workspace_ns = compute_workspace_namespace_readonly(workspace);
 
-    match audit_grants_store_readonly(&grants_dir, &workspace_ns) {
-        Ok(None) => Doc12Result {
-            summary_label: "ok".to_string(),
-            active_grants: 0,
-            standing_grants: 0,
-            overdue_standing_grants: 0,
-            check: DoctorCheckResult {
-                id: "DOC-12".to_string(),
-                title: "Scoped Access Grants Audit".to_string(),
-                status: "ok".to_string(),
-                detail: "0 active grants; grant store not initialized (clean baseline)".to_string(),
-                remediation: None,
-            },
-        },
-        Err(err) => {
-            let err_str = err.to_string();
-            if crate::doctor::is_os_sandbox_eperm_msg(&err_str) {
-                let msg = format!("SANDBOX_EPERM: cannot audit `$CORTEX_HOME/grants` under OS sandbox: {err_str}");
-                if first_failure.is_none() {
-                    *first_failure = Some((CanonicalExitCode::SandboxUnavailable, msg.clone()));
-                }
-                Doc12Result {
-                    summary_label: "sandbox_restricted".to_string(),
-                    active_grants: 0,
-                    standing_grants: 0,
-                    overdue_standing_grants: 0,
-                    check: DoctorCheckResult {
-                        id: "DOC-12".to_string(),
-                        title: "Scoped Access Grants Audit".to_string(),
-                        status: "sandbox_restricted".to_string(),
-                        detail: msg,
-                        remediation: Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string()),
-                    },
-                }
-            } else {
-                let msg = format!("GRANT_STORE_TAMPERED: {err_str}");
-                if first_failure
-                    .as_ref()
-                    .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
-                {
-                    *first_failure = Some((CanonicalExitCode::PolicyTamperDetected, msg.clone()));
-                }
-                Doc12Result {
-                    summary_label: "fail".to_string(),
-                    active_grants: 0,
-                    standing_grants: 0,
-                    overdue_standing_grants: 0,
-                    check: DoctorCheckResult {
-                        id: "DOC-12".to_string(),
-                        title: "Scoped Access Grants Audit".to_string(),
-                        status: "fail".to_string(),
-                        detail: msg,
-                        remediation: Some(
-                            "Inspect `$CORTEX_HOME/grants/` permissions (0700 dir / 0600 files), symlinks, and MAC integrity, or remove `$CORTEX_HOME/grants/` to reset to strict default-deny."
-                                .to_string(),
-                        ),
-                    },
-                }
-            }
+    let snap_opt = match audit_grants_store_readonly(&grants_dir, &workspace_ns) {
+        Ok(None) => {
+            return Doc12Result {
+                summary_label: "ok".to_string(),
+                active_grants: 0,
+                standing_grants: 0,
+                overdue_standing_grants: 0,
+                check: DoctorCheckResult {
+                    id: "DOC-12".to_string(),
+                    title: "Scoped Access Grants Audit".to_string(),
+                    status: "ok".to_string(),
+                    detail: "0 active grants; grant store not initialized (clean baseline)"
+                        .to_string(),
+                    remediation: None,
+                },
+            };
         }
-        Ok(Some(None)) => Doc12Result {
+        Err(err) => return doc12_error_result(err.to_string(), first_failure),
+        Ok(Some(snap_opt)) => snap_opt,
+    };
+
+    let reauth_count = match audit_reauth_store_readonly(&grants_dir) {
+        Ok(count) => count,
+        Err(err) => return doc12_error_result(err.to_string(), first_failure),
+    };
+    let reauth_suffix = if reauth_count > 0 {
+        format!(", reauth_sessions={reauth_count}")
+    } else {
+        String::new()
+    };
+
+    match snap_opt {
+        None => Doc12Result {
             summary_label: "ok".to_string(),
             active_grants: 0,
             standing_grants: 0,
@@ -117,12 +141,13 @@ pub fn run_doc12_access_grants_check(
                 id: "DOC-12".to_string(),
                 title: "Scoped Access Grants Audit".to_string(),
                 status: "ok".to_string(),
-                detail: "verified grant store (active_grants=0, standing=0, overdue_standing=0)"
-                    .to_string(),
+                detail: format!(
+                    "verified grant store (active_grants=0, standing=0, overdue_standing=0{reauth_suffix})"
+                ),
                 remediation: None,
             },
         },
-        Ok(Some(Some(snap))) => {
+        Some(snap) => {
             let mut active_grants = 0usize;
             let mut standing_entries: Vec<(&ActiveGrant, bool)> = Vec::new();
 
@@ -142,7 +167,8 @@ pub fn run_doc12_access_grants_check(
             }
 
             // Sort overdue standing grants first so remediation surfaces urgent renewals first.
-            standing_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.grant_id.cmp(&b.0.grant_id)));
+            standing_entries
+                .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.grant_id.cmp(&b.0.grant_id)));
 
             let standing_count = standing_entries.len();
             let overdue_count = standing_entries.iter().filter(|(_, ov)| *ov).count();
@@ -158,7 +184,9 @@ pub fn run_doc12_access_grants_check(
                     .take(6)
                     .map(|(g, ov)| {
                         let next_rev = match &g.duration {
-                            GrantDuration::Standing { next_review_at, .. } => next_review_at.as_str(),
+                            GrantDuration::Standing { next_review_at, .. } => {
+                                next_review_at.as_str()
+                            }
                             _ => "unknown",
                         };
                         if *ov {
@@ -198,7 +226,7 @@ pub fn run_doc12_access_grants_check(
                         title: "Scoped Access Grants Audit".to_string(),
                         status: "warn".to_string(),
                         detail: format!(
-                            "active_grants={active_grants}, standing={standing_count}, overdue_standing={overdue_count}; standing_grants=[{}]",
+                            "active_grants={active_grants}, standing={standing_count}, overdue_standing={overdue_count}{reauth_suffix}; standing_grants=[{}]",
                             previews.join(", ")
                         ),
                         remediation: Some(format!(
@@ -218,7 +246,7 @@ pub fn run_doc12_access_grants_check(
                         title: "Scoped Access Grants Audit".to_string(),
                         status: "ok".to_string(),
                         detail: format!(
-                            "verified grant store (active_grants={active_grants}, standing=0, overdue_standing=0)"
+                            "verified grant store (active_grants={active_grants}, standing=0, overdue_standing=0{reauth_suffix})"
                         ),
                         remediation: None,
                     },
@@ -306,7 +334,8 @@ mod tests {
         );
 
         let mut first_failure = None;
-        let doc12 = run_doc12_access_grants_check(&ws, &cortex_home, 1_700_000_000, &mut first_failure);
+        let doc12 =
+            run_doc12_access_grants_check(&ws, &cortex_home, 1_700_000_000, &mut first_failure);
         assert_eq!(doc12.check.status, "ok");
         assert!(first_failure.is_none());
 
@@ -376,6 +405,86 @@ mod tests {
         // Verify namespace digest matches `resolve_workspace_namespace` identically.
         let ns_full = resolve_workspace_namespace(&ws, None);
         assert_eq!(ns_readonly, ns_full);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc12_audits_reauth_store_readonly_and_fails_closed_on_tamper() {
+        use crate::grants::reauth::{REAUTH_SESSIONS_FILENAME, mint_reauth_session_in_store};
+        use crate::ipc::current_euid;
+        use cortex_sys::proc::ProcInfo;
+
+        let root = std::env::temp_dir().join(format!(
+            "cx-doc12-reauth-{}-{}",
+            std::process::id(),
+            crate::xml_envelope::generate_csprng_nonce_128()
+                .unwrap_or_else(|_| "abcdef12".to_string())
+                .chars()
+                .take(8)
+                .collect::<String>()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("repo");
+        let cortex_home = root.join("cortex_home");
+        let grants_dir = cortex_home.join("grants");
+        let events_db = cortex_home.join("events.sqlite");
+        let fake_bin = root.join("parent-node");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::write(&fake_bin, "#!/bin/sh\n").expect("write bin");
+        let canonical_bin = fs::canonicalize(&fake_bin)
+            .expect("canon bin")
+            .to_string_lossy()
+            .into_owned();
+        let ws_ns = compute_workspace_namespace_readonly(&ws);
+        let now = 1_795_000_000u64;
+
+        let proc_info = ProcInfo {
+            pid: 6123,
+            ppid: 1,
+            pgid: 6123,
+            sid: 6123,
+            uid: current_euid(),
+            exe_path: Some(canonical_bin.clone()),
+            comm: Some("parent-node".to_string()),
+            has_controlling_tty: false,
+            start_time_token: Some(77_889),
+        };
+        mint_reauth_session_in_store(
+            &grants_dir,
+            &events_db,
+            &ws_ns,
+            &proc_info,
+            &canonical_bin,
+            77_889,
+            3_600,
+            now,
+        )
+        .expect("mint reauth");
+
+        let mut first_failure = None;
+        let ok_res = run_doc12_access_grants_check(&ws, &cortex_home, now + 5, &mut first_failure);
+        assert_eq!(ok_res.check.status, "ok");
+        assert!(ok_res.check.detail.contains("reauth_sessions=1"));
+        assert!(first_failure.is_none());
+
+        // Tamper 1 byte of reauth_sessions.json -> DOC-12 fails closed with EXIT 78.
+        let sessions_path = grants_dir.join(REAUTH_SESSIONS_FILENAME);
+        let mut raw = fs::read(&sessions_path).expect("read reauth");
+        if let Some(pos) = raw.windows(6).position(|w| w == b"REAUTH") {
+            raw[pos] = b'X';
+        }
+        fs::write(&sessions_path, &raw).expect("write tampered");
+
+        let mut tamper_failure = None;
+        let fail_res =
+            run_doc12_access_grants_check(&ws, &cortex_home, now + 10, &mut tamper_failure);
+        assert_eq!(fail_res.check.status, "fail");
+        assert!(fail_res.check.detail.contains("GRANT_STORE_TAMPERED"));
+        assert_eq!(
+            tamper_failure.expect("failure set").0,
+            CanonicalExitCode::PolicyTamperDetected
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

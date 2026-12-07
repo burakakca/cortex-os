@@ -11,12 +11,12 @@
 
 #![forbid(unsafe_code)]
 
-pub(crate) use super::trusted_roots::{
-    is_systemd_user_root, is_trusted_session_root_with_home, load_admin_trusted_session_roots,
-    OsPlatform,
-};
 #[cfg(test)]
 pub(crate) use super::trusted_roots::load_admin_trusted_session_roots_from;
+pub(crate) use super::trusted_roots::{
+    OsPlatform, is_systemd_user_root, is_trusted_session_root_with_home,
+    load_admin_trusted_session_roots,
+};
 
 use crate::ipc::current_euid;
 use cortex_sys::proc::{self, ProcInfo};
@@ -37,6 +37,24 @@ pub enum PeerTraceInspection {
     Clean,
     /// OS inspection failed or reached an untrusted/reparented/orphan boundary (fail closed).
     Unverified(String),
+}
+
+/// Detailed OS-level process ancestry inspection result (`ADR-0027`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerAncestryInspection {
+    /// Fail-closed quarantine verdict (`Clean`, `FoundTrace`, or `Unverified`).
+    pub verdict: PeerTraceInspection,
+    /// Inspected process ancestry chain from peer (`chain[0]`) upward toward the root.
+    pub chain: Vec<ProcInfo>,
+    /// True ONLY when every same-UID hop up to PID 1 / daemon / UID 0 succeeded `read_info`
+    /// AND `read_origin_trace == Ok(None)`. Always `false` on `FoundTrace`, `>8` hops, cycles,
+    /// `>256 KiB` env errors, `EACCES`, foreign non-root UIDs, or invalid PIDs.
+    pub all_hops_env_clean: bool,
+    /// Sole PID-1 root ancestor (or Linux direct child under verified `systemd --user`) eligible
+    /// for `ReauthSessionAttestation` matching when `verdict` is `Unverified` at PID 1 /
+    /// `systemd --user` with `all_hops_env_clean == true`. Always `None` on `Clean`, `FoundTrace`,
+    /// `>8` hops, cycles, env errors, or foreign UIDs.
+    pub orphan_reauth_candidate: Option<ProcInfo>,
 }
 
 pub(crate) trait ProcInspector {
@@ -200,6 +218,38 @@ fn verify_pid1_root_chain(
     PeerTraceInspection::Clean
 }
 
+fn select_orphan_reauth_candidate(
+    chain: &[ProcInfo],
+    expected_uid: u32,
+    platform: OsPlatform,
+    extra_trusted_roots: &[String],
+    home_dir: Option<&Path>,
+) -> Option<ProcInfo> {
+    let root = chain.last()?;
+    let candidate = if platform == OsPlatform::Linux
+        && is_systemd_user_root(root)
+        && is_trusted_session_root_with_home(
+            root,
+            expected_uid,
+            platform,
+            extra_trusted_roots,
+            home_dir,
+        ) {
+        if chain.len() < 2 {
+            return None;
+        }
+        &chain[chain.len() - 2]
+    } else {
+        root
+    };
+    if candidate.pid > 1 && candidate.uid == expected_uid && candidate.start_time_token.is_some() {
+        Some(candidate.clone())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn inspect_ancestry_with<I: ProcInspector>(
     peer_pid: u32,
     daemon_pid: u32,
@@ -220,6 +270,7 @@ pub(crate) fn inspect_ancestry_with<I: ProcInspector>(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_ancestry_with_home<I: ProcInspector>(
     peer_pid: u32,
     daemon_pid: u32,
@@ -229,8 +280,55 @@ pub(crate) fn inspect_ancestry_with_home<I: ProcInspector>(
     home_dir: Option<&Path>,
     inspector: &mut I,
 ) -> PeerTraceInspection {
+    inspect_ancestry_detailed_with_home(
+        peer_pid,
+        daemon_pid,
+        expected_uid,
+        platform,
+        extra_trusted_roots,
+        home_dir,
+        inspector,
+    )
+    .verdict
+}
+
+fn unverified_inspection(reason: String, chain: Vec<ProcInfo>) -> PeerAncestryInspection {
+    PeerAncestryInspection {
+        verdict: PeerTraceInspection::Unverified(reason),
+        chain,
+        all_hops_env_clean: false,
+        orphan_reauth_candidate: None,
+    }
+}
+
+fn all_chain_hops_match_uid(chain: &[ProcInfo], expected_uid: u32) -> bool {
+    !chain.is_empty()
+        && chain
+            .iter()
+            .all(|node| expected_uid == 0 || node.uid == expected_uid)
+}
+
+fn clean_inspection(chain: Vec<ProcInfo>, expected_uid: u32) -> PeerAncestryInspection {
+    let all_hops_env_clean = all_chain_hops_match_uid(&chain, expected_uid);
+    PeerAncestryInspection {
+        verdict: PeerTraceInspection::Clean,
+        chain,
+        all_hops_env_clean,
+        orphan_reauth_candidate: None,
+    }
+}
+
+pub(crate) fn inspect_ancestry_detailed_with_home<I: ProcInspector>(
+    peer_pid: u32,
+    daemon_pid: u32,
+    expected_uid: u32,
+    platform: OsPlatform,
+    extra_trusted_roots: &[String],
+    home_dir: Option<&Path>,
+    inspector: &mut I,
+) -> PeerAncestryInspection {
     if peer_pid <= 1 || peer_pid > i32::MAX as u32 {
-        return PeerTraceInspection::Unverified(format!("invalid peer PID {peer_pid}"));
+        return unverified_inspection(format!("invalid peer PID {peer_pid}"), Vec::new());
     }
 
     let mut seen = HashSet::new();
@@ -239,7 +337,7 @@ pub(crate) fn inspect_ancestry_with_home<I: ProcInspector>(
 
     for hop in 0..=MAX_PEER_ANCESTOR_HOPS {
         if cur_pid <= 1 {
-            return verify_pid1_root_chain(
+            let verdict = verify_pid1_root_chain(
                 &chain,
                 hop,
                 expected_uid,
@@ -247,42 +345,74 @@ pub(crate) fn inspect_ancestry_with_home<I: ProcInspector>(
                 extra_trusted_roots,
                 home_dir,
             );
+            let all_hops_env_clean = all_chain_hops_match_uid(&chain, expected_uid);
+            let orphan_reauth_candidate =
+                if matches!(verdict, PeerTraceInspection::Unverified(_)) && all_hops_env_clean {
+                    select_orphan_reauth_candidate(
+                        &chain,
+                        expected_uid,
+                        platform,
+                        extra_trusted_roots,
+                        home_dir,
+                    )
+                } else {
+                    None
+                };
+            return PeerAncestryInspection {
+                verdict,
+                chain,
+                all_hops_env_clean,
+                orphan_reauth_candidate,
+            };
         }
         if !seen.insert(cur_pid) {
-            return PeerTraceInspection::Unverified(format!(
-                "process ancestry cycle at PID {cur_pid}"
-            ));
+            return unverified_inspection(
+                format!("process ancestry cycle at PID {cur_pid}"),
+                chain,
+            );
         }
         if hop > 0 && cur_pid == daemon_pid {
-            return PeerTraceInspection::Clean;
+            return clean_inspection(chain, expected_uid);
         }
 
         let info = match inspector.read_info(cur_pid) {
             Ok(info) => info,
-            Err(e) => {
-                return PeerTraceInspection::Unverified(format!(
-                    "failed inspecting PID {cur_pid} at hop {hop}: {e}"
-                ));
+            Err(read_err) => {
+                return unverified_inspection(
+                    format!("failed inspecting PID {cur_pid} at hop {hop}: {read_err}"),
+                    chain,
+                );
             }
         };
 
         if hop > 0 && expected_uid != 0 && info.uid != expected_uid {
             if info.uid == 0 {
-                return PeerTraceInspection::Clean;
+                return clean_inspection(chain, expected_uid);
             }
-            return PeerTraceInspection::Unverified(format!(
-                "unexpected foreign UID {} at PID {cur_pid} hop {hop}",
-                info.uid
-            ));
+            return unverified_inspection(
+                format!(
+                    "unexpected foreign UID {} at PID {cur_pid} hop {hop}",
+                    info.uid
+                ),
+                chain,
+            );
         }
 
         match inspector.read_origin_trace(cur_pid) {
-            Ok(Some(trace)) => return PeerTraceInspection::FoundTrace(trace),
+            Ok(Some(trace)) => {
+                return PeerAncestryInspection {
+                    verdict: PeerTraceInspection::FoundTrace(trace),
+                    chain,
+                    all_hops_env_clean: false,
+                    orphan_reauth_candidate: None,
+                };
+            }
             Ok(None) => {}
-            Err(e) => {
-                return PeerTraceInspection::Unverified(format!(
-                    "failed reading PID {cur_pid} environment at hop {hop}: {e}"
-                ));
+            Err(env_err) => {
+                return unverified_inspection(
+                    format!("failed reading PID {cur_pid} environment at hop {hop}: {env_err}"),
+                    chain,
+                );
             }
         }
 
@@ -291,14 +421,17 @@ pub(crate) fn inspect_ancestry_with_home<I: ProcInspector>(
         cur_pid = next_pid;
     }
 
-    PeerTraceInspection::Unverified(format!(
-        "process ancestry exceeded {MAX_PEER_ANCESTOR_HOPS} hops without reaching verified root"
-    ))
+    unverified_inspection(
+        format!(
+            "process ancestry exceeded {MAX_PEER_ANCESTOR_HOPS} hops without reaching verified root"
+        ),
+        chain,
+    )
 }
 
 /// Inspect OS process environment and layered ancestry of `peer_pid` up to
-/// `MAX_PEER_ANCESTOR_HOPS` (`8`) ancestors for `CORTEX_ORIGIN_TRACE_ID` (`#15`, `C2`).
-pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
+/// `MAX_PEER_ANCESTOR_HOPS` (`8`) ancestors, returning detailed ancestry metadata (`ADR-0027`).
+pub fn inspect_peer_process_ancestry(peer_pid: u32) -> PeerAncestryInspection {
     #[cfg(target_os = "macos")]
     let platform = OsPlatform::MacOs;
     #[cfg(target_os = "linux")]
@@ -306,33 +439,58 @@ pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = peer_pid;
-        return PeerTraceInspection::Unverified("OS peer inspection unsupported".to_string());
+        return PeerAncestryInspection {
+            verdict: PeerTraceInspection::Unverified("OS peer inspection unsupported".to_string()),
+            chain: Vec::new(),
+            all_hops_env_clean: false,
+            orphan_reauth_candidate: None,
+        };
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let extra_roots = load_admin_trusted_session_roots();
         let mut inspector = LiveOsInspector;
-        inspect_ancestry_with(
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        inspect_ancestry_detailed_with_home(
             peer_pid,
             std::process::id(),
             current_euid(),
             platform,
             &extra_roots,
+            home.as_deref(),
             &mut inspector,
         )
     }
 }
 
-/// Inspect the current process and its OS ancestors, preserving `Unverified` failures so callers
-/// never fail open on 9-hop chains, PID-1 reparenting, or `> 256 KiB` ancestor environments.
-pub fn inspect_current_process_quarantine() -> PeerTraceInspection {
+/// Inspect OS process environment and layered ancestry of `peer_pid` up to
+/// `MAX_PEER_ANCESTOR_HOPS` (`8`) ancestors for `CORTEX_ORIGIN_TRACE_ID` (`#15`, `C2`).
+pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
+    inspect_peer_process_ancestry(peer_pid).verdict
+}
+
+/// Inspect the current process and its OS ancestors, returning detailed ancestry metadata
+/// (`ADR-0027`). Checks `CORTEX_ORIGIN_TRACE_ID` in the current process environment first so
+/// `FoundTrace` always takes precedence over any ancestor state.
+pub fn inspect_current_process_ancestry() -> PeerAncestryInspection {
     if let Some(val) = std::env::var_os(ORIGIN_TRACE_ENV_KEY) {
         let trimmed = val.to_string_lossy().trim().to_string();
         if !trimmed.is_empty() {
-            return PeerTraceInspection::FoundTrace(trimmed);
+            return PeerAncestryInspection {
+                verdict: PeerTraceInspection::FoundTrace(trimmed),
+                chain: Vec::new(),
+                all_hops_env_clean: false,
+                orphan_reauth_candidate: None,
+            };
         }
     }
-    inspect_peer_process_origin_trace(std::process::id())
+    inspect_peer_process_ancestry(std::process::id())
+}
+
+/// Inspect the current process and its OS ancestors, preserving `Unverified` failures so callers
+/// never fail open on 9-hop chains, PID-1 reparenting, or `> 256 KiB` ancestor environments.
+pub fn inspect_current_process_quarantine() -> PeerTraceInspection {
+    inspect_current_process_ancestry().verdict
 }
 
 /// Shared fail-closed subagent quarantine check (`#2`, `#25`, `#30`, `C2`).

@@ -629,6 +629,7 @@ impl EventsStore {
                 consumed_at: r.get(14)?,
                 revoked_at: r.get(15)?,
                 use_count: r.get::<_, i64>(16)?.max(0) as u64,
+                allow_subagents: false,
                 mac_hex: r.get(17)?,
             })
         };
@@ -881,6 +882,7 @@ mod tests {
             consumed_at: None,
             revoked_at: None,
             use_count: 0,
+            allow_subagents: false,
             mac_hex: "00".repeat(32),
         };
         store.upsert_access_grant(&g).expect("upsert grant");
@@ -980,6 +982,7 @@ mod tests {
             consumed_at: None,
             revoked_at: None,
             use_count: 0,
+            allow_subagents: false,
             mac_hex: String::new(),
         };
         grant.mac_hex = compute_grant_mac(&mac_key, &grant);

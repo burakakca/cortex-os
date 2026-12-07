@@ -8,7 +8,8 @@ use super::types::{
     GRANT_STORE_SCHEMA_VERSION, GitLocalAction, GrantCapability, GrantDuration, GrantStatus,
     GrantStoreSnapshot, GrantTarget, GrantTier, GrantWriteReceipt, ONCE_GRANT_MAX_IDLE_SECS,
     SESSION_GRANT_HARD_CAP_SECS, STANDING_REVIEW_MAX_DAYS, STANDING_REVIEW_MIN_DAYS,
-    TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS, parse_rfc3339_utc_to_unix,
+    SUBAGENT_RO_TTL_MAX_SECS, TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS,
+    parse_rfc3339_utc_to_unix,
 };
 use super::{
     contains_forbidden_terminal_chars, is_broad_os_top_level_dir, is_valid_harness_session_id,
@@ -19,13 +20,106 @@ use crate::ipc_auth::constant_time_eq;
 // Grant Invariants, Expiry & Matching Helpers
 // ============================================================================
 
-/// Validate all structural & tier guardrails on an [`ActiveGrant`] (`ADR-0002`, `TM-18..24`).
+/// Return `true` iff `grant` satisfies the structural `ADR-0027` subagent read-only predicate:
+/// `allow_subagents == true`, `Tier2Grantable`, `FsRead`, canonical `GrantTarget::Path`, and
+/// ephemeral `Once` or `Ttl { ttl_secs <= SUBAGENT_RO_TTL_MAX_SECS }`.
+pub fn is_grant_eligible_for_subagent_read(grant: &ActiveGrant) -> bool {
+    let valid_duration = match grant.duration {
+        GrantDuration::Once { .. } => true,
+        GrantDuration::Ttl { ttl_secs } => {
+            (TTL_GRANT_MIN_SECS..=SUBAGENT_RO_TTL_MAX_SECS).contains(&ttl_secs)
+        }
+        GrantDuration::Session { .. } | GrantDuration::Standing { .. } => false,
+    };
+    grant.allow_subagents
+        && grant.tier == GrantTier::Tier2Grantable
+        && grant.capability == GrantCapability::FsRead
+        && matches!(grant.target, GrantTarget::Path { .. })
+        && valid_duration
+}
+
+/// Enforce `ADR-0027` structural guardrails when `grant.allow_subagents` is `true`.
+fn validate_subagent_grant_invariants(grant: &ActiveGrant) -> Result<(), String> {
+    if grant.tier != GrantTier::Tier2Grantable {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: allow_subagents is strictly limited to tier2_grantable (got `{}`)",
+            grant.tier.as_str()
+        ));
+    }
+    if grant.capability != GrantCapability::FsRead {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: allow_subagents is strictly limited to fs_read (got `{}`)",
+            grant.capability.as_str()
+        ));
+    }
+    let GrantTarget::Path { canonical_path, .. } = &grant.target else {
+        return Err(
+            "POLICY_TAMPER_DETECTED: allow_subagents requires a canonical Path target".to_string(),
+        );
+    };
+    if is_broad_os_top_level_dir(canonical_path) {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: allow_subagents grant cannot target broad OS directory `{canonical_path}`"
+        ));
+    }
+    if canonical_path
+        .chars()
+        .any(|ch| matches!(ch, '*' | '?' | '[' | '{'))
+    {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: allow_subagents grant path `{canonical_path}` must not contain glob wildcards"
+        ));
+    }
+    if canonical_path
+        .split(['/', '\\'])
+        .any(|segment| segment == "..")
+    {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: allow_subagents grant path `{canonical_path}` must not contain `..` traversal"
+        ));
+    }
+    match &grant.duration {
+        GrantDuration::Once { .. } => {}
+        GrantDuration::Ttl { ttl_secs } => {
+            if !(TTL_GRANT_MIN_SECS..=SUBAGENT_RO_TTL_MAX_SECS).contains(ttl_secs) {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: allow_subagents TTL ({ttl_secs}s) outside allowed bounds ({TTL_GRANT_MIN_SECS}..={SUBAGENT_RO_TTL_MAX_SECS}s)"
+                ));
+            }
+            let Some(expires_unix) = grant.expires_at_unix else {
+                return Err(
+                    "POLICY_TAMPER_DETECTED: allow_subagents TTL grant must carry expires_at_unix"
+                        .to_string(),
+                );
+            };
+            if expires_unix < grant.created_at_unix
+                || expires_unix.saturating_sub(grant.created_at_unix) > SUBAGENT_RO_TTL_MAX_SECS
+            {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: allow_subagents TTL expires_at_unix exceeds {SUBAGENT_RO_TTL_MAX_SECS}s ceiling"
+                ));
+            }
+        }
+        GrantDuration::Session { .. } | GrantDuration::Standing { .. } => {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: allow_subagents forbids `{}` duration (only once or ttl <= {SUBAGENT_RO_TTL_MAX_SECS}s allowed)",
+                grant.duration.mode_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate all structural & tier guardrails on an [`ActiveGrant`] (`ADR-0002`, `ADR-0027`, `TM-18..24`).
 pub fn validate_grant_invariants(grant: &ActiveGrant) -> Result<(), String> {
     if grant.grant_id.trim().is_empty() || contains_forbidden_terminal_chars(&grant.grant_id) {
         return Err("invalid grant_id".to_string());
     }
     if !grant.workspace_ns.starts_with("ws:") || grant.workspace_ns.len() < 11 {
         return Err("grant workspace_ns must be a canonical `ws:<blake3>` digest".to_string());
+    }
+    if grant.allow_subagents {
+        validate_subagent_grant_invariants(grant)?;
     }
     if !grant.tier.is_grantable() {
         return Err(format!(
@@ -401,6 +495,9 @@ pub fn compute_grant_mac(key: &[u8; 32], grant: &ActiveGrant) -> String {
     update_opt_str(&mut h, grant.consumed_at.as_deref());
     update_opt_str(&mut h, grant.revoked_at.as_deref());
     h.update(&grant.use_count.to_le_bytes());
+    if grant.allow_subagents {
+        h.update(b"allow_subagents:1\0");
+    }
     h.finalize().to_hex().to_string()
 }
 

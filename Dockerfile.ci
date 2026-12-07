@@ -112,7 +112,7 @@ FROM rust:1.100.0-slim-bookworm AS scip-toolchains
 ARG CORTEX_VERSION=3.19.1
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
-ARG REPO_URL=https://github.com/cortex-os/cortex-os
+ARG REPO_URL=https://github.com/burakakca/cortex-os
 
 LABEL org.opencontainers.image.title="cortex-scip-toolchains" \
       org.opencontainers.image.description="CORTEX-OS isolated Tier 2 SCIP toolchain image pinned to Rust 1.100.0" \
@@ -149,7 +149,7 @@ FROM alpine:3.24 AS runtime
 ARG CORTEX_VERSION=3.19.1
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
-ARG REPO_URL=https://github.com/cortex-os/cortex-os
+ARG REPO_URL=https://github.com/burakakca/cortex-os
 
 LABEL org.opencontainers.image.title="cortex-ci" \
       org.opencontainers.image.description="CORTEX-OS stateless Tier 1/Tier 2 AST & SCIP CI verification gate" \

@@ -539,6 +539,9 @@ pub enum GrantSubcommand {
         /// Explicit secret/exfiltration risk acknowledgement required for Tier-2B break-glass targets.
         #[arg(long = "ack-secret-risk")]
         ack_secret_risk: bool,
+        /// Opt-in subagent read-only delegation (Tier-2A FsRead path grants only; --once or --ttl <= 2h).
+        #[arg(long = "allow-subagents")]
+        allow_subagents: bool,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
@@ -585,6 +588,9 @@ pub enum GrantSubcommand {
         /// Explicit secret/exfiltration risk acknowledgement required for Tier-2B break-glass targets.
         #[arg(long = "ack-secret-risk")]
         ack_secret_risk: bool,
+        /// Opt-in subagent read-only delegation (Tier-2A FsRead path grants only; --once or --ttl <= 2h).
+        #[arg(long = "allow-subagents")]
+        allow_subagents: bool,
         /// Optional concise justification recorded in `audit_ledger`.
         #[arg(long)]
         reason: Option<String>,
@@ -641,6 +647,26 @@ pub enum GrantSubcommand {
     },
     /// Garbage-collect expired/consumed/revoked grants and stale pending requests.
     Prune {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-authenticate a legitimate PID-1 / systemd --user orphan parent session via `/dev/tty` PIN (`ADR-0027`).
+    #[command(name = "reauth-session")]
+    ReauthSession {
+        /// Live target parent process PID to attest (mutually exclusive with `--revoke`/`--revoke-all`).
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Attestation lifetime (`1m..=8h`, default `2h`; valid only with `--pid`).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Revoke a specific re-authentication attestation ID (e.g. `REAUTH-7A4F9C2E`).
+        #[arg(long)]
+        revoke: Option<String>,
+        /// Revoke all re-authentication attestations for the current workspace.
+        #[arg(long = "revoke-all")]
+        revoke_all: bool,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]

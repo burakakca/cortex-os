@@ -19,6 +19,7 @@ pub struct ProcInfo {
     pub exe_path: Option<String>,
     pub comm: Option<String>,
     pub has_controlling_tty: bool,
+    pub start_time_token: Option<u64>,
 }
 
 /// Parsed fields from Linux `/proc/<pid>/stat`.
@@ -29,6 +30,7 @@ pub struct LinuxProcStat {
     pub pgid: u32,
     pub sid: u32,
     pub tty_nr: i32,
+    pub starttime: Option<u64>,
 }
 
 /// Readiness status returned by [`poll_fd_readable`].
@@ -124,12 +126,16 @@ pub fn parse_linux_proc_stat(stat_content: &str) -> Option<LinuxProcStat> {
     let pgid = fields.next()?.parse::<u32>().ok()?;
     let sid = fields.next()?.parse::<u32>().ok()?;
     let tty_nr = fields.next()?.parse::<i32>().ok()?;
+    // Field 22 (`starttime`, clock ticks since boot) sits 14 fields past field 7 (`tty_nr`),
+    // skipping fields 8..=21 (`tpgid`..=`itrealvalue`).
+    let starttime = fields.nth(14).and_then(|token| token.parse::<u64>().ok());
     Some(LinuxProcStat {
         comm,
         ppid,
         pgid,
         sid,
         tty_nr,
+        starttime,
     })
 }
 
@@ -167,8 +173,8 @@ fn read_macos_exe_path(pid_i32: libc::c_int) -> Option<String> {
 }
 
 /// Inspect OS process metadata (`pid`, `ppid`, `pgid`, `sid`, `uid`, `exe_path`, `comm`,
-/// `has_controlling_tty`) on macOS via `proc_pidinfo` (`PROC_PIDTBSDINFO` with
-/// `PROC_PIDT_SHORTBSDINFO` fallback for root/PID-1), `getsid`, and `proc_pidpath`.
+/// `has_controlling_tty`, `start_time_token`) on macOS via `proc_pidinfo` (`PROC_PIDTBSDINFO`
+/// with `PROC_PIDT_SHORTBSDINFO` fallback for root/PID-1), `getsid`, and `proc_pidpath`.
 #[cfg(target_os = "macos")]
 pub fn read_proc_info(pid: u32) -> io::Result<ProcInfo> {
     let pid_i32 = i32::try_from(pid)
@@ -188,7 +194,7 @@ pub fn read_proc_info(pid: u32) -> io::Result<ProcInfo> {
         )
     };
 
-    let (ppid, pgid, uid, comm, has_controlling_tty) = if full_rc >= full_size {
+    let (ppid, pgid, uid, comm, has_controlling_tty, start_time_token) = if full_rc >= full_size {
         let owner_uid = if full.pbi_uid == 0 || full.pbi_svuid == 0 {
             0
         } else {
@@ -198,7 +204,19 @@ pub fn read_proc_info(pid: u32) -> io::Result<ProcInfo> {
             .or_else(|| c_char_array_to_string(&full.pbi_comm));
         // On macOS/XNU, `NODEV` is `(dev_t)-1` (`u32::MAX` for `e_tdev`); `0` also means no TTY.
         let has_tty = full.e_tdev != 0 && full.e_tdev != u32::MAX;
-        (full.pbi_ppid, full.pbi_pgid, owner_uid, comm, has_tty)
+        let start_time_token = Some(
+            full.pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(full.pbi_start_tvusec),
+        );
+        (
+            full.pbi_ppid,
+            full.pbi_pgid,
+            owner_uid,
+            comm,
+            has_tty,
+            start_time_token,
+        )
     } else {
         // Fallback to `PROC_PIDT_SHORTBSDINFO`, which XNU permits on root processes such as PID 1.
         // SAFETY: `libc::proc_bsdshortinfo` is plain-old-data; all-zero initialization is valid.
@@ -228,7 +246,14 @@ pub fn read_proc_info(pid: u32) -> io::Result<ProcInfo> {
             short.pbsi_uid
         };
         let comm = c_char_array_to_string(&short.pbsi_comm);
-        (short.pbsi_ppid, short.pbsi_pgid, owner_uid, comm, false)
+        (
+            short.pbsi_ppid,
+            short.pbsi_pgid,
+            owner_uid,
+            comm,
+            false,
+            None,
+        )
     };
 
     // SAFETY: POSIX `getsid(pid)` takes a scalar `pid_t` and performs no pointer dereference.
@@ -245,6 +270,7 @@ pub fn read_proc_info(pid: u32) -> io::Result<ProcInfo> {
         exe_path,
         comm,
         has_controlling_tty,
+        start_time_token,
     })
 }
 
@@ -302,6 +328,7 @@ pub fn read_proc_info(pid: u32) -> io::Result<ProcInfo> {
         exe_path,
         comm: (!parsed.comm.is_empty()).then_some(parsed.comm),
         has_controlling_tty: parsed.tty_nr != 0,
+        start_time_token: parsed.starttime,
     })
 }
 
@@ -485,6 +512,25 @@ mod tests {
         assert_eq!(parsed.pgid, 12340);
         assert_eq!(parsed.sid, 12300);
         assert_eq!(parsed.tty_nr, 34816);
+        assert_eq!(parsed.starttime, None);
+    }
+
+    #[test]
+    fn parses_linux_proc_stat_field22_starttime_with_nested_parens_and_spaces() {
+        // Fields: 1:pid 2:(comm) 3:S 4:ppid 5:pgid 6:sid 7:tty_nr 8..21:(14 fields) 22:starttime 23:vsize 24:rss
+        let full_stat = "4242 (my (nested) harness v2) S 1 4240 4200 0 -1 4194304 12 0 1 0 5 3 0 0 20 0 2 0 9876543210 1048576 256";
+        let parsed = parse_linux_proc_stat(full_stat).expect("parse full stat");
+        assert_eq!(parsed.comm, "my (nested) harness v2");
+        assert_eq!(parsed.ppid, 1);
+        assert_eq!(parsed.pgid, 4240);
+        assert_eq!(parsed.sid, 4200);
+        assert_eq!(parsed.tty_nr, 0);
+        assert_eq!(parsed.starttime, Some(9_876_543_210));
+
+        // Non-numeric field 22 yields `None` (fails closed for reauth attestation).
+        let bad_starttime_stat = "4242 (harness) S 1 4240 4200 0 -1 4194304 12 0 1 0 5 3 0 0 20 0 2 0 not_a_number 1048576 256";
+        let parsed_bad = parse_linux_proc_stat(bad_starttime_stat).expect("parse bad starttime");
+        assert_eq!(parsed_bad.starttime, None);
     }
 
     #[test]
@@ -585,6 +631,10 @@ mod tests {
         assert!(self_info.ppid > 0);
         assert_eq!(self_info.uid, current_euid());
         assert!(self_info.exe_path.is_some());
+        assert!(self_info.start_time_token.is_some());
+
+        let self_info_again = read_proc_info(std::process::id()).expect("self proc info repeat");
+        assert_eq!(self_info.start_time_token, self_info_again.start_time_token);
 
         let pid1 = read_proc_info(1).expect("pid 1 info");
         assert_eq!(pid1.ppid, 0);

@@ -21,13 +21,15 @@ pub use step_fast_path::{
 };
 
 use crate::adr::split_markdown_frontmatter;
+use crate::grants::GrantCallerIdentity;
 use crate::harnesses::io_safe::{read_regular_utf8_nofollow, verify_dir_chain_nofollow};
 use crate::ipc::constant_time_eq;
 use crate::serve::monotonic_iso8601_utc;
+use crate::serve::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX;
 use crate::xml_envelope::{
-    generate_csprng_nonce_128, load_recall_grants_for_workspace,
-    render_cortex_context_xml_with_report_for_query, ActiveGrantItem, LoadedRecallGrants,
-    RecallEnvelopeData, RecallNodeItem,
+    ActiveGrantItem, LoadedRecallGrants, RecallEnvelopeData, RecallGrantsVisibility,
+    RecallNodeItem, generate_csprng_nonce_128, load_recall_grants_for_workspace_with_visibility,
+    render_cortex_context_xml_with_report_for_query,
 };
 use cortex_core::{
     adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
@@ -415,44 +417,90 @@ pub(super) fn resolve_workspace_namespace_readonly(workspace: &Path) -> String {
     format!("ws:{}", &hex.as_str()[..32])
 }
 
-pub(super) fn is_offline_subagent_process(origin_trace_override: Option<&str>) -> bool {
-    let override_trace = origin_trace_override.is_some_and(|s| !s.trim().is_empty());
-    let env_trace = std::env::var("CORTEX_ORIGIN_TRACE_ID")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty());
-    override_trace || env_trace || crate::grants::check_non_subagent_for_grant_use().is_err()
+/// Resolve 3-state `<active_grants>` visibility and OS-verified origin trace scope for stateless
+/// offline recall (`ADR-0027`), ensuring env-scrubbed subagents never collide on parent dedup markers.
+pub(super) fn resolve_offline_recall_grants_visibility(
+    grants_dir_opt: Option<&Path>,
+    workspace_ns: &str,
+    origin_trace_override: Option<&str>,
+    now_unix: u64,
+) -> (RecallGrantsVisibility, Option<String>) {
+    if let Some(trace) = origin_trace_override
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+    {
+        let vis = if trace.starts_with(UNVERIFIED_ANCESTRY_TRACE_PREFIX) {
+            RecallGrantsVisibility::None
+        } else {
+            RecallGrantsVisibility::SubagentReadOnlyOnly
+        };
+        return (vis, Some(trace.to_string()));
+    }
+    let valid_grants_dir = grants_dir_opt
+        .filter(|dir| matches!(crate::grants::verify_private_dir_strict(dir), Ok(true)));
+    match crate::grants::classify_current_process_for_grant_use(
+        valid_grants_dir,
+        workspace_ns,
+        now_unix,
+    ) {
+        GrantCallerIdentity::VerifiedHumanParent
+        | GrantCallerIdentity::ReauthenticatedOrphanParent { .. } => {
+            (RecallGrantsVisibility::AllWorkspaceGrants, None)
+        }
+        GrantCallerIdentity::QuarantinedSubagent { origin_trace_id } => {
+            let trimmed = origin_trace_id.trim();
+            let vis = if trimmed.starts_with(UNVERIFIED_ANCESTRY_TRACE_PREFIX) {
+                RecallGrantsVisibility::None
+            } else {
+                RecallGrantsVisibility::SubagentReadOnlyOnly
+            };
+            (vis, Some(trimmed.to_string()))
+        }
+        GrantCallerIdentity::UnverifiedOrphan { reason } => (
+            RecallGrantsVisibility::None,
+            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
+        ),
+    }
 }
 
-pub(super) fn load_stateless_recall_grants(
+pub(super) fn load_stateless_recall_grants_with_visibility(
     ws: &Path,
     session_id: Option<&str>,
     now_unix: u64,
     grants_dir_override: Option<&Path>,
     home_override: Option<&Path>,
     origin_trace_override: Option<&str>,
-) -> LoadedRecallGrants {
-    if is_offline_subagent_process(origin_trace_override) {
-        return LoadedRecallGrants::default();
-    }
-    let grants_dir = match grants_dir_override {
-        Some(d) => d.to_path_buf(),
-        None => match crate::grants::resolve_strict_grants_dir() {
-            Ok(d) => d,
-            Err(_) => return LoadedRecallGrants::default(),
-        },
+) -> (RecallGrantsVisibility, Option<String>, LoadedRecallGrants) {
+    let grants_dir_owned = match grants_dir_override {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => crate::grants::resolve_strict_grants_dir().ok(),
     };
     let ws_ns = resolve_workspace_namespace_readonly(ws);
+    let (visibility, resolved_trace) = resolve_offline_recall_grants_visibility(
+        grants_dir_owned.as_deref(),
+        &ws_ns,
+        origin_trace_override,
+        now_unix,
+    );
+    if visibility == RecallGrantsVisibility::None {
+        return (visibility, resolved_trace, LoadedRecallGrants::default());
+    }
+    let Some(grants_dir) = grants_dir_owned else {
+        return (visibility, resolved_trace, LoadedRecallGrants::default());
+    };
     let home_dir = home_override
         .map(Path::to_path_buf)
         .or_else(crate::commands::common::resolve_home_dir_opt);
-    load_recall_grants_for_workspace(
+    let loaded = load_recall_grants_for_workspace_with_visibility(
         &grants_dir,
         ws,
         &ws_ns,
         session_id,
         home_dir.as_deref(),
         now_unix,
-    )
+        visibility,
+    );
+    (visibility, resolved_trace, loaded)
 }
 
 pub(super) fn render_stateless_fallback_xml_with_report(
@@ -479,8 +527,18 @@ pub(super) fn render_stateless_fallback_xml_with_report(
 }
 
 /// Build a compact `<cortex_context_<nonce>>` XML snapshot from `_genesis/constitution.yaml`,
-/// verified stamped ADR `.md` files, and verified active grants (`O_NOFOLLOW`, `0` SQLite opens).
+/// verified stamped ADR `.md` files, and visibility-filtered active grants (`O_NOFOLLOW`, `0` SQLite opens).
 pub fn build_stateless_offline_xml_fallback(workspace_root: &Path, query: &str) -> Option<String> {
+    build_stateless_offline_xml_fallback_with_origin(workspace_root, query, None)
+}
+
+/// Build a compact `<cortex_context_<nonce>>` XML snapshot with an explicit `origin_trace_override`
+/// so offline MCP callers enforce 3-state `<active_grants>` visibility (`ADR-0027`).
+pub fn build_stateless_offline_xml_fallback_with_origin(
+    workspace_root: &Path,
+    query: &str,
+    origin_trace_override: Option<&str>,
+) -> Option<String> {
     let candidates = match collect_stateless_fallback_candidates(workspace_root, query) {
         StatelessCandidatesOutcome::PolicyTamper(reason) => {
             return Some(build_policy_tamper_warning_xml(&reason));
@@ -489,11 +547,19 @@ pub fn build_stateless_offline_xml_fallback(workspace_root: &Path, query: &str) 
         StatelessCandidatesOutcome::Empty => Vec::new(),
     };
     let now_unix = crate::grants::current_unix_secs();
-    let grants = load_stateless_recall_grants(workspace_root, None, now_unix, None, None, None);
+    let (_visibility, _resolved_trace, grants) = load_stateless_recall_grants_with_visibility(
+        workspace_root,
+        None,
+        now_unix,
+        None,
+        None,
+        origin_trace_override,
+    );
     if candidates.is_empty() && grants.active.is_empty() {
         return None;
     }
-    render_stateless_fallback_xml_with_report(candidates, grants.active, query).map(|(xml, _, _)| xml)
+    render_stateless_fallback_xml_with_report(candidates, grants.active, query)
+        .map(|(xml, _, _)| xml)
 }
 
 #[cfg(test)]

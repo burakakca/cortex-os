@@ -65,7 +65,7 @@ pub fn antigravity_plugin_json() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "description": "Neuro-Symbolic Exocortex, Hybrid Memory Broker & Stateless PR Governance Kernel for Google Antigravity (`agy` CLI, IDE & 2.0).",
         "author": { "name": "Matrix Engineering Team" },
-        "repository": "https://github.com/cortex-os/cortex-os",
+        "repository": "https://github.com/burakakca/cortex-os",
         "suggestedPrompts": [
             "Recall verified architectural decisions before modifying a core module",
             "Run cortex_steelman_challenge on a proposed one-way-door schema change",

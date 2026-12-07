@@ -34,7 +34,10 @@ use std::time::{Duration, Instant};
 
 const SSH_KEYGEN_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn wait_ssh_keygen_with_timeout(child: &mut Child, timeout: Duration) -> std::io::Result<ExitStatus> {
+fn wait_ssh_keygen_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::io::Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -94,8 +97,12 @@ pub fn sign_standing_grant_ssh_keygen(
 ) -> Result<String, (CanonicalExitCode, String)> {
     let usage = |m: String| (CanonicalExitCode::ShallowRepoOrUsage, m);
     let tamper = |m: String| (CanonicalExitCode::PolicyTamperDetected, m);
-    let meta = fs::symlink_metadata(privkey_path)
-        .map_err(|e| usage(format!("cannot inspect signing key `{}`: {e}", privkey_path.display())))?;
+    let meta = fs::symlink_metadata(privkey_path).map_err(|e| {
+        usage(format!(
+            "cannot inspect signing key `{}`: {e}",
+            privkey_path.display()
+        ))
+    })?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(tamper(format!(
             "POLICY_TAMPER_DETECTED: refusing symlink/non-regular signing key `{}`",
@@ -103,11 +110,17 @@ pub fn sign_standing_grant_ssh_keygen(
         )));
     }
     let _f = open_read_nofollow(privkey_path).map_err(|e| {
-        tamper(format!("POLICY_TAMPER_DETECTED: failed opening `{}`: {e}", privkey_path.display()))
+        tamper(format!(
+            "POLICY_TAMPER_DETECTED: failed opening `{}`: {e}",
+            privkey_path.display()
+        ))
     })?;
 
-    let mut keygen = trusted_ssh_keygen_command()
-        .map_err(|e| tamper(format!("POLICY_TAMPER_DETECTED: no trusted system `ssh-keygen`: {e}")))?;
+    let mut keygen = trusted_ssh_keygen_command().map_err(|e| {
+        tamper(format!(
+            "POLICY_TAMPER_DETECTED: no trusted system `ssh-keygen`: {e}"
+        ))
+    })?;
     let mut child = keygen
         .args(["-Y", "sign", "-q", "-f"])
         .arg(privkey_path)
@@ -215,7 +228,13 @@ fn verify_standing_grant_sshsig_against_registry(
         let Ok(mut child) = keygen
             .args(["-Y", "verify", "-f"])
             .arg(&allowed_path)
-            .args(["-I", &m.id, "-n", CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE, "-s"])
+            .args([
+                "-I",
+                &m.id,
+                "-n",
+                CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE,
+                "-s",
+            ])
             .arg(&sig_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -252,12 +271,13 @@ pub fn verify_standing_grant_sshsig_for_workspace(
     sig: Option<&str>,
     now_iso: &str,
 ) -> Result<Option<String>, (CanonicalExitCode, String)> {
-    let registry_opt = MaintainersRegistry::load_from_workspace_nofollow(workspace).map_err(|e| {
-        (
-            CanonicalExitCode::PolicyTamperDetected,
-            format!("POLICY_TAMPER_DETECTED: failed reading `_genesis/maintainers.toml`: {e}"),
-        )
-    })?;
+    let registry_opt =
+        MaintainersRegistry::load_from_workspace_nofollow(workspace).map_err(|e| {
+            (
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_TAMPER_DETECTED: failed reading `_genesis/maintainers.toml`: {e}"),
+            )
+        })?;
 
     if let Err(msg) = ensure_registry_has_active_maintainers(registry_opt.as_ref(), now_iso) {
         return Err((CanonicalExitCode::PolicyTamperDetected, msg));
@@ -390,8 +410,7 @@ pub fn review_standing_grant_in_store(
         *next_review_at =
             format_unix_to_rfc3339_utc(now_unix.saturating_add(u64::from(horizon) * 86_400));
         g.approved_by = reviewed_by.to_string();
-        validate_grant_invariants(g)
-            .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e))?;
+        validate_grant_invariants(g).map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e))?;
         updated_idx = Some(idx);
         break;
     }
@@ -410,7 +429,10 @@ pub fn review_standing_grant_in_store(
     let updated = snap.grants[idx].clone();
     if let Some(ev_store) = ev_store_opt {
         ev_store.upsert_access_grant(&updated).map_err(|e| {
-            map_events_store_cli_err("failed updating reviewed standing grant in events.sqlite", e)
+            map_events_store_cli_err(
+                "failed updating reviewed standing grant in events.sqlite",
+                e,
+            )
         })?;
         let (horizon_days, next_review_iso) = match &updated.duration {
             GrantDuration::Standing {
@@ -449,7 +471,8 @@ pub fn review_standing_grant_in_store(
 }
 
 pub(super) fn run_grant_review(opts: ReviewGrantOptions<'_>) -> ExitCode {
-    let ctx = match resolve_grant_cli_context("cortex grant review", opts.workspace_opt, true, true) {
+    let ctx = match resolve_grant_cli_context("cortex grant review", opts.workspace_opt, true, true)
+    {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -466,7 +489,10 @@ pub(super) fn run_grant_review(opts: ReviewGrantOptions<'_>) -> ExitCode {
         }
     };
     let Some(existing) = existing else {
-        eprintln!("grant `{}` not found for workspace `{}`", opts.grant_id, ctx.ws_ns);
+        eprintln!(
+            "grant `{}` not found for workspace `{}`",
+            opts.grant_id, ctx.ws_ns
+        );
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     };
     if existing.status != GrantStatus::Active {
@@ -580,7 +606,8 @@ pub(super) fn run_grant_review(opts: ReviewGrantOptions<'_>) -> ExitCode {
     let renewed_duration = GrantDuration::Standing {
         review_horizon_days: effective_horizon,
         next_review_at: format_unix_to_rfc3339_utc(
-            ctx.now_unix.saturating_add(u64::from(effective_horizon) * 86_400),
+            ctx.now_unix
+                .saturating_add(u64::from(effective_horizon) * 86_400),
         ),
         last_confirmed_at: now_iso,
     };
@@ -614,7 +641,10 @@ pub(super) fn run_grant_review(opts: ReviewGrantOptions<'_>) -> ExitCode {
     ) {
         Ok(grant) => {
             if opts.json_out {
-                println!("{}", serde_json::to_string_pretty(&grant).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&grant).unwrap_or_default()
+                );
             } else {
                 let next_review = match &grant.duration {
                     GrantDuration::Standing { next_review_at, .. } => next_review_at.as_str(),

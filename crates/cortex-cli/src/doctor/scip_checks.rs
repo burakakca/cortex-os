@@ -599,19 +599,89 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    const SYNTHETIC_UNPINNED_LINUX_LOCK_JSON: &str = r#"{
+  "schema_version": "3.8.0",
+  "models": {
+    "multilingual-e5-small": {
+      "version": "1.0.0",
+      "artifacts": {
+        "model.safetensors": {
+          "url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/model.safetensors",
+          "sha256": "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477",
+          "max_bytes": 536870912
+        },
+        "sentencepiece.bpe.model": {
+          "url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/sentencepiece.bpe.model",
+          "sha256": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+          "max_bytes": 16777216
+        },
+        "model_qint8.onnx": {
+          "url": "https://github.com/burakakca/cortex-os/releases/download/REPLACE_WITH_IMMUTABLE_ASSET_TAG/multilingual-e5-small-model_qint8.onnx",
+          "sha256": "REPLACE_WITH_SHA256_E5_SMALL_ORT_PORTABLE_QINT8_ONNX",
+          "max_bytes": 536870912
+        },
+        "model_unfused_qint8.onnx": {
+          "url": "https://github.com/burakakca/cortex-os/releases/download/REPLACE_WITH_IMMUTABLE_ASSET_TAG/multilingual-e5-small-model_unfused_qint8.onnx",
+          "sha256": "REPLACE_WITH_SHA256_E5_SMALL_TRACT_UNFUSED_QINT8_ONNX",
+          "max_bytes": 536870912
+        },
+        "libonnxruntime.so:linux-gnu-x86_64": {
+          "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz",
+          "archive_sha256": "REPLACE_WITH_SHA256_ORT_1_31_0_LINUX_X64_TGZ",
+          "extract_member": "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0",
+          "sha256": "REPLACE_WITH_SHA256_ORT_1_31_0_LINUX_X64_SO",
+          "max_bytes": 134217728
+        },
+        "libonnxruntime.so:linux-gnu-arm64": {
+          "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-aarch64-1.31.0.tgz",
+          "archive_sha256": "REPLACE_WITH_SHA256_ORT_1_31_0_LINUX_AARCH64_TGZ",
+          "extract_member": "onnxruntime-linux-aarch64-1.31.0/lib/libonnxruntime.so.1.31.0",
+          "sha256": "REPLACE_WITH_SHA256_ORT_1_31_0_LINUX_AARCH64_SO",
+          "max_bytes": 134217728
+        }
+      }
+    }
+  }
+}"#;
+
     #[test]
-    fn doc05_embedded_lockfile_placeholder_detector_flags_unpinned_linux_targets() {
-        let lock = parse_model_lockfile_str(EMBEDDED_TOOLCHAINS_LOCK_JSON, "embedded")
+    fn doc05_embedded_lockfile_has_zero_placeholders_and_detector_flags_synthetic_unpinned() {
+        let embedded = parse_model_lockfile_str(EMBEDDED_TOOLCHAINS_LOCK_JSON, "embedded")
             .expect("parse embedded lockfile");
+        for target in [
+            "darwin-arm64",
+            "darwin-x86_64",
+            "linux-gnu-x86_64",
+            "linux-gnu-arm64",
+            "linux-musl-x86_64",
+            "linux-musl-arm64",
+        ] {
+            let hits = find_active_target_lockfile_placeholders(&embedded, target);
+            assert!(
+                hits.is_empty(),
+                "embedded toolchains.lock.json must have 0 placeholders for `{target}` post-DF-314-18: {hits:?}"
+            );
+        }
+
+        let synthetic =
+            parse_model_lockfile_str(SYNTHETIC_UNPINNED_LINUX_LOCK_JSON, "synthetic-unpinned")
+                .expect("parse synthetic lockfile");
         assert!(
-            find_active_target_lockfile_placeholders(&lock, "darwin-arm64").is_empty(),
-            "darwin-arm64 pins should be verified 64-hex digests"
+            find_active_target_lockfile_placeholders(&synthetic, "darwin-arm64").is_empty(),
+            "darwin-arm64 pins in synthetic lockfile should remain pinned"
         );
-        let linux_hits = find_active_target_lockfile_placeholders(&lock, "linux-gnu-x86_64");
-        assert!(
-            !linux_hits.is_empty(),
-            "linux-gnu-x86_64 currently has REPLACE_WITH_* placeholders prior to DF-314-18"
-        );
+        for linux_target in [
+            "linux-gnu-x86_64",
+            "linux-gnu-arm64",
+            "linux-musl-x86_64",
+            "linux-musl-arm64",
+        ] {
+            let linux_hits = find_active_target_lockfile_placeholders(&synthetic, linux_target);
+            assert!(
+                !linux_hits.is_empty(),
+                "placeholder detector must flag synthetic REPLACE_WITH_* entries for `{linux_target}`"
+            );
+        }
     }
 
     #[test]
@@ -686,13 +756,22 @@ mod tests {
         let ws = root.join("ws");
         fs::create_dir_all(&ws).expect("mkdir ws");
         let lock_path = ws.join("toolchains.lock.json");
-        fs::write(&lock_path, EMBEDDED_TOOLCHAINS_LOCK_JSON).expect("write workspace lockfile");
+
+        // 1. Synthetic unpinned workspace lockfile triggers non-fatal DOC-05 warn for Linux targets
+        //    while embedded lockfile reports pinned across all targets post-DF-314-18.
+        fs::write(&lock_path, SYNTHETIC_UNPINNED_LINUX_LOCK_JSON)
+            .expect("write synthetic unpinned workspace lockfile");
         let before_entries: Vec<_> = fs::read_dir(&ws)
             .expect("read_dir before")
             .map(|e| e.expect("entry").file_name())
             .collect();
 
-        for linux_target in ["linux-gnu-x86_64", "linux-gnu-arm64", "linux-musl-x86_64"] {
+        for linux_target in [
+            "linux-gnu-x86_64",
+            "linux-gnu-arm64",
+            "linux-musl-x86_64",
+            "linux-musl-arm64",
+        ] {
             let mut outcome = Doc05AdvisoryOutcome::default();
             inspect_lockfile_placeholders_for_target(&ws, linux_target, &mut outcome);
             assert!(
@@ -712,9 +791,7 @@ mod tests {
                 "{linux_target}: {detail}"
             );
             assert!(
-                detail.contains(&format!(
-                    "toolchains_lock_target({linux_target})=placeholders_unpinned("
-                )),
+                detail.contains(&format!("toolchains_lock_target({linux_target})=pinned")),
                 "{linux_target}: {detail}"
             );
             let rem = outcome
@@ -727,20 +804,41 @@ mod tests {
             );
         }
 
-        // Pinned-clean macOS (`aarch64-apple-darwin` -> `darwin-arm64`) stays ok with zero warning.
-        let mut darwin_outcome = Doc05AdvisoryOutcome::default();
-        inspect_lockfile_placeholders_for_target(&ws, "darwin-arm64", &mut darwin_outcome);
-        assert!(darwin_outcome.failure.is_none());
-        assert!(!darwin_outcome.warn);
-        let darwin_detail = darwin_outcome.detail_parts.join("; ");
-        assert!(
-            darwin_detail.contains("workspace_toolchains_lock_target(darwin-arm64)=pinned"),
-            "{darwin_detail}"
-        );
-        assert!(
-            darwin_detail.contains("toolchains_lock_target(darwin-arm64)=pinned"),
-            "{darwin_detail}"
-        );
+        // 2. Pinned EMBEDDED_TOOLCHAINS_LOCK_JSON reports zero warnings across all 6 target triples.
+        fs::write(&lock_path, EMBEDDED_TOOLCHAINS_LOCK_JSON)
+            .expect("write pinned workspace lockfile");
+        for target in [
+            "darwin-arm64",
+            "darwin-x86_64",
+            "linux-gnu-x86_64",
+            "linux-gnu-arm64",
+            "linux-musl-x86_64",
+            "linux-musl-arm64",
+        ] {
+            let mut pinned_outcome = Doc05AdvisoryOutcome::default();
+            inspect_lockfile_placeholders_for_target(&ws, target, &mut pinned_outcome);
+            assert!(
+                pinned_outcome.failure.is_none(),
+                "{target}: {:?}",
+                pinned_outcome.failure
+            );
+            assert!(
+                !pinned_outcome.warn,
+                "{target}: unexpected warn {:?}",
+                pinned_outcome.detail_parts
+            );
+            let pinned_detail = pinned_outcome.detail_parts.join("; ");
+            assert!(
+                pinned_detail.contains(&format!(
+                    "workspace_toolchains_lock_target({target})=pinned"
+                )),
+                "{target}: {pinned_detail}"
+            );
+            assert!(
+                pinned_detail.contains(&format!("toolchains_lock_target({target})=pinned")),
+                "{target}: {pinned_detail}"
+            );
+        }
 
         let after_entries: Vec<_> = fs::read_dir(&ws)
             .expect("read_dir after")

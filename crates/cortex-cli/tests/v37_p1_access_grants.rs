@@ -301,6 +301,7 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
                 reason: "Attempt forbidden grant".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         )
@@ -884,6 +885,7 @@ fn tier2b_break_glass_guardrails_audit_ledger_and_stop_gitignored_env() {
             reason: "Rotate local staging key".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now,
     )

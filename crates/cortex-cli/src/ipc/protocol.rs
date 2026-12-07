@@ -253,6 +253,8 @@ pub struct RequestAccessRequest {
     pub suggested_duration: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub request_subagent_read: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -425,5 +427,27 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy_resp.timed_out);
+    }
+
+    #[test]
+    fn request_access_wire_frame_defaults_and_roundtrips_request_subagent_read() {
+        let legacy: RequestAccessRequest = serde_json::from_str(
+            r#"{"target":".github/workflows/ci.yml","capability":"fs_read","reason":"Audit CI"}"#,
+        )
+        .expect("deserialize legacy RequestAccessRequest");
+        assert!(!legacy.request_subagent_read);
+
+        let hinted = RequestAccessRequest {
+            target: ".github/workflows/ci.yml".into(),
+            capability: "fs_read".into(),
+            recursive: false,
+            reason: "Subagent audit".into(),
+            suggested_duration: Some("15m".into()),
+            session_id: None,
+            request_subagent_read: true,
+        };
+        let round: RequestAccessRequest =
+            serde_json::from_str(&serde_json::to_string(&hinted).unwrap()).unwrap();
+        assert_eq!(round, hinted);
     }
 }

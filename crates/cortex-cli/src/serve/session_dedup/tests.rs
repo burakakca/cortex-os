@@ -169,6 +169,7 @@ fn session_dedup_grants_issuance_suppression_delta_and_compaction_epoch() {
         mode: "once".to_string(),
         expires_at: Some("2026-11-24T18:00:00Z".to_string()),
         status: "active".to_string(),
+        allow_subagents: false,
     };
     let grant2 = ActiveGrantItem {
         grant_id: "GRT-DEDUP-02".to_string(),
@@ -178,6 +179,7 @@ fn session_dedup_grants_issuance_suppression_delta_and_compaction_epoch() {
         mode: "ttl".to_string(),
         expires_at: Some("2026-11-24T19:00:00Z".to_string()),
         status: "active".to_string(),
+        allow_subagents: false,
     };
 
     let key0 = compute_scoped_session_key_with_epoch("sess-grt", "ws:1", "cloud_llm", None, None);
@@ -250,6 +252,14 @@ fn session_dedup_grants_issuance_suppression_delta_and_compaction_epoch() {
     assert_eq!(turn5.active_grants.len(), 1);
     assert_eq!(turn5.active_grants[0].grant_id, "GRT-DEDUP-02");
     assert_eq!(turn5.active_grants[0].status, "active");
+
+    // Toggling `allow_subagents` invalidates `grant_version_tag` so dedup never serves stale scope.
+    let mut toggled = turn5.active_grants[0].clone();
+    toggled.allow_subagents = true;
+    assert_ne!(
+        keys::grant_version_tag(&turn5.active_grants[0]),
+        keys::grant_version_tag(&toggled)
+    );
 }
 
 #[test]

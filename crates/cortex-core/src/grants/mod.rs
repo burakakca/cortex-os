@@ -16,9 +16,10 @@ pub use crate::util::strip_file_uri_prefix;
 pub use mac::{
     compute_consumed_once_receipt_mac, compute_grant_mac, compute_snapshot_mac,
     compute_write_receipt_mac, grant_covers_git_action, grant_covers_path,
-    is_grant_currently_valid, is_standing_grant_overdue, standing_grant_review_deadline_unix,
-    validate_grant_invariants, verify_consumed_once_receipt_mac, verify_grant_mac,
-    verify_snapshot_mac, verify_write_receipt_mac,
+    is_grant_currently_valid, is_grant_eligible_for_subagent_read, is_standing_grant_overdue,
+    standing_grant_review_deadline_unix, validate_grant_invariants,
+    verify_consumed_once_receipt_mac, verify_grant_mac, verify_snapshot_mac,
+    verify_write_receipt_mac,
 };
 pub use tiers::{
     TIER1B_SECRET_FILENAMES, classify_canonical_path, classify_canonical_path_for_op,
@@ -36,8 +37,9 @@ pub use types::{
     MAX_PENDING_REQUESTS_PER_WS, MAX_REVOKED_TOMBSTONES, ONCE_GRANT_MAX_IDLE_SECS, OperationKind,
     PENDING_REQUEST_TTL_SECS, PendingGrantRequest, SESSION_GRANT_HARD_CAP_SECS,
     STANDING_REVIEW_DEFAULT_DAYS, STANDING_REVIEW_MAX_DAYS, STANDING_REVIEW_MIN_DAYS,
-    TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS, format_unix_to_rfc3339_utc,
-    parse_git_local_actions, parse_grant_duration_secs, parse_rfc3339_utc_to_unix,
+    SUBAGENT_RO_TTL_MAX_SECS, TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS,
+    format_unix_to_rfc3339_utc, parse_git_local_actions, parse_grant_duration_secs,
+    parse_rfc3339_utc_to_unix,
 };
 
 // ============================================================================

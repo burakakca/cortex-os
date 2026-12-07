@@ -99,10 +99,16 @@ pub struct CiCheckArgs {
 #[derive(Debug, Clone, Args)]
 pub struct EvalArgs {
     /// Path to the U-Gate benchmark corpus JSON (`n >= 200`, `FP <= 5%`, `FN <= 5%`).
-    #[arg(long = "ugate-corpus", default_value = "eval/sprint2_ugate_corpus.json")]
+    #[arg(
+        long = "ugate-corpus",
+        default_value = "eval/sprint2_ugate_corpus.json"
+    )]
     pub ugate_corpus: PathBuf,
     /// Path to the hybrid recall benchmark corpus JSON (`n >= 200`, `MRR@5 >= 0.80`).
-    #[arg(long = "recall-corpus", default_value = "eval/sprint2_recall_corpus.json")]
+    #[arg(
+        long = "recall-corpus",
+        default_value = "eval/sprint2_recall_corpus.json"
+    )]
     pub recall_corpus: PathBuf,
     /// Path to the Sprint 5 multi-team PR pilot benchmark corpus JSON (`n >= 100`, `>= 3` teams, `FP < 5%`).
     #[arg(long = "pr-corpus", default_value = "eval/sprint5_pr_benchmark.json")]

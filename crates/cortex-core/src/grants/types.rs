@@ -21,6 +21,7 @@ pub const ONCE_GRANT_MAX_IDLE_SECS: u64 = 600;
 pub const TTL_GRANT_MIN_SECS: u64 = 60;
 pub const TTL_GRANT_MAX_SECS: u64 = 28_800;
 pub const TIER2B_TTL_MAX_SECS: u64 = 1_800;
+pub const SUBAGENT_RO_TTL_MAX_SECS: u64 = 7_200;
 pub const SESSION_GRANT_HARD_CAP_SECS: u64 = 43_200;
 pub const STANDING_REVIEW_MIN_DAYS: u16 = 1;
 pub const STANDING_REVIEW_DEFAULT_DAYS: u16 = 30;
@@ -334,6 +335,10 @@ pub struct PendingGrantRequest {
     pub suggested_duration: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Untrusted `PROVISIONAL` advisory hint requesting opt-in subagent read-only delegation (`ADR-0027`).
+    /// Holds ZERO authority unless a human explicitly confirms `--allow-subagents` in physical `/dev/tty`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_subagent_read: bool,
     pub created_at: String,
     pub expires_at: String,
     pub created_at_unix: u64,
@@ -365,6 +370,10 @@ pub struct ActiveGrant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<String>,
     pub use_count: u64,
+    /// Explicit human `/dev/tty` opt-in permitting `QuarantinedSubagent` read-only use of this
+    /// ephemeral Tier-2A `FsRead` canonical path grant (`ADR-0027`). Defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_subagents: bool,
     pub mac_hex: String,
 }
 

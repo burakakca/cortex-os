@@ -17,7 +17,7 @@ use super::{
 };
 use crate::commands::common::compute_workspace_namespace_readonly;
 use crate::harnesses::stateless_fallback::{
-    STATELESS_POLICY_TAMPER_BANNER, build_stateless_offline_xml_fallback,
+    STATELESS_POLICY_TAMPER_BANNER, build_stateless_offline_xml_fallback_with_origin,
 };
 use crate::ipc::{SocraticRequest, SteelmanRequest, resolve_authorized_namespace};
 use crate::quality_metrics::inspect_recall_xml_metrics;
@@ -138,7 +138,11 @@ pub(crate) fn offline_recall_context(
             None,
         )
     };
-    let Some(raw_xml) = build_stateless_offline_xml_fallback(&cfg.workspace_dir, query) else {
+    let Some(raw_xml) = build_stateless_offline_xml_fallback_with_origin(
+        &cfg.workspace_dir,
+        query,
+        effective_trace,
+    ) else {
         return offline_fallback_err(id);
     };
     if raw_xml.contains(STATELESS_POLICY_TAMPER_BANNER)
@@ -151,7 +155,12 @@ pub(crate) fn offline_recall_context(
         );
     }
 
-    let xml = if effective_trace.is_some() {
+    let is_unverified_ancestry = effective_trace.is_some_and(|trace| {
+        trace
+            .trim()
+            .starts_with(crate::serve::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX)
+    });
+    let xml = if is_unverified_ancestry {
         strip_active_grants_xml_section(&raw_xml)
     } else {
         raw_xml

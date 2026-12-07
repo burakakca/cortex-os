@@ -27,6 +27,8 @@ pub struct StageAccessRequestInput {
     pub suggested_duration: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub request_subagent_read: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +97,20 @@ pub fn stage_access_request_for_workspace(
         return Err(StageAccessRequestError::InvalidParams(format!(
             "invalid suggested_duration `{suggested}` (allowed: once, 15m, 1h, session; agents may NEVER request permanent)"
         )));
+    }
+    if input.request_subagent_read {
+        if capability != GrantCapability::FsRead {
+            return Err(StageAccessRequestError::InvalidParams(
+                "request_subagent_read=true is only allowed for capability `fs_read` on Tier-2A paths"
+                    .to_string(),
+            ));
+        }
+        if suggested == "session" {
+            return Err(StageAccessRequestError::InvalidParams(
+                "request_subagent_read=true is only allowed for ephemeral durations (`once`, `15m`, `1h`; never `session` or `permanent`)"
+                    .to_string(),
+            ));
+        }
     }
 
     let clean_reason = sanitize_grant_reason(&input.reason);
@@ -204,6 +220,15 @@ pub fn stage_access_request_for_workspace(
         }
     };
 
+    if input.request_subagent_read
+        && (tier != GrantTier::Tier2Grantable || !matches!(grant_target, GrantTarget::Path { .. }))
+    {
+        return Err(StageAccessRequestError::InvalidParams(
+            "request_subagent_read=true is only allowed for Tier-2A (`tier2_grantable`) canonical path targets (never Tier-2B secrets or git_local_write)"
+                .to_string(),
+        ));
+    }
+
     let req_id = generate_prefixed_id("GRQ").map_err(StageAccessRequestError::Internal)?;
     let created_at = format_unix_to_rfc3339_utc(now_unix);
     let expires_at_unix = now_unix.saturating_add(PENDING_REQUEST_TTL_SECS);
@@ -229,6 +254,7 @@ pub fn stage_access_request_for_workspace(
             .as_deref()
             .filter(|s| is_valid_harness_session_id(s))
             .map(|s| s.trim().to_string()),
+        request_subagent_read: input.request_subagent_read,
         created_at: created_at.clone(),
         expires_at: expires_at.clone(),
         created_at_unix: now_unix,
@@ -237,7 +263,10 @@ pub fn stage_access_request_for_workspace(
 
     let ev_store_opt = match events_db_opt {
         Some(ev_path) => Some(EventsStore::open(ev_path).map_err(|e| {
-            let msg = format!("failed opening grant audit ledger `{}`: {e}", ev_path.display());
+            let msg = format!(
+                "failed opening grant audit ledger `{}`: {e}",
+                ev_path.display()
+            );
             if is_events_store_tamper_error(&e) {
                 StageAccessRequestError::PermissionDenied(msg)
             } else {
@@ -263,6 +292,7 @@ pub fn stage_access_request_for_workspace(
             "capability": staged.capability.as_str(),
             "target": canon_display,
             "reason": staged.reason,
+            "request_subagent_read": staged.request_subagent_read,
         })
         .to_string();
         ev_store
@@ -285,7 +315,9 @@ pub fn stage_access_request_for_workspace(
             })?;
     }
 
-    let (human_command, alternatives, warning) = if staged.tier == GrantTier::Tier2SensitiveBreakGlass {
+    let (human_command, alternatives, warning) = if staged.tier
+        == GrantTier::Tier2SensitiveBreakGlass
+    {
         let primary_flag = match effective_suggested.as_str() {
             "15m" => "--ttl 15m",
             _ => "--once",
@@ -302,6 +334,36 @@ pub fn stage_access_request_for_workspace(
             ],
             Some(
                 "TIER 2B BREAK-GLASS: Sensitive secret/persistence file. Ephemeral single-file only (<= 30m); cloud_llm egress may transmit read contents to remote LLM providers."
+                    .to_string(),
+            ),
+        )
+    } else if staged.request_subagent_read {
+        let primary_flag = match effective_suggested.as_str() {
+            "15m" => "--ttl 15m",
+            "1h" => "--ttl 1h",
+            _ => "--once",
+        };
+        (
+            format!(
+                "cortex grant approve {} {primary_flag} --allow-subagents",
+                staged.request_id
+            ),
+            vec![
+                format!(
+                    "cortex grant approve {} --once --allow-subagents",
+                    staged.request_id
+                ),
+                format!(
+                    "cortex grant approve {} --ttl 15m --allow-subagents",
+                    staged.request_id
+                ),
+                format!(
+                    "cortex grant approve {} --ttl 1h --allow-subagents",
+                    staged.request_id
+                ),
+            ],
+            Some(
+                "ADVISORY SUBAGENT READ-ONLY HINT: Holds zero authority until a human operator explicitly approves with `--allow-subagents` on physical /dev/tty (ephemeral Tier-2A FsRead only)."
                     .to_string(),
             ),
         )
@@ -329,7 +391,10 @@ pub fn stage_access_request_for_workspace(
             format!("cortex grant approve {} --ttl 15m", staged.request_id),
         ];
         if valid_sid.is_none() {
-            alternatives.push(format!("cortex grant approve {} --ttl 1h", staged.request_id));
+            alternatives.push(format!(
+                "cortex grant approve {} --ttl 1h",
+                staged.request_id
+            ));
         }
         alternatives.push(format!(
             "cortex grant approve {} {session_flag_hint}",

@@ -762,6 +762,7 @@ fn doc12_doctor_check_status_summary_and_tm23_repo_committed_grants_defense() {
             reason: "Update CI".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now,
     )

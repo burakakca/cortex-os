@@ -15,27 +15,27 @@
           "max_bytes": 16777216
         },
         "model_qint8.onnx": {
-          "url": "https://github.com/cortex-os/cortex-os/releases/download/REPLACE_WITH_IMMUTABLE_ASSET_TAG/multilingual-e5-small-model_qint8.onnx",
-          "sha256": "REPLACE_WITH_SHA256_E5_SMALL_ORT_PORTABLE_QINT8_ONNX",
+          "url": "https://github.com/burakakca/cortex-os/releases/download/models-e5-small-v1/multilingual-e5-small-model_qint8.onnx",
+          "sha256": "e6767a740a9cc0931b828bec368795cb60333629036cca349b39591087b2fc6b",
           "max_bytes": 536870912
         },
         "model_unfused_qint8.onnx": {
-          "url": "https://github.com/cortex-os/cortex-os/releases/download/REPLACE_WITH_IMMUTABLE_ASSET_TAG/multilingual-e5-small-model_unfused_qint8.onnx",
-          "sha256": "REPLACE_WITH_SHA256_E5_SMALL_TRACT_UNFUSED_QINT8_ONNX",
+          "url": "https://github.com/burakakca/cortex-os/releases/download/models-e5-small-v1/multilingual-e5-small-model_unfused_qint8.onnx",
+          "sha256": "016b31dd72e62428d8b1fbde020d4bbd393e7c6a88b854a73036d619348947ab",
           "max_bytes": 536870912
         },
         "libonnxruntime.so:linux-gnu-x86_64": {
           "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz",
-          "archive_sha256": "REPLACE_WITH_SHA256_ORT_1_31_0_LINUX_X64_TGZ",
+          "archive_sha256": "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57",
           "extract_member": "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0",
-          "sha256": "REPLACE_WITH_SHA256_ORT_1_31_0_LINUX_X64_SO",
+          "sha256": "469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e",
           "max_bytes": 134217728
         },
         "libonnxruntime.so:linux-gnu-arm64": {
           "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-aarch64-1.31.0.tgz",
-          "archive_sha256": "REPLACE_WITH_SHA256_ORT_1_31_0_LINUX_AARCH64_TGZ",
+          "archive_sha256": "c5b8b3cca31f3d643a3b313b8f42e2d0f16a4fcefd02cda343d97bd5306afaab",
           "extract_member": "onnxruntime-linux-aarch64-1.31.0/lib/libonnxruntime.so.1.31.0",
-          "sha256": "REPLACE_WITH_SHA256_ORT_1_31_0_LINUX_AARCH64_SO",
+          "sha256": "595c7f7a6775f5c7b3d567c3ed94c04f722092575abcc092560f5208a54daf99",
           "max_bytes": 134217728
         }
       }

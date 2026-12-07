@@ -14,13 +14,15 @@
 
 mod approve;
 mod list;
+mod reauth_cmd;
 mod request;
 mod review;
 #[cfg(test)]
 mod tests;
 
-pub use approve::mint_grant_into_store;
-pub use list::{prune_grants_in_store, revoke_grants_in_store};
+pub use approve::{mint_grant_into_store, mint_grant_into_store_with_subagents};
+pub use list::{prune_grants_in_store, revoke_grants_and_reauth_in_store, revoke_grants_in_store};
+pub use reauth_cmd::confirm_reauth_session_on_tty_streams;
 pub use request::{
     StageAccessRequestError, StageAccessRequestInput, StageAccessRequestOutcome,
     stage_access_request_for_workspace,
@@ -42,9 +44,9 @@ use cortex_core::db::EventsStore;
 use cortex_core::grants::{
     GrantCapability, GrantDuration, GrantTier, ONCE_GRANT_MAX_IDLE_SECS,
     SESSION_GRANT_HARD_CAP_SECS, STANDING_REVIEW_DEFAULT_DAYS, STANDING_REVIEW_MAX_DAYS,
-    STANDING_REVIEW_MIN_DAYS, TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS,
-    format_unix_to_rfc3339_utc, is_valid_harness_session_id, parse_grant_duration_secs,
-    sanitize_grant_reason,
+    STANDING_REVIEW_MIN_DAYS, SUBAGENT_RO_TTL_MAX_SECS, TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS,
+    TTL_GRANT_MIN_SECS, format_unix_to_rfc3339_utc, is_valid_harness_session_id,
+    parse_grant_duration_secs, sanitize_grant_reason,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -60,18 +62,18 @@ pub fn current_unix_secs() -> u64 {
         .unwrap_or(1_795_000_000)
 }
 
-pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String, String> {
+pub(crate) fn generate_prefixed_id(prefix: &str) -> Result<String, String> {
     let nonce = generate_csprng_nonce_128().map_err(|e| format!("CSPRNG error: {e}"))?;
     Ok(format!("{prefix}-{}", nonce[..8].to_ascii_uppercase()))
 }
 
-pub(super) fn generate_audit_entry_id(prefix: &str) -> String {
+pub(crate) fn generate_audit_entry_id(prefix: &str) -> String {
     let nonce = generate_csprng_nonce_128()
         .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
     format!("{prefix}-{}", nonce[..12].to_ascii_uppercase())
 }
 
-pub(super) fn is_events_store_tamper_error(err: &rusqlite::Error) -> bool {
+pub(crate) fn is_events_store_tamper_error(err: &rusqlite::Error) -> bool {
     let msg = err.to_string();
     msg.contains("POLICY_TAMPER_DETECTED")
         || msg.contains("symlink")
@@ -164,6 +166,8 @@ pub(super) fn resolve_grant_cli_context(
 
 /// Pure stream-based `/dev/tty` confirmation exchange supporting:
 /// - Standard Tier-2A ephemeral grants: 4-digit CSPRNG PIN.
+/// - Opt-in Tier-2A `FsRead` `--allow-subagents` grants: explicit subagent read-only notice prior
+///   to 4-digit PIN.
 /// - Tier-2A `--permanent` standing grants: 4-digit PIN + verbatim canonical target typing.
 /// - Tier-2B break-glass grants: explicit `cloud_llm` exfiltration warning banner + 4-digit PIN
 ///   + verbatim canonical target path typing.
@@ -178,6 +182,33 @@ pub fn confirm_grant_on_tty_streams<R: BufRead, W: Write>(
     duration: &GrantDuration,
     reason: &str,
     expected_pin: &str,
+) -> Result<String, String> {
+    confirm_grant_on_tty_streams_with_options(
+        reader,
+        writer,
+        action_label,
+        tier,
+        capability,
+        target_display,
+        duration,
+        reason,
+        expected_pin,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_grant_on_tty_streams_with_options<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    action_label: &str,
+    tier: GrantTier,
+    capability: GrantCapability,
+    target_display: &str,
+    duration: &GrantDuration,
+    reason: &str,
+    expected_pin: &str,
+    allow_subagents: bool,
 ) -> Result<String, String> {
     if cortex_core::grants::contains_forbidden_terminal_chars(target_display) {
         return Err(
@@ -216,6 +247,14 @@ pub fn confirm_grant_on_tty_streams<R: BufRead, W: Write>(
             )
         })
         .map_err(|e| format!("failed writing break-glass banner to /dev/tty: {e}"))?;
+    }
+
+    if allow_subagents {
+        writeln!(
+            writer,
+            "Subagent Read-Only: ENABLED (Tier-2A FsRead only; writes/Tier-2B/secrets remain blocked)"
+        )
+        .map_err(|e| format!("failed writing subagent read-only notice to /dev/tty: {e}"))?;
     }
 
     let summary = format!(
@@ -265,7 +304,9 @@ pub fn confirm_grant_on_tty_streams<R: BufRead, W: Write>(
     Ok(channel.to_string())
 }
 
-fn open_verified_dev_tty(action_label: &str) -> Result<(BufReader<File>, File, String), String> {
+pub(super) fn open_verified_dev_tty(
+    action_label: &str,
+) -> Result<(BufReader<File>, File, String), String> {
     crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
     let tty_writer = OpenOptions::new()
         .read(true)
@@ -303,8 +344,28 @@ pub(super) fn confirm_grant_on_dev_tty(
     duration: &GrantDuration,
     reason: &str,
 ) -> Result<String, String> {
+    confirm_grant_on_dev_tty_with_options(
+        action_label,
+        tier,
+        capability,
+        target_display,
+        duration,
+        reason,
+        false,
+    )
+}
+
+pub(super) fn confirm_grant_on_dev_tty_with_options(
+    action_label: &str,
+    tier: GrantTier,
+    capability: GrantCapability,
+    target_display: &str,
+    duration: &GrantDuration,
+    reason: &str,
+    allow_subagents: bool,
+) -> Result<String, String> {
     let (mut reader, mut tty_writer, pin) = open_verified_dev_tty(action_label)?;
-    confirm_grant_on_tty_streams(
+    confirm_grant_on_tty_streams_with_options(
         &mut reader,
         &mut tty_writer,
         action_label,
@@ -314,6 +375,7 @@ pub(super) fn confirm_grant_on_dev_tty(
         duration,
         reason,
         &pin,
+        allow_subagents,
     )
 }
 
@@ -322,7 +384,13 @@ pub(super) fn confirm_simple_tty_pin(
     target_summary: &str,
 ) -> Result<String, String> {
     let (mut reader, mut tty_writer, pin) = open_verified_dev_tty(action_label)?;
-    verify_tty_pin_exchange(&mut reader, &mut tty_writer, action_label, target_summary, &pin)
+    verify_tty_pin_exchange(
+        &mut reader,
+        &mut tty_writer,
+        action_label,
+        target_summary,
+        &pin,
+    )
 }
 
 // ============================================================================
@@ -343,6 +411,54 @@ pub fn resolve_requested_duration(
     review_days: Option<u16>,
     now_unix: u64,
 ) -> Result<ResolvedDurationSpec, (CanonicalExitCode, String)> {
+    resolve_requested_duration_with_subagents(
+        tier,
+        capability,
+        once,
+        ttl,
+        session,
+        pending_session_id,
+        permanent,
+        review_days,
+        now_unix,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_requested_duration_with_subagents(
+    tier: GrantTier,
+    capability: GrantCapability,
+    once: bool,
+    ttl: Option<&str>,
+    session: Option<&str>,
+    pending_session_id: Option<&str>,
+    permanent: bool,
+    review_days: Option<u16>,
+    now_unix: u64,
+    allow_subagents: bool,
+) -> Result<ResolvedDurationSpec, (CanonicalExitCode, String)> {
+    if allow_subagents {
+        if tier != GrantTier::Tier2Grantable {
+            return Err((
+                CanonicalExitCode::PolicyTamperDetected,
+                format!(
+                    "POLICY_TAMPER_DETECTED: --allow-subagents is FORBIDDEN for tier `{}` (strictly Tier-2A `tier2_grantable` only)",
+                    tier.as_str()
+                ),
+            ));
+        }
+        if capability != GrantCapability::FsRead {
+            return Err((
+                CanonicalExitCode::PolicyTamperDetected,
+                format!(
+                    "POLICY_TAMPER_DETECTED: --allow-subagents is FORBIDDEN for capability `{}` (strictly read-only `fs_read` only)",
+                    capability.as_str()
+                ),
+            ));
+        }
+    }
+
     let flags_set = usize::from(once)
         + usize::from(ttl.is_some())
         + usize::from(session.is_some())
@@ -378,6 +494,8 @@ pub fn resolve_requested_duration(
             .map_err(|e| (CanonicalExitCode::ShallowRepoOrUsage, e))?;
         let max_allowed = if tier == GrantTier::Tier2SensitiveBreakGlass {
             TIER2B_TTL_MAX_SECS
+        } else if allow_subagents {
+            SUBAGENT_RO_TTL_MAX_SECS
         } else {
             TTL_GRANT_MAX_SECS
         };
@@ -388,6 +506,14 @@ pub fn resolve_requested_duration(
             ));
         }
         if secs > max_allowed {
+            if allow_subagents {
+                return Err((
+                    CanonicalExitCode::PolicyTamperDetected,
+                    format!(
+                        "POLICY_TAMPER_DETECTED: --ttl {secs}s exceeds hard maximum ({SUBAGENT_RO_TTL_MAX_SECS}s / 2h) for --allow-subagents"
+                    ),
+                ));
+            }
             let code = if tier == GrantTier::Tier2SensitiveBreakGlass {
                 CanonicalExitCode::PolicyTamperDetected
             } else {
@@ -410,6 +536,13 @@ pub fn resolve_requested_duration(
     }
 
     if let Some(sess_flag) = session {
+        if allow_subagents {
+            return Err((
+                CanonicalExitCode::PolicyTamperDetected,
+                "POLICY_TAMPER_DETECTED: --allow-subagents is FORBIDDEN with --session (use --once or --ttl <= 2h)"
+                    .to_string(),
+            ));
+        }
         if tier == GrantTier::Tier2SensitiveBreakGlass {
             return Err((
                 CanonicalExitCode::PolicyTamperDetected,
@@ -446,6 +579,13 @@ pub fn resolve_requested_duration(
     }
 
     // --permanent (Standing)
+    if allow_subagents {
+        return Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            "POLICY_TAMPER_DETECTED: --allow-subagents is FORBIDDEN with --permanent (use --once or --ttl <= 2h)"
+                .to_string(),
+        ));
+    }
     if tier == GrantTier::Tier2SensitiveBreakGlass {
         return Err((
             CanonicalExitCode::PolicyTamperDetected,
@@ -500,6 +640,7 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             sign_key,
             sig,
             ack_secret_risk,
+            allow_subagents,
             workspace,
             json: json_out,
         } => approve::run_grant_approve(approve::ApproveGrantOptions {
@@ -513,6 +654,7 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             sign_key: sign_key.as_deref(),
             sig: sig.as_deref(),
             ack_secret_risk,
+            allow_subagents,
             workspace_opt: workspace,
             json_out,
         }),
@@ -530,6 +672,7 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             sign_key,
             sig,
             ack_secret_risk,
+            allow_subagents,
             reason,
             workspace,
             json: json_out,
@@ -547,6 +690,7 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             sign_key: sign_key.as_deref(),
             sig: sig.as_deref(),
             ack_secret_risk,
+            allow_subagents,
             reason_opt: reason.as_deref(),
             workspace_opt: workspace,
             json_out,
@@ -584,5 +728,20 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             workspace,
             json: json_out,
         } => list::run_grant_prune(workspace, json_out),
+        GrantSubcommand::ReauthSession {
+            pid,
+            ttl,
+            revoke,
+            revoke_all,
+            workspace,
+            json: json_out,
+        } => reauth_cmd::run_grant_reauth_session(reauth_cmd::ReauthSessionOptions {
+            pid,
+            ttl: ttl.as_deref(),
+            revoke: revoke.as_deref(),
+            revoke_all,
+            workspace_opt: workspace,
+            json_out,
+        }),
     }
 }

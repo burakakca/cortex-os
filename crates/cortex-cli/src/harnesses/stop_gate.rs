@@ -10,8 +10,9 @@
 
 use crate::commands::common::resolve_workspace_namespace;
 use crate::grants::{
-    check_non_subagent_for_grant_use, classify_target_for_workspace_with_policy, current_unix_secs,
-    has_valid_stop_receipt_or_grant_with_policy, verify_private_dir_strict,
+    classify_target_for_workspace_with_policy, current_unix_secs,
+    has_valid_stop_receipt_or_grant_with_policy, is_current_process_allowed_for_stop_receipts,
+    verify_private_dir_strict,
 };
 use crate::harnesses::guard_core::{
     is_suppression_exempt_non_code_path, resolve_effective_cortex_home_with_override,
@@ -30,12 +31,12 @@ pub use crate::harnesses::stop_gate_diag::{
 use crate::harnesses::stop_gate_diag::{
     is_unchanged_from_stop_baseline, load_verified_stop_ignored_baseline,
 };
-pub use crate::harnesses::stop_policy::{
-    is_stop_protected_or_merge_sidecar_with_policy, load_stop_strictest_repo_path_policy,
-};
 use crate::harnesses::stop_policy::{
     is_step2_ignored_protected_candidate_ctx, is_stop_protected_or_merge_sidecar_ctx,
     run_git_ls_files_ignored_for_stop, seed_stop_temp_index_from_git_index,
+};
+pub use crate::harnesses::stop_policy::{
+    is_stop_protected_or_merge_sidecar_with_policy, load_stop_strictest_repo_path_policy,
 };
 use crate::ipc::current_euid;
 use cortex_core::RepoPathPolicy;
@@ -174,7 +175,13 @@ fn workspace_has_governance_markers(workspace_root: &Path) -> bool {
 fn detect_repo_head_state(workspace_root: &Path) -> RepoHeadState {
     if let Ok(out) = Command::new("git")
         .current_dir(workspace_root)
-        .args(["rev-parse", "HEAD^{commit}", "HEAD^{tree}", "--git-path", "index"])
+        .args([
+            "rev-parse",
+            "HEAD^{commit}",
+            "HEAD^{tree}",
+            "--git-path",
+            "index",
+        ])
         .output()
         && out.status.success()
     {
@@ -216,9 +223,7 @@ fn detect_repo_head_state(workspace_root: &Path) -> RepoHeadState {
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .ok()
-        .is_some_and(|o| {
-            o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
-        });
+        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
     if inside_worktree {
         return RepoHeadState::Unborn;
     }
@@ -241,9 +246,9 @@ fn detect_repo_head_state(workspace_root: &Path) -> RepoHeadState {
 // ============================================================================
 
 /// Return `true` iff a non-quoted, non-symlink Tier-2 workspace path is authorized by an active
-/// `FsWrite` grant or `HEAD`-bound MAC'd write/once receipt (`ADR-0002`, `TM-25`).
+/// `FsWrite` grant or `HEAD`-bound MAC'd write/once receipt (`ADR-0002`, `TM-25`, `ADR-0027`).
 /// Unconditionally returns `false` for Tier-1, Tier-0, `*.cortex-merge` sidecars, symlinks,
-/// subagents, or tampered/absent stores.
+/// subagents, unverified orphans, or tampered/absent stores.
 #[allow(clippy::too_many_arguments)]
 fn is_tier2_stop_exempt(
     workspace_root: &Path,
@@ -264,9 +269,6 @@ fn is_tier2_stop_exempt(
     if fs::symlink_metadata(workspace_root.join(rel)).is_ok_and(|m| m.file_type().is_symlink()) {
         return false;
     }
-    if check_non_subagent_for_grant_use().is_err() {
-        return false;
-    }
     let Ok(cortex_home) =
         resolve_effective_cortex_home_with_override(home_dir_opt, cortex_home_override)
     else {
@@ -274,6 +276,11 @@ fn is_tier2_stop_exempt(
     };
     let grants_dir = cortex_home.join("grants");
     if !matches!(verify_private_dir_strict(&grants_dir), Ok(true)) {
+        return false;
+    }
+    let workspace_ns = resolve_workspace_namespace(workspace_root, None);
+    let now_unix = current_unix_secs();
+    if !is_current_process_allowed_for_stop_receipts(&grants_dir, &workspace_ns, now_unix) {
         return false;
     }
     let Ok(classified) = classify_target_for_workspace_with_policy(
@@ -288,8 +295,6 @@ fn is_tier2_stop_exempt(
     if classified.saw_symlink || !classified.tier.is_grantable() {
         return false;
     }
-    let workspace_ns = resolve_workspace_namespace(workspace_root, None);
-    let now_unix = current_unix_secs();
     has_valid_stop_receipt_or_grant_with_policy(
         &grants_dir,
         workspace_root,
@@ -455,7 +460,9 @@ fn snapshot_working_tree_tier1_scan_inner(
                     total_violations: 1,
                     tamper_violations: 1,
                     non_tamper_violations: 0,
-                    details: vec![format!("[POLICY_TAMPER_DETECTED] policy.lock.json ({clean})")],
+                    details: vec![format!(
+                        "[POLICY_TAMPER_DETECTED] policy.lock.json ({clean})"
+                    )],
                 };
             }
         };
@@ -492,30 +499,31 @@ fn snapshot_working_tree_tier1_scan_inner(
         let mut tamper_violations = 0usize;
         let mut non_tamper_violations = 0usize;
         let mut details: Vec<String> = Vec::new();
-        let record_tamper = |tamper_violations: &mut usize, details: &mut Vec<String>, item: String| {
-            *tamper_violations += 1;
-            if details.len() < MAX_STOP_DIAGNOSTIC_ITEMS {
-                details.push(item);
-            }
-        };
-        let record_non_tamper =
-            |non_tamper_violations: &mut usize, details: &mut Vec<String>, item: String| {
-                *non_tamper_violations += 1;
+        let record_tamper =
+            |tamper_violations: &mut usize, details: &mut Vec<String>, item: String| {
+                *tamper_violations += 1;
                 if details.len() < MAX_STOP_DIAGNOSTIC_ITEMS {
                     details.push(item);
-                } else {
-                    let tamper_slots = details
-                        .iter()
-                        .filter(|d| is_tamper_diagnostic_item(d))
-                        .count();
-                    if tamper_slots >= 2
-                        && let Some(pos) =
-                            details.iter().rposition(|d| is_tamper_diagnostic_item(d))
-                    {
-                        details[pos] = item;
-                    }
                 }
             };
+        let record_non_tamper = |non_tamper_violations: &mut usize,
+                                 details: &mut Vec<String>,
+                                 item: String| {
+            *non_tamper_violations += 1;
+            if details.len() < MAX_STOP_DIAGNOSTIC_ITEMS {
+                details.push(item);
+            } else {
+                let tamper_slots = details
+                    .iter()
+                    .filter(|d| is_tamper_diagnostic_item(d))
+                    .count();
+                if tamper_slots >= 2
+                    && let Some(pos) = details.iter().rposition(|d| is_tamper_diagnostic_item(d))
+                {
+                    details[pos] = item;
+                }
+            }
+        };
 
         // 1. Modified/added/deleted tracked + untracked paths in `<snap_tree>` vs `HEAD` (or empty tree).
         // `--no-renames` guarantees `git mv` of a protected file emits the deleted protected source path.
@@ -736,7 +744,10 @@ fn snapshot_working_tree_tier1_scan_inner(
                         record_non_tamper(
                             &mut non_tamper_violations,
                             &mut details,
-                            format!("[{}] {}:{} ({})", v.rule_id, v.file_path, v.start_line, summary),
+                            format!(
+                                "[{}] {}:{} ({})",
+                                v.rule_id, v.file_path, v.start_line, summary
+                            ),
                         );
                     }
                 }

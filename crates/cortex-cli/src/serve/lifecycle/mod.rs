@@ -5,6 +5,7 @@
 
 mod dispatch;
 
+use super::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX;
 use super::{AuthenticatedSession, DaemonConfig, DaemonState};
 use crate::ipc::peer_process::{
     inspect_peer_process_origin_trace, PeerCredentials, PeerTraceInspection,
@@ -182,12 +183,20 @@ pub fn validate_hello_frame_with_peer(
         Some(pid) => match inspect_peer_process_origin_trace(pid) {
             PeerTraceInspection::FoundTrace(trace) => (Some(trace), false),
             PeerTraceInspection::Clean => (None, true),
-            PeerTraceInspection::Unverified(_) => (None, false),
+            PeerTraceInspection::Unverified(reason) => (
+                Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
+                false,
+            ),
         },
-        None => (None, false),
+        None => (
+            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}missing_peer_pid")),
+            false,
+        ),
     };
 
-    let origin_trace_id = client_trace.or(os_peer_trace);
+    // OS ancestry verdict takes strict precedence over client-supplied trace so an unverified
+    // peer/orphan can NEVER spoof `HelloFrame.origin_trace_id` to read subagent grants (`ADR-0027`).
+    let origin_trace_id = os_peer_trace.or(client_trace);
     let peer_privilege_verified = os_clean && origin_trace_id.is_none();
 
     Ok(AuthenticatedSession {
@@ -478,6 +487,7 @@ mod tests {
                 reason: "r".into(),
                 suggested_duration: None,
                 session_id: None,
+                request_subagent_read: false,
             }
         )));
         assert!(!should_offload_to_blocking(&IpcRequest::Hello(HelloFrame {

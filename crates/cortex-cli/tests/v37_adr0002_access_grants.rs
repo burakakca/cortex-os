@@ -355,6 +355,7 @@ fn tm01_tier1_cortex_invariant_floor_defeats_forged_grants_and_grants_key() {
                 reason: "Attempt Tier-1 grant".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         )
@@ -466,6 +467,7 @@ fn tm02_tier2b_break_glass_default_deny_and_all_five_guardrails() {
             reason: "Debug local staging key".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now,
     )
@@ -568,6 +570,7 @@ fn tm03_git_config_and_git_hooks_unconditionally_non_grantable() {
                 reason: "Try granting .git/config".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         )
@@ -674,6 +677,7 @@ fn tm05_root_home_dot_broad_os_dirs_and_wildcards_rejected() {
                 reason: "Attempt overly broad grant".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         );
@@ -2044,6 +2048,7 @@ fn tm26_ansi_cr_bidi_rejection_and_stripping_in_mcp_and_tty() {
                 reason: "normal".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         )
@@ -2066,6 +2071,7 @@ fn tm26_ansi_cr_bidi_rejection_and_stripping_in_mcp_and_tty() {
             reason: dirty_reason.to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now,
     )
@@ -2133,6 +2139,7 @@ fn tm27_pending_queue_16_per_ws_cap_10m_ttl_and_dedup() {
                 reason: format!("Task {i}"),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         );
@@ -2154,6 +2161,7 @@ fn tm27_pending_queue_16_per_ws_cap_10m_ttl_and_dedup() {
             reason: "Refreshed reason".to_string(),
             suggested_duration: Some("15m".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now + 5,
     )
@@ -2175,6 +2183,7 @@ fn tm27_pending_queue_16_per_ws_cap_10m_ttl_and_dedup() {
             reason: "Overflow".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now + 5,
     );
@@ -2195,6 +2204,7 @@ fn tm27_pending_queue_16_per_ws_cap_10m_ttl_and_dedup() {
             reason: "After TTL".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now + 601,
     )
@@ -2586,6 +2596,7 @@ fn tm33_active_grants_xml_escaping_budget_cap_subagent_strip_dedup_and_compactio
             mode: "ttl".into(),
             expires_at: Some("2026-11-24T19:00:00Z".into()),
             status: "active".into(),
+            allow_subagents: false,
         })
         .collect();
     let full = RecallEnvelopeData {
@@ -2619,6 +2630,7 @@ fn tm33_active_grants_xml_escaping_budget_cap_subagent_strip_dedup_and_compactio
         mode: "once".into(),
         expires_at: Some("2026-11-24T19:00:00Z".into()),
         status: "active".into(),
+        allow_subagents: false,
     };
     let env1 = RecallEnvelopeData {
         active_grants: vec![g1.clone()],

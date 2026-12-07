@@ -477,8 +477,14 @@ fn is_edit_search_target_key(ks: &str, map: &serde_json::Map<String, Value>) -> 
             || map.contains_key("replace"))
 }
 
-const REQUEST_ACCESS_ALLOWED_KEYS: &[&str] =
-    &["target", "capability", "recursive", "reason", "suggested_duration"];
+const REQUEST_ACCESS_ALLOWED_KEYS: &[&str] = &[
+    "target",
+    "capability",
+    "recursive",
+    "reason",
+    "suggested_duration",
+    "request_subagent_read",
+];
 const TEACH_RULE_ALLOWED_KEYS: &[&str] =
     &["title", "body", "reversibility", "namespace", "supersedes_uid", "polarity_hint"];
 

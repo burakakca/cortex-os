@@ -91,7 +91,7 @@ pub enum Commands {
     Approve(ApproveArgs),
     /// Reject a pending HITL mutation (`REJECTED`) after `/dev/tty` human PIN presence check.
     Reject(RejectArgs),
-    /// Manage scoped human-approved Tier-2 access grants (`approve`, `add`, `review`, `list`, `revoke`, `prune`).
+    /// Manage scoped human-approved Tier-2 access grants (`approve`, `add`, `review`, `list`, `revoke`, `prune`, `reauth-session`).
     Grant(GrantArgs),
     /// Manage repository path policy, lockfile verification, resealing, and ratchet co-signing (`policy.lock.json`).
     Policy(PolicyArgs),
@@ -343,15 +343,37 @@ mod tests {
             &["cortex", "policy", "show"][..],
             &["cortex", "policy", "verify"][..],
             &["cortex", "policy", "reseal"][..],
-            &["cortex", "policy", "protect", "add", "migrations/**", "--tier", "2a"][..],
-            &["cortex", "policy", "relax-default", "add", ".github/workflows/dev-*.yml"][..],
+            &[
+                "cortex",
+                "policy",
+                "protect",
+                "add",
+                "migrations/**",
+                "--tier",
+                "2a",
+            ][..],
+            &[
+                "cortex",
+                "policy",
+                "relax-default",
+                "add",
+                ".github/workflows/dev-*.yml",
+            ][..],
             &["cortex", "policy", "ci-block-tier2a", "on"][..],
             &["cortex", "policy", "external-host", "hands-off"][..],
             &["cortex", "policy", "external-host", "readonly-allowed"][..],
             &["cortex", "policy", "external-host", "strict-grant-required"][..],
             &["cortex", "policy", "git-local-write", "workspace-allowed"][..],
             &["cortex", "policy", "git-local-write", "grant-required"][..],
-            &["cortex", "policy", "sign", "--base", "HEAD", "--sign-key", "/tmp/k"][..],
+            &[
+                "cortex",
+                "policy",
+                "sign",
+                "--base",
+                "HEAD",
+                "--sign-key",
+                "/tmp/k",
+            ][..],
         ] {
             let parsed = Cli::try_parse_from(stateless_cmd).expect("parse stateless cmd");
             assert_eq!(
@@ -365,9 +387,43 @@ mod tests {
             &["cortex", "mcp-stdio"][..],
             &["cortex", "grant", "list"][..],
             &["cortex", "grant", "approve", "GRQ-12345678", "--once"][..],
-            &["cortex", "grant", "add", "--path", "scripts/deploy.sh", "--mode", "write", "--ttl", "15m"][..],
-            &["cortex", "grant", "add", "--path", "scripts/deploy.sh", "--mode", "write", "--permanent", "--review-days", "30", "--signer", "alice", "--sign-key", "/tmp/id_ed25519"][..],
-            &["cortex", "grant", "review", "GRT-12345678", "--review-days", "45", "--signer", "alice"][..],
+            &[
+                "cortex",
+                "grant",
+                "add",
+                "--path",
+                "scripts/deploy.sh",
+                "--mode",
+                "write",
+                "--ttl",
+                "15m",
+            ][..],
+            &[
+                "cortex",
+                "grant",
+                "add",
+                "--path",
+                "scripts/deploy.sh",
+                "--mode",
+                "write",
+                "--permanent",
+                "--review-days",
+                "30",
+                "--signer",
+                "alice",
+                "--sign-key",
+                "/tmp/id_ed25519",
+            ][..],
+            &[
+                "cortex",
+                "grant",
+                "review",
+                "GRT-12345678",
+                "--review-days",
+                "45",
+                "--signer",
+                "alice",
+            ][..],
             &["cortex", "grant", "revoke", "--all"][..],
             &["cortex", "grant", "prune"][..],
         ] {
@@ -1019,7 +1075,10 @@ mod tests {
         .expect("parse init --template --preset");
         if let Some(Commands::Init(init_args)) = parsed_preset.command {
             assert_eq!(init_args.template.as_deref(), Some("strict"));
-            assert_eq!(init_args.preset, Some(ConstitutionPresetArg::SystemsSecurity));
+            assert_eq!(
+                init_args.preset,
+                Some(ConstitutionPresetArg::SystemsSecurity)
+            );
             assert!(init_args.write_policy_lock);
         } else {
             panic!("expected Init subcommand");
@@ -1056,15 +1115,9 @@ mod tests {
 
     #[test]
     fn adr0026_orchestrate_agent_flag_parses_without_clap_aliases() {
-        let omitted = Cli::try_parse_from([
-            "cortex",
-            "orchestrate",
-            "--runner",
-            "srt",
-            "--cmd",
-            "true",
-        ])
-        .expect("parse orchestrate without --agent");
+        let omitted =
+            Cli::try_parse_from(["cortex", "orchestrate", "--runner", "srt", "--cmd", "true"])
+                .expect("parse orchestrate without --agent");
         match omitted.command {
             Some(Commands::Orchestrate(args)) => assert_eq!(args.agent, None),
             other => panic!("expected Orchestrate, got {other:?}"),
@@ -1096,6 +1149,159 @@ mod tests {
                 }
                 other => panic!("expected Orchestrate, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn adr0027_grant_allow_subagents_and_reauth_session_parse_with_sqlite_only_policy() {
+        use clap::CommandFactory;
+
+        let approve_cmd = Cli::try_parse_from([
+            "cortex",
+            "grant",
+            "approve",
+            "GRQ-12345678",
+            "--ttl",
+            "1h",
+            "--allow-subagents",
+        ])
+        .expect("parse grant approve --allow-subagents");
+        let cmd1 = approve_cmd.command.expect("command present");
+        assert_eq!(cmd1.init_policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+        match cmd1 {
+            Commands::Grant(GrantArgs {
+                action:
+                    GrantSubcommand::Approve {
+                        request_id,
+                        ttl,
+                        allow_subagents,
+                        ..
+                    },
+            }) => {
+                assert_eq!(request_id, "GRQ-12345678");
+                assert_eq!(ttl.as_deref(), Some("1h"));
+                assert!(allow_subagents);
+            }
+            other => panic!("expected Grant Approve, got {other:?}"),
+        }
+
+        let add_cmd = Cli::try_parse_from([
+            "cortex",
+            "grant",
+            "add",
+            "--path",
+            "docs/ref",
+            "--mode",
+            "read",
+            "--ttl",
+            "2h",
+            "--allow-subagents",
+        ])
+        .expect("parse grant add --allow-subagents");
+        let cmd2 = add_cmd.command.expect("command present");
+        assert_eq!(cmd2.init_policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+        match cmd2 {
+            Commands::Grant(GrantArgs {
+                action:
+                    GrantSubcommand::Add {
+                        path,
+                        mode,
+                        ttl,
+                        allow_subagents,
+                        ..
+                    },
+            }) => {
+                assert_eq!(path.as_deref(), Some("docs/ref"));
+                assert_eq!(mode.as_deref(), Some("read"));
+                assert_eq!(ttl.as_deref(), Some("2h"));
+                assert!(allow_subagents);
+            }
+            other => panic!("expected Grant Add, got {other:?}"),
+        }
+
+        let reauth_mint = Cli::try_parse_from([
+            "cortex",
+            "grant",
+            "reauth-session",
+            "--pid",
+            "4242",
+            "--ttl",
+            "4h",
+            "--json",
+        ])
+        .expect("parse grant reauth-session --pid");
+        let cmd3 = reauth_mint.command.expect("command present");
+        assert_eq!(cmd3.init_policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+        match cmd3 {
+            Commands::Grant(GrantArgs {
+                action:
+                    GrantSubcommand::ReauthSession {
+                        pid,
+                        ttl,
+                        revoke,
+                        revoke_all,
+                        json,
+                        ..
+                    },
+            }) => {
+                assert_eq!(pid, Some(4242));
+                assert_eq!(ttl.as_deref(), Some("4h"));
+                assert_eq!(revoke, None);
+                assert!(!revoke_all);
+                assert!(json);
+            }
+            other => panic!("expected Grant ReauthSession, got {other:?}"),
+        }
+
+        let reauth_revoke = Cli::try_parse_from([
+            "cortex",
+            "grant",
+            "reauth-session",
+            "--revoke",
+            "REAUTH-ABCD1234",
+        ])
+        .expect("parse grant reauth-session --revoke");
+        assert_eq!(
+            reauth_revoke.command.expect("cmd").init_policy(),
+            CommandInitPolicy::SqliteOnlyZeroModel
+        );
+
+        let reauth_revoke_all =
+            Cli::try_parse_from(["cortex", "grant", "reauth-session", "--revoke-all"])
+                .expect("parse grant reauth-session --revoke-all");
+        assert_eq!(
+            reauth_revoke_all.command.expect("cmd").init_policy(),
+            CommandInitPolicy::SqliteOnlyZeroModel
+        );
+
+        // Zero aliases on `reauth-session` subcommand/flags and on `--allow-subagents`.
+        let root = Cli::command();
+        let grant_cmd = root
+            .get_subcommands()
+            .find(|s| s.get_name() == "grant")
+            .expect("grant subcommand");
+        let reauth_cmd = grant_cmd
+            .get_subcommands()
+            .find(|s| s.get_name() == "reauth-session")
+            .expect("reauth-session subcommand");
+        assert!(reauth_cmd.get_all_aliases().next().is_none());
+        for arg in reauth_cmd.get_arguments() {
+            assert!(
+                arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+                "reauth-session arg `{}` must not declare aliases",
+                arg.get_id()
+            );
+        }
+        for sub_name in ["approve", "add"] {
+            let sub = grant_cmd
+                .get_subcommands()
+                .find(|s| s.get_name() == sub_name)
+                .expect("grant approve/add subcommand");
+            let flag = sub
+                .get_arguments()
+                .find(|a| a.get_long() == Some("allow-subagents"))
+                .expect("--allow-subagents flag present");
+            assert!(flag.get_all_aliases().is_none_or(|a| a.is_empty()));
         }
     }
 }

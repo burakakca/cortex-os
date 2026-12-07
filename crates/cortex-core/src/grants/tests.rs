@@ -242,6 +242,7 @@ fn tier2b_guardrails_mac_verification_and_component_boundaries() {
         consumed_at: None,
         revoked_at: None,
         use_count: 0,
+        allow_subagents: false,
         mac_hex: String::new(),
     };
     g_2b.mac_hex = compute_grant_mac(&key, &g_2b);
@@ -304,6 +305,7 @@ fn tier2b_guardrails_mac_verification_and_component_boundaries() {
         consumed_at: None,
         revoked_at: None,
         use_count: 0,
+        allow_subagents: false,
         mac_hex: String::new(),
     };
     assert!(grant_covers_path(
@@ -411,6 +413,7 @@ fn standing_grant_broad_os_dirs_and_hard_soft_expiry_enforced() {
         consumed_at: None,
         revoked_at: None,
         use_count: 0,
+        allow_subagents: false,
         mac_hex: String::new(),
     };
     assert!(validate_grant_invariants(&standing).is_ok());
@@ -839,6 +842,387 @@ fn adr0020_four_tier_operation_matrix_tier1a_1b_1c_sdk_gemini_and_tier3() {
         assert_eq!(
             classify_canonical_path_for_op(tier3, &ws, &homes, &ch, &managed, &strict, OperationKind::Write),
             GrantTier::Tier2Grantable
+        );
+    }
+}
+
+fn sample_subagent_ro_grant(now: u64, allow_subagents: bool) -> ActiveGrant {
+    ActiveGrant {
+        grant_id: "GRT-SUBRO001".to_string(),
+        request_id: Some("GRQ-SUBRO001".to_string()),
+        workspace_ns: "ws:0123456789abcdef0123456789abcdef".to_string(),
+        tier: GrantTier::Tier2Grantable,
+        capability: GrantCapability::FsRead,
+        target: GrantTarget::Path {
+            canonical_path: "/opt/datasets/eval".to_string(),
+            recursive: true,
+            anchor_ancestor: None,
+            rel_tail: None,
+        },
+        duration: GrantDuration::Ttl { ttl_secs: 3_600 },
+        status: GrantStatus::Active,
+        reason: "Subagent read-only reference datasets".to_string(),
+        approved_by: "human_tty_pin".to_string(),
+        created_at: format_unix_to_rfc3339_utc(now),
+        created_at_unix: now,
+        expires_at: Some(format_unix_to_rfc3339_utc(now + 3_600)),
+        expires_at_unix: Some(now + 3_600),
+        consumed_at: None,
+        revoked_at: None,
+        use_count: 0,
+        allow_subagents,
+        mac_hex: String::new(),
+    }
+}
+
+#[test]
+fn adr0027_n_minus_1_mac_compat_serde_defaults_and_allow_subagents_mac_binding() {
+    assert_eq!(GRANT_STORE_SCHEMA_VERSION, 1);
+    assert_eq!(SUBAGENT_RO_TTL_MAX_SECS, 7_200);
+
+    let key = [0xA5u8; 32];
+    let now = 1_795_100_000u64;
+    let mut parent_only = sample_subagent_ro_grant(now, false);
+
+    // Recompute the exact pre-ADR-0027 v1 MAC layout directly to prove N-1 byte identity.
+    let mut legacy_hasher = blake3::Hasher::new_keyed(&key);
+    let push_str = |hasher: &mut blake3::Hasher, value: &str| {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+        hasher.update(b"\0");
+    };
+    let push_opt_str = |hasher: &mut blake3::Hasher, opt: Option<&str>| match opt {
+        Some(value) => {
+            hasher.update(b"1:");
+            push_str(hasher, value);
+        }
+        None => {
+            hasher.update(b"0:\0");
+        }
+    };
+    let push_opt_u64 = |hasher: &mut blake3::Hasher, opt: Option<u64>| match opt {
+        Some(value) => {
+            hasher.update(b"1:");
+            hasher.update(&value.to_le_bytes());
+            hasher.update(b"\0");
+        }
+        None => {
+            hasher.update(b"0:\0");
+        }
+    };
+
+    legacy_hasher.update(GRANT_MAC_DOMAIN);
+    legacy_hasher.update(b"active_grant\0");
+    legacy_hasher.update(&GRANT_STORE_SCHEMA_VERSION.to_le_bytes());
+    push_str(&mut legacy_hasher, &parent_only.grant_id);
+    push_opt_str(&mut legacy_hasher, parent_only.request_id.as_deref());
+    push_str(&mut legacy_hasher, &parent_only.workspace_ns);
+    push_str(&mut legacy_hasher, parent_only.tier.as_str());
+    push_str(&mut legacy_hasher, parent_only.capability.as_str());
+    legacy_hasher.update(b"path\0");
+    push_str(&mut legacy_hasher, "/opt/datasets/eval");
+    legacy_hasher.update(&[u8::from(true)]);
+    push_opt_str(&mut legacy_hasher, None);
+    push_opt_str(&mut legacy_hasher, None);
+    legacy_hasher.update(b"ttl\0");
+    legacy_hasher.update(&3_600u64.to_le_bytes());
+    push_str(&mut legacy_hasher, parent_only.status.as_str());
+    push_str(&mut legacy_hasher, &parent_only.reason);
+    push_str(&mut legacy_hasher, &parent_only.approved_by);
+    push_str(&mut legacy_hasher, &parent_only.created_at);
+    legacy_hasher.update(&parent_only.created_at_unix.to_le_bytes());
+    push_opt_str(&mut legacy_hasher, parent_only.expires_at.as_deref());
+    push_opt_u64(&mut legacy_hasher, parent_only.expires_at_unix);
+    push_opt_str(&mut legacy_hasher, parent_only.consumed_at.as_deref());
+    push_opt_str(&mut legacy_hasher, parent_only.revoked_at.as_deref());
+    legacy_hasher.update(&parent_only.use_count.to_le_bytes());
+
+    let mut subagent_hasher = legacy_hasher.clone();
+    subagent_hasher.update(b"allow_subagents:1\0");
+
+    let expected_legacy_mac = legacy_hasher.finalize().to_hex().to_string();
+    let expected_subagent_mac = subagent_hasher.finalize().to_hex().to_string();
+    assert_ne!(expected_legacy_mac, expected_subagent_mac);
+
+    parent_only.mac_hex = compute_grant_mac(&key, &parent_only);
+    assert_eq!(parent_only.mac_hex, expected_legacy_mac);
+    assert!(verify_grant_mac(&key, &parent_only));
+
+    // Serde omits `allow_subagents` when `false` and parses legacy JSON missing the field as `false`.
+    let legacy_json = serde_json::to_string(&parent_only).expect("serialize parent-only grant");
+    assert!(
+        !legacy_json.contains("allow_subagents"),
+        "allow_subagents=false must be omitted from JSON: {legacy_json}"
+    );
+    let parsed_legacy: ActiveGrant =
+        serde_json::from_str(&legacy_json).expect("deserialize legacy grant JSON");
+    assert!(!parsed_legacy.allow_subagents);
+    assert!(verify_grant_mac(&key, &parsed_legacy));
+
+    // Flipping `allow_subagents` false -> true invalidates MAC in constant time.
+    let mut flipped_true = parent_only;
+    flipped_true.allow_subagents = true;
+    assert!(!verify_grant_mac(&key, &flipped_true));
+
+    // Valid `allow_subagents: true` grant uses the domain-separated MAC suffix and round-trips JSON.
+    let mut subagent_grant = sample_subagent_ro_grant(now, true);
+    subagent_grant.mac_hex = compute_grant_mac(&key, &subagent_grant);
+    assert_eq!(subagent_grant.mac_hex, expected_subagent_mac);
+    assert!(verify_grant_mac(&key, &subagent_grant));
+
+    let subagent_json = serde_json::to_string(&subagent_grant).expect("serialize subagent grant");
+    assert!(subagent_json.contains("\"allow_subagents\":true"));
+    let parsed_subagent: ActiveGrant =
+        serde_json::from_str(&subagent_json).expect("deserialize subagent grant JSON");
+    assert!(parsed_subagent.allow_subagents);
+    assert!(verify_grant_mac(&key, &parsed_subagent));
+
+    // Flipping `allow_subagents` true -> false also invalidates MAC.
+    let mut flipped_false = subagent_grant;
+    flipped_false.allow_subagents = false;
+    assert!(!verify_grant_mac(&key, &flipped_false));
+
+    // PendingGrantRequest.request_subagent_read omits when false and defaults false on legacy JSON.
+    let pending_default = PendingGrantRequest {
+        request_id: "GRQ-LEGACY01".to_string(),
+        workspace_ns: "ws:0123456789abcdef0123456789abcdef".to_string(),
+        tier: GrantTier::Tier2Grantable,
+        capability: GrantCapability::FsRead,
+        target: GrantTarget::Path {
+            canonical_path: "/opt/datasets/eval".to_string(),
+            recursive: false,
+            anchor_ancestor: None,
+            rel_tail: None,
+        },
+        reason: "Inspect dataset".to_string(),
+        suggested_duration: "1h".to_string(),
+        session_id: None,
+        request_subagent_read: false,
+        created_at: format_unix_to_rfc3339_utc(now),
+        expires_at: format_unix_to_rfc3339_utc(now + 600),
+        created_at_unix: now,
+        expires_at_unix: now + 600,
+    };
+    let pending_json = serde_json::to_string(&pending_default).expect("serialize pending request");
+    assert!(!pending_json.contains("request_subagent_read"));
+    let parsed_pending: PendingGrantRequest =
+        serde_json::from_str(&pending_json).expect("deserialize legacy pending request");
+    assert!(!parsed_pending.request_subagent_read);
+
+    let mut pending_hint = pending_default;
+    pending_hint.request_subagent_read = true;
+    let hint_json = serde_json::to_string(&pending_hint).expect("serialize hint pending request");
+    assert!(hint_json.contains("\"request_subagent_read\":true"));
+    let parsed_hint: PendingGrantRequest =
+        serde_json::from_str(&hint_json).expect("deserialize hint pending request");
+    assert!(parsed_hint.request_subagent_read);
+}
+
+#[test]
+fn adr0027_allow_subagents_invariants_accept_ephemeral_tier2a_fsread_and_fail_closed_elsewhere() {
+    let now = 1_795_200_000u64;
+
+    // 1. Valid Tier2Grantable + FsRead + Path + Once (<= 600s)
+    let mut valid_once = sample_subagent_ro_grant(now, true);
+    valid_once.target = GrantTarget::Path {
+        canonical_path: "/Users/alice/work/repo/.github/workflows/rust-ci.yml".to_string(),
+        recursive: false,
+        anchor_ancestor: None,
+        rel_tail: None,
+    };
+    valid_once.duration = GrantDuration::Once {
+        max_idle_secs: ONCE_GRANT_MAX_IDLE_SECS,
+    };
+    valid_once.expires_at = Some(format_unix_to_rfc3339_utc(now + ONCE_GRANT_MAX_IDLE_SECS));
+    valid_once.expires_at_unix = Some(now + ONCE_GRANT_MAX_IDLE_SECS);
+    assert!(validate_grant_invariants(&valid_once).is_ok());
+    assert!(is_grant_currently_valid(&valid_once, now + 10, None));
+
+    // 2. Valid Tier2Grantable + FsRead + Path + Ttl at exact bounds (60s and 7200s)
+    for valid_ttl in [TTL_GRANT_MIN_SECS, SUBAGENT_RO_TTL_MAX_SECS] {
+        let mut valid_ttl_grant = sample_subagent_ro_grant(now, true);
+        valid_ttl_grant.duration = GrantDuration::Ttl {
+            ttl_secs: valid_ttl,
+        };
+        valid_ttl_grant.expires_at = Some(format_unix_to_rfc3339_utc(now + valid_ttl));
+        valid_ttl_grant.expires_at_unix = Some(now + valid_ttl);
+        assert!(
+            validate_grant_invariants(&valid_ttl_grant).is_ok(),
+            "expected valid allow_subagents TTL={valid_ttl}s"
+        );
+        assert!(is_grant_currently_valid(
+            &valid_ttl_grant,
+            now + valid_ttl,
+            None
+        ));
+        assert!(!is_grant_currently_valid(
+            &valid_ttl_grant,
+            now + valid_ttl + 1,
+            None
+        ));
+    }
+
+    // 3. Reject non-Tier2Grantable tiers (Tier2B, Tier1, Tier0, NormalWorkspace)
+    for forbidden_tier in [
+        GrantTier::Tier2SensitiveBreakGlass,
+        GrantTier::Tier1CortexInvariant,
+        GrantTier::Tier0ManagedTemplate,
+        GrantTier::NormalWorkspace,
+    ] {
+        let mut bad = sample_subagent_ro_grant(now, true);
+        bad.tier = forbidden_tier;
+        bad.target = GrantTarget::Path {
+            canonical_path: "/opt/datasets/eval/file.txt".to_string(),
+            recursive: false,
+            anchor_ancestor: None,
+            rel_tail: None,
+        };
+        bad.duration = GrantDuration::Ttl { ttl_secs: 600 };
+        bad.expires_at = Some(format_unix_to_rfc3339_utc(now + 600));
+        bad.expires_at_unix = Some(now + 600);
+        let err = validate_grant_invariants(&bad)
+            .expect_err("non-Tier2A allow_subagents must fail closed");
+        assert!(
+            err.contains("POLICY_TAMPER_DETECTED"),
+            "tier {forbidden_tier:?} error must include POLICY_TAMPER_DETECTED: {err}"
+        );
+    }
+
+    // 4. Reject FsWrite, GitLocalWrite, and non-Path targets
+    let mut bad_write = sample_subagent_ro_grant(now, true);
+    bad_write.capability = GrantCapability::FsWrite;
+    let err_write = validate_grant_invariants(&bad_write).expect_err("FsWrite must fail closed");
+    assert!(err_write.contains("POLICY_TAMPER_DETECTED"), "{err_write}");
+
+    let mut bad_git = sample_subagent_ro_grant(now, true);
+    bad_git.capability = GrantCapability::GitLocalWrite;
+    bad_git.target = GrantTarget::GitLocal {
+        actions: vec![GitLocalAction::Add, GitLocalAction::Commit],
+    };
+    let err_git = validate_grant_invariants(&bad_git).expect_err("GitLocalWrite must fail closed");
+    assert!(err_git.contains("POLICY_TAMPER_DETECTED"), "{err_git}");
+
+    let mut bad_target_variant = sample_subagent_ro_grant(now, true);
+    bad_target_variant.target = GrantTarget::GitLocal {
+        actions: vec![GitLocalAction::Add],
+    };
+    let err_variant = validate_grant_invariants(&bad_target_variant)
+        .expect_err("non-Path target must fail closed");
+    assert!(
+        err_variant.contains("POLICY_TAMPER_DETECTED"),
+        "{err_variant}"
+    );
+
+    // 5. Reject Standing, Session, TTL > 7200s, TTL < 60s, tampered expiry window > 7200s, and Once > 600s
+    let mut bad_standing = sample_subagent_ro_grant(now, true);
+    bad_standing.duration = GrantDuration::Standing {
+        review_horizon_days: 30,
+        next_review_at: format_unix_to_rfc3339_utc(now + 30 * 86_400),
+        last_confirmed_at: format_unix_to_rfc3339_utc(now),
+    };
+    bad_standing.expires_at = None;
+    bad_standing.expires_at_unix = None;
+    let err_standing =
+        validate_grant_invariants(&bad_standing).expect_err("Standing must fail closed");
+    assert!(
+        err_standing.contains("POLICY_TAMPER_DETECTED"),
+        "{err_standing}"
+    );
+
+    let mut bad_session = sample_subagent_ro_grant(now, true);
+    bad_session.duration = GrantDuration::Session {
+        session_id: "sess-real-01".to_string(),
+        hard_cap_secs: 3_600,
+    };
+    let err_session =
+        validate_grant_invariants(&bad_session).expect_err("Session must fail closed");
+    assert!(
+        err_session.contains("POLICY_TAMPER_DETECTED"),
+        "{err_session}"
+    );
+
+    let mut bad_ttl_over = sample_subagent_ro_grant(now, true);
+    bad_ttl_over.duration = GrantDuration::Ttl {
+        ttl_secs: SUBAGENT_RO_TTL_MAX_SECS + 1,
+    };
+    bad_ttl_over.expires_at = Some(format_unix_to_rfc3339_utc(
+        now + SUBAGENT_RO_TTL_MAX_SECS + 1,
+    ));
+    bad_ttl_over.expires_at_unix = Some(now + SUBAGENT_RO_TTL_MAX_SECS + 1);
+    let err_ttl_over =
+        validate_grant_invariants(&bad_ttl_over).expect_err("TTL 7201s must fail closed");
+    assert!(
+        err_ttl_over.contains("POLICY_TAMPER_DETECTED"),
+        "{err_ttl_over}"
+    );
+
+    let mut bad_ttl_under = sample_subagent_ro_grant(now, true);
+    bad_ttl_under.duration = GrantDuration::Ttl {
+        ttl_secs: TTL_GRANT_MIN_SECS - 1,
+    };
+    bad_ttl_under.expires_at = Some(format_unix_to_rfc3339_utc(now + TTL_GRANT_MIN_SECS - 1));
+    bad_ttl_under.expires_at_unix = Some(now + TTL_GRANT_MIN_SECS - 1);
+    let err_ttl_under =
+        validate_grant_invariants(&bad_ttl_under).expect_err("TTL 59s must fail closed");
+    assert!(
+        err_ttl_under.contains("POLICY_TAMPER_DETECTED"),
+        "{err_ttl_under}"
+    );
+
+    let mut bad_expiry_window = sample_subagent_ro_grant(now, true);
+    bad_expiry_window.duration = GrantDuration::Ttl { ttl_secs: 3_600 };
+    bad_expiry_window.expires_at = Some(format_unix_to_rfc3339_utc(
+        now + SUBAGENT_RO_TTL_MAX_SECS + 1,
+    ));
+    bad_expiry_window.expires_at_unix = Some(now + SUBAGENT_RO_TTL_MAX_SECS + 1);
+    let err_window = validate_grant_invariants(&bad_expiry_window)
+        .expect_err("tampered expires_at_unix > 7200s must fail closed");
+    assert!(
+        err_window.contains("POLICY_TAMPER_DETECTED"),
+        "{err_window}"
+    );
+
+    let mut bad_once_over = sample_subagent_ro_grant(now, true);
+    bad_once_over.duration = GrantDuration::Once {
+        max_idle_secs: ONCE_GRANT_MAX_IDLE_SECS + 1,
+    };
+    bad_once_over.expires_at = Some(format_unix_to_rfc3339_utc(
+        now + ONCE_GRANT_MAX_IDLE_SECS + 1,
+    ));
+    bad_once_over.expires_at_unix = Some(now + ONCE_GRANT_MAX_IDLE_SECS + 1);
+    assert!(validate_grant_invariants(&bad_once_over).is_err());
+
+    // 6. Reject broad OS top-level dirs, glob wildcards, and `..` path traversal components
+    for bad_path in [
+        "/",
+        "/etc",
+        "/Users",
+        "/home",
+        "/tmp",
+        "/var",
+        "/opt",
+        "/private/tmp",
+        "/private/var",
+        "/private/etc",
+        "/opt/datasets/*",
+        "/opt/datasets/file?.json",
+        "/opt/datasets/[a-z].json",
+        "/opt/datasets/{a,b}.json",
+        "/opt/datasets/../secrets",
+        "/opt/datasets/..",
+    ] {
+        let mut bad_target = sample_subagent_ro_grant(now, true);
+        bad_target.target = GrantTarget::Path {
+            canonical_path: bad_path.to_string(),
+            recursive: true,
+            anchor_ancestor: None,
+            rel_tail: None,
+        };
+        let err = validate_grant_invariants(&bad_target)
+            .expect_err("forbidden allow_subagents path must fail closed");
+        assert!(
+            err.contains("POLICY_TAMPER_DETECTED"),
+            "path `{bad_path}` error must include POLICY_TAMPER_DETECTED: {err}"
         );
     }
 }

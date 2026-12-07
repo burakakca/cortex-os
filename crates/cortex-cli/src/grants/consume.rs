@@ -11,20 +11,20 @@ pub use super::classify::{
     load_managed_entries_strict, verify_no_materialized_symlink_components,
 };
 
+use crate::grants::caller::BatchCallerScope;
+use crate::grants::runtime_audit::{
+    open_runtime_events_store, persist_grant_runtime_audit, record_expired_grants_audit,
+};
 use crate::grants::store::{
     GrantStoreError, acquire_grants_lock, claim_once_receipt_atomic, load_grants_key_readonly,
     load_verified_workspace_grants, record_write_receipt_locked,
     save_verified_workspace_grants_locked,
 };
-use crate::xml_envelope::generate_csprng_nonce_128;
-use cortex_core::db::{
-    EventsStore, GovernanceEventRecord, QueuedEventEnvelope, append_event_jsonl_line,
-    grant_audit_action,
-};
 use cortex_core::grants::{
     ActiveGrant, ConsumedOnceReceipt, GitLocalAction, GrantCapability, GrantDuration, GrantStatus,
     GrantTarget, GrantTier, GrantWriteReceipt, format_unix_to_rfc3339_utc, grant_covers_git_action,
-    grant_covers_path, is_grant_currently_valid, is_standing_grant_overdue,
+    grant_covers_path, is_grant_currently_valid, is_grant_eligible_for_subagent_read,
+    is_standing_grant_overdue,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -84,8 +84,11 @@ fn deny_for_unmatched_with_grants(
     grants: &[ActiveGrant],
     req: &BatchGrantRequirement,
     now_unix: u64,
+    caller_scope: BatchCallerScope<'_>,
 ) -> BatchGrantDecision {
-    if let Some(overdue) = find_overdue_standing_grant_for_req(grants, req, now_unix) {
+    if !matches!(caller_scope, BatchCallerScope::SubagentReadOnly { .. })
+        && let Some(overdue) = find_overdue_standing_grant_for_req(grants, req, now_unix)
+    {
         return BatchGrantDecision::Denied {
             code: "STANDING_GRANT_REVIEW_OVERDUE".to_string(),
             reason: format!(
@@ -97,7 +100,7 @@ fn deny_for_unmatched_with_grants(
             ),
         };
     }
-    deny_for_unmatched(std::slice::from_ref(req))
+    deny_for_unmatched_with_scope(std::slice::from_ref(req), caller_scope)
 }
 
 fn grant_matches_req_target_and_cap(g: &ActiveGrant, req: &BatchGrantRequirement) -> bool {
@@ -127,13 +130,15 @@ fn find_expired_matching_grants<'a>(
     grants: &'a [ActiveGrant],
     req: &BatchGrantRequirement,
     now_unix: u64,
+    require_allow_subagents: bool,
 ) -> Vec<&'a ActiveGrant> {
     grants
         .iter()
-        .filter(|g| {
-            g.status == GrantStatus::Active
-                && g.expires_at_unix.is_some_and(|exp| now_unix > exp)
-                && grant_matches_req_target_and_cap(g, req)
+        .filter(|grant| {
+            (!require_allow_subagents || is_grant_eligible_for_subagent_read(grant))
+                && grant.status == GrantStatus::Active
+                && grant.expires_at_unix.is_some_and(|exp| now_unix > exp)
+                && grant_matches_req_target_and_cap(grant, req)
         })
         .collect()
 }
@@ -144,209 +149,70 @@ pub(super) fn find_matching_grant_for_req<'a>(
     now_unix: u64,
     session_id: Option<&str>,
 ) -> Option<&'a ActiveGrant> {
+    find_matching_grant_for_req_with_scope(grants, req, now_unix, session_id, false)
+}
+
+pub(super) fn find_matching_grant_for_req_with_scope<'a>(
+    grants: &'a [ActiveGrant],
+    req: &BatchGrantRequirement,
+    now_unix: u64,
+    session_id: Option<&str>,
+    require_allow_subagents: bool,
+) -> Option<&'a ActiveGrant> {
     // Prefer reusable grants (Ttl/Session/Standing) over `Once` so we never burn a `--once` pad unnecessarily.
     let mut best_once: Option<&'a ActiveGrant> = None;
-    for g in grants {
-        if !is_grant_currently_valid(g, now_unix, session_id) {
+    for grant in grants {
+        if require_allow_subagents && !is_grant_eligible_for_subagent_read(grant) {
             continue;
         }
-        if grant_matches_req_target_and_cap(g, req) {
-            if matches!(g.duration, GrantDuration::Once { .. }) {
+        if !is_grant_currently_valid(grant, now_unix, session_id) {
+            continue;
+        }
+        if grant_matches_req_target_and_cap(grant, req) {
+            if matches!(grant.duration, GrantDuration::Once { .. }) {
                 if best_once.is_none() {
-                    best_once = Some(g);
+                    best_once = Some(grant);
                 }
             } else {
-                return Some(g);
+                return Some(grant);
             }
         }
     }
     best_once
 }
 
-fn generate_runtime_audit_entry_id(prefix: &str) -> String {
-    let nonce = generate_csprng_nonce_128()
-        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
-    format!("{prefix}-{}", nonce[..12].to_ascii_uppercase())
-}
-
-fn append_grant_queue_event(
-    grants_dir: &Path,
-    workspace_ns: &str,
-    grant: &ActiveGrant,
-    event_kind: &str,
-    decision: &str,
-    exit_code: i32,
-    now_iso: &str,
-) {
-    let Some(cortex_home) = grants_dir.parent() else {
-        return;
-    };
-    let queue_path = cortex_home.join("queue").join("events.jsonl");
-    let event_id = format!(
-        "EV-GRT-{}-{}",
-        grant.grant_id,
-        now_iso.replace([':', '-', '.'], "")
-    );
-    let detail_json = serde_json::json!({
-        "grant_id": grant.grant_id,
-        "tier": grant.tier.as_str(),
-        "capability": grant.capability.as_str(),
-        "target": grant.target.display_summary(),
-        "mode": grant.duration.mode_str(),
-    })
-    .to_string();
-    let _ = append_event_jsonl_line(
-        &queue_path,
-        &QueuedEventEnvelope::Governance(GovernanceEventRecord {
-            event_id,
-            namespace: workspace_ns.to_string(),
-            harness: "pre_tool_use".to_string(),
-            event_kind: event_kind.to_string(),
-            decision: decision.to_string(),
-            exit_code,
-            rule_or_uid: Some(grant.grant_id.clone()),
-            detail_json,
-            created_at: now_iso.to_string(),
-        }),
-    );
-}
-
-fn open_runtime_events_store(grants_dir: &Path) -> Result<Option<EventsStore>, String> {
-    let Some(cortex_home) = grants_dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(None);
-    };
-    let events_db = cortex_home.join("events.sqlite");
-    EventsStore::open(&events_db).map(Some).map_err(|e| {
-        format!(
-            "POLICY_TAMPER_DETECTED: failed opening grant audit ledger `{}`: {e}",
-            events_db.display()
-        )
-    })
-}
-
-/// Persist a grant lifecycle runtime event (`used`, `consumed`, or `expired`) into BOTH the
-/// `StatelessZeroModel` JSONL queue and the hash-chained `audit_ledger` inside `events.sqlite`
-/// (`M7`, `ADR-0002` guardrail #5).
-fn persist_grant_runtime_audit(
-    grants_dir: &Path,
-    ev_store_opt: Option<&EventsStore>,
-    workspace_ns: &str,
-    grant: &ActiveGrant,
-    verb: &str,
-    now_unix: u64,
-    now_iso: &str,
-) -> Result<(), String> {
-    let queue_kind = if grant.tier == GrantTier::Tier2SensitiveBreakGlass {
-        format!("break_glass_grant_{verb}")
-    } else {
-        format!("grant_{verb}")
-    };
-    let (decision, exit_code) = if verb == "expired" {
-        ("deny", 78)
-    } else {
-        ("allow", 0)
-    };
-    append_grant_queue_event(
-        grants_dir,
-        workspace_ns,
-        grant,
-        &queue_kind,
-        decision,
-        exit_code,
-        now_iso,
-    );
-
-    let Some(ev_store) = ev_store_opt else {
-        return Ok(());
-    };
-    if verb == "consumed" {
-        ev_store
-            .mark_access_grant_consumed(&grant.grant_id, now_iso)
-            .map_err(|e| {
-                format!(
-                    "POLICY_TAMPER_DETECTED: failed marking grant `{}` consumed in events.sqlite: {e}",
-                    grant.grant_id
-                )
-            })?;
-    } else if verb == "expired" {
-        ev_store
-            .expire_stale_access_grants(workspace_ns, now_unix)
-            .map_err(|e| {
-                format!(
-                    "POLICY_TAMPER_DETECTED: failed expiring stale grants in events.sqlite: {e}"
-                )
-            })?;
-    }
-
-    let action = grant_audit_action(grant.tier, verb);
-    let prefix = match verb {
-        "consumed" => "AUD-CON",
-        "expired" => "AUD-EXP",
-        _ => "AUD-USE",
-    };
-    let detail = serde_json::json!({
-        "grant_id": grant.grant_id,
-        "tier": grant.tier.as_str(),
-        "capability": grant.capability.as_str(),
-        "target": grant.target.display_summary(),
-        "mode": grant.duration.mode_str(),
-        "expires_at": grant.expires_at,
-    })
-    .to_string();
-    ev_store
-        .record_grant_audit_entry(
-            &generate_runtime_audit_entry_id(prefix),
-            "pre_tool_use",
-            &action,
-            Some(&grant.grant_id),
-            workspace_ns,
-            &detail,
-            now_iso,
-        )
-        .map_err(|e| {
-            format!(
-                "POLICY_TAMPER_DETECTED: failed persisting `{action}` audit ledger entry for `{}`: {e}",
-                grant.grant_id
-            )
-        })?;
-    Ok(())
-}
-
-fn record_expired_matches_on_denial(
-    grants_dir: &Path,
-    grants: &[ActiveGrant],
-    req: &BatchGrantRequirement,
-    workspace_ns: &str,
-    now_unix: u64,
-) -> Result<(), String> {
-    let expired = find_expired_matching_grants(grants, req, now_unix);
-    if expired.is_empty() {
-        return Ok(());
-    }
-    let now_iso = format_unix_to_rfc3339_utc(now_unix);
-    let ev_store_opt = open_runtime_events_store(grants_dir)?;
-    for g in expired {
-        persist_grant_runtime_audit(
-            grants_dir,
-            ev_store_opt.as_ref(),
-            workspace_ns,
-            g,
-            "expired",
-            now_unix,
-            &now_iso,
-        )?;
-    }
-    Ok(())
-}
-
 /// Evaluate a multi-target batch with strict **all-targets-must-pass conjunction** (`TM-13`),
 /// pre-creation `lstat` symlink re-walk (`TM-07`), atomic `--once` consumption under `flock(LOCK_EX)`
 /// + `O_CREAT|O_EXCL` (`TM-18`), and MAC'd write receipt emission for `Stop` hook parity (`TM-25`).
 ///
-/// NOTE: Callers in `PreToolUse` MUST verify subagent quarantine (`check_non_subagent_for_grant_use`)
-/// before invoking this function (or deny immediately on subagent taint).
+/// Defaults to [`BatchCallerScope::HumanParent`]. Callers enforcing 4-state `ADR-0027` identity
+/// MUST invoke [`check_and_consume_grants_for_batch_with_caller`].
 #[allow(clippy::too_many_arguments)]
 pub fn check_and_consume_grants_for_batch(
+    grants_dir: &Path,
+    workspace_root: &Path,
+    workspace_ns: &str,
+    session_id: Option<&str>,
+    head_oid: Option<&str>,
+    requirements: &[BatchGrantRequirement],
+    now_unix: u64,
+) -> BatchGrantDecision {
+    check_and_consume_grants_for_batch_with_caller(
+        grants_dir,
+        workspace_root,
+        workspace_ns,
+        session_id,
+        head_oid,
+        requirements,
+        now_unix,
+        BatchCallerScope::HumanParent,
+    )
+}
+
+/// Caller-scope-aware variant of [`check_and_consume_grants_for_batch`] enforcing `ADR-0027`
+/// subagent read-only Tier-2A boundaries and tagging runtime audit entries with caller attribution.
+#[allow(clippy::too_many_arguments)]
+pub fn check_and_consume_grants_for_batch_with_caller(
     grants_dir: &Path,
     _workspace_root: &Path,
     workspace_ns: &str,
@@ -354,6 +220,7 @@ pub fn check_and_consume_grants_for_batch(
     head_oid: Option<&str>,
     requirements: &[BatchGrantRequirement],
     now_unix: u64,
+    caller_scope: BatchCallerScope<'_>,
 ) -> BatchGrantDecision {
     if requirements.is_empty() {
         return BatchGrantDecision::Allowed {
@@ -394,6 +261,27 @@ pub fn check_and_consume_grants_for_batch(
         }
     }
 
+    let require_allow_subagents = matches!(caller_scope, BatchCallerScope::SubagentReadOnly { .. });
+    if let BatchCallerScope::SubagentReadOnly { origin_trace_id } = caller_scope {
+        for req in requirements {
+            if !matches!(
+                req,
+                BatchGrantRequirement::Path {
+                    tier: GrantTier::Tier2Grantable,
+                    capability: GrantCapability::FsRead,
+                    ..
+                }
+            ) {
+                return BatchGrantDecision::Denied {
+                    code: "SELF_CORROBORATION_FORBIDDEN".to_string(),
+                    reason: format!(
+                        "SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID={origin_trace_id}) is restricted strictly to Tier-2A FsRead canonical path grants"
+                    ),
+                };
+            }
+        }
+    }
+
     // Phase 2: Re-walk `lstat` component-by-component on every path target (`TM-07`).
     for req in requirements {
         if let BatchGrantRequirement::Path { canonical_path, .. } = req
@@ -408,12 +296,12 @@ pub fn check_and_consume_grants_for_batch(
 
     // Phase 3: Read-only verified load + pre-check conjunction (zero `--once` consumed if anything fails!).
     let initial_snap = match load_verified_workspace_grants(grants_dir, workspace_ns) {
-        Ok(Some(s)) => s,
-        Ok(None) => return deny_for_unmatched(requirements),
-        Err(e) => {
+        Ok(Some(snap)) => snap,
+        Ok(None) => return deny_for_unmatched_with_scope(requirements, caller_scope),
+        Err(store_err) => {
             return BatchGrantDecision::Denied {
                 code: "POLICY_TAMPER_DETECTED".to_string(),
-                reason: e.to_string(),
+                reason: store_err.to_string(),
             };
         }
     };
@@ -421,13 +309,24 @@ pub fn check_and_consume_grants_for_batch(
     let mut needs_lock = false;
     let mut initial_matched_ids = Vec::new();
     for req in requirements {
-        let Some(g) = find_matching_grant_for_req(&initial_snap.grants, req, now_unix, session_id)
-        else {
-            if let Err(msg) = record_expired_matches_on_denial(
-                grants_dir,
+        let Some(grant) = find_matching_grant_for_req_with_scope(
+            &initial_snap.grants,
+            req,
+            now_unix,
+            session_id,
+            require_allow_subagents,
+        ) else {
+            let expired = find_expired_matching_grants(
                 &initial_snap.grants,
                 req,
+                now_unix,
+                require_allow_subagents,
+            );
+            if let Err(msg) = record_expired_grants_audit(
+                grants_dir,
+                &expired,
                 workspace_ns,
+                caller_scope,
                 now_unix,
             ) {
                 return BatchGrantDecision::Denied {
@@ -435,13 +334,18 @@ pub fn check_and_consume_grants_for_batch(
                     reason: msg,
                 };
             }
-            return deny_for_unmatched_with_grants(&initial_snap.grants, req, now_unix);
+            return deny_for_unmatched_with_grants(
+                &initial_snap.grants,
+                req,
+                now_unix,
+                caller_scope,
+            );
         };
         // Also check pre-creation anchor integrity if grant carries `anchor_ancestor`.
         if let GrantTarget::Path {
             anchor_ancestor: Some(anc),
             ..
-        } = &g.target
+        } = &grant.target
             && let BatchGrantRequirement::Path { canonical_path, .. } = req
             && let Err(msg) = verify_no_materialized_symlink_components(canonical_path, Some(anc))
         {
@@ -450,29 +354,31 @@ pub fn check_and_consume_grants_for_batch(
                 reason: msg,
             };
         }
-        if matches!(g.duration, GrantDuration::Once { .. }) {
+        if matches!(grant.duration, GrantDuration::Once { .. }) {
             needs_lock = true;
         }
-        if matches!(
-            req,
-            BatchGrantRequirement::Path {
-                capability: GrantCapability::FsWrite,
-                workspace_rel_path: Some(_),
-                ..
-            }
-        ) && head_oid.is_some()
+        if !require_allow_subagents
+            && matches!(
+                req,
+                BatchGrantRequirement::Path {
+                    capability: GrantCapability::FsWrite,
+                    workspace_rel_path: Some(_),
+                    ..
+                }
+            )
+            && head_oid.is_some()
         {
             needs_lock = true;
         }
-        if !initial_matched_ids.contains(&g.grant_id) {
-            initial_matched_ids.push(g.grant_id.clone());
+        if !initial_matched_ids.contains(&grant.grant_id) {
+            initial_matched_ids.push(grant.grant_id.clone());
         }
     }
 
     if !needs_lock {
         let now_iso = format_unix_to_rfc3339_utc(now_unix);
         let ev_store_opt = match open_runtime_events_store(grants_dir) {
-            Ok(s) => s,
+            Ok(store) => store,
             Err(msg) => {
                 return BatchGrantDecision::Denied {
                     code: "POLICY_TAMPER_DETECTED".to_string(),
@@ -481,13 +387,17 @@ pub fn check_and_consume_grants_for_batch(
             }
         };
         for gid in &initial_matched_ids {
-            if let Some(g) = initial_snap.grants.iter().find(|x| &x.grant_id == gid)
+            if let Some(grant) = initial_snap
+                .grants
+                .iter()
+                .find(|entry| &entry.grant_id == gid)
                 && let Err(msg) = persist_grant_runtime_audit(
                     grants_dir,
                     ev_store_opt.as_ref(),
                     workspace_ns,
-                    g,
+                    grant,
                     "used",
+                    caller_scope,
                     now_unix,
                     &now_iso,
                 )
@@ -506,64 +416,78 @@ pub fn check_and_consume_grants_for_batch(
 
     // Phase 4: Exclusive `flock(LOCK_EX)` re-verification + atomic `--once` consumption + `Stop` receipts.
     let _lock = match acquire_grants_lock(grants_dir) {
-        Ok(l) => l,
-        Err(e) => {
+        Ok(lock_guard) => lock_guard,
+        Err(lock_err) => {
             return BatchGrantDecision::Denied {
                 code: "POLICY_TAMPER_DETECTED".to_string(),
-                reason: e.to_string(),
+                reason: lock_err.to_string(),
             };
         }
     };
 
     let key = match load_grants_key_readonly(grants_dir) {
-        Ok(Some(k)) => k,
+        Ok(Some(key_bytes)) => key_bytes,
         Ok(None) => {
             return BatchGrantDecision::Denied {
                 code: "POLICY_TAMPER_DETECTED".to_string(),
                 reason: "POLICY_TAMPER_DETECTED: grants.key missing under lock".to_string(),
             };
         }
-        Err(e) => {
+        Err(key_err) => {
             return BatchGrantDecision::Denied {
                 code: "POLICY_TAMPER_DETECTED".to_string(),
-                reason: e.to_string(),
+                reason: key_err.to_string(),
             };
         }
     };
 
     let mut snap = match load_verified_workspace_grants(grants_dir, workspace_ns) {
-        Ok(Some(s)) => s,
-        Ok(None) => return deny_for_unmatched(requirements),
-        Err(e) => {
+        Ok(Some(loaded_snap)) => loaded_snap,
+        Ok(None) => return deny_for_unmatched_with_scope(requirements, caller_scope),
+        Err(store_err) => {
             return BatchGrantDecision::Denied {
                 code: "POLICY_TAMPER_DETECTED".to_string(),
-                reason: e.to_string(),
+                reason: store_err.to_string(),
             };
         }
     };
 
     // Re-match EVERY requirement under lock.
     let mut matched_ids = Vec::new();
-    let mut once_targets: Vec<(String, String)> = Vec::new(); // (grant_id, canonical_rel_or_abs)
+    let mut once_targets: Vec<(String, String)> = Vec::new();
     let mut seen_once: HashSet<String> = HashSet::new();
     let mut write_receipt_specs: Vec<(String, String, GrantTier, Option<u64>)> = Vec::new();
 
     for req in requirements {
-        let Some(g) = find_matching_grant_for_req(&snap.grants, req, now_unix, session_id) else {
-            if let Err(msg) =
-                record_expired_matches_on_denial(grants_dir, &snap.grants, req, workspace_ns, now_unix)
-            {
+        let Some(grant) = find_matching_grant_for_req_with_scope(
+            &snap.grants,
+            req,
+            now_unix,
+            session_id,
+            require_allow_subagents,
+        ) else {
+            let expired =
+                find_expired_matching_grants(&snap.grants, req, now_unix, require_allow_subagents);
+            if let Err(msg) = record_expired_grants_audit(
+                grants_dir,
+                &expired,
+                workspace_ns,
+                caller_scope,
+                now_unix,
+            ) {
                 return BatchGrantDecision::Denied {
                     code: "POLICY_TAMPER_DETECTED".to_string(),
                     reason: msg,
                 };
             }
-            return deny_for_unmatched_with_grants(&snap.grants, req, now_unix);
+            return deny_for_unmatched_with_grants(&snap.grants, req, now_unix, caller_scope);
         };
-        if !matched_ids.contains(&g.grant_id) {
-            matched_ids.push(g.grant_id.clone());
+        if !matched_ids.contains(&grant.grant_id) {
+            matched_ids.push(grant.grant_id.clone());
         }
-        if matches!(g.duration, GrantDuration::Once { .. }) && seen_once.insert(g.grant_id.clone()) {
+        if matches!(grant.duration, GrantDuration::Once { .. })
+            && seen_once.insert(grant.grant_id.clone())
+        {
             let rel_or_abs = match req {
                 BatchGrantRequirement::Path {
                     workspace_rel_path: Some(rel),
@@ -574,23 +498,29 @@ pub fn check_and_consume_grants_for_batch(
                     format!("git_local:{}", action.as_str())
                 }
             };
-            once_targets.push((g.grant_id.clone(), rel_or_abs));
+            once_targets.push((grant.grant_id.clone(), rel_or_abs));
         }
-        if let BatchGrantRequirement::Path {
-            capability: GrantCapability::FsWrite,
-            workspace_rel_path: Some(rel),
-            tier,
-            ..
-        } = req
+        if !require_allow_subagents
+            && let BatchGrantRequirement::Path {
+                capability: GrantCapability::FsWrite,
+                workspace_rel_path: Some(rel),
+                tier,
+                ..
+            } = req
         {
-            write_receipt_specs.push((g.grant_id.clone(), rel.clone(), *tier, g.expires_at_unix));
+            write_receipt_specs.push((
+                grant.grant_id.clone(),
+                rel.clone(),
+                *tier,
+                grant.expires_at_unix,
+            ));
         }
     }
 
     // Open the audit ledger BEFORE consuming any `--once` receipt so tampered/unwritable
     // `events.sqlite` fails closed before burning a single-use grant (`M7`).
     let ev_store_opt = match open_runtime_events_store(grants_dir) {
-        Ok(s) => s,
+        Ok(store) => store,
         Err(msg) => {
             return BatchGrantDecision::Denied {
                 code: "POLICY_TAMPER_DETECTED".to_string(),
@@ -622,27 +552,28 @@ pub fn check_and_consume_grants_for_batch(
                     reason: msg,
                 };
             }
-            Err(e) => {
+            Err(claim_err) => {
                 return BatchGrantDecision::Denied {
                     code: "POLICY_TAMPER_DETECTED".to_string(),
-                    reason: e.to_string(),
+                    reason: claim_err.to_string(),
                 };
             }
         }
     }
 
     if !consumed_once_ids.is_empty() {
-        for g in &mut snap.grants {
-            if consumed_once_ids.contains(&g.grant_id) {
-                g.status = GrantStatus::Consumed;
-                g.consumed_at = Some(now_iso.clone());
-                g.use_count = g.use_count.saturating_add(1);
+        for grant in &mut snap.grants {
+            if consumed_once_ids.contains(&grant.grant_id) {
+                grant.status = GrantStatus::Consumed;
+                grant.consumed_at = Some(now_iso.clone());
+                grant.use_count = grant.use_count.saturating_add(1);
                 if let Err(msg) = persist_grant_runtime_audit(
                     grants_dir,
                     ev_store_opt.as_ref(),
                     workspace_ns,
-                    g,
+                    grant,
                     "consumed",
+                    caller_scope,
                     now_unix,
                     &now_iso,
                 ) {
@@ -654,17 +585,17 @@ pub fn check_and_consume_grants_for_batch(
             }
         }
         snap.updated_at = now_iso.clone();
-        if let Err(e) = save_verified_workspace_grants_locked(grants_dir, &key, &mut snap) {
+        if let Err(save_err) = save_verified_workspace_grants_locked(grants_dir, &key, &mut snap) {
             return BatchGrantDecision::Denied {
                 code: "POLICY_TAMPER_DETECTED".to_string(),
-                reason: e.to_string(),
+                reason: save_err.to_string(),
             };
         }
     }
 
-    if let Some(oid) = head_oid {
+    if !require_allow_subagents && let Some(oid) = head_oid {
         for (gid, rel, tier, exp_unix) in write_receipt_specs {
-            let mut wr = GrantWriteReceipt {
+            let mut write_receipt = GrantWriteReceipt {
                 grant_id: gid,
                 workspace_ns: workspace_ns.to_string(),
                 head_oid: oid.to_string(),
@@ -676,10 +607,12 @@ pub fn check_and_consume_grants_for_batch(
                 expires_at_unix: exp_unix,
                 mac_hex: String::new(),
             };
-            if let Err(e) = record_write_receipt_locked(grants_dir, &key, &mut wr) {
+            if let Err(receipt_err) =
+                record_write_receipt_locked(grants_dir, &key, &mut write_receipt)
+            {
                 return BatchGrantDecision::Denied {
                     code: "POLICY_TAMPER_DETECTED".to_string(),
-                    reason: e.to_string(),
+                    reason: receipt_err.to_string(),
                 };
             }
         }
@@ -690,13 +623,14 @@ pub fn check_and_consume_grants_for_batch(
         if consumed_once_ids.contains(gid) {
             continue;
         }
-        if let Some(g) = snap.grants.iter().find(|x| &x.grant_id == gid)
+        if let Some(grant) = snap.grants.iter().find(|entry| &entry.grant_id == gid)
             && let Err(msg) = persist_grant_runtime_audit(
                 grants_dir,
                 ev_store_opt.as_ref(),
                 workspace_ns,
-                g,
+                grant,
                 "used",
+                caller_scope,
                 now_unix,
                 &now_iso,
             )
@@ -714,10 +648,31 @@ pub fn check_and_consume_grants_for_batch(
     }
 }
 
-fn deny_for_unmatched(reqs: &[BatchGrantRequirement]) -> BatchGrantDecision {
-    let has_2b = reqs.iter().any(|r| {
+fn deny_for_unmatched_with_scope(
+    reqs: &[BatchGrantRequirement],
+    caller_scope: BatchCallerScope<'_>,
+) -> BatchGrantDecision {
+    if let BatchCallerScope::SubagentReadOnly { origin_trace_id } = caller_scope {
+        let target_desc = reqs
+            .first()
+            .map(|req| match req {
+                BatchGrantRequirement::Path { canonical_path, .. } => canonical_path.clone(),
+                BatchGrantRequirement::GitLocal { action } => {
+                    format!("git_local:{}", action.as_str())
+                }
+            })
+            .unwrap_or_else(|| "<target>".to_string());
+        return BatchGrantDecision::Denied {
+            code: "SELF_CORROBORATION_FORBIDDEN".to_string(),
+            reason: format!(
+                "SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID={origin_trace_id}) has no active `--allow-subagents` Tier-2A FsRead grant covering `{target_desc}`"
+            ),
+        };
+    }
+
+    let has_2b = reqs.iter().any(|req| {
         matches!(
-            r,
+            req,
             BatchGrantRequirement::Path {
                 tier: GrantTier::Tier2SensitiveBreakGlass,
                 ..
@@ -727,7 +682,7 @@ fn deny_for_unmatched(reqs: &[BatchGrantRequirement]) -> BatchGrantDecision {
     if has_2b {
         let target_desc = reqs
             .iter()
-            .find_map(|r| match r {
+            .find_map(|req| match req {
                 BatchGrantRequirement::Path {
                     canonical_path,
                     tier: GrantTier::Tier2SensitiveBreakGlass,
@@ -745,7 +700,7 @@ fn deny_for_unmatched(reqs: &[BatchGrantRequirement]) -> BatchGrantDecision {
     } else {
         let target_desc = reqs
             .first()
-            .map(|r| match r {
+            .map(|req| match req {
                 BatchGrantRequirement::Path { canonical_path, .. } => canonical_path.clone(),
                 BatchGrantRequirement::GitLocal { action } => {
                     format!("git_local:{}", action.as_str())
