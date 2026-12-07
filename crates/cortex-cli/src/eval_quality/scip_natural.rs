@@ -5,9 +5,12 @@
 #![forbid(unsafe_code)]
 
 use cortex_core::db::code_search::search_code_symbols_for_paths;
-use cortex_core::db::{upsert_scip_symbol_for_namespace, SqlitePool};
+use cortex_core::db::{SqlitePool, upsert_scip_symbol_for_namespace};
 use cortex_core::scip_ingest::decode_scip_index_protobuf;
-use cortex_core::{ScipSymbol, Sensitivity};
+use cortex_core::{
+    Constitution, ScipSymbol, Sensitivity, effective_repo_scip_ceiling,
+    resolve_effective_scip_sensitivity,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -74,6 +77,8 @@ pub struct ScipNaturalBenchmarkSummary {
     pub enum_member_kind_accuracy: f64,
     pub reference_noise_hits: usize,
     pub forbidden_symbol_hits: usize,
+    #[serde(default)]
+    pub default_sensitivity_gating_verified: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
     pub passed: bool,
@@ -142,7 +147,8 @@ fn verify_scip_protobuf_wire_kinds(diagnostics: &mut Vec<String>) -> f64 {
     pb_push_len_field(2, &doc_buf, &mut index_buf);
 
     let Ok(parsed) = decode_scip_index_protobuf(&index_buf) else {
-        diagnostics.push("SCIP protobuf wire decode failed on canonical kind roundtrip".to_string());
+        diagnostics
+            .push("SCIP protobuf wire decode failed on canonical kind roundtrip".to_string());
         return 0.0;
     };
     let Some(doc) = parsed.documents.first() else {
@@ -162,6 +168,124 @@ fn verify_scip_protobuf_wire_kinds(diagnostics: &mut Vec<String>) -> f64 {
         }
     }
     (ok as f64) / (cases.len() as f64)
+}
+
+/// Verify `ADR-0013` / `DF-314-32` SCIP egress sensitivity gating: default `Constitution`
+/// (`scip_sensitivity: None`) resolves fail-closed to `LocalOnly` and blocks SCIP leakage under
+/// `cloud_llm` (while remaining searchable under `strictly_local`), whereas explicit `Shareable`
+/// and `Public` repo ceilings permit `cloud_llm` recall and `strictly_local` lockfiles override all.
+fn verify_scip_sensitivity_egress_gating(diagnostics: &mut Vec<String>) -> Result<bool, String> {
+    let default_const = Constitution::default_profile();
+    let default_ceiling = effective_repo_scip_ceiling(Some(&default_const), None);
+    let default_eff = resolve_effective_scip_sensitivity(None, default_ceiling);
+    let relax_rejected =
+        resolve_effective_scip_sensitivity(Some(Sensitivity::Shareable), default_ceiling).is_err();
+
+    let mut shareable_const = Constitution::default_profile();
+    shareable_const.scip_sensitivity = Some(Sensitivity::Shareable);
+    let shareable_ceiling = effective_repo_scip_ceiling(Some(&shareable_const), None);
+    let shareable_eff = resolve_effective_scip_sensitivity(None, shareable_ceiling);
+
+    let mut public_const = Constitution::default_profile();
+    public_const.scip_sensitivity = Some(Sensitivity::Public);
+    let public_ceiling = effective_repo_scip_ceiling(Some(&public_const), None);
+    let public_eff = resolve_effective_scip_sensitivity(None, public_ceiling);
+    let locked_override = effective_repo_scip_ceiling(Some(&public_const), Some("strictly_local"));
+
+    let lattice_ok = default_const.scip_sensitivity.is_none()
+        && default_ceiling == Sensitivity::LocalOnly
+        && default_eff == Ok(Sensitivity::LocalOnly)
+        && relax_rejected
+        && shareable_eff == Ok(Sensitivity::Shareable)
+        && public_eff == Ok(Sensitivity::Public)
+        && locked_override == Sensitivity::LocalOnly;
+    if !lattice_ok {
+        diagnostics.push(format!(
+            "SCIP sensitivity lattice mismatch: default={default_ceiling:?}/{default_eff:?}, relax_rejected={relax_rejected}, shareable={shareable_eff:?}, public={public_eff:?}, locked_override={locked_override:?}"
+        ));
+        return Ok(false);
+    }
+
+    let pool = SqlitePool::open_code_in_memory(2)
+        .map_err(|e| format!("failed opening sensitivity code pool: {e}"))?;
+    let conn = pool
+        .acquire()
+        .map_err(|e| format!("failed acquiring sensitivity code conn: {e}"))?;
+    let ns = "ws:layer2-scip-sensitivity";
+    for (sens, file_path, symbol, display_name) in [
+        (
+            Sensitivity::LocalOnly,
+            "crates/auth/src/token_issuer.rs",
+            "rust-analyzer cargo auth 1.0.0 token_issuer/DefaultLocalTokenIssuer().",
+            "DefaultLocalTokenIssuer",
+        ),
+        (
+            Sensitivity::Shareable,
+            "crates/api/src/router.rs",
+            "rust-analyzer cargo api 1.0.0 router/ExplicitShareableRouter().",
+            "ExplicitShareableRouter",
+        ),
+        (
+            Sensitivity::Public,
+            "crates/core/src/codec.rs",
+            "rust-analyzer cargo core 1.0.0 codec/ExplicitPublicCodec().",
+            "ExplicitPublicCodec",
+        ),
+    ] {
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            ns,
+            sens,
+            &ScipSymbol {
+                file_path: file_path.to_string(),
+                symbol: symbol.to_string(),
+                kind: "Function".to_string(),
+                display_name: display_name.to_string(),
+                doc_summary: Some(format!("SCIP sensitivity eval probe for {display_name}.")),
+            },
+        )
+        .map_err(|e| format!("failed seeding sensitivity SCIP symbol `{display_name}`: {e}"))?;
+    }
+
+    let cloud_local =
+        search_code_symbols_for_paths(&conn, ns, "cloud_llm", "DefaultLocalTokenIssuer", &[], 8)
+            .map_err(|e| format!("SCIP cloud_llm local_only query failed: {e}"))?;
+    let local_local = search_code_symbols_for_paths(
+        &conn,
+        ns,
+        "strictly_local",
+        "DefaultLocalTokenIssuer",
+        &[],
+        8,
+    )
+    .map_err(|e| format!("SCIP strictly_local local_only query failed: {e}"))?;
+    let cloud_shareable =
+        search_code_symbols_for_paths(&conn, ns, "cloud_llm", "ExplicitShareableRouter", &[], 8)
+            .map_err(|e| format!("SCIP cloud_llm shareable query failed: {e}"))?;
+    let cloud_public =
+        search_code_symbols_for_paths(&conn, ns, "cloud_llm", "ExplicitPublicCodec", &[], 8)
+            .map_err(|e| format!("SCIP cloud_llm public query failed: {e}"))?;
+
+    let ok = cloud_local.is_empty()
+        && local_local
+            .iter()
+            .any(|h| h.display_name == "DefaultLocalTokenIssuer")
+        && cloud_shareable
+            .iter()
+            .any(|h| h.display_name == "ExplicitShareableRouter")
+        && cloud_public
+            .iter()
+            .any(|h| h.display_name == "ExplicitPublicCodec");
+    if !ok {
+        diagnostics.push(format!(
+            "SCIP egress sensitivity check failed: cloud_local={}, local_local={}, cloud_shareable={}, cloud_public={}",
+            cloud_local.len(),
+            local_local.len(),
+            cloud_shareable.len(),
+            cloud_public.len()
+        ));
+    }
+    Ok(ok)
 }
 
 pub fn run_scip_natural_prompt_eval(
@@ -200,6 +324,8 @@ pub fn run_scip_natural_prompt_eval(
 
     let mut diagnostics: Vec<String> = Vec::new();
     let enum_member_kind_accuracy = verify_scip_protobuf_wire_kinds(&mut diagnostics);
+    let default_sensitivity_gating_verified =
+        verify_scip_sensitivity_egress_gating(&mut diagnostics)?;
 
     let mut total_returned_top3 = 0usize;
     let mut relevant_returned_top3 = 0usize;
@@ -227,7 +353,11 @@ pub fn run_scip_natural_prompt_eval(
         )
         .map_err(|e| format!("SCIP query `{}` failed: {e}", q.id))?;
 
-        let exp_set: HashSet<&str> = q.expected_display_names.iter().map(String::as_str).collect();
+        let exp_set: HashSet<&str> = q
+            .expected_display_names
+            .iter()
+            .map(String::as_str)
+            .collect();
         let forb_set: HashSet<&str> = q
             .forbidden_display_names
             .iter()
@@ -395,6 +525,12 @@ pub fn run_scip_natural_prompt_eval(
             forbidden_symbol_hits
         ));
     }
+    if !default_sensitivity_gating_verified {
+        failures.push(
+            "Layer 2 SCIP default_sensitivity_gating_verified failed (LocalOnly must block cloud_llm while Shareable/Public permit it)"
+                .to_string(),
+        );
+    }
 
     let summary = ScipNaturalBenchmarkSummary {
         corpus_id: corpus.corpus_id,
@@ -408,6 +544,7 @@ pub fn run_scip_natural_prompt_eval(
         enum_member_kind_accuracy,
         reference_noise_hits,
         forbidden_symbol_hits,
+        default_sensitivity_gating_verified,
         diagnostics,
         passed: failures.is_empty(),
     };

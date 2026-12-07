@@ -12,8 +12,8 @@ use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use crate::harnesses::io_safe::{verify_dir_chain_nofollow, write_regular_nofollow};
 use crate::ipc::resolve_client_egress_mode;
 use crate::rule_synth_gate::{
-    collect_clean_corpus_files_nofollow, execute_blind_rule_synthesis_gate,
-    BlindSynthesisBundleEnvelope,
+    check_draft_yaml_locked_rule_severities, collect_clean_corpus_files_nofollow,
+    execute_blind_rule_synthesis_gate, BlindSynthesisBundleEnvelope,
 };
 use crate::runtime_init::{verify_in_process_ast_engine, SubcommandLazyResource};
 use crate::serve::monotonic_iso8601_utc;
@@ -61,6 +61,14 @@ fn sanitize_slug(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn render_exported_rule_scaffold(uid: &str, slug: &str, title: &str, body: &str) -> String {
+    let msg_json = serde_json::to_string(&format!("{title}: {}", body.trim()))
+        .unwrap_or_else(|_| "\"Exported CORTEX-OS rule\"".to_string());
+    format!(
+        "# Exported from verified CORTEX-OS node `{uid}`\nid: {slug}\nlanguage: Rust\nseverity: off\nmessage: {msg_json}\nrule:\n  pattern: \"cortex_rule_placeholder_replace_me()\"\n"
+    )
 }
 
 pub fn run_export_rule_cli(args: ExportRuleArgs) -> ExitCode {
@@ -223,12 +231,7 @@ pub fn run_export_rule_cli(args: ExportRuleArgs) -> ExitCode {
     } else if body_is_policy_yaml {
         node.body.clone()
     } else {
-        let msg_json = serde_json::to_string(&format!("{}: {}", node.title, node.body.trim()))
-            .unwrap_or_else(|_| "\"Exported CORTEX-OS rule\"".to_string());
-        format!(
-            "# Exported from verified CORTEX-OS node `{}`\nid: {slug}\nlanguage: Rust\nseverity: off\nmessage: {msg_json}\nrule:\n  pattern: $CORTEX_RULE_PLACEHOLDER\n",
-            node.uid
-        )
+        render_exported_rule_scaffold(&node.uid, &slug, &node.title, &node.body)
     };
 
     if let Err(e) = write_regular_nofollow(&dest, content.as_bytes()) {
@@ -349,54 +352,11 @@ pub fn run_synthesize_rule_cli(
         )
     };
 
-    if let Some(ref lock) = policy_lock_opt
-        && !lock.effective_controls.rule_severities.is_empty()
+    if let Err(msg) =
+        check_draft_yaml_locked_rule_severities(policy_lock_opt.as_ref(), &draft.rule_yaml)
     {
-        let mut draft_sevs = std::collections::BTreeMap::new();
-        let mut subset_controls = lock.effective_controls.clone();
-        subset_controls.rule_severities.clear();
-        for doc in serde_yaml::Deserializer::from_str(&draft.rule_yaml) {
-            let Ok(val) = <serde_yaml::Value as serde::Deserialize>::deserialize(doc) else {
-                continue;
-            };
-            let mut collect = |m: &serde_yaml::Mapping| {
-                if let Some(id) = m
-                    .get(serde_yaml::Value::String("id".to_string()))
-                    .and_then(serde_yaml::Value::as_str)
-                    && let Some(locked_sev) = lock.effective_controls.rule_severities.get(id)
-                {
-                    let actual = m
-                        .get(serde_yaml::Value::String("severity".to_string()))
-                        .and_then(serde_yaml::Value::as_str)
-                        .unwrap_or("warning");
-                    draft_sevs.insert(id.to_string(), actual.to_string());
-                    subset_controls
-                        .rule_severities
-                        .insert(id.to_string(), locked_sev.clone());
-                }
-            };
-            if let Some(map) = val.as_mapping() {
-                if let Some(seq) = map
-                    .get(serde_yaml::Value::String("rules".to_string()))
-                    .and_then(serde_yaml::Value::as_sequence)
-                {
-                    for item in seq {
-                        if let Some(sub) = item.as_mapping() {
-                            collect(sub);
-                        }
-                    }
-                } else {
-                    collect(map);
-                }
-            }
-        }
-        if !subset_controls.rule_severities.is_empty() {
-            let sev_errs = cortex_core::check_rule_severities(&subset_controls, &draft_sevs);
-            if !sev_errs.is_empty() {
-                eprintln!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; "));
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        }
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
     let clean_files = if let Some(ref clean_dir) = args.clean_dir {
@@ -470,7 +430,8 @@ pub fn run_synthesize_rule_cli(
 
 #[cfg(test)]
 mod tests {
-    use super::is_policy_yaml_body;
+    use super::{is_policy_yaml_body, render_exported_rule_scaffold};
+    use cortex_core::{load_ast_rules_from_yaml_str, scan_source_with_ast_rules};
 
     #[test]
     fn empty_or_comment_only_body_is_not_classified_as_policy_yaml() {
@@ -497,5 +458,43 @@ must_reach_any:
   - symbol_glob: \"*::requireAuth(*)\"
 ";
         assert!(is_policy_yaml_body(valid_scip_rule, "SCIP-1"));
+    }
+
+    #[test]
+    fn df314_37_exported_rule_scaffold_is_non_wildcard_and_compiles_cleanly() {
+        let scaffold = render_exported_rule_scaffold(
+            "RULE-DEMO-1",
+            "rule-demo-1",
+            "No direct legacy calls",
+            "Use the bound query helper instead.",
+        );
+        assert!(
+            !scaffold.contains("$CORTEX_RULE_PLACEHOLDER"),
+            "export-rule scaffold must not emit wildcard metavar: {scaffold}"
+        );
+        assert!(scaffold.contains("cortex_rule_placeholder_replace_me()"));
+        assert!(scaffold.contains("severity: off"));
+
+        // Even if an operator flips `severity: off` -> `severity: error`, the scaffold must
+        // compile cleanly and produce 0 false positives on normal Rust code!
+        let enabled = scaffold.replacen("severity: off", "severity: error", 1);
+        let rules = load_ast_rules_from_yaml_str(&enabled, "exported.yml")
+            .expect("exported scaffold must compile cleanly");
+        assert_eq!(rules.len(), 1);
+        let clean_hits = scan_source_with_ast_rules(
+            "src/lib.rs",
+            "pub fn add(a: i32, b: i32) -> i32 { let s = a + b; println!(\"{s}\"); s }\n",
+            &rules,
+        );
+        assert!(
+            clean_hits.is_empty(),
+            "non-wildcard scaffold must not match normal Rust code: {clean_hits:?}"
+        );
+        let placeholder_hits = scan_source_with_ast_rules(
+            "src/lib.rs",
+            "pub fn f() { cortex_rule_placeholder_replace_me(); }\n",
+            &rules,
+        );
+        assert_eq!(placeholder_hits.len(), 1);
     }
 }

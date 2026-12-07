@@ -390,8 +390,8 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
             "rule_yaml": "id: forbid-unverified-tenant\nlanguage: Rust\nrule:\n  pattern: trust_raw_tenant($X)\nmessage: Never trust raw client tenant header.\n",
             "must_catch": [
                 "fn h1() { trust_raw_tenant(req); }",
-                "fn h2() { let t = trust_raw_tenant(header_val); }",
-                "fn h3(v: &str) { if ready { trust_raw_tenant(v); } }"
+                "fn h2() { let t = trust_raw_tenant(\"tenant-a\"); }",
+                "fn h3(v: &str) { if ready { trust_raw_tenant(&v); } }"
             ],
             "must_pass": [
                 "fn clean() { verify_session_tenant(req); }"

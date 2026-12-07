@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod decision_head;
+mod ingest;
 pub mod prefilter;
 pub mod route;
 pub mod units;
@@ -17,8 +18,8 @@ pub use decision_head::{
 };
 pub use prefilter::{
     PrefilterOutcome, exact_dedup_hash, is_ingestible_transcript_turn, is_user_transcript_turn,
-    prefilter_sentence, provisional_sentence_dedup_hash, split_sentences_for_ingest,
-    strip_structural_non_prose,
+    prefilter_sentence, provisional_sentence_dedup_hash, sanitize_ugate_display_text,
+    split_raw_sentences_for_ingest, split_sentences_for_ingest, strip_structural_non_prose,
 };
 pub use route::{
     UGATE_V2_CONFLICT_THRESHOLD, UGATE_V2_NEAR_VERBATIM_THRESHOLD, UGateCandidateMatch,

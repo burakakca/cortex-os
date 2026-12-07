@@ -20,7 +20,7 @@
     "schema-evolution"
   ],
   "guardian_domains": [
-    "Container Orchestration, Observability, CI/CD & Zero-Trust IAM"
+    "Distributed Systems Reliability, Lock-Safe Migrations & Fault Isolation"
   ],
   "path_globs": [
     "migrations/**",
@@ -261,5 +261,5 @@
       ]
     }
   ],
-  "blake3": "941f1032a2b05ea62d39d6863439473b464587bec5a9fddfd8521131e416c5d3"
+  "blake3": "061ad9f1c3b488afdd88fc5627f014922907eca439111075f95075e38bbe9ee8"
 }

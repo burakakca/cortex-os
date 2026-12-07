@@ -12,8 +12,8 @@ use std::fs;
 use std::path::Path;
 
 /// Fast-path decision for harnesses whose `PreInvocation` hook fires on every internal model
-/// invocation step (`invocationNum > 1` with identical `lastUserInput`, e.g., Google Antigravity)
-/// (`Wave 1 / Track 1C`).
+/// invocation step with `invocationNum` (e.g., Google Antigravity, OpenCode `context`)
+/// (`Wave 1 / Track 1C`, `DF-314-27`). Per-prompt hooks omitting `invocationNum` always run recall.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepFastPathDecision {
     /// Same session, identical `(prompt_hash, active_paths_hash, compaction_epoch)` within TTL
@@ -301,4 +301,121 @@ pub fn evaluate_pre_invocation_step_fast_path(
         active_paths,
     );
     decision
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn df314_27_opencode_step2_skips_while_per_prompt_hooks_without_invocation_num_never_skip() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-step-df314-27-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let dedup_dir = base.join("dedup");
+        let ws = base.join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dedup_dir)
+            .unwrap();
+        let _ = fs::set_permissions(&dedup_dir, fs::Permissions::from_mode(0o700));
+        let euid = current_euid();
+        let (now, _) = current_unix_time();
+
+        // 1. OpenCode multi-step session (`invocationNum` tracked per prompt):
+        //    Step 1 runs recall and commits -> Step 2 skips in <1ms -> active_paths change runs recall.
+        let oc_sid = Some("oc-sess-1");
+        let oc_step1 = StepFastPathInput {
+            ws: &ws,
+            session_id_opt: oc_sid,
+            invocation_num_opt: Some(1),
+            query: "refactor hook payload extraction",
+            compaction_epoch_opt: None,
+            active_paths: &[],
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &oc_step1, now),
+            StepFastPathDecision::RunRecall {
+                implicit_reset_epoch: None
+            }
+        );
+        commit_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &oc_step1, now, 1);
+
+        let oc_step2 = StepFastPathInput {
+            invocation_num_opt: Some(2),
+            ..oc_step1
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &oc_step2, now + 1),
+            StepFastPathDecision::SkipUnchangedStep
+        );
+
+        let new_paths = ["crates/cortex-cli/src/harnesses/opencode.rs".to_string()];
+        let oc_step3_paths = StepFastPathInput {
+            invocation_num_opt: Some(3),
+            active_paths: &new_paths,
+            ..oc_step1
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &oc_step3_paths, now + 2),
+            StepFastPathDecision::RunRecall {
+                implicit_reset_epoch: None
+            }
+        );
+
+        // 2. Per-prompt hooks (`Claude`, `Cursor`, `Pi`, `Gemini`) omit `invocationNum` (`None`):
+        //    repeated user prompts like `"continue"` MUST NEVER skip recall even after commit.
+        let claude_sid = Some("claude-sess-1");
+        let prompt_turn1 = StepFastPathInput {
+            ws: &ws,
+            session_id_opt: claude_sid,
+            invocation_num_opt: None,
+            query: "continue",
+            compaction_epoch_opt: None,
+            active_paths: &[],
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &prompt_turn1, now),
+            StepFastPathDecision::RunRecall {
+                implicit_reset_epoch: None
+            }
+        );
+        commit_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &prompt_turn1, now, 2);
+
+        for offset in [1u64, 2u64] {
+            let repeated_continue = StepFastPathInput {
+                ws: &ws,
+                session_id_opt: claude_sid,
+                invocation_num_opt: None,
+                query: "continue",
+                compaction_epoch_opt: None,
+                active_paths: &[],
+            };
+            assert_eq!(
+                check_pre_invocation_step_fast_path_in_dir(
+                    &dedup_dir,
+                    euid,
+                    &repeated_continue,
+                    now + offset,
+                ),
+                StepFastPathDecision::RunRecall {
+                    implicit_reset_epoch: None
+                },
+                "per-prompt hook without invocationNum must never skip repeated \"continue\""
+            );
+            commit_pre_invocation_step_fast_path_in_dir(
+                &dedup_dir,
+                euid,
+                &repeated_continue,
+                now + offset,
+                offset as u32 + 2,
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

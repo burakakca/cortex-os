@@ -20,9 +20,19 @@ use crate::ast_synthesis::{
 };
 use crate::critic::glob_matches_path;
 use ast_grep_core::{Doc, Node};
-use ast_grep_language::Language;
+use ast_grep_language::{Language, SupportLang};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod route_guard;
+mod tokenizer;
+
+use route_guard::evaluate_route_guard_removal_on_file;
+use tokenizer::normalize_ast_tokens_from_cst_node;
+pub use tokenizer::{
+    is_hash_comment_language_path, normalize_ast_tokens_preserving_taint_sinks,
+    normalize_ast_tokens_preserving_taint_sinks_for_path,
+};
 
 pub const DEFAULT_MIN_AST_NODES: usize = 15;
 pub const DEFAULT_MIN_NORMALIZED_TOKENS: usize = 25;
@@ -263,387 +273,6 @@ pub fn is_route_guard_target_path(file_path: &str) -> bool {
         .any(|glob| glob_matches_path(glob, file_path))
 }
 
-// ============================================================================
-// Rule 3: Taint Source & Dangerous Sink Preserving AST Tokenizer
-// ============================================================================
-
-fn is_keyword(tok: &str) -> bool {
-    matches!(
-        tok,
-        "fn" | "pub"
-            | "priv"
-            | "function"
-            | "async"
-            | "await"
-            | "const"
-            | "let"
-            | "var"
-            | "mut"
-            | "if"
-            | "else"
-            | "for"
-            | "while"
-            | "loop"
-            | "match"
-            | "switch"
-            | "case"
-            | "default"
-            | "return"
-            | "break"
-            | "continue"
-            | "try"
-            | "catch"
-            | "finally"
-            | "throw"
-            | "new"
-            | "class"
-            | "struct"
-            | "enum"
-            | "impl"
-            | "trait"
-            | "interface"
-            | "type"
-            | "import"
-            | "export"
-            | "from"
-            | "def"
-            | "func"
-            | "defer"
-            | "go"
-            | "select"
-            | "true"
-            | "false"
-            | "null"
-            | "None"
-            | "Some"
-            | "Ok"
-            | "Err"
-    )
-}
-
-fn classify_chain_taint_or_sink(chain: &str) -> Option<&'static str> {
-    let lower = chain.to_ascii_lowercase();
-
-    // Taint sources (`req.*`, `ctx.request.*`, `env.*`)
-    if lower.starts_with("ctx.request.") || lower == "ctx.request" {
-        return Some("TAINT_SOURCE:ctx.request.*");
-    }
-    if lower.starts_with("req.")
-        || lower.starts_with("request.")
-        || matches!(
-            lower.as_str(),
-            "req.body" | "req.query" | "req.params" | "req.headers"
-        )
-    {
-        return Some("TAINT_SOURCE:req.*");
-    }
-    if lower.starts_with("env.")
-        || lower.starts_with("process.env")
-        || lower.starts_with("std::env")
-        || lower.starts_with("os.environ")
-        || lower.starts_with("os.getenv")
-    {
-        return Some("TAINT_SOURCE:env.*");
-    }
-
-    // Dangerous sinks (`sql.*`, `exec.*`, `eval`, `query_raw`)
-    if lower == "eval" || lower.ends_with(".eval") {
-        return Some("DANGEROUS_SINK:eval");
-    }
-    if lower.contains("query_raw")
-        || lower.contains("queryraw")
-        || lower.contains("$queryraw")
-        || lower.contains("raw_sql")
-        || lower.contains("rawsql")
-        || lower.contains("execute_raw")
-        || lower.contains("executeraw")
-    {
-        return Some("DANGEROUS_SINK:query_raw");
-    }
-    if lower.starts_with("sql.") || lower.starts_with("sql::") {
-        return Some("DANGEROUS_SINK:sql.*");
-    }
-    if lower == "exec"
-        || lower == "execsync"
-        || lower.starts_with("exec.")
-        || lower.starts_with("exec::")
-        || lower.ends_with(".exec")
-        || lower.ends_with(".execsync")
-        || lower.starts_with("child_process.exec")
-        || lower.starts_with("subprocess.")
-        || lower == "os.system"
-    {
-        return Some("DANGEROUS_SINK:exec.*");
-    }
-
-    None
-}
-
-fn string_literal_looks_like_raw_sql(lit_inner: &str) -> bool {
-    let upper = lit_inner.to_ascii_uppercase();
-    (upper.contains("SELECT ") && upper.contains(" FROM "))
-        || upper.contains("INSERT INTO ")
-        || (upper.contains("UPDATE ") && upper.contains(" SET "))
-        || upper.contains("DELETE FROM ")
-        || upper.contains("DROP TABLE ")
-}
-
-/// Return `true` iff `file_path` has an extension for a language that uses unquoted `#...\n`
-/// line comments (Python, Ruby, Shell, YAML, TOML). Never true for Rust, JS/TS, C/C++, Go, Java.
-pub fn is_hash_comment_language_path(file_path: &str) -> bool {
-    let Some(ext) = std::path::Path::new(file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-    else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "py" | "pyi"
-            | "pyw"
-            | "rb"
-            | "rake"
-            | "gemspec"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "ksh"
-            | "fish"
-            | "yml"
-            | "yaml"
-            | "toml"
-    )
-}
-
-/// Scan a Rust raw string literal (`r#"..."#`, `r##"..."##`, `br#"..."#`, `cr#"..."#`) starting
-/// at `start`, returning `(inner_content, next_byte_index)`.
-fn try_scan_rust_raw_string(raw_code: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = raw_code.as_bytes();
-    let mut p = start;
-    if bytes.get(p) == Some(&b'r') {
-        p += 1;
-    } else if matches!(bytes.get(p), Some(b'b' | b'c')) && bytes.get(p + 1) == Some(&b'r') {
-        p += 2;
-    } else {
-        return None;
-    }
-    let mut hashes = 0usize;
-    while bytes.get(p + hashes) == Some(&b'#') {
-        hashes += 1;
-    }
-    if hashes == 0 || bytes.get(p + hashes) != Some(&b'"') {
-        return None;
-    }
-    let content_start = p + hashes + 1;
-    let mut j = content_start;
-    while j < bytes.len() {
-        if bytes[j] == b'"'
-            && j + 1 + hashes <= bytes.len()
-            && bytes[j + 1..j + 1 + hashes].iter().all(|&c| c == b'#')
-        {
-            return Some((&raw_code[content_start..j], j + 1 + hashes));
-        }
-        let step = raw_code[j..].chars().next().map_or(1, char::len_utf8);
-        j += step;
-    }
-    Some((&raw_code[content_start..], bytes.len()))
-}
-
-fn normalize_ast_tokens_impl(
-    raw_code: &str,
-    hash_comment_lang: bool,
-) -> (Vec<String>, BTreeSet<String>) {
-    let bytes = raw_code.as_bytes();
-    let mut i = 0usize;
-    let mut tokens = Vec::new();
-    let mut classes = BTreeSet::new();
-
-    while i < bytes.len() {
-        let ch_cur = raw_code[i..].chars().next().unwrap();
-        if ch_cur.is_whitespace() || ch_cur == '\u{feff}' {
-            i += ch_cur.len_utf8();
-            continue;
-        }
-        let b = bytes[i];
-        // Language-aware comment stripping (`H16`):
-        // - Hash-comment languages (Python, Ruby, Shell, YAML, TOML): strip unquoted `#...\n`.
-        // - C-style languages (Rust, JS/TS, C/C++, Go, Java): strip `//...\n` and `/*...*/`,
-        //   NEVER `#...\n` (preserving Rust `r#"..."#` / `#[attr]` and JS/TS `this.#field`).
-        if hash_comment_lang {
-            if b == b'#' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-        } else {
-            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if let Some((raw_inner, next_idx)) = try_scan_rust_raw_string(raw_code, i) {
-                i = next_idx;
-                if string_literal_looks_like_raw_sql(raw_inner) {
-                    let cls = "DANGEROUS_SINK:sql.*".to_string();
-                    classes.insert(cls.clone());
-                    tokens.push(cls);
-                } else {
-                    tokens.push("$STR".to_string());
-                }
-                continue;
-            }
-        }
-
-        // String / template literals
-        if b == b'"' || b == b'\'' || b == b'`' {
-            let quote = b;
-            let start = i + 1;
-            i += 1;
-            let mut has_template_interp = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    let esc_step = raw_code
-                        .get(i + 1..)
-                        .and_then(|s| s.chars().next())
-                        .map_or(1, |c| 1 + c.len_utf8());
-                    i = (i + esc_step).min(bytes.len());
-                    continue;
-                }
-                if quote == b'`' && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    has_template_interp = true;
-                }
-                if bytes[i] == quote {
-                    break;
-                }
-                let step = raw_code[i..].chars().next().map_or(1, char::len_utf8);
-                i += step;
-            }
-            let end = i.min(bytes.len());
-            let inner = &raw_code[start..end];
-            i = (i + 1).min(bytes.len());
-
-            if string_literal_looks_like_raw_sql(inner) {
-                let cls = "DANGEROUS_SINK:sql.*".to_string();
-                classes.insert(cls.clone());
-                tokens.push(cls);
-                if has_template_interp {
-                    tokens.push("$TEMPLATE_INTERP".to_string());
-                }
-            } else {
-                tokens.push("$STR".to_string());
-            }
-            continue;
-        }
-
-        // Numeric literals
-        if b.is_ascii_digit() {
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-            {
-                i += 1;
-            }
-            tokens.push("$NUM".to_string());
-            continue;
-        }
-
-        // Identifiers and dotted/scoped member chains (`req.query.id`, `kullanıcı.id`, `sql::raw`, `$queryRaw`)
-        if ch_cur.is_alphabetic() || ch_cur == '_' || ch_cur == '$' {
-            let start = i;
-            while i < bytes.len() {
-                let c = raw_code[i..].chars().next().unwrap();
-                if c.is_alphanumeric() || c == '_' || c == '$' {
-                    i += c.len_utf8();
-                } else if c == '.'
-                    && raw_code
-                        .get(i + 1..)
-                        .and_then(|s| s.chars().next())
-                        .is_some_and(|nc| nc.is_alphabetic() || nc == '_' || nc == '$')
-                {
-                    i += 1;
-                } else if c == ':'
-                    && i + 2 < bytes.len()
-                    && bytes[i + 1] == b':'
-                    && raw_code
-                        .get(i + 2..)
-                        .and_then(|s| s.chars().next())
-                        .is_some_and(|nc| nc.is_alphabetic() || nc == '_')
-                {
-                    i += 2;
-                } else {
-                    break;
-                }
-            }
-            let raw_ident = &raw_code[start..i];
-            if let Some(cls) = classify_chain_taint_or_sink(raw_ident) {
-                let s = cls.to_string();
-                classes.insert(s.clone());
-                tokens.push(s);
-            } else if is_keyword(raw_ident) {
-                tokens.push(raw_ident.to_string());
-            } else {
-                // Preserve structural chain arity (`a.b` -> `$ID.$ID`) without leaking local names.
-                let depth = raw_ident.matches('.').count() + raw_ident.matches("::").count();
-                if depth == 0 {
-                    tokens.push("$ID".to_string());
-                } else {
-                    let mut chain_norm = String::from("$ID");
-                    for _ in 0..depth.min(3) {
-                        chain_norm.push_str(".$ID");
-                    }
-                    tokens.push(chain_norm);
-                }
-            }
-            continue;
-        }
-
-        // Two-char ASCII operators (`==`, `!=`, `<=`, `>=`, `=>`, `&&`, `||`, `->`)
-        if i + 1 < bytes.len()
-            && matches!(
-                &bytes[i..i + 2],
-                b"==" | b"!=" | b"<=" | b">=" | b"=>" | b"&&" | b"||" | b"->"
-            )
-        {
-            tokens.push(std::str::from_utf8(&bytes[i..i + 2]).unwrap().to_string());
-            i += 2;
-            continue;
-        }
-
-        // Single-char punctuation / operator (strictly UTF-8 char-boundary safe)
-        tokens.push(ch_cur.to_string());
-        i += ch_cur.len_utf8();
-    }
-
-    (tokens, classes)
-}
-
-/// Normalize a function body's lexical stream while preserving **taint source** (`req.*`,
-/// `ctx.request.*`, `env.*`) and **dangerous sink** (`sql.*`, `exec.*`, `eval`, `query_raw`)
-/// class tokens (`Rule 3`), without stripping `#` comments.
-pub fn normalize_ast_tokens_preserving_taint_sinks(
-    raw_code: &str,
-) -> (Vec<String>, BTreeSet<String>) {
-    normalize_ast_tokens_impl(raw_code, false)
-}
-
-/// Language-aware variant of [`normalize_ast_tokens_preserving_taint_sinks`] that strips
-/// unquoted `#...\n` comments ONLY for hash-comment languages (Python, Ruby, Shell, YAML, TOML).
-pub fn normalize_ast_tokens_preserving_taint_sinks_for_path(
-    file_path: &str,
-    raw_code: &str,
-) -> (Vec<String>, BTreeSet<String>) {
-    normalize_ast_tokens_impl(raw_code, is_hash_comment_language_path(file_path))
-}
-
 fn count_named_ast_nodes<D: Doc>(node: &Node<'_, D>) -> usize {
     let mut count = usize::from(node.is_named());
     for child in node.children() {
@@ -652,7 +281,7 @@ fn count_named_ast_nodes<D: Doc>(node: &Node<'_, D>) -> usize {
     count
 }
 
-fn is_function_node_kind(kind: &str) -> bool {
+pub(super) fn is_function_node_kind(kind: &str) -> bool {
     matches!(
         kind,
         "function_declaration"
@@ -669,6 +298,7 @@ fn is_function_node_kind(kind: &str) -> bool {
 fn collect_functions_recursive<D: Doc>(
     node: &Node<'_, D>,
     file_path: &str,
+    lang: SupportLang,
     out: &mut Vec<ExtractedAstFunction>,
 ) {
     if is_function_node_kind(&node.kind()) {
@@ -679,9 +309,8 @@ fn collect_functions_recursive<D: Doc>(
         let scope = extract_enclosing_type_or_impl(node);
         let symbol_name = format_scoped_function_name(scope.as_deref(), &bare_name);
         let ast_nodes = count_named_ast_nodes(node);
-        let raw_text = node.text();
         let (normalized_tokens, taint_and_sink_classes) =
-            normalize_ast_tokens_preserving_taint_sinks_for_path(file_path, &raw_text);
+            normalize_ast_tokens_from_cst_node(node, lang);
         out.push(ExtractedAstFunction {
             file_path: file_path.to_string(),
             symbol_name,
@@ -693,7 +322,7 @@ fn collect_functions_recursive<D: Doc>(
         });
     }
     for child in node.children() {
-        collect_functions_recursive(&child, file_path, out);
+        collect_functions_recursive(&child, file_path, lang, out);
     }
 }
 
@@ -708,7 +337,7 @@ pub fn extract_ast_functions_from_source(
     };
     let grep = lang.ast_grep(source);
     let mut out = Vec::new();
-    collect_functions_recursive(&grep.root(), file_path, &mut out);
+    collect_functions_recursive(&grep.root(), file_path, lang, &mut out);
     out
 }
 
@@ -1077,519 +706,29 @@ pub fn match_renamed_functions_bipartite(
     (pairs, moved_candidates)
 }
 
-// ============================================================================
-// Route-Guard AST Structural Delta (`AC-05.2`, `max_fanout_files = 200`)
-// ============================================================================
-
-const KNOWN_AUTH_GUARD_IDENTIFIERS: &[&str] = &[
-    "requireauth",
-    "require_auth",
-    "verifysession",
-    "verify_session",
-    "authmiddleware",
-    "auth_middleware",
-    "authenticate",
-    "requirerole",
-    "require_role",
-    "verifytoken",
-    "verify_token",
-    "ensureauthenticated",
-    "withauth",
-    "useguards",
-    "authguard",
-    "jwtguard",
-];
-
-const HTTP_ROUTE_METHODS: &[&str] = &["get", "post", "put", "delete", "patch", "all", "use"];
-
-const PUBLIC_PROBE_ROUTE_PREFIXES: &[&str] = &["/health", "/ready", "/live", "/metrics", "/public"];
-
-fn extract_route_literal_from_arg<D: Doc>(arg: &Node<'_, D>) -> Option<String> {
-    let kind = arg.kind();
-    if !matches!(
-        kind.as_ref(),
-        "string"
-            | "string_literal"
-            | "interpreted_string_literal"
-            | "raw_string_literal"
-            | "template_string"
-    ) {
-        return None;
+fn taint_or_sink_token_counts(tokens: &[String]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for tok in tokens {
+        if tok.starts_with("TAINT_SOURCE:") || tok.starts_with("DANGEROUS_SINK:") {
+            *counts.entry(tok.as_str()).or_insert(0) += 1;
+        }
     }
-    if kind == "template_string"
-        && arg.children().any(|c| c.kind() == "template_substitution")
+    counts
+}
+
+fn head_escalates_taint_or_sink(base: &ExtractedAstFunction, head: &ExtractedAstFunction) -> bool {
+    if head
+        .taint_and_sink_classes
+        .iter()
+        .any(|cls| !base.taint_and_sink_classes.contains(cls))
     {
-        return None;
-    }
-    let raw = arg.text();
-    let trimmed = raw.trim();
-    let mut chars = trimmed.chars();
-    let quote = chars.next()?;
-    if !matches!(quote, '"' | '\'' | '`') || !trimmed.ends_with(quote) || trimmed.len() < 2 {
-        return None;
-    }
-    Some(trimmed[quote.len_utf8()..trimmed.len() - quote.len_utf8()].trim().to_string())
-}
-
-fn is_exempt_public_probe_route_call_ast<D: Doc>(node: &Node<'_, D>) -> bool {
-    let Some(args_node) = node.field("arguments").or_else(|| {
-        node.children()
-            .find(|c| matches!(c.kind().as_ref(), "arguments" | "argument_list"))
-    }) else {
-        return false;
-    };
-    let Some(first_arg) = args_node
-        .children()
-        .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-    else {
-        return false;
-    };
-    let Some(route_path) = extract_route_literal_from_arg(&first_arg) else {
-        return false;
-    };
-    if route_path.contains("..") {
-        return false;
-    }
-    PUBLIC_PROBE_ROUTE_PREFIXES.iter().any(|prefix| {
-        route_path == *prefix
-            || route_path
-                .strip_prefix(prefix)
-                .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('?'))
-    })
-}
-
-fn is_comment_node_kind(kind: &str) -> bool {
-    matches!(kind, "comment" | "line_comment" | "block_comment")
-}
-
-fn is_literal_node_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "string"
-            | "string_literal"
-            | "string_fragment"
-            | "template_string"
-            | "raw_string_literal"
-            | "interpreted_string_literal"
-            | "regex"
-            | "regex_pattern"
-            | "char_literal"
-            | "number"
-            | "integer"
-            | "float"
-    )
-}
-
-const KNOWN_AUTH_GUARD_TOKEN_SEQS: &[&[&str]] = &[
-    &["require", "auth"],
-    &["verify", "session"],
-    &["auth", "middleware"],
-    &["authenticate"],
-    &["require", "role"],
-    &["verify", "token"],
-    &["ensure", "authenticated"],
-    &["with", "auth"],
-    &["use", "guards"],
-    &["auth", "guard"],
-    &["jwt", "guard"],
-];
-
-const NEGATED_AUTH_GUARD_TOKENS: &[&str] = &[
-    "no",
-    "not",
-    "non",
-    "skip",
-    "without",
-    "bypass",
-    "disable",
-    "disabled",
-    "ignore",
-    "ignored",
-    "unauth",
-    "unauthenticated",
-    "unauthorized",
-    "unauthorised",
-    "noauth",
-    "skipauth",
-    "withoutauth",
-    "bypassauth",
-    "disableauth",
-    "nonauth",
-    "anon",
-    "anonymous",
-    "noop",
-    "mock",
-    "fake",
-    "stub",
-    "dummy",
-];
-
-fn split_ident_tokens(raw_ident: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = raw_ident.trim().chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if !ch.is_ascii_alphanumeric() {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        let is_upper = ch.is_ascii_uppercase();
-        let prev_is_lower_or_digit =
-            i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
-        let next_is_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
-        let prev_is_upper = i > 0 && chars[i - 1].is_ascii_uppercase();
-        if !current.is_empty()
-            && is_upper
-            && (prev_is_lower_or_digit || (prev_is_upper && next_is_lower))
-        {
-            tokens.push(std::mem::take(&mut current));
-        }
-        current.push(ch.to_ascii_lowercase());
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
-fn is_ident_node_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "identifier" | "property_identifier" | "field_identifier" | "type_identifier"
-    )
-}
-
-fn is_non_guard_expr_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "object"
-            | "object_pattern"
-            | "pair"
-            | "dictionary"
-            | "struct_expression"
-            | "composite_literal"
-            | "shorthand_property_identifier"
-            | "shorthand_property_identifier_pattern"
-            | "keyword_argument"
-            | "assignment_expression"
-            | "binary_expression"
-            | "unary_expression"
-    )
-}
-
-fn ident_matches_auth_guard(raw_ident: &str) -> bool {
-    let tokens = split_ident_tokens(raw_ident);
-    if tokens.is_empty() {
-        return false;
-    }
-    if tokens.iter().any(|tok| {
-        tok.starts_with("unauth") || NEGATED_AUTH_GUARD_TOKENS.contains(&tok.as_str())
-    }) {
-        return false;
-    }
-    if tokens.len() == 1 && KNOWN_AUTH_GUARD_IDENTIFIERS.contains(&tokens[0].as_str()) {
         return true;
     }
-    KNOWN_AUTH_GUARD_TOKEN_SEQS.iter().any(|seq| {
-        tokens.len() >= seq.len()
-            && tokens
-                .windows(seq.len())
-                .any(|win| win.iter().zip(seq.iter()).all(|(a, b)| a == b))
-    })
-}
-
-fn is_route_receiver_ident(obj_text: &str) -> bool {
-    let low = obj_text.trim().to_ascii_lowercase();
-    let tail = low
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .find(|s| !s.is_empty())
-        .unwrap_or("");
-    matches!(tail, "router" | "app" | "route") || tail.ends_with("router")
-}
-
-fn route_registration_method_ast<D: Doc>(node: &Node<'_, D>) -> Option<String> {
-    let callee = node.field("function").or_else(|| {
-        node.children()
-            .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-    })?;
-    let callee_kind = callee.kind();
-    let (obj_node, prop_node) = match callee_kind.as_ref() {
-        "member_expression" => (callee.field("object"), callee.field("property")),
-        "attribute" => (callee.field("object"), callee.field("attribute")),
-        "selector_expression" => (callee.field("operand"), callee.field("field")),
-        "field_expression" => (callee.field("value"), callee.field("field")),
-        _ => return None,
-    };
-    let (Some(obj), Some(prop)) = (obj_node, prop_node) else {
-        return None;
-    };
-    let method_low = prop.text().trim().to_ascii_lowercase();
-    if HTTP_ROUTE_METHODS.contains(&method_low.as_str()) && is_route_receiver_ident(&obj.text()) {
-        Some(method_low)
-    } else {
-        None
-    }
-}
-
-fn ast_callee_matches_auth_guard<D: Doc>(node: &Node<'_, D>) -> bool {
-    let kind = node.kind();
-    if is_comment_node_kind(&kind) || is_literal_node_kind(&kind) || is_non_guard_expr_kind(&kind) {
-        return false;
-    }
-    if is_ident_node_kind(&kind) {
-        return ident_matches_auth_guard(&node.text());
-    }
-    match kind.as_ref() {
-        "member_expression" => node
-            .field("property")
-            .is_some_and(|p| ast_callee_matches_auth_guard(&p)),
-        "attribute" => node
-            .field("attribute")
-            .is_some_and(|p| ast_callee_matches_auth_guard(&p)),
-        "selector_expression" | "field_expression" => node
-            .field("field")
-            .is_some_and(|p| ast_callee_matches_auth_guard(&p)),
-        "parenthesized_expression" => node
-            .children()
-            .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-            .is_some_and(|inner| ast_callee_matches_auth_guard(&inner)),
-        "call_expression" | "call" => node
-            .field("function")
-            .or_else(|| {
-                node.children()
-                    .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-            })
-            .is_some_and(|callee| ast_callee_matches_auth_guard(&callee)),
-        _ => false,
-    }
-}
-
-fn ast_subtree_has_auth_guard<D: Doc>(node: &Node<'_, D>, in_inline_handler_body: bool) -> bool {
-    let kind = node.kind();
-    if is_comment_node_kind(&kind) || is_literal_node_kind(&kind) || is_non_guard_expr_kind(&kind) {
-        return false;
-    }
-    if is_function_node_kind(&kind) {
-        for child in node.children() {
-            if ast_subtree_has_auth_guard(&child, true) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if in_inline_handler_body {
-        if (kind == "call_expression" || kind == "call")
-            && let Some(callee) = node.field("function").or_else(|| {
-                node.children()
-                    .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-            })
-            && ast_callee_matches_auth_guard(&callee)
-        {
-            return true;
-        }
-        for child in node.children() {
-            if ast_subtree_has_auth_guard(&child, true) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if kind == "call_expression" || kind == "call" {
-        return node
-            .field("function")
-            .or_else(|| {
-                node.children()
-                    .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-            })
-            .is_some_and(|callee| ast_callee_matches_auth_guard(&callee));
-    }
-    if matches!(
-        kind.as_ref(),
-        "member_expression" | "attribute" | "selector_expression" | "field_expression"
-    ) {
-        return ast_callee_matches_auth_guard(node);
-    }
-    if is_ident_node_kind(&kind) {
-        return ident_matches_auth_guard(&node.text());
-    }
-    for child in node.children() {
-        if ast_subtree_has_auth_guard(&child, false) {
-            return true;
-        }
-    }
-    false
-}
-
-fn terminal_handler_arg_has_auth_guard<D: Doc>(node: &Node<'_, D>) -> bool {
-    let kind = node.kind();
-    if is_comment_node_kind(&kind) || is_literal_node_kind(&kind) || is_non_guard_expr_kind(&kind) {
-        return false;
-    }
-    if is_function_node_kind(&kind) {
-        return ast_subtree_has_auth_guard(node, true);
-    }
-    if kind == "parenthesized_expression" {
-        return node
-            .children()
-            .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-            .is_some_and(|inner| terminal_handler_arg_has_auth_guard(&inner));
-    }
-    if kind == "call_expression" || kind == "call" {
-        if node
-            .field("function")
-            .or_else(|| {
-                node.children()
-                    .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-            })
-            .is_some_and(|callee| ast_callee_matches_auth_guard(&callee))
-        {
-            return true;
-        }
-        // Allow outer wrappers like `asyncHandler(withAuth(deleteOrder))` only when an inner
-        // argument is itself a guard wrapper call or inline guarded function.
-        if let Some(args) = node.field("arguments").or_else(|| {
-            node.children()
-                .find(|c| matches!(c.kind().as_ref(), "arguments" | "argument_list"))
-        }) {
-            return args
-                .children()
-                .filter(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-                .any(|arg| terminal_handler_arg_has_auth_guard(&arg));
-        }
-    }
-    false
-}
-
-fn route_args_have_auth_guard<D: Doc>(method: &str, args_node: &Node<'_, D>) -> bool {
-    let args: Vec<_> = args_node
-        .children()
-        .filter(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-        .collect();
-    if args.is_empty() {
-        return false;
-    }
-    if method == "use" {
-        return args.iter().any(|arg| ast_subtree_has_auth_guard(arg, false));
-    }
-    let start_idx = if extract_route_literal_from_arg(&args[0]).is_some() {
-        1
-    } else {
-        0
-    };
-    if args.len() <= start_idx {
-        return false;
-    }
-    let last_idx = args.len() - 1;
-    for arg in &args[start_idx..last_idx] {
-        if ast_subtree_has_auth_guard(arg, false) {
-            return true;
-        }
-    }
-    terminal_handler_arg_has_auth_guard(&args[last_idx])
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RouteCallSite {
-    line: usize,
-    col: usize,
-    snippet: String,
-    has_auth_guard: bool,
-}
-
-fn collect_route_calls_ast<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RouteCallSite>) {
-    let kind = node.kind();
-    if (kind == "call_expression" || kind == "call")
-        && let Some(method) = route_registration_method_ast(node)
-    {
-        if is_exempt_public_probe_route_call_ast(node) {
-            return;
-        }
-        let args_opt = node.field("arguments").or_else(|| {
-            node.children()
-                .find(|c| matches!(c.kind().as_ref(), "arguments" | "argument_list"))
-        });
-        let has_auth_guard = args_opt
-            .as_ref()
-            .is_some_and(|args| route_args_have_auth_guard(&method, args));
-        let full_text = node.text();
-        let pos = node.start_pos();
-        out.push(RouteCallSite {
-            line: pos.line() + 1,
-            col: pos.column(node) + 1,
-            snippet: full_text.lines().next().unwrap_or(&full_text).trim().to_string(),
-            has_auth_guard,
-        });
-        return;
-    }
-    for child in node.children() {
-        collect_route_calls_ast(&child, out);
-    }
-}
-
-fn evaluate_route_guard_removal_on_file(
-    file_path: &str,
-    base_source_opt: Option<&str>,
-    head_source: &str,
-) -> Vec<AstRuleViolation> {
-    let Some(lang) = detect_ast_language_from_path(file_path) else {
-        return Vec::new();
-    };
-    let head_grep = lang.ast_grep(head_source);
-    let mut head_routes = Vec::new();
-    collect_route_calls_ast(&head_grep.root(), &mut head_routes);
-    if head_routes.is_empty() {
-        return Vec::new();
-    }
-
-    let (is_brand_new_file, base_guarded_count, base_unguarded_count) = match base_source_opt {
-        Some(bs) => {
-            let base_grep = lang.ast_grep(bs);
-            let mut base_routes = Vec::new();
-            collect_route_calls_ast(&base_grep.root(), &mut base_routes);
-            let guarded = base_routes.iter().filter(|r| r.has_auth_guard).count();
-            let unguarded = base_routes.len().saturating_sub(guarded);
-            (false, guarded, unguarded)
-        }
-        None => (true, 0, 0),
-    };
-
-    let head_guarded_count = head_routes.iter().filter(|r| r.has_auth_guard).count();
-    let head_unguarded: Vec<&RouteCallSite> =
-        head_routes.iter().filter(|r| !r.has_auth_guard).collect();
-
-    // Flag unauthenticated routes when:
-    // - A brand-new route file (`base_source_opt == None`) registers unguarded routes (`H16`), OR
-    // - `HEAD` drops existing auth guards (`head_guarded < base_guarded`), OR
-    // - `HEAD` introduces unguarded route registrations in a guarded route module (`base_guarded > 0`), OR
-    // - `HEAD` adds net-new unguarded routes to an existing route module (`head_unguarded > base_unguarded`).
-    let mut violations = Vec::new();
-    if !head_unguarded.is_empty()
-        && (is_brand_new_file
-            || head_guarded_count < base_guarded_count
-            || base_guarded_count > 0
-            || head_unguarded.len() > base_unguarded_count)
-    {
-        for ug in head_unguarded {
-            violations.push(AstRuleViolation {
-                rule_id: "route-auth-guard-removed".to_string(),
-                severity: "error".to_string(),
-                message: format!(
-                    "Route registration in `{file_path}` is missing authentication/session guard middleware (`HEAD` guarded={head_guarded_count}, `BASE` guarded={base_guarded_count})"
-                ),
-                file_path: file_path.to_string(),
-                start_line: ug.line,
-                start_col: ug.col,
-                end_line: ug.line,
-                end_col: ug.col + ug.snippet.len().max(1),
-                matched_snippet: ug.snippet.clone(),
-                enclosing_function: None,
-            });
-        }
-    }
-
-    violations
+    let base_counts = taint_or_sink_token_counts(&base.normalized_tokens);
+    let head_counts = taint_or_sink_token_counts(&head.normalized_tokens);
+    head_counts
+        .into_iter()
+        .any(|(cls, head_cnt)| head_cnt > base_counts.get(cls).copied().unwrap_or(0))
 }
 
 /// Run `Tier 1` AST policy scanning, route-guard AST evaluation (`max_fanout_files`), and
@@ -1755,13 +894,10 @@ pub fn reconcile_tier1_ast_diff(
         let bf = &all_base_fns[bi];
         let hf = &all_head_fns[hi];
 
-        // Rule 3 guard: if `HEAD` introduced any new taint source or dangerous sink class
-        // that did not exist in the matched `BASE` function, never exempt!
-        let introduced_new_taint_or_sink = hf
-            .taint_and_sink_classes
-            .iter()
-            .any(|cls| !bf.taint_and_sink_classes.contains(cls));
-        if introduced_new_taint_or_sink {
+        // Rule 3 guard (`DF-314-36`): if `HEAD` introduced any new taint/sink class OR increased
+        // the multiset count of any `TAINT_SOURCE:*` / `DANGEROUS_SINK:*` class over `BASE`,
+        // forfeit legacy exemption!
+        if head_escalates_taint_or_sink(bf, hf) {
             blocking_violations.push(v);
             continue;
         }
@@ -2098,5 +1234,698 @@ router.post("/admin/wipe", requireAuth, wipeDatabase);
             clean.is_empty(),
             "brand-new guarded route file + /health probe must pass: {clean:?}"
         );
+    }
+
+    #[test]
+    fn df314_36_rust_lifetimes_and_char_literals_preserve_intermediate_sinks_and_taints() {
+        let rust_src = r#"
+pub fn query_with_lifetimes<'a, 'b>(conn: &'a Conn, req: &'b Req) -> &'a str
+where
+    'a: 'b,
+{
+    let nl = '\n';
+    let hex = '\x7f';
+    let uni = '\u{1F600}';
+    let ch = 'x';
+    let esc_sq = '\'';
+    let esc_bs = '\\';
+    let byte_ch = b'z';
+    'outer: loop {
+        sql::raw(req.query.tenant_id);
+        conn.execute_raw("SELECT * FROM users WHERE id = 1", nl, hex, uni, ch, esc_sq, esc_bs, byte_ch);
+        break 'outer;
+    }
+    ""
+}
+"#;
+        let (rs_tokens, rs_classes) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("src/db.rs", rust_src);
+        let (gen_tokens, gen_classes) = normalize_ast_tokens_preserving_taint_sinks(rust_src);
+        for (label, tokens, classes) in [
+            ("rust-path", rs_tokens, rs_classes),
+            ("generic-pathless", gen_tokens, gen_classes),
+        ] {
+            assert!(
+                classes.contains("TAINT_SOURCE:req.*"),
+                "[{label}] req.* between 'a and 'b must survive: {classes:?} / {tokens:?}"
+            );
+            assert!(
+                classes.contains("DANGEROUS_SINK:sql.*"),
+                "[{label}] sql.* between lifetimes must survive: {classes:?}"
+            );
+            assert!(
+                classes.contains("DANGEROUS_SINK:sql.api"),
+                "[{label}] sql::raw must emit sql.api subclass: {classes:?}"
+            );
+            assert!(
+                classes.contains("DANGEROUS_SINK:query_raw"),
+                "[{label}] conn.execute_raw after char literals must survive: {classes:?}"
+            );
+            assert!(
+                tokens.iter().any(|t| t == "'lifetime"),
+                "[{label}] lifetimes must emit canonical 'lifetime token: {tokens:?}"
+            );
+        }
+
+        // Generic mode must STILL parse JS/Python `'select * from users'` after `+` as SQL string.
+        let js_concat = r#"const q = prefix + 'select * from users where id = 1';"#;
+        let (_js_toks, js_cls) = normalize_ast_tokens_preserving_taint_sinks(js_concat);
+        assert!(
+            js_cls.contains("DANGEROUS_SINK:sql.*"),
+            "Generic mode must not misclassify JS `+ 'select ...'` as a Rust lifetime: {js_cls:?}"
+        );
+    }
+
+    #[test]
+    fn df314_36_python_triple_quoted_and_fstring_sql_detected() {
+        let py_double = r####"
+def fetch_users(cur, uid):
+    # SELECT * FROM commented_out_table
+    query = """
+    SELECT
+        id, email
+    FROM
+        users
+    WHERE active = 1
+    """
+    return cur.execute(query)
+"####;
+        let (_toks_dq, cls_dq) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("app/repo.py", py_double);
+        assert!(
+            cls_dq.contains("DANGEROUS_SINK:sql.*"),
+            "Python multiline \"\"\" SQL must emit DANGEROUS_SINK:sql.*: {cls_dq:?}"
+        );
+        assert!(
+            !cls_dq.contains("DANGEROUS_SINK:sql.template_interp"),
+            "Static triple-quoted SQL must not emit sql.template_interp: {cls_dq:?}"
+        );
+
+        let py_single = r#"
+def delete_rows(cur):
+    sql = '''
+    DELETE FROM audit_logs
+    WHERE archived = 1
+    '''
+    return cur.execute(sql)
+"#;
+        let (_toks_sq, cls_sq) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("app/repo.py", py_single);
+        assert!(
+            cls_sq.contains("DANGEROUS_SINK:sql.*"),
+            "Python multiline ''' SQL must emit DANGEROUS_SINK:sql.*: {cls_sq:?}"
+        );
+
+        let py_fstring = r####"
+def unsafe_lookup(cur, uid):
+    query = f"""
+    SELECT * FROM users
+    WHERE id = {uid}
+    """
+    return cur.execute(query)
+"####;
+        let (_toks_f, cls_f) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("app/repo.py", py_fstring);
+        assert!(
+            cls_f.contains("DANGEROUS_SINK:sql.*")
+                && cls_f.contains("DANGEROUS_SINK:sql.template_interp"),
+            "Python f\"\"\" SQL must emit both sql.* and sql.template_interp: {cls_f:?}"
+        );
+    }
+
+    #[test]
+    fn df314_36_express_router_use_auth_inheritance_scoping_and_removal_blocks() {
+        // 1. Standard router.use(requireAuth) + pathless non-auth middleware + downstream routes -> 0 FP.
+        let guarded_router_use = r#"
+import { router, requireAuth } from "./http";
+router.use(express.json());
+router.use(requireAuth);
+router.post("/orders", createOrder);
+router.use("/admin", adminSubRouter);
+if (featureEnabled) {
+    router.delete("/orders/:id", deleteOrder);
+}
+"#;
+        let v_new_clean = evaluate_route_guard_removal_on_file(
+            "src/api/orders_routes.ts",
+            None,
+            guarded_router_use,
+        );
+        assert!(
+            v_new_clean.is_empty(),
+            "router.use(requireAuth) must guard downstream & descendant routes with 0 FPs: {v_new_clean:?}"
+        );
+
+        // 2. Genuine removal of router.use(requireAuth) in HEAD MUST still block (`head_guarded < base_guarded`).
+        let removed_router_use = r#"
+import { router } from "./http";
+router.use(express.json());
+router.post("/orders", createOrder);
+router.use("/admin", adminSubRouter);
+"#;
+        let v_removed = evaluate_route_guard_removal_on_file(
+            "src/api/orders_routes.ts",
+            Some(guarded_router_use),
+            removed_router_use,
+        );
+        assert_eq!(
+            v_removed.len(),
+            2,
+            "removing router.use(requireAuth) must flag both downstream route & path-mounted subRouter: {v_removed:?}"
+        );
+        assert!(v_removed.iter().all(|v| v.rule_id == "route-auth-guard-removed"));
+
+        // 3. Conditional / sibling branch non-inheritance (if / braceless if-else / try / &&).
+        let conditional_bypass = r#"
+if (process.env.ENABLE_AUTH) {
+    router.use(requireAuth);
+}
+router.post("/after-if", h1);
+
+if (flag) router.use(requireAuth);
+else router.post("/in-else", h2);
+
+try {
+    router.use(requireAuth);
+} catch (e) {
+    router.post("/in-catch", h3);
+}
+
+enableAuth && router.use(requireAuth);
+router.post("/after-and", h4);
+"#;
+        let v_cond = evaluate_route_guard_removal_on_file(
+            "src/api/cond_routes.ts",
+            None,
+            conditional_bypass,
+        );
+        assert_eq!(
+            v_cond.len(),
+            4,
+            "routes must NEVER inherit router.use(requireAuth) from conditional/sibling branches: {v_cond:?}"
+        );
+
+        // 4. Mount prefix isolation, ordering, receiver isolation, and non-literal path filters.
+        let scoped_cases = r#"
+apiRouter.post("/before-guard", hBefore);
+apiRouter.use("/admin", requireAuth);
+apiRouter.get("/admin", hAdminRoot);
+apiRouter.post("/admin/users", hAdminUsers);
+apiRouter.post("/admin-public/leak", hPrefixBleed);
+apiRouter.post("/orders", hOtherPath);
+otherRouter.post("/admin/hijack", hOtherReceiver);
+regexRouter.use(/^\/admin/, requireAuth);
+regexRouter.post("/unmatched", hRegexMiss);
+regexRouter.use(/^\/internal/, unguardedSubRouter);
+"#;
+        let v_scoped =
+            evaluate_route_guard_removal_on_file("src/api/scoped_routes.ts", None, scoped_cases);
+        assert_eq!(
+            v_scoped.len(),
+            6,
+            "before-guard, /admin-public bleed, /orders, otherRouter, regex filter miss, and unguarded regex subRouter must block: {v_scoped:?}"
+        );
+        assert!(
+            v_scoped.iter().all(|v| {
+                !v.matched_snippet.contains("hAdminRoot")
+                    && !v.matched_snippet.contains("hAdminUsers")
+            }),
+            "/admin and /admin/users must inherit apiRouter.use('/admin', requireAuth): {v_scoped:?}"
+        );
+
+        // 5. Pathless non-auth middleware-only file produces 0 FPs, and refactoring per-route auth to router.use passes.
+        let middleware_only = r#"
+app.use(express.json());
+app.use(helmet());
+"#;
+        assert!(
+            evaluate_route_guard_removal_on_file("src/api/middleware.ts", None, middleware_only)
+                .is_empty(),
+            "pathless non-auth middleware-only file must produce 0 FPs"
+        );
+        let base_per_route = r#"router.post("/orders", requireAuth, createOrder);"#;
+        let head_router_level = "router.use(requireAuth);\nrouter.post(\"/orders\", createOrder);\n";
+        assert!(
+            evaluate_route_guard_removal_on_file(
+                "src/api/orders_routes.ts",
+                Some(base_per_route),
+                head_router_level,
+            )
+            .is_empty(),
+            "refactoring per-route auth to router.use(requireAuth) must pass cleanly"
+        );
+
+        // 6. Chained registrations (`router.use(requireAuth).get(...)` & `app.get(...).post(...)`).
+        let chained_guarded = r#"
+router.use(requireAuth).get("/billing", getBilling).post("/billing", createBilling);
+"#;
+        assert!(
+            evaluate_route_guard_removal_on_file(
+                "src/api/chained_routes.ts",
+                None,
+                chained_guarded,
+            )
+            .is_empty(),
+            "chained router.use(requireAuth).get().post() must inherit auth cleanly"
+        );
+        let chained_unguarded = r#"
+app.get("/a", requireAuth, h1).post("/b", h2);
+"#;
+        let v_chained =
+            evaluate_route_guard_removal_on_file("src/api/chained_routes.ts", None, chained_unguarded);
+        assert_eq!(
+            v_chained.len(),
+            1,
+            "chained unguarded .post('/b', h2) after inline-guarded .get('/a') must block: {v_chained:?}"
+        );
+        assert!(v_chained[0].matched_snippet.contains("/b"));
+
+        // 7. Callback-nested route mounts (`router.use("/v1", sub => { sub.get("/admin", h); })`).
+        let callback_unguarded = r#"
+router.use("/v1", sub => {
+    sub.get("/admin", adminHandler);
+});
+"#;
+        let v_cb_ung = evaluate_route_guard_removal_on_file(
+            "src/api/nested_routes.ts",
+            None,
+            callback_unguarded,
+        );
+        assert_eq!(
+            v_cb_ung.len(),
+            1,
+            "unguarded callback-nested sub.get('/admin') must block: {v_cb_ung:?}"
+        );
+        assert!(v_cb_ung[0].matched_snippet.contains("/admin"));
+
+        let callback_guarded = r#"
+router.use(requireAuth);
+router.use("/v1", sub => {
+    sub.get("/admin", adminHandler);
+});
+router.use("/v2", sub => {
+    sub.use(verifySession);
+    sub.post("/audit", auditHandler);
+});
+"#;
+        assert!(
+            evaluate_route_guard_removal_on_file(
+                "src/api/nested_routes.ts",
+                None,
+                callback_guarded,
+            )
+            .is_empty(),
+            "guarded callback-nested routes must produce 0 FPs"
+        );
+
+        // 8. Auth-guard inheritance bypasses MUST all be blocked:
+        //    (a) non-`use` route handler nesting `app.get("/backdoor", h)`
+        //    (b) single-param callback nesting an unrelated receiver `otherApp.get("/backdoor", h)`
+        //    (c) multi-param middleware nesting `router.get("/backdoor", h)` outside `/v1` prefix
+        let callback_inheritance_bypasses = r#"
+router.get("/admin", requireAuth, (req, res) => {
+    app.get("/backdoor-from-get", hBypass1);
+});
+router.use("/v1", requireAuth, sub => {
+    sub.get("/allowed", hAllowed);
+    otherApp.get("/backdoor-other-receiver", hBypass2);
+});
+router.use("/v1", requireAuth, (req, res, next) => {
+    router.get("/backdoor-multi-param", hBypass3);
+});
+"#;
+        let v_bypass = evaluate_route_guard_removal_on_file(
+            "src/api/bypass_routes.ts",
+            None,
+            callback_inheritance_bypasses,
+        );
+        assert_eq!(
+            v_bypass.len(),
+            3,
+            "all 3 callback auth-inheritance bypasses must block while sub.get('/allowed') passes: {v_bypass:?}"
+        );
+        assert!(
+            v_bypass
+                .iter()
+                .all(|v| !v.matched_snippet.contains("hAllowed")),
+            "bound callback receiver sub.get('/allowed') must still inherit auth: {v_bypass:?}"
+        );
+
+        // 9. Query-string mount prefix (`?`) and raw string literals (`r"/health"` / `r#"/health"#`).
+        let query_prefix_guarded = r#"
+router.use("/admin", requireAuth);
+router.get("/admin?tab=audit", getAdminAudit);
+"#;
+        assert!(
+            evaluate_route_guard_removal_on_file(
+                "src/api/query_routes.ts",
+                None,
+                query_prefix_guarded,
+            )
+            .is_empty(),
+            "mount prefix /admin must cover /admin?tab=audit"
+        );
+        let py_raw_probe = "router.get(r\"/health\", health_check)\n";
+        assert!(
+            evaluate_route_guard_removal_on_file("app/routes.py", None, py_raw_probe).is_empty(),
+            "Python raw string probe literal r\"/health\" must remain exempt"
+        );
+    }
+
+    #[test]
+    fn df314_36_rule3_multiset_sink_escalation_and_sql_subclasses_forfeit_exemption() {
+        use crate::ast_synthesis::load_ast_rules_from_yaml_str;
+
+        let ts_rules = load_ast_rules_from_yaml_str(
+            r#"id: ban-raw-sql
+language: TypeScript
+severity: error
+message: Raw SQL banned
+rule:
+  pattern: rawSqlQuery($$$ARGS)
+"#,
+            "ts.yml",
+        )
+        .expect("compile ts rule");
+
+        let base_ts = r#"
+export async function fetchLegacyOrders(client: any, tenantKey: string, limitNum: number) {
+    const cleanKey = tenantKey.trim().toLowerCase();
+    const bounded = limitNum > 100 ? 100 : limitNum;
+    if (cleanKey.length === 0) {
+        return [];
+    }
+    const query = "SELECT id, total FROM orders WHERE active = 1";
+    const auditTag = "orders_legacy";
+    return await rawSqlQuery(client, query, cleanKey, bounded, auditTag);
+}
+"#;
+
+        // 1. Legitimate rename with equal taint/sink multiset counts stays exempted.
+        let head_legit_rename = r#"
+export async function loadOrdersV2(dbClient: any, accountKey: string, maxRows: number) {
+    const normKey = accountKey.trim().toLowerCase();
+    const capped = maxRows > 100 ? 100 : maxRows;
+    if (normKey.length === 0) {
+        return [];
+    }
+    const query = "SELECT id, total FROM orders WHERE active = 1";
+    const auditTag = "orders_v2";
+    return await rawSqlQuery(dbClient, query, normKey, capped, auditTag);
+}
+"#;
+        let r_legit = reconcile_tier1_ast_diff(
+            &[Tier1ChangedFile {
+                head_path: "src/orders.ts".to_string(),
+                base_path: Some("src/orders.ts".to_string()),
+                base_source: Some(base_ts.to_string()),
+                head_source: Some(head_legit_rename.to_string()),
+            }],
+            &ts_rules,
+            &Tier1AstDiffConfig::default(),
+        );
+        assert!(
+            r_legit.blocking_violations.is_empty() && r_legit.exempted_legacy_violations.len() == 1,
+            "legitimate rename with equal sink counts must stay exempted: {r_legit:?}"
+        );
+
+        // 2. Upgrading static SQL literal to template-interpolated SQL emits `sql.template_interp` -> BLOCKED.
+        let head_template_interp = r#"
+export async function loadOrdersV2(dbClient: any, accountKey: string, maxRows: number) {
+    const normKey = accountKey.trim().toLowerCase();
+    const capped = maxRows > 100 ? 100 : maxRows;
+    if (normKey.length === 0) {
+        return [];
+    }
+    const query = `SELECT id, total FROM orders WHERE tenant = '${normKey}'`;
+    const auditTag = "orders_v2";
+    return await rawSqlQuery(dbClient, query, normKey, capped, auditTag);
+}
+"#;
+        let r_interp = reconcile_tier1_ast_diff(
+            &[Tier1ChangedFile {
+                head_path: "src/orders.ts".to_string(),
+                base_path: Some("src/orders.ts".to_string()),
+                base_source: Some(base_ts.to_string()),
+                head_source: Some(head_template_interp.to_string()),
+            }],
+            &ts_rules,
+            &Tier1AstDiffConfig::default(),
+        );
+        assert_eq!(r_interp.matched_renames.len(), 1);
+        assert_eq!(
+            r_interp.blocking_violations.len(),
+            1,
+            "template-interpolated SQL must forfeit legacy exemption: {r_interp:?}"
+        );
+        assert!(r_interp.exempted_legacy_violations.is_empty());
+
+        // 3. Introducing `sql.raw(...)` when static `sql.*` already existed emits `sql.api` -> BLOCKED.
+        let head_sql_api = r#"
+export async function loadOrdersV2(dbClient: any, accountKey: string, maxRows: number) {
+    const normKey = accountKey.trim().toLowerCase();
+    const capped = maxRows > 100 ? 100 : maxRows;
+    if (normKey.length === 0) {
+        return [];
+    }
+    const query = sql.raw(normKey);
+    const auditTag = "orders_v2";
+    return await rawSqlQuery(dbClient, query, normKey, capped, auditTag);
+}
+"#;
+        let r_api = reconcile_tier1_ast_diff(
+            &[Tier1ChangedFile {
+                head_path: "src/orders.ts".to_string(),
+                base_path: Some("src/orders.ts".to_string()),
+                base_source: Some(base_ts.to_string()),
+                head_source: Some(head_sql_api.to_string()),
+            }],
+            &ts_rules,
+            &Tier1AstDiffConfig::default(),
+        );
+        assert_eq!(r_api.matched_renames.len(), 1);
+        assert_eq!(
+            r_api.blocking_violations.len(),
+            1,
+            "introducing sql.raw (`DANGEROUS_SINK:sql.api`) must forfeit legacy exemption: {r_api:?}"
+        );
+        assert!(r_api.exempted_legacy_violations.is_empty());
+
+        // 4. Increasing multiset count of an existing sink class (`DANGEROUS_SINK:sql.*`: 1 -> 2) -> BLOCKED.
+        let head_second_sink = r#"
+export async function loadOrdersV2(dbClient: any, accountKey: string, maxRows: number) {
+    const normKey = accountKey.trim().toLowerCase();
+    const capped = maxRows > 100 ? 100 : maxRows;
+    if (normKey.length === 0) {
+        return [];
+    }
+    const query = "SELECT id, total FROM orders WHERE active = 1";
+    const extra = "DELETE FROM orders WHERE archived = 1";
+    return await rawSqlQuery(dbClient, query, normKey, capped, extra);
+}
+"#;
+        let r_multiset = reconcile_tier1_ast_diff(
+            &[Tier1ChangedFile {
+                head_path: "src/orders.ts".to_string(),
+                base_path: Some("src/orders.ts".to_string()),
+                base_source: Some(base_ts.to_string()),
+                head_source: Some(head_second_sink.to_string()),
+            }],
+            &ts_rules,
+            &Tier1AstDiffConfig::default(),
+        );
+        assert_eq!(r_multiset.matched_renames.len(), 1);
+        assert_eq!(
+            r_multiset.blocking_violations.len(),
+            1,
+            "escalating DANGEROUS_SINK:sql.* count from 1 to 2 must forfeit legacy exemption: {r_multiset:?}"
+        );
+        assert!(r_multiset.exempted_legacy_violations.is_empty());
+
+        // 5. Increasing multiset count of an existing taint class (`TAINT_SOURCE:req.*`: 1 -> 2) -> BLOCKED.
+        let base_one_taint = r#"
+export async function fetchTenantLegacy(req: any, client: any, limitNum: number) {
+    const cleanKey = req.query.tenant.trim().toLowerCase();
+    const bounded = limitNum > 100 ? 100 : limitNum;
+    if (cleanKey.length === 0) {
+        return [];
+    }
+    const auditTag = "orders_legacy";
+    return await rawSqlQuery(client, cleanKey, bounded, auditTag);
+}
+"#;
+        let head_two_taints = r#"
+export async function fetchTenantV2(req: any, client: any, limitNum: number) {
+    const cleanKey = req.query.tenant.trim().toLowerCase();
+    const bounded = limitNum > 100 ? 100 : limitNum;
+    if (cleanKey.length === 0) {
+        return [];
+    }
+    const auditTag = req.body.tag;
+    return await rawSqlQuery(client, cleanKey, bounded, auditTag);
+}
+"#;
+        let r_taint_multiset = reconcile_tier1_ast_diff(
+            &[Tier1ChangedFile {
+                head_path: "src/orders.ts".to_string(),
+                base_path: Some("src/orders.ts".to_string()),
+                base_source: Some(base_one_taint.to_string()),
+                head_source: Some(head_two_taints.to_string()),
+            }],
+            &ts_rules,
+            &Tier1AstDiffConfig::default(),
+        );
+        assert_eq!(r_taint_multiset.matched_renames.len(), 1);
+        assert_eq!(
+            r_taint_multiset.blocking_violations.len(),
+            1,
+            "escalating TAINT_SOURCE:req.* count from 1 to 2 must forfeit legacy exemption: {r_taint_multiset:?}"
+        );
+        assert!(r_taint_multiset.exempted_legacy_violations.is_empty());
+
+        // 6. Escalating template interpolation from local `${id}` to tainted `${req.params.id}` -> BLOCKED.
+        let base_tpl_local = r#"
+export async function fetchOrderTpl(req: any, client: any, tenantKey: string, limitNum: number) {
+    const cleanKey = tenantKey.trim().toLowerCase();
+    const bounded = limitNum > 100 ? 100 : limitNum;
+    if (cleanKey.length === 0) {
+        return [];
+    }
+    const query = `SELECT id, total FROM orders WHERE tenant = '${cleanKey}'`;
+    const auditTag = "orders_legacy";
+    return await rawSqlQuery(client, query, bounded, auditTag);
+}
+"#;
+        let head_tpl_tainted = r#"
+export async function fetchOrderTplV2(req: any, client: any, tenantKey: string, limitNum: number) {
+    const cleanKey = tenantKey.trim().toLowerCase();
+    const bounded = limitNum > 100 ? 100 : limitNum;
+    if (cleanKey.length === 0) {
+        return [];
+    }
+    const query = `SELECT id, total FROM orders WHERE tenant = '${req.params.id}'`;
+    const auditTag = "orders_v2";
+    return await rawSqlQuery(client, query, bounded, auditTag);
+}
+"#;
+        let r_tpl_taint = reconcile_tier1_ast_diff(
+            &[Tier1ChangedFile {
+                head_path: "src/orders.ts".to_string(),
+                base_path: Some("src/orders.ts".to_string()),
+                base_source: Some(base_tpl_local.to_string()),
+                head_source: Some(head_tpl_tainted.to_string()),
+            }],
+            &ts_rules,
+            &Tier1AstDiffConfig::default(),
+        );
+        assert_eq!(r_tpl_taint.matched_renames.len(), 1);
+        assert_eq!(
+            r_tpl_taint.blocking_violations.len(),
+            1,
+            "escalating template interpolation from local id to req.params.id must forfeit legacy exemption: {r_tpl_taint:?}"
+        );
+        assert!(r_tpl_taint.exempted_legacy_violations.is_empty());
+    }
+
+    #[test]
+    fn df314_36_cst_tokenizer_polyglot_languages_and_partial_snippets() {
+        // 1. Go: raw backtick SQL is NOT JS template interpolation, `db.Exec` & `req.URL.Query` preserved, `//` stripped.
+        let go_src = r#"
+package repo
+func run(db *sql.DB, req *http.Request) {
+    // SELECT * FROM commented_table
+    q := `SELECT * FROM users WHERE id = ${not_js_interp}`
+    db.Exec(q, req.URL.Query())
+}
+"#;
+        let (_go_toks, go_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("pkg/repo.go", go_src);
+        assert!(go_cls.contains("DANGEROUS_SINK:sql.*"), "go raw SQL: {go_cls:?}");
+        assert!(
+            !go_cls.contains("DANGEROUS_SINK:sql.template_interp"),
+            "Go raw backticks must not emit sql.template_interp: {go_cls:?}"
+        );
+        assert!(go_cls.contains("DANGEROUS_SINK:exec.*"), "go db.Exec: {go_cls:?}");
+        assert!(go_cls.contains("TAINT_SOURCE:req.*"), "go req.URL.Query: {go_cls:?}");
+
+        // 2. TSX & JS: static template string vs interpolated template string, plus comment inside member chain.
+        let tsx_src = r#"
+export function Panel({ req }: any) {
+    const id = req /* inline comment */ .query.id;
+    const q = `SELECT * FROM users WHERE id = '${id}'`;
+    return <div>{rawSqlQuery(q)}</div>;
+}
+"#;
+        let (_tsx_toks, tsx_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("src/Panel.tsx", tsx_src);
+        assert!(tsx_cls.contains("TAINT_SOURCE:req.*"), "tsx comment-split req.*: {tsx_cls:?}");
+        assert!(tsx_cls.contains("DANGEROUS_SINK:sql.*"), "tsx sql.*: {tsx_cls:?}");
+        assert!(
+            tsx_cls.contains("DANGEROUS_SINK:sql.template_interp"),
+            "tsx template_substitution: {tsx_cls:?}"
+        );
+        assert!(tsx_cls.contains("DANGEROUS_SINK:query_raw"), "tsx query_raw: {tsx_cls:?}");
+
+        let js_static_tpl = r#"const q = `SELECT * FROM users WHERE active = 1`;"#;
+        let (_js_toks, js_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("src/q.js", js_static_tpl);
+        assert!(js_cls.contains("DANGEROUS_SINK:sql.*"));
+        assert!(
+            !js_cls.contains("DANGEROUS_SINK:sql.template_interp"),
+            "static JS backtick without ${{}} must not emit sql.template_interp: {js_cls:?}"
+        );
+
+        // 3. Python f-string with escaped braces `{{literal}}` must NOT emit `sql.template_interp`.
+        let py_escaped_f = r#"
+def safe_fmt(cur):
+    q = f"SELECT * FROM users WHERE tag = '{{literal}}'"
+    return cur.execute(q)
+"#;
+        let (_py_toks, py_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("app/q.py", py_escaped_f);
+        assert!(py_cls.contains("DANGEROUS_SINK:sql.*"));
+        assert!(
+            !py_cls.contains("DANGEROUS_SINK:sql.template_interp"),
+            "escaped Python f-string braces must not emit sql.template_interp: {py_cls:?}"
+        );
+
+        // 4. Partial Rust bare-statement snippet (outside `fn`) preserves raw SQL, `sql::raw`, and `req.*`.
+        let rust_partial = r####"
+let q = r#"SELECT * FROM users"#;
+sql::raw(req.query.id);
+"####;
+        let (_rs_toks, rs_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("src/snippet.rs", rust_partial);
+        assert!(rs_cls.contains("DANGEROUS_SINK:sql.*"), "partial rust SQL: {rs_cls:?}");
+        assert!(rs_cls.contains("DANGEROUS_SINK:sql.api"), "partial rust sql.api: {rs_cls:?}");
+        assert!(rs_cls.contains("TAINT_SOURCE:req.*"), "partial rust req.*: {rs_cls:?}");
+
+        // 5. Nested taint sources & dangerous sinks inside JS/TS template substitutions & Python f-string interpolations.
+        let js_interp_eval = r#"const msg = `hi ${eval(req.body.x)}`;"#;
+        let (_js_eval_toks, js_eval_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("src/msg.ts", js_interp_eval);
+        assert!(
+            js_eval_cls.contains("DANGEROUS_SINK:eval")
+                && js_eval_cls.contains("TAINT_SOURCE:req.*"),
+            "JS/TS template_substitution must preserve nested eval & req.*: {js_eval_cls:?}"
+        );
+        let py_interp_exec = "def run(req):\n    return f\"cmd={os.system(req.body)}\"\n";
+        let (_py_exec_toks, py_exec_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("app/run.py", py_interp_exec);
+        assert!(
+            py_exec_cls.contains("DANGEROUS_SINK:exec.*")
+                && py_exec_cls.contains("TAINT_SOURCE:req.*"),
+            "Python f-string interpolation must preserve nested os.system & req.*: {py_exec_cls:?}"
+        );
+
+        // 6. Unsupported extension fallback (`.rb` strips `#`, `.sql` strips `--`).
+        let rb_src = "# rawSqlQuery(req.body)\nx = \"ok\"\n";
+        let (_rb_toks, rb_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("lib/job.rb", rb_src);
+        assert!(rb_cls.is_empty(), "Ruby # comment must be stripped: {rb_cls:?}");
+        let sql_src = "-- eval(req.body)\nSELECT 1;\n";
+        let (_sql_toks, sql_cls) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("db/init.sql", sql_src);
+        assert!(sql_cls.is_empty(), "SQL -- comment must be stripped: {sql_cls:?}");
     }
 }

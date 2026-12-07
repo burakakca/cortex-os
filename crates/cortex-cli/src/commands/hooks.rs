@@ -185,7 +185,7 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
             "gemini-legacy",
             heavy_gate,
             true,
-            false,
+            true,
             args.socket,
             |p| {
                 effective_gemini_workspace(p.get("cwd").and_then(Value::as_str))
@@ -299,7 +299,7 @@ pub fn run_hook_claude_cli(args: HookClaudeArgs, heavy_gate: &SubcommandLazyReso
             "claude",
             heavy_gate,
             true,
-            false,
+            true,
             args.socket,
             |p| {
                 effective_claude_workspace(p.get("cwd").and_then(Value::as_str))

@@ -5,9 +5,17 @@
 #![forbid(unsafe_code)]
 
 use super::common::validate_safe_cli_output_path;
-use cortex_core::ears_spec::{parse_ears_spec_markdown, render_provisional_adr_from_ears};
+use cortex_core::ears_spec::{
+    EarsRequirement, infer_ears_reversibility_from_constitution, parse_ears_spec_markdown,
+    render_provisional_adr_from_ears_with_reversibility,
+};
+use cortex_core::exocortex::Constitution;
 use cortex_core::fs_safe::{read_to_string_nofollow, write_atomic_nofollow_mode};
 use cortex_core::path_globs::extract_path_globs_from_text;
+use cortex_core::policy_ratchet::{
+    POLICY_LOCK_FILENAME, check_required_axioms, verify_policy_lock_nofollow,
+};
+use cortex_core::schema::Reversibility;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_utc;
@@ -112,6 +120,92 @@ fn derive_spec_title(raw_spec: &str, uid: &str) -> String {
     format!("EARS Specification {uid}")
 }
 
+fn find_workspace_root_for_spec(out_dir: &Path, spec_path: &Path) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let anchor = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else if let Some(ref c) = cwd {
+        c.join(out_dir)
+    } else {
+        out_dir.to_path_buf()
+    };
+    let mut candidates = vec![anchor];
+    if spec_path.is_absolute()
+        && let Some(parent) = spec_path.parent()
+        && !candidates.iter().any(|p| p == parent)
+    {
+        candidates.push(parent.to_path_buf());
+    }
+    for base in candidates {
+        let mut cur = base;
+        for _ in 0..32 {
+            let has_genesis =
+                fs::symlink_metadata(cur.join("_genesis").join("constitution.yaml")).is_ok();
+            let has_policy = fs::symlink_metadata(cur.join(POLICY_LOCK_FILENAME)).is_ok();
+            if has_genesis || has_policy {
+                return Some(cur);
+            }
+            if fs::symlink_metadata(cur.join(".git")).is_ok() {
+                // Stop at enclosing Git repository root without leaking across outer dirs.
+                break;
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// Resolve EARS ADR reversibility strictly from an **on-disk** workspace `_genesis/constitution.yaml`
+/// (`DF-314-33`), propagating `verify_policy_lock_nofollow` errors fail-closed (`ADR-0003`) and
+/// NEVER escalating from synthetic `Constitution::default_profile()`.
+fn resolve_workspace_spec_reversibility(
+    out_dir: &Path,
+    spec_path: &Path,
+    spec_title: &str,
+    reqs: &[EarsRequirement],
+) -> Result<Reversibility, (CanonicalExitCode, String)> {
+    let Some(ws_root) = find_workspace_root_for_spec(out_dir, spec_path) else {
+        return Ok(Reversibility::TwoWayDoor);
+    };
+    let lock_opt = match verify_policy_lock_nofollow(&ws_root) {
+        Ok(lock) => lock,
+        Err(msg) => return Err((CanonicalExitCode::PolicyTamperDetected, msg)),
+    };
+    let (constitution, from_disk) = Constitution::load_from_workspace(&ws_root).map_err(|e| {
+        let code = if e.kind() == io::ErrorKind::PermissionDenied {
+            CanonicalExitCode::PolicyTamperDetected
+        } else {
+            CanonicalExitCode::ShallowRepoOrUsage
+        };
+        (
+            code,
+            format!(
+                "failed loading workspace constitution from `{}`: {e}",
+                ws_root.display()
+            ),
+        )
+    })?;
+    if !from_disk {
+        return Ok(Reversibility::TwoWayDoor);
+    }
+    if let Some(lock) = lock_opt {
+        let axiom_violations = check_required_axioms(&lock.effective_controls, &constitution);
+        if !axiom_violations.is_empty() {
+            return Err((
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; ")),
+            ));
+        }
+    }
+    Ok(infer_ears_reversibility_from_constitution(
+        spec_title,
+        reqs,
+        &constitution,
+    ))
+}
+
 /// Parse an EARS Markdown specification via `O_NOFOLLOW` (`<= 1 MiB`) and emit a `PROVISIONAL`
 /// ADR Markdown file at `out_dir/<uid>.md`.
 pub fn run_spec_to_adr_cli_impl(
@@ -177,6 +271,16 @@ pub fn run_spec_to_adr_cli_impl(
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
+    let spec_title = derive_spec_title(&raw_spec, &resolved_uid);
+    let reversibility =
+        match resolve_workspace_spec_reversibility(&out_dir, &spec_path, &spec_title, &reqs) {
+            Ok(rev) => rev,
+            Err((code, msg)) => {
+                eprintln!("cortex spec-to-adr: {msg}");
+                return ExitCode::from(code);
+            }
+        };
+
     if let Err((code, msg)) = ensure_safe_output_dir(&out_dir) {
         eprintln!("cortex spec-to-adr: {msg}");
         return ExitCode::from(code);
@@ -190,14 +294,14 @@ pub fn run_spec_to_adr_cli_impl(
         }
     }
 
-    let spec_title = derive_spec_title(&raw_spec, &resolved_uid);
     let now_iso = monotonic_iso8601_utc();
-    let adr_markdown = render_provisional_adr_from_ears(
+    let adr_markdown = render_provisional_adr_from_ears_with_reversibility(
         &spec_title,
         &reqs,
         &resolved_uid,
         &merged_globs,
         &now_iso,
+        reversibility,
     );
 
     if let Err(e) = write_regular_nofollow(&out_file, &adr_markdown) {
@@ -222,7 +326,7 @@ pub fn run_spec_to_adr_cli_impl(
                 "uid": resolved_uid,
                 "title": spec_title,
                 "epistemic_status": "PROVISIONAL",
-                "reversibility": "two_way_door",
+                "reversibility": reversibility.as_str(),
                 "requirements_count": reqs.len(),
                 "path_globs": merged_globs,
                 "output_path": out_file.display().to_string(),
@@ -394,4 +498,84 @@ pub fn run_devcontainer_init_cli_impl(
     }
 
     ExitCode::from(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::adr_registry::lint_adr_markdown;
+    use cortex_core::policy_ratchet::{
+        PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+    };
+
+    #[test]
+    fn df31433_spec_reversibility_requires_ondisk_constitution_and_fails_closed_on_tampered_lock() {
+        let base = std::env::temp_dir().join(format!("cx-spec-df31433-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Temp dir WITHOUT `_genesis/constitution.yaml` MUST stay `TwoWayDoor` (never default_profile).
+        let bare = base.join("bare");
+        fs::create_dir_all(&bare).expect("mkdir bare");
+        let spec_md = "# Payment Auth SQL Boundary\n- THE payment-gateway SHALL forbid raw SQL concatenation at auth boundaries.\n";
+        let reqs = parse_ears_spec_markdown(spec_md);
+        let bare_rev = resolve_workspace_spec_reversibility(
+            &bare.join("docs/adr"),
+            &bare.join("spec.md"),
+            "Payment Auth SQL Boundary",
+            &reqs,
+        )
+        .expect("bare dir resolves cleanly");
+        assert_eq!(bare_rev, Reversibility::TwoWayDoor);
+
+        // 2. Workspace WITH on-disk `_genesis/constitution.yaml` & intact `policy.lock.json` escalates to `OneWayDoor`
+        //    and renders a lint-clean (`0` errors, `0` warnings) PROVISIONAL ADR.
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+        let constitution = Constitution::default_profile();
+        constitution
+            .write_to_workspace_nofollow(&ws)
+            .expect("write constitution");
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let lock = compute_policy_lock(&ws, &controls, &["template:balanced".to_string()])
+            .expect("compute policy lock");
+        write_policy_lock_nofollow(&ws, &lock).expect("write policy lock");
+
+        let ws_rev = resolve_workspace_spec_reversibility(
+            &ws.join("docs/adr"),
+            &ws.join("specs/payment.md"),
+            "Payment Auth SQL Boundary",
+            &reqs,
+        )
+        .expect("sealed workspace resolves cleanly");
+        assert_eq!(ws_rev, Reversibility::OneWayDoor);
+
+        let rendered = render_provisional_adr_from_ears_with_reversibility(
+            "Payment Auth SQL Boundary",
+            &reqs,
+            "ADR-PAY-009",
+            &["crates/payment/**".to_string()],
+            "2026-12-06T12:00:00Z",
+            ws_rev,
+        );
+        let lint = lint_adr_markdown(&rendered, "docs/adr/ADR-PAY-009.md");
+        assert!(lint.ok && lint.findings.is_empty(), "lint findings: {:?}", lint.findings);
+
+        // 3. Tampered `policy.lock.json` (drifted constitution) MUST fail closed (`EXIT 78`).
+        fs::write(
+            ws.join("_genesis/constitution.yaml"),
+            "version: \"3.3\"\nproject_id: \"tampered\"\nidentity:\n  profile: \"x\"\n  primary_language: \"en\"\n",
+        )
+        .expect("tamper constitution");
+        let err = resolve_workspace_spec_reversibility(
+            &ws.join("docs/adr"),
+            &ws.join("specs/payment.md"),
+            "Payment Auth SQL Boundary",
+            &reqs,
+        )
+        .expect_err("tampered policy.lock.json must fail closed");
+        assert_eq!(err.0, CanonicalExitCode::PolicyTamperDetected);
+        assert!(err.1.contains("POLICY_TAMPER_DETECTED"), "{}", err.1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

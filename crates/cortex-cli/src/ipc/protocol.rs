@@ -156,6 +156,8 @@ pub struct TeachRuleResponse {
     pub polarity_hint: Option<String>,
     #[serde(default)]
     pub related_candidates: Vec<RelatedRuleCandidateDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapping_axioms: Vec<RelatedRuleCandidateDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,6 +177,12 @@ pub struct SocraticResponse {
     pub guiding_questions: Vec<String>,
     pub code_anchors: Vec<String>,
     pub synthesis_prompt: String,
+    #[serde(default)]
+    pub is_active_growth_topic: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_axioms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_decisions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -332,8 +340,9 @@ mod tests {
         assert_eq!(legacy_resp.supersedes_uid, None);
         assert_eq!(legacy_resp.polarity_hint, None);
         assert!(legacy_resp.related_candidates.is_empty());
+        assert!(legacy_resp.overlapping_axioms.is_empty());
 
-        // Schema v5 response round-trips `related_candidates`, `supersedes_uid`, and `polarity_hint`.
+        // Schema v5 response round-trips `related_candidates`, `overlapping_axioms`, `supersedes_uid`, and `polarity_hint`.
         let v5_resp = TeachRuleResponse {
             staged_uid: "RULE-NEW-2".into(),
             mutation_id: "HITL-TEACH-2".into(),
@@ -349,10 +358,45 @@ mod tests {
                 cosine: 0.91,
                 sensitivity: Some("public".into()),
             }],
+            overlapping_axioms: vec![RelatedRuleCandidateDto {
+                uid: "AX-001".into(),
+                title: "Constitutional Axiom AX-001".into(),
+                cosine: 0.88,
+                sensitivity: Some("public".into()),
+            }],
         };
         let v5_resp_round: TeachRuleResponse =
             serde_json::from_str(&serde_json::to_string(&v5_resp).unwrap()).unwrap();
         assert_eq!(v5_resp_round, v5_resp);
+    }
+
+    #[test]
+    fn socratic_response_preserves_n1_backwards_compat_and_additive_grounded_fields() {
+        let legacy: SocraticResponse = serde_json::from_str(
+            r#"{"concept":"RCU","target_growth_domain":"Rust (target: ARCHITECT)","bridge_mastery_domains":["TS (SENIOR)"],"guiding_questions":["Q1"],"code_anchors":["sym"],"synthesis_prompt":"bridge"}"#,
+        )
+        .expect("deserialize legacy SocraticResponse");
+        assert!(!legacy.is_active_growth_topic);
+        assert!(legacy.related_axioms.is_empty());
+        assert!(legacy.related_decisions.is_empty());
+        let legacy_val = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_val.get("related_axioms").is_none());
+        assert!(legacy_val.get("related_decisions").is_none());
+
+        let grounded = SocraticResponse {
+            concept: "Lock-Free RCU".into(),
+            target_growth_domain: "Rust (target: ARCHITECT)".into(),
+            bridge_mastery_domains: vec!["Systems (SENIOR_PLUS)".into()],
+            guiding_questions: vec!["Q1".into(), "Q2".into(), "Q3".into()],
+            code_anchors: vec!["RcuIndex".into()],
+            synthesis_prompt: "Active-growth bridge".into(),
+            is_active_growth_topic: true,
+            related_axioms: vec!["[AX-001] Bound SQL".into()],
+            related_decisions: vec!["[ADR-0001] RCU snapshots".into()],
+        };
+        let round: SocraticResponse =
+            serde_json::from_str(&serde_json::to_string(&grounded).unwrap()).unwrap();
+        assert_eq!(round, grounded);
     }
 
     #[test]

@@ -1,13 +1,15 @@
 //! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-13`).
 //!
 //! Guarantees:
-//! - Strictly `StatelessZeroModel` (`heavy_inits == 0`): touches `0` embedding models and `0` SQLite files.
+//! - Strictly `StatelessZeroModel` (`heavy_inits == 0`): touches `0` embedding models and never creates SQLite files or WAL/SHM sidecars.
 //! - Strictly read-only: creates `0` files or directories in `workspace`, `$CORTEX_HOME`, or `/tmp`.
 //! - Enforces canonical exit codes (`64` shallow/config error, `74` toolchain SHA-256 mismatch,
 //!   `77` OS sandbox unavailable, `78` permission/symlink/MCP-Scan/manifest/grant-store/policy-lock tamper).
 
 #![forbid(unsafe_code)]
 
+#[path = "daemon_probe.rs"]
+pub(crate) mod daemon_probe;
 #[path = "env_checks.rs"]
 pub mod env_checks;
 #[path = "grants_checks.rs"]
@@ -18,6 +20,8 @@ pub mod harness_checks;
 pub mod mcp_scan;
 #[path = "sandbox_profiles.rs"]
 pub mod sandbox_profiles;
+#[path = "scip_checks.rs"]
+pub(crate) mod scip_checks;
 #[path = "storage_checks.rs"]
 pub mod storage_checks;
 #[path = "upgrade_checks.rs"]
@@ -203,7 +207,10 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
                 status: "ok".to_string(),
                 detail: "no policy.lock.json present (unlocked workspace defaults active: external_host_policy=hands_off, git_local_write_policy=workspace_allowed; Tier 1 kernel/auth/OS trust & Tier 2B secrets strictly enforced; customize via `/dev/tty` `cortex policy`)"
                     .to_string(),
-                remediation: None,
+                remediation: Some(
+                    "Optional: seal governance files and policy floors into `policy.lock.json` via `/dev/tty` `cortex policy reseal` or `cortex init --write-policy-lock`."
+                        .to_string(),
+                ),
             });
             "ok".to_string()
         }

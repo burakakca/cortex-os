@@ -73,7 +73,7 @@ pub mod schema_v5;
 pub mod scip_assertion;
 pub mod scip_cache;
 pub mod scip_ingest;
-pub(crate) mod scip_prune;
+pub mod scip_prune;
 pub(crate) mod scip_query;
 pub mod sha256_verify;
 pub mod sp_proto;
@@ -165,14 +165,16 @@ pub use ears_spec::{
 };
 pub use exocortex::{
     ActiveGrowthEntry, BlindSpotDimension, CALIBRATION_DILEMMAS, CalibrationDilemma, Constitution,
-    ConstitutionAxiom, ExpertiseMap, GuardianWatchEntry, HumanDecideRequest, IdentityProfile,
-    MAX_CONSTITUTION_BYTES, MasteryEntry, RelatedRuleCandidate, SocraticExplainRequest,
-    SocraticExplainResponse, SteelmanChallengeResponse, SteelmanRequest, TeachRuleError,
-    TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
+    ConstitutionAxiom, DEFAULT_TEACH_REVIEW_HORIZON_DAYS,
+    DETERMINISTIC_TEACH_RELATED_COSINE_FLOOR, ExpertiseMap, GuardianWatchEntry,
+    HumanDecideRequest, IdentityProfile, MAX_CONSTITUTION_BYTES, MasteryEntry,
+    NEURAL_TEACH_RELATED_COSINE_FLOOR, RelatedRuleCandidate, SocraticExplainRequest,
+    SocraticExplainResponse, SteelmanChallengeResponse, SteelmanRequest, TeachRuleContext,
+    TeachRuleError, TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
     calibrate_constitution_from_answers, execute_approve_teach_rule,
     execute_approve_teach_rule_with_options, execute_human_decide, execute_human_decide_attested,
-    execute_socratic_explain, execute_steelman_challenge, execute_steelman_challenge_for_paths,
-    execute_teach_rule,
+    execute_socratic_explain, execute_socratic_explain_grounded, execute_steelman_challenge,
+    execute_steelman_challenge_for_paths, execute_teach_rule, execute_teach_rule_with_context,
     execute_teach_rule_with_options, sync_constitution_axioms_into_store, validate_polarity_hint,
 };
 pub use fs_safe::{
@@ -394,7 +396,7 @@ pub type CodeSymbolHit = CodeContextSymbolHit;
 pub use scip_prune::{
     effective_repo_scip_ceiling, format_compact_scip_relations, format_socratic_code_anchor,
     is_noisy_stdlib_external_relation, is_sensitive_scip_document_path,
-    resolve_effective_scip_sensitivity, truncate_doc_summary_utf8,
+    resolve_effective_scip_sensitivity, strip_scip_symbol_prefix, truncate_doc_summary_utf8,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scip_ingest::encode_scip_index_protobuf;
@@ -811,147 +813,9 @@ impl CortexEngine {
     }
 
     // ========================================================================
-    // Sprint 2 (`EP-02` & `EP-03`) High-Level U-Gate, `.md` Sync & Exocortex API
+    // Sprint 2 (`EP-02` & `EP-03`) High-Level `.md` Sync & Exocortex API
+    // (`ingest_ugate_sentence` / `ingest_ugate_text_block` live in `ugate::ingest`)
     // ========================================================================
-
-    /// Sequential language-agnostic U-Gate v2 passive pipeline (`ADR-0008`, `ADR-0009`):
-    /// `prefilter -> exact dedup -> is_neural_e5() fail-closed -> try_embed_query -> DecisionHead -> top-5 HUMAN_VERIFIED -> UGateV2Decision`.
-    pub fn ingest_ugate_sentence(
-        &self,
-        namespace: &str,
-        sentence: &str,
-        session_id: &str,
-        _origin: IngestOrigin,
-        origin_trace_id: Option<&str>,
-        now_iso: &str,
-    ) -> rusqlite::Result<UGateIngestOutcome> {
-        let drop_outcome = |s: String, decision: UGateV2Decision| UGateIngestOutcome {
-            sentence: s, decision, staged_node_uid: None, hitl_mutation_id: None, shadow_outcome: None,
-        };
-        let cleaned = match prefilter_sentence(sentence) {
-            PrefilterOutcome::Pass { cleaned } => cleaned,
-            PrefilterOutcome::Drop { reason } => {
-                return Ok(drop_outcome(sentence.trim().to_string(), UGateV2Decision::DropNoise { reason, rule_score: 0.0 }));
-            }
-        };
-        let eff_sess = { let t = session_id.trim(); if t.is_empty() { "default-session" } else { t } };
-        let dedup_hex = exact_dedup_hash(namespace, &cleaned);
-        let norm_clean = normalize_unicode_lower(&cleaned);
-        {
-            let conn = self.cortex_pool.acquire()?;
-            let mut stmt = conn.prepare("SELECT uid, body FROM nodes WHERE namespace = ?1 AND stage_status = 'ACTIVE'")?;
-            let mut rows = stmt.query(rusqlite::params![namespace])?;
-            while let Some(row) = rows.next()? {
-                let (uid, body): (String, String) = (row.get(0)?, row.get(1)?);
-                if normalize_unicode_lower(&body) == norm_clean {
-                    return Ok(drop_outcome(cleaned, UGateV2Decision::DropDuplicate { matched_uid: uid, s_hat: 1.0 }));
-                }
-            }
-            drop(rows);
-            drop(stmt);
-            let shadow_dup: Option<(String, String, Option<String>)> = rusqlite::OptionalExtension::optional(conn.query_row(
-                "SELECT candidate_id, last_session_id, promoted_mutation_id FROM shadow_rule_candidates
-                 WHERE namespace = ?1 AND dedup_hash = ?2 AND expires_at > ?3",
-                rusqlite::params![namespace, &dedup_hex, now_iso],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            ))?;
-            if let Some((cand_id, last_sess, promoted_mid)) = shadow_dup
-                && (promoted_mid.is_some() || last_sess == eff_sess)
-            {
-                return Ok(drop_outcome(cleaned, UGateV2Decision::DropDuplicate { matched_uid: cand_id, s_hat: 1.0 }));
-            }
-        }
-        if !self.embedder.is_neural_e5() {
-            return Ok(drop_outcome(cleaned, UGateV2Decision::DropNoise { reason: "neural_e5_unavailable", rule_score: 0.0 }));
-        }
-        let qvec = self.embedder.try_embed_query(&cleaned).map_err(|e| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::other(format!("embedder query failed: {e}"))))
-        })?;
-        let head = self.decision_head.load_full();
-        let head_score = head.score(&qvec);
-        if !head.admits_standing_rule(&head_score) {
-            return Ok(drop_outcome(cleaned.clone(), route_ugate_v2(&cleaned, &head_score, &head, &[])));
-        }
-        let snap = self.rcu.load_snapshot();
-        let floor = self.embedder.anisotropy_baseline();
-        let top_hv: Vec<(IndexedNode, f32)> = snap
-            .search_cosine_top_k(&qvec, namespace, "strictly_local", 16)
-            .into_iter()
-            .filter(|(n, _)| n.namespace == namespace && n.stage_status == StageStatus::Active && n.epistemic_status == EpistemicStatus::HumanVerified)
-            .take(5)
-            .collect();
-        let candidates: Vec<UGateCandidateMatch> = top_hv.iter().map(|(n, raw_cos)| UGateCandidateMatch {
-            uid: n.uid.clone(), rowid_id: n.rowid_id, title: n.title.clone(), body: n.body.clone(),
-            sensitivity: n.sensitivity, s_hat_cos: calibrate_embedder_similarity(*raw_cos, floor),
-        }).collect();
-        let decision = route_ugate_v2(&cleaned, &head_score, &head, &candidates);
-        let (mut staged_node_uid, mut hitl_mutation_id, mut shadow_outcome) = (None, None, None);
-        match &decision {
-            UGateV2Decision::DropNoise { .. } | UGateV2Decision::DropDuplicate { .. } => {}
-            UGateV2Decision::EscalateConflict { related_uid, s_hat, unit_conflict, rule_score } => {
-                let dedup_short = &dedup_hex[..12];
-                let (cand_uid, mut_id) = (format!("PROV-CONF-{}", dedup_short.to_ascii_uppercase()), format!("HITL-CONF-{dedup_short}"));
-                let related_top3: Vec<RelatedRuleCandidate> = top_hv.iter().take(schema_v5::MAX_RELATED_RULE_CANDIDATES)
-                    .map(|(n, cos)| RelatedRuleCandidate { uid: n.uid.clone(), title: n.title.clone(), cosine: *cos }).collect();
-                let related_json = (!related_top3.is_empty()).then(|| serde_json::to_string(&related_top3).ok()).flatten();
-                let mut conn = self.cortex_pool.acquire()?;
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if let Some(existing) = db::get_node_by_namespace_and_uid(&tx, namespace, &cand_uid)? {
-                    tx.commit()?;
-                    staged_node_uid = Some(existing.uid);
-                } else {
-                    let rec = db::insert_node(&tx, &NewNode {
-                        uid: cand_uid, namespace: namespace.to_string(), node_type: NodeType::Rule,
-                        title: truncate_utf8_word_boundary(&cleaned, 96), body: cleaned.clone(),
-                        reversibility: Reversibility::TwoWayDoor, epistemic_status: EpistemicStatus::Provisional,
-                        stage_status: StageStatus::Active, sensitivity: Some(Sensitivity::LocalOnly),
-                        model_id: Some(self.embedder.model_id().to_string()), valid_from: now_iso.to_string(),
-                        origin_trace_id: origin_trace_id.map(ToOwned::to_owned), review_horizon_days: Some(180),
-                        created_at: now_iso.to_string(),
-                    })?;
-                    let reason = format!("U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3})");
-                    db::request_hitl_mutation_for_namespace_v5(
-                        &tx, &mut_id, namespace, &rec.uid, rec.rev_seq, HitlAction::PromoteTeachRule,
-                        "ugate_v2_escalate_conflict", &reason, now_iso, Some(related_uid), related_json.as_deref(),
-                    )?;
-                    tx.commit()?;
-                    self.rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), Vec::new(), now_iso)?;
-                    staged_node_uid = Some(rec.uid);
-                    hitl_mutation_id = Some(mut_id);
-                }
-            }
-            UGateV2Decision::ShadowStage { rule_score } => {
-                let is_subagent = origin_trace_id.map(str::trim).filter(|s| !s.is_empty()).is_some();
-                let conn = self.cortex_pool.acquire()?;
-                let out = db::upsert_or_corroborate_shadow_candidate(&conn, &ShadowUpsertInput {
-                    namespace, dedup_hash: &dedup_hex, text: &cleaned, decision_score: f64::from(*rule_score),
-                    embedding_f32: &qvec, session_id: eff_sess, is_subagent, origin_trace_id,
-                    model_id: self.embedder.model_id(), now_iso,
-                })?;
-                if let ShadowUpsertOutcome::PromotedToHitl { ref node_uid, ref mutation_id, .. } = out {
-                    staged_node_uid = Some(node_uid.clone());
-                    hitl_mutation_id = Some(mutation_id.clone());
-                }
-                shadow_outcome = Some(out);
-            }
-        }
-        Ok(UGateIngestOutcome { sentence: cleaned, decision, staged_node_uid, hitl_mutation_id, shadow_outcome })
-    }
-
-    /// Split a raw transcript/text block into Unicode sentences and route each through `ingest_ugate_sentence`.
-    pub fn ingest_ugate_text_block(
-        &self,
-        namespace: &str,
-        raw_block: &str,
-        session_id: &str,
-        origin: IngestOrigin,
-        origin_trace_id: Option<&str>,
-        now_iso: &str,
-    ) -> rusqlite::Result<Vec<UGateIngestOutcome>> {
-        split_sentences_for_ingest(raw_block).into_iter().map(|s| {
-            self.ingest_ugate_sentence(namespace, &s, session_id, origin, origin_trace_id, now_iso)
-        }).collect()
-    }
 
     fn sibling_events_db_path(&self) -> Option<PathBuf> {
         let conn = self.cortex_pool.acquire().ok()?;
@@ -1031,11 +895,32 @@ impl CortexEngine {
         self.teach_rule_with_options(req, &TeachRuleOptions::default())
     }
 
-    /// `cortex_teach_rule` with optional Schema v5 `supersedes_uid` and `polarity_hint`.
+    /// `cortex_teach_rule` with optional Schema v5 `supersedes_uid` and `polarity_hint`,
+    /// inheriting the loaded constitution's `review_horizon_days` (`DF-314-30`).
     pub fn teach_rule_with_options(
         &self, req: &TeachRuleRequest<'_>, opts: &TeachRuleOptions<'_>,
     ) -> Result<TeachRuleResult, TeachRuleError> {
-        execute_teach_rule_with_options(&self.cortex_pool, &self.rcu, Some(self.embedder.as_ref()), req, opts)
+        let c = self.constitution.load_full();
+        let ctx = TeachRuleContext {
+            egress_mode: "strictly_local",
+            review_horizon_days: Some(c.effective_review_horizon_days()),
+        };
+        execute_teach_rule_with_context(&self.cortex_pool, &self.rcu, Some(self.embedder.as_ref()), req, opts, &ctx)
+    }
+
+    /// `cortex_teach_rule` with explicit egress and review-horizon context (`DF-314-30`).
+    pub fn teach_rule_with_context(
+        &self, req: &TeachRuleRequest<'_>, opts: &TeachRuleOptions<'_>, ctx: &TeachRuleContext<'_>,
+    ) -> Result<TeachRuleResult, TeachRuleError> {
+        let effective_horizon = ctx
+            .review_horizon_days
+            .filter(|&d| d > 0)
+            .unwrap_or_else(|| self.constitution.load_full().effective_review_horizon_days());
+        let effective_ctx = TeachRuleContext {
+            egress_mode: ctx.egress_mode,
+            review_horizon_days: Some(effective_horizon),
+        };
+        execute_teach_rule_with_context(&self.cortex_pool, &self.rcu, Some(self.embedder.as_ref()), req, opts, &effective_ctx)
     }
 
     /// `cortex approve`: promotes a staged `PROMOTE_TEACH_RULE` node to `HUMAN_VERIFIED` (+ atomic `SUPERSEDES`).
@@ -1077,13 +962,22 @@ impl CortexEngine {
         execute_human_decide(&self.cortex_pool, &self.rcu, self.embedder.as_ref(), req)
     }
 
-    /// `cortex_socratic_explain` (`AC-03.3`): ZPD analogy bridging `mastery`, `active_growth`, and `code_db`.
+    /// `cortex_socratic_explain` (`AC-03.3`, `DF-314-25`): grounded ZPD analogy bridging `mastery`,
+    /// `active_growth`, workspace ADRs, neural axioms, and `code_db`.
     pub fn socratic_explain(
         &self,
         req: &SocraticExplainRequest<'_>,
     ) -> rusqlite::Result<SocraticExplainResponse> {
         let c = self.constitution.load_full();
-        execute_socratic_explain(self.code_pool.as_ref(), &c, req)
+        execute_socratic_explain_grounded(
+            Some(&self.cortex_pool),
+            self.code_pool.as_ref(),
+            Some(&self.rcu),
+            Some(self.embedder.as_ref()),
+            Some(&self.cache),
+            &c,
+            req,
+        )
     }
 
     /// `cortex_steelman_challenge` enriched with up to `<= 2` routed `.cortex-pack` cartridges (`AC-04.1`, `ADR-0003`).

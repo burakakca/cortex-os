@@ -20,16 +20,24 @@ use crate::db::{
     request_hitl_mutation_for_namespace_v5,
 };
 use crate::rcu::{IndexedNode, RcuIndex};
-use crate::retrieval::generate_csprng_nonce_hex;
+use crate::retrieval::{generate_csprng_nonce_hex, normalize_retrieval_egress};
 use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
     StageStatus,
 };
 use crate::schema_v5::MAX_RELATED_RULE_CANDIDATES;
 use crate::tensor::Embedder;
-use crate::yaml_lite::yaml_quote_string;
 use serde::{Deserialize, Serialize};
 use std::io;
+
+/// Calibrated minimum cosine floor for `cortex_teach_rule` similarity checks under neural
+/// `multilingual-e5-small` embeddings (`DF-314-30`).
+pub const NEURAL_TEACH_RELATED_COSINE_FLOOR: f32 = 0.84;
+/// Calibrated minimum cosine floor for `cortex_teach_rule` similarity checks under
+/// `DeterministicEmbedder` fallback (`DF-314-30`).
+pub const DETERMINISTIC_TEACH_RELATED_COSINE_FLOOR: f32 = 0.24;
+/// Default `review_horizon_days` when the workspace constitution does not specify a positive horizon.
+pub const DEFAULT_TEACH_REVIEW_HORIZON_DAYS: i64 = 180;
 
 #[derive(Debug)]
 pub enum TeachRuleError {
@@ -103,6 +111,23 @@ pub struct TeachRuleOptions<'a> {
     pub polarity_hint: Option<&'a str>,
 }
 
+/// Extended execution context for [`execute_teach_rule_with_context`] (`DF-314-30`), preserving
+/// source compatibility with existing [`TeachRuleOptions`] struct literals.
+#[derive(Debug, Clone, Copy)]
+pub struct TeachRuleContext<'a> {
+    pub egress_mode: &'a str,
+    pub review_horizon_days: Option<i64>,
+}
+
+impl Default for TeachRuleContext<'_> {
+    fn default() -> Self {
+        Self {
+            egress_mode: "strictly_local",
+            review_horizon_days: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TeachRuleResult {
     pub node: NodeRecord,
@@ -111,10 +136,16 @@ pub struct TeachRuleResult {
     /// disabled and `pending_hitl_mutations` is the sole HITL SSOT.
     pub outbox_id: String,
     pub draft_rule_rel_path: String,
+    /// Deprecated (`DF-314-30`): no longer computed on the hot path (always empty; zero allocation).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft_rule_yaml: String,
     pub supersedes_uid: Option<String>,
     pub polarity_hint: Option<String>,
     pub related_candidates: Vec<RelatedRuleCandidate>,
+    /// Overlapping active `CONSTITUTIONAL` axioms surfaced separately from supersede-eligible
+    /// `related_candidates` (`DF-314-30`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapping_axioms: Vec<RelatedRuleCandidate>,
 }
 
 /// Alias preserving naming alignment with `ADR-0009` / Phase 2 design docs.
@@ -158,34 +189,10 @@ fn slugify_rule_id(s: &str) -> String {
     }
 }
 
-fn render_draft_rule_yaml(
-    uid: &str,
-    title: &str,
-    body: &str,
-    reversibility: Reversibility,
-    supersedes_uid: Option<&str>,
-    polarity_hint: Option<&str>,
-) -> String {
-    let mut out = format!(
-        "# Candidate rule staged by cortex_teach_rule (PROVISIONAL — awaiting `cortex approve`)\n\
-         id: {id}\n\
-         status: \"PROVISIONAL\"\n\
-         reversibility: {rev}\n\
-         sensitivity: \"local_only\"\n\
-         message: {msg}\n\
-         rationale: {rat}\n",
-        id = yaml_quote_string(uid),
-        rev = yaml_quote_string(reversibility.as_str()),
-        msg = yaml_quote_string(title),
-        rat = yaml_quote_string(body),
-    );
-    if let Some(sup) = supersedes_uid {
-        out.push_str(&format!("supersedes_uid: {}\n", yaml_quote_string(sup)));
-    }
-    if let Some(pol) = polarity_hint {
-        out.push_str(&format!("polarity_hint: {}\n", yaml_quote_string(pol)));
-    }
-    out
+struct RelatedRuleScan {
+    persisted_local_candidates: Vec<RelatedRuleCandidate>,
+    returned_candidates: Vec<RelatedRuleCandidate>,
+    overlapping_axioms: Vec<RelatedRuleCandidate>,
 }
 
 fn scan_related_verified_rules(
@@ -195,7 +202,8 @@ fn scan_related_verified_rules(
     exclude_uid: &str,
     title: &str,
     body: &str,
-) -> Result<Vec<RelatedRuleCandidate>, TeachRuleError> {
+    egress_mode: &str,
+) -> Result<RelatedRuleScan, TeachRuleError> {
     let query_text = if title.trim().is_empty() {
         body.trim().to_string()
     } else if body.trim().is_empty() {
@@ -206,43 +214,77 @@ fn scan_related_verified_rules(
     let qvec = embedder
         .try_embed_query(&query_text)
         .map_err(|e| TeachRuleError::Io(io::Error::other(format!("embedder query failed: {e}"))))?;
+    let cosine_floor = if embedder.is_neural_e5() {
+        NEURAL_TEACH_RELATED_COSINE_FLOOR
+    } else {
+        DETERMINISTIC_TEACH_RELATED_COSINE_FLOOR
+    };
+    let effective_egress = normalize_retrieval_egress(egress_mode);
     let snap = rcu.load_snapshot();
-    // Fetch extra slots to filter out `CONSTITUTIONAL` axioms and self-UID cleanly.
-    let raw_hits = snap.search_cosine_top_k(&qvec, namespace, "strictly_local", 16);
-    let mut out = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
+    // Fetch extra slots so local_only rules & constitutional axioms never crowd out shareable
+    // candidates under cloud_llm egress (`DF-314-30`).
+    let raw_hits = snap.search_cosine_top_k(&qvec, namespace, "strictly_local", 32);
+    let mut persisted_local_candidates = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
+    let mut returned_candidates = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
+    let mut overlapping_axioms = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
+
     for (node, cosine) in raw_hits {
-        if node.namespace == namespace
-            && node.uid != exclude_uid
-            && node.stage_status == StageStatus::Active
-            && node.epistemic_status == EpistemicStatus::HumanVerified
+        if cosine < cosine_floor {
+            continue;
+        }
+        if node.namespace != namespace
+            || node.uid == exclude_uid
+            || node.stage_status != StageStatus::Active
         {
-            out.push(RelatedRuleCandidate {
-                uid: node.uid,
-                title: node.title,
-                cosine,
-            });
-            if out.len() >= MAX_RELATED_RULE_CANDIDATES {
-                break;
+            continue;
+        }
+        let egress_visible = node.sensitivity.is_allowed_for_egress(effective_egress);
+        match node.epistemic_status {
+            EpistemicStatus::HumanVerified => {
+                if persisted_local_candidates.len() < MAX_RELATED_RULE_CANDIDATES {
+                    persisted_local_candidates.push(RelatedRuleCandidate {
+                        uid: node.uid.clone(),
+                        title: node.title.clone(),
+                        cosine,
+                    });
+                }
+                if egress_visible && returned_candidates.len() < MAX_RELATED_RULE_CANDIDATES {
+                    returned_candidates.push(RelatedRuleCandidate {
+                        uid: node.uid,
+                        title: node.title,
+                        cosine,
+                    });
+                }
             }
+            EpistemicStatus::Constitutional => {
+                if egress_visible && overlapping_axioms.len() < MAX_RELATED_RULE_CANDIDATES {
+                    overlapping_axioms.push(RelatedRuleCandidate {
+                        uid: node.uid,
+                        title: node.title,
+                        cosine,
+                    });
+                }
+            }
+            EpistemicStatus::Provisional => {}
         }
     }
-    Ok(out)
+    Ok(RelatedRuleScan {
+        persisted_local_candidates,
+        returned_candidates,
+        overlapping_axioms,
+    })
 }
 
 /// Stage a taught rule from MCP (`cortex_teach_rule`) with optional `supersedes_uid`,
-/// `polarity_hint`, and top-3 `RcuIndex` verified rule similarity feedback (`ADR-0009` §4).
-///
-/// - Rejects any subagent session carrying `origin_trace_id.is_some()` with `PermissionDenied`.
-/// - Validates `supersedes_uid` fail-closed (same-namespace, `ACTIVE`, `HUMAN_VERIFIED`,
-///   non-`CONSTITUTIONAL`, non-self) and `polarity_hint` (`affirmative|negative|revocation`).
-/// - Atomically writes `nodes (PROVISIONAL, local_only)` + `pending_hitl_mutations` (with
-///   `supersedes_uid` & `related_candidates_json`) with ZERO `outbox_queue` writes.
-pub fn execute_teach_rule_with_options(
+/// `polarity_hint`, calibrated similarity scanning, egress-aware pre-filtering, overlapping
+/// `CONSTITUTIONAL` axiom reporting, and inherited workspace `review_horizon_days` (`DF-314-30`).
+pub fn execute_teach_rule_with_context(
     cortex_pool: &SqlitePool,
     rcu: &RcuIndex,
     embedder_opt: Option<&dyn Embedder>,
     req: &TeachRuleRequest<'_>,
     opts: &TeachRuleOptions<'_>,
+    ctx: &TeachRuleContext<'_>,
 ) -> Result<TeachRuleResult, TeachRuleError> {
     if req.origin_trace_id.is_some() {
         return Err(TeachRuleError::PermissionDenied(
@@ -275,15 +317,21 @@ pub fn execute_teach_rule_with_options(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let related_candidates = match embedder_opt {
-        Some(emb) => scan_related_verified_rules(rcu, emb, ns, &uid, req.title, req.body)?,
-        None => Vec::new(),
+    let scan = match embedder_opt {
+        Some(emb) => {
+            scan_related_verified_rules(rcu, emb, ns, &uid, req.title, req.body, ctx.egress_mode)?
+        }
+        None => RelatedRuleScan {
+            persisted_local_candidates: Vec::new(),
+            returned_candidates: Vec::new(),
+            overlapping_axioms: Vec::new(),
+        },
     };
-    let related_candidates_json = if related_candidates.is_empty() {
+    let related_candidates_json = if scan.persisted_local_candidates.is_empty() {
         None
     } else {
         Some(
-            serde_json::to_string(&related_candidates)
+            serde_json::to_string(&scan.persisted_local_candidates)
                 .map_err(|e| TeachRuleError::Io(io::Error::other(e.to_string())))?,
         )
     };
@@ -303,6 +351,10 @@ pub fn execute_teach_rule_with_options(
         });
     }
 
+    let review_horizon = ctx
+        .review_horizon_days
+        .filter(|&d| d > 0)
+        .unwrap_or(DEFAULT_TEACH_REVIEW_HORIZON_DAYS);
     let new_node = NewNode {
         uid: uid.clone(),
         namespace: ns.to_string(),
@@ -316,7 +368,7 @@ pub fn execute_teach_rule_with_options(
         model_id: Some(rcu.load_snapshot().model_id.clone()),
         valid_from: req.now_iso.to_string(),
         origin_trace_id: None,
-        review_horizon_days: Some(180),
+        review_horizon_days: Some(review_horizon),
         created_at: req.now_iso.to_string(),
     };
 
@@ -326,7 +378,9 @@ pub fn execute_teach_rule_with_options(
         Some(pol) => format!(
             "MCP cortex_teach_rule (polarity={pol}) awaiting local human approval (`cortex approve`)"
         ),
-        None => "MCP cortex_teach_rule awaiting local human approval (`cortex approve`)".to_string(),
+        None => {
+            "MCP cortex_teach_rule awaiting local human approval (`cortex approve`)".to_string()
+        }
     };
     request_hitl_mutation_for_namespace_v5(
         &tx,
@@ -353,25 +407,43 @@ pub fn execute_teach_rule_with_options(
 
     let slug = slugify_rule_id(&uid);
     let draft_rule_rel_path = format!(".cortex/rules/{slug}.yml");
-    let draft_rule_yaml = render_draft_rule_yaml(
-        &uid,
-        req.title,
-        req.body,
-        req.reversibility,
-        supersedes_uid_clean.as_deref(),
-        polarity_hint,
-    );
 
     Ok(TeachRuleResult {
         node: inserted,
         mutation_id,
         outbox_id: String::new(),
         draft_rule_rel_path,
-        draft_rule_yaml,
+        draft_rule_yaml: String::new(),
         supersedes_uid: supersedes_uid_clean,
         polarity_hint: polarity_hint.map(ToOwned::to_owned),
-        related_candidates,
+        related_candidates: scan.returned_candidates,
+        overlapping_axioms: scan.overlapping_axioms,
     })
+}
+
+/// Stage a taught rule from MCP (`cortex_teach_rule`) with optional `supersedes_uid`,
+/// `polarity_hint`, and top-3 `RcuIndex` verified rule similarity feedback (`ADR-0009` §4).
+///
+/// - Rejects any subagent session carrying `origin_trace_id.is_some()` with `PermissionDenied`.
+/// - Validates `supersedes_uid` fail-closed (same-namespace, `ACTIVE`, `HUMAN_VERIFIED`,
+///   non-`CONSTITUTIONAL`, non-self) and `polarity_hint` (`affirmative|negative|revocation`).
+/// - Atomically writes `nodes (PROVISIONAL, local_only)` + `pending_hitl_mutations` (with
+///   `supersedes_uid` & `related_candidates_json`) with ZERO `outbox_queue` writes.
+pub fn execute_teach_rule_with_options(
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder_opt: Option<&dyn Embedder>,
+    req: &TeachRuleRequest<'_>,
+    opts: &TeachRuleOptions<'_>,
+) -> Result<TeachRuleResult, TeachRuleError> {
+    execute_teach_rule_with_context(
+        cortex_pool,
+        rcu,
+        embedder_opt,
+        req,
+        opts,
+        &TeachRuleContext::default(),
+    )
 }
 
 /// Backwards-compatible `execute_teach_rule` entrypoint delegating to
@@ -432,8 +504,8 @@ pub fn execute_approve_teach_rule(
     reason: &str,
 ) -> rusqlite::Result<NodeRecord> {
     let conn = cortex_pool.acquire()?;
-    let row = get_hitl_mutation_row(&conn, mutation_id)?
-        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let row =
+        get_hitl_mutation_row(&conn, mutation_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     drop(conn);
     let outcome = execute_approve_teach_rule_with_options(
         cortex_pool,
@@ -448,4 +520,207 @@ pub fn execute_approve_teach_rule(
         reason,
     )?;
     Ok(outcome.promoted_node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{get_hitl_mutation_row, insert_node_attested};
+    use crate::tensor::{DeterministicEmbedder, active_quant_profile_id};
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_node(
+        pool: &SqlitePool,
+        rcu: &RcuIndex,
+        emb: &dyn Embedder,
+        ns: &str,
+        uid: &str,
+        ep: EpistemicStatus,
+        sens: Sensitivity,
+        title: &str,
+        body: &str,
+    ) {
+        let att = if ep == EpistemicStatus::Constitutional {
+            ApprovalAttestation::ConstitutionGenesis {
+                constitution_blake3: "teach-test-blake3".to_string(),
+            }
+        } else {
+            ApprovalAttestation::TestSynthetic {
+                reviewer_id: "teach-test".to_string(),
+            }
+        };
+        let conn = pool.acquire().expect("conn");
+        let rec = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: uid.to_string(),
+                namespace: ns.to_string(),
+                node_type: if ep == EpistemicStatus::Constitutional {
+                    NodeType::Axiom
+                } else {
+                    NodeType::Rule
+                },
+                title: title.to_string(),
+                body: body.to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: ep,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(sens),
+                model_id: Some(emb.model_id().to_string()),
+                valid_from: "2026-12-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed node");
+        let vec = emb.embed_passage(&rec.title, &rec.body);
+        rcu.upsert_node(
+            None,
+            IndexedNode::from_record(&rec),
+            vec,
+            "2026-12-01T00:00:00Z",
+        )
+        .expect("upsert");
+    }
+
+    #[test]
+    fn df314_30_cosine_floor_overlapping_axioms_horizon_dead_yaml_and_cloud_egress_prefilter() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(active_quant_profile_id());
+        let ns = "ws:df314-30";
+
+        seed_node(
+            &pool,
+            &rcu,
+            &emb,
+            ns,
+            "RULE-SQL-LOCAL",
+            EpistemicStatus::HumanVerified,
+            Sensitivity::LocalOnly,
+            "Local parameterized SQL query billing secret",
+            "Always bind SQL parameters in internal billing queries.",
+        );
+        seed_node(
+            &pool,
+            &rcu,
+            &emb,
+            ns,
+            "RULE-SQL-PUB",
+            EpistemicStatus::HumanVerified,
+            Sensitivity::Shareable,
+            "Shareable parameterized SQL query discipline",
+            "Always bind SQL parameters in all public service queries.",
+        );
+        seed_node(
+            &pool,
+            &rcu,
+            &emb,
+            ns,
+            "AX-001",
+            EpistemicStatus::Constitutional,
+            Sensitivity::Public,
+            "Constitutional Axiom AX-001",
+            "Raw SQL string concatenation is forbidden; always bind SQL parameters.",
+        );
+
+        // 1. Unrelated rule returns 0 noisy related_candidates and 0 overlapping_axioms, inherits
+        //    custom 90-day horizon, and skips dead draft_rule_yaml computation.
+        let unrelated = execute_teach_rule_with_context(
+            &pool,
+            &rcu,
+            Some(&emb),
+            &TeachRuleRequest {
+                uid_opt: Some("RULE-CSS-GRID"),
+                title: "Responsive typography rhythm",
+                body: "Prefer fluid viewport clamp typography scales on marketing pages.",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: ns,
+                actor: "mcp",
+                origin_trace_id: None,
+                now_iso: "2026-12-02T10:00:00Z",
+            },
+            &TeachRuleOptions::default(),
+            &TeachRuleContext {
+                egress_mode: "cloud_llm",
+                review_horizon_days: Some(90),
+            },
+        )
+        .expect("stage unrelated");
+        assert!(
+            unrelated.related_candidates.is_empty(),
+            "unrelated rule must return 0 noisy related_candidates: {:?}",
+            unrelated.related_candidates
+        );
+        assert!(unrelated.overlapping_axioms.is_empty());
+        assert_eq!(unrelated.node.review_horizon_days, 90);
+        assert!(unrelated.draft_rule_yaml.is_empty());
+        assert!(unrelated.draft_rule_rel_path.starts_with(".cortex/rules/"));
+
+        // 2. Cloud egress pre-filters local_only rules from returned related_candidates, surfaces
+        //    AX-001 separately in overlapping_axioms (never in related_candidates), and preserves
+        //    full local matches in pending_hitl_mutations.related_candidates_json for /dev/tty review!
+        let cloud_sql = execute_teach_rule_with_context(
+            &pool,
+            &rcu,
+            Some(&emb),
+            &TeachRuleRequest {
+                uid_opt: Some("RULE-SQL-NEW"),
+                title: "Bind SQL parameters everywhere",
+                body: "Always bind SQL parameters in billing and service queries; never concatenate raw SQL.",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: ns,
+                actor: "mcp",
+                origin_trace_id: None,
+                now_iso: "2026-12-02T10:01:00Z",
+            },
+            &TeachRuleOptions::default(),
+            &TeachRuleContext {
+                egress_mode: "cloud_llm",
+                review_horizon_days: Some(90),
+            },
+        )
+        .expect("stage cloud sql");
+        assert!(
+            cloud_sql
+                .related_candidates
+                .iter()
+                .any(|c| c.uid == "RULE-SQL-PUB"),
+            "shareable rule must appear under cloud_llm: {:?}",
+            cloud_sql.related_candidates
+        );
+        assert!(
+            cloud_sql
+                .related_candidates
+                .iter()
+                .all(|c| c.uid != "RULE-SQL-LOCAL" && !c.uid.starts_with("AX-")),
+            "cloud_llm related_candidates must exclude local_only and AX-*: {:?}",
+            cloud_sql.related_candidates
+        );
+        assert!(
+            cloud_sql
+                .overlapping_axioms
+                .iter()
+                .any(|a| a.uid == "AX-001"),
+            "overlapping constitutional axiom must surface in overlapping_axioms: {:?}",
+            cloud_sql.overlapping_axioms
+        );
+
+        let conn = pool.acquire().expect("conn");
+        let row = get_hitl_mutation_row(&conn, &cloud_sql.mutation_id)
+            .expect("get hitl")
+            .expect("hitl row");
+        let persisted: Vec<RelatedRuleCandidate> = serde_json::from_str(
+            row.related_candidates_json
+                .as_deref()
+                .expect("persisted json"),
+        )
+        .expect("parse persisted");
+        assert!(
+            persisted.iter().any(|c| c.uid == "RULE-SQL-LOCAL"),
+            "pending_hitl_mutations must preserve local_only matches for /dev/tty human review: {persisted:?}"
+        );
+    }
 }

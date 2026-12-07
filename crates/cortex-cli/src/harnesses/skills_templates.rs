@@ -208,9 +208,9 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "  ```\n",
     "- Note: `--pin-bin` is workstation-scoped (persisted in `$CORTEX_HOME/upgrades/<ws>/local_prefs.json`); shared team repos should prefer `--no-pin-bin` so harness configs stay `PATH`-resolved (`\"cortex\"`).\n\n",
     "## 2. Offline `cortex serve` UDS Socket, `BUILD_HASH_MISMATCH` (`EXIT 76`), Service & `CORTEX_EMBEDDER`\n",
-    "- When `[CORTEX-OS: daemon offline — stateless Git snapshot active]` appears, hooks are serving read-only `_genesis/constitution.yaml` and stamped `docs/adr/*.md` without SQLite.\n",
+    "- When `[CORTEX-OS: daemon offline — stateless Git snapshot active]` appears, hooks serve read-only keyword-matched `_genesis/constitution.yaml` axioms and **SSHSIG-signed** `docs/adr/*.md` (requiring `_genesis/maintainers.toml` with valid maintainer signatures; solo repos with unsigned ADRs require `cortex serve` for ADR recall) without SQLite.\n",
     "- Ask the user to start the local daemon (`cortex serve`), install the persistent OS background service (`cortex service install` for macOS `launchd` or Linux `systemd --user`; check with `cortex service status`), or inspect health via `cortex status` and `cortex doctor`.\n",
-    "- **`EXIT 76` (`BUILD_HASH_MISMATCH`):** After upgrading or rebuilding `cortex`, the running daemon and any long-lived IDE MCP bridge (`cortex mcp-stdio`) may hold stale binary digests. Run `cortex service restart` AND reload the IDE/editor MCP server so client and daemon digests match; isolate development builds with `--cortex-home <DIR>` and `--socket <PATH>`.\n",
+    "- **`EXIT 76` (`BUILD_HASH_MISMATCH`):** After upgrading or rebuilding `cortex`, the running daemon and any long-lived IDE MCP bridge (`cortex mcp-stdio`) may hold stale binary digests (structured MCP errors indicate whether `stale_side` is `daemon` or `mcp_client`). Run `cortex service restart` AND reload the IDE/editor MCP server so client and daemon digests match; isolate development builds with `--cortex-home <DIR>` and `--socket <PATH>`.\n",
     "- Set `CORTEX_EMBEDDER=auto|neural|deterministic` (`--embedder` overrides env on `cortex eval`) to control the local embedding backend; `cortex status` and `cortex doctor` (`DOC-05`) report `embedder_mode`, `effective_model_id`, and `passive U-Gate disabled (non-neural)` whenever a non-neural embedder is active.\n\n",
     "## 3. Template Drift & Non-Destructive Upgrades (`DOC-10`)\n",
     "- When `cortex doctor` (`DOC-10`) reports managed template drift or version skew, ask the user to preview and apply non-destructive updates in their own terminal (use `--restart-service` to stop and restart an installed OS daemon service cleanly, and add `--refresh-service-unit` when switching the installed `cortex` binary path):\n",
@@ -538,6 +538,10 @@ mod tests {
             "--no-oss-contributor",
             "--backup-db",
             "cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template",
+            "SSHSIG-signed",
+            "_genesis/maintainers.toml",
+            "solo repos with unsigned ADRs require `cortex serve`",
+            "stale_side",
         ] {
             assert!(
                 SKILL_CORTEX_DIAGNOSTICS_MD.contains(required),

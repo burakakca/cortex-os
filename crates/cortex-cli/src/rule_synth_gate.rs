@@ -12,17 +12,21 @@
 
 #![forbid(unsafe_code)]
 
+use cortex_core::ast_synthesis::{
+    sanitize_synthesized_rule_slug, stage_synthesized_rule_yaml_nofollow,
+};
+use cortex_core::fs_safe::verify_no_symlink_chain_full;
 use cortex_core::{
-    BlindAdversarialTestSuite, BlindSynthesisGateReport, ProducerRuleDraft,
+    BlindAdversarialTestSuite, BlindSynthesisGateReport, PolicyLockfile, ProducerRuleDraft,
     detect_ast_language_from_path, verify_and_stage_blind_synthesized_rule,
     verify_blind_dual_agent_synthesis,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 pub const MIN_MUST_CATCH_VARIANTS: usize = 3;
 
@@ -93,65 +97,106 @@ pub struct RuleSynthesisReport {
     pub staged_rule_path: Option<String>,
 }
 
-fn sanitize_rule_slug(rule_id: &str) -> Result<String, String> {
-    let trimmed = rule_id.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return Err("rule id must be 1..=128 ASCII characters".to_string());
-    }
-    let mut slug = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            slug.push(ch.to_ascii_lowercase());
-        } else {
-            return Err(format!(
-                "rule id '{trimmed}' contains disallowed character '{ch}'"
-            ));
+impl From<BlindSynthesisGateReport> for RuleSynthesisReport {
+    fn from(core_rep: BlindSynthesisGateReport) -> Self {
+        Self {
+            accepted: core_rep.accepted,
+            rule_id: core_rep.rule_id,
+            distinct_must_catch_count: core_rep.distinct_ast_shapes,
+            must_catch_matched: core_rep.must_catch_matched,
+            must_pass_total: core_rep.must_pass_total,
+            must_pass_false_positives: core_rep.must_pass_false_positives,
+            rejection_reasons: core_rep.rejection_reasons,
+            staged_rule_path: core_rep.staged_rule_path,
         }
     }
-    Ok(slug)
 }
 
-/// Collapse ASCII/Unicode whitespace runs into single spaces so trivial whitespace-only
-/// duplicates cannot inflate `must_catch` variant diversity (`#36`).
-fn normalize_snippet_whitespace(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn check_agent_ids_distinct_ci(gen_raw: &str, tester_raw: &str, reasons: &mut Vec<String>) {
-    let gen_id = gen_raw.trim();
-    let tester_id = tester_raw.trim();
-    if gen_id.is_empty() || tester_id.is_empty() {
-        reasons.push("both generator_agent_id and blind_tester_agent_id must be non-empty".to_string());
-    } else if gen_id.eq_ignore_ascii_case(tester_id) {
-        reasons.push(format!(
-            "dual-agent separation violated: generator '{gen_id}' and blind tester '{tester_id}' match case-insensitively"
+fn check_locked_rule_entry(
+    locked_severities: &BTreeMap<String, String>,
+    m: &serde_yaml::Mapping,
+    violations: &mut Vec<String>,
+) {
+    let Some(id) = m
+        .get(serde_yaml::Value::String("id".to_string()))
+        .and_then(serde_yaml::Value::as_str)
+    else {
+        return;
+    };
+    let Some(req_sev) = locked_severities.get(id) else {
+        return;
+    };
+    let Some(req_rank) = cortex_core::rule_severity_rank(req_sev) else {
+        violations.push(format!(
+            "POLICY_RULE_SEVERITY_INVALID: locked rule `{id}` has invalid severity `{req_sev}`"
         ));
+        return;
+    };
+    if req_rank == 0 {
+        return;
+    }
+    let actual_sev = match m.get(serde_yaml::Value::String("severity".to_string())) {
+        None | Some(serde_yaml::Value::Null) => "hint",
+        Some(serde_yaml::Value::String(s)) => s.as_str(),
+        Some(_) => "<invalid>",
+    };
+    match cortex_core::rule_severity_rank(actual_sev) {
+        Some(actual_rank) if actual_rank < req_rank => violations.push(format!(
+            "POLICY_RULE_DOWNGRADED: rule `{id}` severity `{actual_sev}` is below locked floor `{req_sev}`"
+        )),
+        None => violations.push(format!(
+            "POLICY_RULE_SEVERITY_INVALID: rule `{id}` has invalid severity `{actual_sev}`"
+        )),
+        Some(_) => {}
     }
 }
 
-/// Validate a dual-agent `ast-grep` rule bundle strictly in-process (`0` subprocess calls),
-/// enforcing case-insensitive distinct agent IDs, whitespace-normalized uniqueness, and
-/// CST structural shape diversity (`compute_ast_structural_shape_fingerprint`).
-pub fn validate_dual_agent_rule_bundle(bundle: &DualAgentRuleBundle) -> RuleSynthesisReport {
-    let mut pre_reasons = Vec::new();
-    check_agent_ids_distinct_ci(
-        &bundle.generator_agent_id,
-        &bundle.blind_tester_agent_id,
-        &mut pre_reasons,
-    );
-    let distinct_ws: BTreeSet<String> = bundle
-        .must_catch
-        .iter()
-        .map(|s| normalize_snippet_whitespace(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if distinct_ws.len() < MIN_MUST_CATCH_VARIANTS {
-        pre_reasons.push(format!(
-            "blind tester must supply >= {MIN_MUST_CATCH_VARIANTS} semantically distinct non-whitespace-duplicate must_catch variants (got {})",
-            distinct_ws.len()
-        ));
+/// Verify that no rule across single-doc, multi-doc (`---`), or `rules: [...]` YAML weakens
+/// a locked `policy.lock.json` `rule_severities` floor (`ADR-0003`, `DF-314-37`).
+/// Fails closed on malformed YAML documents when locked severities exist.
+pub(crate) fn check_draft_yaml_locked_rule_severities(
+    policy_lock_opt: Option<&PolicyLockfile>,
+    rule_yaml: &str,
+) -> Result<(), String> {
+    let Some(lock) = policy_lock_opt else {
+        return Ok(());
+    };
+    let locked_severities = &lock.effective_controls.rule_severities;
+    if locked_severities.is_empty() {
+        return Ok(());
     }
+    let mut violations = Vec::new();
+    for doc in serde_yaml::Deserializer::from_str(rule_yaml) {
+        let val = <serde_yaml::Value as Deserialize>::deserialize(doc).map_err(|e| {
+            format!(
+                "POLICY_TAMPER_DETECTED: invalid draft rule YAML while policy.lock.json locks rule_severities: {e}"
+            )
+        })?;
+        if let Some(map) = val.as_mapping() {
+            if let Some(seq) = map
+                .get(serde_yaml::Value::String("rules".to_string()))
+                .and_then(serde_yaml::Value::as_sequence)
+            {
+                for item in seq {
+                    if let Some(sub) = item.as_mapping() {
+                        check_locked_rule_entry(locked_severities, sub, &mut violations);
+                    }
+                }
+            } else {
+                check_locked_rule_entry(locked_severities, map, &mut violations);
+            }
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("POLICY_TAMPER_DETECTED: {}", violations.join("; ")))
+    }
+}
 
+fn bundle_to_draft_and_suite(
+    bundle: &DualAgentRuleBundle,
+) -> Result<(ProducerRuleDraft, BlindAdversarialTestSuite), RuleSynthesisReport> {
     // `H18`: Blind dual-agent verification (`verify_blind_dual_agent_synthesis`) is mandatory.
     // Fail closed whenever `blind_rule_description` is omitted or blank!
     let Some(desc) = bundle
@@ -160,153 +205,93 @@ pub fn validate_dual_agent_rule_bundle(bundle: &DualAgentRuleBundle) -> RuleSynt
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        pre_reasons.push(
-            "POLICY_TAMPER_DETECTED: `blind_rule_description` is required; cannot bypass mandatory `verify_blind_dual_agent_synthesis` gate".to_string(),
-        );
-        return RuleSynthesisReport {
+        return Err(RuleSynthesisReport {
             accepted: false,
             rule_id: String::new(),
             distinct_must_catch_count: 0,
             must_catch_matched: 0,
             must_pass_total: bundle.must_pass.len(),
             must_pass_false_positives: 0,
-            rejection_reasons: pre_reasons,
+            rejection_reasons: vec![
+                "POLICY_TAMPER_DETECTED: `blind_rule_description` is required; cannot bypass mandatory `verify_blind_dual_agent_synthesis` gate"
+                    .to_string(),
+            ],
             staged_rule_path: None,
-        };
+        });
     };
 
-    let draft = ProducerRuleDraft {
-        producer_agent_id: bundle.generator_agent_id.clone(),
-        rule_yaml: bundle.rule_yaml.clone(),
-        blind_rule_description: desc.to_string(),
-    };
-    let suite = BlindAdversarialTestSuite {
-        blind_tester_agent_id: bundle.blind_tester_agent_id.clone(),
-        observed_description: bundle.observed_description.clone(),
-        must_catch: bundle.must_catch.clone(),
-        must_pass: bundle.must_pass.clone(),
-    };
-    let mut core_rep = verify_blind_dual_agent_synthesis(&draft, &suite, &[]);
-    for r in pre_reasons {
-        if !core_rep.rejection_reasons.contains(&r) {
-            core_rep.rejection_reasons.push(r);
-        }
-        core_rep.accepted = false;
-    }
-    RuleSynthesisReport {
-        accepted: core_rep.accepted,
-        rule_id: core_rep.rule_id,
-        distinct_must_catch_count: core_rep.distinct_ast_shapes,
-        must_catch_matched: core_rep.must_catch_matched,
-        must_pass_total: core_rep.must_pass_total,
-        must_pass_false_positives: core_rep.must_pass_false_positives,
-        rejection_reasons: core_rep.rejection_reasons,
-        staged_rule_path: core_rep.staged_rule_path,
+    Ok((
+        ProducerRuleDraft {
+            producer_agent_id: bundle.generator_agent_id.clone(),
+            rule_yaml: bundle.rule_yaml.clone(),
+            blind_rule_description: desc.to_string(),
+        },
+        BlindAdversarialTestSuite {
+            blind_tester_agent_id: bundle.blind_tester_agent_id.clone(),
+            observed_description: bundle.observed_description.clone(),
+            must_catch: bundle.must_catch.clone(),
+            must_pass: bundle.must_pass.clone(),
+        },
+    ))
+}
+
+/// Validate a dual-agent `ast-grep` rule bundle strictly in-process (`0` subprocess calls),
+/// enforcing case-insensitive distinct agent IDs, pattern blindness, and matched-subtree CST
+/// structural shape diversity (`verify_blind_dual_agent_synthesis`).
+pub fn validate_dual_agent_rule_bundle(bundle: &DualAgentRuleBundle) -> RuleSynthesisReport {
+    match bundle_to_draft_and_suite(bundle) {
+        Ok((draft, suite)) => verify_blind_dual_agent_synthesis(&draft, &suite, &[]).into(),
+        Err(rejected) => rejected,
     }
 }
 
-/// Validate a dual-agent rule bundle and, ONLY if `100%` of `must_catch` (`>= 3` variants)
-/// and `must_pass` succeed (and `CORTEX_ORIGIN_TRACE_ID` is unset), stage `.cortex/rules/<slug>.yml`
-/// inside `workspace_root` via `O_NOFOLLOW`.
+pub(crate) fn validate_and_stage_rule_bundle_with_guard<F>(
+    workspace_root: &Path,
+    bundle: &DualAgentRuleBundle,
+    subagent_guard: F,
+) -> Result<RuleSynthesisReport, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    if let Err(msg) = subagent_guard("validate_and_stage_rule_bundle") {
+        return Err(format!("POLICY_TAMPER_DETECTED: {msg}"));
+    }
+    let clean_files = collect_clean_corpus_files_nofollow(workspace_root)?;
+    let (draft, suite) = match bundle_to_draft_and_suite(bundle) {
+        Ok(pair) => pair,
+        Err(rejected) => return Ok(rejected),
+    };
+    let core_rep =
+        verify_and_stage_blind_synthesized_rule(workspace_root, &draft, &suite, &clean_files)?;
+    Ok(core_rep.into())
+}
+
+/// Validate a dual-agent rule bundle against real workspace clean files and, ONLY if `100%` of
+/// `must_catch` (`>= 3` variants) and `must_pass` + clean workspace files succeed (and
+/// `CORTEX_ORIGIN_TRACE_ID` is unset), stage `.cortex/rules/<slug>.yml` via `O_NOFOLLOW`.
 pub fn validate_and_stage_rule_bundle(
     workspace_root: &Path,
     bundle: &DualAgentRuleBundle,
 ) -> Result<RuleSynthesisReport, String> {
-    if let Err(msg) =
-        crate::ipc::peer_process::ensure_human_non_subagent_process("validate_and_stage_rule_bundle")
-    {
-        return Err(format!("POLICY_TAMPER_DETECTED: {msg}"));
-    }
-    let mut report = validate_dual_agent_rule_bundle(bundle);
-    if !report.accepted {
-        return Ok(report);
-    }
-
-    let slug = sanitize_rule_slug(&report.rule_id)?;
-    let rel_path = format!(".cortex/rules/{slug}.yml");
-    let full_path: PathBuf = workspace_root.join(&rel_path);
-
-    stage_rule_yaml_nofollow(&workspace_root.join(".cortex").join("rules"), &full_path, &bundle.rule_yaml)?;
-    report.staged_rule_path = Some(rel_path);
-    Ok(report)
-}
-
-fn verify_ancestors_nofollow(dir: &Path) -> Result<(), String> {
-    let mut ancestors = Vec::new();
-    let mut cur = Some(dir);
-    while let Some(p) = cur {
-        if matches!(p.to_str(), Some("/" | "/tmp" | "/var" | "/private" | "")) {
-            break;
-        }
-        ancestors.push(p.to_path_buf());
-        cur = p.parent();
-    }
-    ancestors.reverse();
-    for anc in &ancestors {
-        match fs::symlink_metadata(anc) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("POLICY_TAMPER_DETECTED: lstat `{}` failed: {e}", anc.display())),
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: refusing to stage rule under symlink/non-dir `{}`",
-                    anc.display()
-                ));
-            }
-            Ok(_) => {}
-        }
-    }
-    Ok(())
-}
-
-fn stage_rule_yaml_nofollow(rules_dir: &Path, full_path: &Path, rule_yaml: &str) -> Result<(), String> {
-    verify_ancestors_nofollow(rules_dir)?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(rules_dir)
-        .map_err(|e| format!("failed creating {}: {e}", rules_dir.display()))?;
-
-    let rules_meta = fs::symlink_metadata(rules_dir)
-        .map_err(|e| format!("symlink_metadata failed on {}: {e}", rules_dir.display()))?;
-    if !rules_meta.is_dir() || rules_meta.file_type().is_symlink() {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing to stage rule under symlinked `{}`",
-            rules_dir.display()
-        ));
-    }
-    if let Ok(meta) = fs::symlink_metadata(full_path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlink/non-regular target `{}`",
-            full_path.display()
-        ));
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut f = opts.open(full_path).map_err(|e| {
-        format!(
-            "POLICY_TAMPER_DETECTED: failed opening {} with O_NOFOLLOW: {e}",
-            full_path.display()
-        )
-    })?;
-    f.write_all(rule_yaml.as_bytes())
-        .map_err(|e| format!("failed writing {}: {e}", full_path.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("failed syncing {}: {e}", full_path.display()))?;
-    Ok(())
+    validate_and_stage_rule_bundle_with_guard(
+        workspace_root,
+        bundle,
+        crate::ipc::peer_process::ensure_human_non_subagent_process,
+    )
 }
 
 /// Collect regular AST source files under `clean_dir` via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
 /// (capped at `256` files, `512 KiB` each) for `0`-false-positive corpus verification.
-pub fn collect_clean_corpus_files_nofollow(clean_dir: &Path) -> Result<Vec<(String, String)>, String> {
-    let meta = fs::symlink_metadata(clean_dir)
-        .map_err(|e| format!("failed inspecting `--clean-dir` `{}`: {e}", clean_dir.display()))?;
+pub fn collect_clean_corpus_files_nofollow(
+    clean_dir: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    verify_no_symlink_chain_full(clean_dir)?;
+    let meta = fs::symlink_metadata(clean_dir).map_err(|e| {
+        format!(
+            "failed inspecting `--clean-dir` `{}`: {e}",
+            clean_dir.display()
+        )
+    })?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "POLICY_TAMPER_DETECTED: refusing symlinked `--clean-dir` `{}`",
@@ -335,13 +320,17 @@ fn collect_clean_recursive(
     if depth > 8 || out.len() >= 256 {
         return Ok(());
     }
-    let entries =
-        fs::read_dir(cur).map_err(|e| format!("failed reading `{}`: {e}", cur.display()))?;
-    for entry_res in entries {
+    let mut entries = Vec::new();
+    for entry_res in
+        fs::read_dir(cur).map_err(|e| format!("failed reading `{}`: {e}", cur.display()))?
+    {
+        entries.push(entry_res.map_err(|e| format!("dir entry error: {e}"))?);
+    }
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
         if out.len() >= 256 {
             break;
         }
-        let entry = entry_res.map_err(|e| format!("dir entry error: {e}"))?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if matches!(
@@ -391,6 +380,55 @@ fn collect_clean_recursive(
     Ok(())
 }
 
+fn execute_blind_rule_synthesis_gate_with_guard<F>(
+    workspace_root: &Path,
+    out_dir_opt: Option<&Path>,
+    no_stage: bool,
+    draft: &ProducerRuleDraft,
+    suite: &BlindAdversarialTestSuite,
+    clean_repo_files: &[(String, String)],
+    subagent_guard: F,
+) -> Result<BlindSynthesisGateReport, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    if let Err(msg) = subagent_guard("execute_blind_rule_synthesis_gate") {
+        return Err(format!("POLICY_TAMPER_DETECTED: {msg}"));
+    }
+
+    if no_stage {
+        return Ok(verify_blind_dual_agent_synthesis(
+            draft,
+            suite,
+            clean_repo_files,
+        ));
+    }
+
+    if let Some(custom_out_dir) = out_dir_opt {
+        if let Err((_, msg)) = crate::commands::common::validate_safe_cli_output_path(
+            custom_out_dir,
+            Some(workspace_root),
+        ) {
+            return Err(msg);
+        }
+        let mut report = verify_blind_dual_agent_synthesis(draft, suite, clean_repo_files);
+        if !report.accepted {
+            return Ok(report);
+        }
+        let slug = sanitize_synthesized_rule_slug(&report.rule_id)?;
+        let full_path = stage_synthesized_rule_yaml_nofollow(
+            workspace_root,
+            custom_out_dir,
+            &slug,
+            &draft.rule_yaml,
+        )?;
+        report.staged_rule_path = Some(full_path.display().to_string());
+        return Ok(report);
+    }
+
+    verify_and_stage_blind_synthesized_rule(workspace_root, draft, suite, clean_repo_files)
+}
+
 /// Execute the full Sprint 4 Blind Dual-Agent `cortex synthesize-rule` gate (`EXO-V33-03`).
 ///
 /// When `no_stage` is `false` and `report.accepted == true`, stages `<slug>.yml` into `out_dir_opt`
@@ -403,61 +441,15 @@ pub fn execute_blind_rule_synthesis_gate(
     suite: &BlindAdversarialTestSuite,
     clean_repo_files: &[(String, String)],
 ) -> Result<BlindSynthesisGateReport, String> {
-    let mut extra_reasons = Vec::new();
-    check_agent_ids_distinct_ci(
-        &draft.producer_agent_id,
-        &suite.blind_tester_agent_id,
-        &mut extra_reasons,
-    );
-    let distinct_ws: BTreeSet<String> = suite
-        .must_catch
-        .iter()
-        .map(|s| normalize_snippet_whitespace(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if distinct_ws.len() < MIN_MUST_CATCH_VARIANTS {
-        extra_reasons.push(format!(
-            "must_catch must contain >= {MIN_MUST_CATCH_VARIANTS} non-whitespace-duplicate variants (got {})",
-            distinct_ws.len()
-        ));
-    }
-    if !extra_reasons.is_empty() {
-        let mut rep = verify_blind_dual_agent_synthesis(draft, suite, clean_repo_files);
-        for r in extra_reasons {
-            if !rep.rejection_reasons.contains(&r) {
-                rep.rejection_reasons.push(r);
-            }
-        }
-        rep.accepted = false;
-        return Ok(rep);
-    }
-
-    if no_stage {
-        return Ok(verify_blind_dual_agent_synthesis(
-            draft,
-            suite,
-            clean_repo_files,
-        ));
-    }
-
-    if let Some(custom_out_dir) = out_dir_opt {
-        if let Err((_, msg)) =
-            crate::commands::common::validate_safe_cli_output_path(custom_out_dir, Some(workspace_root))
-        {
-            return Err(msg);
-        }
-        let mut report = verify_blind_dual_agent_synthesis(draft, suite, clean_repo_files);
-        if !report.accepted {
-            return Ok(report);
-        }
-        let slug = sanitize_rule_slug(&report.rule_id)?;
-        let full_path = custom_out_dir.join(format!("{slug}.yml"));
-        stage_rule_yaml_nofollow(custom_out_dir, &full_path, &draft.rule_yaml)?;
-        report.staged_rule_path = Some(full_path.display().to_string());
-        return Ok(report);
-    }
-
-    verify_and_stage_blind_synthesized_rule(workspace_root, draft, suite, clean_repo_files)
+    execute_blind_rule_synthesis_gate_with_guard(
+        workspace_root,
+        out_dir_opt,
+        no_stage,
+        draft,
+        suite,
+        clean_repo_files,
+        crate::ipc::peer_process::ensure_human_non_subagent_process,
+    )
 }
 
 #[cfg(test)]
@@ -499,7 +491,7 @@ message: Raw SQL execution is forbidden; use bound parameters.
             must_catch: vec![
                 "fn a() { raw_sql_exec(q); }".to_string(),
                 "fn b() { let _ = raw_sql_exec(\"SELECT 1\"); }".to_string(),
-                "fn c(x: &str) { if true { raw_sql_exec(x); } }".to_string(),
+                "fn c(x: &str) { if true { raw_sql_exec(&x); } }".to_string(),
             ],
             must_pass: vec!["fn safe() { prepared_query(q); }".to_string()],
         };
@@ -518,7 +510,7 @@ message: Raw SQL execution is forbidden; use bound parameters.
             must_catch: vec![
                 "fn a() { raw_sql_exec(q); }".to_string(),
                 "fn b() { let _ = raw_sql_exec(\"SELECT 1\"); }".to_string(),
-                "fn c(x: &str) { if true { raw_sql_exec(x); } }".to_string(),
+                "fn c(x: &str) { if true { raw_sql_exec(&x); } }".to_string(),
             ],
             must_pass: vec![
                 "fn safe() { prepared_query(q); }".to_string(),
@@ -548,7 +540,10 @@ message: Raw SQL execution is forbidden; use bound parameters.
         let mut no_desc = valid.clone();
         no_desc.blind_rule_description = None;
         let rep_none = validate_dual_agent_rule_bundle(&no_desc);
-        assert!(!rep_none.accepted, "None blind_rule_description must fail closed");
+        assert!(
+            !rep_none.accepted,
+            "None blind_rule_description must fail closed"
+        );
         assert!(
             rep_none
                 .rejection_reasons
@@ -561,5 +556,169 @@ message: Raw SQL execution is forbidden; use bound parameters.
         let mut blank_desc = valid;
         blank_desc.blind_rule_description = Some("   \n\t  ".to_string());
         assert!(!validate_dual_agent_rule_bundle(&blank_desc).accepted);
+    }
+
+    #[test]
+    fn df314_37_stage_checks_real_workspace_clean_files_subagent_guard_and_multidoc_severities() {
+        use cortex_core::{PolicyControls, compute_policy_lock};
+
+        let base = std::env::temp_dir().join(format!("cx-df37-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+
+        let yaml = r#"id: ban-raw-sql-exec
+language: Rust
+severity: error
+rule:
+  pattern: raw_sql_exec($QUERY)
+message: Raw SQL execution is forbidden; use bound parameters.
+"#;
+        let bundle = DualAgentRuleBundle {
+            generator_agent_id: "rule-gen-alpha".to_string(),
+            blind_tester_agent_id: "blind-adv-beta".to_string(),
+            rule_yaml: yaml.to_string(),
+            blind_rule_description: Some(
+                "Forbid direct calls to raw_sql_exec in Rust database handlers; require parameterized queries."
+                    .to_string(),
+            ),
+            observed_description: None,
+            must_catch: vec![
+                "fn a(q: &str) { raw_sql_exec(q); }".to_string(),
+                "fn b() { let _ = raw_sql_exec(\"SELECT 1\"); }".to_string(),
+                "fn c(x: String) { if true { raw_sql_exec(&x); } }".to_string(),
+            ],
+            must_pass: vec!["fn safe(q: &str) { prepared_query(q); }".to_string()],
+        };
+
+        // 1. Real workspace file matching the draft rule causes `validate_and_stage_rule_bundle` to REJECT!
+        fs::write(
+            ws.join("src/existing.rs"),
+            "pub fn bad(q: &str) { raw_sql_exec(q); }\n",
+        )
+        .unwrap();
+        let rep_fp = validate_and_stage_rule_bundle_with_guard(&ws, &bundle, |_| Ok(()))
+            .expect("validate with workspace clean files");
+        assert!(!rep_fp.accepted, "workspace FP must reject staging");
+        assert!(
+            rep_fp
+                .rejection_reasons
+                .iter()
+                .any(|r| r.contains("src/existing.rs")),
+            "{:?}",
+            rep_fp.rejection_reasons
+        );
+        assert!(!ws.join(".cortex/rules/ban-raw-sql-exec.yml").exists());
+
+        // 2. Clean workspace file passes and stages atomically via O_NOFOLLOW!
+        fs::write(
+            ws.join("src/existing.rs"),
+            "pub fn ok(q: &str) { prepared_query(q); }\n",
+        )
+        .unwrap();
+        let rep_ok = validate_and_stage_rule_bundle_with_guard(&ws, &bundle, |_| Ok(()))
+            .expect("stage on clean workspace");
+        assert!(rep_ok.accepted, "reasons: {:?}", rep_ok.rejection_reasons);
+        assert!(ws.join(".cortex/rules/ban-raw-sql-exec.yml").is_file());
+
+        // 3. `execute_blind_rule_synthesis_gate` enforces subagent guard (`POLICY_TAMPER_DETECTED`)!
+        let draft = ProducerRuleDraft {
+            producer_agent_id: "rule-gen-alpha".to_string(),
+            rule_yaml: yaml.to_string(),
+            blind_rule_description: bundle.blind_rule_description.clone().unwrap(),
+        };
+        let suite = BlindAdversarialTestSuite {
+            blind_tester_agent_id: "blind-adv-beta".to_string(),
+            observed_description: None,
+            must_catch: bundle.must_catch.clone(),
+            must_pass: bundle.must_pass.clone(),
+        };
+        let sub_err = execute_blind_rule_synthesis_gate_with_guard(
+            &ws,
+            None,
+            true,
+            &draft,
+            &suite,
+            &[],
+            |label| {
+                Err(format!(
+                    "SelfCorroborationForbidden: subagent blocked on `{label}`"
+                ))
+            },
+        )
+        .expect_err("subagent guard must reject execute_blind_rule_synthesis_gate");
+        assert!(sub_err.contains("POLICY_TAMPER_DETECTED"), "{sub_err}");
+
+        // 4. Shared multi-doc `check_draft_yaml_locked_rule_severities` catches downgrades in
+        //    multi-doc `---`, `rules: [...]`, and omitted `severity:`.
+        let mut controls = PolicyControls::default();
+        controls
+            .rule_severities
+            .insert("LOCKED-R1".to_string(), "error".to_string());
+        controls
+            .rule_severities
+            .insert("LOCKED-R2".to_string(), "warn".to_string());
+        let lock = compute_policy_lock(&ws, &controls, &[]).expect("compute lock");
+
+        let multidoc_downgrade = "\
+id: OTHER-RULE
+language: Rust
+severity: error
+rule:
+  pattern: foo()
+---
+id: LOCKED-R1
+language: Rust
+severity: warning
+rule:
+  pattern: bar()
+";
+        let err_multi = check_draft_yaml_locked_rule_severities(Some(&lock), multidoc_downgrade)
+            .expect_err("multi-doc second-doc downgrade must fail");
+        assert!(err_multi.contains("POLICY_TAMPER_DETECTED"), "{err_multi}");
+
+        let list_omitted_sev = "\
+rules:
+  - id: LOCKED-R2
+    language: Rust
+    rule:
+      pattern: baz()
+";
+        let err_omit = check_draft_yaml_locked_rule_severities(Some(&lock), list_omitted_sev)
+            .expect_err("omitted severity (defaults hint < warn) must fail");
+        assert!(err_omit.contains("POLICY_TAMPER_DETECTED"), "{err_omit}");
+
+        let valid_multidoc = "\
+id: OTHER-RULE
+language: Rust
+severity: info
+rule:
+  pattern: foo()
+---
+id: LOCKED-R1
+language: Rust
+severity: error
+rule:
+  pattern: bar()
+";
+        check_draft_yaml_locked_rule_severities(Some(&lock), valid_multidoc)
+            .expect("equal/stronger severity in multi-doc YAML must pass");
+
+        let malformed_yaml = "id: LOCKED-R1\nrule: [unterminated\n";
+        let err_malformed = check_draft_yaml_locked_rule_severities(Some(&lock), malformed_yaml)
+            .expect_err("malformed YAML must fail closed when policy.lock.json locks severities");
+        assert!(
+            err_malformed.contains("POLICY_TAMPER_DETECTED"),
+            "{err_malformed}"
+        );
+
+        // 5. `collect_clean_corpus_files_nofollow` rejects symlinked ancestor directory.
+        let sym_ws = base.join("sym_ws");
+        std::os::unix::fs::symlink(&ws, &sym_ws).unwrap();
+        let sym_err = collect_clean_corpus_files_nofollow(&sym_ws.join("src"))
+            .expect_err("symlinked ancestor must fail closed");
+        assert!(sym_err.contains("POLICY_TAMPER_DETECTED"), "{sym_err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

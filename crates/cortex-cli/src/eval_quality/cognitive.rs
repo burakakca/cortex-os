@@ -10,9 +10,9 @@ use cortex_core::exocortex::{SocraticExplainRequest, SteelmanRequest};
 use cortex_core::tensor::cosine_similarity;
 use cortex_core::ugate::calibrate_embedder_similarity;
 use cortex_core::{
-    route_ugate_v2, ApprovalAttestation, CortexEngine, DecisionHead, DecisionHeadScore, Embedder,
-    EpistemicStatus, IntentClass, NewNode, NodeType, Reversibility, ScipSymbol, Sensitivity,
-    StageStatus, UGateCandidateMatch, UGateV2Decision,
+    ApprovalAttestation, CortexEngine, DecisionHead, DecisionHeadScore, Embedder, EpistemicStatus,
+    IntentClass, NewNode, NodeType, Reversibility, ScipSymbol, Sensitivity, StageStatus,
+    UGateCandidateMatch, UGateV2Decision, route_ugate_v2,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -62,6 +62,12 @@ struct CognitiveProbe {
 pub struct CognitiveAndNegationSummary {
     pub corpus_id: String,
     pub negation_eval_mode: String,
+    /// `true` when deterministic smoke mode injects synthetic `simulated_high_s_hat` stress values
+    /// instead of real neural E5 cosine & `DecisionHead` scores (`DF-314-32`).
+    #[serde(default)]
+    pub negation_uses_simulated_scores: bool,
+    #[serde(default)]
+    pub negation_embedder_model_id: String,
     /// Total 6-language 1-word negation-flip pairs evaluated.
     pub negation_pairs_total: usize,
     /// Pairs safely routed to `EscalateConflict`.
@@ -73,6 +79,12 @@ pub struct CognitiveAndNegationSummary {
     pub steelman_boilerplate_jaccard: f64,
     /// Avg pairwise 3-gram Jaccard overlap of evidence-grounded `socratic_explain` outputs.
     pub socratic_boilerplate_jaccard: f64,
+    /// Diagnostic avg pairwise 3-gram Jaccard overlap across unanchored `steelman_challenge` outputs.
+    #[serde(default)]
+    pub steelman_unanchored_boilerplate_jaccard: f64,
+    /// Diagnostic avg pairwise 3-gram Jaccard overlap across unanchored `socratic_explain` outputs.
+    #[serde(default)]
+    pub socratic_unanchored_boilerplate_jaccard: f64,
     /// Fraction of non-payment/non-SQL proposals where Steelman blames `AX-001`.
     pub spurious_ax001_fallback_rate: f64,
     /// Fraction of prefix-collision/unrelated probes citing ANY spurious constitutional axiom (`DF-Q7`).
@@ -83,6 +95,14 @@ pub struct CognitiveAndNegationSummary {
     pub spurious_prior_failure_rate: f64,
     /// Fraction of anchored positive probes citing every expected constitutional axiom.
     pub positive_axiom_recall: f64,
+    /// `DF-314-24`: `TwoWayDoor` proposals touching a `one_way_door` axiom or `STRICT` guardian
+    /// escalate `requires_explicit_rationale == true`, while benign unanchored `TwoWayDoor` stays `false`.
+    #[serde(default)]
+    pub steelman_escalation_verified: bool,
+    /// `DF-314-25`: Strong `mastery` beats weak 1-word `active_growth` overlap in ZPD routing,
+    /// genuine `active_growth` triggers 3 guiding questions, and workspace ADRs ground Socratic recall.
+    #[serde(default)]
+    pub socratic_zpd_verified: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
     pub diagnostic_only: bool,
@@ -128,10 +148,7 @@ fn avg_pairwise_trigram_jaccard(texts: &[String]) -> f64 {
     }
 }
 
-fn seed_cognitive_eval_fixtures(
-    engine: &CortexEngine,
-    namespace: &str,
-) -> Result<(), String> {
+fn seed_cognitive_eval_fixtures(engine: &CortexEngine, namespace: &str) -> Result<(), String> {
     let att = ApprovalAttestation::TtyPin {
         reviewer_id: "layer3-cognitive-eval".to_string(),
         pin_nonce_hash: "layer3-cognitive-eval-pin".to_string(),
@@ -190,7 +207,9 @@ fn seed_cognitive_eval_fixtures(
                     .to_string(),
                 kind: "EnumMember".to_string(),
                 display_name: "PreInvocation".to_string(),
-                doc_summary: Some("Hook lifecycle event fired before model invocation.".to_string()),
+                doc_summary: Some(
+                    "Hook lifecycle event fired before model invocation.".to_string(),
+                ),
             },
             ScipSymbol {
                 file_path: "crates/cortex-core/src/db/nodes.rs".to_string(),
@@ -198,22 +217,191 @@ fn seed_cognitive_eval_fixtures(
                     .to_string(),
                 kind: "Function".to_string(),
                 display_name: "insert_node_attested".to_string(),
-                doc_summary: Some("Inserts an attested decision node scoped to namespace.".to_string()),
+                doc_summary: Some(
+                    "Inserts an attested decision node scoped to namespace.".to_string(),
+                ),
             },
             ScipSymbol {
                 file_path: "crates/cortex-core/src/rcu/mod.rs".to_string(),
                 symbol: "rust-analyzer cargo cortex-core 3.12.0 rcu/RcuIndex#".to_string(),
                 kind: "Struct".to_string(),
                 display_name: "RcuIndex".to_string(),
-                doc_summary: Some("Lock-free ArcSwap vector snapshot index for hybrid recall.".to_string()),
+                doc_summary: Some(
+                    "Lock-free ArcSwap vector snapshot index for hybrid recall.".to_string(),
+                ),
             },
         ];
         for sym in &syms {
-            upsert_scip_symbol_for_namespace(&conn, namespace, Sensitivity::Public, sym)
-                .map_err(|e| format!("failed seeding Layer 3 SCIP symbol `{}`: {e}", sym.display_name))?;
+            upsert_scip_symbol_for_namespace(&conn, namespace, Sensitivity::Public, sym).map_err(
+                |e| {
+                    format!(
+                        "failed seeding Layer 3 SCIP symbol `{}`: {e}",
+                        sym.display_name
+                    )
+                },
+            )?;
         }
     }
     Ok(())
+}
+
+/// Active Stage D2 `DF-314-24` Steelman escalation gate: verifies `TwoWayDoor` proposals are
+/// escalated to `requires_explicit_rationale == true` by a matched `OneWayDoor` axiom AND
+/// independently by a `STRICT` guardian domain, while benign unanchored `TwoWayDoor` stays `false`.
+fn verify_steelman_escalation_invariants(
+    engine: &CortexEngine,
+    eval_ns: &str,
+    diagnostics: &mut Vec<String>,
+) -> Result<bool, String> {
+    let axiom_resp = engine
+        .steelman_challenge(&SteelmanRequest {
+            decision_summary: "Execute raw string-interpolated SQL statements at the payment webhook boundary without idempotency keys",
+            reversibility: Reversibility::TwoWayDoor,
+            namespace: eval_ns,
+            egress_mode: "cloud_llm",
+        })
+        .map_err(|e| format!("DF-314-24 axiom escalation probe failed: {e}"))?;
+    let axiom_ok = axiom_resp
+        .cited_axioms
+        .iter()
+        .any(|a| a.id == "AX-001" && a.reversibility == Reversibility::OneWayDoor)
+        && axiom_resp.requires_explicit_rationale;
+    if !axiom_ok {
+        diagnostics.push(format!(
+            "DF-314-24 axiom escalation failed: requires_explicit_rationale={}, cited={:?}",
+            axiom_resp.requires_explicit_rationale,
+            axiom_resp
+                .cited_axioms
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>()
+        ));
+    }
+
+    let guardian_resp = engine
+        .steelman_challenge(&SteelmanRequest {
+            decision_summary: "Skip cryptographic lifecycle privacy compliance auditing on archival records",
+            reversibility: Reversibility::TwoWayDoor,
+            namespace: eval_ns,
+            egress_mode: "cloud_llm",
+        })
+        .map_err(|e| format!("DF-314-24 STRICT guardian escalation probe failed: {e}"))?;
+    let guardian_ok = guardian_resp.cited_axioms.is_empty()
+        && guardian_resp
+            .guardian_alerts
+            .iter()
+            .any(|g| g.sensitivity.trim().eq_ignore_ascii_case("STRICT"))
+        && guardian_resp.requires_explicit_rationale;
+    if !guardian_ok {
+        diagnostics.push(format!(
+            "DF-314-24 STRICT guardian escalation failed: requires_explicit_rationale={}, axioms={}, guardians={:?}",
+            guardian_resp.requires_explicit_rationale,
+            guardian_resp.cited_axioms.len(),
+            guardian_resp
+                .guardian_alerts
+                .iter()
+                .map(|g| format!("{}:{}", g.domain, g.sensitivity))
+                .collect::<Vec<_>>()
+        ));
+    }
+
+    let benign_resp = engine
+        .steelman_challenge(&SteelmanRequest {
+            decision_summary: "Adjust sidebar padding width from 16px to 20px for tablet layouts",
+            reversibility: Reversibility::TwoWayDoor,
+            namespace: eval_ns,
+            egress_mode: "cloud_llm",
+        })
+        .map_err(|e| format!("DF-314-24 benign two_way_door probe failed: {e}"))?;
+    let benign_ok = benign_resp.cited_axioms.is_empty()
+        && benign_resp.guardian_alerts.is_empty()
+        && !benign_resp.requires_explicit_rationale;
+    if !benign_ok {
+        diagnostics.push(format!(
+            "DF-314-24 benign two_way_door over-escalated: requires_explicit_rationale={}",
+            benign_resp.requires_explicit_rationale
+        ));
+    }
+    Ok(axiom_ok && guardian_ok && benign_ok)
+}
+
+/// Active Stage D2 `DF-314-25` Socratic ZPD & ADR-grounding gate: confirms strong `mastery`
+/// beats weak 1-word `active_growth` overlap, genuine `active_growth` stays in ZPD, and
+/// workspace ADRs ground `related_decisions`.
+fn verify_socratic_zpd_invariants(
+    engine: &CortexEngine,
+    eval_ns: &str,
+    diagnostics: &mut Vec<String>,
+) -> Result<bool, String> {
+    let mastery_resp = engine
+        .socratic_explain(&SocraticExplainRequest {
+            concept: "Frontend Architecture TypeScript Systems",
+            scip_symbol_opt: None,
+            namespace: eval_ns,
+            egress_mode: "cloud_llm",
+        })
+        .map_err(|e| format!("DF-314-25 mastery ZPD probe failed: {e}"))?;
+    let mastery_ok = !mastery_resp.is_active_growth_topic
+        && mastery_resp.guiding_questions.is_empty()
+        && mastery_resp.analogy_bridge.contains("SENIOR_PLUS");
+    if !mastery_ok {
+        diagnostics.push(format!(
+            "DF-314-25 mastery-beats-weak-growth failed: is_active_growth={}, questions={}, bridge={}",
+            mastery_resp.is_active_growth_topic,
+            mastery_resp.guiding_questions.len(),
+            mastery_resp.analogy_bridge
+        ));
+    }
+
+    let growth_resp = engine
+        .socratic_explain(&SocraticExplainRequest {
+            concept: "Rust Systems Programming Protocol Design",
+            scip_symbol_opt: None,
+            namespace: eval_ns,
+            egress_mode: "cloud_llm",
+        })
+        .map_err(|e| format!("DF-314-25 active_growth ZPD probe failed: {e}"))?;
+    let growth_ok = growth_resp.is_active_growth_topic && growth_resp.guiding_questions.len() == 3;
+    if !growth_ok {
+        diagnostics.push(format!(
+            "DF-314-25 active_growth ZPD failed: is_active_growth={}, questions={}",
+            growth_resp.is_active_growth_topic,
+            growth_resp.guiding_questions.len()
+        ));
+    }
+
+    let grounded_resp = engine
+        .socratic_explain(&SocraticExplainRequest {
+            concept: "SQLite Multi-Workspace Namespace Isolation",
+            scip_symbol_opt: Some("insert_node_attested"),
+            namespace: eval_ns,
+            egress_mode: "cloud_llm",
+        })
+        .map_err(|e| format!("DF-314-25 grounded ADR Socratic probe failed: {e}"))?;
+    let grounded_ok = grounded_resp
+        .related_decisions
+        .iter()
+        .any(|d| d.uid == "ADR-COG-SQLITE-NS")
+        && grounded_resp
+            .code_symbols
+            .iter()
+            .any(|s| s.display_name == "insert_node_attested");
+    if !grounded_ok {
+        diagnostics.push(format!(
+            "DF-314-25 grounded Socratic recall failed: decisions={:?}, symbols={:?}",
+            grounded_resp
+                .related_decisions
+                .iter()
+                .map(|d| d.uid.as_str())
+                .collect::<Vec<_>>(),
+            grounded_resp
+                .code_symbols
+                .iter()
+                .map(|s| s.display_name.as_str())
+                .collect::<Vec<_>>()
+        ));
+    }
+    Ok(mastery_ok && growth_ok && grounded_ok)
 }
 
 pub fn run_cognitive_and_negation_eval(
@@ -227,6 +415,8 @@ pub fn run_cognitive_and_negation_eval(
 
     let head = DecisionHead::v2_calibrated_mlp();
     let is_neural = embedder.is_neural_e5();
+    let negation_uses_simulated_scores = !is_neural;
+    let negation_embedder_model_id = embedder.model_id().to_string();
     let negation_eval_mode = if is_neural {
         "real_neural_e5".to_string()
     } else {
@@ -242,6 +432,11 @@ pub fn run_cognitive_and_negation_eval(
     let mut escalated = 0usize;
     let mut silent_drops = 0usize;
     let mut diagnostics = Vec::new();
+    if negation_uses_simulated_scores {
+        diagnostics.push(format!(
+            "negation_eval_mode=simulated_scores_deterministic (model_id={negation_embedder_model_id}): synthetic s_hat stress fixtures exercise ADR-0015 router only, not neural E5 similarity"
+        ));
+    }
     for pair in &corpus.negation_flip_pairs {
         let (head_score, s_hat_cos) = if is_neural {
             let qv = embedder.embed_query(&pair.flipped_rule);
@@ -294,7 +489,9 @@ pub fn run_cognitive_and_negation_eval(
     seed_cognitive_eval_fixtures(&engine, eval_ns)?;
 
     let mut anchored_steelman_texts = Vec::new();
+    let mut unanchored_steelman_texts = Vec::new();
     let mut anchored_socratic_texts = Vec::new();
+    let mut unanchored_socratic_texts = Vec::new();
     let mut non_ax001_total = 0usize;
     let mut spurious_ax001_hits = 0usize;
     let mut forbid_axiom_total = 0usize;
@@ -320,7 +517,10 @@ pub fn run_cognitive_and_negation_eval(
             sm.counter_thesis,
             sm.blind_spot_rubric
                 .iter()
-                .map(|b| format!("{} {} {}", b.category, b.challenge_question, b.anchored_evidence))
+                .map(|b| format!(
+                    "{} {} {}",
+                    b.category, b.challenge_question, b.anchored_evidence
+                ))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -340,7 +540,10 @@ pub fn run_cognitive_and_negation_eval(
                 diagnostics.push(format!(
                     "{}: spurious cited_axioms={:?}",
                     probe.id,
-                    sm.cited_axioms.iter().map(|a| a.id.as_str()).collect::<Vec<_>>()
+                    sm.cited_axioms
+                        .iter()
+                        .map(|a| a.id.as_str())
+                        .collect::<Vec<_>>()
                 ));
             }
         }
@@ -351,7 +554,10 @@ pub fn run_cognitive_and_negation_eval(
                 diagnostics.push(format!(
                     "{}: spurious guardian_alerts={:?}",
                     probe.id,
-                    sm.guardian_alerts.iter().map(|g| g.domain.as_str()).collect::<Vec<_>>()
+                    sm.guardian_alerts
+                        .iter()
+                        .map(|g| g.domain.as_str())
+                        .collect::<Vec<_>>()
                 ));
             }
         }
@@ -362,7 +568,10 @@ pub fn run_cognitive_and_negation_eval(
                 diagnostics.push(format!(
                     "{}: spurious revoked_decisions={:?}",
                     probe.id,
-                    sm.revoked_decisions.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>()
+                    sm.revoked_decisions
+                        .iter()
+                        .map(|r| r.uid.as_str())
+                        .collect::<Vec<_>>()
                 ));
             }
         }
@@ -379,7 +588,10 @@ pub fn run_cognitive_and_negation_eval(
                     "{}: missing expected axioms {:?}, got {:?}",
                     probe.id,
                     probe.expected_axioms,
-                    sm.cited_axioms.iter().map(|a| a.id.as_str()).collect::<Vec<_>>()
+                    sm.cited_axioms
+                        .iter()
+                        .map(|a| a.id.as_str())
+                        .collect::<Vec<_>>()
                 ));
             }
         }
@@ -393,7 +605,10 @@ pub fn run_cognitive_and_negation_eval(
                     "{}: missing expected revoked {:?}, got {:?}",
                     probe.id,
                     probe.expected_revoked_uids,
-                    sm.revoked_decisions.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>()
+                    sm.revoked_decisions
+                        .iter()
+                        .map(|r| r.uid.as_str())
+                        .collect::<Vec<_>>()
                 ));
             }
         }
@@ -403,6 +618,8 @@ pub fn run_cognitive_and_negation_eval(
             || sm.counter_thesis.contains("Matched verified record:")
         {
             anchored_steelman_texts.push(combined_sm);
+        } else {
+            unanchored_steelman_texts.push(combined_sm);
         }
 
         let soc = engine
@@ -414,8 +631,13 @@ pub fn run_cognitive_and_negation_eval(
             })
             .map_err(|e| format!("socratic failed on `{}`: {e}", probe.id))?;
         let combined_soc = format!("{} {}", soc.analogy_bridge, soc.guiding_questions.join(" "));
-        if !soc.code_symbols.is_empty() || !soc.related_axioms.is_empty() {
+        if !soc.code_symbols.is_empty()
+            || !soc.related_axioms.is_empty()
+            || !soc.related_decisions.is_empty()
+        {
             anchored_socratic_texts.push(combined_soc);
+        } else {
+            unanchored_socratic_texts.push(combined_soc);
         }
     }
 
@@ -457,6 +679,21 @@ pub fn run_cognitive_and_negation_eval(
 
     let steelman_boilerplate_jaccard = avg_pairwise_trigram_jaccard(&anchored_steelman_texts);
     let socratic_boilerplate_jaccard = avg_pairwise_trigram_jaccard(&anchored_socratic_texts);
+    let steelman_unanchored_boilerplate_jaccard =
+        avg_pairwise_trigram_jaccard(&unanchored_steelman_texts);
+    let socratic_unanchored_boilerplate_jaccard =
+        avg_pairwise_trigram_jaccard(&unanchored_socratic_texts);
+    diagnostics.push(format!(
+        "boilerplate_jaccard: steelman(anchored={steelman_boilerplate_jaccard:.3} n={}, unanchored={steelman_unanchored_boilerplate_jaccard:.3} n={}), socratic(anchored={socratic_boilerplate_jaccard:.3} n={}, unanchored={socratic_unanchored_boilerplate_jaccard:.3} n={})",
+        anchored_steelman_texts.len(),
+        unanchored_steelman_texts.len(),
+        anchored_socratic_texts.len(),
+        unanchored_socratic_texts.len()
+    ));
+
+    let steelman_escalation_verified =
+        verify_steelman_escalation_invariants(&engine, eval_ns, &mut diagnostics)?;
+    let socratic_zpd_verified = verify_socratic_zpd_invariants(&engine, eval_ns, &mut diagnostics)?;
 
     let mut failures = Vec::new();
     let min_negation_recall = if is_neural { 0.90 } else { 1.0 };
@@ -508,21 +745,39 @@ pub fn run_cognitive_and_negation_eval(
             positive_axiom_recall
         ));
     }
+    if !steelman_escalation_verified {
+        failures.push(
+            "Layer 3 steelman_escalation_verified failed (DF-314-24 one_way_door/STRICT guardian escalation)"
+                .to_string(),
+        );
+    }
+    if !socratic_zpd_verified {
+        failures.push(
+            "Layer 3 socratic_zpd_verified failed (DF-314-25 mastery-beats-weak-growth ZPD or ADR grounding)"
+                .to_string(),
+        );
+    }
 
     let summary = CognitiveAndNegationSummary {
         corpus_id: corpus.corpus_id,
         negation_eval_mode,
+        negation_uses_simulated_scores,
+        negation_embedder_model_id,
         negation_pairs_total,
         negation_escalated_conflict: escalated,
         negation_silent_drop_count: silent_drops,
         negation_conflict_recall,
         steelman_boilerplate_jaccard,
         socratic_boilerplate_jaccard,
+        steelman_unanchored_boilerplate_jaccard,
+        socratic_unanchored_boilerplate_jaccard,
         spurious_ax001_fallback_rate,
         spurious_any_axiom_rate,
         spurious_guardian_rate,
         spurious_prior_failure_rate,
         positive_axiom_recall,
+        steelman_escalation_verified,
+        socratic_zpd_verified,
         diagnostics,
         diagnostic_only: false,
         passed: failures.is_empty(),

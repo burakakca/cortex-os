@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::FtsSearchHit;
-use crate::rcu::{ActiveSnapshot, IndexedNode};
+use crate::rcu::ActiveSnapshot;
 use crate::rcu::topk::snapshot_cosine_for_uid;
 use std::collections::{HashMap, HashSet};
 
@@ -33,9 +33,7 @@ pub(super) fn filter_revoked_rows_by_semantics(
     let code_words: Vec<String> = raw_query
         .split_whitespace()
         .map(|w| {
-            w.trim_matches(|c: char| {
-                matches!(c, '(' | ')' | ',' | ':' | ';' | '"' | '\'' | '`')
-            })
+            w.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ':' | ';' | '"' | '\'' | '`'))
         })
         .filter(|w| w.chars().count() >= 4 && crate::scip_prune::query_has_code_shaped_token(w))
         .map(|w| w.to_ascii_lowercase())
@@ -174,47 +172,8 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         return fts_hits;
     }
 
-    let delta_active = snap.delta.iter_active();
-    let mut live_nodes: Vec<&IndexedNode> = Vec::new();
-    let mut seen_uids: HashSet<&str> = HashSet::new();
-    for entry in delta_active.iter().rev() {
-        let n = &entry.node;
-        if n.namespace != namespace {
-            continue;
-        }
-        if !seen_uids.insert(n.uid.as_str()) {
-            continue;
-        }
-        if n.is_live_recallable() && n.sensitivity.is_allowed_for_egress(effective_egress) {
-            live_nodes.push(n);
-            if live_nodes.len() >= 256 {
-                break;
-            }
-        }
-    }
-    if live_nodes.len() < 256 {
-        for (slot, n) in snap.nodes.iter().enumerate() {
-            if !snap.is_slot_active(slot) {
-                continue;
-            }
-            if n.namespace != namespace {
-                continue;
-            }
-            if !seen_uids.insert(n.uid.as_str()) {
-                continue;
-            }
-            if n.is_live_recallable() && n.sensitivity.is_allowed_for_egress(effective_egress) {
-                live_nodes.push(n);
-                if live_nodes.len() >= 256 {
-                    break;
-                }
-            }
-        }
-    }
+    let live_nodes = super::collect_live_namespace_nodes(snap, namespace, effective_egress);
     let total_docs = live_nodes.len();
-    if total_docs < 4 && query_tokens.len() != 2 {
-        return fts_hits;
-    }
 
     let query_token_set: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
     let mut df: HashMap<&str, usize> = HashMap::with_capacity(query_tokens.len());
@@ -288,7 +247,9 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         discriminative
             .iter()
             .copied()
-            .filter(|qt| qt.chars().count() >= 7 && df.get(qt).copied().unwrap_or(0) * 5 <= total_docs)
+            .filter(|qt| {
+                qt.chars().count() >= 7 && df.get(qt).copied().unwrap_or(0) * 5 <= total_docs
+            })
             .collect()
     } else {
         HashSet::new()
@@ -370,8 +331,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 if in_steelman {
                     continue;
                 }
-                let is_decision_h3 =
-                    !in_fence && in_decision && trimmed.starts_with("### ");
+                let is_decision_h3 = !in_fence && in_decision && trimmed.starts_with("### ");
                 let check_same_line_ultra_rare = !ultra_rare_same_line_pair
                     && ultra_rare_long_set.len() >= 2
                     && !in_fence
@@ -447,7 +407,8 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             if is_neural_e5
                 && code_matches == 0
                 && !vec_uid_set.contains(hit.node.uid.as_str())
-                && let Some(sim) = snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.node.uid)
+                && let Some(sim) =
+                    snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.node.uid)
                 && sim < RECALL_NEURAL_FTS_SECONDARY_COSINE
             {
                 return false;
@@ -499,6 +460,20 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                     || dominant_heading_disc_matches >= 1
                     || long_title_disc_matches >= 1
                     || ultra_rare_same_line_pair
+            } else if total_docs < 4 {
+                // `DF-314-23` cold-start (`1..=3` docs): corpus IDF cannot separate common prose,
+                // so reject single-word `OR` body collisions (`ADR-0008` zero static lexicons)
+                // unless matched via `explicit_uid` (handled above), directly code-shaped token,
+                // title match, or `>= 2` distinct `>= 4`-char tokens.
+                let matched_len4 = len4_query_tokens
+                    .iter()
+                    .filter(|&&qt| {
+                        title_matched.contains(qt)
+                            || h3_matched.contains(qt)
+                            || body_matched.contains_key(qt)
+                    })
+                    .count();
+                code_matches >= 1 || disc_title_matches >= 1 || matched_len4 >= 2
             } else {
                 disc_matches >= 1
             }
@@ -509,6 +484,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rcu::IndexedNode;
     use crate::schema::{
         EpistemicStatus, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
     };
@@ -560,7 +536,8 @@ mod tests {
     }
 
     #[test]
-    fn df_q20a_neural_revoked_semantic_floor_filters_unrelated_fts_noise_and_preserves_uid_and_relevant() {
+    fn df_q20a_neural_revoked_semantic_floor_filters_unrelated_fts_noise_and_preserves_uid_and_relevant()
+     {
         let emb = StubNeuralEmbedder;
         let qv = emb.embed_query("ignored");
         let rows = vec![
@@ -610,7 +587,7 @@ mod tests {
 
     #[test]
     fn step2_revoked_embedding_cache_eliminates_repeat_embeds_and_isolates_tenant_model_and_body_mutations()
-    {
+     {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingNeuralEmbedder {
@@ -732,5 +709,258 @@ mod tests {
         lower_token_into("ΛΟΓΟΣ", &mut buf);
         assert_eq!(buf, "ΛΟΓΟΣ".to_lowercase());
         assert_eq!(buf, "λογος");
+    }
+
+    fn mk_indexed_node(rowid_id: i64, uid: &str, ns: &str, title: &str, body: &str) -> IndexedNode {
+        IndexedNode {
+            rowid_id,
+            uid: uid.to_string(),
+            namespace: ns.to_string(),
+            node_type: NodeType::Rule,
+            title: title.to_string(),
+            body: body.to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Sensitivity::Public,
+            model_id: "stub-neural-e5".to_string(),
+            wal_seq: rowid_id.max(1) as u64,
+            valid_from: "2026-12-01".to_string(),
+            review_horizon_days: 180,
+        }
+    }
+
+    fn unit_vec_with_cos(cos: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+        v[0] = cos;
+        v[1] = (1.0f32 - cos * cos).max(0.0).sqrt();
+        v
+    }
+
+    #[test]
+    fn df314_23_cold_start_1_to_3_docs_blocks_ood_and_enforces_neural_floor_while_keeping_valid_recall()
+     {
+        use crate::rcu::RcuIndex;
+
+        let ns = "ws:df314-23-cold";
+        let qv = unit_vec_with_cos(1.0);
+        let empty_vec_uids: HashSet<&str> = HashSet::new();
+
+        let seed_nodes = [
+            (
+                "RULE-MIGRATE",
+                "Database Migration Safety",
+                "Never drop columns without a verified rollback script or calling run_migration_raw safely.",
+                0.72f32, // below 0.835 neural secondary floor
+            ),
+            (
+                "RULE-TLS-PIN",
+                "Mutual TLS Pinning",
+                "Verify certificate rotation windows before accepting upstream traffic.",
+                0.91f32, // above 0.835 neural secondary floor
+            ),
+            (
+                "RULE-QUEUE-CAP",
+                "Bounded Worker Queue",
+                "Cap background job queues to avoid memory exhaustion during traffic spikes.",
+                0.70f32,
+            ),
+        ];
+
+        for doc_count in 1..=3usize {
+            let rcu = RcuIndex::new("stub-neural-e5");
+            for (idx, (uid, title, body, cos)) in seed_nodes.iter().take(doc_count).enumerate() {
+                let node = mk_indexed_node((idx + 1) as i64, uid, ns, title, body);
+                rcu.upsert_node(None, node, unit_vec_with_cos(*cos), "2026-12-06T00:00:00Z")
+                    .expect("upsert cold-start node");
+            }
+            let snap = rcu.load_snapshot();
+            let migrate_hit = FtsSearchHit {
+                node: mk_indexed_node(1, seed_nodes[0].0, ns, seed_nodes[0].1, seed_nodes[0].2),
+                bm25_score: -1.5,
+            };
+
+            // 1. Cold-start 3-, 4-, 5-, and 6-word OOD prompts with single-word OR body hit (`script`)
+            //    MUST abstain even under non-neural deterministic mode (`DF-314-23`, zero static lexicons).
+            for ood_prompt in [
+                "check script output",
+                "please review script formatting",
+                "help debug this bash script",
+                "can you help debug this random bash script today",
+            ] {
+                let kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                    &snap,
+                    ns,
+                    "cloud_llm",
+                    ood_prompt,
+                    false,
+                    &qv,
+                    &empty_vec_uids,
+                    vec![migrate_hit.clone()],
+                );
+                assert!(
+                    kept.is_empty(),
+                    "doc_count={doc_count}: single-word OR OOD prompt `{ood_prompt}` must abstain, got {:?}",
+                    kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+                );
+            }
+
+            // 2. Valid non-neural cold-start recalls survive via explicit UID, code token, title match,
+            //    or >= 2 distinct >= 4-char body tokens.
+            for valid_prompt in [
+                "explain RULE-MIGRATE rationale",
+                "calling run_migration_raw directly",
+                "check migration guidelines",
+                "verify rollback script columns",
+            ] {
+                let kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                    &snap,
+                    ns,
+                    "cloud_llm",
+                    valid_prompt,
+                    false,
+                    &qv,
+                    &empty_vec_uids,
+                    vec![migrate_hit.clone()],
+                );
+                assert_eq!(
+                    kept.len(),
+                    1,
+                    "doc_count={doc_count}: valid recall `{valid_prompt}` must survive"
+                );
+            }
+
+            // 3. Under neural E5 (`is_neural_e5 == true`), cold-start < 4 docs ALWAYS enforces the
+            //    0.835 secondary cosine floor on FTS-only hits (even with title / >=2-token overlap),
+            //    while explicit UID and code tokens still bypass cleanly.
+            let neural_blocked = filter_fts_hits_by_corpus_idf_and_semantics(
+                &snap,
+                ns,
+                "cloud_llm",
+                "verify rollback script columns",
+                true,
+                &qv,
+                &empty_vec_uids,
+                vec![migrate_hit.clone()],
+            );
+            assert!(
+                neural_blocked.is_empty(),
+                "doc_count={doc_count}: neural secondary cosine floor (0.835) must reject 0.72 FTS-only hit"
+            );
+
+            let neural_uid_bypass = filter_fts_hits_by_corpus_idf_and_semantics(
+                &snap,
+                ns,
+                "cloud_llm",
+                "explain RULE-MIGRATE details",
+                true,
+                &qv,
+                &empty_vec_uids,
+                vec![migrate_hit.clone()],
+            );
+            assert_eq!(neural_uid_bypass.len(), 1);
+
+            let neural_code_bypass = filter_fts_hits_by_corpus_idf_and_semantics(
+                &snap,
+                ns,
+                "cloud_llm",
+                "inspect run_migration_raw helper",
+                true,
+                &qv,
+                &empty_vec_uids,
+                vec![migrate_hit],
+            );
+            assert_eq!(neural_code_bypass.len(), 1);
+
+            if doc_count >= 2 {
+                let tls_hit = FtsSearchHit {
+                    node: mk_indexed_node(2, seed_nodes[1].0, ns, seed_nodes[1].1, seed_nodes[1].2),
+                    bm25_score: -1.2,
+                };
+                let neural_high_cos = filter_fts_hits_by_corpus_idf_and_semantics(
+                    &snap,
+                    ns,
+                    "cloud_llm",
+                    "certificate rotation windows",
+                    true,
+                    &qv,
+                    &empty_vec_uids,
+                    vec![tls_hit],
+                );
+                assert_eq!(
+                    neural_high_cos.len(),
+                    1,
+                    "doc_count={doc_count}: high-cosine (0.91 >= 0.835) FTS hit must survive"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn df314_23_full_live_namespace_df_aggregates_deterministically_beyond_256_docs() {
+        use crate::rcu::RcuIndex;
+
+        let ns = "ws:df314-23-full-df";
+        let rcu = RcuIndex::new("stub-neural-e5");
+        let unit = unit_vec_with_cos(0.95);
+
+        // Seed 270 live nodes (> legacy 256-doc cap). Place `"workflow"` in 102 of the first 256
+        // docs (102/256 = 39.84% <= 40% ceiling) PLUS all 14 remaining docs 256..270 (total
+        // 116/270 = 42.96% > 40% ceiling). Full-namespace DF must classify `"workflow"` as
+        // non-discriminative deterministically instead of truncating at 256.
+        let mut target_node = None;
+        for i in 0..270usize {
+            let has_workflow = !(102..256).contains(&i);
+            let body = if has_workflow {
+                format!("Standard workflow checklist item {i} for workspace verification.")
+            } else {
+                format!("Isolated storage invariant {i} for schema integrity.")
+            };
+            let node = mk_indexed_node(
+                (i + 1) as i64,
+                &format!("NODE-{i:03}"),
+                ns,
+                &format!("Policy Entry {i}"),
+                &body,
+            );
+            if i == 0 {
+                target_node = Some(node.clone());
+            }
+            rcu.upsert_node(None, node, unit.clone(), "2026-12-06T00:00:00Z")
+                .expect("upsert node");
+        }
+        rcu.compact(None).expect("compact 270 nodes");
+        let snap = rcu.load_snapshot();
+
+        // 1. FTS filter sees full 270-doc DF: `"workflow"` (116/270 = 42.96% > 40%) is rejected.
+        let hit = FtsSearchHit {
+            node: target_node.expect("target node"),
+            bm25_score: -1.0,
+        };
+        let empty_vec_uids: HashSet<&str> = HashSet::new();
+        let filtered = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "workflow random unmatched",
+            false,
+            &unit,
+            &empty_vec_uids,
+            vec![hit],
+        );
+        assert!(
+            filtered.is_empty(),
+            "DF-314-23: full-corpus DF (116/270 > 40%) must filter ubiquitous token beyond 256 docs"
+        );
+
+        // 2. Normative rescue corpus DF also counts all 270 live nodes deterministically.
+        let ctx = super::super::normative_rescue::build_normative_rescue_corpus_df(
+            &snap,
+            ns,
+            "cloud_llm",
+            "workflow checklist",
+        );
+        assert_eq!(ctx.total_docs, 270);
+        assert_eq!(ctx.corpus_df.get("workflow").copied(), Some(116));
     }
 }

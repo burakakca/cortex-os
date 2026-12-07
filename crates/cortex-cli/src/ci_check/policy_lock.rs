@@ -443,8 +443,15 @@ fn collect_ratchet_downgrades(
     downgrades
 }
 
+pub(super) struct ResolvedPolicyLocks {
+    pub(super) effective_policy_lock: Option<PolicyLockfile>,
+    pub(super) base_policy_lock: Option<PolicyLockfile>,
+    pub(super) active_policy_lock: Option<PolicyLockfile>,
+    pub(super) policy_warnings: Vec<String>,
+}
+
 pub(super) type ResolvePolicyLockResult =
-    Result<(Option<PolicyLockfile>, Vec<String>), (u8, &'static str, String)>;
+    Result<ResolvedPolicyLocks, (u8, &'static str, String)>;
 
 /// Enforce monotonic `PolicyControls` ratchet + 2-step `parent_controls_floor` defense against
 /// `base_policy_lock` (`H6`, `ADR-0011`), solo-vs-team quorum rules, working-tree constitution
@@ -576,17 +583,21 @@ pub(super) fn verify_and_resolve_effective_policy_lock(
         ));
     }
 
-    let effective_policy_lock = if let Some(base_lock) = locks.base_policy_lock {
+    let base_policy_lock = locks.base_policy_lock;
+    let head_policy_lock = locks.head_policy_lock;
+    let active_policy_lock = locks.active_policy_lock;
+
+    let effective_policy_lock = if let Some(base_lock) = base_policy_lock.as_ref() {
         if ratchet_quorum_verified || solo_ratchet_approved {
-            locks
-                .active_policy_lock
-                .or(locks.head_policy_lock)
-                .or(Some(base_lock))
-        } else if input.policy_approved && locks.active_policy_lock.is_some() {
-            locks.active_policy_lock
+            active_policy_lock
+                .clone()
+                .or(head_policy_lock)
+                .or_else(|| Some(base_lock.clone()))
+        } else if input.policy_approved && active_policy_lock.is_some() {
+            active_policy_lock.clone()
         } else {
             if let Err(const_err) =
-                verify_working_tree_constitution_matches_base_lock(input.workspace, &base_lock)
+                verify_working_tree_constitution_matches_base_lock(input.workspace, base_lock)
             {
                 if !tampered_paths
                     .iter()
@@ -600,22 +611,40 @@ pub(super) fn verify_and_resolve_effective_policy_lock(
                     format!("POLICY_TAMPER_DETECTED: {const_err}"),
                 ));
             }
-            Some(base_lock)
+            Some(base_lock.clone())
         }
     } else {
-        locks.active_policy_lock.or(locks.head_policy_lock)
+        active_policy_lock.clone().or(head_policy_lock)
     };
 
-    if let Some(ref lock) = effective_policy_lock
-        && !input.policy_approved
-        && let Err(msg) = verify_required_axioms_on_workspace(input.workspace, lock)
-    {
-        return Err((
-            POLICY_TAMPER_DETECTED,
-            CanonicalExitCode::PolicyTamperDetected.symbol(),
-            msg,
-        ));
+    if !input.policy_approved {
+        if let Some(lock) = effective_policy_lock.as_ref()
+            && let Err(msg) = verify_required_axioms_on_workspace(input.workspace, lock)
+        {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                msg,
+            ));
+        }
+        if let Some(wt_lock) = active_policy_lock.as_ref()
+            && effective_policy_lock
+                .as_ref()
+                .is_none_or(|eff| eff.lock_blake3 != wt_lock.lock_blake3)
+            && let Err(msg) = verify_required_axioms_on_workspace(input.workspace, wt_lock)
+        {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                msg,
+            ));
+        }
     }
 
-    Ok((effective_policy_lock, policy_warnings))
+    Ok(ResolvedPolicyLocks {
+        effective_policy_lock,
+        base_policy_lock,
+        active_policy_lock,
+        policy_warnings,
+    })
 }

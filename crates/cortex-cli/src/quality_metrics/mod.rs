@@ -165,7 +165,7 @@ pub fn inspect_recall_xml_metrics(xml: &str) -> (usize, usize, usize, bool, usiz
         .and_then(|(_, rest)| rest.split_once("</active_decisions>"))
         .map_or("", |(sec, _)| sec);
     let truncated = active > 0 && active_section.contains("truncated=\"true\"");
-    let tokens_est = xml.len().div_ceil(4);
+    let tokens_est = cortex_core::estimate_bpe_tokens(xml);
     (active, revoked, scip, truncated, tokens_est)
 }
 
@@ -500,5 +500,24 @@ mod df31441_fallback_tests {
             None,
             custom,
         ));
+    }
+
+    #[test]
+    fn df314_33_inspect_recall_xml_metrics_uses_unified_core_bpe_estimator() {
+        let ascii_xml = "<cortex_context_0123456789abcdef0123456789abcdef>\n\
+            <active_decisions>\n  <node uid=\"ADR-1\" type=\"DECISION\">Enforce parameterized SQL.</node>\n</active_decisions>\n\
+            </cortex_context_0123456789abcdef0123456789abcdef>";
+        let (_, _, _, _, ascii_tokens) = super::inspect_recall_xml_metrics(ascii_xml);
+        assert_eq!(ascii_tokens, cortex_core::estimate_bpe_tokens(ascii_xml));
+
+        let turkish_xml = "<cortex_context_0123456789abcdef0123456789abcdef>\n\
+            <active_decisions>\n  <node uid=\"ADR-TR\" type=\"DECISION\">Ödeme sınırlarında şifreleme doğrulaması zorunludur.</node>\n</active_decisions>\n\
+            </cortex_context_0123456789abcdef0123456789abcdef>";
+        let (_, _, _, _, tr_tokens) = super::inspect_recall_xml_metrics(turkish_xml);
+        assert_eq!(tr_tokens, cortex_core::estimate_bpe_tokens(turkish_xml));
+        assert!(
+            tr_tokens > turkish_xml.len().div_ceil(4),
+            "unified BPE estimator must reflect higher Turkish non-ASCII token density than naive bytes/4"
+        );
     }
 }

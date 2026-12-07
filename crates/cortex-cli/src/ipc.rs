@@ -48,27 +48,66 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Compute and cache the `blake3` hex digest of the running binary (`HELLO.build_hash`).
+/// Stream a file at `path` into `blake3` using [`BINARY_HASH_READ_BUFFER_BYTES`] (`256 KiB`) chunks.
+fn hash_file_blake3(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; BINARY_HASH_READ_BUFFER_BYTES];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Compute a fresh read-only `blake3` hex digest of the current executable path on disk
+/// (`std::env::current_exe()`), WITHOUT mutating the process-lifetime [`BINARY_BUILD_HASH`] cache.
+///
+/// SECURITY INVARIANT (`DF-314-44`): Strictly diagnostic (distinguishes a rebuilt binary on disk
+/// under a stale long-lived `mcp-stdio` process from a stale `cortex serve` daemon) and MUST NEVER
+/// be sent in `HELLO.build_hash`.
+pub fn compute_current_exe_build_hash() -> Result<String, String> {
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current executable path: {e}"))?;
+    match hash_file_blake3(&exe_path) {
+        Ok(digest) => Ok(digest),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(raw) = exe_path.to_str()
+                && let Some(stripped) = raw.strip_suffix(" (deleted)")
+            {
+                return hash_file_blake3(Path::new(stripped)).map_err(|e| {
+                    format!(
+                        "failed to hash replaced executable `{stripped}` (original `{raw}` unlinked): {e}"
+                    )
+                });
+            }
+            Err(format!(
+                "failed to hash current executable `{}`: {err}",
+                exe_path.display()
+            ))
+        }
+        Err(err) => Err(format!(
+            "failed to hash current executable `{}`: {err}",
+            exe_path.display()
+        )),
+    }
+}
+
+/// Compute and cache the immutable process-lifetime `blake3` hex digest of the running binary
+/// (`HELLO.build_hash`). Never refreshed on disk rebuild so `BUILD_HASH_MISMATCH` stays fail-closed.
 pub fn compute_binary_build_hash() -> &'static str {
     BINARY_BUILD_HASH
         .get_or_init(|| {
-            let mut hasher = blake3::Hasher::new();
-            if let Ok(exe_path) = std::env::current_exe()
-                && let Ok(mut file) = File::open(&exe_path)
-            {
-                let mut buf = vec![0u8; BINARY_HASH_READ_BUFFER_BYTES];
-                loop {
-                    match file.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            hasher.update(&buf[..n]);
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                return hasher.finalize().to_hex().to_string();
+            if let Ok(digest) = compute_current_exe_build_hash() {
+                return digest;
             }
+            let mut hasher = blake3::Hasher::new();
             hasher.update(PROTOCOL_VERSION.as_bytes());
             hasher.update(active_quant_profile_id().as_bytes());
             hasher.finalize().to_hex().to_string()
@@ -618,5 +657,28 @@ mod tests {
         let exe_bytes = fs::read(&exe_path).expect("read current_exe");
         let expected = blake3::hash(&exe_bytes).to_hex().to_string();
         assert_eq!(compute_binary_build_hash(), expected.as_str());
+    }
+
+    #[test]
+    fn df314_44_compute_current_exe_build_hash_is_readonly_and_never_mutates_cached_hash() {
+        let cached_before = compute_binary_build_hash();
+        let cached_ptr_before = cached_before.as_ptr();
+        let on_disk = compute_current_exe_build_hash().expect("hash current_exe on disk");
+        assert_eq!(on_disk.as_str(), cached_before);
+
+        // Verify shared `hash_file_blake3` reflects on-disk replacements cleanly without affecting
+        // the immutable process-lifetime `BINARY_BUILD_HASH` `OnceLock`.
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let tmp_bin = std::env::temp_dir().join(format!("cx-ipc-binhash-{}", &nonce[..12]));
+        fs::write(&tmp_bin, b"cortex-image-v1").unwrap();
+        let h1 = hash_file_blake3(&tmp_bin).expect("hash v1");
+        fs::write(&tmp_bin, b"cortex-image-v2-rebuilt").unwrap();
+        let h2 = hash_file_blake3(&tmp_bin).expect("hash v2");
+        let _ = fs::remove_file(&tmp_bin);
+
+        assert_ne!(h1, h2);
+        let cached_after = compute_binary_build_hash();
+        assert_eq!(cached_after, cached_before);
+        assert_eq!(cached_after.as_ptr(), cached_ptr_before);
     }
 }

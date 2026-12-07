@@ -90,12 +90,17 @@ pub(crate) fn dispatch_authenticated_request(
                 Ok(auth_ns) => match state.backend.teach_rule(
                     &sess.canonical_workspace_root,
                     &auth_ns,
+                    sess.effective_egress_mode,
                     sess.origin_trace_id.as_deref(),
                     &r,
                 ) {
                     Ok(ok) => IpcResponse::TeachRule(ok),
                     Err(message) => {
-                        let code = if message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED") {
+                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
+                            "POLICY_TAMPER_DETECTED"
+                        } else if message.starts_with("POLICY_EGRESS_DENIED") {
+                            "POLICY_EGRESS_DENIED"
+                        } else if message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED") {
                             "PERMISSION_DENIED"
                         } else {
                             "TEACH_RULE_BACKEND_ERROR"

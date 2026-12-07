@@ -63,14 +63,27 @@ impl CortexCoreBackend {
         params: &BackendRecallParams,
         suppress_code_db: bool,
     ) -> Result<BackendRecallOutput, String> {
+        self.recall_with_code_db_policy_and_standing_rules(params, suppress_code_db, false)
+    }
+
+    pub(crate) fn recall_with_code_db_policy_and_standing_rules(
+        &self,
+        params: &BackendRecallParams,
+        suppress_code_db: bool,
+        include_standing_rules: bool,
+    ) -> Result<BackendRecallOutput, String> {
         self.sync_external_sqlite_wal()?;
+        let effective_now = self
+            .now_iso_override
+            .clone()
+            .unwrap_or_else(super::monotonic_iso8601_utc);
         let core_req = RecallRequest {
             query: &params.query,
             namespace: &params.namespace,
             egress_mode: params.egress_mode,
             top_k: 12,
             token_budget: params.token_budget,
-            now_iso_opt: self.now_iso_override.as_deref(),
+            now_iso_opt: Some(effective_now.as_str()),
         };
         let code_pool_opt = if suppress_code_db {
             None
@@ -103,7 +116,7 @@ impl CortexCoreBackend {
 
         let mut review_reminders = Vec::new();
         let mut node_wal_seqs = HashMap::with_capacity(resp.active_hits.len());
-        let active_nodes = resp
+        let mut active_nodes: Vec<RecallNodeItem> = resp
             .active_hits
             .into_iter()
             .map(|h| {
@@ -130,7 +143,7 @@ impl CortexCoreBackend {
             })
             .collect();
 
-        let code_symbols = resp
+        let code_symbols: Vec<CodeSymbolItem> = resp
             .code_symbols
             .into_iter()
             .map(|sym| CodeSymbolItem {
@@ -141,6 +154,87 @@ impl CortexCoreBackend {
                 doc_summary: format_code_symbol_doc_summary(sym.doc_summary, &sym.outgoing_relations),
             })
             .collect();
+
+        if include_standing_rules
+            && !resp.chatter_abstained
+            && !params.query.trim().is_empty()
+        {
+            let effective_body_tokens = params
+                .token_budget
+                .max(64)
+                .saturating_sub(cortex_core::HEX_NONCE_PAIR_TOKENS);
+            let has_tail = !code_symbols.is_empty() || !review_reminders.is_empty();
+            let active_budget_tokens = if has_tail {
+                (effective_body_tokens * 85) / 100
+            } else {
+                effective_body_tokens
+            };
+            let standing_cap_tokens = cortex_core::retrieval::MAX_STANDING_WORKFLOW_TOKENS
+                .min(active_budget_tokens / 3);
+            let standing_rules = {
+                let existing_uids: HashSet<&str> =
+                    active_nodes.iter().map(|n| n.uid.as_str()).collect();
+                cortex_core::retrieval::collect_standing_workflow_rules(
+                    &snap,
+                    &params.namespace,
+                    params.egress_mode,
+                    Some(effective_now.as_str()),
+                    &existing_uids,
+                    cortex_core::retrieval::MAX_STANDING_WORKFLOW_RULES,
+                    standing_cap_tokens,
+                )
+            };
+            if !standing_rules.is_empty() {
+                let estimate_item_tokens = |item: &RecallNodeItem| -> usize {
+                    cortex_core::retrieval::estimate_standing_rule_tokens(
+                        &item.uid,
+                        &item.title,
+                        &item.body,
+                    )
+                };
+                let standing_tokens: usize =
+                    standing_rules.iter().map(|r| r.estimated_tokens).sum();
+                let mut used_active: usize = active_nodes.iter().map(estimate_item_tokens).sum();
+                // Never displace Rank #1–#2 task ADRs; only trim Rank #3+ when needed so compact
+                // standing workflow rules fit cleanly inside the Step-1 envelope budget (`DF-314-45`).
+                while active_nodes.len() > 2
+                    && used_active.saturating_add(standing_tokens) > active_budget_tokens
+                {
+                    if let Some(popped) = active_nodes.pop() {
+                        used_active = used_active.saturating_sub(estimate_item_tokens(&popped));
+                    }
+                }
+                let task_adr_count = active_nodes.len();
+                for rule in standing_rules {
+                    let fits_directly =
+                        used_active.saturating_add(rule.estimated_tokens) <= active_budget_tokens;
+                    let shares_two_adr_budget =
+                        task_adr_count <= 2 && params.token_budget >= 256;
+                    if !fits_directly && !shares_two_adr_budget {
+                        continue;
+                    }
+                    used_active = used_active.saturating_add(rule.estimated_tokens);
+                    node_wal_seqs.insert(rule.uid.clone(), rule.wal_seq.max(1));
+                    if rule.review_due {
+                        review_reminders.push(ReviewReminderItem {
+                            uid: rule.uid.clone(),
+                            title: rule.title.clone(),
+                            review_horizon_days: rule.review_horizon_days,
+                        });
+                    }
+                    active_nodes.push(RecallNodeItem {
+                        uid: rule.uid,
+                        node_type: rule.node_type.as_str().to_string(),
+                        title: rule.title,
+                        body: rule.body,
+                        epistemic_status: rule.epistemic_status.as_str().to_string(),
+                        reversibility: rule.reversibility.as_str().to_string(),
+                        sensitivity: rule.sensitivity.as_str().to_string(),
+                        omitted_clauses: 0,
+                    });
+                }
+            }
+        }
 
         Ok(BackendRecallOutput {
             envelope: RecallEnvelopeData {
@@ -178,12 +272,19 @@ impl RecallBackend for CortexCoreBackend {
 
     fn teach_rule(
         &self,
-        _workspace_root: &Path,
+        workspace_root: &Path,
         authorized_namespace: &str,
+        egress_mode: &'static str,
         origin_trace_id: Option<&str>,
         req: &TeachRuleRequest,
     ) -> Result<TeachRuleResponse, String> {
-        self.exec_teach_rule(authorized_namespace, origin_trace_id, req)
+        self.exec_teach_rule(
+            Some(workspace_root),
+            authorized_namespace,
+            egress_mode,
+            origin_trace_id,
+            req,
+        )
     }
 
     fn socratic_explain(
@@ -276,6 +377,24 @@ pub(crate) fn execute_recall_context(
         active_paths: req.active_paths.clone(),
     };
 
+    let scoped_key_opt = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sid| {
+            compute_scoped_session_key_with_epoch(
+                sid,
+                &params.namespace,
+                session.effective_egress_mode,
+                session.origin_trace_id.as_deref(),
+                req.compaction_epoch.as_deref(),
+            )
+        });
+    let is_fresh_scoped_session = scoped_key_opt
+        .as_deref()
+        .is_some_and(|key| !state.session_dedup.has_session(Some(key)));
+
     let mut raw_out = if let Some(cb) = state.backend.as_cortex_backend() {
         let suppress_code_db = match cb.resolve_verified_repo_scip_ceiling_and_sync_constitution(
             &session.canonical_workspace_root,
@@ -299,8 +418,12 @@ pub(crate) fn execute_recall_context(
                 return Err(("RECALL_BACKEND_ERROR".to_string(), msg));
             }
         };
-        cb.recall_with_code_db_policy(&params, suppress_code_db)
-            .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
+        cb.recall_with_code_db_policy_and_standing_rules(
+            &params,
+            suppress_code_db,
+            is_fresh_scoped_session,
+        )
+        .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
     } else {
         state
             .backend
@@ -361,20 +484,6 @@ pub(crate) fn execute_recall_context(
         session.effective_egress_mode,
         is_subagent,
     );
-    let scoped_key_opt = req
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|sid| {
-            compute_scoped_session_key_with_epoch(
-                sid,
-                &params.namespace,
-                session.effective_egress_mode,
-                session.origin_trace_id.as_deref(),
-                req.compaction_epoch.as_deref(),
-            )
-        });
     let (deduped, session_nonce_opt, saved_tokens) = state
         .session_dedup
         .filter_envelope_scoped_with_grant_deltas(
@@ -1042,6 +1151,273 @@ mod tests {
                 .find_live_node_in_namespace(ws_ns, "AX-TAMPER")
                 .is_none()
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df314_21_production_backend_emits_review_reminders_without_now_iso_override() {
+        use cortex_core::{
+            ApprovalAttestation, EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity,
+            StageStatus,
+        };
+
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-rpc-df314-21-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ch = base.join("cortex-home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = "ws:df31421reviewhorizontest000000";
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "df314-21-test".to_string(),
+        };
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "DEC-HORIZON-EXPIRED".to_string(),
+                    namespace: ws_ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Legacy Payment Gateway Horizon".to_string(),
+                    body: "Enforce payment gateway idempotency tokens and bounded timeout retries."
+                        .to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2020-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(30),
+                    created_at: "2020-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert expired horizon decision");
+
+        // 1. Production constructor `CortexCoreBackend::new` (no `now_iso_override`) falls back to
+        //    `monotonic_iso8601_utc()` and emits `<review_reminders>` for the expired decision.
+        let prod_backend = Arc::new(CortexCoreBackend::new(Arc::clone(&engine)).with_cortex_home(&ch));
+        let prod_state = DaemonState::new(
+            DaemonConfig::default(),
+            prod_backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon,
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        let req = RecallContextRequest {
+            query: "payment gateway idempotency tokens timeout retries".to_string(),
+            namespace: None,
+            token_budget: 1200,
+            session_id: None,
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+        };
+        let prod_resp = execute_recall_context(&req, &sess, &prod_state).expect("prod recall");
+        assert!(
+            prod_resp.xml_context.contains("<review_reminders>"),
+            "DF-314-21: production CortexCoreBackend::new must emit <review_reminders>: {}",
+            prod_resp.xml_context
+        );
+        assert!(
+            prod_resp
+                .xml_context
+                .contains("<reminder uid=\"DEC-HORIZON-EXPIRED\" horizon_days=\"30\">"),
+            "DF-314-21: expected DEC-HORIZON-EXPIRED reminder, got: {}",
+            prod_resp.xml_context
+        );
+
+        // 2. Deterministic `with_now_iso` override stays exact for tests (9 days < 30-day horizon).
+        let det_backend = Arc::new(
+            CortexCoreBackend::with_now_iso(engine, "2020-01-10T00:00:00Z").with_cortex_home(&ch),
+        );
+        let det_state = DaemonState::new(
+            DaemonConfig::default(),
+            det_backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let det_resp = execute_recall_context(&req, &sess, &det_state).expect("det recall");
+        assert!(
+            !det_resp.xml_context.contains("<review_reminders>"),
+            "deterministic with_now_iso before horizon must NOT emit <review_reminders>: {}",
+            det_resp.xml_context
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df314_45_step1_standing_rules_inject_dedup_reemit_after_compaction_and_enforce_walls() {
+        use cortex_core::{
+            ApprovalAttestation, EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity,
+            StageStatus,
+        };
+
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-rpc-df314-45-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ch = base.join("cortex-home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = "ws:df31445standingruletest0000000";
+        let other_ns = "ws:df31445othernamespace000000000";
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "df314-45-test".to_string(),
+        };
+        let insert_rule = |uid: &str, ns: &str, sens: Sensitivity, title: &str, body: &str| {
+            engine
+                .insert_node_attested(
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: NodeType::Rule,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(sens),
+                        model_id: None,
+                        valid_from: "2026-12-01T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-12-01T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .expect("insert rule");
+        };
+
+        insert_rule(
+            "RULE-BRANCH-OFF-MAIN",
+            ws_ns,
+            Sensitivity::Shareable,
+            "Branch Off Main Before Edits",
+            "Before multi-file edits, check the active Git branch; switch to feat/<slug> if on main.",
+        );
+        insert_rule(
+            "RULE-LOCAL-ONLY-SECRET",
+            ws_ns,
+            Sensitivity::LocalOnly,
+            "Internal Vault Rotation",
+            "Rotate local HSM keys through the private workstation bastion only.",
+        );
+        insert_rule(
+            "RULE-OTHER-TENANT",
+            other_ns,
+            Sensitivity::Public,
+            "Foreign Tenant Rule",
+            "Foreign workspace rule that must never cross namespace walls.",
+        );
+
+        let backend = Arc::new(
+            CortexCoreBackend::with_now_iso(engine, "2026-12-06T00:00:00Z").with_cortex_home(&ch),
+        );
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let cloud_sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+
+        // 0. Stateless recall (`session_id: None`, e.g. `cortex eval --suite recall-e2e`) MUST NOT
+        //    inject standing rules on an unrelated prompt (OOD abstention preserved 100%).
+        let stateless = execute_recall_context(
+            &RecallContextRequest {
+                query: "refactor telemetry histogram buckets for latency reporting".to_string(),
+                namespace: None,
+                token_budget: 1200,
+                session_id: None,
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &cloud_sess,
+            &state,
+        )
+        .expect("stateless recall");
+        assert_eq!(stateless.matched_nodes, 0);
+        assert!(!stateless.xml_context.contains("RULE-BRANCH-OFF-MAIN"));
+
+        // 1. Fresh scoped session Step 1 on unrelated prompt injects `RULE-BRANCH-OFF-MAIN`,
+        //    hides `RULE-LOCAL-ONLY-SECRET` (`cloud_llm` wall) and `RULE-OTHER-TENANT` (BOLA wall),
+        //    and fits strictly within the 1200-token BPE budget.
+        let step1_req = RecallContextRequest {
+            query: "refactor telemetry histogram buckets for latency reporting".to_string(),
+            namespace: None,
+            token_budget: 1200,
+            session_id: Some("sess-df45-main".to_string()),
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+        };
+        let step1 = execute_recall_context(&step1_req, &cloud_sess, &state).expect("step 1");
+        assert_eq!(step1.matched_nodes, 1);
+        assert!(step1.xml_context.contains("RULE-BRANCH-OFF-MAIN"));
+        assert!(!step1.xml_context.contains("RULE-LOCAL-ONLY-SECRET"));
+        assert!(!step1.xml_context.contains("RULE-OTHER-TENANT"));
+        assert!(
+            cortex_core::estimate_bpe_tokens(&step1.xml_context) <= 1200,
+            "Step-1 standing-rule envelope must fit strictly inside 1200 BPE tokens"
+        );
+
+        // 2. Step 2 on the same session suppresses repeat injection completely!
+        let step2 = execute_recall_context(
+            &RecallContextRequest {
+                query: "implement csv export formatter for quarterly reports".to_string(),
+                ..step1_req.clone()
+            },
+            &cloud_sess,
+            &state,
+        )
+        .expect("step 2");
+        assert_eq!(step2.matched_nodes, 0);
+        assert!(!step2.xml_context.contains("RULE-BRANCH-OFF-MAIN"));
+
+        // 3. After `compaction_epoch` advances, standing rule cleanly re-emits once and then re-suppresses!
+        let post_compact_req = RecallContextRequest {
+            compaction_epoch: Some("count=1".to_string()),
+            ..step1_req.clone()
+        };
+        let step3 = execute_recall_context(&post_compact_req, &cloud_sess, &state)
+            .expect("step 3 post-compaction");
+        assert_eq!(step3.matched_nodes, 1);
+        assert!(step3.xml_context.contains("RULE-BRANCH-OFF-MAIN"));
+        let step4 = execute_recall_context(&post_compact_req, &cloud_sess, &state)
+            .expect("step 4 post-compaction dedup");
+        assert_eq!(step4.matched_nodes, 0);
+
+        // 4. Verified `strictly_local` fresh session sees BOTH `RULE-LOCAL-ONLY-SECRET` and
+        //    `RULE-BRANCH-OFF-MAIN`, while still enforcing namespace isolation against `other_ns`!
+        let local_sess = AuthenticatedSession {
+            effective_egress_mode: "strictly_local",
+            ..cloud_sess
+        };
+        let local_step1 = execute_recall_context(&step1_req, &local_sess, &state)
+            .expect("strictly_local step 1");
+        assert_eq!(local_step1.matched_nodes, 2);
+        assert!(local_step1.xml_context.contains("RULE-LOCAL-ONLY-SECRET"));
+        assert!(local_step1.xml_context.contains("RULE-BRANCH-OFF-MAIN"));
+        assert!(!local_step1.xml_context.contains("RULE-OTHER-TENANT"));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1111,6 +1111,13 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
             let doc_sens_str = doc_sensitivity.as_str();
             for sym in &doc.symbols {
                 let display = derive_display_name(&sym.symbol, &sym.display_name);
+                if crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
+                    &sym.symbol,
+                    &display,
+                    &sym.kind,
+                ) {
+                    continue;
+                }
                 let doc_summary = if sym.documentation.is_empty() {
                     None
                 } else {
@@ -1155,6 +1162,7 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
                 .iter()
                 .filter(|o| {
                     !o.symbol.is_empty()
+                        && !crate::scip_prune::is_synthetic_rust_slice_impl_symbol(&o.symbol, "", "")
                         && (o.symbol_roles & SCIP_ROLE_DEFINITION) != 0
                         && o.enclosing_range.len() >= 3
                 })
@@ -1162,7 +1170,9 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
                 .collect();
 
             for occ in &doc.occurrences {
-                if occ.symbol.is_empty() {
+                if occ.symbol.is_empty()
+                    || crate::scip_prune::is_synthetic_rust_slice_impl_symbol(&occ.symbol, "", "")
+                {
                     continue;
                 }
                 let stub_kind = if occ.symbol.starts_with("local ") {
@@ -1225,6 +1235,14 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
             }
 
             for sym in &doc.symbols {
+                let display = derive_display_name(&sym.symbol, &sym.display_name);
+                if crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
+                    &sym.symbol,
+                    &display,
+                    &sym.kind,
+                ) {
+                    continue;
+                }
                 let src_kind = global_symbol_kinds
                     .get(&sym.symbol)
                     .map(String::as_str)
@@ -1840,6 +1858,109 @@ mod tests {
                 "IMPLEMENTS".to_string()
             )),
             "struct field referencing trait MUST NEVER classify as IMPLEMENTS, got: {rels:?}"
+        );
+    }
+
+    #[test]
+    fn df314_03b_ingest_filters_synthetic_rust_slice_impl_symbols_without_fk_errors() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+
+        let real_enum = "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/ProjectMarkerKind#";
+        let synth_slice =
+            "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/impl#[ProjectMarkerKind]";
+        let synth_derived_bracket =
+            "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/[AnonSlice]#";
+        let real_method =
+            "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/vec/impl#[`Vec<T, A>`]len().";
+
+        let index = ScipParsedIndex {
+            tool_name: Some("rust-analyzer".to_string()),
+            tool_version: Some("0.4".to_string()),
+            documents: vec![ScipParsedDocument {
+                relative_path: "crates/cortex-cli/src/scip_runner/dirs.rs".to_string(),
+                language: "rust".to_string(),
+                symbols: vec![
+                    ScipParsedSymbol {
+                        symbol: real_enum.to_string(),
+                        kind: "Enum".to_string(),
+                        display_name: "ProjectMarkerKind".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: synth_slice.to_string(),
+                        kind: "TypeAlias".to_string(),
+                        display_name: "[ProjectMarkerKind]".to_string(),
+                        relationships: vec![ScipProtoRelationship {
+                            dst_symbol: real_enum.to_string(),
+                            is_reference: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: synth_derived_bracket.to_string(),
+                        kind: "TypeAlias".to_string(),
+                        display_name: String::new(),
+                        relationships: vec![ScipProtoRelationship {
+                            dst_symbol: real_enum.to_string(),
+                            is_reference: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: real_method.to_string(),
+                        kind: "Method".to_string(),
+                        display_name: "len".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                occurrences: vec![
+                    ScipParsedOccurrence {
+                        range: vec![1, 0, 10],
+                        enclosing_range: vec![1, 0, 5, 1],
+                        symbol: synth_slice.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    ScipParsedOccurrence {
+                        range: vec![2, 0, 10],
+                        enclosing_range: Vec::new(),
+                        symbol: real_enum.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                ],
+                relationships: Vec::new(),
+            }],
+            ..Default::default()
+        };
+
+        ingest_parsed_scip_index_for_namespace(
+            &conn,
+            "ns-synth",
+            Sensitivity::Public,
+            &index,
+            "ddd444",
+            "2026-12-06T00:00:00Z",
+        )
+        .expect("ingest should skip synthetic slice impl cleanly without FK errors");
+
+        let mut stmt = conn
+            .prepare("SELECT symbol FROM scip_symbols WHERE namespace = ?1 ORDER BY symbol ASC")
+            .expect("prepare");
+        let stored: Vec<String> = stmt
+            .query_map(params!["ns-synth"], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+
+        assert!(stored.iter().any(|s| s == real_enum));
+        assert!(stored.iter().any(|s| s == real_method));
+        assert!(
+            stored
+                .iter()
+                .all(|s| s != synth_slice && s != synth_derived_bracket),
+            "synthetic slice-impl TypeAlias must be filtered at ingest: {stored:?}"
         );
     }
 }

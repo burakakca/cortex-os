@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::doctor::env_checks::find_binary_in_sanitized_path;
+use crate::doctor::scip_checks::run_doc05_scip_and_lockfile_advisories;
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
 use crate::model_install::load_model_lockfile_nofollow;
@@ -456,6 +457,7 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
 
     // --- DOC-05: SCIP cache, Node >= 18 LTS, & toolchain SHA-256 ---
     let mut doc05_ok = true;
+    let mut doc05_warn = false;
     let mut doc05_sandbox_restricted = false;
     let mut doc05_parts = Vec::new();
     let mut doc05_rem = None;
@@ -611,6 +613,21 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
             record(CanonicalExitCode::ShallowRepoOrUsage, msg);
         }
     }
+    let scip_adv = run_doc05_scip_and_lockfile_advisories(opts, euid);
+    doc05_parts.extend(scip_adv.detail_parts);
+    if let Some((code, msg)) = scip_adv.failure {
+        doc05_ok = false;
+        record(code, msg);
+    }
+    if scip_adv.sandbox_restricted {
+        doc05_sandbox_restricted = true;
+    }
+    if scip_adv.warn {
+        doc05_warn = true;
+    }
+    if doc05_rem.is_none() {
+        doc05_rem = scip_adv.remediation;
+    }
     checks.push(DoctorCheckResult {
         id: "DOC-05".to_string(),
         title: "SCIP 8-10 GiB Cache, Node Runtime & Toolchain SHA-256".to_string(),
@@ -618,6 +635,8 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
             "failed"
         } else if doc05_sandbox_restricted {
             "sandbox_restricted"
+        } else if doc05_warn {
+            "warn"
         } else {
             "ok"
         }

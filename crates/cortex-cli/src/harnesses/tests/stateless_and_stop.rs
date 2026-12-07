@@ -929,20 +929,30 @@ fn v36_p3_session_aliases_compaction_epoch_and_constitutional_dedup() {
     let sess = "chat-p3-dedup";
     cleanup_stateless_markers(&ws, &[sess]);
 
-    // Turn 1 (baseline epoch): emits AX-001.
-    let t1 = build_stateless_offline_xml_fallback_deduped_with_epoch(&ws, "query alpha", Some(sess), None);
+    // Turn 1 (baseline epoch): emits AX-001 when query matches axiom keywords.
+    let t1 = build_stateless_offline_xml_fallback_deduped_with_epoch(
+        &ws,
+        "PreToolUse security invariants",
+        Some(sess),
+        None,
+    );
     assert!(matches!(t1, StatelessFallbackOutcome::Emit(ref xml) if xml.contains("AX-001")));
 
-    // Turn 2 (varying query, same epoch): suppressed!
+    // Turn 2 (varying query matching same axiom, same epoch): suppressed!
     assert_eq!(
-        build_stateless_offline_xml_fallback_deduped_with_epoch(&ws, "completely different beta", Some(sess), None),
+        build_stateless_offline_xml_fallback_deduped_with_epoch(
+            &ws,
+            "completely different PreToolUse invariants",
+            Some(sess),
+            None,
+        ),
         StatelessFallbackOutcome::AlreadyEmittedForSession
     );
 
     // Turn 3 (compaction epoch bumped): re-injects AX-001 once!
     let t3 = build_stateless_offline_xml_fallback_deduped_with_epoch(
         &ws,
-        "post compaction gamma",
+        "post compaction PreToolUse invariants",
         Some(sess),
         Some("count=1"),
     );
@@ -952,7 +962,7 @@ fn v36_p3_session_aliases_compaction_epoch_and_constitutional_dedup() {
     assert_eq!(
         build_stateless_offline_xml_fallback_deduped_with_epoch(
             &ws,
-            "subsequent turn delta",
+            "subsequent turn PreToolUse security",
             Some(sess),
             Some("count=1"),
         ),
@@ -963,7 +973,7 @@ fn v36_p3_session_aliases_compaction_epoch_and_constitutional_dedup() {
     write_const("Never bypass PreToolUse or secret boundaries.");
     let t5 = build_stateless_offline_xml_fallback_deduped_with_epoch(
         &ws,
-        "after edit epsilon",
+        "after edit secret boundaries",
         Some(sess),
         Some("count=1"),
     );
@@ -999,5 +1009,153 @@ fn v36_p3_session_aliases_compaction_epoch_and_constitutional_dedup() {
     assert!(e4.active_nodes.is_empty());
 
     cleanup_stateless_markers(&ws, &[sess]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn df314_20_stateless_fallback_abstains_on_ood_and_prioritizes_higher_hit_signed_adr() {
+    let tmp = temp_test_dir("df314-20-ood");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(ws.join("_genesis")).unwrap();
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+
+    // 1. Even with a small candidate pool (<= 3 axioms) and a signed ADR, an OOD prompt with
+    //    zero keyword overlap MUST abstain (`None` / `NoLocalSnapshot`).
+    let doc = cortex_core::Constitution::default_profile();
+    fs::write(ws.join("_genesis/constitution.yaml"), doc.to_yaml_string()).unwrap();
+    assert!(
+        build_stateless_offline_xml_fallback(&ws, "hello weather coffee").is_none(),
+        "OOD prompt must not inject constitution axioms unconditionally"
+    );
+    let sess = "sess-df314-20-ood";
+    cleanup_stateless_markers(&ws, &[sess]);
+    assert_eq!(
+        build_stateless_offline_xml_fallback_deduped(&ws, "hello weather coffee", Some(sess)),
+        StatelessFallbackOutcome::NoLocalSnapshot
+    );
+
+    let key = seed_ephemeral_maintainer(&tmp, &ws, "alice", None);
+    write_signed_adr(
+        &ws,
+        &key,
+        "alice",
+        "docs/adr/105-redis-cache.md",
+        "---\nuid: \"ADR-105\"\ntitle: \"Redis Cache Invalidation\"\nsensitivity: \"shareable\"\n---\n\nInvalidate distributed Redis cache entries using versioned keys.\n",
+        "2026-11-18T12:00:00Z",
+    );
+    assert!(
+        build_stateless_offline_xml_fallback(&ws, "hello weather coffee").is_none(),
+        "OOD prompt must abstain even when both constitution and signed ADR exist"
+    );
+
+    // 2. Relevant axiom query emits only matched axioms without unrelated signed ADRs.
+    let ax_xml = build_stateless_offline_xml_fallback(&ws, "idempotency timeouts")
+        .expect("matching axiom query must emit");
+    assert!(ax_xml.contains("AX-001"), "expected AX-001 in {ax_xml}");
+    assert!(!ax_xml.contains("AX-002"), "unrelated AX-002 must not inject: {ax_xml}");
+    assert!(!ax_xml.contains("ADR-105"), "unrelated ADR-105 must not inject: {ax_xml}");
+
+    // 3. Modest constitutional tie-break (+2 instead of +1000) must NOT drown a higher-hit
+    //    signed ADR out of the top-8 selection when 8 axioms each match only 1 shared keyword.
+    let mut big_const = cortex_core::Constitution::default_profile();
+    big_const.axioms = (1..=8)
+        .map(|i| cortex_core::ConstitutionAxiom {
+            id: format!("AX-{i:03}"),
+            statement: format!("Enforce distributed discipline rule number {i}."),
+            reversibility: cortex_core::Reversibility::OneWayDoor,
+            weight: 0.95,
+            review_horizon_days: 180,
+        })
+        .collect();
+    fs::write(
+        ws.join("_genesis/constitution.yaml"),
+        big_const.to_yaml_string(),
+    )
+    .unwrap();
+
+    let ranked_xml = build_stateless_offline_xml_fallback(
+        &ws,
+        "distributed Redis cache invalidation versioned",
+    )
+    .expect("higher-hit signed ADR must appear in offline fallback");
+    assert!(
+        ranked_xml.contains("ADR-105"),
+        "4-hit signed ADR must beat 1-hit axioms instead of being drowned by +1000 bias: {ranked_xml}"
+    );
+
+    cleanup_stateless_markers(&ws, &[sess]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn df314_27_prose_prompt_exemption_is_claude_only_and_depth_zero_strict() {
+    use crate::harnesses::HarnessId;
+    use crate::harnesses::guard_core::{
+        evaluate_pre_tool_use_for_harness, evaluate_pre_tool_use_payload,
+    };
+    use serde_json::json;
+
+    let tmp = temp_test_dir("df314-27-prompt-scope");
+    let ws = tmp.join("ws");
+    let home = tmp.join("home");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    let ws_s = ws.to_string_lossy().to_string();
+    let suppression_probe = concat!("// cortex-", "ignore");
+
+    // 1. Non-Claude harnesses (all 5 + harness-less `None`) MUST deny `Agent`/`Task`/`WebFetch`
+    //    carrying `{ "prompt": ".env" }` or an inline suppression directive.
+    for tool in ["Agent", "Task", "WebFetch"] {
+        for (kind, prompt_val) in [("secret_path", ".env"), ("suppression", suppression_probe)] {
+            let payload = json!({
+                "cwd": ws_s,
+                "tool_name": tool,
+                "tool_input": { "prompt": prompt_val }
+            });
+            for harness in [
+                HarnessId::OpenCode,
+                HarnessId::Cursor,
+                HarnessId::Antigravity,
+                HarnessId::Pi,
+                HarnessId::GeminiLegacy,
+            ] {
+                let dec =
+                    evaluate_pre_tool_use_for_harness(harness, &payload, Some(&ws), Some(&home));
+                assert_eq!(
+                    dec.decision, "deny",
+                    "non-Claude harness {harness:?} must deny {tool}({kind}): {dec:?}"
+                );
+            }
+            let none_dec = evaluate_pre_tool_use_payload(&payload, Some(&ws), Some(&home));
+            assert_eq!(
+                none_dec.decision, "deny",
+                "harness-less None must deny {tool}({kind}): {none_dec:?}"
+            );
+        }
+    }
+
+    // 2. Even on Claude, `skip_prose_prompt_leaf` applies ONLY at `depth == 0` of `tool_input`;
+    //    nested `{ "nested": { "prompt": ".env" } }` and nested suppression MUST deny!
+    for tool in ["Agent", "Task", "WebFetch"] {
+        for (kind, prompt_val) in [("secret_path", ".env"), ("suppression", suppression_probe)] {
+            let nested_payload = json!({
+                "cwd": ws_s,
+                "tool_name": tool,
+                "tool_input": { "nested": { "prompt": prompt_val } }
+            });
+            let dec = evaluate_pre_tool_use_for_harness(
+                HarnessId::Claude,
+                &nested_payload,
+                Some(&ws),
+                Some(&home),
+            );
+            assert_eq!(
+                dec.decision, "deny",
+                "Claude {tool} must deny nested prompt ({kind}): {dec:?}"
+            );
+        }
+    }
+
     let _ = fs::remove_dir_all(&tmp);
 }

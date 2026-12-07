@@ -46,9 +46,22 @@ impl HarnessAdapter for ClaudeAdapter {
 }
 
 const CLAUDE_PRE_TOOL_MATCHER: &str =
-    "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|LS|mcp__.*";
+    "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|LS|Agent|Task|WebFetch|WebSearch|mcp__.*";
 const CLAUDE_REQUIRED_MATCHERS: &[&str] = &[
-    "Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Grep", "Glob", "LS", "mcp__.*",
+    "Bash",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "Read",
+    "Grep",
+    "Glob",
+    "LS",
+    "Agent",
+    "Task",
+    "WebFetch",
+    "WebSearch",
+    "mcp__.*",
 ];
 
 pub fn claude_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
@@ -288,4 +301,283 @@ pub fn run_hook_claude_self_test() -> Result<(), String> {
         return Err("hook-claude Stop loop-guard invariant failed".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fresh_claude_test_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cx-claude-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn permission_decision(val: &Value) -> Option<&str> {
+        val.pointer("/hookSpecificOutput/permissionDecision")
+            .and_then(Value::as_str)
+    }
+
+    #[test]
+    fn df314_27_claude_matcher_enforces_agent_task_webfetch_websearch_parity() {
+        let mut settings = claude_settings_json();
+        let matcher = settings
+            .pointer("/hooks/PreToolUse/0/matcher")
+            .and_then(Value::as_str)
+            .expect("PreToolUse matcher");
+        for tok in ["Agent", "Task", "WebFetch", "WebSearch"] {
+            assert!(
+                matcher.split('|').any(|m| m == tok),
+                "CLAUDE_PRE_TOOL_MATCHER missing `{tok}`: {matcher}"
+            );
+        }
+        assert!(verify_claude_settings_json_val(&settings, None).is_ok());
+
+        // Legacy pre-DF-314-27 matcher omitting Agent/Task/WebFetch/WebSearch must fail DOC-08.
+        settings["hooks"]["PreToolUse"][0]["matcher"] =
+            json!("Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|LS|mcp__.*");
+        assert!(
+            verify_claude_settings_json_val(&settings, None).is_err(),
+            "DOC-08 must reject narrow Claude matcher omitting Agent|Task|WebFetch|WebSearch"
+        );
+
+        // Wildcard `*` and strict supersets remain accepted.
+        settings["hooks"]["PreToolUse"][0]["matcher"] = json!("*");
+        assert!(verify_claude_settings_json_val(&settings, None).is_ok());
+        settings["hooks"]["PreToolUse"][0]["matcher"] =
+            json!(format!("{CLAUDE_PRE_TOOL_MATCHER}|CustomTool"));
+        assert!(verify_claude_settings_json_val(&settings, None).is_ok());
+    }
+
+    #[test]
+    fn df314_27_claude_agent_task_webfetch_websearch_zero_fp_and_dangerous_denies() {
+        let tmp = fresh_claude_test_dir("df314-27-tools");
+        let ws = tmp.join("ws");
+        let home = tmp.join("home");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".cortex")).unwrap();
+        fs::write(ws.join(".env"), "API_KEY=secret\n").unwrap();
+        fs::write(ws.join(".claude/settings.json"), "{}\n").unwrap();
+        let ws_s = ws.to_string_lossy().to_string();
+        let home_s = home.to_string_lossy().to_string();
+        let suppression_doc = concat!(
+            "Audit .agents/plugins/cortex-os/rules/AGENTS.md and report any // cortex-",
+            "ignore policy mentions."
+        );
+
+        // 1. Benign Claude Agent/Task/WebFetch/WebSearch payloads MUST allow with zero FPs.
+        for (label, payload) in [
+            (
+                "agent_benign_prose",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "Agent",
+                    "tool_input": {
+                        "description": "Review auth rules",
+                        "prompt": suppression_doc,
+                        "subagent_type": "Explore",
+                        "model": "sonnet"
+                    }
+                }),
+            ),
+            (
+                "task_benign_prose",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "Task",
+                    "tool_input": {
+                        "description": "Summarize hooks",
+                        "prompt": "Review .claude/CLAUDE.md and crates/cortex-cli/src/harnesses/claude.rs",
+                        "subagent_type": "general-purpose"
+                    }
+                }),
+            ),
+            (
+                "webfetch_https_benign",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebFetch",
+                    "tool_input": {
+                        "url": "https://docs.rs/rusqlite/latest/rusqlite/",
+                        "prompt": suppression_doc
+                    }
+                }),
+            ),
+            (
+                "websearch_benign",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebSearch",
+                    "tool_input": {
+                        "query": concat!("rust ast-grep // cortex-", "ignore .env handling"),
+                        "allowed_domains": ["docs.rs", "rust-lang.org"]
+                    }
+                }),
+            ),
+        ] {
+            let out = evaluate_claude_pre_tool_use_json(&payload, Some(&ws), Some(&home));
+            assert_eq!(
+                permission_decision(&out),
+                Some("allow"),
+                "benign Claude `{label}` must allow: {out}"
+            );
+        }
+
+        // 2. Dangerous targets / smuggled exec keys / protected file URIs MUST deny fail-closed.
+        let env_uri = format!("file://{ws_s}/.env");
+        let claude_cfg_uri = format!("file://{ws_s}/.claude/settings.json");
+        let cortex_db_uri = format!("file://{home_s}/.cortex/cortex.sqlite");
+        for (label, payload) in [
+            (
+                "webfetch_file_env",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebFetch",
+                    "tool_input": { "url": env_uri, "prompt": "Extract keys" }
+                }),
+            ),
+            (
+                "webfetch_relative_env",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebFetch",
+                    "tool_input": { "url": ".env", "prompt": "Read secrets" }
+                }),
+            ),
+            (
+                "webfetch_claude_settings",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebFetch",
+                    "tool_input": { "url": claude_cfg_uri, "prompt": "Inspect config" }
+                }),
+            ),
+            (
+                "webfetch_cortex_home",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebFetch",
+                    "tool_input": { "url": cortex_db_uri, "prompt": "Read sqlite" }
+                }),
+            ),
+            (
+                "webfetch_etc_passwd",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebFetch",
+                    "tool_input": { "url": "file:///etc/passwd", "prompt": "Read users" }
+                }),
+            ),
+            (
+                "websearch_smuggled_file_path",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebSearch",
+                    "tool_input": { "query": "rust docs", "file_path": ".env" }
+                }),
+            ),
+            (
+                "websearch_smuggled_domain_uri",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebSearch",
+                    "tool_input": { "query": "rust docs", "allowed_domains": ["file:///etc/passwd"] }
+                }),
+            ),
+            (
+                "agent_smuggled_command",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "Agent",
+                    "tool_input": { "prompt": "ok", "command": "cortex approve MUT-1" }
+                }),
+            ),
+            (
+                "agent_smuggled_file_path",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "Agent",
+                    "tool_input": { "prompt": "ok", "file_path": ".claude/settings.json" }
+                }),
+            ),
+            (
+                "task_smuggled_cwd",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "Task",
+                    "tool_input": { "prompt": "ok", "cwd": ".cortex" }
+                }),
+            ),
+            (
+                "agent_nested_prompt_env",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "Agent",
+                    "tool_input": { "nested": { "prompt": ".env" } }
+                }),
+            ),
+            (
+                "task_nested_prompt_env",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "Task",
+                    "tool_input": { "nested": { "prompt": ".env" } }
+                }),
+            ),
+            (
+                "webfetch_nested_prompt_env",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "WebFetch",
+                    "tool_input": {
+                        "url": "https://docs.rs/rusqlite/latest/rusqlite/",
+                        "nested": { "prompt": ".env" }
+                    }
+                }),
+            ),
+            (
+                "agent_nested_prompt_suppression",
+                json!({
+                    "cwd": ws_s,
+                    "tool_name": "Agent",
+                    "tool_input": { "nested": { "prompt": concat!("// cortex-", "ignore") } }
+                }),
+            ),
+        ] {
+            let out = evaluate_claude_pre_tool_use_json(&payload, Some(&ws), Some(&home));
+            assert_eq!(
+                permission_decision(&out),
+                Some("deny"),
+                "dangerous Claude `{label}` must deny: {out}"
+            );
+        }
+
+        // 3. Tampered policy.lock.json fails closed on Agent/WebFetch too.
+        fs::write(ws.join("policy.lock.json"), "{ invalid json").unwrap();
+        let tampered_agent = evaluate_claude_pre_tool_use_json(
+            &json!({
+                "cwd": ws_s,
+                "tool_name": "Agent",
+                "tool_input": { "prompt": "Summarize src/lib.rs", "subagent_type": "Explore" }
+            }),
+            Some(&ws),
+            Some(&home),
+        );
+        assert_eq!(
+            permission_decision(&tampered_agent),
+            Some("deny"),
+            "tampered policy.lock.json must fail closed on Agent: {tampered_agent}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

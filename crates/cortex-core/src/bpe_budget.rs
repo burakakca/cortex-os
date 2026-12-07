@@ -30,6 +30,70 @@ pub const DEFAULT_HOOK_TOKEN_BUDGET: usize = 1200;
 /// and untrusted-data preamble line.
 pub const HEX_NONCE_PAIR_TOKENS: usize = 40;
 
+/// Streaming single-source-of-truth BPE token accumulator (`DF-314-33`).
+///
+/// Models ASCII bytes at `4.0 B/token` (`ceil(ascii_bytes / 4.0)`) and non-ASCII UTF-8
+/// codepoints at `1.35 tokens/char` (`ceil(non_ascii_chars * 1.35)`) across one or more text
+/// slices without per-slice rounding drift or intermediate heap allocations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BpeSampleCounter {
+    total_bytes: usize,
+    ascii_bytes: usize,
+    non_ascii_chars: usize,
+}
+
+impl BpeSampleCounter {
+    /// Accumulate UTF-8 byte & ASCII/non-ASCII counts from `text`.
+    #[inline]
+    pub fn push(&mut self, text: &str) {
+        self.total_bytes = self.total_bytes.saturating_add(text.len());
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                self.ascii_bytes += 1;
+            } else {
+                self.non_ascii_chars += 1;
+            }
+        }
+    }
+
+    /// Total accumulated UTF-8 bytes.
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Estimated BPE tokens for all accumulated text using the canonical integer formula.
+    #[inline]
+    pub fn estimated_tokens(&self) -> usize {
+        let ascii_tokens = self.ascii_bytes.div_ceil(4);
+        let non_ascii_tokens = self.non_ascii_chars.saturating_mul(135).div_ceil(100);
+        ascii_tokens.saturating_add(non_ascii_tokens)
+    }
+
+    /// Compute the maximum UTF-8 XML body byte budget for `body_tokens`, calibrated against this
+    /// sample's exact [`estimate_bpe_tokens`] density plus ~30% ASCII XML tag/attribute overhead
+    /// (`DF-314-33`).
+    pub fn max_xml_body_bytes(&self, body_tokens: usize) -> usize {
+        if body_tokens == 0 {
+            return 0;
+        }
+        let ascii_cap = body_tokens.saturating_mul(4);
+        if self.total_bytes == 0 || self.non_ascii_chars == 0 {
+            return ascii_cap.max(256);
+        }
+        let xml_overhead_bytes = (self.total_bytes * 3) / 10;
+        let adj_bytes = self.total_bytes.saturating_add(xml_overhead_bytes);
+        let adj_tokens = self
+            .estimated_tokens()
+            .saturating_add(xml_overhead_bytes.div_ceil(4))
+            .max(1);
+        let scaled = (body_tokens as u128)
+            .saturating_mul(adj_bytes as u128)
+            / (adj_tokens as u128);
+        (scaled as usize).clamp(body_tokens, ascii_cap).max(256)
+    }
+}
+
 /// Estimate BPE token count for `text`:
 /// - ASCII bytes: `ceil(ascii_bytes / 4.0)`
 /// - Non-ASCII UTF-8 codepoints: `ceil(non_ascii_chars * 1.35)` (exact integer `(n * 135).div_ceil(100)`).
@@ -37,20 +101,9 @@ pub fn estimate_bpe_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-
-    let mut ascii_bytes = 0usize;
-    let mut non_ascii_chars = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii_bytes += 1;
-        } else {
-            non_ascii_chars += 1;
-        }
-    }
-
-    let ascii_tokens = ascii_bytes.div_ceil(4);
-    let non_ascii_tokens = non_ascii_chars.saturating_mul(135).div_ceil(100);
-    ascii_tokens.saturating_add(non_ascii_tokens)
+    let mut counter = BpeSampleCounter::default();
+    counter.push(text);
+    counter.estimated_tokens()
 }
 
 /// Estimate total hook XML envelope tokens including [`HEX_NONCE_PAIR_TOKENS`] (`40` tokens).
@@ -602,6 +655,23 @@ mod tests {
         assert!(
             (2.5..=3.6).contains(&bytes_per_tok),
             "Turkish bytes/token should reflect ~2.8-3.2 density, got {bytes_per_tok:.2}"
+        );
+
+        // DF-314-33: BpeSampleCounter matches estimate_bpe_tokens exactly across multi-slice input
+        // and tightens XML body byte budgets proportionally for non-ASCII Turkish payloads.
+        let mut sample = BpeSampleCounter::default();
+        sample.push("Ödeme sınırlarında ");
+        sample.push("parametreli SQL sorguları zorunludur ve önbellekleme doğrulaması yapılır.");
+        assert_eq!(sample.total_bytes(), tr_sentence.len());
+        assert_eq!(sample.estimated_tokens(), tr_tokens);
+        let tr_xml_bytes = sample.max_xml_body_bytes(1160);
+        let mut ascii_sample = BpeSampleCounter::default();
+        ascii_sample.push("Parameterized SQL queries are mandatory for payment endpoints.");
+        let ascii_xml_bytes = ascii_sample.max_xml_body_bytes(1160);
+        assert_eq!(ascii_xml_bytes, 1160 * 4);
+        assert!(
+            tr_xml_bytes < ascii_xml_bytes && tr_xml_bytes >= 1160,
+            "Turkish XML byte budget ({tr_xml_bytes}) must tighten below ASCII ({ascii_xml_bytes})"
         );
     }
 

@@ -186,7 +186,7 @@ rule:
         must_catch: vec![
             "fn a() { unsafe_raw_exec(q); }".to_string(),
             "fn b(x: bool) { if x { let _ = unsafe_raw_exec(q, 1); } }".to_string(),
-            "fn c() { match opt { Some(v) => unsafe_raw_exec(v), None => () } }".to_string(),
+            "fn c() { match opt { Some(v) => unsafe_raw_exec(&v), None => () } }".to_string(),
         ],
         must_pass: vec!["fn ok() { bound_exec(q); }".to_string()],
     };
@@ -206,7 +206,7 @@ rule:
         must_catch: vec![
             "fn a() { unsafe_raw_exec(q); }".to_string(),
             "fn b(x: bool) { if x { let _ = unsafe_raw_exec(q, 1); } }".to_string(),
-            "fn c() { match opt { Some(v) => unsafe_raw_exec(v), None => () } }".to_string(),
+            "fn c() { match opt { Some(v) => unsafe_raw_exec(&v), None => () } }".to_string(),
         ],
         must_pass: vec!["fn ok() { bound_exec(q); }".to_string()],
     };
@@ -1045,4 +1045,74 @@ fn seraph_s4_04_rename_map_rejects_quoted_and_malformed_columns_and_scans_non_as
         "Turkish filename `src/kullanıcı.ts` with BOM and 3-byte UTF-8 chars must be caught"
     );
     assert_eq!(diff_rep.blocking_violations[0].rule_id, "AX-001-RAW-SQL-TS");
+}
+
+#[test]
+fn df314_37_blind_synthesis_matched_subtree_diversity_and_yaml_blind_wall() {
+    let list_rule_yaml = r#"id: ban-legacy-exec-any
+language: Rust
+severity: error
+message: Legacy raw database helpers are prohibited.
+files:
+  - "src/api/**/*.rs"
+ignores:
+  - "src/api/generated/**"
+rule:
+  any:
+    - pattern: legacy_raw_exec($Q)
+    - pattern: legacy_raw_exec_ext($Q, $P)
+"#;
+
+    // 1. Wrapping 1 identical matched sink in 3 distinct wrapper functions MUST collapse to 1 shape.
+    let draft = ProducerRuleDraft {
+        producer_agent_id: "producer-core".to_string(),
+        rule_yaml: list_rule_yaml.to_string(),
+        blind_rule_description:
+            "Reject direct legacy database execution calls inside API request modules.".to_string(),
+    };
+    let wrapper_gaming_suite = BlindAdversarialTestSuite {
+        blind_tester_agent_id: "tester-blind".to_string(),
+        observed_description: Some(draft.blind_rule_description.clone()),
+        must_catch: vec![
+            "fn a(q: &str) { legacy_raw_exec(q); }".to_string(),
+            "fn b(ok: bool, p: &str) { if ok { legacy_raw_exec(p); } }".to_string(),
+            "fn c(v: Option<&str>) { match v { Some(s) => legacy_raw_exec(s), None => () } }"
+                .to_string(),
+        ],
+        must_pass: vec!["fn ok(q: &str) { bound_exec(q); }".to_string()],
+    };
+    let wrap_rep = verify_blind_dual_agent_synthesis(&draft, &wrapper_gaming_suite, &[]);
+    assert!(!wrap_rep.accepted);
+    assert_eq!(wrap_rep.distinct_ast_shapes, 1);
+
+    // 2. Genuine 3 distinct matched call AST shapes + scoped `files:`/`ignores:` clean corpus pass!
+    let genuine_suite = BlindAdversarialTestSuite {
+        blind_tester_agent_id: "tester-blind".to_string(),
+        observed_description: Some(draft.blind_rule_description.clone()),
+        must_catch: vec![
+            "fn a(q: &str) { legacy_raw_exec(q); }".to_string(),
+            "fn b() { let _ = legacy_raw_exec(\"SELECT 1\"); }".to_string(),
+            "fn c(s: String) { legacy_raw_exec_ext(&s, 42); }".to_string(),
+        ],
+        must_pass: vec!["fn ok(q: &str) { bound_exec(q); }".to_string()],
+    };
+    let clean_repo = vec![
+        (
+            "src/internal/compat.rs".to_string(),
+            "pub fn compat(q: &str) { legacy_raw_exec(q); }".to_string(),
+        ),
+        (
+            "src/api/generated/stubs.rs".to_string(),
+            "pub fn stub(q: &str) { legacy_raw_exec(q); }".to_string(),
+        ),
+        (
+            "src/api/orders.rs".to_string(),
+            "pub fn orders(q: &str) { bound_exec(q); }".to_string(),
+        ),
+    ];
+    let ok_rep = verify_blind_dual_agent_synthesis(&draft, &genuine_suite, &clean_repo);
+    assert!(ok_rep.accepted, "reasons: {:?}", ok_rep.rejection_reasons);
+    assert_eq!(ok_rep.distinct_ast_shapes, 3);
+    assert_eq!(ok_rep.repo_files_checked, 1);
+    assert_eq!(ok_rep.repo_false_positives, 0);
 }

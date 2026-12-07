@@ -379,14 +379,12 @@ pub(super) fn collect_stateless_fallback_candidates(
     }
 
     let keywords = tokenize_query_keywords(query);
-    let small_pool = candidates.len() <= 3;
     let mut scored: Vec<(usize, RecallNodeItem)> = candidates
         .into_iter()
         .filter_map(|item| {
             let hits = count_keyword_hits(&item, &keywords);
             let is_const = item.epistemic_status == "CONSTITUTIONAL";
-            (is_const || hits >= 1 || small_pool)
-                .then_some((usize::from(is_const) * 1000 + hits * 4, item))
+            (hits >= 1).then_some((hits * 4 + usize::from(is_const) * 2, item))
         })
         .collect();
     if scored.is_empty() {
@@ -651,8 +649,14 @@ veto_roles = [\"architect\"]
             sig_b.replace('\n', "\n      "),
         );
         fs::write(ws.join("docs/adr/ADR-OFF-NOSENS.md"), &nosens_signed).unwrap();
-        let xml_no_sens = build_stateless_offline_xml_fallback(&ws, "Secret Default")
-            .expect("xml still returns ADR-OFF-1");
+        assert!(
+            build_stateless_offline_xml_fallback(&ws, "Secret Default").is_none(),
+            "H12: ADR omitting sensitivity must default to LocalOnly and OOD ADR-OFF-1 must abstain"
+        );
+        let xml_no_sens =
+            build_stateless_offline_xml_fallback(&ws, "Secret Default auth session tokens")
+                .expect("xml still returns ADR-OFF-1");
+        assert!(xml_no_sens.contains("ADR-OFF-1"));
         assert!(
             !xml_no_sens.contains("ADR-OFF-NOSENS"),
             "H12: ADR omitting sensitivity must default to LocalOnly and be excluded"

@@ -380,7 +380,7 @@ fn p3_3_offline_and_online_pre_invocation_dedup_and_compaction_epoch_reinject() 
         &json!({
             "cwd": repo.to_string_lossy(),
             "chat_id": "chat-p3-1",
-            "prompt": "first query about schema"
+            "prompt": "first query about security boundaries"
         }),
         &home,
     );
@@ -395,7 +395,7 @@ fn p3_3_offline_and_online_pre_invocation_dedup_and_compaction_epoch_reinject() 
             "cwd": repo.to_string_lossy(),
             "chat_id": "chat-p3-1",
             "compaction_count": 0,
-            "prompt": "second completely unrelated query"
+            "prompt": "second query checking security boundaries"
         }),
         &home,
     );
@@ -409,7 +409,7 @@ fn p3_3_offline_and_online_pre_invocation_dedup_and_compaction_epoch_reinject() 
             "run_id": "chat-p3-1",
             "compaction_count": 1,
             "continuationActive": true,
-            "prompt": "post compaction turn"
+            "prompt": "post compaction security boundaries"
         }),
         &home,
     );
@@ -422,7 +422,7 @@ fn p3_3_offline_and_online_pre_invocation_dedup_and_compaction_epoch_reinject() 
             "cwd": repo.to_string_lossy(),
             "agentSessionId": "chat-p3-1",
             "compactionCount": 1,
-            "prompt": "turn after compaction restore"
+            "prompt": "turn after compaction restore security boundaries"
         }),
         &home,
     );
@@ -438,7 +438,7 @@ fn p3_3_offline_and_online_pre_invocation_dedup_and_compaction_epoch_reinject() 
             "cwd": repo.to_string_lossy(),
             "runId": "chat-p3-1",
             "compaction_count": 1,
-            "prompt": "after constitution change"
+            "prompt": "after constitution change leak secrets"
         }),
         &home,
     );

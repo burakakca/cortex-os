@@ -1252,3 +1252,633 @@ fn df314_35_tier1_advisory_rules_emit_sarif_pass_ci_and_stop_until_elevated_by_p
 
     let _ = fs::remove_dir_all(&base_tmp);
 }
+
+#[test]
+fn df314_46_local_precommit_allows_newly_sealed_rules_with_and_without_base_policy_lock() {
+    use crate::exit_codes::{EXIT_OK, POLICY_TAMPER_DETECTED};
+    use cortex_core::{
+        PolicyControls, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
+        write_policy_lock_nofollow,
+    };
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let base_tmp = std::env::temp_dir().join(format!(
+        "cortex-df314-46-pos-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base_tmp);
+    let dir = base_tmp.join("repo");
+    fs::create_dir_all(dir.join("src")).unwrap();
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "ci-test@cortex.local"]);
+    git(&["config", "user.name", "CI Test"]);
+
+    let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("df314-46-pos"));
+    c.write_to_workspace_nofollow(&dir).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base-no-lock"]);
+
+    let empty_scip = base_tmp.join("head.scip.json");
+    fs::write(&empty_scip, r#"{"documents":[]}"#).unwrap();
+
+    // 1. Missing `.cortex/rules/` directory while sealing a locked rule in worktree `policy.lock.json`
+    //    must STILL fail closed with `POLICY_RULE_MISSING` (`EXIT 78`).
+    let mut ghost_controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    ghost_controls
+        .rule_severities
+        .insert("ghost-rule".to_string(), "block".to_string());
+    let ghost_lock = compute_policy_lock(&dir, &ghost_controls, &[]).expect("ghost lock");
+    write_policy_lock_nofollow(&dir, &ghost_lock).unwrap();
+    let ghost_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(ghost_rep.exit_code, POLICY_TAMPER_DETECTED, "{ghost_rep:?}");
+    assert!(
+        ghost_rep
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("POLICY_RULE_MISSING") && m.contains("ghost-rule")),
+        "missing .cortex/rules/ must fail closed with POLICY_RULE_MISSING: {:?}",
+        ghost_rep.error_message
+    );
+
+    // 2. Wave C scenario (no `HEAD:policy.lock.json` yet): add brand-new Tier-1 AST + Tier-2 SCIP
+    //    rules in worktree and seal them into worktree `policy.lock.json` -> local `pre-commit`
+    //    (`cortex ci-check --tier 1 --no-ignore`) and Tier 2 both PASS cleanly (`EXIT 0`)!
+    fs::create_dir_all(dir.join(".cortex/rules")).unwrap();
+    fs::write(
+        dir.join(".cortex/rules/wave-c-new.yml"),
+        "id: wave-c-new-ast\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".cortex/rules/wave-c-scip.yml"),
+        "id: wave-c-new-scip\ntype: scip_path_assertion\nseverity: block\nentrypoints:\n  - file_glob: \"src/routes/**\"\nmust_reach_any:\n  - symbol_glob: \"*require_auth*\"\n",
+    )
+    .unwrap();
+    let mut controls_v1 = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    controls_v1
+        .rule_severities
+        .insert("wave-c-new-ast".to_string(), "block".to_string());
+    controls_v1
+        .rule_severities
+        .insert("wave-c-new-scip".to_string(), "block".to_string());
+    let lock_v1 = compute_policy_lock(&dir, &controls_v1, &[]).expect("lock v1");
+    write_policy_lock_nofollow(&dir, &lock_v1).unwrap();
+
+    let wave_c_t1 = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        wave_c_t1.exit_code, EXIT_OK,
+        "Wave C first-seal pre-commit must pass without POLICY_RULE_MISSING: {wave_c_t1:?}"
+    );
+
+    let wave_c_t2 = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 2,
+        head_scip: Some(empty_scip.clone()),
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        wave_c_t2.exit_code, EXIT_OK,
+        "Wave C first-seal local Tier 2 check must pass without POLICY_RULE_MISSING: {wave_c_t2:?}"
+    );
+
+    // 3. Existing `HEAD:policy.lock.json` scenario: commit v1, then add a brand-new `.cortex/rules/`
+    //    rule + monotonically seal it into worktree `policy.lock.json` -> passes cleanly (`EXIT 0`)!
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "commit-v1-lock"]);
+
+    fs::write(
+        dir.join(".cortex/rules/wave-d-added.yml"),
+        "id: wave-d-added-ast\nlanguage: Rust\nseverity: error\nrule:\n  pattern: unimplemented!()\n",
+    )
+    .unwrap();
+    let mut controls_v2 = controls_v1;
+    controls_v2
+        .rule_severities
+        .insert("wave-d-added-ast".to_string(), "block".to_string());
+    let lock_v2 = compute_policy_lock(&dir, &controls_v2, &[]).expect("lock v2");
+    write_policy_lock_nofollow(&dir, &lock_v2).unwrap();
+
+    let wave_d_t1 = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        wave_d_t1.exit_code, EXIT_OK,
+        "adding new rule + resealing on top of HEAD:policy.lock.json must pass: {wave_d_t1:?}"
+    );
+
+    let wave_d_t2 = execute_ci_check(&CiCheckOptions {
+        workspace: dir,
+        tier: 2,
+        head_scip: Some(empty_scip),
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        wave_d_t2.exit_code, EXIT_OK,
+        "adding new rule + resealing on top of HEAD:policy.lock.json must pass Tier 2: {wave_d_t2:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn df314_46_local_precommit_fails_closed_on_deleted_or_downgraded_head_locked_rules_and_missing_axioms() {
+    use crate::exit_codes::POLICY_TAMPER_DETECTED;
+    use cortex_core::{
+        PolicyControls, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
+        write_policy_lock_nofollow,
+    };
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let base_tmp = std::env::temp_dir().join(format!(
+        "cortex-df314-46-neg1-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base_tmp);
+    let dir = base_tmp.join("repo");
+    fs::create_dir_all(dir.join(".cortex/rules")).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "ci-test@cortex.local"]);
+    git(&["config", "user.name", "CI Test"]);
+
+    let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("df314-46-neg1"));
+    c.write_to_workspace_nofollow(&dir).unwrap();
+    let base_rule_path = dir.join(".cortex/rules/base-rule.yml");
+    let base_rule_error =
+        "id: base-ast-rule\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n";
+    fs::write(&base_rule_path, base_rule_error).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+
+    let mut base_controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    base_controls
+        .rule_severities
+        .insert("base-ast-rule".to_string(), "block".to_string());
+    let base_lock = compute_policy_lock(&dir, &base_controls, &[]).expect("base lock");
+    write_policy_lock_nofollow(&dir, &base_lock).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base-with-locked-rule"]);
+
+    let empty_scip = base_tmp.join("head.scip.json");
+    fs::write(&empty_scip, r#"{"documents":[]}"#).unwrap();
+
+    // 1a. Delete locked rule YAML in worktree AND reseal `policy.lock.json` keeping the rule floor:
+    //     worktree `active_policy_lock` validation catches missing rule BEFORE commit (`EXIT 78`).
+    fs::remove_file(&base_rule_path).unwrap();
+    let resealed_missing = compute_policy_lock(&dir, &base_controls, &[]).expect("reseal missing");
+    write_policy_lock_nofollow(&dir, &resealed_missing).unwrap();
+    let del_keep_t1 = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(del_keep_t1.exit_code, POLICY_TAMPER_DETECTED, "{del_keep_t1:?}");
+    assert!(
+        del_keep_t1
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("POLICY_RULE_MISSING") && m.contains("base-ast-rule")),
+        "deleting locked rule in worktree must fail POLICY_RULE_MISSING: {:?}",
+        del_keep_t1.error_message
+    );
+    let del_keep_t2 = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 2,
+        head_scip: Some(empty_scip),
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(del_keep_t2.exit_code, POLICY_TAMPER_DETECTED, "{del_keep_t2:?}");
+    assert!(
+        del_keep_t2
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("POLICY_RULE_MISSING") && m.contains("base-ast-rule")),
+        "Tier 2 must also fail POLICY_RULE_MISSING on deleted worktree rule: {:?}",
+        del_keep_t2.error_message
+    );
+
+    // 1b. Delete locked rule YAML AND drop it from worktree `policy.lock.json`:
+    //     monotonic ratchet rejects downgrade (`EXIT 78` `POLICY_RATCHET_DOWNGRADE`).
+    let mut dropped_controls = base_controls.clone();
+    dropped_controls.rule_severities.remove("base-ast-rule");
+    let dropped_lock = compute_policy_lock(&dir, &dropped_controls, &[]).expect("dropped lock");
+    write_policy_lock_nofollow(&dir, &dropped_lock).unwrap();
+    let del_drop_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(del_drop_rep.exit_code, POLICY_TAMPER_DETECTED, "{del_drop_rep:?}");
+    assert_eq!(
+        del_drop_rep.error_symbol.as_deref(),
+        Some("POLICY_RATCHET_DOWNGRADE")
+    );
+
+    // 1c. Downgrade locked rule YAML to `warning` in worktree AND reseal keeping `block` floor:
+    //     worktree `active_policy_lock` validation fails closed with `POLICY_RULE_DOWNGRADED`.
+    fs::write(
+        &base_rule_path,
+        "id: base-ast-rule\nlanguage: Rust\nseverity: warning\nrule:\n  pattern: todo!()\n",
+    )
+    .unwrap();
+    let resealed_warn = compute_policy_lock(&dir, &base_controls, &[]).expect("reseal warn");
+    write_policy_lock_nofollow(&dir, &resealed_warn).unwrap();
+    let dg_keep_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(dg_keep_rep.exit_code, POLICY_TAMPER_DETECTED, "{dg_keep_rep:?}");
+    assert!(
+        dg_keep_rep
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("POLICY_RULE_DOWNGRADED") && m.contains("base-ast-rule")),
+        "downgrading locked rule in worktree must fail POLICY_RULE_DOWNGRADED: {:?}",
+        dg_keep_rep.error_message
+    );
+
+    // 1d. Downgrade locked rule YAML AND downgrade worktree `policy.lock.json` to `warning`:
+    //     monotonic ratchet rejects downgrade (`EXIT 78` `POLICY_RATCHET_DOWNGRADE`).
+    let mut warn_controls = base_controls.clone();
+    warn_controls
+        .rule_severities
+        .insert("base-ast-rule".to_string(), "warning".to_string());
+    let warn_lock = compute_policy_lock(&dir, &warn_controls, &[]).expect("warn lock");
+    write_policy_lock_nofollow(&dir, &warn_lock).unwrap();
+    let dg_lock_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(dg_lock_rep.exit_code, POLICY_TAMPER_DETECTED, "{dg_lock_rep:?}");
+    assert_eq!(
+        dg_lock_rep.error_symbol.as_deref(),
+        Some("POLICY_RATCHET_DOWNGRADE")
+    );
+
+    // 1e. Restore valid rule YAML, but add a missing `required_axiom_ids` entry to worktree
+    //     `policy.lock.json` on top of existing `HEAD:policy.lock.json` -> `EXIT 78`.
+    fs::write(&base_rule_path, base_rule_error).unwrap();
+    let mut bad_ax_controls = base_controls;
+    bad_ax_controls
+        .required_axiom_ids
+        .insert("AX-999-MISSING".to_string());
+    let bad_ax_lock = compute_policy_lock(&dir, &bad_ax_controls, &[]).expect("bad ax lock");
+    write_policy_lock_nofollow(&dir, &bad_ax_lock).unwrap();
+    let bad_ax_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir,
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(bad_ax_rep.exit_code, POLICY_TAMPER_DETECTED, "{bad_ax_rep:?}");
+    assert!(
+        bad_ax_rep
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("AX-999-MISSING")),
+        "missing required axiom in worktree policy.lock.json must fail closed: {:?}",
+        bad_ax_rep.error_message
+    );
+
+    let _ = fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn df314_46_local_precommit_fails_closed_on_worktree_rule_or_lockfile_digest_tampering() {
+    use crate::exit_codes::POLICY_TAMPER_DETECTED;
+    use cortex_core::{
+        PolicyControls, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
+        write_policy_lock_nofollow,
+    };
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let base_tmp = std::env::temp_dir().join(format!(
+        "cortex-df314-46-neg2-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base_tmp);
+    let dir = base_tmp.join("repo");
+    fs::create_dir_all(dir.join("src")).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "ci-test@cortex.local"]);
+    git(&["config", "user.name", "CI Test"]);
+
+    let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("df314-46-neg2"));
+    c.write_to_workspace_nofollow(&dir).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    fs::create_dir_all(dir.join(".cortex/rules")).unwrap();
+    let rule_path = dir.join(".cortex/rules/new-rule.yml");
+    let orig_yaml = "id: wt-new-rule\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n";
+    fs::write(&rule_path, orig_yaml).unwrap();
+
+    let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    controls
+        .rule_severities
+        .insert("wt-new-rule".to_string(), "block".to_string());
+    let lock = compute_policy_lock(&dir, &controls, &[]).expect("compute lock");
+    write_policy_lock_nofollow(&dir, &lock).unwrap();
+
+    // 2a. Tamper worktree `.cortex/rules/new-rule.yml` without resealing `policy.lock.json` -> EXIT 78.
+    fs::write(
+        &rule_path,
+        "id: wt-new-rule\nlanguage: Rust\nseverity: error\nrule:\n  pattern: unimplemented!()\n",
+    )
+    .unwrap();
+    let rule_tamper_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        rule_tamper_rep.exit_code, POLICY_TAMPER_DETECTED,
+        "{rule_tamper_rep:?}"
+    );
+    assert!(
+        rule_tamper_rep
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains(".cortex/rules")),
+        "unsealed rule edit must fail with .cortex/rules drift: {:?}",
+        rule_tamper_rep.error_message
+    );
+
+    // 2b. Restore `.cortex/rules/new-rule.yml`, then corrupt `policy.lock.json` `lock_blake3` -> EXIT 78.
+    fs::write(&rule_path, orig_yaml).unwrap();
+    let lock_path = dir.join("policy.lock.json");
+    let mut lock_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    lock_json["lock_blake3"] = serde_json::json!("0".repeat(64));
+    fs::write(&lock_path, serde_json::to_string_pretty(&lock_json).unwrap()).unwrap();
+
+    let digest_tamper_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir,
+        tier: 1,
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        digest_tamper_rep.exit_code, POLICY_TAMPER_DETECTED,
+        "{digest_tamper_rep:?}"
+    );
+    assert!(
+        digest_tamper_rep
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("BLAKE3")),
+        "corrupted lock_blake3 must fail closed: {:?}",
+        digest_tamper_rep.error_message
+    );
+
+    let _ = fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn df314_46_pr_diff_head_tree_and_policy_dir_keep_strict_base_rule_isolation() {
+    use crate::exit_codes::POLICY_TAMPER_DETECTED;
+    use cortex_core::{
+        PolicyControls, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
+        write_policy_lock_nofollow,
+    };
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let base_tmp = std::env::temp_dir().join(format!(
+        "cortex-df314-46-neg3-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base_tmp);
+    let dir = base_tmp.join("repo");
+    let empty_policy_dir = base_tmp.join("empty-policy");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(&empty_policy_dir).unwrap();
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "ci-test@cortex.local"]);
+    git(&["config", "user.name", "CI Test"]);
+
+    let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("df314-46-neg3"));
+    c.write_to_workspace_nofollow(&dir).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base"]);
+    let base_oid = git(&["rev-parse", "HEAD"]);
+
+    // Second commit touches only `src/lib.rs` so `base_oid != head_oid` and `tampered_paths` stays empty.
+    fs::write(dir.join("src/lib.rs"), "pub fn ok() -> usize { 2 }\n").unwrap();
+    git(&["add", "src/lib.rs"]);
+    git(&["commit", "-q", "-m", "pr-head"]);
+    let head_oid = git(&["rev-parse", "HEAD"]);
+    let head_tree_oid = git(&["rev-parse", "HEAD^{tree}"]);
+
+    // Add uncommitted `.cortex/rules/pr-new.yml` + sealed worktree `policy.lock.json`.
+    fs::create_dir_all(dir.join(".cortex/rules")).unwrap();
+    fs::write(
+        dir.join(".cortex/rules/pr-new.yml"),
+        "id: pr-new-rule\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n",
+    )
+    .unwrap();
+    let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    controls
+        .rule_severities
+        .insert("pr-new-rule".to_string(), "block".to_string());
+    let lock = compute_policy_lock(&dir, &controls, &[]).expect("pr lock");
+    write_policy_lock_nofollow(&dir, &lock).unwrap();
+
+    // 3a. PR `--base <base_oid> --head <head_oid>` (non-`HEAD..HEAD`) without `--policy-approved`
+    //     MUST keep strict `<base>:.cortex/rules/**` isolation (`EXIT 78` `POLICY_RULE_MISSING`).
+    let pr_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        base: Some(base_oid.clone()),
+        head: Some(head_oid.clone()),
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(pr_rep.exit_code, POLICY_TAMPER_DETECTED, "{pr_rep:?}");
+    assert!(
+        pr_rep
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("POLICY_RULE_MISSING") && m.contains("pr-new-rule")),
+        "PR diff must enforce strict <base>:.cortex/rules isolation: {:?}",
+        pr_rep.error_message
+    );
+
+    // 3b. `--head-tree` (`orchestrate` snapshot mode) MUST NOT enter local worktree rule reconciliation.
+    let tree_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        base: Some(head_oid),
+        head: None,
+        head_tree: Some(head_tree_oid),
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(tree_rep.exit_code, POLICY_TAMPER_DETECTED, "{tree_rep:?}");
+    assert!(
+        tree_rep
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("POLICY_RULE_MISSING") && m.contains("pr-new-rule")),
+        "--head-tree must enforce strict base rules isolation: {:?}",
+        tree_rep.error_message
+    );
+
+    // 3c. Explicit `--policy-dir` on `HEAD..HEAD` MUST NOT fall back to worktree `.cortex/rules/**`.
+    let pdir_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        policy_dir: Some(empty_policy_dir),
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(pdir_rep.exit_code, POLICY_TAMPER_DETECTED, "{pdir_rep:?}");
+    assert!(
+        pdir_rep
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("POLICY_RULE_MISSING") && m.contains("pr-new-rule")),
+        "--policy-dir must enforce explicit policy dir isolation: {:?}",
+        pdir_rep.error_message
+    );
+
+    // 3d. Committed PR adding `.cortex/rules/pr-new.yml` + `policy.lock.json` without `--policy-approved`
+    //     MUST still fail closed (`EXIT 78` `POLICY_TAMPER_DETECTED`).
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "pr-adds-policy"]);
+    let head2_oid = git(&["rev-parse", "HEAD"]);
+    let pr_committed_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir,
+        tier: 1,
+        base: Some(base_oid),
+        head: Some(head2_oid),
+        no_ignore: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        pr_committed_rep.exit_code, POLICY_TAMPER_DETECTED,
+        "{pr_committed_rep:?}"
+    );
+    assert!(
+        pr_committed_rep
+            .tampered_paths
+            .iter()
+            .any(|p| p == "policy.lock.json"),
+        "expected policy.lock.json in tampered_paths: {:?}",
+        pr_committed_rep.tampered_paths
+    );
+
+    let _ = fs::remove_dir_all(&base_tmp);
+}

@@ -317,6 +317,43 @@ mod tests {
             heavy_inits: 0,
         });
         assert_eq!(report.heavy_inits, 0);
+        let doc04 = report
+            .checks
+            .iter()
+            .find(|c| c.id == "DOC-04")
+            .expect("DOC-04 present");
+        assert!(
+            doc04.detail.contains("daemon_listening="),
+            "DOC-04 detail={}",
+            doc04.detail
+        );
+        let doc05 = report
+            .checks
+            .iter()
+            .find(|c| c.id == "DOC-05")
+            .expect("DOC-05 present");
+        assert_eq!(doc05.status, "ok", "DOC-05 detail={}", doc05.detail);
+        assert!(
+            doc05.detail.contains("scip_sensitivity=local_only")
+                && doc05.detail.contains("scip_index=absent"),
+            "DOC-05 detail={}",
+            doc05.detail
+        );
+        let doc13 = report
+            .checks
+            .iter()
+            .find(|c| c.id == "DOC-13")
+            .expect("DOC-13 present");
+        assert_eq!(doc13.status, "ok", "DOC-13 detail={}", doc13.detail);
+        assert!(
+            doc13.remediation.as_deref().is_some_and(|r| {
+                r.starts_with("Optional:")
+                    && r.contains("cortex policy reseal")
+                    && r.contains("--write-policy-lock")
+            }),
+            "DOC-13 absent lockfile must provide optional reseal advisory: {:?}",
+            doc13.remediation
+        );
         assert!(
             !ws.join(".git/cortex").exists(),
             "cortex doctor must NEVER create .git/cortex/"

@@ -710,6 +710,55 @@ fn has_explicit_saas_finops_signal(
     })
 }
 
+/// Match a lowercased domain tag or symbol keyword against `raw`/`lower` (`DF-314-40`).
+/// Short tokens (`len <= 4`) require ASCII non-alphanumeric or camelCase boundaries on `raw`
+/// so `"catalog"`/`"rapid"`/`"monkey"`/`"walk"` do not false-match `"log"`/`"api"`/`"key"`/`"wal"`;
+/// longer tokens (`len >= 5`) preserve `.contains()` so `"embed"` still matches `"embeddings"`.
+fn keyword_matches_haystack(raw: &str, lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    if needle_lower.len() >= 5 {
+        return lower.contains(needle_lower);
+    }
+    if raw.len() != lower.len() {
+        return false;
+    }
+    let raw_bytes = raw.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find(needle_lower) {
+        let start = offset + rel;
+        let end = start + needle_lower.len();
+        if !raw.is_char_boundary(start) || !raw.is_char_boundary(end) {
+            offset = start + lower[start..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let first = raw_bytes[start];
+        let last = raw_bytes[end - 1];
+        let prev_ch = raw[..start].chars().next_back();
+        let next_ch = raw[end..].chars().next();
+        let left_ok = prev_ch.is_none_or(|p| {
+            !p.is_alphanumeric()
+                || ((p.is_ascii_lowercase() || p.is_ascii_digit()) && first.is_ascii_uppercase())
+                || (p.is_ascii_uppercase()
+                    && first.is_ascii_uppercase()
+                    && raw_bytes.get(start + 1).is_some_and(u8::is_ascii_lowercase))
+        });
+        let right_ok = next_ch.is_none_or(|n| {
+            !n.is_alphanumeric()
+                || (last.is_ascii_lowercase() && n.is_ascii_uppercase())
+                || (last.is_ascii_uppercase()
+                    && n.is_ascii_uppercase()
+                    && raw_bytes.get(end + 1).is_some_and(u8::is_ascii_lowercase))
+        });
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + lower[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 /// Deterministic Tag Router selecting **at most [`MAX_ACTIVE_PACKS`] (`2`)** `.cortex-pack`
 /// cartridges while reserving Slot 1 (inside the strict `<= 2` ceiling) for the highest-ranked
 /// matched `STRICT` Security/Compliance guardian pack and surfacing any overflow in `dropped` (`ADR-0003`):
@@ -731,9 +780,8 @@ pub fn route_packs_for_context_with_dropped(
         };
     }
 
-    let hint_lower = diff_or_summary_hint
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let hint_raw = diff_or_summary_hint.unwrap_or("");
+    let hint_lower = hint_raw.to_ascii_lowercase();
     let has_explicit_context =
         !changed_files.is_empty() || !one_hop_neighbors.is_empty() || !hint_lower.trim().is_empty();
 
@@ -825,17 +873,16 @@ pub fn route_packs_for_context_with_dropped(
                 reasons.push(format!("scip_1hop_file:{}", nb.neighbor_file));
             }
 
-            let sym_haystack = format!(
+            let sym_haystack_raw = format!(
                 "{} {} {}",
-                nb.neighbor_symbol.to_ascii_lowercase(),
-                nb.neighbor_display_name.to_ascii_lowercase(),
-                nb.changed_symbol.to_ascii_lowercase()
+                nb.neighbor_symbol, nb.neighbor_display_name, nb.changed_symbol
             );
+            let sym_haystack_lower = sym_haystack_raw.to_ascii_lowercase();
             for kw in &pack_sym_kw_lower {
                 if suppress_ambiguous_ml_finops && is_ambiguous_local_ml_keyword(kw) {
                     continue;
                 }
-                if sym_haystack.contains(kw.as_str()) {
+                if keyword_matches_haystack(&sym_haystack_raw, &sym_haystack_lower, kw.as_str()) {
                     concrete_score = concrete_score.saturating_add(20);
                     reasons.push(format!("scip_1hop_symbol:{kw}"));
                     break;
@@ -849,7 +896,7 @@ pub fn route_packs_for_context_with_dropped(
                 if suppress_ambiguous_ml_finops && is_ambiguous_local_ml_keyword(tag) {
                     continue;
                 }
-                if tag.len() >= 3 && hint_lower.contains(tag.as_str()) {
+                if tag.len() >= 3 && keyword_matches_haystack(hint_raw, &hint_lower, tag.as_str()) {
                     concrete_score = concrete_score.saturating_add(14);
                     reasons.push(format!("context_tag:{tag}"));
                 }
@@ -858,7 +905,7 @@ pub fn route_packs_for_context_with_dropped(
                 if suppress_ambiguous_ml_finops && is_ambiguous_local_ml_keyword(kw) {
                     continue;
                 }
-                if kw.len() >= 3 && hint_lower.contains(kw.as_str()) {
+                if kw.len() >= 3 && keyword_matches_haystack(hint_raw, &hint_lower, kw.as_str()) {
                     concrete_score = concrete_score.saturating_add(16);
                     reasons.push(format!("context_symbol_kw:{kw}"));
                 }
@@ -879,7 +926,7 @@ pub fn route_packs_for_context_with_dropped(
                         || gw_lower.contains(&gd_trimmed.to_ascii_lowercase()))
             }) || pack_tags_lower
                 .iter()
-                .any(|t| t.len() >= 4 && gw_lower.contains(t.as_str()));
+                .any(|t| t.len() >= 4 && keyword_matches_haystack(gw_trimmed, &gw_lower, t.as_str()));
             if domain_matches {
                 let boost = if gw.sensitivity.eq_ignore_ascii_case("STRICT") {
                     is_strict_guardian = true;
@@ -1154,6 +1201,7 @@ fn rule_matches_changes(
     rule: &PackRule,
     changed_files: &[String],
     one_hop_neighbors: &[ScipNeighborHit],
+    diff_raw: &str,
     diff_lower: &str,
 ) -> (bool, Vec<String>) {
     let mut matched_targets = Vec::new();
@@ -1169,15 +1217,17 @@ fn rule_matches_changes(
     }
 
     let sym_matched = one_hop_neighbors.iter().any(|nb| {
-        let hay = format!(
+        let hay_raw = format!(
             "{} {} {}",
-            nb.neighbor_symbol.to_ascii_lowercase(),
-            nb.neighbor_display_name.to_ascii_lowercase(),
-            nb.changed_symbol.to_ascii_lowercase()
+            nb.neighbor_symbol, nb.neighbor_display_name, nb.changed_symbol
         );
+        let hay_lower = hay_raw.to_ascii_lowercase();
         rule.match_symbols
             .iter()
-            .any(|ms| !ms.is_empty() && hay.contains(&ms.to_ascii_lowercase()))
+            .any(|ms| {
+                !ms.is_empty()
+                    && keyword_matches_haystack(&hay_raw, &hay_lower, &ms.to_ascii_lowercase())
+            })
             || rule
                 .match_path_globs
                 .iter()
@@ -1185,10 +1235,10 @@ fn rule_matches_changes(
     });
 
     let kw_matched = !diff_lower.is_empty()
-        && rule
-            .match_keywords
-            .iter()
-            .any(|kw| !kw.is_empty() && diff_lower.contains(&kw.to_ascii_lowercase()));
+        && rule.match_keywords.iter().any(|kw| {
+            !kw.is_empty()
+                && keyword_matches_haystack(diff_raw, diff_lower, &kw.to_ascii_lowercase())
+        });
 
     if !matched_targets.is_empty() || sym_matched || kw_matched {
         if matched_targets.is_empty() {
@@ -1525,7 +1575,8 @@ fn evaluate_chess_critic_with_three_hop(
     let selected_packs = routing.selected;
     let dropped_packs = routing.dropped;
 
-    let diff_lower = diff_text.map(str::to_ascii_lowercase).unwrap_or_default();
+    let diff_raw = diff_text.unwrap_or("");
+    let diff_lower = diff_raw.to_ascii_lowercase();
     let mut raw_candidates: Vec<CriticFinding> = Vec::new();
 
     for sel in &selected_packs {
@@ -1542,7 +1593,7 @@ fn evaluate_chess_critic_with_three_hop(
                 continue;
             }
             let (matched, targets) =
-                rule_matches_changes(rule, changed_files, &all_neighbors, &diff_lower);
+                rule_matches_changes(rule, changed_files, &all_neighbors, diff_raw, &diff_lower);
             if matched {
                 emitted_for_pack += 1;
                 raw_candidates.push(CriticFinding {
@@ -2012,5 +2063,177 @@ mod tests {
         );
         assert_eq!(cloud_out.selected.len(), 1);
         assert_eq!(cloud_out.selected[0].pack_id, "finops-llm");
+    }
+
+    #[test]
+    fn df314_40_short_tag_boundary_matching_and_default_cloud_llm_fail_closed() {
+        let m = |raw: &str, needle: &str| {
+            keyword_matches_haystack(raw, &raw.to_ascii_lowercase(), needle)
+        };
+
+        // 1. Substring false positives on short tags (`len <= 4`) MUST NOT match.
+        for (hay, tag) in [
+            ("catalog", "log"),
+            ("CATALOG", "log"),
+            ("CatalogService", "log"),
+            ("rapid", "api"),
+            ("RAPID", "api"),
+            ("monkey", "key"),
+            ("MONKEY", "key"),
+            ("keyword", "key"),
+            ("walk", "wal"),
+            ("WALK", "wal"),
+            ("walking", "wal"),
+            ("author", "auth"),
+            ("parabola", "bola"),
+            ("misread", "sre"),
+            ("bellman", "llm"),
+            ("loophole", "loop"),
+            ("log2", "log"),
+        ] {
+            assert!(
+                !m(hay, tag),
+                "short tag `{tag}` must NOT false-match substring in `{hay}`"
+            );
+        }
+
+        // 2. Delimiter & camelCase boundaries MUST match short tags, and `len >= 5` keeps `.contains()`.
+        for (hay, tag) in [
+            ("api_key", "api"),
+            ("api_key", "key"),
+            ("API_KEY", "api"),
+            ("verifyJwtToken", "jwt"),
+            ("verifyJWTToken", "jwt"),
+            ("rawSqlQuery", "sql"),
+            ("SQLQuery", "sql"),
+            ("retry_loop", "loop"),
+            ("requireAuth", "auth"),
+            ("HTTPAuth", "auth"),
+            ("cloud_llm", "llm"),
+            ("runLlmCall", "llm"),
+            ("wal_seq", "wal"),
+            ("walSeq", "wal"),
+            ("sre_oncall", "sre"),
+            ("preventBola", "bola"),
+            ("oidc_middleware", "oidc"),
+            ("verifyMtlsCert", "mtls"),
+            ("computeHmac", "hmac"),
+            ("embeddings", "embed"),
+        ] {
+            assert!(m(hay, tag), "tag `{tag}` must match `{hay}`");
+        }
+
+        // 3. End-to-end `route_packs_for_context_with_dropped` rejects substring noise and hits real tokens.
+        let short_tag_pack = CortexPack {
+            schema_version: "3.3.0".to_string(),
+            pack_id: "short-tag-pack".to_string(),
+            version: "3.3.0".to_string(),
+            title: "Short Tag Security".to_string(),
+            description: String::new(),
+            priority: 80,
+            domain_tags: vec![
+                "log".to_string(),
+                "api".to_string(),
+                "key".to_string(),
+                "wal".to_string(),
+                "jwt".to_string(),
+                "sql".to_string(),
+            ],
+            guardian_domains: Vec::new(),
+            path_globs: Vec::new(),
+            symbol_keywords: vec![
+                "jwt".to_string(),
+                "sql".to_string(),
+                "key".to_string(),
+                "api".to_string(),
+            ],
+            axiom_refs: Vec::new(),
+            blind_spots: Vec::new(),
+            hop_templates: Vec::new(),
+            critic_rules: Vec::new(),
+            blake3: None,
+        };
+        let constitution = Constitution::default_profile();
+        let noisy_nb = ScipNeighborHit {
+            changed_file: "src/shop.rs".to_string(),
+            changed_symbol: "shop::walk_catalog".to_string(),
+            neighbor_file: "src/zoo.rs".to_string(),
+            neighbor_symbol: "zoo::rapid_monkey".to_string(),
+            neighbor_display_name: "rapid_monkey".to_string(),
+            rel_kind: "CALLS".to_string(),
+            direction: "outgoing".to_string(),
+        };
+        let fp_out = route_packs_for_context_with_dropped(
+            std::slice::from_ref(&short_tag_pack),
+            &["src/shop.rs".to_string()],
+            std::slice::from_ref(&noisy_nb),
+            &constitution,
+            Some("Update catalog rapid monkey walk handler"),
+        );
+        assert!(
+            fp_out.selected.is_empty(),
+            "substring noise must NOT route short-tag pack: {:?}",
+            fp_out.selected
+        );
+
+        let hit_out = route_packs_for_context_with_dropped(
+            std::slice::from_ref(&short_tag_pack),
+            &["src/shop.rs".to_string()],
+            &[],
+            &constitution,
+            Some("Call rawSqlQuery with api_key and verifyJwtToken"),
+        );
+        assert_eq!(hit_out.selected.len(), 1);
+        assert_eq!(hit_out.selected[0].pack_id, "short-tag-pack");
+
+        // 4. `rule_matches_changes` enforces the same short-tag boundary check on symbols & keywords.
+        let rule = PackRule {
+            id: "SHORT-TAG-RULE".to_string(),
+            title: "Short tag boundary rule".to_string(),
+            severity: "high".to_string(),
+            match_path_globs: Vec::new(),
+            match_keywords: vec!["log".to_string(), "api".to_string(), "key".to_string(), "wal".to_string()],
+            match_symbols: vec!["jwt".to_string(), "sql".to_string(), "api".to_string()],
+            hop_1_trigger: "trigger".to_string(),
+            hop_2_propagation: "prop".to_string(),
+            hop_3_blast_radius: "blast".to_string(),
+            falsifiable_if: "falsifiable".to_string(),
+            confidence: 0.9,
+            axiom_refs: Vec::new(),
+        };
+        let noisy_diff = "fn walk_catalog() { let rapid_monkey = 1; }";
+        let (matched_fp, _) = rule_matches_changes(
+            &rule,
+            &["src/shop.rs".to_string()],
+            std::slice::from_ref(&noisy_nb),
+            noisy_diff,
+            &noisy_diff.to_ascii_lowercase(),
+        );
+        assert!(!matched_fp, "rule_matches_changes must not match substring noise");
+
+        let real_diff = "fn handle() { let k = api_key(); verifyJwtToken(k); }";
+        let (matched_ok, _) = rule_matches_changes(
+            &rule,
+            &["src/shop.rs".to_string()],
+            &[],
+            real_diff,
+            &real_diff.to_ascii_lowercase(),
+        );
+        assert!(matched_ok, "rule_matches_changes must match real delimited/camelCase short tags");
+
+        // 5. Non-ASCII lowercase byte-length expansion (e.g. Turkish `'İ'`) never panics.
+        let turkish_raw = "İ_api_key";
+        let turkish_unicode_lower = turkish_raw.to_lowercase();
+        assert_ne!(turkish_raw.len(), turkish_unicode_lower.len());
+        assert!(!keyword_matches_haystack(
+            turkish_raw,
+            &turkish_unicode_lower,
+            "api"
+        ));
+        assert!(keyword_matches_haystack(
+            turkish_raw,
+            &turkish_raw.to_ascii_lowercase(),
+            "api"
+        ));
     }
 }

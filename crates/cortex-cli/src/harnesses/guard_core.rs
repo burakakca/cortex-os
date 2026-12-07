@@ -746,7 +746,7 @@ fn evaluate_pre_tool_use_inner(
     let (mut targets, mut dir_targets, mut contents, mut patch_texts, mut shell_cmds) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let first_party_ro_mcp = collect_file_targets_and_contents_with_cmds(
-        tool_name, args, std::ptr::eq(args, payload),
+        tool_name, args, std::ptr::eq(args, payload), harness_opt == Some(HarnessId::Claude),
         &mut targets, &mut dir_targets, &mut contents, &mut patch_texts, &mut shell_cmds,
         &loaded_policy.policy,
     );

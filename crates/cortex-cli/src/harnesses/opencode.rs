@@ -173,6 +173,17 @@ export const CortexOsPlugin = {{
     const lastPromptBySession = new Map<string, string>();
     const activePathsBySession = new Map<string, string[]>();
     const stopActiveBySession = new Map<string, boolean>();
+    const stepCountBySession = new Map<string, number>();
+    const warnedSessionHooks = new Set<string>();
+    const warnSessionHookOnce = (hookName: string, err: unknown) => {{
+      if (warnedSessionHooks.has(hookName)) return;
+      if (warnedSessionHooks.size >= 32) warnedSessionHooks.clear();
+      warnedSessionHooks.add(hookName);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[CORTEX-OS WARNING] OpenCode session hook "${{hookName}}" unavailable (${{msg}}); PreToolUse security guard remains active.`
+      );
+    }};
     const recordActivePath = (sid: string, raw: unknown) => {{
       if (typeof raw !== "string") return;
       const p = raw.trim();
@@ -212,60 +223,8 @@ export const CortexOsPlugin = {{
       }}
     }};
 
-    if (typeof ctx?.session?.hook === "function") {{
-      await ctx.session.hook("prompt", (event: any) => {{
-        const sid = String(event?.sessionID || "");
-        stopActiveBySession.delete(sid);
-        const files = Array.isArray(event?.prompt?.files) ? event.prompt.files : [];
-        for (const f of files) {{
-          if (f && typeof f === "object") {{
-            recordFileUri(sid, f.uri);
-            recordActivePath(sid, f.path ?? f.filePath ?? f.filename);
-          }}
-        }}
-        const text = typeof event?.prompt?.text === "string" ? event.prompt.text.trim() : "";
-        if (text) {{
-          if (lastPromptBySession.size >= 256) lastPromptBySession.clear();
-          lastPromptBySession.set(sid, text);
-        }}
-      }});
-
-      await ctx.session.hook("context", (event: any) => {{
-        const sid = String(event?.sessionID || "");
-        const prompt = (lastPromptBySession.get(sid) || latestUserPrompt(event?.messages)).trim();
-        if (!prompt) return;
-        collectPathsFromObj(sid, event);
-        const active_paths = activePathsBySession.get(sid) ?? [];
-        const reply = invokeCortexHook("pre-invocation", {{ cwd: ws, session_id: sid, prompt, active_paths }}, 5000);
-        if (typeof reply.additionalContext === "string" && reply.additionalContext.length > 0 && Array.isArray(event?.system)) {{
-          event.system.push({{ type: "text", text: reply.additionalContext }});
-        }}
-      }});
-
-      await ctx.session.hook("experimental.idle", async (event: any) => {{
-        const sid = String(event?.sessionID || "");
-        if (!sid || typeof ctx?.session?.synthetic !== "function") return;
-        if (Array.isArray(event?.background) && event.background.some((w: any) => w?.sessionID === sid)) return;
-        const transcriptPath = String(
-          event?.transcriptPath || event?.transcript_path || ""
-        );
-        const stopHookActive = stopActiveBySession.get(sid) === true;
-        const reply = invokeCortexHook("stop", {{
-          cwd: ws,
-          session_id: sid,
-          transcript_path: transcriptPath,
-          stop_hook_active: stopHookActive,
-        }}, 20000);
-        if (!stopHookActive && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0) {{
-          if (stopActiveBySession.size >= 256) stopActiveBySession.clear();
-          stopActiveBySession.set(sid, true);
-          await ctx.session.synthetic({{ sessionID: sid, text: reply.reason }});
-        }} else {{
-          stopActiveBySession.delete(sid);
-        }}
-      }});
-    }}
-
+    // Register security enforcement FIRST so any error in optional/experimental session hooks
+    // can never disable `PreToolUse` protection.
     await ctx.tool.hook("execute.before", (event: any) => {{
       const toolName = String(event?.tool ?? "");
       const args = event?.input ?? {{}};
@@ -282,6 +241,99 @@ export const CortexOsPlugin = {{
         throw new Error(reply?.reason || "POLICY_TAMPER_DETECTED: blocked by CORTEX-OS hook-opencode");
       }}
     }});
+
+    if (typeof ctx?.session?.hook === "function") {{
+      try {{
+        await ctx.session.hook("prompt", (event: any) => {{
+          const sid = String(event?.sessionID || "");
+          stopActiveBySession.delete(sid);
+          if (sid) {{
+            if (stepCountBySession.size >= 256) stepCountBySession.clear();
+            stepCountBySession.set(sid, 0);
+          }}
+          const files = Array.isArray(event?.prompt?.files) ? event.prompt.files : [];
+          for (const f of files) {{
+            if (f && typeof f === "object") {{
+              recordFileUri(sid, f.uri);
+              recordActivePath(sid, f.path ?? f.filePath ?? f.filename);
+            }}
+          }}
+          const text = typeof event?.prompt?.text === "string" ? event.prompt.text.trim() : "";
+          if (text) {{
+            if (lastPromptBySession.size >= 256) lastPromptBySession.clear();
+            lastPromptBySession.set(sid, text);
+          }}
+        }});
+      }} catch (err) {{
+        warnSessionHookOnce("prompt", err);
+      }}
+
+      try {{
+        await ctx.session.hook("context", (event: any) => {{
+          const sid = String(event?.sessionID || "");
+          const prompt = (lastPromptBySession.get(sid) || latestUserPrompt(event?.messages)).trim();
+          if (!prompt) return;
+          collectPathsFromObj(sid, event);
+          const active_paths = activePathsBySession.get(sid) ?? [];
+          let invocationNum: number | undefined;
+          if (sid) {{
+            if (stepCountBySession.size >= 256) stepCountBySession.clear();
+            invocationNum = (stepCountBySession.get(sid) ?? 0) + 1;
+            stepCountBySession.set(sid, invocationNum);
+          }}
+          const reply = invokeCortexHook("pre-invocation", {{
+            cwd: ws,
+            session_id: sid,
+            prompt,
+            active_paths,
+            ...(invocationNum !== undefined ? {{ invocationNum }} : {{}}),
+          }}, 5000);
+          if (typeof reply.additionalContext === "string" && reply.additionalContext.length > 0 && Array.isArray(event?.system)) {{
+            event.system.push({{ type: "text", text: reply.additionalContext }});
+          }}
+        }});
+      }} catch (err) {{
+        warnSessionHookOnce("context", err);
+      }}
+
+      try {{
+        await ctx.session.hook("experimental.idle", async (event: any) => {{
+          const sid = String(event?.sessionID || "");
+          if (!sid) return;
+          if (Array.isArray(event?.background) && event.background.some((w: any) => w?.sessionID === sid)) return;
+          const transcriptPath = String(
+            event?.transcriptPath || event?.transcript_path || ""
+          );
+          const stopHookActive = stopActiveBySession.get(sid) === true;
+          const reply = invokeCortexHook("stop", {{
+            cwd: ws,
+            session_id: sid,
+            transcript_path: transcriptPath,
+            stop_hook_active: stopHookActive,
+          }}, 20000);
+          if (!stopHookActive && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0) {{
+            if (typeof ctx?.session?.synthetic === "function") {{
+              if (stopActiveBySession.size >= 256) stopActiveBySession.clear();
+              stopActiveBySession.set(sid, true);
+              await ctx.session.synthetic({{ sessionID: sid, text: reply.reason }});
+            }} else {{
+              warnSessionHookOnce(
+                "session.synthetic",
+                "ctx.session.synthetic unavailable; Stop continuation printed to stderr"
+              );
+              console.error(reply.reason);
+              stopActiveBySession.delete(sid);
+            }}
+          }} else {{
+            stopActiveBySession.delete(sid);
+          }}
+        }});
+      }} catch (err) {{
+        warnSessionHookOnce("experimental.idle", err);
+      }}
+    }} else {{
+      warnSessionHookOnce("session.hook", "ctx.session.hook is not a function");
+    }}
   }},
 }};
 
@@ -482,4 +534,60 @@ pub fn run_hook_opencode_self_test() -> Result<(), String> {
         return Err("hook-opencode stop loop-guard invariant failed".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn df314_27_opencode_plugin_registers_execute_before_first_and_hardens_session_hooks() {
+        let ts = opencode_plugin_ts(&BootstrapOptions::default()).expect("render opencode ts");
+
+        // 1. `ctx.tool.hook("execute.before")` MUST register strictly before every `ctx.session.hook`.
+        let exec_pos = ts
+            .find("await ctx.tool.hook(\"execute.before\"")
+            .expect("execute.before registration");
+        for session_hook in ["prompt", "context", "experimental.idle"] {
+            let hook_pat = format!("await ctx.session.hook(\"{session_hook}\"");
+            let hook_pos = ts
+                .find(&hook_pat)
+                .unwrap_or_else(|| panic!("missing {hook_pat}"));
+            assert!(
+                exec_pos < hook_pos,
+                "execute.before ({exec_pos}) must register before session hook `{session_hook}` ({hook_pos})"
+            );
+            assert!(
+                ts.contains(&format!("warnSessionHookOnce(\"{session_hook}\", err)")),
+                "session hook `{session_hook}` must be isolated in try/catch with one-time stderr warning"
+            );
+        }
+
+        // 2. `experimental.idle` must still invoke `stop` even when `ctx.session.synthetic` is missing,
+        //    gating only the `ctx.session.synthetic(...)` call itself.
+        let idle_start = ts
+            .find("await ctx.session.hook(\"experimental.idle\"")
+            .expect("idle start");
+        let idle_block = &ts[idle_start..];
+        let stop_call_pos = idle_block
+            .find("invokeCortexHook(\"stop\", {")
+            .expect("stop hook invocation");
+        let synthetic_guard_pos = idle_block
+            .find("typeof ctx?.session?.synthetic === \"function\"")
+            .expect("synthetic existence guard");
+        assert!(
+            stop_call_pos < synthetic_guard_pos,
+            "stop hook must execute before checking ctx.session.synthetic availability"
+        );
+        assert!(
+            !idle_block.contains("if (!sid || typeof ctx?.session?.synthetic !== \"function\") return;"),
+            "idle hook must not skip stop invocation when synthetic is absent"
+        );
+
+        // 3. Per-session step counter resets on `prompt` and sends `invocationNum` on `context`.
+        assert!(ts.contains("const stepCountBySession = new Map<string, number>();"));
+        assert!(ts.contains("stepCountBySession.set(sid, 0);"));
+        assert!(ts.contains("invocationNum = (stepCountBySession.get(sid) ?? 0) + 1;"));
+        assert!(ts.contains("invocationNum !== undefined ? { invocationNum } : {}"));
+    }
 }

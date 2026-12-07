@@ -162,6 +162,142 @@
       "display_name": "CheckTenantQuota",
       "doc_summary": "Enforces per-tenant gRPC rate limit quota buckets.",
       "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/serve/session_dedup.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 serve/session_dedup/SkipReason#AlreadyEmittedForSession.",
+      "kind": "EnumMember",
+      "display_name": "AlreadyEmittedForSession",
+      "doc_summary": "Dedup skip reason when an item was already emitted in the active session.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/serve/session_dedup.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 serve/session_dedup/SessionDedupCache#tracked_session_count().",
+      "kind": "Method",
+      "display_name": "tracked_session_count",
+      "doc_summary": "Returns number of tracked sessions in the dedup cache.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/scip_runner/dirs.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/ProjectMarkerKind#",
+      "kind": "Enum",
+      "display_name": "ProjectMarkerKind",
+      "doc_summary": "Language/build marker kind detected in a workspace root.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/scip_runner/dirs.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/impl#[ProjectMarkerKind]",
+      "kind": "TypeAlias",
+      "display_name": "[ProjectMarkerKind]",
+      "doc_summary": "Synthetic rust-analyzer slice-impl TypeAlias noise trap.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/scip_runner/dirs.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/detect_project_marker().",
+      "kind": "Function",
+      "display_name": "detect_project_marker",
+      "doc_summary": "Detects language project markers for SCIP auto-indexing.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/scip_cache.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.14.1 scip_cache/TRACKED_LOCKFILES.",
+      "kind": "Constant",
+      "display_name": "TRACKED_LOCKFILES",
+      "doc_summary": "Lockfile filenames hashed for SCIP cache invalidation.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/neural_embed/mod.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 neural_embed/resolve_workspace_embedder_detailed().",
+      "kind": "Function",
+      "display_name": "resolve_workspace_embedder_detailed",
+      "doc_summary": "Resolves active workspace neural or deterministic embedder with diagnostics.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/tensor.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.14.1 tensor/TargetQuantBackend#",
+      "kind": "Enum",
+      "display_name": "TargetQuantBackend",
+      "doc_summary": "Target quantization backend for neural embeddings.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/commands/bootstrap.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 commands/bootstrap/push_target().",
+      "kind": "Function",
+      "display_name": "push_target",
+      "doc_summary": "Appends a bootstrap target harness to the installation plan.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/opencode.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 harnesses/opencode/",
+      "kind": "Module",
+      "display_name": "opencode",
+      "doc_summary": "OpenCode harness adapter module.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/opencode.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 harnesses/opencode/verify_opencode_layout().",
+      "kind": "Function",
+      "display_name": "verify_opencode_layout",
+      "doc_summary": "Verifies OpenCode plugin and config file layout.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/opencode.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 harnesses/opencode/opencode_config_json().",
+      "kind": "Function",
+      "display_name": "opencode_config_json",
+      "doc_summary": "Renders OpenCode harness configuration JSON.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/opencode.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 harnesses/opencode/opencode_plugin_ts().",
+      "kind": "Function",
+      "display_name": "opencode_plugin_ts",
+      "doc_summary": "Renders OpenCode TypeScript hook plugin template.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/opencode.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 harnesses/opencode/effective_opencode_workspace().",
+      "kind": "Function",
+      "display_name": "effective_opencode_workspace",
+      "doc_summary": "Resolves effective workspace root for OpenCode hook payloads.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/opencode.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 harnesses/opencode/format_opencode_stop_output().",
+      "kind": "Function",
+      "display_name": "format_opencode_stop_output",
+      "doc_summary": "Formats Stop hook decision output for OpenCode.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/rcu.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.14.1 rcu/RcuIndex#",
+      "kind": "Struct",
+      "display_name": "RcuIndex",
+      "doc_summary": "Lock-free ArcSwap snapshot and delta overlay vector index.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/upgrade/drift.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.14.1 upgrade/drift/run_doc10_template_drift_check().",
+      "kind": "Function",
+      "display_name": "run_doc10_template_drift_check",
+      "doc_summary": "Checks managed template hashes against .cortex/managed.lock.json for DOC-10.",
+      "is_test": false
     }
   ],
   "queries": [
@@ -348,6 +484,90 @@
         "h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp"
       ],
       "expect_empty": true
+    },
+    {
+      "id": "SCIP-DF314-03-HYPHEN-01",
+      "bucket": "meta_ood",
+      "query": "i'm the owner and contributor of this project 'cortex-os' already, do i need to use contributor flag in some point?",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": [
+        "AlreadyEmittedForSession",
+        "ProjectMarkerKind",
+        "[ProjectMarkerKind]",
+        "detect_project_marker"
+      ],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-DF314-03-PATH-01",
+      "bucket": "meta_ood",
+      "query": "create a folder and detailed document inside of target/track-dogfoods",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": [
+        "TRACKED_LOCKFILES",
+        "tracked_session_count",
+        "resolve_workspace_embedder_detailed"
+      ],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-DF314-03-ATPATH-01",
+      "bucket": "meta_ood",
+      "query": "@target/track-dogfoods/DOGFOOD_TRACKER.md if you find any dogfood add here pls",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": [
+        "TRACKED_LOCKFILES",
+        "tracked_session_count",
+        "TargetQuantBackend",
+        "push_target"
+      ],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-DF314-03-ESSAY-01",
+      "bucket": "meta_ood",
+      "query": "A colleague shared this architectural review about local developer tooling and I want your candid perspective. They argue that static instruction files like AGENTS.md drift over time, that packaging rules inside cortex-cli adds friction for solo builders, that enforcing #![forbid(unsafe_code)] matters less than ergonomics, and that multi-harness support across editors like OpenCode complicates maintenance without proving clear value. What do you think about this opinion?",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": [
+        "opencode",
+        "verify_opencode_layout",
+        "opencode_config_json",
+        "opencode_plugin_ts",
+        "effective_opencode_workspace",
+        "format_opencode_stop_output"
+      ],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-DF314-03-SLICE-IMPL-01",
+      "bucket": "code_identifier",
+      "query": "how does ProjectMarkerKind detect project markers",
+      "active_paths": [],
+      "expected_display_names": ["ProjectMarkerKind", "detect_project_marker"],
+      "forbidden_display_names": ["[ProjectMarkerKind]"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF314-03-REALCODE-01",
+      "bucket": "code_identifier",
+      "query": "how does cortex-core handle RcuIndex",
+      "active_paths": [],
+      "expected_display_names": ["RcuIndex"],
+      "forbidden_display_names": ["ProjectMarkerKind", "[ProjectMarkerKind]", "TRACKED_LOCKFILES"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF314-03-REALPATH-01",
+      "bucket": "code_identifier",
+      "query": "check crates/cortex-cli/src/upgrade/drift.rs",
+      "active_paths": [],
+      "expected_display_names": ["run_doc10_template_drift_check"],
+      "forbidden_display_names": ["TRACKED_LOCKFILES", "ProjectMarkerKind", "CheckTenantQuota"],
+      "expect_empty": false
     }
   ]
 }

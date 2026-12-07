@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::RecallNodeHit;
-use crate::rcu::{ActiveSnapshot, IndexedNode};
+use crate::rcu::ActiveSnapshot;
 use crate::tensor::Embedder;
 use std::collections::{HashMap, HashSet};
 
@@ -119,46 +119,7 @@ pub(super) fn build_normative_rescue_corpus_df(
         .flat_map(|g| g.iter().map(|(t, _, _)| t.as_str()))
         .collect();
 
-    let delta_active = snap.delta.iter_active();
-    let mut live_nodes: Vec<&IndexedNode> = Vec::new();
-    let mut seen_uids: HashSet<&str> = HashSet::new();
-    // Walk newest delta entries first and record every namespace-matching UID in `seen_uids`
-    // BEFORE checking `is_live_recallable()` / egress so a newer tombstoned or local_only delta
-    // version masks any older base-snapshot slot for the same UID (`Step 4` Round-2 Nit #3).
-    for entry in delta_active.iter().rev() {
-        let n = &entry.node;
-        if n.namespace != namespace {
-            continue;
-        }
-        if !seen_uids.insert(n.uid.as_str()) {
-            continue;
-        }
-        if n.is_live_recallable() && n.sensitivity.is_allowed_for_egress(effective_egress) {
-            live_nodes.push(n);
-            if live_nodes.len() >= 256 {
-                break;
-            }
-        }
-    }
-    if live_nodes.len() < 256 {
-        for (slot, n) in snap.nodes.iter().enumerate() {
-            if !snap.is_slot_active(slot) {
-                continue;
-            }
-            if n.namespace != namespace {
-                continue;
-            }
-            if !seen_uids.insert(n.uid.as_str()) {
-                continue;
-            }
-            if n.is_live_recallable() && n.sensitivity.is_allowed_for_egress(effective_egress) {
-                live_nodes.push(n);
-                if live_nodes.len() >= 256 {
-                    break;
-                }
-            }
-        }
-    }
+    let live_nodes = super::collect_live_namespace_nodes(snap, namespace, effective_egress);
 
     let total_docs = live_nodes.len();
     let mut corpus_df: HashMap<String, usize> = HashMap::with_capacity(query_tok_set.len());

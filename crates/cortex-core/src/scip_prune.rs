@@ -23,10 +23,74 @@ use std::path::Path;
 
 pub(crate) use crate::scip_query::{
     CodeSearchQuerySpec, analyze_code_search_query, extract_path_segments_for_df,
-    is_test_scip_symbol, query_has_code_shaped_token, strip_scip_symbol_prefix,
+    is_test_scip_symbol, query_has_code_shaped_token,
 };
 #[cfg(test)]
 pub(crate) use crate::scip_query::{MAX_SCIP_QUERY_TOKENS, extract_code_search_tokens};
+
+/// Strip the SCIP scheme/manager/package/version header prefix (e.g.
+/// `"rust-analyzer cargo cortex-core 3.16.0 "`) and return the compact descriptor tail
+/// (e.g. `"rcu/RcuIndex#"`), preserving backticked segments containing spaces.
+pub fn strip_scip_symbol_prefix(symbol: &str) -> &str {
+    let trimmed = symbol.trim();
+    if trimmed.is_empty() {
+        return trimmed;
+    }
+    if trimmed.starts_with("rust-analyzer ") || trimmed.starts_with("scip-") {
+        let (mut spaces, mut in_ticks, bytes, mut i) = (0usize, false, trimmed.as_bytes(), 0usize);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'`' => in_ticks = !in_ticks,
+                b' ' if !in_ticks => {
+                    while i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    spaces += 1;
+                    if spaces == 4 {
+                        return trimmed[i..].trim();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    let (mut in_ticks, mut last_space_end) = (false, None);
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '`' => in_ticks = !in_ticks,
+            ' ' if !in_ticks => last_space_end = Some(idx + 1),
+            _ => {}
+        }
+    }
+    match last_space_end {
+        Some(pos) if pos < trimmed.len() => trimmed[pos..].trim(),
+        _ => trimmed,
+    }
+}
+
+/// Returns `true` when `(symbol, display_name, kind)` represents a synthetic `rust-analyzer`
+/// slice/blanket `impl#[Type]` `TypeAlias` descriptor (e.g. `.../impl#[ProjectMarkerKind]` or
+/// `display_name = "[ProjectMarkerKind]"` with `kind = "TypeAlias"`) that duplicates the real
+/// type definition without identifying a real member (`DF-314-03b`).
+///
+/// Preserves real methods/items inside generic `impl` blocks such as
+/// `.../impl#[`Vec<T, A>`]len().` (`display_name = "len"`, `kind = "Method"`).
+pub fn is_synthetic_rust_slice_impl_symbol(symbol: &str, display_name: &str, kind: &str) -> bool {
+    let disp = display_name.trim();
+    if kind.trim().eq_ignore_ascii_case("TypeAlias")
+        && disp.starts_with('[')
+        && disp.ends_with(']')
+        && disp.len() >= 3
+    {
+        return true;
+    }
+    let stripped = strip_scip_symbol_prefix(symbol)
+        .trim()
+        .trim_end_matches(['.', '#', ':']);
+    (stripped.contains("/impl#[") || stripped.starts_with("impl#[")) && stripped.ends_with(']')
+}
 
 fn parse_scip_relation_parts(raw: &str) -> (&str, &str, &str) {
     let trimmed = raw.trim();
@@ -1070,5 +1134,33 @@ mod tests {
         let decoded = crate::scip_ingest::decode_scip_index_protobuf(&encoded).expect("decode");
         assert_eq!(decoded.documents[0].symbols[0].kind, "EnumMember");
         assert_eq!(decoded.documents[0].symbols[1].kind, "File");
+    }
+
+    #[test]
+    fn strip_scip_symbol_prefix_and_synthetic_slice_impl_exports_work() {
+        assert_eq!(
+            strip_scip_symbol_prefix("rust-analyzer cargo cortex-core 3.16.0 rcu/RcuIndex#"),
+            "rcu/RcuIndex#"
+        );
+        assert_eq!(
+            strip_scip_symbol_prefix(
+                "rust-analyzer cargo alloc 1.0.0 vec/impl#[`Vec<T, A>`]push()."
+            ),
+            "vec/impl#[`Vec<T, A>`]push()."
+        );
+        assert_eq!(
+            strip_scip_symbol_prefix("scip-typescript npm app 1.0.0 src/`hook file.ts`/run()."),
+            "src/`hook file.ts`/run()."
+        );
+        assert!(is_synthetic_rust_slice_impl_symbol(
+            "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/impl#[ProjectMarkerKind]",
+            "[ProjectMarkerKind]",
+            "TypeAlias",
+        ));
+        assert!(!is_synthetic_rust_slice_impl_symbol(
+            "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/ProjectMarkerKind#",
+            "ProjectMarkerKind",
+            "Enum",
+        ));
     }
 }

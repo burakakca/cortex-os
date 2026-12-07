@@ -25,7 +25,7 @@ use std::sync::{Mutex, OnceLock};
 static URANDOM_HANDLE: OnceLock<Mutex<File>> = OnceLock::new();
 
 /// Fixed BPE token overhead for the opening/closing `<cortex_context_<32hex>>` nonce boundary pair + preamble.
-pub const ENVELOPE_NONCE_OVERHEAD_TOKENS: usize = 40;
+pub const ENVELOPE_NONCE_OVERHEAD_TOKENS: usize = cortex_core::HEX_NONCE_PAIR_TOKENS;
 /// Maximum number of `<revoked_decisions>` items rendered per XML envelope (`D4` / `RISK-S09`).
 pub const MAX_REVOKED_DECISIONS_ITEMS: usize = 4;
 /// Maximum UTF-8 byte length for each revoked decision body snippet (`char-boundary` safe).
@@ -38,10 +38,6 @@ pub const MAX_ACTIVE_GRANT_SCOPE_CHARS: usize = 64;
 pub const MIN_ACTIVE_GRANTS_BYTES: usize = 160;
 /// Maximum byte cap for `<active_grants>` (`ADR-0002` §4).
 pub const MAX_ACTIVE_GRANTS_BYTES: usize = 480;
-/// BPE token density for ASCII bytes (`0.25 tok/B` = `4.0 B/tok`).
-pub const BPE_ASCII_TOKENS_PER_BYTE: f64 = 0.25;
-/// BPE token density for non-ASCII UTF-8 bytes (`0.42 tok/B`, modeling Turkish agglutinative ~`2.85 B/tok`).
-pub const BPE_NON_ASCII_TOKENS_PER_BYTE: f64 = 0.42;
 
 fn open_urandom_nofollow(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -305,55 +301,36 @@ pub fn load_recall_grants_for_workspace(
     }
 }
 
-/// Compute the maximum UTF-8 body byte budget for `data` under `token_budget`
-/// accounting for `ENVELOPE_NONCE_OVERHEAD_TOKENS` (`40 tok`) and TR/EN UTF-8 byte density.
+/// Compute the maximum UTF-8 body byte budget for `data` under `token_budget` using the unified
+/// `cortex_core::bpe_budget` SSOT estimator (`ENVELOPE_NONCE_OVERHEAD_TOKENS` + TR/EN density; `DF-314-33`).
 pub fn compute_tr_aware_body_byte_budget(data: &RecallEnvelopeData, token_budget: usize) -> usize {
     let effective_tokens = token_budget.max(64);
     let body_tokens = effective_tokens
         .saturating_sub(ENVELOPE_NONCE_OVERHEAD_TOKENS)
         .max(24);
-
-    let mut ascii_bytes = 0usize;
-    let mut non_ascii_bytes = 0usize;
-    let mut tally = |s: &str| {
-        let a = s.bytes().filter(|b| b.is_ascii()).count();
-        ascii_bytes += a;
-        non_ascii_bytes += s.len().saturating_sub(a);
-    };
+    let mut sample = cortex_core::bpe_budget::BpeSampleCounter::default();
     for r in data.revoked_decisions.iter().take(MAX_REVOKED_DECISIONS_ITEMS) {
-        tally(&r.title);
-        tally(truncate_utf8_at_char_boundary(
+        sample.push(&r.title);
+        sample.push(truncate_utf8_at_char_boundary(
             &r.body,
             MAX_REVOKED_BODY_SNIPPET_BYTES,
         ));
     }
     for n in &data.active_nodes {
-        tally(&n.title);
-        tally(&n.body);
+        sample.push(&n.title);
+        sample.push(&n.body);
     }
     for c in &data.code_symbols {
-        tally(&c.display_name);
+        sample.push(&c.display_name);
         if let Some(ref doc) = c.doc_summary {
-            tally(doc);
+            sample.push(doc);
         }
     }
     for g in data.active_grants.iter().take(MAX_ACTIVE_GRANTS_ITEMS) {
-        tally(&g.grant_id);
-        tally(&g.scope);
+        sample.push(&g.grant_id);
+        sample.push(&g.scope);
     }
-    let total_sampled = ascii_bytes + non_ascii_bytes;
-    let avg_tok_per_byte = if total_sampled == 0 || non_ascii_bytes == 0 {
-        BPE_ASCII_TOKENS_PER_BYTE
-    } else {
-        // Include XML tag/attribute ASCII overhead (~30% of serialized envelope bytes)
-        let xml_ascii_adjusted = ascii_bytes + (total_sampled * 3) / 10;
-        let adj_total = xml_ascii_adjusted + non_ascii_bytes;
-        (((xml_ascii_adjusted as f64) * BPE_ASCII_TOKENS_PER_BYTE
-            + (non_ascii_bytes as f64) * BPE_NON_ASCII_TOKENS_PER_BYTE)
-            / (adj_total as f64))
-            .clamp(BPE_ASCII_TOKENS_PER_BYTE, BPE_NON_ASCII_TOKENS_PER_BYTE)
-    };
-    (((body_tokens as f64) / avg_tok_per_byte).floor() as usize).max(256)
+    sample.max_xml_body_bytes(body_tokens)
 }
 
 fn validate_nonce_hex(nonce_hex: &str) -> Result<(), &'static str> {
@@ -677,10 +654,18 @@ pub fn render_cortex_context_xml_with_report_for_query(
                 cortex_core::truncate_doc_summary_utf8(raw, MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES)
             });
             let summary = truncated.as_deref().unwrap_or("");
+            let compact_sym = {
+                let stripped = cortex_core::scip_prune::strip_scip_symbol_prefix(&sym.symbol);
+                if stripped.is_empty() {
+                    sym.symbol.as_str()
+                } else {
+                    stripped
+                }
+            };
             let entry = format!(
                 "  <symbol file_path=\"{}\" symbol=\"{}\" kind=\"{}\" display_name=\"{}\">{}</symbol>\n",
                 escape_xml(&sym.file_path),
-                escape_xml(&sym.symbol),
+                escape_xml(compact_sym),
                 escape_xml(&sym.kind),
                 escape_xml(&sym.display_name),
                 escape_xml(summary),
@@ -1475,6 +1460,70 @@ mod tests {
             !rep.xml.contains("SpFairseqTokenizer"),
             "unrelated §1 clause must not displace pierced §3 invariant under tight budget: {}",
             rep.xml
+        );
+    }
+
+    #[test]
+    fn df314_33_unified_bpe_budget_and_compact_scip_symbol_xml_preserve_dedup_key_parity() {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let raw_symbol = "rust-analyzer cargo cortex-cli 3.15.0 scip_runner/exec/execute_macos_seatbelt_scip().";
+        let data = RecallEnvelopeData {
+            active_nodes: vec![RecallNodeItem {
+                uid: "ACT-TR-01".to_string(),
+                node_type: "RULE".to_string(),
+                title: "Güvenli Sorgu Kuralı".to_string(),
+                body: "Ödeme sınırlarında parametreli SQL sorguları ve doğrulama kontrolleri zorunludur."
+                    .to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "shareable".to_string(),
+                omitted_clauses: 0,
+            }],
+            code_symbols: vec![CodeSymbolItem {
+                file_path: "crates/cortex-cli/src/scip_runner/exec.rs".to_string(),
+                symbol: raw_symbol.to_string(),
+                kind: "Function".to_string(),
+                display_name: "execute_macos_seatbelt_scip".to_string(),
+                doc_summary: Some("Runs sandboxed SCIP indexer".to_string()),
+            }],
+            ..RecallEnvelopeData::default()
+        };
+
+        // 1. Unified BPE estimator matches `cortex_core::bpe_budget::BpeSampleCounter`.
+        let mut expected_sample = cortex_core::bpe_budget::BpeSampleCounter::default();
+        expected_sample.push("Güvenli Sorgu Kuralı");
+        expected_sample.push("Ödeme sınırlarında parametreli SQL sorguları ve doğrulama kontrolleri zorunludur.");
+        expected_sample.push("execute_macos_seatbelt_scip");
+        expected_sample.push("Runs sandboxed SCIP indexer");
+        assert_eq!(
+            compute_tr_aware_body_byte_budget(&data, 1200),
+            expected_sample.max_xml_body_bytes(1200 - ENVELOPE_NONCE_OVERHEAD_TOKENS),
+        );
+        assert!(
+            compute_tr_aware_body_byte_budget(&data, 1200) < (1200 - ENVELOPE_NONCE_OVERHEAD_TOKENS) * 4,
+            "Turkish payload budget must tighten below pure-ASCII 4 B/tok ceiling"
+        );
+
+        // 2. Rendered XML compacts `<symbol symbol="...">` prefix while `rendered_symbols` retains
+        //    the exact raw SCIP symbol for `SessionDedupCache` key parity!
+        let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200).expect("render");
+        assert!(
+            rep.xml.contains("symbol=\"scip_runner/exec/execute_macos_seatbelt_scip().\""),
+            "XML must compact verbose SCIP prefix: {}",
+            rep.xml
+        );
+        assert!(
+            !rep.xml.contains("rust-analyzer cargo cortex-cli"),
+            "XML must not emit redundant raw SCIP prefix: {}",
+            rep.xml
+        );
+        assert_eq!(
+            rep.rendered_symbols,
+            vec![(
+                "crates/cortex-cli/src/scip_runner/exec.rs".to_string(),
+                raw_symbol.to_string()
+            )],
+            "rendered_symbols MUST keep raw symbol string for SessionDedupCache parity"
         );
     }
 }

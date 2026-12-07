@@ -7,6 +7,7 @@ use crate::db::SqlitePool;
 use crate::exocortex::{Constitution, ConstitutionAxiom, GuardianWatchEntry};
 pub use crate::exocortex_socratic::{
     SocraticExplainRequest, SocraticExplainResponse, execute_socratic_explain,
+    execute_socratic_explain_grounded,
 };
 use crate::rcu::RcuIndex;
 use crate::retrieval::{
@@ -19,6 +20,16 @@ use serde::{Deserialize, Serialize};
 pub(crate) const MAX_STEELMAN_SUMMARY_SNIPPET_CHARS: usize = 160;
 /// Strict neural E5 cosine threshold for cross-lingual/semantic axiom matching when lexical overlap is 0.
 const NEURAL_AXIOM_SEMANTIC_FLOOR: f32 = 0.855;
+/// Strict neural E5 cosine threshold for semantic `guardian_watch` fallback when lexical overlap is 0.
+const NEURAL_GUARDIAN_SEMANTIC_FLOOR: f32 = 0.855;
+/// Minimum character length for a rare (`df <= 1`), non-code, non-acronym single lexical term
+/// to trigger an axiom or guardian domain without a second corroborating term (`DF-314-24`).
+/// Kept strictly above common 9–12 char engineering nouns (`introduce`, `production`, `boundaries`,
+/// `frameworks`, `distributed`, `dependencies`, `abstractions`).
+const MIN_RARE_SINGLE_TERM_CHARS: usize = 13;
+/// Minimum character length for a corroborating domain term inside a small (`2..=3`-term),
+/// low-coverage (`< 25%`) overlap against a long axiom statement (`DF-314-24` / `DF-314-33`).
+const MIN_CORROBORATING_DOMAIN_TERM_CHARS: usize = 9;
 
 #[derive(Debug, Clone)]
 pub struct SteelmanRequest<'a> {
@@ -58,14 +69,13 @@ pub(crate) fn format_steelman_summary_snippet(raw: &str, max_chars: usize) -> St
     crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(raw, max_chars)
 }
 
-fn is_domain_stopword(token: &str) -> bool {
-    matches!(
-        token,
-        "and" | "the" | "for" | "with" | "from" | "into" | "that" | "this" | "are" | "not"
-            | "use" | "via" | "of" | "in" | "to" | "on" | "at" | "by" | "an" | "as" | "or"
-            | "is" | "be" | "it" | "we" | "do" | "no" | "if" | "ve" | "de" | "da" | "bu"
-            | "bir" | "ile" | "all" | "any" | "can" | "must" | "should" | "never" | "always"
-    )
+fn is_domain_stopword(t: &str) -> bool {
+    matches!(t, "and" | "the" | "for" | "with" | "from" | "into" | "that")
+        || matches!(t, "this" | "are" | "not" | "use" | "via" | "of" | "in")
+        || matches!(t, "to" | "on" | "at" | "by" | "an" | "as" | "or" | "is")
+        || matches!(t, "be" | "it" | "we" | "do" | "no" | "if" | "ve" | "de")
+        || matches!(t, "da" | "bu" | "bir" | "ile" | "all" | "any" | "can")
+        || matches!(t, "must" | "should" | "never" | "always")
 }
 
 fn tokenize_domain_terms(text: &str) -> Vec<String> {
@@ -91,19 +101,18 @@ pub(crate) fn tokens_morphologically_match(a: &str, b: &str) -> bool {
     }
     let (shorter, longer) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let short_chars = shorter.chars().count();
+    if short_chars >= 3 && longer.strip_prefix(shorter) == Some("s") {
+        return true;
+    }
     if short_chars < 5 {
         return false;
     }
     if let Some(rem) = longer.strip_prefix(shorter) {
-        let rem_chars = rem.chars().count();
-        if rem_chars <= 4
-            && matches!(
-                rem,
-                "s" | "es" | "ed" | "ing" | "er" | "ers" | "al" | "ly" | "ion" | "ions"
-                    | "ity" | "ive" | "lar" | "ler" | "in" | "un" | "im" | "um" | "u" | "i"
-                    | "a" | "e" | "si" | "su" | "lari" | "leri" | "yi" | "yu"
-            )
-        {
+        let is_suffix = matches!(rem, "s" | "es" | "ed" | "ing" | "er" | "ers" | "al")
+            || matches!(rem, "ly" | "ion" | "ions" | "ity" | "ive" | "lar" | "ler")
+            || matches!(rem, "in" | "un" | "im" | "um" | "u" | "i" | "a" | "e")
+            || matches!(rem, "si" | "su" | "lari" | "leri" | "yi" | "yu");
+        if rem.chars().count() <= 4 && is_suffix {
             return true;
         }
     }
@@ -111,62 +120,193 @@ pub(crate) fn tokens_morphologically_match(a: &str, b: &str) -> bool {
     if let Some(stem) = shorter.strip_suffix('e')
         && stem.chars().count() >= 5
         && let Some(rem) = longer.strip_prefix(stem)
-        && matches!(
-            rem,
-            "ing" | "ed" | "er" | "ers" | "ion" | "ions" | "ation" | "ations" | "al" | "ity" | "ive"
-        )
+        && (matches!(rem, "ing" | "ed" | "er" | "ers" | "ion" | "ions")
+            || matches!(rem, "ation" | "ations" | "al" | "ity" | "ive"))
     {
         return true;
     }
     false
 }
 
-/// High-frequency software modifier/noun terms that must not trigger a constitutional axiom
-/// alone (they still contribute when corroborated by a second overlapping domain term).
-fn is_generic_single_axiom_term(term: &str) -> bool {
-    matches!(
-        term,
-        "key" | "keys" | "generic" | "context" | "string" | "strings" | "read" | "open" | "box"
-            | "over" | "before" | "after" | "three" | "case" | "cases" | "concrete" | "production"
-            | "strictly" | "explicit" | "verified" | "session" | "raw" | "side" | "effect"
-            | "effects" | "boundary" | "boundaries" | "code" | "file" | "files" | "data" | "type"
-            | "name" | "value" | "rule" | "rules" | "check" | "system" | "systems" | "service"
-    )
+/// Extract structurally specific raw code-shaped identifiers (`snake_case`, `CamelCase`, `::`,
+/// letter+digit tokens) and ALL-CAPS acronyms (`SQL`, `OIDC`, `MCP`, `JWT`, `PII`, `BOLA`)
+/// without any language-specific static denylist (`DF-314-24`, `ADR-0008`).
+fn extract_specific_raw_tokens(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut code_tokens = Vec::new();
+    let mut acronyms = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '-') {
+        let trimmed = raw.trim_matches(|c: char| c == '_' || c == ':' || c == '-');
+        if trimmed.chars().count() < 2 {
+            continue;
+        }
+        let has_underscore = trimmed.contains('_');
+        let has_colons = trimmed.contains("::");
+        let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
+        let has_letter = trimmed.chars().any(|c| c.is_alphabetic());
+        let has_lower = trimmed.chars().any(|c| c.is_lowercase());
+        let has_inner_upper = trimmed.chars().skip(1).any(|c| c.is_uppercase());
+        if has_underscore
+            || has_colons
+            || (has_lower && has_inner_upper)
+            || (has_letter && has_digit)
+        {
+            let norm = crate::util::normalize_unicode_lower(trimmed);
+            if !code_tokens
+                .iter()
+                .any(|existing: &String| existing == &norm)
+            {
+                code_tokens.push(norm);
+            }
+        }
+        for seg in trimmed.split(|c: char| !c.is_alphanumeric()) {
+            if seg.chars().count() >= 2
+                && seg.chars().all(|c| !c.is_alphabetic() || c.is_uppercase())
+                && seg.chars().filter(|c| c.is_uppercase()).count() >= 2
+            {
+                let norm = crate::util::normalize_unicode_lower(seg);
+                if !acronyms.iter().any(|existing: &String| existing == &norm) {
+                    acronyms.push(norm);
+                }
+            }
+        }
+    }
+    (code_tokens, acronyms)
 }
 
-fn score_axiom_overlap(axiom: &ConstitutionAxiom, text: &str) -> Vec<String> {
-    let query_terms = tokenize_domain_terms(text);
-    let ax_terms = tokenize_domain_terms(&axiom.statement);
+fn corpus_term_doc_freq(term: &str, entry_token_sets: &[Vec<String>]) -> usize {
+    entry_token_sets
+        .iter()
+        .filter(|tokens| tokens.iter().any(|t| tokens_morphologically_match(term, t)))
+        .count()
+}
+
+fn has_shared_code_or_acronym(
+    matched: &[String],
+    query_code_tokens: &[String],
+    query_acronyms: &[String],
+    entry_code_tokens: &[String],
+    entry_acronyms: &[String],
+) -> bool {
+    if entry_code_tokens
+        .iter()
+        .any(|ec| query_code_tokens.iter().any(|qc| qc == ec))
+    {
+        return true;
+    }
+    if matched.iter().any(|term| {
+        term.chars().count() >= 5
+            && entry_code_tokens.iter().any(|ec| {
+                (ec.contains('_') || ec.contains("::"))
+                    && ec.split(|c: char| !c.is_alphanumeric()).any(|seg| {
+                        seg.chars().count() >= 5 && tokens_morphologically_match(term, seg)
+                    })
+            })
+    }) {
+        return true;
+    }
+    matched.iter().any(|term| {
+        entry_acronyms.iter().any(|ac| ac == term)
+            && (query_acronyms.iter().any(|qa| qa == term)
+                || query_code_tokens.iter().any(|qc| {
+                    qc == term
+                        || qc
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|seg| seg == term)
+                }))
+    })
+}
+
+fn score_entry_lexical_overlap(
+    entry_raw: &str,
+    entry_terms: &[String],
+    entry_token_sets: &[Vec<String>],
+    query_terms: &[String],
+    query_code_tokens: &[String],
+    query_acronyms: &[String],
+) -> Vec<String> {
+    let (entry_code_tokens, entry_acronyms) = extract_specific_raw_tokens(entry_raw);
     let mut matched = Vec::new();
-    for qt in &query_terms {
+    let mut has_long_matched_term = false;
+    for qt in query_terms {
         if qt.chars().count() >= 3
-            && ax_terms.iter().any(|at| tokens_morphologically_match(qt, at))
+            && let Some(at) = entry_terms
+                .iter()
+                .find(|at| tokens_morphologically_match(qt, at))
             && !matched.iter().any(|m: &String| m == qt)
         {
+            if qt.chars().count() >= MIN_CORROBORATING_DOMAIN_TERM_CHARS
+                || at.chars().count() >= MIN_CORROBORATING_DOMAIN_TERM_CHARS
+            {
+                has_long_matched_term = true;
+            }
             matched.push(qt.clone());
         }
     }
-    if matched.len() == 1 && is_generic_single_axiom_term(&matched[0]) {
-        matched.clear();
+    if matched.is_empty() {
+        for ec in &entry_code_tokens {
+            if query_code_tokens.iter().any(|qc| qc == ec)
+                && !matched.iter().any(|m: &String| m == ec)
+            {
+                matched.push(ec.clone());
+            }
+        }
+        return matched;
+    }
+    let has_anchor = has_shared_code_or_acronym(
+        &matched,
+        query_code_tokens,
+        query_acronyms,
+        &entry_code_tokens,
+        &entry_acronyms,
+    );
+    if matched.len() == 1 {
+        let term = &matched[0];
+        let is_rare_long = term.chars().count() >= MIN_RARE_SINGLE_TERM_CHARS
+            && (entry_token_sets.len() <= 1 || corpus_term_doc_freq(term, entry_token_sets) <= 1);
+        if !has_anchor && !is_rare_long {
+            matched.clear();
+        }
+    } else {
+        let high_coverage = matched.len() * 4 >= entry_terms.len();
+        if matched.len() < 4 && !high_coverage && !has_anchor && !has_long_matched_term {
+            matched.clear();
+        }
     }
     matched
 }
 
-pub(crate) fn rank_axioms_with_overlap(
+fn rank_axioms_with_overlap_cached(
     constitution: &Constitution,
     text: &str,
     neural_embedder: Option<&dyn Embedder>,
+    query_vec_cache: &mut Option<Vec<f32>>,
 ) -> Vec<(usize, Vec<String>, ConstitutionAxiom)> {
-    let query_vec = neural_embedder.filter(|e| e.is_neural_e5()).map(|e| e.embed_query(text));
+    let neural = neural_embedder.filter(|e| e.is_neural_e5());
+    let query_terms = tokenize_domain_terms(text);
+    let (query_code_tokens, query_acronyms) = extract_specific_raw_tokens(text);
+    let axiom_token_sets: Vec<Vec<String>> = constitution
+        .axioms
+        .iter()
+        .map(|ax| tokenize_domain_terms(&ax.statement))
+        .collect();
     let mut scored: Vec<(usize, f64, Vec<String>, ConstitutionAxiom)> = constitution
         .axioms
         .iter()
-        .map(|ax| {
-            let mut matched = score_axiom_overlap(ax, text);
+        .enumerate()
+        .map(|(idx, ax)| {
+            let mut matched = score_entry_lexical_overlap(
+                &ax.statement,
+                &axiom_token_sets[idx],
+                &axiom_token_sets,
+                &query_terms,
+                &query_code_tokens,
+                &query_acronyms,
+            );
             let mut hits = matched.len();
             if hits == 0
-                && let (Some(emb), Some(qv)) = (neural_embedder, query_vec.as_deref())
+                && let Some(emb) = neural
             {
+                let qv = query_vec_cache.get_or_insert_with(|| emb.embed_query(text));
                 let sim = cosine_similarity(qv, &emb.embed_passage(&ax.id, &ax.statement));
                 if sim >= NEURAL_AXIOM_SEMANTIC_FLOOR {
                     hits = 1;
@@ -181,7 +321,81 @@ pub(crate) fn rank_axioms_with_overlap(
             .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.3.id.cmp(&b.3.id))
     });
-    scored.into_iter().map(|(hits, _, matched, ax)| (hits, matched, ax)).collect()
+    scored
+        .into_iter()
+        .map(|(hits, _, matched, ax)| (hits, matched, ax))
+        .collect()
+}
+
+pub(crate) fn rank_axioms_with_overlap(
+    constitution: &Constitution,
+    text: &str,
+    neural_embedder: Option<&dyn Embedder>,
+) -> Vec<(usize, Vec<String>, ConstitutionAxiom)> {
+    let mut query_vec_cache = None;
+    rank_axioms_with_overlap_cached(constitution, text, neural_embedder, &mut query_vec_cache)
+}
+
+fn match_guardian_watch_domains_cached(
+    constitution: &Constitution,
+    text: &str,
+    neural_embedder: Option<&dyn Embedder>,
+    query_vec_cache: &mut Option<Vec<f32>>,
+) -> Vec<(usize, f32, GuardianWatchEntry)> {
+    let neural = neural_embedder.filter(|e| e.is_neural_e5());
+    let query_terms = tokenize_domain_terms(text);
+    let (query_code_tokens, query_acronyms) = extract_specific_raw_tokens(text);
+    let guardian_token_sets: Vec<Vec<String>> = constitution
+        .expertise_map
+        .guardian_watch
+        .iter()
+        .map(|g| tokenize_domain_terms(&g.domain))
+        .collect();
+    let mut matched_guardians: Vec<(usize, f32, GuardianWatchEntry)> = constitution
+        .expertise_map
+        .guardian_watch
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, g)| {
+            let overlap = score_entry_lexical_overlap(
+                &g.domain,
+                &guardian_token_sets[idx],
+                &guardian_token_sets,
+                &query_terms,
+                &query_code_tokens,
+                &query_acronyms,
+            );
+            if !overlap.is_empty() {
+                let lex_score = score_domain_match(text, &g.domain).max(overlap.len() * 2);
+                return Some((lex_score, 1.0f32, g.clone()));
+            }
+            if let Some(emb) = neural {
+                let qv = query_vec_cache.get_or_insert_with(|| emb.embed_query(text));
+                let sim = cosine_similarity(qv, &emb.embed_passage("", &g.domain));
+                if sim >= NEURAL_GUARDIAN_SEMANTIC_FLOOR {
+                    return Some((1, sim, g.clone()));
+                }
+            }
+            None
+        })
+        .collect();
+    matched_guardians.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.2.domain.cmp(&b.2.domain))
+    });
+    matched_guardians
+}
+
+/// Match `guardian_watch` domains using domain-agnostic single-term specificity gating +
+/// neural E5 semantic fallback (`NEURAL_GUARDIAN_SEMANTIC_FLOOR`, `DF-314-24`).
+pub(crate) fn match_guardian_watch_domains(
+    constitution: &Constitution,
+    text: &str,
+    neural_embedder: Option<&dyn Embedder>,
+) -> Vec<(usize, f32, GuardianWatchEntry)> {
+    let mut query_vec_cache = None;
+    match_guardian_watch_domains_cached(constitution, text, neural_embedder, &mut query_vec_cache)
 }
 
 #[cfg(test)]
@@ -283,28 +497,27 @@ pub fn execute_steelman_challenge_for_paths(
         changed_files,
     )?;
 
-    let ranked_with_hits =
-        rank_axioms_with_overlap(constitution, req.decision_summary, Some(embedder));
+    let mut shared_query_vec: Option<Vec<f32>> = None;
+    let ranked_with_hits = rank_axioms_with_overlap_cached(
+        constitution,
+        req.decision_summary,
+        Some(embedder),
+        &mut shared_query_vec,
+    );
     let matched_axioms: Vec<(Vec<String>, ConstitutionAxiom)> = ranked_with_hits
         .iter()
         .filter(|(hits, _, _)| *hits > 0)
         .map(|(_, terms, ax)| (terms.clone(), ax.clone()))
         .collect();
-    let cited_axioms: Vec<ConstitutionAxiom> = matched_axioms
-        .iter()
-        .map(|(_, ax)| ax.clone())
-        .collect();
+    let cited_axioms: Vec<ConstitutionAxiom> =
+        matched_axioms.iter().map(|(_, ax)| ax.clone()).collect();
 
-    let mut matched_guardians: Vec<(usize, GuardianWatchEntry)> = constitution
-        .expertise_map
-        .guardian_watch
-        .iter()
-        .filter_map(|g| {
-            let s = score_domain_match(req.decision_summary, &g.domain);
-            (s > 0).then(|| (s, g.clone()))
-        })
-        .collect();
-    matched_guardians.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.domain.cmp(&b.1.domain)));
+    let matched_guardians = match_guardian_watch_domains_cached(
+        constitution,
+        req.decision_summary,
+        Some(embedder),
+        &mut shared_query_vec,
+    );
 
     let summary_snippet =
         format_steelman_summary_snippet(req.decision_summary, MAX_STEELMAN_SUMMARY_SNIPPET_CHARS);
@@ -398,7 +611,7 @@ pub fn execute_steelman_challenge_for_paths(
     };
 
     // Slot 2: Matched guardian domain, secondary axiom, next unconsumed active ADR, or input boundary check.
-    let (slot2_cat, slot2_q, slot2_ev) = if let Some((_, gw)) = matched_guardians.first() {
+    let (slot2_cat, slot2_q, slot2_ev) = if let Some((_, _, gw)) = matched_guardians.first() {
         let ev = match recall.active_hits.get(next_hit_idx) {
             Some(hit) => {
                 next_hit_idx += 1;
@@ -467,7 +680,7 @@ pub fn execute_steelman_challenge_for_paths(
                 crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&rev.body, 140)
             ),
         )
-    } else if let Some((_, gw2)) = matched_guardians.get(1) {
+    } else if let Some((_, _, gw2)) = matched_guardians.get(1) {
         let ev = match recall.active_hits.get(next_hit_idx) {
             Some(hit) => format!(
                 "{} ({}) | {}",
@@ -527,12 +740,20 @@ pub fn execute_steelman_challenge_for_paths(
     // unrelated deprecated decisions from the namespace).
     let revoked_decisions = recall.revoked_decisions;
     let guardian_alerts: Vec<GuardianWatchEntry> =
-        matched_guardians.into_iter().map(|(_, g)| g).collect();
+        matched_guardians.into_iter().map(|(_, _, g)| g).collect();
+    let has_one_way_axiom = cited_axioms
+        .iter()
+        .any(|ax| ax.reversibility == Reversibility::OneWayDoor);
+    let has_strict_guardian = guardian_alerts
+        .iter()
+        .any(|g| g.sensitivity.trim().eq_ignore_ascii_case("STRICT"));
+    let requires_explicit_rationale =
+        req.reversibility == Reversibility::OneWayDoor || has_one_way_axiom || has_strict_guardian;
 
     Ok(SteelmanChallengeResponse {
         decision_summary: req.decision_summary.to_string(),
         reversibility: req.reversibility,
-        requires_explicit_rationale: req.reversibility == Reversibility::OneWayDoor,
+        requires_explicit_rationale,
         counter_thesis,
         blind_spot_rubric,
         cited_axioms,
@@ -746,7 +967,8 @@ mod tests {
             };
             let conn = pool.acquire().expect("conn");
             for (uid, title, rel_path) in adr_paths {
-                let body = std::fs::read_to_string(workspace_root.join(rel_path)).expect("read adr");
+                let body =
+                    std::fs::read_to_string(workspace_root.join(rel_path)).expect("read adr");
                 let rec = crate::db::insert_node_attested(
                     &conn,
                     &crate::schema::NewNode {
@@ -779,7 +1001,14 @@ mod tests {
             }
         }
 
-        let constitution = Constitution::default_profile();
+        let mut constitution = Constitution::default_profile();
+        constitution.axioms.push(ConstitutionAxiom {
+            id: "AX-FFI".to_string(),
+            statement: "Restrict unsafe libc FFI wrappers strictly to cortex-sys.".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            weight: 0.99,
+            review_horizon_days: 180,
+        });
         let resp = execute_steelman_challenge_for_paths(
             &pool,
             None,
@@ -808,7 +1037,8 @@ mod tests {
             resp.counter_thesis
         );
         assert!(
-            resp.counter_thesis.contains("unsafe_code") || resp.counter_thesis.contains("cortex-sys"),
+            resp.counter_thesis.contains("unsafe_code")
+                || resp.counter_thesis.contains("cortex-sys"),
             "P12 ADR-0006 brief must quote the pierced unsafe/cortex-sys clause, not unrelated tokenizer prose: {}",
             resp.counter_thesis
         );
@@ -817,12 +1047,17 @@ mod tests {
             "P12 ADR-0006 brief must not dump irrelevant SpFairseqTokenizer prose: {}",
             resp.counter_thesis
         );
-        // Step 5 Round-2 B1: default_profile() matches AX-003 (Slot 1), so Slot 2 MUST consume
-        // active_hit_0 (`ADR-0008`) without skipping it and Slot 3 MUST consume active_hit_1 (`ADR-0006`)
-        // without duplication!
+        // Step 5 Round-2 B1: matching AX-FFI takes Slot 1 (while single generic verb `introduce`
+        // does NOT spuriously match AX-003), Slot 2 consumes `active_hit_0` (`ADR-0008`) without
+        // skipping it, and Slot 3 consumes `active_hit_1` (`ADR-0006`) without duplication!
         assert!(
-            resp.blind_spot_rubric[0].category.contains("AX-003"),
-            "Slot 1 must cite AX-003: {:?}",
+            resp.cited_axioms.iter().all(|a| a.id != "AX-003"),
+            "generic single verb `introduce` must not spuriously match AX-003: {:?}",
+            resp.cited_axioms
+        );
+        assert!(
+            resp.blind_spot_rubric[0].category.contains("AX-FFI"),
+            "Slot 1 must cite AX-FFI: {:?}",
             resp.blind_spot_rubric
         );
         assert!(
@@ -858,20 +1093,315 @@ mod tests {
         )
         .expect("P12 steelman with 0 axioms");
         assert!(
-            resp_no_ax.blind_spot_rubric[0].category.contains("ADR-0008"),
+            resp_no_ax.blind_spot_rubric[0]
+                .category
+                .contains("ADR-0008"),
             "Slot 1 must cite ADR-0008: {:?}",
             resp_no_ax.blind_spot_rubric
         );
         assert!(
-            resp_no_ax.blind_spot_rubric[1].category.contains("ADR-0006"),
+            resp_no_ax.blind_spot_rubric[1]
+                .category
+                .contains("ADR-0006"),
             "Slot 2 must cite ADR-0006: {:?}",
             resp_no_ax.blind_spot_rubric
         );
         assert!(
-            !resp_no_ax.blind_spot_rubric[2].category.contains("ADR-0006")
+            !resp_no_ax.blind_spot_rubric[2]
+                .category
+                .contains("ADR-0006")
                 && resp_no_ax.blind_spot_rubric[2].category == "Falsifiable Verification",
             "Slot 3 must fall back to Falsifiable Verification rather than duplicating ADR-0006: {:?}",
             resp_no_ax.blind_spot_rubric
+        );
+    }
+
+    #[test]
+    fn df314_24_escalates_two_way_door_on_one_way_axiom_strict_guardian_and_filters_generic_terms()
+    {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let rcu = RcuIndex::new(active_quant_profile_id());
+        let embedder = DeterministicEmbedder::default();
+        let cache = QueryLruCache::new(64);
+        let c = Constitution::default_profile();
+
+        // 1. TwoWayDoor matching a OneWayDoor axiom (`AX-001`) MUST escalate `requires_explicit_rationale`.
+        let ax_esc = execute_steelman_challenge(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &c,
+            &SteelmanRequest {
+                decision_summary: "Skip idempotency keys on payment webhook settlement",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: "ws:df314-24",
+                egress_mode: "cloud_llm",
+            },
+        )
+        .expect("steelman ax escalation");
+        assert!(ax_esc.cited_axioms.iter().any(|a| a.id == "AX-001"));
+        assert!(
+            ax_esc.requires_explicit_rationale,
+            "TwoWayDoor touching OneWayDoor axiom must escalate requires_explicit_rationale"
+        );
+
+        // 2. TwoWayDoor matching a STRICT guardian (with 0 axioms) MUST escalate `requires_explicit_rationale`.
+        let mut c_guard_only = c.clone();
+        c_guard_only.axioms.clear();
+        let gw_esc = execute_steelman_challenge(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &c_guard_only,
+            &SteelmanRequest {
+                decision_summary: "Change cryptographic compliance key rotation schedule",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: "ws:df314-24",
+                egress_mode: "cloud_llm",
+            },
+        )
+        .expect("steelman strict guardian escalation");
+        assert!(gw_esc.cited_axioms.is_empty());
+        assert!(
+            gw_esc
+                .guardian_alerts
+                .iter()
+                .any(|g| g.sensitivity.eq_ignore_ascii_case("STRICT"))
+        );
+        assert!(
+            gw_esc.requires_explicit_rationale,
+            "TwoWayDoor touching STRICT guardian must escalate requires_explicit_rationale"
+        );
+
+        // 3. Single generic words (`data`, `token`, `cloud`) MUST NOT trigger guardian alerts or escalate TwoWayDoor.
+        for benign in [
+            "Format tabular data export spacing",
+            "Rename lexer token enum variant",
+            "Render static cloud icon SVG asset",
+        ] {
+            let resp = execute_steelman_challenge(
+                &pool,
+                None,
+                &rcu,
+                &embedder,
+                &cache,
+                &c,
+                &SteelmanRequest {
+                    decision_summary: benign,
+                    reversibility: Reversibility::TwoWayDoor,
+                    namespace: "ws:df314-24",
+                    egress_mode: "cloud_llm",
+                },
+            )
+            .expect("benign steelman");
+            assert!(
+                resp.guardian_alerts.is_empty(),
+                "generic single term `{benign}` must not fire guardian alert: {:?}",
+                resp.guardian_alerts
+            );
+            assert!(
+                !resp.requires_explicit_rationale,
+                "unmatched TwoWayDoor `{benign}` must not escalate"
+            );
+        }
+
+        // 4. Neural E5 fallback matches guardian semantically (`PII` -> Multi-Tenant Data Privacy STRICT)
+        //    and escalates `TwoWayDoor` -> `requires_explicit_rationale == true`.
+        struct MockGuardianE5;
+        impl Embedder for MockGuardianE5 {
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn model_id(&self) -> &str {
+                "mock-guardian-e5"
+            }
+            fn embed_query(&self, query: &str) -> Vec<f32> {
+                let mut v = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+                if query.contains("PII") {
+                    v[0] = 1.0;
+                } else {
+                    v[1] = 1.0;
+                }
+                v
+            }
+            fn embed_passage(&self, _title: &str, body: &str) -> Vec<f32> {
+                let mut v = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+                if body.contains("Privacy") {
+                    v[0] = 0.96;
+                    v[2] = (1.0f32 - 0.96f32 * 0.96f32).sqrt();
+                } else {
+                    v[3] = 1.0;
+                }
+                v
+            }
+        }
+        let neural_emb = MockGuardianE5;
+        let neural_gw = execute_steelman_challenge(
+            &pool,
+            None,
+            &rcu,
+            &neural_emb,
+            &cache,
+            &c_guard_only,
+            &SteelmanRequest {
+                decision_summary: "Log raw user PII fields to debug stdout",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: "ws:df314-24",
+                egress_mode: "cloud_llm",
+            },
+        )
+        .expect("neural guardian steelman");
+        assert!(
+            neural_gw
+                .guardian_alerts
+                .iter()
+                .any(|g| g.domain.contains("Privacy")),
+            "neural E5 fallback must match Privacy guardian on PII proposal: {:?}",
+            neural_gw.guardian_alerts
+        );
+        assert!(neural_gw.requires_explicit_rationale);
+    }
+
+    #[test]
+    fn smell_fix_6_acronym_casing_generic_single_terms_and_shared_embed_query() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let rcu = RcuIndex::new(active_quant_profile_id());
+        let embedder = DeterministicEmbedder::default();
+        let cache = QueryLruCache::new(64);
+        let mut c = Constitution::default_profile();
+        c.axioms.push(ConstitutionAxiom {
+            id: "AX-CAPS".to_string(),
+            statement: "NEVER allow unverified deploys; ONLY use signed TLS releases.".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            weight: 0.90,
+            review_horizon_days: 180,
+        });
+
+        // 1. Generic single words (`production`, `boundaries`, `frameworks`) and lowercase
+        //    emphasis words (`only`, `never`, `must`) MUST NOT escalate TwoWayDoor alone.
+        for benign in [
+            "Deploy static docs bundle to production",
+            "Adjust sidebar flexbox layout boundaries",
+            "Compare static CSS animation frameworks",
+            "Render only light palette swatches never dark",
+            "The parser shall read verified context",
+            "The formatter shall enforce explicit string escaping",
+        ] {
+            let resp = execute_steelman_challenge(
+                &pool,
+                None,
+                &rcu,
+                &embedder,
+                &cache,
+                &c,
+                &SteelmanRequest {
+                    decision_summary: benign,
+                    reversibility: Reversibility::TwoWayDoor,
+                    namespace: "ws:smell6",
+                    egress_mode: "cloud_llm",
+                },
+            )
+            .expect("benign steelman");
+            assert!(
+                resp.cited_axioms.is_empty(),
+                "benign `{benign}` must not cite axioms: {:?}",
+                resp.cited_axioms
+            );
+            assert!(
+                !resp.requires_explicit_rationale,
+                "benign `{benign}` must not escalate TwoWayDoor"
+            );
+        }
+
+        // 2. Uppercase technical acronym in query (`SQL`), code-shaped (`sql_query`), and short
+        //    `+s` plural (`key`/`keys`) paired with a long domain term (`idempotency`) match.
+        let sql_upper = rank_axioms_with_overlap(&c, "Audit SQL engine", None);
+        assert!(
+            sql_upper
+                .iter()
+                .any(|(h, _, ax)| *h > 0 && ax.id == "AX-001")
+        );
+        let sql_code = rank_axioms_with_overlap(&c, "Refactor sql_query runner", None);
+        assert!(
+            sql_code
+                .iter()
+                .any(|(h, _, ax)| *h > 0 && ax.id == "AX-001")
+        );
+        assert!(tokens_morphologically_match("key", "keys"));
+        assert!(!tokens_morphologically_match("in", "ins"));
+        let mut c_tr_ax = Constitution::default_profile();
+        c_tr_ax.axioms[0].statement = Constitution::default_axiom_statements("tr")[0].to_string();
+        let tr_idemp = rank_axioms_with_overlap(
+            &c_tr_ax,
+            "Introduce a bespoke proprietary binary framing protocol for payment webhooks without idempotency keys",
+            None,
+        );
+        assert!(
+            tr_idemp
+                .iter()
+                .any(|(h, _, ax)| *h > 0 && ax.id == "AX-001"),
+            "short `+s` plural (`key`/`keys`) + `idempotency` must match Turkish AX-001: {tr_idemp:?}"
+        );
+
+        // `>= 5`-char segment (`tenant`) of a `snake_case` entry code token (`tenant_id`) anchors
+        // AX-002 (`adr0003_phase1_cli`), while `<= 4`-char segments (`id`) stay excluded.
+        let tenant_iso = rank_axioms_with_overlap(
+            &c,
+            "Change multi-tenant data privacy schema and cloud egress isolation policy",
+            None,
+        );
+        assert!(
+            tenant_iso
+                .iter()
+                .any(|(h, _, ax)| *h > 0 && ax.id == "AX-002"),
+            "multi-tenant query must anchor AX-002 via `tenant_id` segment: {tenant_iso:?}"
+        );
+
+        // 3. Shared `query_vec_cache` embeds the query at most ONCE across both matchers.
+        struct CountingNeuralE5(AtomicUsize);
+        impl Embedder for CountingNeuralE5 {
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn model_id(&self) -> &str {
+                "counting-e5"
+            }
+            fn embed_query(&self, _query: &str) -> Vec<f32> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let mut v = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+                v[0] = 1.0;
+                v
+            }
+            fn embed_passage(&self, _title: &str, _body: &str) -> Vec<f32> {
+                let mut v = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+                v[1] = 1.0;
+                v
+            }
+        }
+        let counting = CountingNeuralE5(AtomicUsize::new(0));
+        let mut shared_vec = None;
+        let _ = rank_axioms_with_overlap_cached(
+            &c,
+            "Unrelated widget tweak",
+            Some(&counting),
+            &mut shared_vec,
+        );
+        let _ = match_guardian_watch_domains_cached(
+            &c,
+            "Unrelated widget tweak",
+            Some(&counting),
+            &mut shared_vec,
+        );
+        assert_eq!(
+            counting.0.load(Ordering::Relaxed),
+            1,
+            "shared query_vec_cache must call embed_query at most once across axiom + guardian matchers"
         );
     }
 }

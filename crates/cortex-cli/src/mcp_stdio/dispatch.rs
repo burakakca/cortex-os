@@ -4,9 +4,10 @@
 
 use super::framing::{jsonrpc_err, jsonrpc_ok};
 use super::{
-    cap_steelman_response_axioms, McpBridgeConfig, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
-    JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PERMISSION_DENIED,
-    MCP_PROTOCOL_VERSION_DEFAULT, MCP_SERVER_INSTRUCTIONS,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PERMISSION_DENIED, MCP_PROTOCOL_VERSION_DEFAULT,
+    MCP_SERVER_INSTRUCTIONS, McpBridgeConfig, cap_steelman_response_axioms,
+    format_auth_or_protocol_error_with_hash_probe, format_daemon_connect_error,
 };
 use crate::ipc::{
     ClientConnectOptions, HookConnectError, IpcClient, RequestAccessRequest, SocraticRequest,
@@ -15,90 +16,7 @@ use crate::ipc::{
 use serde_json::{json, Value};
 use std::io;
 
-/// Canonical MCP `tools/list` schema for the 5 CORTEX-OS Exocortex tools (`§5.2`, `ADR-0002`).
-pub fn mcp_tools_manifest() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "recall_context",
-                "description": "Query CORTEX-OS hybrid RRF architectural memory and bounded SCIP symbol graph; returns 128-bit CSPRNG XML-escaped <cortex_context_<nonce>> envelope with <revoked_decisions> and review horizon reminders.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Natural-language architectural question or symbol query." },
-                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace (<bound_ns> or <bound_ns>::<sub>)." },
-                        "token_budget": { "type": "integer", "minimum": 64, "default": 2048, "description": "Maximum token budget for the returned XML context envelope." },
-                        "active_paths": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional workspace-relative active file paths for path_globs scoping and 1.25x RRF boosting." }
-                    },
-                    "required": ["query"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "cortex_steelman_challenge",
-                "description": "Synthesize the strongest counter-thesis and >= 3 blind spots against a proposed irreversible (one_way_door) architectural decision using _genesis/constitution.yaml axioms and prior failure records.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "decision_summary": { "type": "string", "description": "Summary of the proposed architectural, schema, or protocol decision." },
-                        "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "description": "Explicit reversibility classification (`one_way_door` or `two_way_door`)." },
-                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." },
-                        "changed_files": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Optional workspace-relative changed file paths for .cortex-pack routing and workspace-scoped SCIP 1-hop neighbor analysis." }
-                    },
-                    "required": ["decision_summary", "reversibility"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "cortex_teach_rule",
-                "description": "Stage an explicit user-taught engineering rule in PROVISIONAL + local_only quarantine with a pending PROMOTE_TEACH_RULE HITL record and top-3 similar verified rule hints. Rejected with PermissionDenied in subagent (origin_trace_id != null) sessions.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "title": { "type": "string", "description": "Concise rule or invariant title." },
-                        "body": { "type": "string", "description": "Normative engineering rule statement." },
-                        "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "default": "two_way_door" },
-                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." },
-                        "supersedes_uid": { "type": "string", "description": "Optional UID of an active HUMAN_VERIFIED rule in the same namespace that this rule supersedes." },
-                        "polarity_hint": { "type": "string", "enum": ["affirmative", "negative", "revocation"], "description": "Optional polarity metadata from the frontier LLM." }
-                    },
-                    "required": ["title", "body"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "cortex_socratic_explain",
-                "description": "Generate Socratic guiding questions bridging existing mastery domains and SCIP code symbols for active_growth engineering topics instead of emitting boilerplate.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "concept": { "type": "string", "description": "Target concept or architectural mechanism to explore." },
-                        "scip_symbol_opt": { "type": "string", "description": "Optional SCIP symbol anchor in cortex_code.sqlite." },
-                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." }
-                    },
-                    "required": ["concept"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "cortex_request_access",
-                "description": "Stage a PROVISIONAL Tier-2 access request (FsRead, FsWrite, or GitLocalWrite) for human /dev/tty approval. Never auto-approves; rejects subagents, Tier-1 invariants, and Tier-0 Cortex-managed templates immediately.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string", "description": "Canonical workspace-relative or absolute Tier-2 path (single file only for Tier 2B), or comma-separated safe local git actions ('add,commit,branch,stash') for git_local_write." },
-                        "capability": { "type": "string", "enum": ["fs_read", "fs_write", "git_local_write"], "description": "Requested minimal capability." },
-                        "recursive": { "type": "boolean", "default": false, "description": "For Tier-2A directory targets only (forbidden for Tier-2B sensitive targets)." },
-                        "reason": { "type": "string", "maxLength": 200, "description": "Concise sanitized justification shown to the human operator on /dev/tty." },
-                        "suggested_duration": { "type": "string", "enum": ["once", "15m", "1h", "session"], "default": "once", "description": "Advisory duration hint (agents may NEVER request permanent)." }
-                    },
-                    "required": ["target", "capability", "reason"],
-                    "additionalProperties": false
-                }
-            }
-        ]
-    })
-}
+pub use super::manifest::mcp_tools_manifest;
 
 /// Resolve `origin_trace_id` across env (`CORTEX_ORIGIN_TRACE_ID` always takes precedence),
 /// `_meta.origin_trace_id`, and `arguments.origin_trace_id` without empty `_meta` shadowing `args` (`#62`).
@@ -153,10 +71,10 @@ pub fn resolve_request_origin_trace_id(
     }
 }
 
-async fn connect_uds_for_call(
+async fn connect_uds_classified_for_call(
     cfg: &McpBridgeConfig,
     req_origin_trace: Option<&str>,
-) -> io::Result<IpcClient> {
+) -> Result<IpcClient, HookConnectError> {
     let opts = ClientConnectOptions {
         socket_path: cfg.socket_path.clone(),
         workspace_dir: cfg.workspace_dir.clone(),
@@ -165,20 +83,14 @@ async fn connect_uds_for_call(
         origin_trace_id: cfg.effective_origin_trace_id(req_origin_trace),
         timeout: cfg.rpc_timeout,
     };
-    IpcClient::connect(&opts).await
-}
-
-fn format_daemon_connect_error(err: &io::Error) -> String {
-    let raw = err.to_string();
-    if crate::commands::service_lifecycle::classify_hello_mismatch_code(&raw).is_some() {
-        return format!("UDS daemon handshake failed: {raw}");
-    }
-    format!(
-        "UDS daemon connection failed: {raw}. Run 'cortex serve' or 'cortex service install' to start the local daemon."
+    IpcClient::connect_and_handshake_classified(
+        &opts,
+        cortex_core::ipc_auth::resolve_cortex_git_token_path,
     )
+    .await
 }
 
-fn tool_ok(id: Value, text: String, structured: Value) -> Value {
+pub(crate) fn tool_ok(id: Value, text: String, structured: Value) -> Value {
     jsonrpc_ok(
         id,
         json!({
@@ -346,32 +258,42 @@ fn validate_allowed_argument_keys(
     Ok(())
 }
 
-/// Redact `local_only` (or unclassified, fail-closed) `related_candidates` titles when egress is
-/// not `"strictly_local"` and strip internal `sensitivity` before emitting MCP tool JSON (`ADR-0009`).
+/// Defense-in-depth egress filter for `cortex_teach_rule` responses (`DF-314-30`, `ADR-0009`):
+/// drops `local_only` or unclassified (fail-closed) candidates when `effective_egress_mode != "strictly_local"`
+/// (eliminating `uid`/cosine oracles) and strips internal `sensitivity` before emitting MCP JSON.
 pub(crate) fn redact_teach_rule_response_for_egress(
     resp: &mut crate::ipc::TeachRuleResponse,
     effective_egress_mode: &str,
 ) {
     let allow_local_only = effective_egress_mode == "strictly_local";
-    for cand in &mut resp.related_candidates {
-        let is_shareable = cand.sensitivity.as_deref().is_some_and(|s| {
-            matches!(s.trim().to_ascii_lowercase().as_str(), "public" | "shareable")
-        });
-        if !allow_local_only && !is_shareable {
-            cand.title = "[REDACTED: local_only]".to_string();
+    let filter_list = |list: &mut Vec<crate::ipc::RelatedRuleCandidateDto>| {
+        if !allow_local_only {
+            list.retain(|cand| {
+                cand.sensitivity.as_deref().is_some_and(|s| {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "public" | "shareable")
+                })
+            });
         }
-        cand.sensitivity = None;
-    }
+        for cand in list.iter_mut() {
+            cand.sensitivity = None;
+        }
+    };
+    filter_list(&mut resp.related_candidates);
+    filter_list(&mut resp.overlapping_axioms);
 }
 
-async fn dispatch_tool_call(
+async fn dispatch_tool_call_with_hash_probe<F>(
     id: Value,
     tool_name: &str,
     args: &Value,
     effective_trace: Option<&str>,
     session_id: Option<&str>,
     cfg: &McpBridgeConfig,
-) -> Value {
+    on_disk_hash_probe: F,
+) -> Value
+where
+    F: FnOnce() -> Result<String, String>,
+{
     match tool_name {
         "recall_context" => {
             if let Err(msg) = validate_allowed_argument_keys(
@@ -390,9 +312,26 @@ async fn dispatch_tool_call(
                 Ok(p) => p,
                 Err(msg) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None),
             };
-            let mut client = match connect_uds_for_call(cfg, effective_trace).await {
+            let mut client = match connect_uds_classified_for_call(cfg, effective_trace).await {
                 Ok(c) => c,
-                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
+                Err(HookConnectError::DaemonOffline(e)) => {
+                    return super::offline::offline_recall_context(
+                        id,
+                        query,
+                        namespace.as_deref(),
+                        effective_trace,
+                        cfg,
+                        &e,
+                    );
+                }
+                Err(HookConnectError::AuthOrProtocol(e)) => {
+                    return format_auth_or_protocol_error_with_hash_probe(
+                        id,
+                        &e,
+                        false,
+                        on_disk_hash_probe,
+                    );
+                }
             };
             match client
                 .recall_context_with_paths(query, namespace, token_budget, None, active_paths)
@@ -451,15 +390,25 @@ async fn dispatch_tool_call(
                 Ok(p) => p,
                 Err(msg) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None),
             };
-            let mut client = match connect_uds_for_call(cfg, effective_trace).await {
-                Ok(c) => c,
-                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
-            };
             let req = SteelmanRequest {
                 decision_summary: decision_summary.to_string(),
                 reversibility,
                 namespace,
                 changed_files,
+            };
+            let mut client = match connect_uds_classified_for_call(cfg, effective_trace).await {
+                Ok(c) => c,
+                Err(HookConnectError::DaemonOffline(_)) => {
+                    return super::offline::offline_steelman_challenge(id, req, cfg);
+                }
+                Err(HookConnectError::AuthOrProtocol(e)) => {
+                    return format_auth_or_protocol_error_with_hash_probe(
+                        id,
+                        &e,
+                        false,
+                        on_disk_hash_probe,
+                    );
+                }
             };
             match client.steelman_challenge(req).await {
                 Ok(raw_resp) => {
@@ -472,7 +421,7 @@ async fn dispatch_tool_call(
         }
         "cortex_teach_rule" => {
             if let Some(trace_id) = effective_trace {
-                let _ = connect_uds_for_call(cfg, Some(trace_id)).await;
+                let _ = connect_uds_classified_for_call(cfg, Some(trace_id)).await;
                 return jsonrpc_err(
                     id,
                     JSONRPC_PERMISSION_DENIED,
@@ -515,9 +464,24 @@ async fn dispatch_tool_call(
                 Some(Value::String(s)) if matches!(s.as_str(), "affirmative" | "negative" | "revocation") => Some(s.clone()),
                 Some(_) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule `polarity_hint` must be `affirmative`, `negative`, or `revocation`", None),
             };
-            let mut client = match connect_uds_for_call(cfg, None).await {
+            let mut client = match connect_uds_classified_for_call(cfg, None).await {
                 Ok(c) => c,
-                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
+                Err(HookConnectError::DaemonOffline(e)) => {
+                    return jsonrpc_err(
+                        id,
+                        JSONRPC_INTERNAL_ERROR,
+                        format_daemon_connect_error(&e),
+                        None,
+                    );
+                }
+                Err(HookConnectError::AuthOrProtocol(e)) => {
+                    return format_auth_or_protocol_error_with_hash_probe(
+                        id,
+                        &e,
+                        false,
+                        on_disk_hash_probe,
+                    );
+                }
             };
             let egress = if cfg.effective_egress_mode() == "strictly_local"
                 && client.hello_ack().effective_egress_mode == "strictly_local"
@@ -567,11 +531,25 @@ async fn dispatch_tool_call(
             };
             let scip_symbol_opt = args.get("scip_symbol_opt").and_then(Value::as_str).map(ToOwned::to_owned);
             let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
-            let mut client = match connect_uds_for_call(cfg, effective_trace).await {
-                Ok(c) => c,
-                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
+            let req = SocraticRequest {
+                concept: concept.to_string(),
+                scip_symbol_opt,
+                namespace,
             };
-            let req = SocraticRequest { concept: concept.to_string(), scip_symbol_opt, namespace };
+            let mut client = match connect_uds_classified_for_call(cfg, effective_trace).await {
+                Ok(c) => c,
+                Err(HookConnectError::DaemonOffline(_)) => {
+                    return super::offline::offline_socratic_explain(id, req, cfg);
+                }
+                Err(HookConnectError::AuthOrProtocol(e)) => {
+                    return format_auth_or_protocol_error_with_hash_probe(
+                        id,
+                        &e,
+                        false,
+                        on_disk_hash_probe,
+                    );
+                }
+            };
             match client.socratic_explain(req).await {
                 Ok(resp) => {
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.synthesis_prompt.clone());
@@ -582,7 +560,7 @@ async fn dispatch_tool_call(
         }
         "cortex_request_access" => {
             if let Some(trace_id) = effective_trace {
-                let _ = connect_uds_for_call(cfg, Some(trace_id)).await;
+                let _ = connect_uds_classified_for_call(cfg, Some(trace_id)).await;
                 return jsonrpc_err(
                     id,
                     JSONRPC_PERMISSION_DENIED,
@@ -634,20 +612,7 @@ async fn dispatch_tool_call(
                 session_id: session_id.map(ToOwned::to_owned),
             };
 
-            let opts = ClientConnectOptions {
-                socket_path: cfg.socket_path.clone(),
-                workspace_dir: cfg.workspace_dir.clone(),
-                requested_egress_mode: Some(cfg.effective_egress_mode().to_string()),
-                local_endpoint_verified: cfg.local_endpoint_verified,
-                origin_trace_id: None,
-                timeout: cfg.rpc_timeout,
-            };
-            match IpcClient::connect_and_handshake_classified(
-                &opts,
-                cortex_core::ipc_auth::resolve_cortex_git_token_path,
-            )
-            .await
-            {
+            match connect_uds_classified_for_call(cfg, None).await {
                 Ok(mut client) => match client.request_access(req).await {
                     Ok(resp) => {
                         let rendered = serde_json::to_string(&resp)
@@ -663,12 +628,9 @@ async fn dispatch_tool_call(
                         jsonrpc_err(id, code, format!("{e}"), None)
                     }
                 },
-                Err(HookConnectError::AuthOrProtocol(e)) => jsonrpc_err(
-                    id,
-                    JSONRPC_PERMISSION_DENIED,
-                    format!("PermissionDenied: daemon auth/protocol failed: {e}"),
-                    Some(json!({ "code": "PermissionDenied" })),
-                ),
+                Err(HookConnectError::AuthOrProtocol(e)) => {
+                    format_auth_or_protocol_error_with_hash_probe(id, &e, true, on_disk_hash_probe)
+                }
                 Err(HookConnectError::DaemonOffline(_)) => {
                     let grants_dir = match crate::grants::resolve_strict_grants_dir() {
                         Ok(d) => d,
@@ -695,6 +657,17 @@ async fn dispatch_tool_call(
 
 /// Handle a single decoded JSON-RPC 2.0 message (`None` for notifications that require no reply).
 pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Value> {
+    handle_mcp_request_with_hash_probe(req, cfg, crate::ipc::compute_current_exe_build_hash).await
+}
+
+pub(crate) async fn handle_mcp_request_with_hash_probe<F>(
+    req: &Value,
+    cfg: &McpBridgeConfig,
+    on_disk_hash_probe: F,
+) -> Option<Value>
+where
+    F: FnOnce() -> Result<String, String>,
+{
     let method = req.get("method").and_then(Value::as_str);
     let has_id = req.get("id").is_some_and(|v| !v.is_null());
     let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -768,13 +741,14 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
             };
             let session_id = resolve_request_session_id(params);
             let started = std::time::Instant::now();
-            let reply = dispatch_tool_call(
+            let reply = dispatch_tool_call_with_hash_probe(
                 id,
                 tool_name,
                 &args,
                 effective_trace.as_deref(),
                 session_id.as_deref(),
                 cfg,
+                on_disk_hash_probe,
             )
             .await;
             let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1216,25 +1190,49 @@ mod tests {
                     sensitivity: Some("restricted".into()),
                 },
             ],
+            overlapping_axioms: vec![
+                RelatedRuleCandidateDto {
+                    uid: "AX-001".into(),
+                    title: "Constitutional SQL axiom".into(),
+                    cosine: 0.90,
+                    sensitivity: Some("public".into()),
+                },
+                RelatedRuleCandidateDto {
+                    uid: "AX-LOCAL-PRIV".into(),
+                    title: "Private local axiom".into(),
+                    cosine: 0.86,
+                    sensitivity: Some("local_only".into()),
+                },
+            ],
         };
 
+        // Strict parity (`DF-314-30`): under `cloud_llm`, non-public/non-shareable candidates are
+        // dropped completely (zero UID/cosine oracle) and `sensitivity` is stripped on survivors.
         let mut cloud_resp = sample.clone();
         redact_teach_rule_response_for_egress(&mut cloud_resp, "cloud_llm");
+        assert_eq!(cloud_resp.related_candidates.len(), 2);
+        assert_eq!(cloud_resp.related_candidates[0].uid, "RULE-PUB");
         assert_eq!(cloud_resp.related_candidates[0].title, "Public bound SQL rule");
+        assert_eq!(cloud_resp.related_candidates[1].uid, "RULE-SHARE");
         assert_eq!(cloud_resp.related_candidates[1].title, "Shareable webhook SQL rule");
-        assert_eq!(cloud_resp.related_candidates[2].title, "[REDACTED: local_only]");
-        assert_eq!(cloud_resp.related_candidates[3].title, "[REDACTED: local_only]");
-        assert_eq!(cloud_resp.related_candidates[4].title, "[REDACTED: local_only]");
-        assert_eq!(cloud_resp.related_candidates[5].title, "[REDACTED: local_only]");
+        assert_eq!(cloud_resp.overlapping_axioms.len(), 1);
+        assert_eq!(cloud_resp.overlapping_axioms[0].uid, "AX-001");
         let cloud_json = serde_json::to_value(&cloud_resp).unwrap();
-        for item in cloud_json["related_candidates"].as_array().unwrap() {
-            let obj = item.as_object().unwrap();
-            assert!(!obj.contains_key("sensitivity"));
-            assert_eq!(obj.len(), 3);
+        let cloud_str = cloud_json.to_string();
+        for forbidden in ["RULE-LOCAL", "RULE-UNKNOWN", "RULE-EMPTY", "RULE-UNRECOGNIZED", "AX-LOCAL-PRIV"] {
+            assert!(!cloud_str.contains(forbidden), "cloud_llm leaked {forbidden}: {cloud_str}");
+        }
+        for key in ["related_candidates", "overlapping_axioms"] {
+            for item in cloud_json[key].as_array().unwrap() {
+                let obj = item.as_object().unwrap();
+                assert!(!obj.contains_key("sensitivity"));
+                assert_eq!(obj.len(), 3);
+            }
         }
 
         let mut local_resp = sample;
         redact_teach_rule_response_for_egress(&mut local_resp, "strictly_local");
+        assert_eq!(local_resp.related_candidates.len(), 6);
         assert_eq!(local_resp.related_candidates[0].title, "Public bound SQL rule");
         assert_eq!(local_resp.related_candidates[1].title, "Shareable webhook SQL rule");
         assert_eq!(local_resp.related_candidates[2].title, "Secret local billing rule");
@@ -1242,6 +1240,8 @@ mod tests {
         assert_eq!(local_resp.related_candidates[4].title, "Empty sensitivity rule");
         assert_eq!(local_resp.related_candidates[5].title, "Unrecognized sensitivity rule");
         assert!(local_resp.related_candidates.iter().all(|c| c.sensitivity.is_none()));
+        assert_eq!(local_resp.overlapping_axioms.len(), 2);
+        assert!(local_resp.overlapping_axioms.iter().all(|c| c.sensitivity.is_none()));
     }
 
     #[test]
@@ -1261,5 +1261,94 @@ mod tests {
         let offline_msg = format_daemon_connect_error(&offline);
         assert!(offline_msg.contains("cortex serve"), "msg={offline_msg}");
         assert!(offline_msg.contains("cortex service install"), "msg={offline_msg}");
+    }
+
+    #[test]
+    fn df314_27_and_44_auth_or_protocol_never_falls_back_offline_and_diagnoses_stale_side() {
+        use super::super::{
+            ACTION_RELOAD_MCP_SERVER, ACTION_RESTART_DAEMON, STALE_SIDE_DAEMON,
+            STALE_SIDE_MCP_CLIENT, diagnose_build_hash_mismatch,
+        };
+        use std::time::Duration;
+
+        // 1. Pure diagnosis classification for both `mcp_client` and `daemon` stale sides.
+        let stale_client = diagnose_build_hash_mismatch("in-mem-hash-v1", Ok("on-disk-hash-v2"));
+        assert_eq!(stale_client.stale_side, STALE_SIDE_MCP_CLIENT);
+        assert_eq!(stale_client.action, ACTION_RELOAD_MCP_SERVER);
+        assert!(stale_client.hint.contains("rebuilt"));
+
+        let stale_daemon = diagnose_build_hash_mismatch("same-hash-v2", Ok("same-hash-v2"));
+        assert_eq!(stale_daemon.stale_side, STALE_SIDE_DAEMON);
+        assert_eq!(stale_daemon.action, ACTION_RESTART_DAEMON);
+        assert!(stale_daemon.hint.contains("cortex service restart"));
+
+        let unreadable_disk = diagnose_build_hash_mismatch("in-mem-hash-v1", Err("ENOENT"));
+        assert_eq!(unreadable_disk.stale_side, STALE_SIDE_DAEMON);
+        assert_eq!(unreadable_disk.action, ACTION_RESTART_DAEMON);
+
+        // 2. AuthOrProtocol (non-socket inode at `socket_path`) MUST NEVER fall back to offline.rs
+        //    even when the workspace has a valid `_genesis/constitution.yaml`!
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-mcp-authproto-{}", &nonce[..12]));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let c = cortex_core::build_constitution_from_template(
+            cortex_core::PolicyTemplateKind::Balanced,
+            Some("authproto"),
+        );
+        c.write_to_workspace_nofollow(&ws).unwrap();
+
+        let fake_sock = root.join("not-a-socket.sock");
+        std::fs::write(&fake_sock, b"regular-file-not-uds").unwrap();
+        let cfg = McpBridgeConfig {
+            socket_path: fake_sock,
+            workspace_dir: ws,
+            env_egress_mode: None,
+            local_endpoint_verified: false,
+            env_origin_trace_id: None,
+            rpc_timeout: Duration::from_secs(1),
+        };
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("tokio rt");
+        for (tool, args) in [
+            ("recall_context", json!({ "query": "SQL payment auth" })),
+            (
+                "cortex_steelman_challenge",
+                json!({ "decision_summary": "SQL auth", "reversibility": "one_way_door" }),
+            ),
+            (
+                "cortex_socratic_explain",
+                json!({ "concept": "Rust systems" }),
+            ),
+        ] {
+            let reply = rt
+                .block_on(handle_mcp_request(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 900,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": args }
+                    }),
+                    &cfg,
+                ))
+                .expect("auth/protocol reply");
+            assert_eq!(
+                reply["error"]["code"], JSONRPC_INTERNAL_ERROR,
+                "{tool} must NOT fall back offline on AuthOrProtocol: {reply}"
+            );
+            assert!(
+                reply.get("result").is_none(),
+                "{tool} must not return offline result on AuthOrProtocol: {reply}"
+            );
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("not a non-symlink Unix socket"),
+                "{tool} unexpected AuthOrProtocol error: {reply}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

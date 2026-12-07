@@ -1,0 +1,582 @@
+//! Read-only `DOC-05` SCIP cloud-visibility, `?immutable=1` index staleness, and
+//! embedded `toolchains.lock.json` placeholder checks (`DF-314-31`).
+
+#![forbid(unsafe_code)]
+
+use crate::commands::common::compute_workspace_namespace_readonly;
+use crate::doctor::env_checks::run_cmd_bounded;
+use crate::doctor::{DoctorOptions, SANDBOX_EPERM_REMEDIATION, is_os_sandbox_eperm_io};
+use crate::exit_codes::CanonicalExitCode;
+use crate::model_install::{
+    EMBEDDED_TOOLCHAINS_LOCK_JSON, ModelLockfile, current_model_target_triple,
+    parse_model_lockfile_str,
+};
+use crate::neural_embed::artifacts::is_valid_pinned_sha256;
+use cortex_core::fs_safe::{open_read_nofollow, verify_no_symlink_chain_full};
+use cortex_core::{
+    Constitution, Sensitivity, effective_repo_scip_ceiling, verify_policy_lock_nofollow,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::fmt::Write as _;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+const GIT_HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const SQL_SCIP_META_BY_NAMESPACE: &str =
+    "SELECT commit_sha, indexed_at FROM scip_meta WHERE namespace = ?1";
+const SQL_SCIP_META_LEGACY: &str = "SELECT commit_sha, indexed_at FROM scip_meta LIMIT 1";
+const LOCAL_ONLY_OPTIONAL_REMEDIATION: &str = "Optional: SCIP symbols default to `local_only` (hidden under `cloud_llm`); set `scip_sensitivity: shareable` (or `public`) in `_genesis/constitution.yaml` to enable cloud visibility.";
+
+/// Combined read-only outcome of the `DOC-05` SCIP & lockfile advisory checks.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Doc05AdvisoryOutcome {
+    pub detail_parts: Vec<String>,
+    pub warn: bool,
+    pub sandbox_restricted: bool,
+    pub failure: Option<(CanonicalExitCode, String)>,
+    pub remediation: Option<String>,
+}
+
+impl Doc05AdvisoryOutcome {
+    fn note(&mut self, detail: impl Into<String>) {
+        self.detail_parts.push(detail.into());
+    }
+
+    fn record_tamper(&mut self, msg: String) {
+        self.detail_parts.push(msg.clone());
+        self.failure
+            .get_or_insert((CanonicalExitCode::PolicyTamperDetected, msg));
+    }
+
+    fn record_sandbox_eperm(&mut self, detail: String) {
+        self.sandbox_restricted = true;
+        self.detail_parts.push(detail);
+        self.remediation
+            .get_or_insert_with(|| SANDBOX_EPERM_REMEDIATION.to_string());
+    }
+
+    fn record_warning(&mut self, detail: String, remediation: Option<&str>) {
+        self.detail_parts.push(detail);
+        self.warn = true;
+        if let Some(hint) = remediation {
+            self.remediation = Some(hint.to_string());
+        }
+    }
+}
+
+/// Encode a POSIX path into a SQLite `file:...` URI with `?mode=ro&immutable=1` so SQLite
+/// never opens or creates `-wal`/`-shm`/`-journal` sidecar files.
+pub(crate) fn encode_sqlite_immutable_uri(path: &Path) -> Result<String, String> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err("invalid empty or NUL-containing SQLite path".to_string());
+    }
+    let leading_slashes = bytes.iter().take_while(|&&byte| byte == b'/').count();
+    let mut uri = String::from(if leading_slashes > 0 {
+        "file:///"
+    } else {
+        "file:"
+    });
+    for &byte in &bytes[leading_slashes..] {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            uri.push(byte as char);
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Ok(uri)
+}
+
+/// Return `<model_id>/<artifact_key>` entries in `lock` containing `REPLACE_WITH_*`
+/// placeholders (or unpinned SHA-256 digests) for `target_triple`.
+pub(crate) fn find_active_target_lockfile_placeholders(
+    lock: &ModelLockfile,
+    target_triple: &str,
+) -> Vec<String> {
+    const TOKENIZER_KEY: &str = "sentencepiece.bpe.model";
+    let ort_target_key = format!("libonnxruntime.so:{target_triple}");
+    let required_keys: &[&str] = match target_triple {
+        "darwin-arm64" | "darwin-x86_64" => &["model.safetensors", TOKENIZER_KEY],
+        "linux-gnu-x86_64" | "linux-gnu-arm64" => {
+            &["model_qint8.onnx", TOKENIZER_KEY, &ort_target_key]
+        }
+        "linux-musl-x86_64" | "linux-musl-arm64" => &["model_unfused_qint8.onnx", TOKENIZER_KEY],
+        _ => return Vec::new(),
+    };
+    let has_placeholder = |value: &str| value.to_ascii_uppercase().contains("REPLACE_WITH_");
+    let is_unpinned_sha = |digest: &str| has_placeholder(digest) || !is_valid_pinned_sha256(digest);
+
+    let mut unpinned_entries = Vec::new();
+    for (model_id, entry) in &lock.models {
+        for &candidate_key in required_keys {
+            let resolved = entry
+                .artifacts
+                .get(candidate_key)
+                .map(|artifact| (candidate_key, artifact))
+                .or_else(|| {
+                    (candidate_key == ort_target_key)
+                        .then_some("libonnxruntime.so")
+                        .and_then(|fallback_key| {
+                            entry
+                                .artifacts
+                                .get(fallback_key)
+                                .map(|artifact| (fallback_key, artifact))
+                        })
+                });
+            if let Some((artifact_key, artifact)) = resolved
+                && (is_unpinned_sha(&artifact.sha256)
+                    || has_placeholder(&artifact.url)
+                    || artifact
+                        .archive_sha256
+                        .as_deref()
+                        .is_some_and(is_unpinned_sha))
+            {
+                unpinned_entries.push(format!("{model_id}/{artifact_key}"));
+            }
+        }
+    }
+    unpinned_entries
+}
+
+fn is_ascii_hex(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn commit_shas_match(indexed_sha: &str, head_sha: &str) -> bool {
+    let indexed = indexed_sha.trim();
+    let head = head_sha.trim();
+    if !is_ascii_hex(indexed) || !is_ascii_hex(head) {
+        return false;
+    }
+    let shared_len = indexed.len().min(head.len());
+    (indexed.len() == head.len() || shared_len >= 7)
+        && indexed.as_bytes()[..shared_len].eq_ignore_ascii_case(&head.as_bytes()[..shared_len])
+}
+
+fn resolve_git_head_sha_readonly(workspace: &Path) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(workspace);
+    let (ok, stdout) = run_cmd_bounded(cmd, GIT_HEAD_PROBE_TIMEOUT)?;
+    let trimmed = stdout.trim();
+    (ok && trimmed.len() >= 7 && is_ascii_hex(trimmed)).then(|| trimmed.to_string())
+}
+
+fn inspect_scip_sensitivity_advisory(workspace: &Path, outcome: &mut Doc05AdvisoryOutcome) {
+    let locked_egress = match verify_policy_lock_nofollow(workspace) {
+        Ok(Some(lock)) => Some(lock.effective_controls.egress_mode),
+        Ok(None) => None,
+        Err(tamper_msg) => return outcome.record_tamper(tamper_msg),
+    };
+    let (constitution, on_disk) = match Constitution::load_from_workspace(workspace) {
+        Ok(loaded) => loaded,
+        Err(err) if is_os_sandbox_eperm_io(&err) => {
+            return outcome
+                .record_sandbox_eperm(format!("scip_sensitivity=sandbox_restricted({err})"));
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return outcome.record_tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 constitution denied: {err}"
+            ));
+        }
+        Err(err) => {
+            return outcome.record_warning(format!("scip_sensitivity=unreadable({err})"), None);
+        }
+    };
+
+    let ceiling = effective_repo_scip_ceiling(Some(&constitution), locked_egress.as_deref());
+    if ceiling != Sensitivity::LocalOnly {
+        outcome.note(format!(
+            "scip_sensitivity={}(visible under cloud_llm)",
+            ceiling.as_str()
+        ));
+        return;
+    }
+
+    let locked_strictly_local = locked_egress
+        .as_deref()
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("strictly_local"));
+    let reason = if locked_strictly_local {
+        "locked strictly_local by policy.lock.json"
+    } else if on_disk && constitution.scip_sensitivity == Some(Sensitivity::LocalOnly) {
+        "explicit"
+    } else {
+        outcome
+            .remediation
+            .get_or_insert_with(|| LOCAL_ONLY_OPTIONAL_REMEDIATION.to_string());
+        "default"
+    };
+    outcome.note(format!(
+        "scip_sensitivity=local_only({reason}; hidden under cloud_llm)"
+    ));
+}
+
+fn read_scip_meta_immutable(
+    db_path: &Path,
+    workspace_ns: &str,
+) -> Result<Option<(String, String)>, String> {
+    let uri = encode_sqlite_immutable_uri(db_path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(&uri, flags)
+        .map_err(|err| format!("open immutable cortex_code.sqlite failed: {err}"))?;
+    let parse_row =
+        |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+    match conn
+        .query_row(SQL_SCIP_META_BY_NAMESPACE, params![workspace_ns], parse_row)
+        .optional()
+    {
+        Ok(meta) => Ok(meta),
+        Err(err) if err.to_string().contains("no such column") => conn
+            .query_row(SQL_SCIP_META_LEGACY, params![], parse_row)
+            .optional()
+            .map_err(|legacy_err| format!("query legacy scip_meta failed: {legacy_err}")),
+        Err(err) if err.to_string().contains("no such table") => Ok(None),
+        Err(err) => Err(format!("query scip_meta failed: {err}")),
+    }
+}
+
+fn inspect_scip_index_staleness(
+    opts: &DoctorOptions,
+    euid: u32,
+    outcome: &mut Doc05AdvisoryOutcome,
+) {
+    let db_path = opts.cortex_home.join("cortex_code.sqlite");
+    let display_path = db_path.display();
+    if let Err(tamper_msg) = verify_no_symlink_chain_full(&db_path) {
+        return outcome.record_tamper(tamper_msg);
+    }
+    match open_read_nofollow(&db_path)
+        .map(|file| file.metadata().is_ok_and(|meta| meta.uid() == euid))
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return outcome.record_tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 `{display_path}` UID != {euid}"
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return outcome.note("scip_index=absent");
+        }
+        Err(err) if is_os_sandbox_eperm_io(&err) => {
+            return outcome.record_sandbox_eperm(format!(
+                "SANDBOX_EPERM: DOC-05 cannot inspect `{display_path}`: {err}"
+            ));
+        }
+        Err(err) => {
+            return outcome.record_tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 `{display_path}`: {err}"
+            ));
+        }
+    }
+
+    let workspace_ns = compute_workspace_namespace_readonly(&opts.workspace);
+    let (indexed_sha, indexed_at) = match read_scip_meta_immutable(&db_path, &workspace_ns) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return outcome.note("scip_index=not_indexed"),
+        Err(err) => {
+            return outcome.record_warning(
+                format!("scip_index=unreadable({err})"),
+                Some("Rebuild SCIP code index with `cortex scip run`."),
+            );
+        }
+    };
+
+    let indexed_short: String = indexed_sha.trim().chars().take(10).collect();
+    let indexed_label = if indexed_short.is_empty() {
+        "unknown"
+    } else {
+        &indexed_short
+    };
+    let timestamp = indexed_at.trim();
+
+    let Some(head_sha) = resolve_git_head_sha_readonly(&opts.workspace) else {
+        outcome.note(format!(
+            "scip_index=indexed(commit={indexed_label}, indexed_at={timestamp}, head=unavailable)"
+        ));
+        return;
+    };
+
+    if commit_shas_match(&indexed_sha, &head_sha) {
+        outcome.note(format!(
+            "scip_index=fresh(commit={indexed_label}, indexed_at={timestamp})"
+        ));
+    } else {
+        let head_short: String = head_sha.chars().take(10).collect();
+        outcome.record_warning(
+            format!(
+                "scip_index=stale(indexed={indexed_label}, head={head_short}, indexed_at={timestamp})"
+            ),
+            Some("SCIP index is stale relative to Git HEAD; refresh with `cortex scip run`."),
+        );
+    }
+}
+
+fn inspect_embedded_lockfile_placeholders(outcome: &mut Doc05AdvisoryOutcome) {
+    let target_triple = current_model_target_triple();
+    let Ok(lock) = parse_model_lockfile_str(EMBEDDED_TOOLCHAINS_LOCK_JSON, "embedded lockfile")
+    else {
+        return;
+    };
+    let placeholders = find_active_target_lockfile_placeholders(&lock, target_triple);
+    if placeholders.is_empty() {
+        outcome.note(format!("toolchains_lock_target({target_triple})=pinned"));
+        return;
+    }
+    let joined = placeholders.join(",");
+    outcome.remediation.get_or_insert_with(|| {
+        format!(
+            "Advisory: embedded `toolchains.lock.json` has `REPLACE_WITH_*` placeholder(s) for `{target_triple}` ({joined}); neural install needs pinned digests or `--lockfile <PATH>` (`--embedder auto` falls back cleanly)."
+        )
+    });
+    outcome.note(format!(
+        "toolchains_lock_target({target_triple})=placeholders_unpinned({joined})"
+    ));
+}
+
+/// Run strictly read-only `DOC-05` SCIP sensitivity, immutable-URI staleness, and
+/// embedded `toolchains.lock.json` placeholder checks (`0` writes, `0` heavy inits).
+pub(crate) fn run_doc05_scip_and_lockfile_advisories(
+    opts: &DoctorOptions,
+    euid: u32,
+) -> Doc05AdvisoryOutcome {
+    let mut outcome = Doc05AdvisoryOutcome::default();
+    inspect_scip_sensitivity_advisory(&opts.workspace, &mut outcome);
+    inspect_scip_index_staleness(opts, euid, &mut outcome);
+    inspect_embedded_lockfile_placeholders(&mut outcome);
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doctor::execute_doctor_checks;
+    use cortex_core::db::code_search::upsert_scip_meta_for_namespace;
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    fn fresh_temp_dir(prefix: &str) -> PathBuf {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128()
+            .unwrap_or_else(|_| "12345678".to_string());
+        let root =
+            std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), &nonce[..10]));
+        let _ = fs::remove_dir_all(&root);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .expect("mkdir temp root");
+        root
+    }
+
+    fn init_git_repo_with_commit(ws: &Path) -> String {
+        fs::create_dir_all(ws).expect("mkdir ws");
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(ws)
+                .status()
+                .expect("run git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Cortex Test"]);
+        run(&["config", "user.email", "cortex@example.com"]);
+        fs::write(ws.join("README.md"), "hello\n").expect("write readme");
+        run(&["add", "README.md"]);
+        run(&["commit", "-q", "-m", "init"]);
+        resolve_git_head_sha_readonly(ws).expect("resolve HEAD sha")
+    }
+
+    #[test]
+    fn sqlite_immutable_uri_escapes_special_characters_safely() {
+        let uri =
+            encode_sqlite_immutable_uri(Path::new("/tmp/a dir/db#1?v=2%ok/cortex_code.sqlite"))
+                .expect("encode abs uri");
+        assert_eq!(
+            uri,
+            "file:///tmp/a%20dir/db%231%3Fv%3D2%25ok/cortex_code.sqlite?mode=ro&immutable=1"
+        );
+        let rel = encode_sqlite_immutable_uri(Path::new("rel/code.sqlite")).expect("encode rel");
+        assert_eq!(rel, "file:rel/code.sqlite?mode=ro&immutable=1");
+        assert!(encode_sqlite_immutable_uri(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn doc05_scip_sensitivity_surfaces_local_only_and_shareable_advisories() {
+        let root = fresh_temp_dir("cx-scip-sens");
+        let ws = root.join("ws");
+        let ch = root.join("ch");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+
+        let opts = DoctorOptions {
+            workspace: ws.clone(),
+            cortex_home: ch.clone(),
+            socket_override: None,
+            heavy_inits: 0,
+        };
+        let default_adv = run_doc05_scip_and_lockfile_advisories(&opts, crate::ipc::current_euid());
+        assert!(default_adv.failure.is_none());
+        assert!(!default_adv.warn);
+        let def_joined = default_adv.detail_parts.join("; ");
+        assert!(
+            def_joined.contains("scip_sensitivity=local_only(default; hidden under cloud_llm)"),
+            "{def_joined}"
+        );
+        assert!(!ch.exists());
+
+        let mut c = Constitution::default_profile();
+        c.scip_sensitivity = Some(Sensitivity::Shareable);
+        c.write_to_workspace_nofollow(&ws)
+            .expect("write constitution");
+        let share_adv = run_doc05_scip_and_lockfile_advisories(&opts, crate::ipc::current_euid());
+        assert!(share_adv.failure.is_none());
+        let share_joined = share_adv.detail_parts.join("; ");
+        assert!(
+            share_joined.contains("scip_sensitivity=shareable(visible under cloud_llm)"),
+            "{share_joined}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc05_immutable_scip_staleness_creates_zero_wal_or_shm_sidecars() {
+        let root = fresh_temp_dir("cx-scip-imm");
+        let ws = root.join("ws");
+        let ch = root.join("ch");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&ch)
+            .expect("mkdir ch");
+        let head_sha = init_git_repo_with_commit(&ws);
+        let ws_ns = compute_workspace_namespace_readonly(&ws);
+
+        let code_db = ch.join("cortex_code.sqlite");
+        {
+            let conn = Connection::open(&code_db).expect("open seed code db");
+            let _: String = conn
+                .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
+                .expect("set WAL mode");
+            conn.execute_batch(cortex_core::CORTEX_CODE_SQLITE_DDL)
+                .expect("init DDL");
+            upsert_scip_meta_for_namespace(
+                &conn,
+                &ws_ns,
+                "0.4.0",
+                "0000000000000000000000000000000000000000",
+                "2026-12-01T00:00:00Z",
+            )
+            .expect("upsert stale scip_meta");
+            let _: (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .expect("checkpoint");
+        }
+        let wal_path = ch.join("cortex_code.sqlite-wal");
+        let shm_path = ch.join("cortex_code.sqlite-shm");
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+
+        let report = execute_doctor_checks(&DoctorOptions {
+            workspace: ws.clone(),
+            cortex_home: ch.clone(),
+            socket_override: Some(root.join("missing.sock")),
+            heavy_inits: 0,
+        });
+        assert_eq!(
+            report.exit_code, 0,
+            "stale SCIP must remain non-fatal: {report:?}"
+        );
+        assert_eq!(report.heavy_inits, 0);
+        let doc05 = report
+            .checks
+            .iter()
+            .find(|c| c.id == "DOC-05")
+            .expect("DOC-05 present");
+        assert_eq!(doc05.status, "warn", "detail={}", doc05.detail);
+        assert!(
+            doc05.detail.contains("scip_index=stale("),
+            "detail={}",
+            doc05.detail
+        );
+        assert!(
+            !wal_path.exists() && !shm_path.exists(),
+            "immutable=1 probe MUST create 0 -wal/-shm sidecar files"
+        );
+        assert!(
+            !ws.join(".git/cortex").exists(),
+            "doctor must never create .git/cortex"
+        );
+
+        {
+            let conn = Connection::open(&code_db).expect("reopen seed code db");
+            upsert_scip_meta_for_namespace(
+                &conn,
+                &ws_ns,
+                "0.4.0",
+                &head_sha,
+                "2026-12-06T00:00:00Z",
+            )
+            .expect("upsert fresh scip_meta");
+            let _: (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .expect("checkpoint");
+        }
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+
+        let fresh_report = execute_doctor_checks(&DoctorOptions {
+            workspace: ws.clone(),
+            cortex_home: ch.clone(),
+            socket_override: Some(root.join("missing.sock")),
+            heavy_inits: 0,
+        });
+        assert_eq!(fresh_report.exit_code, 0);
+        let fresh_doc05 = fresh_report
+            .checks
+            .iter()
+            .find(|c| c.id == "DOC-05")
+            .expect("DOC-05 present");
+        assert_eq!(fresh_doc05.status, "ok", "detail={}", fresh_doc05.detail);
+        assert!(
+            fresh_doc05.detail.contains("scip_index=fresh("),
+            "detail={}",
+            fresh_doc05.detail
+        );
+        assert!(
+            !wal_path.exists() && !shm_path.exists(),
+            "fresh immutable=1 probe MUST create 0 -wal/-shm sidecar files"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc05_embedded_lockfile_placeholder_detector_flags_unpinned_linux_targets() {
+        let lock = parse_model_lockfile_str(EMBEDDED_TOOLCHAINS_LOCK_JSON, "embedded")
+            .expect("parse embedded lockfile");
+        assert!(
+            find_active_target_lockfile_placeholders(&lock, "darwin-arm64").is_empty(),
+            "darwin-arm64 pins should be verified 64-hex digests"
+        );
+        let linux_hits = find_active_target_lockfile_placeholders(&lock, "linux-gnu-x86_64");
+        assert!(
+            !linux_hits.is_empty(),
+            "linux-gnu-x86_64 currently has REPLACE_WITH_* placeholders prior to DF-314-18"
+        );
+    }
+}

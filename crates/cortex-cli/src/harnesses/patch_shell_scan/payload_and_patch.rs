@@ -482,8 +482,16 @@ const REQUEST_ACCESS_ALLOWED_KEYS: &[&str] =
 const TEACH_RULE_ALLOWED_KEYS: &[&str] =
     &["title", "body", "reversibility", "namespace", "supersedes_uid", "polarity_hint"];
 
+fn is_claude_prose_prompt_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "agent" | "task" | "webfetch"
+    )
+}
+
 struct CollectSink<'a, 'b> {
     is_top_level_payload: bool,
+    skip_prose_prompt_leaf: bool,
     targets: &'b mut Vec<&'a str>,
     dir_targets: &'b mut Vec<&'a str>,
     contents: &'b mut Vec<&'a str>,
@@ -599,6 +607,9 @@ fn collect_inner<'a>(val: &'a Value, depth: usize, sink: &mut CollectSink<'a, '_
                     if !matched_known
                         && !is_skipped_leaf_key(ks)
                         && !is_edit_search_target_key(ks, map)
+                        && !(sink.skip_prose_prompt_leaf
+                            && depth == 0
+                            && ks.eq_ignore_ascii_case("prompt"))
                     {
                         let trimmed = s.trim();
                         if looks_like_leaf_path_with_policy(trimmed, sink.policy) {
@@ -661,6 +672,7 @@ pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
     tool_name: &str,
     args: &'a Value,
     is_top_level_payload: bool,
+    is_claude_harness: bool,
     targets: &mut Vec<&'a str>,
     dir_targets: &mut Vec<&'a str>,
     contents: &mut Vec<&'a str>,
@@ -683,6 +695,9 @@ pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
     }
     let mut sink = CollectSink {
         is_top_level_payload,
+        skip_prose_prompt_leaf: is_claude_harness
+            && !is_top_level_payload
+            && is_claude_prose_prompt_tool(tool_name),
         targets,
         dir_targets,
         contents,
@@ -711,6 +726,7 @@ pub fn collect_file_targets_and_contents<'a>(
     let empty_policy = cortex_core::RepoPathPolicy::empty();
     let mut sink = CollectSink {
         is_top_level_payload: false,
+        skip_prose_prompt_leaf: false,
         targets,
         dir_targets,
         contents,

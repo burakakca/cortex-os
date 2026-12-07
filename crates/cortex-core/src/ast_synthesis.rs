@@ -23,8 +23,9 @@ use std::path::{Path, PathBuf};
 
 pub use crate::ast_synthesis_blind_gate::{
     BlindAdversarialTestSuite, BlindSynthesisGateReport, MIN_BLIND_MUST_CATCH_SHAPES,
-    ProducerRuleDraft, compute_ast_structural_shape_fingerprint,
-    verify_and_stage_blind_synthesized_rule, verify_blind_dual_agent_synthesis,
+    ProducerRuleDraft, compute_ast_structural_shape_fingerprint, sanitize_synthesized_rule_slug,
+    stage_synthesized_rule_yaml_nofollow, verify_and_stage_blind_synthesized_rule,
+    verify_blind_dual_agent_synthesis,
 };
 
 /// Upper bound (`256 KiB`) per `.cortex/rules/*.yml` policy file.
@@ -113,7 +114,7 @@ fn severity_to_str(sev: &Severity) -> &'static str {
     }
 }
 
-fn extract_string_list(val: Option<&serde_yaml::Value>) -> Vec<String> {
+pub(crate) fn extract_string_list(val: Option<&serde_yaml::Value>) -> Vec<String> {
     let Some(v) = val else {
         return Vec::new();
     };
@@ -655,14 +656,20 @@ pub(crate) fn rule_language_matches_file(
     false
 }
 
-fn rule_applies_to_path(rule: &CompiledAstPolicyRule, file_path: &str, file_lang: SupportLang) -> bool {
-    if !rule_language_matches_file(rule.language, file_lang, file_path) {
+pub(crate) fn rule_scope_applies_to_path(
+    rule_lang: SupportLang,
+    files: &[String],
+    ignores: &[String],
+    file_path: &str,
+    file_lang: SupportLang,
+) -> bool {
+    if !rule_language_matches_file(rule_lang, file_lang, file_path) {
         return false;
     }
-    if rule.ignores.iter().any(|g| glob_matches_path(g, file_path)) {
+    if ignores.iter().any(|g| glob_matches_path(g, file_path)) {
         return false;
     }
-    if !rule.files.is_empty() && !rule.files.iter().any(|g| glob_matches_path(g, file_path)) {
+    if !files.is_empty() && !files.iter().any(|g| glob_matches_path(g, file_path)) {
         return false;
     }
     true
@@ -680,7 +687,7 @@ pub fn scan_source_with_ast_rules(
     };
     let applicable: Vec<&CompiledAstPolicyRule> = rules
         .iter()
-        .filter(|r| rule_applies_to_path(r, file_path, file_lang))
+        .filter(|r| rule_scope_applies_to_path(r.language, &r.files, &r.ignores, file_path, file_lang))
         .collect();
     if applicable.is_empty() {
         return Vec::new();

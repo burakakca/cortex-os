@@ -586,6 +586,7 @@ pub(crate) fn evaluate_run_workflow_tool(
             "run_workflow_args",
             wf_args,
             false,
+            false,
             &mut targets,
             &mut dir_targets,
             &mut contents,

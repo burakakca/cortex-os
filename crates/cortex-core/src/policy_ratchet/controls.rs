@@ -415,25 +415,48 @@ pub fn effective_quorum_floor(controls: &PolicyControls, is_high_risk: bool) -> 
     }
 }
 
-/// Return violations for any mandatory axiom ID in `controls.required_axiom_ids` missing from `constitution`.
+/// Minimum trimmed character length for a required constitutional axiom statement (`DF-314-33`).
+const MIN_REQUIRED_AXIOM_STATEMENT_CHARS: usize = 10;
+
+/// Return violations for any mandatory axiom ID in `controls.required_axiom_ids` missing from
+/// `constitution`, carrying an empty/stub statement (`< 10` trimmed chars), or downgraded from
+/// `one_way_door` when `controls.quorum_one_way_door >= 2 || !controls.allow_inline_suppressions`.
 pub fn check_required_axioms(
     controls: &PolicyControls,
     constitution: &Constitution,
 ) -> Vec<String> {
     let mut violations = Vec::new();
+    let enforce_one_way_floor =
+        controls.quorum_one_way_door >= 2 || !controls.allow_inline_suppressions;
     for req_id in &controls.required_axiom_ids {
         let trimmed = req_id.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let present = constitution
+        let matching: Vec<&crate::exocortex::ConstitutionAxiom> = constitution
             .axioms
             .iter()
-            .any(|ax| ax.id.trim().eq_ignore_ascii_case(trimmed));
-        if !present {
+            .filter(|ax| ax.id.trim().eq_ignore_ascii_case(trimmed))
+            .collect();
+        if matching.is_empty() {
             violations.push(format!(
                 "POLICY_AXIOM_MISSING: required axiom `{trimmed}` from policy.lock.json is missing from `_genesis/constitution.yaml`"
             ));
+            continue;
+        }
+        for ax in matching {
+            let stmt_chars = ax.statement.trim().chars().count();
+            if stmt_chars < MIN_REQUIRED_AXIOM_STATEMENT_CHARS {
+                violations.push(format!(
+                    "POLICY_AXIOM_EMPTY_STATEMENT: required axiom `{trimmed}` in `_genesis/constitution.yaml` has an empty or stub statement ({stmt_chars} chars < {MIN_REQUIRED_AXIOM_STATEMENT_CHARS})"
+                ));
+            }
+            if enforce_one_way_floor && ax.reversibility != crate::schema::Reversibility::OneWayDoor {
+                violations.push(format!(
+                    "POLICY_AXIOM_REVERSIBILITY_DOWNGRADED: required axiom `{trimmed}` in `_genesis/constitution.yaml` is `{}` (locked policy requires `one_way_door`)",
+                    ax.reversibility.as_str()
+                ));
+            }
         }
     }
     violations
@@ -630,5 +653,80 @@ mod tests {
                 controls.rule_severities
             );
         }
+    }
+
+    #[test]
+    fn df31433_check_required_axioms_rejects_empty_stub_and_downgraded_reversibility() {
+        use crate::exocortex::calibrate_constitution_from_answers;
+        use crate::schema::Reversibility;
+
+        let balanced = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+
+        // 1. Empty statement -> POLICY_AXIOM_EMPTY_STATEMENT.
+        let mut empty_const = Constitution::default_profile();
+        empty_const.axioms[0].statement = "   ".to_string();
+        let v_empty = check_required_axioms(&balanced, &empty_const);
+        assert!(
+            v_empty
+                .iter()
+                .any(|m| m.contains("POLICY_AXIOM_EMPTY_STATEMENT") && m.contains("AX-001")),
+            "empty axiom statement must fail: {v_empty:?}"
+        );
+
+        // 2. Stub statement (< 10 trimmed chars) -> POLICY_AXIOM_EMPTY_STATEMENT.
+        let mut stub_const = Constitution::default_profile();
+        stub_const.axioms[1].statement = "  TBD   ".to_string();
+        let v_stub = check_required_axioms(&balanced, &stub_const);
+        assert!(
+            v_stub
+                .iter()
+                .any(|m| m.contains("POLICY_AXIOM_EMPTY_STATEMENT") && m.contains("AX-002")),
+            "stub axiom statement must fail: {v_stub:?}"
+        );
+
+        // 3. Downgraded reversibility under Balanced/Strict/locked solo -> POLICY_AXIOM_REVERSIBILITY_DOWNGRADED.
+        let mut downgraded = Constitution::default_profile();
+        downgraded.axioms[0].reversibility = Reversibility::TwoWayDoor;
+        let v_bal = check_required_axioms(&balanced, &downgraded);
+        assert!(
+            v_bal.iter().any(|m| m.contains("POLICY_AXIOM_REVERSIBILITY_DOWNGRADED")
+                && m.contains("AX-001")),
+            "balanced policy must reject downgraded required axiom: {v_bal:?}"
+        );
+
+        let solo_locked = PolicyControls::minimal_solo_baseline(
+            true,
+            BTreeSet::from(["AX-001".to_string()]),
+            1,
+        );
+        let v_solo_locked = check_required_axioms(&solo_locked, &downgraded);
+        assert!(
+            v_solo_locked
+                .iter()
+                .any(|m| m.contains("POLICY_AXIOM_REVERSIBILITY_DOWNGRADED")
+                    && m.contains("AX-001")),
+            "locked policy with !allow_inline_suppressions must reject downgraded required axiom: {v_solo_locked:?}"
+        );
+
+        // 4. Preserves solo DIL-10=B / DIL-11=B calibration under relaxed Startup controls
+        //    (`quorum_one_way_door == 1 && allow_inline_suppressions == true`), while still
+        //    rejecting empty/stub statements!
+        let startup = PolicyControls::from_template(PolicyTemplateKind::Startup);
+        let mut dil_answers = [0u8; 12];
+        dil_answers[9] = 1; // DIL-10 = B -> AX-001 TwoWayDoor
+        dil_answers[10] = 1; // DIL-11 = B -> AX-003 TwoWayDoor
+        let mut cal_const = calibrate_constitution_from_answers(&dil_answers, None, None);
+        assert_eq!(cal_const.axioms[0].reversibility, Reversibility::TwoWayDoor);
+        assert!(
+            check_required_axioms(&startup, &cal_const).is_empty(),
+            "relaxed Startup solo controls must preserve DIL-10=B/DIL-11=B calibration"
+        );
+        cal_const.axioms[0].statement = "short".to_string();
+        assert!(
+            check_required_axioms(&startup, &cal_const)
+                .iter()
+                .any(|m| m.contains("POLICY_AXIOM_EMPTY_STATEMENT")),
+            "stub statement must still be rejected even under Startup"
+        );
     }
 }

@@ -46,7 +46,10 @@ fn compute_revoked_content_hash(title: &str, body: &str) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-type RevokedEmbedLruState = (VecDeque<RevokedEmbedKey>, HashMap<RevokedEmbedKey, Arc<[f32]>>);
+type RevokedEmbedLruState = (
+    VecDeque<RevokedEmbedKey>,
+    HashMap<RevokedEmbedKey, Arc<[f32]>>,
+);
 
 /// Bounded `LRU-4096` query response cache (§3.4) + bounded `LRU-512` revoked-passage vector cache.
 pub struct QueryLruCache {
@@ -120,7 +123,10 @@ impl QueryLruCache {
             content_hash: compute_revoked_content_hash(&rec.title, &rec.body),
         };
         {
-            let mut guard = self.revoked_embeds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .revoked_embeds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (order, map) = &mut *guard;
             if expected_dim > 0
                 && let Some(vec) = map.get(&key).cloned()
@@ -140,7 +146,10 @@ impl QueryLruCache {
             && computed.len() == expected_dim
             && computed.iter().all(|v| v.is_finite())
         {
-            let mut guard = self.revoked_embeds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .revoked_embeds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (order, map) = &mut *guard;
             if map.contains_key(&key) {
                 if let Some(pos) = order.iter().position(|k| k == &key) {

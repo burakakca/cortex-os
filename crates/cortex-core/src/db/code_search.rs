@@ -53,7 +53,10 @@ pub(super) const SELECT_OUTGOING_RELS_SQL: &str =
        r.dst_symbol ASC
      LIMIT 16";
 
-fn build_combined_fts5_query(tokens: &[String], allow_prefix: bool) -> Option<String> {
+fn build_combined_fts5_query(
+    tokens: &[String],
+    allow_prefix_for: impl Fn(&str) -> bool,
+) -> Option<String> {
     let mut token_clauses = Vec::with_capacity(tokens.len());
     for tok in tokens {
         let parts: Vec<&str> = tok
@@ -63,10 +66,11 @@ fn build_combined_fts5_query(tokens: &[String], allow_prefix: bool) -> Option<St
         if parts.is_empty() {
             continue;
         }
+        let tok_prefix = allow_prefix_for(tok);
         let part_clauses: Vec<String> = parts
             .iter()
             .map(|p| {
-                if allow_prefix && p.chars().count() >= 4 {
+                if tok_prefix && p.chars().count() >= 4 {
                     format!("\"{p}\"*")
                 } else {
                     format!("\"{p}\"")
@@ -112,23 +116,35 @@ struct CodeSearchCtx<'a> {
     ubiquitous_path_tokens: &'a HashSet<String>,
 }
 
-/// Sample up to `128` distinct indexed file paths in `namespace` and identify path segments
-/// appearing in `>= 50%` of files (when `>= 4` distinct files exist) so workspace/crate-prefix
-/// tokens (e.g., `crates`, `cortex`, `src`) never flood SCIP FTS or defeat multi-word coherence
-/// (`Wave 1 / DF-B`, language-agnostic per `ADR-0008`).
-fn compute_ubiquitous_path_tokens(
+struct WorkspacePathStats {
+    ubiquitous_path_tokens: HashSet<String>,
+    indexed_paths_lower: Vec<String>,
+}
+
+/// Deterministically scan all distinct indexed file paths in `namespace` (`ORDER BY file_path ASC`,
+/// `DF-314-23`) and identify path segments appearing in `>= 50%` of files (when `>= 4` distinct
+/// files exist) so workspace/crate-prefix tokens (e.g., `crates`, `cortex`, `src`) never flood
+/// SCIP FTS or defeat multi-word coherence (`Wave 1 / DF-B`, language-agnostic per `ADR-0008`).
+fn compute_workspace_path_stats(
     conn: &Connection,
     namespace: &str,
-) -> rusqlite::Result<HashSet<String>> {
+) -> rusqlite::Result<WorkspacePathStats> {
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT file_path FROM scip_symbols WHERE namespace = ?1 LIMIT 128",
+        "SELECT DISTINCT file_path FROM scip_symbols WHERE namespace = ?1 ORDER BY file_path ASC",
     )?;
     let paths: Vec<String> = stmt
         .query_map(params![namespace], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let indexed_paths_lower: Vec<String> = paths
+        .iter()
+        .map(|p| p.trim().replace('\\', "/").to_ascii_lowercase())
+        .collect();
     let total = paths.len();
     if total < 4 {
-        return Ok(HashSet::new());
+        return Ok(WorkspacePathStats {
+            ubiquitous_path_tokens: HashSet::new(),
+            indexed_paths_lower,
+        });
     }
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for path in &paths {
@@ -136,11 +152,23 @@ fn compute_ubiquitous_path_tokens(
             *counts.entry(seg).or_insert(0) += 1;
         }
     }
-    Ok(counts
+    let ubiquitous_path_tokens = counts
         .into_iter()
         .filter(|(_, c)| c * 2 >= total)
         .map(|(seg, _)| seg)
-        .collect())
+        .collect();
+    Ok(WorkspacePathStats {
+        ubiquitous_path_tokens,
+        indexed_paths_lower,
+    })
+}
+
+/// Returns `true` when `(symbol, display_name)` is a synthetic Rust root-`crate` placeholder
+/// emitted by `rust-analyzer` or `scip-rust`, preserving real non-Rust symbols named `Crate` /
+/// `crate` (e.g. TypeScript `class Crate`, Python `def crate`, Go `type Crate`).
+pub(super) fn is_synthetic_rust_crate_placeholder(symbol: &str, display_name: &str) -> bool {
+    display_name.eq_ignore_ascii_case("crate")
+        && (symbol.starts_with("rust-analyzer ") || symbol.starts_with("scip-rust "))
 }
 
 fn append_symbol_rows(
@@ -154,10 +182,12 @@ fn append_symbol_rows(
         if hits.len() >= ctx.limit {
             break;
         }
-        // `DF-Q5a`: never emit synthetic `crate` import placeholders or empty display names;
-        // allow `Reference` rows only when an explicit code identifier was queried.
+        // `DF-Q5a` / `DF-314-03b`: never emit synthetic Rust root `crate` placeholders, empty
+        // display names, or synthetic `rust-analyzer` slice-impl `TypeAlias` duplicates
+        // (`impl#[Type]`); allow `Reference` rows only when an explicit code identifier was queried.
         if display_name.trim().is_empty()
-            || display_name.eq_ignore_ascii_case("crate")
+            || is_synthetic_rust_crate_placeholder(&symbol, &display_name)
+            || crate::scip_prune::is_synthetic_rust_slice_impl_symbol(&symbol, &display_name, &kind)
             || (kind.eq_ignore_ascii_case("Reference") && ctx.spec.primary_code_tokens.is_empty())
         {
             continue;
@@ -298,28 +328,39 @@ pub fn search_code_symbols_for_paths(
     } else {
         limit.saturating_mul(2).max(limit)
     };
-    let ubiquitous_path_tokens = compute_ubiquitous_path_tokens(conn, namespace)?;
-    let filter_ubiquitous = |raw_toks: &[String]| -> Vec<String> {
-        if ubiquitous_path_tokens.is_empty() {
-            return raw_toks.to_vec();
+    let path_stats = compute_workspace_path_stats(conn, namespace)?;
+    let ubiquitous_path_tokens = path_stats.ubiquitous_path_tokens;
+    let unindexed_slash_tokens = spec.unindexed_slash_only_tokens(&path_stats.indexed_paths_lower);
+    let filter_search_tokens = |raw_toks: &[String]| -> Vec<String> {
+        let indexed_toks: Vec<String> = if unindexed_slash_tokens.is_empty() {
+            raw_toks.to_vec()
+        } else {
+            raw_toks
+                .iter()
+                .filter(|t| !unindexed_slash_tokens.contains(t.as_str()))
+                .cloned()
+                .collect()
+        };
+        if indexed_toks.is_empty() || ubiquitous_path_tokens.is_empty() {
+            return indexed_toks;
         }
-        let filtered: Vec<String> = raw_toks
+        let filtered: Vec<String> = indexed_toks
             .iter()
             .filter(|t| !ubiquitous_path_tokens.contains(t.as_str()))
             .cloned()
             .collect();
         if filtered.is_empty() {
-            raw_toks.to_vec()
+            indexed_toks
         } else {
             filtered
         }
     };
     let primary_fts_tokens = if !spec.primary_code_tokens.is_empty() {
-        filter_ubiquitous(&spec.primary_code_tokens)
+        filter_search_tokens(&spec.primary_code_tokens)
     } else {
         Vec::new()
     };
-    let fts_tokens = filter_ubiquitous(&spec.tokens);
+    let fts_tokens = filter_search_tokens(&spec.tokens);
     let sql_candidate_cap = fetch_limit.saturating_mul(6).clamp(24, 64);
     let ctx = CodeSearchCtx {
         namespace,
@@ -369,14 +410,16 @@ pub fn search_code_symbols_for_paths(
                AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
                AND s.kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
                AND s.symbol NOT LIKE 'local %'
-               AND lower(s.display_name) != 'crate'
+               AND s.symbol NOT LIKE '%/impl#[%]'
+               AND NOT (lower(s.display_name) = 'crate'
+                 AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
              ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
              LIMIT ?4",
         )?;
 
         if !primary_fts_tokens.is_empty()
             && let Some(primary_expr) =
-                build_combined_fts5_query(&primary_fts_tokens, spec.allow_prefix)
+                build_combined_fts5_query(&primary_fts_tokens, |t| spec.token_allows_prefix(t))
         {
             run_fts_code_query(
                 &mut fts_primary_stmt,
@@ -392,7 +435,8 @@ pub fn search_code_symbols_for_paths(
         }
 
         if hits.len() == pre_fts_hits
-            && let Some(fts_expr) = build_combined_fts5_query(&fts_tokens, spec.allow_prefix)
+            && let Some(fts_expr) =
+                build_combined_fts5_query(&fts_tokens, |t| spec.token_allows_prefix(t))
         {
             run_fts_code_query(
                 &mut fts_primary_stmt,
@@ -414,7 +458,9 @@ pub fn search_code_symbols_for_paths(
                        AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
                        AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
                        AND s.symbol NOT LIKE 'local %'
-                       AND lower(s.display_name) != 'crate'
+                       AND s.symbol NOT LIKE '%/impl#[%]'
+                       AND NOT (lower(s.display_name) = 'crate'
+                         AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
                      ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
                      LIMIT ?4",
                 )?;
@@ -428,7 +474,8 @@ pub fn search_code_symbols_for_paths(
                 )?;
             }
 
-            // Explicit-identifier-only `Reference` fallback (never on prose, never `crate`; `DF-Q5a`).
+            // Explicit-identifier-only `Reference` fallback (never on prose, never synthetic Rust
+            // `crate`; `DF-Q5a`).
             if hits.len() == pre_fts_hits && !spec.primary_code_tokens.is_empty() {
                 let mut fts_refs_stmt = conn.prepare(
                     "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
@@ -439,7 +486,9 @@ pub fn search_code_symbols_for_paths(
                        AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
                        AND s.kind NOT IN ('Local', 'Parameter')
                        AND s.symbol NOT LIKE 'local %'
-                       AND lower(s.display_name) != 'crate'
+                       AND s.symbol NOT LIKE '%/impl#[%]'
+                       AND NOT (lower(s.display_name) = 'crate'
+                         AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
                      ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
                      LIMIT ?4",
                 )?;
@@ -463,7 +512,7 @@ pub fn search_code_symbols_for_paths(
         let like_tokens: Vec<String> = if has_fts {
             fts_tokens
                 .iter()
-                .filter(|t| t.chars().count() >= 4)
+                .filter(|t| t.chars().count() >= 4 && spec.token_allows_prefix(t))
                 .cloned()
                 .collect()
         } else {
@@ -489,12 +538,21 @@ pub fn search_code_symbols_for_paths(
                    AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
                    AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
                    AND symbol NOT LIKE 'local %'
-                   AND lower(display_name) != 'crate'
+                   AND symbol NOT LIKE '%/impl#[%]'
+                   AND NOT (lower(display_name) = 'crate'
+                     AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
                    AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
                  ORDER BY rowid ASC
                  LIMIT ?4",
             )?;
-            run_like_code_query(&mut sym_primary_stmt, &mut rel_stmt, &like_tokens, &ctx, &mut seen, &mut hits)?;
+            run_like_code_query(
+                &mut sym_primary_stmt,
+                &mut rel_stmt,
+                &like_tokens,
+                &ctx,
+                &mut seen,
+                &mut hits,
+            )?;
 
             if hits.len() == pre_fts_hits {
                 let mut sym_defs_stmt = conn.prepare(
@@ -504,12 +562,21 @@ pub fn search_code_symbols_for_paths(
                        AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
                        AND kind NOT IN ('Reference', 'Local', 'Parameter')
                        AND symbol NOT LIKE 'local %'
-                       AND lower(display_name) != 'crate'
+                       AND symbol NOT LIKE '%/impl#[%]'
+                       AND NOT (lower(display_name) = 'crate'
+                         AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
                        AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
                      ORDER BY rowid ASC
                      LIMIT ?4",
                 )?;
-                run_like_code_query(&mut sym_defs_stmt, &mut rel_stmt, &like_tokens, &ctx, &mut seen, &mut hits)?;
+                run_like_code_query(
+                    &mut sym_defs_stmt,
+                    &mut rel_stmt,
+                    &like_tokens,
+                    &ctx,
+                    &mut seen,
+                    &mut hits,
+                )?;
             }
         }
     }
@@ -967,6 +1034,465 @@ mod tests {
                 .iter()
                 .all(|h| h.display_name != "secret_local_only_helper"),
             "DF-Q5b: local_only symbol in active_paths MUST NOT leak under cloud_llm: {active_hits:?}"
+        );
+    }
+
+    #[test]
+    fn df314_03_live_mixed_prompts_and_query_time_slice_impl_filter_work_end_to_end() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:df314-03";
+
+        let seed = [
+            (
+                "crates/cortex-cli/src/serve/session_dedup.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 serve/session_dedup/SkipReason#AlreadyEmittedForSession.",
+                "EnumMember",
+                "AlreadyEmittedForSession",
+            ),
+            (
+                "crates/cortex-cli/src/serve/session_dedup.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 serve/session_dedup/SessionDedupCache#tracked_session_count().",
+                "Method",
+                "tracked_session_count",
+            ),
+            (
+                "crates/cortex-cli/src/scip_runner/dirs.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/ProjectMarkerKind#",
+                "Enum",
+                "ProjectMarkerKind",
+            ),
+            (
+                "crates/cortex-cli/src/scip_runner/dirs.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/impl#[ProjectMarkerKind]",
+                "TypeAlias",
+                "[ProjectMarkerKind]",
+            ),
+            (
+                "crates/cortex-cli/src/scip_runner/dirs.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 scip_runner/dirs/detect_project_marker().",
+                "Function",
+                "detect_project_marker",
+            ),
+            (
+                "crates/cortex-core/src/scip_cache.rs",
+                "rust-analyzer cargo cortex-core 3.14.1 scip_cache/TRACKED_LOCKFILES.",
+                "Constant",
+                "TRACKED_LOCKFILES",
+            ),
+            (
+                "crates/cortex-cli/src/neural_embed/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 neural_embed/resolve_workspace_embedder_detailed().",
+                "Function",
+                "resolve_workspace_embedder_detailed",
+            ),
+            (
+                "crates/cortex-core/src/tensor.rs",
+                "rust-analyzer cargo cortex-core 3.14.1 tensor/TargetQuantBackend#",
+                "Enum",
+                "TargetQuantBackend",
+            ),
+            (
+                "crates/cortex-cli/src/harnesses/opencode.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 harnesses/opencode/",
+                "Module",
+                "opencode",
+            ),
+            (
+                "crates/cortex-cli/src/harnesses/opencode.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 harnesses/opencode/verify_opencode_layout().",
+                "Function",
+                "verify_opencode_layout",
+            ),
+            (
+                "crates/cortex-core/src/rcu.rs",
+                "rust-analyzer cargo cortex-core 3.14.1 rcu/RcuIndex#",
+                "Struct",
+                "RcuIndex",
+            ),
+            (
+                "crates/cortex-cli/src/upgrade/drift.rs",
+                "rust-analyzer cargo cortex-cli 3.14.1 upgrade/drift/run_doc10_template_drift_check().",
+                "Function",
+                "run_doc10_template_drift_check",
+            ),
+        ];
+        for (fp, sym, kind, disp) in seed {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: fp.to_string(),
+                    symbol: sym.to_string(),
+                    kind: kind.to_string(),
+                    display_name: disp.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert");
+        }
+
+        // All 4 live DF-314-03a prose prompts abstain cleanly with 0 leaked symbols.
+        for noisy_prompt in [
+            "i'm the owner and contributor of this project 'cortex-os' already, do i need to use contributor flag in some point?",
+            "create a folder and detailed document inside of target/track-dogfoods",
+            "@target/track-dogfoods/DOGFOOD_TRACKER.md if you find any dogfood add here pls",
+            "A colleague shared this architectural review about local developer tooling and I want your candid perspective. They argue that static instruction files like AGENTS.md drift over time, that packaging rules inside cortex-cli adds friction for solo builders, that enforcing #![forbid(unsafe_code)] matters less than ergonomics, and that multi-harness support across editors like OpenCode complicates maintenance without proving clear value. What do you think about this opinion?",
+        ] {
+            let hits = search_code_symbols(&conn, ns, "cloud_llm", noisy_prompt, 8).expect("search");
+            assert!(
+                hits.is_empty(),
+                "DF-314-03a live prompt must abstain cleanly, got {hits:?} for `{noisy_prompt}`"
+            );
+        }
+
+        // DF-314-03b query-time filter hides pre-existing `[ProjectMarkerKind]` across search,
+        // `active_paths`, and exact lookup while preserving real `ProjectMarkerKind`.
+        let marker_hits = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "how does ProjectMarkerKind detect markers",
+            8,
+        )
+        .expect("marker search");
+        assert!(marker_hits.iter().any(|h| h.display_name == "ProjectMarkerKind"));
+        assert!(marker_hits.iter().all(|h| h.display_name != "[ProjectMarkerKind]"));
+
+        let active_marker_hits = search_code_symbols_for_paths(
+            &conn,
+            ns,
+            "cloud_llm",
+            "inspect dirs",
+            &["crates/cortex-cli/src/scip_runner/dirs.rs".to_string()],
+            8,
+        )
+        .expect("active marker search");
+        assert!(active_marker_hits.iter().any(|h| h.display_name == "ProjectMarkerKind"));
+        assert!(active_marker_hits.iter().all(|h| h.display_name != "[ProjectMarkerKind]"));
+
+        let exact_synth = lookup_scip_symbol_exact_or_query(
+            &conn,
+            ns,
+            "cloud_llm",
+            Some("[ProjectMarkerKind]"),
+            "ProjectMarkerKind",
+            4,
+        )
+        .expect("exact synth");
+        assert!(exact_synth.iter().all(|h| h.display_name != "[ProjectMarkerKind]"));
+
+        // Real code queries preserve 100% recall.
+        let rcu = search_code_symbols(&conn, ns, "cloud_llm", "how does cortex-core handle RcuIndex", 4)
+            .expect("rcu");
+        assert_eq!(rcu.len(), 1);
+        assert_eq!(rcu[0].display_name, "RcuIndex");
+
+        let drift = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "check crates/cortex-cli/src/upgrade/drift.rs",
+            4,
+        )
+        .expect("drift");
+        assert_eq!(drift.len(), 1);
+        assert_eq!(drift[0].display_name, "run_doc10_template_drift_check");
+    }
+
+    #[test]
+    fn df314_23_workspace_path_stats_scans_deterministically_beyond_128_files() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:df314-23";
+
+        // Seed 160 distinct files: 90 under `alpha/mod_XXX.rs` and 70 under `beta/mod_XXX.rs`.
+        // Under a full deterministic scan, `alpha` is 90/160 (>= 50% -> ubiquitous) and `beta` is
+        // 70/160 (< 50% -> not ubiquitous), regardless of insertion order!
+        for i in 0..70 {
+            let fp = format!("beta/mod_{i:03}.rs");
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: fp,
+                    symbol: format!("rust-analyzer cargo app 0.1.0 beta/fn_{i}()."),
+                    kind: "Function".to_string(),
+                    display_name: format!("beta_fn_{i}"),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert beta");
+        }
+        for i in 0..90 {
+            let fp = format!("alpha/mod_{i:03}.rs");
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: fp,
+                    symbol: format!("rust-analyzer cargo app 0.1.0 alpha/fn_{i}()."),
+                    kind: "Function".to_string(),
+                    display_name: format!("alpha_fn_{i}"),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert alpha");
+        }
+
+        let stats = compute_workspace_path_stats(&conn, ns).expect("path stats");
+        assert_eq!(stats.indexed_paths_lower.len(), 160);
+        assert!(
+            stats.indexed_paths_lower.windows(2).all(|w| w[0] < w[1]),
+            "indexed paths must be deterministically sorted ascending"
+        );
+        assert!(stats.ubiquitous_path_tokens.contains("alpha"));
+        assert!(!stats.ubiquitous_path_tokens.contains("beta"));
+    }
+
+    #[test]
+    fn polyglot_non_rust_crate_symbols_and_workspace_path_stats_work_cleanly() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:acme-logistics";
+
+        assert!(is_synthetic_rust_crate_placeholder(
+            "rust-analyzer cargo serde 1.0.0 lib/",
+            "crate",
+        ));
+        assert!(is_synthetic_rust_crate_placeholder(
+            "scip-rust cargo serde 1.0.0 lib/",
+            "CRATE",
+        ));
+        assert!(!is_synthetic_rust_crate_placeholder(
+            "scip-typescript npm acme 1.0.0 src/warehouse.ts/Crate#",
+            "Crate",
+        ));
+        assert!(!is_synthetic_rust_crate_placeholder(
+            "scip-python python acme 1.0.0 warehouse/crate().",
+            "crate",
+        ));
+        assert!(!is_synthetic_rust_crate_placeholder(
+            "rust-analyzer cargo serde 1.0.0 lib/CrateConfig#",
+            "CrateConfig",
+        ));
+
+        let seed = [
+            (
+                "apps/acme-api/src/warehouse.ts",
+                "scip-typescript npm acme 1.0.0 src/warehouse.ts/Crate#",
+                "Class",
+                "Crate",
+                Some("Warehouse shipping crate domain model"),
+            ),
+            (
+                "apps/acme-api/src/pricing.py",
+                "scip-python python acme 1.0.0 pricing/calculate_shipping_quote().",
+                "Function",
+                "calculate_shipping_quote",
+                Some("Calculate parcel shipping quote"),
+            ),
+            (
+                "apps/acme-api/src/webhooks.go",
+                "scip-go gomod acme.example/api 1.0.0 webhooks/VerifyWebhookSignature().",
+                "Function",
+                "VerifyWebhookSignature",
+                Some("Verify inbound webhook HMAC signature"),
+            ),
+            (
+                "apps/acme-api/src/inventory.ts",
+                "scip-typescript npm acme 1.0.0 src/inventory.ts/allocatePallet().",
+                "Function",
+                "allocatePallet",
+                None,
+            ),
+            (
+                "apps/acme-api/src/ffi/lib.rs",
+                "rust-analyzer cargo serde 1.0.0 lib/",
+                "Module",
+                "crate",
+                None,
+            ),
+            (
+                "apps/acme-api/src/ffi/lib.rs",
+                "scip-rust cargo serde 1.0.0 lib/",
+                "Module",
+                "crate",
+                None,
+            ),
+        ];
+        for (fp, sym, kind, disp, doc) in seed {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: fp.to_string(),
+                    symbol: sym.to_string(),
+                    kind: kind.to_string(),
+                    display_name: disp.to_string(),
+                    doc_summary: doc.map(str::to_string),
+                },
+            )
+            .expect("upsert polyglot symbol");
+        }
+
+        // 1. Dynamic ubiquitous path-token suppression works on non-Rust `apps/acme-api/src/...`.
+        let stats = compute_workspace_path_stats(&conn, ns).expect("path stats");
+        for tok in ["apps", "acme", "api", "src"] {
+            assert!(
+                stats.ubiquitous_path_tokens.contains(tok),
+                "expected `{tok}` in ubiquitous_path_tokens: {:?}",
+                stats.ubiquitous_path_tokens
+            );
+        }
+        for tok in ["warehouse", "pricing", "webhooks", "inventory"] {
+            assert!(
+                !stats.ubiquitous_path_tokens.contains(tok),
+                "unexpected `{tok}` in ubiquitous_path_tokens: {:?}",
+                stats.ubiquitous_path_tokens
+            );
+        }
+
+        // Unrelated prose mentioning only ubiquitous workspace path prefixes abstains cleanly.
+        let ubiquitous_prose = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "explain apps acme api src architecture overview",
+            8,
+        )
+        .expect("ubiquitous prose search");
+        assert!(
+            ubiquitous_prose.is_empty(),
+            "ubiquitous workspace tokens alone must not pollute prose search: {ubiquitous_prose:?}"
+        );
+
+        // 2. TypeScript `class Crate` IS returned via search, exact lookup, and `active_paths`,
+        //    while Rust synthetic `crate` placeholders stay strictly excluded.
+        let ts_crate_hits =
+            search_code_symbols(&conn, ns, "cloud_llm", "Crate", 8).expect("search Crate");
+        assert_eq!(
+            ts_crate_hits.len(),
+            1,
+            "expected only TS Crate: {ts_crate_hits:?}"
+        );
+        assert_eq!(ts_crate_hits[0].display_name, "Crate");
+        assert_eq!(
+            ts_crate_hits[0].symbol,
+            "scip-typescript npm acme 1.0.0 src/warehouse.ts/Crate#"
+        );
+
+        let exact_crate =
+            lookup_scip_symbol_exact_or_query(&conn, ns, "cloud_llm", Some("Crate"), "Crate", 4)
+                .expect("exact Crate");
+        assert_eq!(
+            exact_crate.len(),
+            1,
+            "expected exact TS Crate: {exact_crate:?}"
+        );
+        assert_eq!(
+            exact_crate[0].symbol,
+            "scip-typescript npm acme 1.0.0 src/warehouse.ts/Crate#"
+        );
+
+        let active_warehouse = search_code_symbols_for_paths(
+            &conn,
+            ns,
+            "cloud_llm",
+            "inspect warehouse",
+            &["apps/acme-api/src/warehouse.ts".to_string()],
+            8,
+        )
+        .expect("active_paths warehouse");
+        assert!(
+            active_warehouse
+                .iter()
+                .any(|h| h.symbol == "scip-typescript npm acme 1.0.0 src/warehouse.ts/Crate#"),
+            "active_paths must surface TS class Crate: {active_warehouse:?}"
+        );
+        assert!(
+            active_warehouse
+                .iter()
+                .all(|h| !is_synthetic_rust_crate_placeholder(&h.symbol, &h.display_name)),
+            "active_paths must never emit synthetic Rust crate placeholders: {active_warehouse:?}"
+        );
+
+        // 3. Python `snake_case` and Go `CamelCase` symbols recall cleanly.
+        let py_hits = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "how does acme-api compute calculate_shipping_quote",
+            8,
+        )
+        .expect("search python snake_case");
+        assert_eq!(py_hits.len(), 1, "expected Python hit: {py_hits:?}");
+        assert_eq!(py_hits[0].display_name, "calculate_shipping_quote");
+
+        let go_hits = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "where does acme-api call VerifyWebhookSignature",
+            8,
+        )
+        .expect("search go CamelCase");
+        assert_eq!(go_hits.len(), 1, "expected Go hit: {go_hits:?}");
+        assert_eq!(go_hits[0].display_name, "VerifyWebhookSignature");
+
+        // 4. Rust `rust-analyzer` & `scip-rust` root `crate` placeholders stay strictly excluded
+        //    across search, exact lookup, and `active_paths`.
+        let rust_crate_search =
+            search_code_symbols(&conn, ns, "cloud_llm", "serde crate", 8).expect("serde crate");
+        assert!(
+            rust_crate_search.is_empty(),
+            "Rust root crate placeholder must stay excluded from search: {rust_crate_search:?}"
+        );
+
+        let rust_crate_exact = lookup_scip_symbol_exact_or_query(
+            &conn,
+            ns,
+            "cloud_llm",
+            Some("rust-analyzer cargo serde 1.0.0 lib/"),
+            "serde crate",
+            4,
+        )
+        .expect("exact rust-analyzer crate");
+        assert!(
+            rust_crate_exact.is_empty(),
+            "rust-analyzer root crate placeholder must stay excluded from exact lookup: {rust_crate_exact:?}"
+        );
+
+        let scip_rust_crate_exact = lookup_scip_symbol_exact_or_query(
+            &conn,
+            ns,
+            "cloud_llm",
+            Some("scip-rust cargo serde 1.0.0 lib/"),
+            "serde crate",
+            4,
+        )
+        .expect("exact scip-rust crate");
+        assert!(
+            scip_rust_crate_exact.is_empty(),
+            "scip-rust root crate placeholder must stay excluded from exact lookup: {scip_rust_crate_exact:?}"
+        );
+
+        let rust_crate_active = search_code_symbols_for_paths(
+            &conn,
+            ns,
+            "cloud_llm",
+            "inspect serde",
+            &["apps/acme-api/src/ffi/lib.rs".to_string()],
+            8,
+        )
+        .expect("active_paths rust crate");
+        assert!(
+            rust_crate_active.is_empty(),
+            "Rust root crate placeholder must stay excluded from active_paths: {rust_crate_active:?}"
         );
     }
 }

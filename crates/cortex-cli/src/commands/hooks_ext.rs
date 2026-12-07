@@ -58,7 +58,7 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
             "cursor",
             heavy_gate,
             true,
-            false,
+            true,
             args.socket,
             cursor_workspace_from_payload,
             format_cursor_before_prompt_output,
@@ -180,7 +180,7 @@ pub fn run_hook_opencode_cli(
             "opencode",
             heavy_gate,
             true,
-            false,
+            true,
             args.socket,
             opencode_workspace_from_payload,
             format_opencode_pre_invocation_output,
@@ -214,7 +214,7 @@ pub fn run_hook_pi_cli(args: HookPiArgs, heavy_gate: &SubcommandLazyResource<()>
             "pi",
             heavy_gate,
             true,
-            false,
+            true,
             args.socket,
             |p| {
                 effective_pi_workspace(p.get("cwd").and_then(Value::as_str))

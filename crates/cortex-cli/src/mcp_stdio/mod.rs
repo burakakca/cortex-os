@@ -7,13 +7,18 @@
 
 pub mod dispatch;
 pub mod framing;
+pub mod manifest;
+pub mod offline;
 
-pub use dispatch::{handle_mcp_request, mcp_tools_manifest, resolve_request_origin_trace_id};
+pub use dispatch::{handle_mcp_request, resolve_request_origin_trace_id};
 pub use framing::{read_jsonrpc_message, write_jsonrpc_message, StdioFraming};
+pub use manifest::mcp_tools_manifest;
 
-use crate::ipc::{resolve_client_egress_mode, SteelmanResponse};
+use crate::ipc::{SocraticResponse, SteelmanResponse, resolve_client_egress_mode};
+use cortex_core::{ConstitutionAxiom, SocraticExplainResponse, SteelmanChallengeResponse};
 use framing::jsonrpc_err;
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -49,6 +54,125 @@ pub fn cap_steelman_response_axioms(mut resp: SteelmanResponse) -> SteelmanRespo
         resp.relevant_axioms.truncate(MAX_STEELMAN_MCP_AXIOMS);
     }
     resp
+}
+
+fn format_cited_axioms(axioms: &[ConstitutionAxiom]) -> Vec<String> {
+    axioms
+        .iter()
+        .map(|a| format!("[{}] {} (weight={:.2})", a.id, a.statement, a.weight))
+        .collect()
+}
+
+pub(crate) fn format_offline_steelman_response(out: SteelmanChallengeResponse) -> SteelmanResponse {
+    let blind_spots = out
+        .blind_spot_rubric
+        .iter()
+        .map(|b| {
+            format!(
+                "[{}: {}] {} (Anchor: {})",
+                b.slot, b.category, b.challenge_question, b.anchored_evidence
+            )
+        })
+        .chain(out.pack_blind_spots.iter().cloned())
+        .collect();
+    let guardian_domains = out
+        .guardian_alerts
+        .iter()
+        .map(|g| format!("{} ({})", g.domain, g.sensitivity))
+        .chain(
+            out.active_pack_ids
+                .iter()
+                .map(|pid| format!("cartridge:{pid}")),
+        )
+        .collect();
+    cap_steelman_response_axioms(SteelmanResponse {
+        counter_thesis: format!(
+            "[CORTEX-OS: daemon offline — stateless constitution/pack Steelman active] {}",
+            out.counter_thesis
+        ),
+        blind_spots,
+        guardian_domains,
+        active_pack_ids: out.active_pack_ids,
+        pack_blind_spots: out.pack_blind_spots,
+        relevant_axioms: format_cited_axioms(&out.cited_axioms),
+        prior_failures: Vec::new(),
+        reversibility: out.reversibility.as_str().to_string(),
+        requires_checklist_coverage: out.requires_explicit_rationale,
+        dropped_pack_ids: out.dropped_pack_ids,
+    })
+}
+
+pub(crate) fn format_offline_socratic_response(out: SocraticExplainResponse) -> SocraticResponse {
+    let target_growth_domain = if out.is_active_growth_topic {
+        out.active_growth
+            .first()
+            .map(|g| format!("{} (target: {})", g.domain, g.target_level))
+            .unwrap_or_else(|| "Systems & Protocol Design (ARCHITECT)".to_string())
+    } else {
+        String::new()
+    };
+    SocraticResponse {
+        concept: out.concept,
+        target_growth_domain,
+        bridge_mastery_domains: out
+            .mastery
+            .iter()
+            .map(|m| format!("{} ({})", m.domain, m.level))
+            .collect(),
+        guiding_questions: out.guiding_questions,
+        code_anchors: Vec::new(),
+        synthesis_prompt: format!(
+            "[CORTEX-OS: daemon offline — stateless constitution Socratic bridge active] {}",
+            out.analogy_bridge
+        ),
+        is_active_growth_topic: out.is_active_growth_topic,
+        related_axioms: format_cited_axioms(&out.related_axioms),
+        related_decisions: Vec::new(),
+    }
+}
+
+pub(crate) fn finalize_offline_json_reply<T: Serialize>(
+    id: Value,
+    resp: &T,
+    advisory: &str,
+    effective_egress: &str,
+    constitution_on_disk: bool,
+    fallback: &str,
+) -> Value {
+    let mut structured = serde_json::to_value(resp).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = structured.as_object_mut() {
+        for (k, v) in [
+            ("offline_stateless", json!(true)),
+            ("offline_advisory", json!(advisory)),
+            ("effective_egress_mode", json!(effective_egress)),
+            ("constitution_on_disk", json!(constitution_on_disk)),
+        ] {
+            obj.insert(k.to_string(), v);
+        }
+    }
+    let rendered = serde_json::to_string(&structured).unwrap_or_else(|_| fallback.to_string());
+    dispatch::tool_ok(id, rendered, structured)
+}
+
+pub(crate) fn extract_recall_xml_nonce(xml: &str) -> &str {
+    xml.split_once("<cortex_context_")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map(|(cand, _)| cand)
+        .filter(|c| c.len() == 32 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or("")
+}
+
+pub(crate) fn strip_active_grants_xml_section(xml: &str) -> String {
+    let (Some(start), Some(end_rel)) = (xml.find("<active_grants>"), xml.find("</active_grants>"))
+    else {
+        return xml.to_string();
+    };
+    if end_rel < start {
+        return xml.to_string();
+    }
+    let end = end_rel + "</active_grants>".len();
+    let end = end + usize::from(xml.as_bytes().get(end) == Some(&b'\n'));
+    format!("{}{}", &xml[..start], &xml[end..])
 }
 
 #[derive(Debug, Clone)]
@@ -90,23 +214,171 @@ impl McpBridgeConfig {
     }
 }
 
-/// Run the stdio JSON-RPC 2.0 bridge loop until EOF on `stdin`.
+/// Stale-side diagnostic constants for UDS `HELLO` `BUILD_HASH_MISMATCH` (`DF-314-44`).
+pub const STALE_SIDE_MCP_CLIENT: &str = "mcp_client";
+pub const STALE_SIDE_DAEMON: &str = "daemon";
+pub const ACTION_RELOAD_MCP_SERVER: &str = "reload_mcp_server";
+pub const ACTION_RESTART_DAEMON: &str = "restart_daemon";
+
+/// Read-only diagnostic classification of an authenticated `HELLO` `BUILD_HASH_MISMATCH` (`DF-314-44`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildHashMismatchDiagnosis {
+    pub stale_side: &'static str,
+    pub action: &'static str,
+    pub hint: &'static str,
+}
+
+/// Compare a fresh read-only on-disk binary digest against the immutable in-memory process
+/// `BINARY_BUILD_HASH` (`HELLO.build_hash`) to identify which side is stale (`DF-314-44`).
+pub fn diagnose_build_hash_mismatch(
+    in_memory_hash: &str,
+    on_disk_hash: Result<&str, &str>,
+) -> BuildHashMismatchDiagnosis {
+    match on_disk_hash {
+        Ok(disk) if !crate::ipc::constant_time_eq(disk.as_bytes(), in_memory_hash.as_bytes()) => {
+            BuildHashMismatchDiagnosis {
+                stale_side: STALE_SIDE_MCP_CLIENT,
+                action: ACTION_RELOAD_MCP_SERVER,
+                hint: "The `cortex` binary on disk was rebuilt while this long-lived `cortex mcp-stdio` process is still running the older in-memory image. Reload or respawn the `cortex-os` MCP server so the host starts the rebuilt binary.",
+            }
+        }
+        _ => BuildHashMismatchDiagnosis {
+            stale_side: STALE_SIDE_DAEMON,
+            action: ACTION_RESTART_DAEMON,
+            hint: "The running `cortex serve` daemon binary differs from this `cortex` binary. Run `cortex service restart` (or restart `cortex serve`) to align the daemon.",
+        },
+    }
+}
+
+pub(crate) fn format_daemon_connect_error(err: &io::Error) -> String {
+    let raw = err.to_string();
+    if crate::commands::service_lifecycle::classify_hello_mismatch_code(&raw).is_some() {
+        return format!("UDS daemon handshake failed: {raw}");
+    }
+    format!(
+        "UDS daemon connection failed: {raw}. Run 'cortex serve' or 'cortex service install' to start the local daemon."
+    )
+}
+
+pub(crate) fn format_auth_or_protocol_error_with_hash_probe<F>(
+    id: Value,
+    err: &io::Error,
+    permission_denied_fallback: bool,
+    on_disk_hash_probe: F,
+) -> Value
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    let raw = err.to_string();
+    if crate::commands::service_lifecycle::classify_hello_mismatch_code(&raw).as_deref()
+        == Some("BUILD_HASH_MISMATCH")
+    {
+        let on_disk = on_disk_hash_probe();
+        let diag = diagnose_build_hash_mismatch(
+            crate::ipc::compute_binary_build_hash(),
+            on_disk.as_deref().map_err(String::as_str),
+        );
+        return jsonrpc_err(
+            id,
+            JSONRPC_INTERNAL_ERROR,
+            format!(
+                "UDS daemon handshake failed (BUILD_HASH_MISMATCH, stale_side={}): {raw}. {}",
+                diag.stale_side, diag.hint
+            ),
+            Some(json!({
+                "code": "BUILD_HASH_MISMATCH",
+                "stale_side": diag.stale_side,
+                "action": diag.action,
+                "hint": diag.hint,
+            })),
+        );
+    }
+    if permission_denied_fallback {
+        jsonrpc_err(
+            id,
+            JSONRPC_PERMISSION_DENIED,
+            format!("PermissionDenied: daemon auth/protocol failed: {raw}"),
+            Some(json!({ "code": "PermissionDenied" })),
+        )
+    } else {
+        jsonrpc_err(
+            id,
+            JSONRPC_INTERNAL_ERROR,
+            format_daemon_connect_error(err),
+            None,
+        )
+    }
+}
+
+/// Return `true` ONLY when `reply` is a structured `BUILD_HASH_MISMATCH` error diagnosed as
+/// `stale_side == "mcp_client"` (`DF-314-44`).
+pub fn reply_requires_mcp_client_reload(reply: &Value) -> bool {
+    reply.pointer("/error/data/code").and_then(Value::as_str) == Some("BUILD_HASH_MISMATCH")
+        && reply
+            .pointer("/error/data/stale_side")
+            .and_then(Value::as_str)
+            == Some(STALE_SIDE_MCP_CLIENT)
+}
+
+/// Run the stdio JSON-RPC 2.0 bridge loop until EOF on `stdin`, exiting cleanly after flushing a
+/// `BUILD_HASH_MISMATCH` (`stale_side == "mcp_client"`) error frame so auto-respawning MCP hosts
+/// start the rebuilt `cortex mcp-stdio` binary automatically (`DF-314-44`).
 pub async fn run_mcp_stdio_loop<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    cfg: &McpBridgeConfig,
+) -> io::Result<()> {
+    run_mcp_stdio_loop_with_options(reader, writer, cfg, true).await
+}
+
+/// Run the stdio JSON-RPC 2.0 bridge loop with an explicit `exit_on_stale_mcp_client` control so
+/// tests and non-respawning callers stay deterministic (`DF-314-44`).
+pub async fn run_mcp_stdio_loop_with_options<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    cfg: &McpBridgeConfig,
+    exit_on_stale_mcp_client: bool,
+) -> io::Result<()> {
+    run_mcp_stdio_loop_with_hash_probe(
+        reader,
+        writer,
+        cfg,
+        exit_on_stale_mcp_client,
+        crate::ipc::compute_current_exe_build_hash,
+    )
+    .await
+}
+
+async fn run_mcp_stdio_loop_with_hash_probe<R, W, F>(
     mut reader: R,
     mut writer: W,
     cfg: &McpBridgeConfig,
-) -> io::Result<()> {
+    exit_on_stale_mcp_client: bool,
+    mut on_disk_hash_probe: F,
+) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write,
+    F: FnMut() -> Result<String, String>,
+{
     loop {
         match read_jsonrpc_message(&mut reader) {
             Ok(Some((msg, framing))) => {
-                if let Some(reply) = handle_mcp_request(&msg, cfg).await {
+                if let Some(reply) =
+                    dispatch::handle_mcp_request_with_hash_probe(&msg, cfg, &mut on_disk_hash_probe)
+                        .await
+                {
                     write_jsonrpc_message(&mut writer, &reply, framing)?;
+                    if exit_on_stale_mcp_client && reply_requires_mcp_client_reload(&reply) {
+                        return Ok(());
+                    }
                 }
             }
             Ok(None) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 let err_reply = jsonrpc_err(Value::Null, JSONRPC_PARSE_ERROR, e.to_string(), None);
-                let _ = write_jsonrpc_message(&mut writer, &err_reply, StdioFraming::NewlineDelimited);
+                let _ =
+                    write_jsonrpc_message(&mut writer, &err_reply, StdioFraming::NewlineDelimited);
                 return Err(e);
             }
             Err(e) => return Err(e),
@@ -408,5 +680,202 @@ mod tests {
         assert!(!serialized.contains('\n'));
         assert!(serialized.contains("\"active_pack_ids\""));
         assert!(serialized.contains("\"pack_blind_spots\""));
+    }
+
+    #[test]
+    fn df314_44_build_hash_mismatch_stale_client_exits_after_flush_and_stale_daemon_stays_alive() {
+        use crate::ipc::{
+            FramedUdsConn, HelloAck, IpcRequest, IpcResponse, bind_unix_socket_0600,
+            compute_binary_build_hash, ensure_ws_cap_token_at_path,
+        };
+        use std::os::unix::fs::DirBuilderExt;
+        use std::path::Path;
+        use std::sync::{Arc, Mutex};
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base_tmp = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base_tmp.join(format!("cx-mcp44-{}", &nonce[..8]));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&ws)
+            .unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(["init", "-q"])
+                .status()
+                .expect("git init")
+                .success()
+        );
+        let (_, token_path) =
+            cortex_core::ipc_auth::resolve_cortex_git_token_path(&ws).expect("git token path");
+        ensure_ws_cap_token_at_path(&token_path).expect("seed ws_cap.token");
+        let c = cortex_core::build_constitution_from_template(
+            cortex_core::PolicyTemplateKind::Balanced,
+            Some("mcp44"),
+        );
+        c.write_to_workspace_nofollow(&ws).unwrap();
+
+        let sock_path = root.join("d.sock");
+        let cached_before = compute_binary_build_hash();
+        let cached_ptr_before = cached_before.as_ptr();
+        let observed_hello_hashes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("tokio rt");
+        rt.block_on(async {
+            let listener = bind_unix_socket_0600(&sock_path).expect("bind mock uds");
+            let seen_c = Arc::clone(&observed_hello_hashes);
+            let server = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut conn = FramedUdsConn::new(stream);
+                    if let Ok(Some(IpcRequest::Hello(hello))) = conn.recv_frame::<IpcRequest>().await
+                    {
+                        seen_c.lock().unwrap().push(hello.build_hash);
+                        let _ = conn
+                            .send_frame(&IpcResponse::Hello(HelloAck {
+                                ok: false,
+                                effective_egress_mode: "cloud_llm".to_string(),
+                                bound_namespace: String::new(),
+                                error_code: Some("BUILD_HASH_MISMATCH".to_string()),
+                                message: Some("daemon binary digest differs".to_string()),
+                                active_model_id: None,
+                            }))
+                            .await;
+                    }
+                }
+            });
+
+            let cfg = McpBridgeConfig {
+                socket_path: sock_path.clone(),
+                workspace_dir: ws.clone(),
+                env_egress_mode: None,
+                local_endpoint_verified: false,
+                env_origin_trace_id: None,
+                rpc_timeout: Duration::from_secs(2),
+            };
+            let two_frames = concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"recall_context\",\"arguments\":{\"query\":\"SQL payment\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+            );
+
+            // 1. `stale_side == "mcp_client"` (`on_disk != in_memory`) with exit enabled:
+            //    flushes structured error frame and exits cleanly BEFORE reading frame 2 (`ping`).
+            let mut out_client_exit = Vec::new();
+            run_mcp_stdio_loop_with_hash_probe(
+                Cursor::new(two_frames.as_bytes()),
+                &mut out_client_exit,
+                &cfg,
+                true,
+                || {
+                    Ok("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                        .to_string())
+                },
+            )
+            .await
+            .expect("stale mcp_client exits cleanly with Ok(())");
+            let lines_1: Vec<Value> = String::from_utf8(out_client_exit)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(
+                lines_1.len(),
+                1,
+                "loop must exit cleanly right after flushing stale mcp_client error: {lines_1:?}"
+            );
+            assert_eq!(lines_1[0]["error"]["data"]["code"], json!("BUILD_HASH_MISMATCH"));
+            assert_eq!(
+                lines_1[0]["error"]["data"]["stale_side"],
+                json!(STALE_SIDE_MCP_CLIENT)
+            );
+            assert_eq!(
+                lines_1[0]["error"]["data"]["action"],
+                json!(ACTION_RELOAD_MCP_SERVER)
+            );
+            assert!(lines_1[0]["error"]["data"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("rebuilt"));
+
+            // 2. Same `stale_side == "mcp_client"` with `exit_on_stale_mcp_client = false`:
+            //    deterministic opt-out keeps loop alive and processes frame 2 (`ping`).
+            let mut out_client_stay = Vec::new();
+            run_mcp_stdio_loop_with_hash_probe(
+                Cursor::new(two_frames.as_bytes()),
+                &mut out_client_stay,
+                &cfg,
+                false,
+                || {
+                    Ok("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                        .to_string())
+                },
+            )
+            .await
+            .expect("opt-out loop completes at EOF");
+            let lines_2: Vec<Value> = String::from_utf8(out_client_stay)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(lines_2.len(), 2);
+            assert_eq!(lines_2[0]["error"]["data"]["stale_side"], json!(STALE_SIDE_MCP_CLIENT));
+            assert_eq!(lines_2[1]["id"], json!(2));
+            assert!(lines_2[1].get("result").is_some());
+
+            // 3. `stale_side == "daemon"` (`on_disk == in_memory`) with `exit_on_stale_mcp_client = true`:
+            //    emits structured `restart_daemon` error AND stays alive for frame 2 (`ping`)!
+            let mut out_daemon_stay = Vec::new();
+            run_mcp_stdio_loop_with_hash_probe(
+                Cursor::new(two_frames.as_bytes()),
+                &mut out_daemon_stay,
+                &cfg,
+                true,
+                || Ok(cached_before.to_string()),
+            )
+            .await
+            .expect("stale daemon loop stays alive until EOF");
+            let lines_3: Vec<Value> = String::from_utf8(out_daemon_stay)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(
+                lines_3.len(),
+                2,
+                "loop MUST NOT exit when daemon is the stale side: {lines_3:?}"
+            );
+            assert_eq!(lines_3[0]["error"]["data"]["code"], json!("BUILD_HASH_MISMATCH"));
+            assert_eq!(lines_3[0]["error"]["data"]["stale_side"], json!(STALE_SIDE_DAEMON));
+            assert_eq!(lines_3[0]["error"]["data"]["action"], json!(ACTION_RESTART_DAEMON));
+            assert!(lines_3[0]["error"]["data"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("cortex service restart"));
+            assert_eq!(lines_3[1]["id"], json!(2));
+            assert!(lines_3[1].get("result").is_some());
+
+            server.await.expect("mock server task");
+        });
+
+        // Security invariant: EVERY `HELLO` frame sent on the wire used the immutable
+        // `BINARY_BUILD_HASH` (never spoofed with `on_disk`), and `OnceLock` was never mutated!
+        let seen = observed_hello_hashes.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|h| h == cached_before));
+        let cached_after = compute_binary_build_hash();
+        assert_eq!(cached_after, cached_before);
+        assert_eq!(cached_after.as_ptr(), cached_ptr_before);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

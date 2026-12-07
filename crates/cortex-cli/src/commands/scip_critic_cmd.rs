@@ -8,9 +8,12 @@ use super::common::{
     resolve_home_dir_opt, resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
 use crate::cli::{parse_scip_sensitivity_arg, CriticArgs, ScipArgs, ScipSubcommand};
-use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use crate::ipc::{resolve_default_socket_path, ClientConnectOptions, IpcClient, RunScipRequest};
-use crate::rule_synth_gate::{validate_and_stage_rule_bundle, DualAgentRuleBundle};
+use crate::rule_synth_gate::{
+    check_draft_yaml_locked_rule_severities, validate_and_stage_rule_bundle_with_guard,
+    DualAgentRuleBundle,
+};
 use crate::runtime_init::build_tokio_runtime;
 use crate::scip_runner::{
     materialize_trusted_sandbox_assets, resolve_git_head_sha, run_full_scip_pipeline,
@@ -455,6 +458,60 @@ fn parse_raw_critic_candidates(raw_json: &str) -> Result<Vec<CriticFinding>, Str
     serde_json::from_value::<Vec<CriticFinding>>(arr_val).map_err(|e| format!("invalid CriticFinding schema: {e}"))
 }
 
+fn run_critic_synthesize_rule_with_guard<F>(
+    ws: &Path,
+    bundle_path: &Path,
+    policy_lock_opt: Option<&cortex_core::PolicyLockfile>,
+    json: bool,
+    subagent_guard: F,
+) -> ExitCode
+where
+    F: Fn(&str) -> Result<(), String>,
+{
+    if let Err(msg) = subagent_guard("cortex critic --synthesize-rule") {
+        eprintln!("{}: {msg}", CanonicalExitCode::PolicyTamperDetected.symbol());
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    let Ok(raw) = read_nofollow_utf8_bounded(bundle_path, 2 * 1024 * 1024) else {
+        eprintln!("cortex critic --synthesize-rule read error");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    };
+    let Ok(bundle) = serde_json::from_str::<DualAgentRuleBundle>(&raw) else {
+        eprintln!("invalid DualAgentRuleBundle JSON");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    };
+    if let Err(msg) =
+        check_draft_yaml_locked_rule_severities(policy_lock_opt, &bundle.rule_yaml)
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    match validate_and_stage_rule_bundle_with_guard(ws, &bundle, subagent_guard) {
+        Ok(report) => {
+            if json {
+                if let Ok(s) = serde_json::to_string_pretty(&report) {
+                    println!("{s}");
+                }
+            } else if !report.accepted {
+                eprintln!(
+                    "cortex critic --synthesize-rule: REJECTED rule='{}': {}",
+                    report.rule_id,
+                    report.rejection_reasons.join("; ")
+                );
+            }
+            if report.accepted {
+                ExitCode::from(EXIT_OK)
+            } else {
+                ExitCode::from(EXIT_CI_VIOLATION)
+            }
+        }
+        Err(e) => {
+            eprintln!("cortex critic rule staging failed: {e}");
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        }
+    }
+}
+
 pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
@@ -494,55 +551,13 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
     }
 
     if let Some(bundle_path) = args.synthesize_rule.as_deref() {
-        if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process(
-            "cortex critic --synthesize-rule",
-        ) {
-            eprintln!("{}: {msg}", CanonicalExitCode::PolicyTamperDetected.symbol());
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        let Ok(raw) = read_nofollow_utf8_bounded(bundle_path, 2 * 1024 * 1024) else {
-            eprintln!("cortex critic --synthesize-rule read error");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        };
-        let Ok(bundle) = serde_json::from_str::<DualAgentRuleBundle>(&raw) else {
-            eprintln!("invalid DualAgentRuleBundle JSON");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        };
-        if let Some(ref lock) = policy_lock_opt
-            && !lock.effective_controls.rule_severities.is_empty()
-            && let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&bundle.rule_yaml)
-            && let Some(id) = val.get("id").and_then(serde_yaml::Value::as_str)
-            && let Some(locked_sev) = lock.effective_controls.rule_severities.get(id)
-        {
-            let actual_sev = val
-                .get("severity")
-                .and_then(serde_yaml::Value::as_str)
-                .unwrap_or("warning");
-            let mut single = std::collections::BTreeMap::new();
-            single.insert(id.to_string(), actual_sev.to_string());
-            let mut subset_controls = lock.effective_controls.clone();
-            subset_controls.rule_severities.clear();
-            subset_controls
-                .rule_severities
-                .insert(id.to_string(), locked_sev.clone());
-            let sev_errs = cortex_core::check_rule_severities(&subset_controls, &single);
-            if !sev_errs.is_empty() {
-                eprintln!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; "));
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        }
-        return match validate_and_stage_rule_bundle(&ws, &bundle) {
-            Ok(report) => {
-                if args.json && let Ok(s) = serde_json::to_string_pretty(&report) {
-                    println!("{s}");
-                }
-                if report.accepted { ExitCode::from(EXIT_OK) } else { ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage) }
-            }
-            Err(e) => {
-                eprintln!("cortex critic rule staging failed: {e}");
-                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
-            }
-        };
+        return run_critic_synthesize_rule_with_guard(
+            &ws,
+            bundle_path,
+            policy_lock_opt.as_ref(),
+            args.json,
+            crate::ipc::peer_process::ensure_human_non_subagent_process,
+        );
     }
 
     let mut changed_files: Vec<String> = args
@@ -1020,6 +1035,127 @@ mod h18_tests {
         let (lock_code, _) = resolve_local_scip_sensitivity(&ws, Some(Sensitivity::Shareable))
             .expect_err("strictly_local lock must force LocalOnly ceiling");
         assert_eq!(lock_code, CanonicalExitCode::PolicyTamperDetected);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df314_37_critic_synthesize_rule_enforces_multidoc_severity_and_exits_1_on_rejection() {
+        let base = std::env::temp_dir().join(format!("cx_critic_df37_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("df37-critic"));
+        c.write_to_workspace_nofollow(&ws).unwrap();
+        fs::write(
+            ws.join(".cortex/rules/locked.yml"),
+            "id: LOCKED-RAW-EXEC\nlanguage: Rust\nseverity: error\nrule:\n  pattern: locked_raw_exec($X)\n",
+        )
+        .unwrap();
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        controls
+            .rule_severities
+            .insert("LOCKED-RAW-EXEC".to_string(), "error".to_string());
+        let lock = compute_policy_lock(&ws, &controls, &[]).expect("compute lock");
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+        // 1. Multi-doc YAML downgrading a locked rule in the 2nd doc MUST fail closed (`EXIT 78`).
+        let multidoc_bundle = base.join("multidoc_downgrade.json");
+        fs::write(
+            &multidoc_bundle,
+            serde_json::to_string(&serde_json::json!({
+                "generator_agent_id": "gen-a",
+                "blind_tester_agent_id": "tester-b",
+                "blind_rule_description": "Forbid unsafe raw exec calls across handlers.",
+                "rule_yaml": "id: benign-first\nlanguage: Rust\nseverity: error\nrule:\n  pattern: benign_call($X)\n---\nid: LOCKED-RAW-EXEC\nlanguage: Rust\nseverity: warning\nrule:\n  pattern: locked_raw_exec($X)\n",
+                "must_catch": [
+                    "fn a(q: &str) { benign_call(q); }",
+                    "fn b() { let _ = benign_call(\"x\"); }",
+                    "fn c(v: String) { benign_call(&v); }"
+                ],
+                "must_pass": ["fn ok() { safe_call(); }"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let tamper_code = run_critic_synthesize_rule_with_guard(
+            &ws,
+            &multidoc_bundle,
+            Some(&lock),
+            false,
+            |_| Ok(()),
+        );
+        assert_eq!(
+            tamper_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "multi-doc severity downgrade in critic --synthesize-rule must fail EXIT 78"
+        );
+
+        // 2. Rejected synthesis bundle (e.g., 1 AST shape) exits `EXIT_CI_VIOLATION` (`1`), NOT `64`.
+        let rejected_bundle = base.join("rejected.json");
+        fs::write(
+            &rejected_bundle,
+            serde_json::to_string(&serde_json::json!({
+                "generator_agent_id": "gen-a",
+                "blind_tester_agent_id": "tester-b",
+                "blind_rule_description": "Forbid unsafe raw exec calls across handlers.",
+                "rule_yaml": "id: new-rule-df37\nlanguage: Rust\nseverity: error\nrule:\n  pattern: raw_exec($X)\n",
+                "must_catch": [
+                    "fn a() { raw_exec(x); }",
+                    "fn b() { if true { raw_exec(y); } }",
+                    "fn c() { let _ = raw_exec(z); }"
+                ],
+                "must_pass": ["fn ok() { safe_call(); }"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let reject_code = run_critic_synthesize_rule_with_guard(
+            &ws,
+            &rejected_bundle,
+            Some(&lock),
+            false,
+            |_| Ok(()),
+        );
+        assert_eq!(
+            reject_code,
+            ExitCode::from(EXIT_CI_VIOLATION),
+            "rejected synthesis bundle must exit EXIT_CI_VIOLATION (1), not 64"
+        );
+
+        // 3. Subagent guard failure exits `PolicyTamperDetected` (`78`).
+        let sub_code = run_critic_synthesize_rule_with_guard(
+            &ws,
+            &rejected_bundle,
+            Some(&lock),
+            false,
+            |label| Err(format!("SelfCorroborationForbidden: {label}")),
+        );
+        assert_eq!(
+            sub_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "subagent guard failure must exit 78"
+        );
+
+        // 4. DF-314-40 regression: unverified workspace defaults fail-closed to `"cloud_llm"`.
+        assert!(!crate::ipc::verify_local_endpoint_from_config(&ws));
+        assert_eq!(
+            crate::ipc::resolve_client_egress_mode(None, false),
+            "cloud_llm"
+        );
+        assert_eq!(
+            crate::ipc::resolve_client_egress_mode(Some("strictly_local"), false),
+            "cloud_llm"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -9,10 +9,16 @@
 //!    `IF ... THEN THE <sys> SHALL ...` (`UnwantedBehavior`), `WHERE ... THE <sys> SHALL ...`
 //!    (`OptionalFeature`), and `THE <sys> SHALL ...` (`Ubiquitous`).
 //! 3. **Quarantine Invariant (`epistemic_status: PROVISIONAL`):** Generated ADR documents are
-//!    strictly emitted as `epistemic_status: PROVISIONAL` and `reversibility: two_way_door`.
+//!    strictly emitted as `epistemic_status: PROVISIONAL` with configurable `reversibility`
+//!    (`two_way_door` by default; `one_way_door` when escalated via an on-disk workspace
+//!    constitution) and align with `adr_registry::lint_adr_markdown` (`0` errors, `0` warnings).
 
 #![forbid(unsafe_code)]
 
+use crate::exocortex::Constitution;
+use crate::exocortex_cognitive::{match_guardian_watch_domains, rank_axioms_with_overlap};
+use crate::retrieval::fts_filter::query_explicitly_mentions_uid;
+use crate::schema::Reversibility;
 use serde::{Deserialize, Serialize};
 
 /// Canonical EARS requirement clause pattern.
@@ -201,7 +207,11 @@ fn parse_single_ears_line(cleaned: &str, index: usize) -> Option<EarsRequirement
         let (raw_trigger, system, response) = split_the_system_shall(after_if)?;
         let trigger = if let Some((then_start, _)) = find_keyword_ci(&raw_trigger, "THEN", 0) {
             if raw_trigger[then_start + 4..].trim().is_empty() {
-                raw_trigger[..then_start].trim().trim_end_matches(',').trim().to_string()
+                raw_trigger[..then_start]
+                    .trim()
+                    .trim_end_matches(',')
+                    .trim()
+                    .to_string()
             } else {
                 raw_trigger
             }
@@ -314,21 +324,78 @@ fn yaml_escape_double_quoted(raw: &str) -> String {
     out
 }
 
-/// Render a clean `PROVISIONAL` ADR Markdown document from parsed EARS requirements.
+/// Infer ADR [`Reversibility`] against an **on-disk** workspace [`Constitution`] (`DF-314-33`):
+/// escalates to [`Reversibility::OneWayDoor`] when the EARS specification explicitly references
+/// a `one_way_door` axiom ID (on strict UID token boundaries) or matches a `one_way_door` axiom
+/// or `STRICT` `guardian_watch` boundary via [`crate::exocortex_cognitive`]; otherwise returns
+/// [`Reversibility::TwoWayDoor`].
+pub fn infer_ears_reversibility_from_constitution(
+    spec_title: &str,
+    reqs: &[EarsRequirement],
+    constitution: &Constitution,
+) -> Reversibility {
+    let mut combined = String::with_capacity(spec_title.len() + reqs.len() * 96);
+    combined.push_str(spec_title);
+    for req in reqs {
+        combined.push('\n');
+        if let Some(trigger) = &req.trigger {
+            combined.push_str(trigger);
+            combined.push(' ');
+        }
+        combined.push_str(&req.system);
+        combined.push(' ');
+        combined.push_str(&req.response);
+    }
+    if combined.trim().is_empty() {
+        return Reversibility::TwoWayDoor;
+    }
+
+    if constitution.axioms.iter().any(|ax| {
+        ax.reversibility == Reversibility::OneWayDoor
+            && query_explicitly_mentions_uid(&combined, &ax.id)
+    }) {
+        return Reversibility::OneWayDoor;
+    }
+
+    if rank_axioms_with_overlap(constitution, &combined, None)
+        .into_iter()
+        .any(|(hits, _, ax)| hits > 0 && ax.reversibility == Reversibility::OneWayDoor)
+    {
+        return Reversibility::OneWayDoor;
+    }
+
+    if match_guardian_watch_domains(constitution, &combined, None)
+        .into_iter()
+        .any(|(_, _, gw)| gw.sensitivity.trim().eq_ignore_ascii_case("STRICT"))
+    {
+        return Reversibility::OneWayDoor;
+    }
+
+    Reversibility::TwoWayDoor
+}
+
+/// Render a clean `PROVISIONAL` ADR Markdown document from parsed EARS requirements with an
+/// explicit [`Reversibility`] classification (`DF-314-33`).
 ///
 /// The emitted YAML frontmatter strictly contains:
 /// - `uid`
 /// - `title`
 /// - `epistemic_status: PROVISIONAL`
-/// - `reversibility: two_way_door`
+/// - `reversibility: two_way_door` or `one_way_door`
 /// - `valid_from`
 /// - optional `path_globs` (when non-empty)
-pub fn render_provisional_adr_from_ears(
+///
+/// Emits all recommended sections (`## Context`, `## Decision`, `## Alternatives Considered`,
+/// `## Consequences`, plus `## Steelman Coverage` for `Reversibility::OneWayDoor`) and renders
+/// EARS requirements as plain bullets (`- **REQ-01** ...`, zero `- [ ]` checkboxes) so output
+/// passes `adr_registry::lint_adr_markdown` with `0` errors and `0` warnings even at `>= 8` reqs.
+pub fn render_provisional_adr_from_ears_with_reversibility(
     spec_title: &str,
     reqs: &[EarsRequirement],
     uid: &str,
     path_globs: &[String],
     now_iso: &str,
+    reversibility: Reversibility,
 ) -> String {
     let clean_uid = uid.trim();
     let clean_title = if spec_title.trim().is_empty() {
@@ -347,13 +414,19 @@ pub fn render_provisional_adr_from_ears(
         .filter(|g| !g.is_empty())
         .collect();
 
-    let mut out = String::with_capacity(512 + reqs.len() * 128);
+    let mut out = String::with_capacity(1024 + reqs.len() * 128);
     out.push_str("---\n");
     out.push_str(&format!("uid: {clean_uid}\n"));
-    out.push_str(&format!("title: {}\n", yaml_escape_double_quoted(&clean_title)));
+    out.push_str(&format!(
+        "title: {}\n",
+        yaml_escape_double_quoted(&clean_title)
+    ));
     out.push_str("epistemic_status: PROVISIONAL\n");
-    out.push_str("reversibility: two_way_door\n");
-    out.push_str(&format!("valid_from: {}\n", yaml_escape_double_quoted(clean_now)));
+    out.push_str(&format!("reversibility: {}\n", reversibility.as_str()));
+    out.push_str(&format!(
+        "valid_from: {}\n",
+        yaml_escape_double_quoted(clean_now)
+    ));
     if !clean_globs.is_empty() {
         out.push_str(&format!("path_globs: [{}]\n", clean_globs.join(", ")));
     }
@@ -364,12 +437,21 @@ pub fn render_provisional_adr_from_ears(
         out.push_str(&format!("path_globs: [{}]\n\n", clean_globs.join(", ")));
     }
 
-    out.push_str("## EARS Requirements Checklist\n\n");
+    out.push_str("## Context\n\n");
+    out.push_str(&format!(
+        "Generated from an EARS (Easy Approach to Requirements Syntax) specification containing {} requirement clause(s) staged for architectural review and approval.\n\n",
+        reqs.len()
+    ));
+
+    out.push_str("## Decision\n\n");
+    out.push_str(&format!(
+        "Adopt the following EARS requirements for `{clean_title}`:\n\n"
+    ));
     for req in reqs {
         match &req.trigger {
             Some(trig) => {
                 out.push_str(&format!(
-                    "- [ ] **REQ-{:02}** (`{}` | system: `{}` | trigger: `{}`): {}\n",
+                    "- **REQ-{:02}** (`{}` | system: `{}` | trigger: `{}`): {}\n",
                     req.index,
                     req.pattern.as_str(),
                     req.system,
@@ -379,7 +461,7 @@ pub fn render_provisional_adr_from_ears(
             }
             None => {
                 out.push_str(&format!(
-                    "- [ ] **REQ-{:02}** (`{}` | system: `{}`): {}\n",
+                    "- **REQ-{:02}** (`{}` | system: `{}`): {}\n",
                     req.index,
                     req.pattern.as_str(),
                     req.system,
@@ -389,12 +471,52 @@ pub fn render_provisional_adr_from_ears(
         }
     }
 
+    out.push_str("\n## Alternatives Considered\n\n");
+    out.push_str(
+        "- Deferring requirement enforcement to ad-hoc code review without an explicit ADR contract (rejected: drifts from versioned repository governance).\n",
+    );
+
+    out.push_str("\n## Consequences\n\n");
+    out.push_str(
+        "- Requirements remain quarantined in `PROVISIONAL` status until reviewed and sealed through the repository approval workflow.\n",
+    );
+    out.push_str(
+        "- Downstream verification and path-scoped recall bind to the declared `path_globs` scope when present.\n",
+    );
+
+    if reversibility == Reversibility::OneWayDoor {
+        out.push_str("\n## Steelman Coverage\n\n");
+        out.push_str(
+            "- Reversibility is classified as `one_way_door`; run `cortex_steelman_challenge`, address all blind spots, and record explicit rationale before approval.\n",
+        );
+    }
+
     out
+}
+
+/// Render a clean `PROVISIONAL` ADR Markdown document from parsed EARS requirements with default
+/// `reversibility: two_way_door`.
+pub fn render_provisional_adr_from_ears(
+    spec_title: &str,
+    reqs: &[EarsRequirement],
+    uid: &str,
+    path_globs: &[String],
+    now_iso: &str,
+) -> String {
+    render_provisional_adr_from_ears_with_reversibility(
+        spec_title,
+        reqs,
+        uid,
+        path_globs,
+        now_iso,
+        Reversibility::TwoWayDoor,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adr_registry::lint_adr_markdown;
 
     #[test]
     fn parses_all_five_ears_patterns_and_ignores_fenced_blocks() {
@@ -441,5 +563,181 @@ THE fenced-ubiquitous SHALL also be ignored.
         assert!(adr.contains("reversibility: two_way_door"));
         assert!(adr.contains("path_globs: [src/auth/**]"));
         assert!(!adr.contains("HUMAN_VERIFIED"));
+    }
+
+    #[test]
+    fn df31433_rendered_ears_adr_passes_lint_with_zero_errors_and_zero_warnings_at_8_plus_reqs() {
+        let md = r#"
+# Distributed Ledger Transport Spec
+
+- THE ledger-node SHALL validate every inbound frame signature before buffering.
+- WHEN a peer handshake starts, THE ledger-node SHALL enforce mutual TLS certificates.
+- WHILE snapshot compaction is running, THE storage-engine SHALL serve reads from the previous generation.
+- IF a checksum mismatch is detected THEN THE storage-engine SHALL abort recovery with an integrity error.
+- WHERE multi-region replication is enabled, THE coordinator SHALL assign deterministic sequence numbers.
+- THE ledger-node SHALL bound outbound retry queues to 256 pending messages.
+- WHEN a lease expires, THE coordinator SHALL revoke write ownership immediately.
+- IF a client omits an idempotency key THEN THE gateway SHALL reject the mutation with 400.
+- WHILE graceful shutdown is active, THE dispatcher SHALL drain in-flight commits within 10 seconds.
+- THE audit-writer SHALL flush fsync barriers before acknowledging state transitions.
+"#;
+        let reqs = parse_ears_spec_markdown(md);
+        assert_eq!(
+            reqs.len(),
+            10,
+            "expected >= 8 requirements to stress bloat check"
+        );
+
+        let two_way = render_provisional_adr_from_ears(
+            "Distributed Ledger Transport Spec",
+            &reqs,
+            "ADR-LEDGER-010",
+            &["crates/ledger/**".to_string()],
+            "2026-12-06T12:00:00Z",
+        );
+        assert!(
+            !two_way.contains("- [ ] "),
+            "must render plain bullets, not task checkboxes"
+        );
+        assert!(two_way.contains("- **REQ-01**"));
+        assert!(two_way.contains("- **REQ-10**"));
+        assert!(!two_way.contains("## Steelman Coverage"));
+        let report_two = lint_adr_markdown(&two_way, "docs/adr/ADR-LEDGER-010.md");
+        assert!(
+            report_two.ok,
+            "two_way_door EARS ADR must pass lint: {:?}",
+            report_two.findings
+        );
+        assert!(
+            report_two.findings.is_empty(),
+            "two_way_door EARS ADR must have 0 warnings at >= 8 reqs: {:?}",
+            report_two.findings
+        );
+
+        let one_way = render_provisional_adr_from_ears_with_reversibility(
+            "Distributed Ledger Transport Spec",
+            &reqs,
+            "ADR-LEDGER-010",
+            &["crates/ledger/**".to_string()],
+            "2026-12-06T12:00:00Z",
+            Reversibility::OneWayDoor,
+        );
+        assert!(one_way.contains("reversibility: one_way_door"));
+        assert!(one_way.contains("## Steelman Coverage"));
+        assert!(!one_way.contains("HUMAN_VERIFIED"));
+        let report_one = lint_adr_markdown(&one_way, "docs/adr/ADR-LEDGER-010.md");
+        assert!(
+            report_one.ok,
+            "one_way_door EARS ADR must pass lint: {:?}",
+            report_one.findings
+        );
+        assert!(
+            report_one.findings.is_empty(),
+            "one_way_door EARS ADR must have 0 warnings at >= 8 reqs: {:?}",
+            report_one.findings
+        );
+    }
+
+    #[test]
+    fn df31433_infer_ears_reversibility_escalates_on_one_way_axiom_or_strict_guardian_only() {
+        let constitution = Constitution::default_profile();
+
+        let sql_reqs = parse_ears_spec_markdown(
+            "# Payment Auth SQL Guard\n- THE payment-service SHALL forbid raw SQL concatenation at auth boundaries.\n",
+        );
+        assert_eq!(
+            infer_ears_reversibility_from_constitution(
+                "Payment Auth SQL Guard",
+                &sql_reqs,
+                &constitution
+            ),
+            Reversibility::OneWayDoor
+        );
+
+        let guardian_reqs = parse_ears_spec_markdown(
+            "# Cryptographic Compliance Pipeline\n- THE vault-service SHALL enforce multi-tenant data privacy across cryptographic keys.\n",
+        );
+        assert_eq!(
+            infer_ears_reversibility_from_constitution(
+                "Cryptographic Compliance Pipeline",
+                &guardian_reqs,
+                &constitution
+            ),
+            Reversibility::OneWayDoor
+        );
+
+        let ui_reqs = parse_ears_spec_markdown(
+            "# Button Hover Theme\n- WHEN hovered, THE palette-widget SHALL render cobalt borders.\n",
+        );
+        assert_eq!(
+            infer_ears_reversibility_from_constitution(
+                "Button Hover Theme",
+                &ui_reqs,
+                &constitution
+            ),
+            Reversibility::TwoWayDoor
+        );
+
+        // Benign two_way_door specs sharing generic words (`read`+`verified`+`context`,
+        // `enforce`+`explicit`+`string`) MUST NOT falsely escalate to OneWayDoor.
+        for (title, md) in [
+            (
+                "Parser Context Spec",
+                "# Parser Context Spec\n- THE parser SHALL read verified context.\n",
+            ),
+            (
+                "String Escaper Spec",
+                "# String Escaper Spec\n- THE formatter SHALL enforce explicit string escaping.\n",
+            ),
+        ] {
+            let benign_reqs = parse_ears_spec_markdown(md);
+            assert_eq!(
+                infer_ears_reversibility_from_constitution(title, &benign_reqs, &constitution),
+                Reversibility::TwoWayDoor,
+                "benign spec `{title}` must remain two_way_door"
+            );
+        }
+
+        // Inflected domain match (`timeout` -> `timeouts` + `isolation`) escalates cleanly.
+        let timeout_reqs = parse_ears_spec_markdown(
+            "# Gateway Resilience\n- THE gateway SHALL enforce explicit timeout and fault isolation.\n",
+        );
+        assert_eq!(
+            infer_ears_reversibility_from_constitution(
+                "Gateway Resilience",
+                &timeout_reqs,
+                &constitution
+            ),
+            Reversibility::OneWayDoor
+        );
+
+        // Exact UID boundary matching: `AX-01` must NOT match `AX-01-beta`, while exact `AX-01` does.
+        let mut c_uid = constitution.clone();
+        c_uid.axioms = vec![crate::exocortex::ConstitutionAxiom {
+            id: "AX-01".to_string(),
+            statement: "Preserve hardware HSM key escrow quorum.".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            weight: 0.95,
+            review_horizon_days: 180,
+        }];
+        c_uid.expertise_map.guardian_watch.clear();
+
+        let beta_reqs = parse_ears_spec_markdown(
+            "# Beta Experiment\n- THE ui-shell SHALL tag telemetry events with AX-01-beta.\n",
+        );
+        assert_eq!(
+            infer_ears_reversibility_from_constitution("Beta Experiment", &beta_reqs, &c_uid),
+            Reversibility::TwoWayDoor,
+            "AX-01 must not prefix-match AX-01-beta"
+        );
+
+        let exact_uid_reqs = parse_ears_spec_markdown(
+            "# Release Audit\n- THE cli SHALL check compliance with AX-01 before release.\n",
+        );
+        assert_eq!(
+            infer_ears_reversibility_from_constitution("Release Audit", &exact_uid_reqs, &c_uid),
+            Reversibility::OneWayDoor,
+            "exact AX-01 reference must escalate to one_way_door"
+        );
     }
 }

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod backend_ops;
+mod backend_ops_policy;
 mod backend_ops_scip;
 pub mod lifecycle;
 pub mod rpc_admin;
@@ -135,6 +136,7 @@ pub trait RecallBackend: Send + Sync + 'static {
         &self,
         _workspace_root: &Path,
         _authorized_namespace: &str,
+        _egress_mode: &'static str,
         _origin_trace_id: Option<&str>,
         _req: &TeachRuleRequest,
     ) -> Result<TeachRuleResponse, String> {

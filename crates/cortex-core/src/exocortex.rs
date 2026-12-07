@@ -111,6 +111,17 @@ impl Constitution {
         hasher.finalize().to_hex().to_string()
     }
 
+    /// Effective workspace `review_horizon_days` inherited from configured constitution axioms
+    /// (shortest positive axiom horizon, defaulting to `180` days when none are configured).
+    pub fn effective_review_horizon_days(&self) -> i64 {
+        self.axioms
+            .iter()
+            .map(|a| a.review_horizon_days)
+            .filter(|&d| d > 0)
+            .min()
+            .unwrap_or(180)
+    }
+
     /// Canonical `AX-001..AX-003` statements for `lang` (`"tr"` keeps the bilingual Turkish
     /// rendering; every other value yields the English default, `D8`).
     pub fn default_axiom_statements(lang: &str) -> [&'static str; 3] {
@@ -722,8 +733,8 @@ pub fn calibrate_constitution_from_answers(
 
 pub use crate::exocortex_cognitive::{
     BlindSpotDimension, SocraticExplainRequest, SocraticExplainResponse, SteelmanChallengeResponse,
-    SteelmanRequest, execute_socratic_explain, execute_steelman_challenge,
-    execute_steelman_challenge_for_paths,
+    SteelmanRequest, execute_socratic_explain, execute_socratic_explain_grounded,
+    execute_steelman_challenge, execute_steelman_challenge_for_paths,
 };
 #[cfg(test)]
 use crate::exocortex_cognitive::{
@@ -736,9 +747,11 @@ use crate::exocortex_cognitive::{
 // ============================================================================
 
 pub use crate::exocortex_teach::{
-    RelatedRuleCandidate, TeachRuleError, TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest,
-    TeachRuleResult, execute_approve_teach_rule, execute_approve_teach_rule_with_options,
-    execute_teach_rule, execute_teach_rule_with_options, validate_polarity_hint,
+    DEFAULT_TEACH_REVIEW_HORIZON_DAYS, DETERMINISTIC_TEACH_RELATED_COSINE_FLOOR,
+    NEURAL_TEACH_RELATED_COSINE_FLOOR, RelatedRuleCandidate, TeachRuleContext, TeachRuleError,
+    TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
+    execute_approve_teach_rule, execute_approve_teach_rule_with_options, execute_teach_rule,
+    execute_teach_rule_with_context, execute_teach_rule_with_options, validate_polarity_hint,
 };
 
 #[derive(Debug, Clone)]
@@ -1182,7 +1195,16 @@ mod tests {
         )
         .expect("tr growth");
         assert!(tr_growth.analogy_bridge.contains("ZPD Analoji Köprüsü"));
-        assert!(tr_growth.guiding_questions[0].contains("Durum Makinesi Köprüsü"));
+        assert!(
+            tr_growth.guiding_questions[0].contains("Frontend Architecture Köprüsü"),
+            "Turkish Q1 must derive dynamically from matched mastery heading, got: {}",
+            tr_growth.guiding_questions[0]
+        );
+        assert!(
+            !tr_growth.guiding_questions[0].contains("Durum Makinesi Köprüsü"),
+            "Turkish Q1 must not emit hardcoded Durum Makinesi fossil: {}",
+            tr_growth.guiding_questions[0]
+        );
 
         let tr_mastery = execute_socratic_explain(
             None,

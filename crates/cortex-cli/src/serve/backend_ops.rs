@@ -2,10 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::backend_ops_policy::compute_workspace_policy_fingerprint;
 use super::{
     extract_utterances_from_jsonl_delta, monotonic_iso8601_utc, CachedWorkspacePolicyBundle,
-    CortexCoreBackend, FileStatFingerprint, VerifiedWorkspaceBundle, WorkspacePolicyFingerprint,
-    MAX_POLICY_CACHE_WORKSPACES,
+    CortexCoreBackend, VerifiedWorkspaceBundle, MAX_POLICY_CACHE_WORKSPACES,
 };
 use crate::ipc::{
     IngestTranscriptRequest, IngestTranscriptResponse, RelatedRuleCandidateDto, SocraticRequest,
@@ -13,161 +13,16 @@ use crate::ipc::{
 };
 use cortex_core::{
     check_egress_allowed, check_required_axioms, effective_repo_scip_ceiling,
-    enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain,
+    enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain_grounded,
     execute_steelman_challenge_for_paths, load_packs_from_dir_nofollow,
     merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
-    IngestOrigin, PersonalProfile, Reversibility, Sensitivity,
-    SocraticExplainRequest, SteelmanRequest as CoreSteelmanRequest, TeachRuleError,
-    TeachRuleOptions, TeachRuleRequest as CoreTeachRuleRequest, DEFAULT_STEELMAN_SCIP_DEADLINE,
-    POLICY_LOCK_FILENAME,
+    IngestOrigin, PersonalProfile, Reversibility, Sensitivity, SocraticExplainRequest,
+    SteelmanRequest as CoreSteelmanRequest, TeachRuleContext, TeachRuleError, TeachRuleOptions,
+    TeachRuleRequest as CoreTeachRuleRequest, DEFAULT_STEELMAN_SCIP_DEADLINE,
 };
-use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-
-const MAX_STAT_WALK_ENTRIES: usize = 512;
-
-fn stat_fingerprint_from_meta(meta: &fs::Metadata) -> FileStatFingerprint {
-    FileStatFingerprint {
-        ino: meta.ino(),
-        mtime_secs: meta.mtime(),
-        mtime_nanos: meta.mtime_nsec(),
-        ctime_secs: meta.ctime(),
-        ctime_nanos: meta.ctime_nsec(),
-        len: meta.len(),
-    }
-}
-
-/// Stat a single regular file without following symlinks.
-/// Returns `None` (forcing fail-closed full verification) on symlinks, non-regular files, or I/O errors.
-fn stat_regular_nofollow(path: &Path) -> Option<Option<FileStatFingerprint>> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                None
-            } else {
-                Some(Some(stat_fingerprint_from_meta(&meta)))
-            }
-        }
-    }
-}
-
-struct DirStatSnapshot {
-    dir: Option<FileStatFingerprint>,
-    entries: Vec<(String, FileStatFingerprint)>,
-}
-
-/// Stat a directory and its entries without following symlinks.
-/// Any symlink (directory or entry) returns `None` to trigger immediate fail-closed verification.
-fn stat_dir_entries_nofollow(dir: &Path, recursive: bool) -> Option<DirStatSnapshot> {
-    let dir_meta = match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Some(DirStatSnapshot {
-                dir: None,
-                entries: Vec::new(),
-            });
-        }
-        Err(_) => return None,
-        Ok(m) => m,
-    };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return None;
-    }
-    let dir_fp = stat_fingerprint_from_meta(&dir_meta);
-    let mut entries = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let rd = fs::read_dir(&cur).ok()?;
-        for ent_res in rd {
-            let ent = ent_res.ok()?;
-            let p = ent.path();
-            let meta = fs::symlink_metadata(&p).ok()?;
-            if meta.file_type().is_symlink() {
-                return None;
-            }
-            if meta.is_dir() {
-                if recursive {
-                    stack.push(p);
-                }
-                continue;
-            }
-            if !meta.file_type().is_file() {
-                return None;
-            }
-            let rel = p
-                .strip_prefix(dir)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            entries.push((rel, stat_fingerprint_from_meta(&meta)));
-            if entries.len() > MAX_STAT_WALK_ENTRIES {
-                return None;
-            }
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    Some(DirStatSnapshot {
-        dir: Some(dir_fp),
-        entries,
-    })
-}
-
-fn stat_optional_dir_nofollow(path: &Path) -> Option<Option<FileStatFingerprint>> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-        Ok(m) => {
-            if m.file_type().is_symlink() || !m.is_dir() {
-                None
-            } else {
-                Some(Some(stat_fingerprint_from_meta(&m)))
-            }
-        }
-    }
-}
-
-fn compute_workspace_policy_fingerprint(
-    workspace_root: &Path,
-    cortex_home: &Path,
-) -> Option<WorkspacePolicyFingerprint> {
-    let ws_meta = fs::symlink_metadata(workspace_root).ok()?;
-    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
-        return None;
-    }
-    let workspace_dir = stat_fingerprint_from_meta(&ws_meta);
-    let genesis_dir = stat_optional_dir_nofollow(&workspace_root.join("_genesis"))?;
-    let cortex_dir = stat_optional_dir_nofollow(&workspace_root.join(".cortex"))?;
-    let cortex_home_dir = stat_optional_dir_nofollow(cortex_home)?;
-    let policy_lock = stat_regular_nofollow(&workspace_root.join(POLICY_LOCK_FILENAME))?;
-    let constitution =
-        stat_regular_nofollow(&workspace_root.join("_genesis").join("constitution.yaml"))?;
-    let maintainers =
-        stat_regular_nofollow(&workspace_root.join("_genesis").join("maintainers.toml"))?;
-    let personal_profile = stat_regular_nofollow(&cortex_home.join("profile.yaml"))?;
-    let rules_snap =
-        stat_dir_entries_nofollow(&workspace_root.join(".cortex").join("rules"), true)?;
-    let packs_snap = stat_dir_entries_nofollow(&workspace_root.join(".cortex-pack"), false)?;
-
-    Some(WorkspacePolicyFingerprint {
-        workspace_dir,
-        genesis_dir,
-        cortex_dir,
-        cortex_home_dir,
-        policy_lock,
-        constitution,
-        maintainers,
-        personal_profile,
-        rules_dir: rules_snap.dir,
-        rules_entries: rules_snap.entries,
-        packs_dir: packs_snap.dir,
-        packs_entries: packs_snap.entries,
-    })
-}
 
 /// Offload blocking SQLite/FS work off Tokio multi-thread worker tasks without panicking
 /// when called synchronously or on a `current_thread` runtime (`DF-02a`).
@@ -436,12 +291,25 @@ impl CortexCoreBackend {
 
     pub(crate) fn exec_teach_rule(
         &self,
+        workspace_root_opt: Option<&Path>,
         authorized_namespace: &str,
+        egress_mode: &'static str,
         origin_trace_id: Option<&str>,
         req: &TeachRuleRequest,
     ) -> Result<TeachRuleResponse, String> {
         run_blocking_safe(|| {
             self.sync_external_sqlite_wal()?;
+            let review_horizon_days = if let Some(ws_root) = workspace_root_opt {
+                let bundle = self.load_verified_workspace_bundle_full(
+                    ws_root,
+                    Some(egress_mode),
+                    false,
+                )?;
+                self.sync_verified_bundle_constitution(authorized_namespace, &bundle)?;
+                bundle.effective_constitution.effective_review_horizon_days()
+            } else {
+                self.engine.constitution().effective_review_horizon_days()
+            };
             let rev = req
                 .reversibility
                 .parse::<Reversibility>()
@@ -464,9 +332,13 @@ impl CortexCoreBackend {
                 supersedes_uid: req.supersedes_uid.as_deref(),
                 polarity_hint: req.polarity_hint.as_deref(),
             };
+            let ctx = TeachRuleContext {
+                egress_mode,
+                review_horizon_days: Some(review_horizon_days),
+            };
             let res = self
                 .engine
-                .teach_rule_with_options(&core_req, &opts)
+                .teach_rule_with_context(&core_req, &opts, &ctx)
                 .map_err(|e| match e {
                     TeachRuleError::PermissionDenied(msg) => format!("PermissionDenied: {msg}"),
                     TeachRuleError::InvalidInput(msg) => format!("INVALID_PARAMS: {msg}"),
@@ -474,22 +346,26 @@ impl CortexCoreBackend {
                     TeachRuleError::Io(err) => format!("IoError: {err}"),
                 })?;
             let snap = self.engine.rcu().load_snapshot();
-            let related_candidates = res
-                .related_candidates
-                .into_iter()
-                .map(|c| {
-                    let sens = snap
-                        .find_live_node_in_namespace(authorized_namespace, &c.uid)
-                        .map(|n| n.sensitivity.as_str().to_string())
-                        .unwrap_or_else(|| Sensitivity::LocalOnly.as_str().to_string());
-                    RelatedRuleCandidateDto {
-                        uid: c.uid,
-                        title: c.title,
-                        cosine: c.cosine,
-                        sensitivity: Some(sens),
-                    }
-                })
-                .collect();
+            let tag_candidates =
+                |items: Vec<cortex_core::RelatedRuleCandidate>| -> Vec<RelatedRuleCandidateDto> {
+                    items
+                        .into_iter()
+                        .map(|c| {
+                            let sens = snap
+                                .find_live_node_in_namespace(authorized_namespace, &c.uid)
+                                .map(|n| n.sensitivity.as_str().to_string())
+                                .unwrap_or_else(|| Sensitivity::LocalOnly.as_str().to_string());
+                            RelatedRuleCandidateDto {
+                                uid: c.uid,
+                                title: c.title,
+                                cosine: c.cosine,
+                                sensitivity: Some(sens),
+                            }
+                        })
+                        .collect()
+                };
+            let related_candidates = tag_candidates(res.related_candidates);
+            let overlapping_axioms = tag_candidates(res.overlapping_axioms);
             Ok(TeachRuleResponse {
                 staged_uid: res.node.uid,
                 mutation_id: res.mutation_id,
@@ -500,6 +376,7 @@ impl CortexCoreBackend {
                 supersedes_uid: res.supersedes_uid,
                 polarity_hint: res.polarity_hint,
                 related_candidates,
+                overlapping_axioms,
             })
         })
     }
@@ -541,17 +418,41 @@ impl CortexCoreBackend {
                 namespace: authorized_namespace,
                 egress_mode,
             };
-            let out = execute_socratic_explain(code_pool_opt, &constitution, &core_req)
-                .map_err(|e| format!("socratic_explain failed: {e}"))?;
-            let target_growth_domain = out
-                .active_growth
-                .first()
-                .map(|g| format!("{} (target: {})", g.domain, g.target_level))
-                .unwrap_or_else(|| "Systems & Protocol Design (ARCHITECT)".to_string());
+            let out = execute_socratic_explain_grounded(
+                Some(self.engine.cortex_pool()),
+                code_pool_opt,
+                Some(self.engine.rcu()),
+                Some(self.engine.embedder().as_ref()),
+                Some(self.engine.cache()),
+                &constitution,
+                &core_req,
+            )
+            .map_err(|e| format!("socratic_explain failed: {e}"))?;
+            let target_growth_domain = if out.is_active_growth_topic {
+                out.active_growth
+                    .first()
+                    .map(|g| format!("{} (target: {})", g.domain, g.target_level))
+                    .unwrap_or_else(|| "Systems & Protocol Design (ARCHITECT)".to_string())
+            } else {
+                String::new()
+            };
             let code_anchors = out
                 .code_symbols
                 .iter()
                 .map(cortex_core::format_socratic_code_anchor)
+                .collect();
+            let related_axioms = out
+                .related_axioms
+                .iter()
+                .map(|a| format!("[{}] {} (weight={:.2})", a.id, a.statement, a.weight))
+                .collect();
+            let related_decisions = out
+                .related_decisions
+                .iter()
+                .map(|d| {
+                    let snippet = cortex_core::distill_stage2_body_bytes(&d.body, 160, concept);
+                    format!("[{}] {}: {snippet}", d.uid, d.title)
+                })
                 .collect();
             Ok(SocraticResponse {
                 concept: out.concept,
@@ -564,6 +465,9 @@ impl CortexCoreBackend {
                 guiding_questions: out.guiding_questions,
                 code_anchors,
                 synthesis_prompt: out.analogy_bridge,
+                is_active_growth_topic: out.is_active_growth_topic,
+                related_axioms,
+                related_decisions,
             })
         })
     }
@@ -774,6 +678,7 @@ mod l7_tests {
     use super::*;
     use crate::ipc::RunScipRequest;
     use cortex_core::CortexEngine;
+    use std::fs;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -1394,10 +1299,13 @@ mod l7_tests {
         }
 
         // 1. Valid supersedes_uid + polarity_hint succeeds, syncs WAL, caps related_candidates at 3,
-        //    tags candidate sensitivity accurately, and writes ZERO outbox_queue rows.
+        //    tags candidate sensitivity accurately, surfaces overlapping CONSTITUTIONAL axioms separately,
+        //    and writes ZERO outbox_queue rows.
         let resp = backend
             .exec_teach_rule(
+                None,
                 ns,
+                "strictly_local",
                 None,
                 &TeachRuleRequest {
                     title: "Use bound SQL queries everywhere".to_string(),
@@ -1422,8 +1330,13 @@ mod l7_tests {
             resp.related_candidates
                 .iter()
                 .all(|c| c.uid != "AX-CONST-1" && c.uid != "RULE-FOREIGN-1"),
-            "CONSTITUTIONAL and foreign-namespace nodes must be excluded: {:?}",
+            "CONSTITUTIONAL and foreign-namespace nodes must be excluded from related_candidates: {:?}",
             resp.related_candidates
+        );
+        assert!(
+            resp.overlapping_axioms.iter().any(|a| a.uid == "AX-CONST-1"),
+            "CONSTITUTIONAL overlap must surface in overlapping_axioms: {:?}",
+            resp.overlapping_axioms
         );
         for cand in &resp.related_candidates {
             if cand.uid == "RULE-SQL-2" {
@@ -1434,6 +1347,37 @@ mod l7_tests {
                 assert_eq!(cand.sensitivity.as_deref(), Some("shareable"));
             }
         }
+
+        // 1b. Under cloud_llm egress, local_only `RULE-SQL-2` is pre-filtered out of returned
+        //     related_candidates (zero UID/cosine oracle) while preserved in pending_hitl_mutations.
+        let cloud_resp = backend
+            .exec_teach_rule(
+                None,
+                ns,
+                "cloud_llm",
+                None,
+                &TeachRuleRequest {
+                    title: "Use bound SQL queries everywhere in billing".to_string(),
+                    body: "Always bind SQL parameters in billing and service queries.".to_string(),
+                    reversibility: "one_way_door".to_string(),
+                    namespace: None,
+                    supersedes_uid: None,
+                    polarity_hint: Some("affirmative".to_string()),
+                },
+            )
+            .expect("cloud_llm exec_teach_rule");
+        assert!(
+            cloud_resp
+                .related_candidates
+                .iter()
+                .all(|c| c.uid != "RULE-SQL-2" && c.sensitivity.as_deref() != Some("local_only")),
+            "cloud_llm must pre-filter local_only rules: {:?}",
+            cloud_resp.related_candidates
+        );
+        assert!(
+            !cloud_resp.related_candidates.is_empty(),
+            "public/shareable SQL rules must still appear under cloud_llm"
+        );
 
         // Verify pending_hitl_mutations SSOT has supersedes_uid + related_candidates_json and outbox_queue has 0 rows.
         {
@@ -1452,7 +1396,9 @@ mod l7_tests {
         // 2. Invalid polarity_hint maps cleanly to INVALID_PARAMS.
         let bad_pol = backend
             .exec_teach_rule(
+                None,
                 ns,
+                "cloud_llm",
                 None,
                 &TeachRuleRequest {
                     title: "Bad polarity".into(),
@@ -1470,7 +1416,9 @@ mod l7_tests {
         for bad_uid in ["RULE-DOES-NOT-EXIST", "RULE-FOREIGN-1"] {
             let err = backend
                 .exec_teach_rule(
+                    None,
                     ns,
+                    "cloud_llm",
                     None,
                     &TeachRuleRequest {
                         title: "Bad supersede".into(),
@@ -1488,7 +1436,9 @@ mod l7_tests {
         // 4. CONSTITUTIONAL supersedes_uid maps cleanly to PermissionDenied.
         let const_err = backend
             .exec_teach_rule(
+                None,
                 ns,
+                "cloud_llm",
                 None,
                 &TeachRuleRequest {
                     title: "Try supersede axiom".into(),
@@ -1505,7 +1455,9 @@ mod l7_tests {
         // 5. Subagent origin_trace_id is strictly rejected with PermissionDenied.
         let sub_err = backend
             .exec_teach_rule(
+                None,
                 ns,
+                "cloud_llm",
                 Some("subagent-trace-adr0009"),
                 &TeachRuleRequest {
                     title: "Subagent rule".into(),
@@ -1518,6 +1470,91 @@ mod l7_tests {
             )
             .expect_err("subagent must be rejected");
         assert!(sub_err.starts_with("PermissionDenied:"), "{sub_err}");
+    }
+
+    #[test]
+    fn df314_25_exec_socratic_returns_grounded_decisions_axioms_and_accurate_zpd_flags() {
+        use cortex_core::db::ApprovalAttestation;
+        use cortex_core::{EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
+
+        let dir = std::env::temp_dir().join(format!("cx-socratic-df314-25-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let ch = dir.join("ch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let eng = Arc::new(CortexEngine::open_in_memory().expect("open in-memory engine"));
+        let ns = "ws:df314-25-ipc";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "df314-25-ipc".to_string(),
+        };
+        eng.insert_node_attested(
+            &NewNode {
+                uid: "ADR-IPC-SQL".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Decision,
+                title: "Parameterized Payment SQL Settlement".to_string(),
+                body: "Enforce idempotency keys and bound SQL queries on payment settlement.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-12-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed ADR");
+
+        let backend = CortexCoreBackend::new(eng).with_cortex_home(&ch);
+
+        // 1. Growth/unfamiliar topic grounded on workspace ADR + AX-001.
+        let growth = backend
+            .exec_socratic(
+                &ws,
+                ns,
+                "cloud_llm",
+                &SocraticRequest {
+                    concept: "Parameterized payment SQL settlement idempotency keys".to_string(),
+                    scip_symbol_opt: None,
+                    namespace: None,
+                },
+            )
+            .expect("grounded socratic");
+        assert!(growth.is_active_growth_topic);
+        assert!(
+            growth.related_axioms.iter().any(|a| a.contains("[AX-001]")),
+            "expected AX-001 in related_axioms: {:?}",
+            growth.related_axioms
+        );
+        assert!(
+            growth.related_decisions.iter().any(|d| d.contains("[ADR-IPC-SQL]")),
+            "expected ADR-IPC-SQL in related_decisions: {:?}",
+            growth.related_decisions
+        );
+
+        // 2. Strong mastery topic returns `is_active_growth_topic == false` and avoids misleading active_growth[0].
+        let mastery = backend
+            .exec_socratic(
+                &ws,
+                ns,
+                "cloud_llm",
+                &SocraticRequest {
+                    concept: "Frontend Architecture TypeScript Systems".to_string(),
+                    scip_symbol_opt: None,
+                    namespace: None,
+                },
+            )
+            .expect("mastery socratic");
+        assert!(!mastery.is_active_growth_topic);
+        assert!(mastery.target_growth_domain.is_empty());
+        assert!(mastery.guiding_questions.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

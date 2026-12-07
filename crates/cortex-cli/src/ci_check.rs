@@ -61,8 +61,9 @@ use git_batch::{
     resolve_git_endpoints,
 };
 use policy_lock::{
-    ResolveDiffPolicyLockInput, load_diff_policy_locks, load_unborn_policy_lock,
-    verify_and_resolve_effective_policy_lock, verify_required_axioms_on_workspace,
+    ResolveDiffPolicyLockInput, ResolvedPolicyLocks, load_diff_policy_locks,
+    load_unborn_policy_lock, verify_and_resolve_effective_policy_lock,
+    verify_required_axioms_on_workspace,
 };
 use protected::{
     collect_gitignored_protected_paths_in_worktree_with_policy, read_nofollow_utf8_file,
@@ -134,6 +135,95 @@ fn collect_combined_rule_severities(
         }
     }
     Ok(loaded_sevs)
+}
+
+enum PreloadedDiffRules<'a> {
+    Tier1(&'a [cortex_core::CompiledAstPolicyRule]),
+    Tier2(&'a [cortex_core::ScipPathAssertionRule]),
+}
+
+fn validate_diff_rule_severities(
+    batch: &mut GitBatchBlobReader,
+    opts: &CiCheckOptions,
+    effective_base: &str,
+    is_local_worktree_head_check: bool,
+    locks: &ResolvedPolicyLocks,
+    preloaded: PreloadedDiffRules<'_>,
+) -> Result<(), (u8, String)> {
+    let (ast_rules_opt, scip_rules_opt) = match preloaded {
+        PreloadedDiffRules::Tier1(rules) => (Some(rules), None),
+        PreloadedDiffRules::Tier2(rules) => (None, Some(rules)),
+    };
+
+    if !is_local_worktree_head_check {
+        let Some(lock) = locks.effective_policy_lock.as_ref() else {
+            return Ok(());
+        };
+        if lock.effective_controls.rule_severities.is_empty() {
+            return Ok(());
+        }
+        let loaded_sevs = collect_combined_rule_severities(
+            batch,
+            Some(effective_base),
+            opts.policy_dir.as_deref(),
+            ast_rules_opt,
+            scip_rules_opt,
+        )?;
+        let sev_errs = cortex_core::check_rule_severities(&lock.effective_controls, &loaded_sevs);
+        if !sev_errs.is_empty() {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")),
+            ));
+        }
+        return Ok(());
+    }
+
+    // Local `HEAD..HEAD` worktree check (`pre-commit`): validate each verified lockfile against
+    // its matching rules tree (`HEAD:policy.lock.json` vs `HEAD:.cortex/rules/**`, and verified
+    // worktree `policy.lock.json` vs worktree `.cortex/rules/**`) so newly added rules sealed in
+    // the same commit pass while committed `HEAD` floors and worktree integrity stay fail-closed.
+    if let Some(base_lock) = locks.base_policy_lock.as_ref()
+        && !base_lock.effective_controls.rule_severities.is_empty()
+    {
+        let base_sevs = collect_combined_rule_severities(
+            batch,
+            Some(effective_base),
+            None,
+            ast_rules_opt,
+            scip_rules_opt,
+        )?;
+        let sev_errs =
+            cortex_core::check_rule_severities(&base_lock.effective_controls, &base_sevs);
+        if !sev_errs.is_empty() {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")),
+            ));
+        }
+    }
+
+    if let Some(wt_lock) = locks.active_policy_lock.as_ref()
+        && !wt_lock.effective_controls.rule_severities.is_empty()
+    {
+        let wt_rules_dir = resolve_unborn_policy_dir(&opts.workspace, None)?;
+        let wt_sevs = collect_combined_rule_severities(
+            batch,
+            None,
+            wt_rules_dir.as_deref(),
+            None,
+            None,
+        )?;
+        let sev_errs = cortex_core::check_rule_severities(&wt_lock.effective_controls, &wt_sevs);
+        if !sev_errs.is_empty() {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 pub(crate) fn apply_locked_ast_rule_severities(
@@ -1151,18 +1241,18 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         policy_approved: opts.policy_approved,
         policy_dir: opts.policy_dir.as_deref(),
     };
-    let effective_policy_lock = match verify_and_resolve_effective_policy_lock(
+    let mut resolved_locks = match verify_and_resolve_effective_policy_lock(
         &mut batch_reader,
         &lock_input,
         loaded_locks,
         &mut report.tampered_paths,
     ) {
-        Ok((lock, warnings)) => {
-            report.policy_warnings = warnings;
-            lock
-        }
+        Ok(resolved) => resolved,
         Err((code, sym, msg)) => return report.fail_with(code, sym, msg),
     };
+    report.policy_warnings = std::mem::take(&mut resolved_locks.policy_warnings);
+    let is_local_worktree_head_check =
+        effective_base == head_oid && !head_is_tree && opts.policy_dir.is_none();
 
     if !report.tampered_paths.is_empty() && !opts.policy_approved {
         let joined = report.tampered_paths.join(", ");
@@ -1193,7 +1283,8 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         }
     }
 
-    let lock_forbids_suppressions = effective_policy_lock
+    let lock_forbids_suppressions = resolved_locks
+        .effective_policy_lock
         .as_ref()
         .is_some_and(|lock| !lock.effective_controls.allow_inline_suppressions);
     if !report.added_suppressions.is_empty()
@@ -1242,36 +1333,25 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         report.rules_loaded = ast_rules.len();
 
         // Enforce locked `rule_severities` against BOTH Tier 1 AST and Tier 2 SCIP rules (`ADR-0003`, `M3`).
-        if let Some(ref lock) = effective_policy_lock
-            && !opts.policy_approved
-            && !lock.effective_controls.rule_severities.is_empty()
-        {
-            let loaded_sevs = match collect_combined_rule_severities(
+        if !opts.policy_approved
+            && let Err((code, msg)) = validate_diff_rule_severities(
                 &mut batch_reader,
-                Some(&effective_base),
-                opts.policy_dir.as_deref(),
-                Some(&ast_rules),
-                None,
-            ) {
-                Ok(sevs) => sevs,
-                Err((code, msg)) => {
-                    let sym = CanonicalExitCode::from_u8(code)
-                        .map(CanonicalExitCode::symbol)
-                        .unwrap_or("CI_ERROR");
-                    return report.fail_with(code, sym, msg);
-                }
-            };
-            let sev_errs =
-                cortex_core::check_rule_severities(&lock.effective_controls, &loaded_sevs);
-            if !sev_errs.is_empty() {
-                return report.fail_with(
-                    POLICY_TAMPER_DETECTED,
-                    CanonicalExitCode::PolicyTamperDetected.symbol(),
-                    format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")),
-                );
-            }
+                opts,
+                &effective_base,
+                is_local_worktree_head_check,
+                &resolved_locks,
+                PreloadedDiffRules::Tier1(&ast_rules),
+            )
+        {
+            let sym = CanonicalExitCode::from_u8(code)
+                .map(CanonicalExitCode::symbol)
+                .unwrap_or("CI_ERROR");
+            return report.fail_with(code, sym, msg);
         }
-        apply_locked_ast_rule_severities(&mut ast_rules, effective_policy_lock.as_ref());
+        apply_locked_ast_rule_severities(
+            &mut ast_rules,
+            resolved_locks.effective_policy_lock.as_ref(),
+        );
 
         let (tier1_files, unscannable_violations) = build_tier1_changed_files_strict(
             &mut batch_reader,
@@ -1285,7 +1365,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
             max_fanout_files: opts.max_fanout_files.max(1),
             min_rename_jaccard: MIN_RENAME_JACCARD,
         };
-        if let Some(ref lock) = effective_policy_lock {
+        if let Some(ref lock) = resolved_locks.effective_policy_lock {
             let ec = &lock.effective_controls;
             diff_cfg.min_ast_nodes = diff_cfg.min_ast_nodes.max(ec.min_ast_nodes).max(1);
             diff_cfg.min_normalized_tokens = diff_cfg
@@ -1388,36 +1468,25 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
 
         // Enforce locked `rule_severities` across Tier 1 + Tier 2 rules and apply locked floors
         // to Tier 2 SCIP rules/findings (`ADR-0003`, `M3`).
-        if let Some(ref lock) = effective_policy_lock
-            && !opts.policy_approved
-            && !lock.effective_controls.rule_severities.is_empty()
-        {
-            let loaded_sevs = match collect_combined_rule_severities(
+        if !opts.policy_approved
+            && let Err((code, msg)) = validate_diff_rule_severities(
                 &mut batch_reader,
-                Some(&effective_base),
-                opts.policy_dir.as_deref(),
-                None,
-                Some(&scip_rules),
-            ) {
-                Ok(sevs) => sevs,
-                Err((code, msg)) => {
-                    let sym = CanonicalExitCode::from_u8(code)
-                        .map(CanonicalExitCode::symbol)
-                        .unwrap_or("CI_ERROR");
-                    return report.fail_with(code, sym, msg);
-                }
-            };
-            let sev_errs =
-                cortex_core::check_rule_severities(&lock.effective_controls, &loaded_sevs);
-            if !sev_errs.is_empty() {
-                return report.fail_with(
-                    POLICY_TAMPER_DETECTED,
-                    CanonicalExitCode::PolicyTamperDetected.symbol(),
-                    format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")),
-                );
-            }
+                opts,
+                &effective_base,
+                is_local_worktree_head_check,
+                &resolved_locks,
+                PreloadedDiffRules::Tier2(&scip_rules),
+            )
+        {
+            let sym = CanonicalExitCode::from_u8(code)
+                .map(CanonicalExitCode::symbol)
+                .unwrap_or("CI_ERROR");
+            return report.fail_with(code, sym, msg);
         }
-        apply_locked_scip_rule_severities(&mut scip_rules, effective_policy_lock.as_ref());
+        apply_locked_scip_rule_severities(
+            &mut scip_rules,
+            resolved_locks.effective_policy_lock.as_ref(),
+        );
 
         let has_base_scip = opts.base_scip.is_some();
         let (base_graph_opt, base_sources) =

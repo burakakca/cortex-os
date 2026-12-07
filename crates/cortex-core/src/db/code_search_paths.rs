@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use super::code_search::{
-    CodeContextSymbolHit, SELECT_OUTGOING_RELS_SQL, collect_outgoing_rels, search_code_symbols,
+    CodeContextSymbolHit, SELECT_OUTGOING_RELS_SQL, collect_outgoing_rels,
+    is_synthetic_rust_crate_placeholder, search_code_symbols,
 };
 use crate::retrieval::normalize_retrieval_egress;
 use rusqlite::{Connection, params};
@@ -46,9 +47,9 @@ pub(crate) fn active_path_boost_rank(hit_path: &str, active_paths: &[String]) ->
 }
 
 /// Directly query top-level definitions inside `norm_active` files (strictly enforcing namespace
-/// and `local_only` egress isolation, excluding `Reference`/`crate`/test symbols unless test
-/// symbols are permitted) so `active_paths` surfaces live file definitions even when FTS5
-/// primary-code tokens matched symbols in other files (`DF-Q5b`).
+/// and `local_only` egress isolation, excluding `Reference`/synthetic Rust `crate`/test symbols
+/// unless test symbols are permitted) so `active_paths` surfaces live file definitions even when
+/// FTS5 primary-code tokens matched symbols in other files (`DF-Q5b`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_symbols_for_active_paths(
     conn: &Connection,
@@ -71,7 +72,9 @@ pub(crate) fn query_symbols_for_active_paths(
            AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
            AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
            AND symbol NOT LIKE 'local %'
-           AND lower(display_name) != 'crate'
+           AND symbol NOT LIKE '%/impl#[%]'
+           AND NOT (lower(display_name) = 'crate'
+             AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
            AND (file_path = ?3 OR file_path LIKE ?4)
          ORDER BY
            CASE kind
@@ -109,6 +112,15 @@ pub(crate) fn query_symbols_for_active_paths(
         for (file_path, symbol, kind, display_name, doc_summary) in rows {
             if hits.len() >= max_total {
                 break;
+            }
+            if is_synthetic_rust_crate_placeholder(&symbol, &display_name)
+                || crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
+                    &symbol,
+                    &display_name,
+                    &kind,
+                )
+            {
+                continue;
             }
             if !allow_test_symbols && crate::scip_prune::is_test_scip_symbol(&file_path, &symbol) {
                 continue;
@@ -156,6 +168,9 @@ pub fn lookup_scip_symbol_exact_or_query(
              WHERE namespace = ?1
                AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
                AND kind != 'Reference'
+               AND symbol NOT LIKE '%/impl#[%]'
+               AND NOT (lower(display_name) = 'crate'
+                 AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
                AND (symbol = ?3 OR display_name = ?3)
              LIMIT ?4",
         )?;
@@ -174,6 +189,15 @@ pub fn lookup_scip_symbol_exact_or_query(
         )?;
         for row in rows {
             let (file_path, symbol, kind, display_name, doc_summary) = row?;
+            if is_synthetic_rust_crate_placeholder(&symbol, &display_name)
+                || crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
+                    &symbol,
+                    &display_name,
+                    &kind,
+                )
+            {
+                continue;
+            }
             if !seen.insert((file_path.clone(), symbol.clone())) {
                 continue;
             }

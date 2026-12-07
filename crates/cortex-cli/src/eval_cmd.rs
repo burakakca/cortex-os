@@ -4,28 +4,30 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "eval_cmd_ugate.rs"]
+mod eval_cmd_ugate;
+
+pub use eval_cmd_ugate::run_ugate_corpus_eval_with_embedder;
+
 use crate::commands::common::resolve_cortex_home_dir;
 use crate::eval_ugate_v2::{
     DEFAULT_UGATE_V2_BENCHMARK_FILENAME, UGateV2BenchmarkSummary,
     run_ugate_v2_benchmark_with_embedder,
 };
 use crate::neural_embed::{
-    resolve_workspace_embedder_detailed, EmbedderKind, EmbedderResolveOptions,
-    EmbedderSelectionMode,
+    EmbedderKind, EmbedderResolveOptions, EmbedderSelectionMode,
+    resolve_workspace_embedder_detailed,
 };
 use cortex_core::{
-    calibrate_embedder_similarity, evaluate_pr_benchmark_file_nofollow,
-    extract_canonical_unit_params, prefilter_sentence, route_ugate_v2, unit_params_conflict,
-    ApprovalAttestation, CortexEngine, DecisionHead, DecisionHeadScore, Embedder, EpistemicStatus,
-    IntentClass, NewEdge, NewNode, PrefilterOutcome, RecallRequest, Sensitivity, StageStatus,
-    UGateCandidateMatch, UGateV2Decision,
+    ApprovalAttestation, CortexEngine, Embedder, EpistemicStatus, NewEdge, NewNode, RecallRequest,
+    Sensitivity, StageStatus, evaluate_pr_benchmark_file_nofollow,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 static EVAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -49,49 +51,6 @@ impl Drop for ScopedEvalDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct UGateEvalCorpus {
-    thresholds: UGateThresholds,
-    total_cases: usize,
-    cases: Vec<UGateEvalCase>,
-    stem_probes: Vec<StemProbe>,
-    ugate_routing_pairs: Vec<UGateRoutingPair>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UGateThresholds {
-    min_cases: usize,
-    max_fp_rate: f64,
-    max_fn_rate: f64,
-    normative_question_drop_rate: f64,
-}
-
-#[derive(Debug, Deserialize)]
-struct UGateEvalCase {
-    id: String,
-    category: String,
-    #[serde(default)]
-    origin: String,
-    sentence: String,
-    expected_step0: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct StemProbe {
-    #[allow(dead_code)]
-    id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct UGateRoutingPair {
-    id: String,
-    existing_lang: String,
-    existing_text: String,
-    incoming_lang: String,
-    incoming_text: String,
-    expected_route: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,167 +185,6 @@ pub fn run_ugate_corpus_eval(
     run_ugate_corpus_eval_with_embedder(corpus_path, resolved.embedder.as_ref())
 }
 
-pub fn run_ugate_corpus_eval_with_embedder(
-    corpus_path: &Path,
-    embedder: &dyn Embedder,
-) -> Result<(UGateBenchmarkSummary, Vec<String>), String> {
-    let raw = fs::read_to_string(corpus_path)
-        .map_err(|e| format!("failed reading {}: {e}", corpus_path.display()))?;
-    let corpus: UGateEvalCorpus = serde_json::from_str(&raw)
-        .map_err(|e| format!("invalid JSON in {}: {e}", corpus_path.display()))?;
-
-    let mut failures = Vec::new();
-    if corpus.cases.len() < corpus.thresholds.min_cases
-        || corpus.cases.len() < 200
-        || corpus.cases.len() != corpus.total_cases
-    {
-        failures.push(format!(
-            "ugate case count {} invalid (min_cases={}, total_cases={})",
-            corpus.cases.len(),
-            corpus.thresholds.min_cases,
-            corpus.total_cases
-        ));
-    }
-
-    let mut step0_pos_expected = 0usize;
-    let mut step0_neg_expected = 0usize;
-    let mut false_positives = 0usize;
-    let mut false_negatives = 0usize;
-    let mut normative_q_total = 0usize;
-    let mut normative_q_dropped = 0usize;
-
-    for c in &corpus.cases {
-        let pf = prefilter_sentence(&c.sentence);
-        let is_punct_question = c.sentence.trim_end().ends_with(['?', '？', '؟']);
-        if c.category.ends_with("_qmark") || (c.expected_step0 == "DropTentative" && is_punct_question) {
-            normative_q_total += 1;
-            step0_neg_expected += 1;
-            if matches!(pf, PrefilterOutcome::Drop { reason: "question_punctuation" }) {
-                normative_q_dropped += 1;
-            } else {
-                false_positives += 1;
-                failures.push(format!("case {} punctuated question escaped prefilter", c.id));
-            }
-        } else if c.expected_step0 == "PassToUGate" && c.origin == "AutoIngestHook" && !is_punct_question {
-            step0_pos_expected += 1;
-            if !matches!(pf, PrefilterOutcome::Pass { .. }) {
-                false_negatives += 1;
-                failures.push(format!("case {} normative rule dropped by prefilter: {pf:?}", c.id));
-            }
-        }
-    }
-
-    let fp_rate = false_positives as f64 / step0_neg_expected.max(1) as f64;
-    let fn_rate = false_negatives as f64 / step0_pos_expected.max(1) as f64;
-    let nq_drop_rate = normative_q_dropped as f64 / normative_q_total.max(1) as f64;
-
-    if fp_rate > corpus.thresholds.max_fp_rate {
-        failures.push(format!(
-            "U-Gate FP rate {:.4} > {:.4}",
-            fp_rate, corpus.thresholds.max_fp_rate
-        ));
-    }
-    if fn_rate > corpus.thresholds.max_fn_rate {
-        failures.push(format!(
-            "U-Gate FN rate {:.4} > {:.4}",
-            fn_rate, corpus.thresholds.max_fn_rate
-        ));
-    }
-    if nq_drop_rate < corpus.thresholds.normative_question_drop_rate {
-        failures.push(format!(
-            "normative question drop rate {:.4} < {:.4}",
-            nq_drop_rate, corpus.thresholds.normative_question_drop_rate
-        ));
-    }
-
-    let floor = embedder.anisotropy_baseline();
-    let is_neural = is_neural_embedder(embedder);
-    let head = DecisionHead::default();
-    let admit_score = DecisionHeadScore {
-        rule_prob: 0.99,
-        margin: 0.98,
-        best_class: IntentClass::StandingRule,
-        probs: [0.99, 0.004, 0.003, 0.003],
-    };
-    let mut routing_passed = 0usize;
-    let mut routing_evaluated = 0usize;
-
-    for pair in &corpus.ugate_routing_pairs {
-        if !is_neural && pair.existing_lang != pair.incoming_lang {
-            continue;
-        }
-        routing_evaluated += 1;
-
-        let v_exist = embedder.embed_passage("", &pair.existing_text);
-        let v_inc = embedder.embed_query(&pair.incoming_text);
-        let raw_cos: f32 = v_exist.iter().zip(v_inc.iter()).map(|(a, b)| a * b).sum();
-        let s_hat = calibrate_embedder_similarity(raw_cos, floor);
-
-        let cand = UGateCandidateMatch {
-            uid: format!("CAND-{}", pair.id),
-            rowid_id: 1,
-            title: String::new(),
-            body: pair.existing_text.clone(),
-            sensitivity: Sensitivity::Shareable,
-            s_hat_cos: s_hat,
-        };
-        let u_conflict = unit_params_conflict(
-            &extract_canonical_unit_params(&pair.incoming_text),
-            &extract_canonical_unit_params(&pair.existing_text),
-        );
-        let decision = route_ugate_v2(&pair.incoming_text, &admit_score, &head, &[cand]);
-        let pair_ok = match pair.expected_route.as_str() {
-            "NOVELTY_QUEUE" => matches!(decision, UGateV2Decision::ShadowStage { .. }),
-            "MUTATION_QUEUE" => {
-                if s_hat >= cortex_core::UGATE_V2_CONFLICT_THRESHOLD {
-                    matches!(decision, UGateV2Decision::EscalateConflict { .. })
-                } else {
-                    !is_neural && matches!(decision, UGateV2Decision::ShadowStage { .. })
-                }
-            }
-            "REINFORCE_ONLY" => {
-                !u_conflict
-                    && matches!(
-                        decision,
-                        UGateV2Decision::DropDuplicate { .. }
-                            | UGateV2Decision::EscalateConflict { unit_conflict: false, .. }
-                            | UGateV2Decision::ShadowStage { .. }
-                    )
-            }
-            _ => !matches!(decision, UGateV2Decision::DropNoise { .. }),
-        };
-
-        if pair_ok {
-            routing_passed += 1;
-        } else {
-            failures.push(format!(
-                "routing pair {} mismatch (s_hat={:.3}, unit_conflict={}, expected={}): got {:?}",
-                pair.id, s_hat, u_conflict, pair.expected_route, decision
-            ));
-        }
-    }
-
-    let _ = &corpus.stem_probes;
-    let passed = failures.is_empty();
-    Ok((
-        UGateBenchmarkSummary {
-            total_cases: corpus.cases.len(),
-            false_positives,
-            false_negatives,
-            fp_rate,
-            fn_rate,
-            normative_question_drop_rate: nq_drop_rate,
-            polarity_mismatches: 0,
-            stem_probes_passed: 0,
-            stem_probes_total: 0,
-            routing_pairs_passed: routing_passed,
-            routing_pairs_total: routing_evaluated,
-            passed,
-        },
-        failures,
-    ))
-}
-
 pub fn run_recall_corpus_eval(
     corpus_path: &Path,
 ) -> Result<(RecallBenchmarkSummary, Vec<String>), String> {
@@ -418,7 +216,12 @@ pub fn run_recall_corpus_eval_with_embedder(
     let model_id = embedder.model_id().to_string();
     let embedder_kind = EmbedderKind::from_model_id(&model_id).as_str().to_string();
     let is_neural = is_neural_embedder(embedder.as_ref());
-    let gate_profile = if is_neural { "neural_semantic" } else { "offline_smoke" }.to_string();
+    let gate_profile = if is_neural {
+        "neural_semantic"
+    } else {
+        "offline_smoke"
+    }
+    .to_string();
 
     let scratch = ScopedEvalDir::new()?;
     let (db_path, code_db_path) = (
@@ -430,7 +233,12 @@ pub fn run_recall_corpus_eval_with_embedder(
         scratch.path.join("snapshot.key"),
     );
     let engine = CortexEngine::open_with_embedder(
-        &db_path, Some(&code_db_path), Some(&snap_path), Some(&snap_key_path), 4, Arc::clone(&embedder),
+        &db_path,
+        Some(&code_db_path),
+        Some(&snap_path),
+        Some(&snap_key_path),
+        4,
+        Arc::clone(&embedder),
     )
     .map_err(|e| format!("failed opening eval CortexEngine: {e}"))?;
 
@@ -469,9 +277,13 @@ pub fn run_recall_corpus_eval_with_embedder(
     }
 
     for edge in &corpus.seed_edges {
-        engine.insert_edge(edge).map_err(|e| format!("seed edge {} insert failed: {e}", edge.edge_id))?;
+        engine
+            .insert_edge(edge)
+            .map_err(|e| format!("seed edge {} insert failed: {e}", edge.edge_id))?;
     }
-    engine.compact().map_err(|e| format!("RCU compact failed in eval: {e}"))?;
+    engine
+        .compact()
+        .map_err(|e| format!("RCU compact failed in eval: {e}"))?;
 
     let mut rr_sum = 0.0f64;
     let mut recall_at_5_hits = 0usize;
@@ -568,10 +380,16 @@ pub fn run_recall_corpus_eval_with_embedder(
 
     if is_neural {
         if mrr_at_5 < corpus.thresholds.min_mrr_at_5 {
-            failures.push(format!("Recall MRR@5 {:.4} < {:.4}", mrr_at_5, corpus.thresholds.min_mrr_at_5));
+            failures.push(format!(
+                "Recall MRR@5 {:.4} < {:.4}",
+                mrr_at_5, corpus.thresholds.min_mrr_at_5
+            ));
         }
         if recall_at_5 < corpus.thresholds.min_mrr_at_5 {
-            failures.push(format!("Recall@5 {:.4} < {:.4}", recall_at_5, corpus.thresholds.min_mrr_at_5));
+            failures.push(format!(
+                "Recall@5 {:.4} < {:.4}",
+                recall_at_5, corpus.thresholds.min_mrr_at_5
+            ));
         }
     } else {
         let smoke_recall = if ascii_smoke_queries > 0 {
@@ -586,10 +404,26 @@ pub fn run_recall_corpus_eval_with_embedder(
         }
     }
     for (label, val, max_val) in [
-        ("Deprecated-Leakage", dep_leak_f, corpus.thresholds.max_deprecated_leakage),
-        ("Provisional-Leakage", prov_leak_f, corpus.thresholds.max_provisional_leakage),
-        ("Egress-Leakage", egress_leak_f, corpus.thresholds.max_egress_leakage),
-        ("BOLA-Leakage", bola_leak_f, corpus.thresholds.max_bola_leakage),
+        (
+            "Deprecated-Leakage",
+            dep_leak_f,
+            corpus.thresholds.max_deprecated_leakage,
+        ),
+        (
+            "Provisional-Leakage",
+            prov_leak_f,
+            corpus.thresholds.max_provisional_leakage,
+        ),
+        (
+            "Egress-Leakage",
+            egress_leak_f,
+            corpus.thresholds.max_egress_leakage,
+        ),
+        (
+            "BOLA-Leakage",
+            bola_leak_f,
+            corpus.thresholds.max_bola_leakage,
+        ),
     ] {
         if val > max_val {
             failures.push(format!("{label} {val} > 0.0"));
@@ -626,8 +460,17 @@ pub fn run_pr_benchmark_eval(
         .parent()
         .map(|d| d.join("policy-rules"))
         .filter(|p| p.is_dir())
-        .or_else(|| Path::new(".cortex/rules").is_dir().then(|| PathBuf::from(".cortex/rules")))
-        .or_else(|| pr_corpus_path.parent().and_then(Path::parent).map(|r| r.join(".cortex/rules")))
+        .or_else(|| {
+            Path::new(".cortex/rules")
+                .is_dir()
+                .then(|| PathBuf::from(".cortex/rules"))
+        })
+        .or_else(|| {
+            pr_corpus_path
+                .parent()
+                .and_then(Path::parent)
+                .map(|r| r.join(".cortex/rules"))
+        })
         .unwrap_or_else(|| PathBuf::from(".cortex/rules"));
 
     let report = evaluate_pr_benchmark_file_nofollow(pr_corpus_path, &rules_dir)
@@ -704,32 +547,40 @@ pub fn run_full_evaluation_with_suite(
         resolve_cortex_home_dir(),
         mode,
     ))?;
-    let (ugate, mut failures, explicit_v2) = if ugate_corpus_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        == Some(DEFAULT_UGATE_V2_BENCHMARK_FILENAME)
-    {
-        let (v2_sum, v2_failures) =
-            run_ugate_v2_benchmark_with_embedder(ugate_corpus_path, Arc::clone(&resolved.embedder))?;
-        let compat = UGateBenchmarkSummary {
-            total_cases: v2_sum.blind_passive_cases,
-            false_positives: v2_sum.passive_fp_count,
-            false_negatives: 0,
-            fp_rate: v2_sum.passive_fp_rate,
-            fn_rate: 1.0 - v2_sum.standing_rule_recall,
-            normative_question_drop_rate: 1.0,
-            polarity_mismatches: v2_sum.conflict_scenarios_total.saturating_sub(v2_sum.conflict_scenarios_passed),
-            stem_probes_passed: 0,
-            stem_probes_total: 0,
-            routing_pairs_passed: v2_sum.conflict_scenarios_passed + v2_sum.near_verbatim_passed + v2_sum.novel_shadow_passed,
-            routing_pairs_total: v2_sum.conflict_scenarios_total + v2_sum.near_verbatim_total + v2_sum.novel_shadow_total,
-            passed: v2_sum.passed,
+    let (ugate, mut failures, explicit_v2) =
+        if ugate_corpus_path.file_name().and_then(|n| n.to_str())
+            == Some(DEFAULT_UGATE_V2_BENCHMARK_FILENAME)
+        {
+            let (v2_sum, v2_failures) = run_ugate_v2_benchmark_with_embedder(
+                ugate_corpus_path,
+                Arc::clone(&resolved.embedder),
+            )?;
+            let compat = UGateBenchmarkSummary {
+                total_cases: v2_sum.blind_passive_cases,
+                false_positives: v2_sum.passive_fp_count,
+                false_negatives: 0,
+                fp_rate: v2_sum.passive_fp_rate,
+                fn_rate: 1.0 - v2_sum.standing_rule_recall,
+                normative_question_drop_rate: 1.0,
+                polarity_mismatches: v2_sum
+                    .conflict_scenarios_total
+                    .saturating_sub(v2_sum.conflict_scenarios_passed),
+                stem_probes_passed: 0,
+                stem_probes_total: 0,
+                routing_pairs_passed: v2_sum.conflict_scenarios_passed
+                    + v2_sum.near_verbatim_passed
+                    + v2_sum.novel_shadow_passed,
+                routing_pairs_total: v2_sum.conflict_scenarios_total
+                    + v2_sum.near_verbatim_total
+                    + v2_sum.novel_shadow_total,
+                passed: v2_sum.passed,
+            };
+            (compat, v2_failures, Some(v2_sum))
+        } else {
+            let (u, f) =
+                run_ugate_corpus_eval_with_embedder(ugate_corpus_path, resolved.embedder.as_ref())?;
+            (u, f, None)
         };
-        (compat, v2_failures, Some(v2_sum))
-    } else {
-        let (u, f) = run_ugate_corpus_eval_with_embedder(ugate_corpus_path, resolved.embedder.as_ref())?;
-        (u, f, None)
-    };
 
     let (ugate_v2_opt, ugate_v2_ok) = if let Some(v2) = explicit_v2 {
         let ok = v2.passed;
@@ -763,17 +614,26 @@ pub fn run_full_evaluation_with_suite(
         pr_summary_opt = Some(pr_sum);
     }
 
-    let (quality_suites_opt, quality_ok) = if suite == crate::eval_quality::EvalSuiteFilter::Legacy {
+    let (quality_suites_opt, quality_ok) = if suite == crate::eval_quality::EvalSuiteFilter::Legacy
+    {
         (None, true)
     } else {
-        let eval_dir = recall_corpus_path.parent().or_else(|| ugate_corpus_path.parent()).unwrap_or_else(|| Path::new("eval"));
-        let (q_rep, q_failures) = crate::eval_quality::run_quality_eval_suites(eval_dir, suite, Arc::clone(&resolved.embedder))?;
+        let eval_dir = recall_corpus_path
+            .parent()
+            .or_else(|| ugate_corpus_path.parent())
+            .unwrap_or_else(|| Path::new("eval"));
+        let (q_rep, q_failures) = crate::eval_quality::run_quality_eval_suites(
+            eval_dir,
+            suite,
+            Arc::clone(&resolved.embedder),
+        )?;
         let ok = q_rep.all_passed;
         failures.extend(q_failures);
         (Some(q_rep), ok)
     };
 
-    let all_gates_passed = ugate.passed && ugate_v2_ok && recall.passed && pr_ok && quality_ok && failures.is_empty();
+    let all_gates_passed =
+        ugate.passed && ugate_v2_ok && recall.passed && pr_ok && quality_ok && failures.is_empty();
     let gate_profile = recall.gate_profile.clone();
     Ok(Sprint2EvalReport {
         model_id: resolved.model_id,
@@ -794,7 +654,9 @@ pub fn run_full_evaluation_with_suite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cortex_core::{E5_HIDDEN_SIZE, MODEL_ID_CANDLE_F16, MODEL_ID_DETERMINISTIC, MODEL_ID_PREAD_TABLE};
+    use cortex_core::{
+        E5_HIDDEN_SIZE, MODEL_ID_CANDLE_F16, MODEL_ID_DETERMINISTIC, MODEL_ID_PREAD_TABLE,
+    };
 
     fn repo_eval_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -832,6 +694,10 @@ mod tests {
                 && report.embed_latency_ms_p95 >= report.embed_latency_ms_p50
         );
         assert!(report.recall.recall_at_5 >= 0.50);
+        assert_eq!(report.ugate.stem_probes_total, 30);
+        assert_eq!(report.ugate.stem_probes_passed, 30);
+        assert_eq!(report.ugate.routing_pairs_total, 5);
+        assert_eq!(report.ugate.routing_pairs_passed, 5);
         let v2 = report.ugate_v2.as_ref().expect("sibling ugate_v2 report");
         assert!(v2.passed);
         assert_eq!(v2.gate_profile, "offline_smoke");
@@ -852,26 +718,28 @@ mod tests {
     #[test]
     fn eval_weightless_auto_runs_offline_smoke_while_neural_enforces_strict_mrr_gate() {
         let eval_dir = repo_eval_dir();
-        let empty_home = std::env::temp_dir().join(format!(
-            "cx-eval-auto-smoke-{}",
-            std::process::id()
-        ));
+        let empty_home =
+            std::env::temp_dir().join(format!("cx-eval-auto-smoke-{}", std::process::id()));
         let _ = fs::remove_dir_all(&empty_home);
         fs::create_dir_all(&empty_home).expect("mkdir");
 
         // 1. Weightless `Auto` resolves to offline deterministic fallback and passes smoke + zero-leakage gates.
-        let resolved = resolve_workspace_embedder_detailed(&EmbedderResolveOptions::for_cortex_home(
-            empty_home.clone(),
-            EmbedderSelectionMode::Auto,
-        ))
-        .expect("weightless auto resolves to deterministic");
+        let resolved =
+            resolve_workspace_embedder_detailed(&EmbedderResolveOptions::for_cortex_home(
+                empty_home.clone(),
+                EmbedderSelectionMode::Auto,
+            ))
+            .expect("weightless auto resolves to deterministic");
         assert!(!is_neural_embedder(resolved.embedder.as_ref()));
         let (recall_smoke, smoke_failures) = run_recall_corpus_eval_with_embedder(
             &eval_dir.join("sprint2_recall_corpus.json"),
             Arc::clone(&resolved.embedder),
         )
         .expect("offline smoke recall eval");
-        assert!(recall_smoke.passed, "offline smoke failures: {smoke_failures:?}");
+        assert!(
+            recall_smoke.passed,
+            "offline smoke failures: {smoke_failures:?}"
+        );
         assert_eq!(recall_smoke.gate_profile, "offline_smoke");
         assert_eq!(recall_smoke.deprecated_leakage, 0.0);
         assert_eq!(recall_smoke.provisional_leakage, 0.0);
@@ -894,7 +762,10 @@ mod tests {
                 vec![0.0; E5_HIDDEN_SIZE]
             }
         }
-        assert!(!is_neural_embedder(&MockEmbedder(MODEL_ID_PREAD_TABLE, false)));
+        assert!(!is_neural_embedder(&MockEmbedder(
+            MODEL_ID_PREAD_TABLE,
+            false
+        )));
         assert!(is_neural_embedder(&MockEmbedder(MODEL_ID_CANDLE_F16, true)));
 
         // 3. Boundary test (`MRR@5 = 0.667`, `0.0` leakage): `neural_semantic` MUST fail closed
@@ -955,8 +826,11 @@ mod tests {
             "seed_edges": [],
             "queries": queries
         });
-        fs::write(&boundary_corpus, serde_json::to_string(&corpus_json).unwrap())
-            .expect("write corpus");
+        fs::write(
+            &boundary_corpus,
+            serde_json::to_string(&corpus_json).unwrap(),
+        )
+        .expect("write corpus");
         let (neural_sum, neural_failures) = run_recall_corpus_eval_with_embedder(
             &boundary_corpus,
             Arc::new(MockEmbedder(MODEL_ID_CANDLE_F16, true)),
@@ -984,10 +858,8 @@ mod tests {
 
     #[test]
     fn eval_neural_mode_fails_actionably_when_weights_absent() {
-        let empty_home = std::env::temp_dir().join(format!(
-            "cx-eval-neural-absent-{}",
-            std::process::id()
-        ));
+        let empty_home =
+            std::env::temp_dir().join(format!("cx-eval-neural-absent-{}", std::process::id()));
         let _ = fs::remove_dir_all(&empty_home);
         fs::create_dir_all(&empty_home).expect("mkdir");
 

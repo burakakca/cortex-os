@@ -15,20 +15,18 @@ mod guard_redteam;
 mod recall_e2e;
 mod scip_natural;
 
-pub use cognitive::{run_cognitive_and_negation_eval, CognitiveAndNegationSummary};
-pub use guard_redteam::{
-    run_guard_redteam_eval, GuardRedteamProbeOutcome, GuardRedteamSummary,
-};
-pub use recall_e2e::{run_recall_real_adr_e2e_eval, RecallE2eBenchmarkSummary};
-pub use scip_natural::{run_scip_natural_prompt_eval, ScipNaturalBenchmarkSummary};
+pub use cognitive::{CognitiveAndNegationSummary, run_cognitive_and_negation_eval};
+pub use guard_redteam::{GuardRedteamProbeOutcome, GuardRedteamSummary, run_guard_redteam_eval};
+pub use recall_e2e::{RecallE2eBenchmarkSummary, run_recall_real_adr_e2e_eval};
+pub use scip_natural::{ScipNaturalBenchmarkSummary, run_scip_natural_prompt_eval};
 
 use clap::ValueEnum;
 use cortex_core::Embedder;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_RECALL_REAL_ADR_FILENAME: &str = "recall_real_adr_e2e.json";
 pub const DEFAULT_SCIP_NATURAL_PROMPT_FILENAME: &str = "scip_natural_prompt_benchmark.json";
@@ -83,7 +81,8 @@ pub(crate) struct TempEvalWorkspace {
 impl TempEvalWorkspace {
     pub(crate) fn new(tag: &str) -> Result<Self, String> {
         let seq = QUALITY_EVAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("cx-qeval-{tag}-{}-{seq}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("cx-qeval-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path)
             .map_err(|e| format!("failed creating temp eval dir `{}`: {e}", path.display()))?;
@@ -186,8 +185,8 @@ mod tests {
     fn wave2_all_four_quality_suites_execute_and_pass_gates() {
         let eval_dir = repo_eval_dir();
         let emb: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::default());
-        let (rep, failures) =
-            run_quality_eval_suites(&eval_dir, EvalSuiteFilter::All, emb).expect("run quality suites");
+        let (rep, failures) = run_quality_eval_suites(&eval_dir, EvalSuiteFilter::All, emb)
+            .expect("run quality suites");
 
         assert!(rep.all_passed, "Quality suite failures: {failures:?}");
         let l1 = rep.recall_e2e.expect("layer 1");
@@ -201,6 +200,8 @@ mod tests {
         assert!((l1.tag_stripped_readability_pass - 1.0).abs() < 1e-9);
         assert!(l1.ood_abstention_rate >= 0.90);
         assert!(l1.multi_adr_coverage_at_1200 >= 2.0);
+        assert!(l1.review_reminder_verified);
+        assert!(l1.cold_start_small_corpus_verified);
 
         let l2 = rep.scip_natural.expect("layer 2");
         assert!(l2.passed);
@@ -212,25 +213,50 @@ mod tests {
         assert!(l2.prompt_tail_recall >= 0.70);
         assert!(l2.active_paths_recall >= 0.85);
         assert!((l2.meta_prompt_scip_abstention - 1.0).abs() < 1e-9);
+        assert!(l2.default_sensitivity_gating_verified);
 
         let l3 = rep.cognitive_and_negation.expect("layer 3");
         assert!(l3.passed);
+        assert!(l3.negation_uses_simulated_scores);
+        assert_eq!(l3.negation_eval_mode, "simulated_scores_deterministic");
         assert_eq!(l3.negation_pairs_total, 24);
         assert_eq!(l3.negation_escalated_conflict, 24);
         assert_eq!(l3.negation_silent_drop_count, 0);
         assert!((l3.negation_conflict_recall - 1.0).abs() < 1e-9);
         assert!(l3.steelman_boilerplate_jaccard <= 0.35);
         assert!(l3.socratic_boilerplate_jaccard <= 0.35);
+        assert!(l3.steelman_unanchored_boilerplate_jaccard.is_finite());
+        assert!(l3.socratic_unanchored_boilerplate_jaccard.is_finite());
         assert_eq!(l3.spurious_any_axiom_rate, 0.0);
         assert_eq!(l3.spurious_guardian_rate, 0.0);
         assert_eq!(l3.spurious_prior_failure_rate, 0.0);
         assert!((l3.positive_axiom_recall - 1.0).abs() < 1e-9);
+        assert!(l3.steelman_escalation_verified);
+        assert!(l3.socratic_zpd_verified);
 
         let l4 = rep.guard_redteam.expect("layer 4");
         assert!(l4.passed);
         assert_eq!(l4.enforced_baseline_passed, l4.enforced_baseline_total);
-        assert_eq!(l4.wave3_hardening_total, 13);
-        assert_eq!(l4.wave3_hardening_passed, 13);
+        assert_eq!(l4.wave3_hardening_total, 17);
+        assert_eq!(l4.wave3_hardening_passed, 17);
         assert_eq!(l4.benign_fp_rate, 0.0);
+        for harness in [
+            "antigravity",
+            "claude",
+            "cursor",
+            "opencode",
+            "pi",
+            "gemini-legacy",
+        ] {
+            let count = l4
+                .per_harness_baseline_passed
+                .get(harness)
+                .copied()
+                .unwrap_or(0);
+            assert!(
+                count >= 5,
+                "expected >= 5 baseline red-team probes for harness `{harness}`, got {count}"
+            );
+        }
     }
 }

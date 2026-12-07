@@ -214,7 +214,7 @@ fn is_line_comment_start(bytes: &[u8], pos: usize, lang: ScanLanguage) -> bool {
     false
 }
 
-fn parse_rust_raw_string_open(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+pub(crate) fn parse_rust_raw_string_open(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') { return None; }
     let r_idx = if bytes.get(pos) == Some(&b'r') { pos }
         else if matches!(bytes.get(pos), Some(b'b' | b'c')) && bytes.get(pos + 1) == Some(&b'r') { pos + 1 }
@@ -225,7 +225,7 @@ fn parse_rust_raw_string_open(bytes: &[u8], pos: usize) -> Option<(usize, usize)
     Some((k, r_idx + 2 + k))
 }
 
-fn find_rust_raw_string_close(bytes: &[u8], from: usize, k: usize) -> Option<usize> {
+pub(crate) fn find_rust_raw_string_close(bytes: &[u8], from: usize, k: usize) -> Option<usize> {
     let mut p = from;
     while p < bytes.len() {
         if bytes[p] == b'"' && bytes.get(p + 1..p + 1 + k).is_some_and(|s| s.iter().all(|&c| c == b'#')) {
@@ -243,7 +243,7 @@ fn ends_with_ident(prev: &[u8], kw: &[u8]) -> bool {
                 || prev[prev.len() - kw.len() - 1] == b'_'))
 }
 
-fn is_rust_lifetime_start(bytes: &[u8], pos: usize) -> bool {
+pub(crate) fn is_rust_lifetime_start(bytes: &[u8], pos: usize) -> bool {
     if bytes.get(pos) != Some(&b'\'') || !bytes.get(pos + 1).is_some_and(|c| c.is_ascii_lowercase() || *c == b'_') {
         return false;
     }

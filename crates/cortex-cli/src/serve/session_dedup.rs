@@ -198,6 +198,20 @@ impl SessionDedupCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sessions.len()
     }
 
+    /// Returns `true` when `scoped_key_opt` already has a tracked session entry in the dedup cache
+    /// (i.e., at least one prior turn rendered context for this scoped session + compaction epoch;
+    /// used by `DF-314-45` to inject standing workflow rules strictly on fresh Step-1 / post-compaction turns).
+    pub fn has_session(&self, scoped_key_opt: Option<&str>) -> bool {
+        let Some(key) = scoped_key_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .contains_key(key)
+    }
+
     /// Read-only filter suppressing previously rendered unchanged items for `scoped_key_opt`
     /// without recording new candidates until after XML budget rendering succeeds.
     pub fn filter_envelope_scoped(
@@ -701,5 +715,27 @@ mod tests {
             "R2-1: Stage-2-only partial delivery must NOT suppress Turn 2's re-ordered clauses"
         );
         assert!(f2.active_nodes[0].body.starts_with("- Clause 4:"));
+    }
+
+    #[test]
+    fn df314_45_has_session_tracks_fresh_vs_active_and_resets_across_compaction_epoch() {
+        let cache = SessionDedupCache::with_boot_secret([0x45u8; 32]);
+        let seqs = HashMap::from([("DEC-1".to_string(), 1u64)]);
+        let k0 = compute_scoped_session_key_with_epoch("sess-df45", "ws:1", "cloud_llm", None, None);
+        let k1 = compute_scoped_session_key_with_epoch(
+            "sess-df45",
+            "ws:1",
+            "cloud_llm",
+            None,
+            Some("epoch=1"),
+        );
+
+        assert!(!cache.has_session(None));
+        assert!(!cache.has_session(Some("   ")));
+        assert!(!cache.has_session(Some(&k0)));
+
+        let _ = cache.filter_and_record_envelope(Some(&k0), sample_envelope(), &seqs);
+        assert!(cache.has_session(Some(&k0)));
+        assert!(!cache.has_session(Some(&k1)), "new compaction epoch must appear as fresh session");
     }
 }

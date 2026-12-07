@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::doctor::daemon_probe::{
+    DaemonProbeOutcome, format_daemon_probe_outcome, probe_daemon_readonly,
+};
 use crate::doctor::sandbox_profiles::{read_regular_nofollow_bounded, run_doc07_isolation_check};
 pub use crate::doctor::sandbox_profiles::{
     validate_container_use_env_json_str, validate_srt_settings_json_str,
@@ -143,7 +146,7 @@ fn detect_rustup_proxy(candidate: &Path) -> Option<PathBuf> {
     None
 }
 
-fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, String)> {
+pub(crate) fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, String)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -625,9 +628,17 @@ pub(crate) fn run_env_checks_doc01_to_doc07(
         }
     });
     let mut doc04_sandbox_restricted = false;
+    let mut doc04_warn = false;
     match fs::symlink_metadata(&sock_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             doc04_parts.push("daemon_sock=absent_ready_for_0600_bind".to_string());
+            doc04_parts.push("daemon_listening=false".to_string());
+            if doc04_rem.is_none() {
+                doc04_rem = Some(
+                    "Daemon is not running; start with `cortex serve` or `cortex service restart`."
+                        .to_string(),
+                );
+            }
         }
         Err(e) if crate::doctor::is_os_sandbox_eperm_io(&e) => {
             doc04_sandbox_restricted = true;
@@ -667,6 +678,18 @@ pub(crate) fn run_env_checks_doc01_to_doc07(
                 record(CanonicalExitCode::PolicyTamperDetected, msg);
             } else {
                 doc04_parts.push(format!("daemon_sock=0600_verified(mode={mode:04o})"));
+                let probe = probe_daemon_readonly(&sock_path, &opts.workspace, &opts.cortex_home);
+                if matches!(probe, DaemonProbeOutcome::SandboxEperm) {
+                    doc04_sandbox_restricted = true;
+                }
+                let (probe_detail, probe_warn, probe_rem) = format_daemon_probe_outcome(&probe);
+                doc04_parts.push(probe_detail);
+                if probe_warn {
+                    doc04_warn = true;
+                }
+                if doc04_rem.is_none() {
+                    doc04_rem = probe_rem;
+                }
             }
         }
     }
@@ -677,6 +700,8 @@ pub(crate) fn run_env_checks_doc01_to_doc07(
             "failed"
         } else if doc04_sandbox_restricted {
             "sandbox_restricted"
+        } else if doc04_warn {
+            "warn"
         } else {
             "ok"
         }
