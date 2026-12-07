@@ -497,6 +497,10 @@ CONTAINER_ROOT
 echo "ci-linux-gnu: OK (${IMAGE_TAG})"
 '''
 
+[tasks.build-linux-onnx-assets]
+description = "Build, verify (GLIBC <= 2.28, neural eval, >= 0.992 triple-target cosine parity), and stage Linux ONNX/ORT release assets and CI patches in Docker"
+run = 'scripts/build-linux-onnx-assets.sh "$@"'
+
 [tasks.release-dry-run]
 description = "Stage a local release tarball + SHA256SUMS.txt using --profile dist and verify doctor/version-check with zero git mutations"
 run = '''
