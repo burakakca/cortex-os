@@ -6,11 +6,11 @@
 use super::grants::render_active_grants_section;
 use super::{
     MAX_REVOKED_BODY_SNIPPET_BYTES, MAX_REVOKED_DECISIONS_ITEMS, RecallEnvelopeData,
-    RenderedEnvelopeReport, compute_multi_target_slots, compute_tail_reserve_bytes,
-    compute_tr_aware_body_byte_budget, escape_xml, truncate_body_word_boundary_bytes,
-    validate_nonce_hex,
+    RenderedActiveNodeInfo, RenderedEnvelopeReport, compute_multi_target_slots,
+    compute_tail_reserve_bytes, compute_tr_aware_body_byte_budget, escape_xml,
+    truncate_body_word_boundary_bytes, validate_nonce_hex,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const PROTECTED_SIBLING_RESERVE_BYTES: usize = 220;
 const MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES: usize = 200;
@@ -85,6 +85,7 @@ struct ActiveRenderState {
     active_truncated_count: usize,
     active_omitted_clauses_total: usize,
     rendered_partial_active_uids: HashSet<String>,
+    rendered_active_nodes: HashMap<String, RenderedActiveNodeInfo>,
 }
 
 fn render_active_decisions_section(
@@ -100,6 +101,7 @@ fn render_active_decisions_section(
         active_truncated_count: 0,
         active_omitted_clauses_total: 0,
         rendered_partial_active_uids: HashSet::new(),
+        rendered_active_nodes: HashMap::new(),
     };
     if data.active_nodes.is_empty() {
         return state;
@@ -157,7 +159,7 @@ fn render_active_decisions_section(
         };
 
         let mut cap = fair_body_bytes;
-        let mut fitted: Option<(String, bool, usize)> = None;
+        let mut fitted: Option<(String, RenderedActiveNodeInfo)> = None;
         for _ in 0..4 {
             if cap < 32 {
                 break;
@@ -191,8 +193,12 @@ fn render_active_decisions_section(
                     format!(
                         "{open_attrs}{maybe_trunc}{maybe_omitted}>\n{header_line}{esc}{suffix}"
                     ),
-                    distilled.truncated,
-                    total_omitted,
+                    RenderedActiveNodeInfo {
+                        rendered_body: distilled.text,
+                        truncated: distilled.truncated,
+                        stage2_omitted_clauses: distilled.omitted_clauses,
+                        total_omitted_clauses: total_omitted,
+                    },
                 ));
                 break;
             }
@@ -206,18 +212,19 @@ fn render_active_decisions_section(
             cap = ratio_cap.min(cap.saturating_sub(16));
         }
 
-        if let Some((entry, was_truncated, omitted_count)) = fitted {
+        if let Some((entry, info)) = fitted {
             section.push_str(&entry);
             state.rendered_active_uids.push(node.uid.clone());
-            if was_truncated {
+            if info.truncated {
                 state.active_truncated_count += 1;
             }
-            if omitted_count > 0 {
+            if info.total_omitted_clauses > 0 {
                 state.rendered_partial_active_uids.insert(node.uid.clone());
             }
             state.active_omitted_clauses_total = state
                 .active_omitted_clauses_total
-                .saturating_add(omitted_count);
+                .saturating_add(info.total_omitted_clauses);
+            state.rendered_active_nodes.insert(node.uid.clone(), info);
             added_any = true;
         } else {
             break;
@@ -455,6 +462,7 @@ pub fn render_cortex_context_xml_with_report_for_query(
         active_truncated_count: active_state.active_truncated_count,
         active_omitted_clauses_total: active_state.active_omitted_clauses_total,
         rendered_partial_active_uids: active_state.rendered_partial_active_uids,
+        rendered_active_nodes: active_state.rendered_active_nodes,
     })
 }
 

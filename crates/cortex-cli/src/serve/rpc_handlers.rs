@@ -1426,4 +1426,291 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn df317_05_execute_recall_context_large_adr_clause_delta_and_suppressed_metrics() {
+        use cortex_core::{
+            ApprovalAttestation, EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity,
+            StageStatus,
+        };
+
+        let extract_active_node_bullets = |xml: &str, uid: &str| -> Vec<String> {
+            let marker = format!("<node uid=\"{uid}\"");
+            let Some(start) = xml.find(&marker) else {
+                return Vec::new();
+            };
+            let rest = &xml[start..];
+            let Some(end) = rest.find("</node>") else {
+                return Vec::new();
+            };
+            rest[..end]
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("- "))
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-rpc-df317-05-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ch = base.join("cortex-home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = "ws:df31705largeadrclausededup0000";
+
+        let large_adr_body = "\
+# ADR-0006: Runtime and FFI Isolation Architecture\n\n\
+## Decision\n\n\
+### 1. Neural Runtime\n\n\
+- Load ModelProto descriptor files strictly through O_NOFOLLOW handles with an immutable sixteen megabyte read ceiling across every platform.\n\
+- Share the pure-Rust SpFairseqTokenizer implementation across Candle and ORT backends so multilingual SentencePiece tokenization stays deterministic.\n\
+- Enforce strict SHA-256 verification on every downloaded model weight artifact before initializing runtime tensors or vector indices.\n\
+- Validate toolchains.lock.json cryptographic digests at startup and fail closed whenever an unpinned neural runtime binary is detected.\n\
+- Bind backend-qualified model_id tags inside every cached vector snapshot so distinct runtime engines never cross-pollinate search scores.\n\
+- Run Candle inference on Apple Metal and CPU targets without linking external native tokenizer shared libraries into workspace binaries.\n\
+- Run ORT neural execution strictly inside bounded worker threads with deterministic single-flight warmups and explicit memory ceilings.\n\
+- Reject unverified quantized model checkpoints that lack canonical checksum manifests or reproducible evaluation provenance tags.\n\n\
+### 2. Stateless Runtime Guards\n\n\
+- Enforce StatelessZeroDb isolation on every PreToolUse hook invocation so zero SQLite handles or neural weights open on tool checks.\n\
+- Verify O_NOFOLLOW file descriptors across every policy lockfile, token file, and constitution read boundary to defeat symlink races.\n\
+- Keep SQLite connection pools exclusively inside the single background daemon process and never open writable databases from thin hooks.\n\
+- Execute macOS Seatbelt SCIP sandboxes with network disabled and read-only filesystem mounts outside the explicit scratch output directory.\n\
+- Drain queued JSONL telemetry events into events.sqlite during daemon shutdown without blocking interactive agent hook execution paths.\n\
+- Bound every offline stateless XML fallback envelope to strict token ceilings with fresh 128-bit CSPRNG boundary nonces.\n\
+- Preserve deterministic exit codes across tamper denials, egress blocks, and missing capability token failures on every CLI subcommand.\n\
+- Enforce strict workspace namespace isolation so recalled records and code symbols never cross tenant repository boundaries.\n\n\
+### 3. POSIX FFI Isolation\n\n\
+- Confine all forty POSIX and operating system FFI unsafe blocks strictly inside the audited crates/cortex-sys wrapper crate.\n\
+- Enforce mechanical #![forbid(unsafe_code)] across cortex-core, cortex-admin, and cortex-cli so zero unsafe blocks escape crates/cortex-sys.\n\
+- Wrap raw libc file descriptor and signal primitives behind safe Rust abstractions that verify every errno return fail-closed.\n\
+- Isolate POSIX termios echo-suppression guards inside crates/cortex-sys so human TTY PIN prompts always restore terminal state safely.\n\
+- Isolate POSIX flock advisory locks behind RAII guards inside crates/cortex-sys to serialize single-instance daemon socket startup.\n\
+- Verify Unix domain socket peer credentials via SO_PEERCRED and LOCAL_PEERCRED wrappers inside crates/cortex-sys before dispatching RPCs.\n\
+- Audit every crates/cortex-sys FFI boundary in CI and reject any pull request introducing raw unsafe blocks outside crates/cortex-sys.\n\
+- Keep runtime isolation wrappers zero-dependency on third-party C libraries so cross-platform Linux and macOS builds stay reproducible.\n";
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "df317-05-test".to_string(),
+        };
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "ADR-0006".to_string(),
+                    namespace: ws_ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Runtime and FFI Isolation Architecture".to_string(),
+                    body: large_adr_body.to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-12-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert large ADR-0006");
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "ADR-0007".to_string(),
+                    namespace: ws_ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Runtime Isolation Telemetry Audit".to_string(),
+                    body: "All runtime isolation components must emit structured latency metrics without leaking workspace secrets.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-12-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert companion ADR-0007");
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "RULE-STAND-01".to_string(),
+                    namespace: ws_ns.to_string(),
+                    node_type: NodeType::Rule,
+                    title: "Branch Off Main Before Edits".to_string(),
+                    body: "Before multi-file edits, verify the active Git branch and switch to a feature branch if on main.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-12-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert standing rule");
+
+        let backend = Arc::new(
+            CortexCoreBackend::with_now_iso(engine, "2026-12-06T00:00:00Z").with_cortex_home(&ch),
+        );
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon,
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+
+        let query_sec3 =
+            "runtime isolation POSIX FFI unsafe crates/cortex-sys forbid unsafe_code wrappers";
+        let query_overlap_sec1_sec3 = "runtime isolation SpFairseqTokenizer SHA-256 toolchains.lock.json Candle crates/cortex-sys forbid unsafe_code";
+
+        // Turn 1: §3 query emits partial ADR-0006 §3 clauses + Step-1 standing rule RULE-STAND-01.
+        let turn1 = execute_recall_context(
+            &RecallContextRequest {
+                query: query_sec3.to_string(),
+                namespace: None,
+                token_budget: 760,
+                session_id: Some("sess-df317-05".to_string()),
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &sess,
+            &state,
+        )
+        .expect("turn 1 recall");
+        assert!(turn1.matched_nodes >= 2);
+        assert_eq!(turn1.dedup_suppressed_tokens, 0);
+        assert!(turn1.xml_context.contains("ADR-0006"));
+        assert!(turn1.xml_context.contains("RULE-STAND-01"));
+        assert!(
+            turn1.xml_context.contains("omitted_clauses="),
+            "large ADR-0006 must be partially distilled on turn 1: {}",
+            turn1.xml_context
+        );
+        let turn1_bullets = extract_active_node_bullets(&turn1.xml_context, "ADR-0006");
+        assert!(!turn1_bullets.is_empty());
+        assert!(
+            turn1_bullets
+                .iter()
+                .any(|line| line.contains("crates/cortex-sys") || line.contains("unsafe_code")),
+            "turn 1 must surface §3 FFI clauses: {turn1_bullets:?}"
+        );
+
+        // Turn 2: overlapping §1+§3 query emits ONLY unseen delta clauses with dedup_suppressed_tokens > 0
+        // and does NOT re-inject RULE-STAND-01 or ADR-0007.
+        let turn2 = execute_recall_context(
+            &RecallContextRequest {
+                query: query_overlap_sec1_sec3.to_string(),
+                namespace: None,
+                token_budget: 760,
+                session_id: Some("sess-df317-05".to_string()),
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &sess,
+            &state,
+        )
+        .expect("turn 2 delta recall");
+        assert_eq!(turn2.matched_nodes, 1);
+        assert!(turn2.dedup_suppressed_tokens > 0);
+        assert_eq!(turn2.nonce, turn1.nonce);
+        assert!(turn2.xml_context.contains("ADR-0006"));
+        assert!(!turn2.xml_context.contains("RULE-STAND-01"));
+        assert!(!turn2.xml_context.contains("ADR-0007"));
+        let turn2_bullets = extract_active_node_bullets(&turn2.xml_context, "ADR-0006");
+        assert!(!turn2_bullets.is_empty());
+        assert!(
+            turn2_bullets
+                .iter()
+                .all(|bullet| !turn1_bullets.contains(bullet)),
+            "turn 2 delta must NOT repeat any turn 1 rendered bullet: t1={turn1_bullets:?} t2={turn2_bullets:?}"
+        );
+        assert!(
+            turn2_bullets.iter().any(|bullet| {
+                bullet.contains("SpFairseqTokenizer")
+                    || bullet.contains("SHA-256")
+                    || bullet.contains("toolchains.lock.json")
+                    || bullet.contains("Candle")
+            }),
+            "turn 2 delta must surface newly pierced §1 neural clauses: {turn2_bullets:?}"
+        );
+
+        // Turn 3: subset query whose clauses were all delivered across Turn 1 + Turn 2 suppresses
+        // cleanly to matched_nodes == 0 with dedup_suppressed_tokens > 0 (classified as "dedup_suppressed").
+        let turn3 = execute_recall_context(
+            &RecallContextRequest {
+                query: query_overlap_sec1_sec3.to_string(),
+                namespace: None,
+                token_budget: 760,
+                session_id: Some("sess-df317-05".to_string()),
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &sess,
+            &state,
+        )
+        .expect("turn 3 subset recall");
+        assert_eq!(turn3.matched_nodes, 0);
+        assert_eq!(turn3.revoked_count, 0);
+        assert_eq!(turn3.code_symbols_count, 0);
+        assert_eq!(turn3.active_grants_count, 0);
+        assert!(turn3.dedup_suppressed_tokens > 0);
+        assert!(!turn3.xml_context.contains("<active_decisions>"));
+        assert_eq!(turn3.nonce, turn1.nonce);
+
+        // Turn 4: post-compaction epoch resets clause dedup AND re-injects Step-1 standing rule once.
+        let turn4 = execute_recall_context(
+            &RecallContextRequest {
+                query: query_sec3.to_string(),
+                namespace: None,
+                token_budget: 760,
+                session_id: Some("sess-df317-05".to_string()),
+                active_paths: Vec::new(),
+                compaction_epoch: Some("count=1".to_string()),
+            },
+            &sess,
+            &state,
+        )
+        .expect("turn 4 post-compaction recall");
+        assert!(turn4.matched_nodes >= 2);
+        assert_eq!(turn4.dedup_suppressed_tokens, 0);
+        assert_ne!(turn4.nonce, turn1.nonce);
+        assert!(turn4.xml_context.contains("ADR-0006"));
+        assert!(turn4.xml_context.contains("RULE-STAND-01"));
+
+        let turn4_followup = execute_recall_context(
+            &RecallContextRequest {
+                query: "format quarterly billing csv spreadsheet export".to_string(),
+                namespace: None,
+                token_budget: 760,
+                session_id: Some("sess-df317-05".to_string()),
+                active_paths: Vec::new(),
+                compaction_epoch: Some("count=1".to_string()),
+            },
+            &sess,
+            &state,
+        )
+        .expect("turn 4 followup standing-rule suppression");
+        assert_eq!(turn4_followup.matched_nodes, 0);
+        assert!(!turn4_followup.xml_context.contains("RULE-STAND-01"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

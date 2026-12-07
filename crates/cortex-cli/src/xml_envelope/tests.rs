@@ -1056,3 +1056,116 @@ fn df317_04_revoked_20pct_clamp_preserves_65pct_active_floor_under_3_targets() {
         cortex_core::estimate_bpe_tokens(&rep.xml)
     );
 }
+
+#[test]
+fn df317_05_rendered_active_nodes_reports_only_surviving_stage2_clauses() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let bullet_body = "\
+- Clause 1: Enforce deterministic SHA-256 verification before loading tensors.\n\
+- Clause 2: Isolate backend model_id caches so snapshots never cross-pollinate.\n\
+- Clause 3: Confine all POSIX FFI unsafe blocks inside audited cortex-sys wrappers.\n\
+- Clause 4: Enforce mechanical forbid(unsafe_code) across core, admin, and cli.";
+
+    let make_overflow_node = |uid: &str, title: &str| {
+        RecallNodeItem {
+        uid: uid.to_string(),
+        node_type: "DECISION".to_string(),
+        title: title.to_string(),
+        body: "Enforce parameterized SQL queries and strict O_NOFOLLOW verification across every workspace boundary. "
+            .repeat(4),
+        epistemic_status: "HUMAN_VERIFIED".to_string(),
+        reversibility: "one_way_door".to_string(),
+        sensitivity: "public".to_string(),
+        omitted_clauses: 0,
+    }
+    };
+
+    let data = RecallEnvelopeData {
+        active_nodes: vec![
+            RecallNodeItem {
+                uid: "ADR-STAGE2-01".to_string(),
+                node_type: "DECISION".to_string(),
+                title: "Runtime Isolation".to_string(),
+                body: bullet_body.to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "public".to_string(),
+                omitted_clauses: 5,
+            },
+            make_overflow_node("ADR-STAGE2-02", "Budget Overflow Rule Two"),
+            make_overflow_node("ADR-STAGE2-03", "Budget Overflow Rule Three"),
+            make_overflow_node("ADR-STAGE2-04", "Budget Overflow Rule Four"),
+        ],
+        ..RecallEnvelopeData::default()
+    };
+
+    let rep = render_cortex_context_xml_with_report_for_query(
+        &nonce,
+        &data,
+        220,
+        Some("SHA-256 verification"),
+    )
+    .expect("render tight multi-node budget");
+
+    assert_eq!(rep.rendered_active_uids, vec!["ADR-STAGE2-01".to_string()]);
+    assert_eq!(
+        rep.rendered_active_nodes.len(),
+        rep.rendered_active_uids.len(),
+        "budget-dropped candidates must never appear in rendered_active_nodes: {:?}",
+        rep.rendered_active_nodes
+    );
+    assert!(!rep.rendered_active_nodes.contains_key("ADR-STAGE2-02"));
+    assert!(!rep.rendered_active_nodes.contains_key("ADR-STAGE2-03"));
+    assert!(!rep.rendered_active_nodes.contains_key("ADR-STAGE2-04"));
+
+    let info = rep
+        .rendered_active_nodes
+        .get("ADR-STAGE2-01")
+        .expect("rendered ADR-STAGE2-01 info");
+    assert!(!info.truncated);
+    assert_eq!(info.stage2_omitted_clauses, 2);
+    assert_eq!(info.total_omitted_clauses, 7);
+    assert_eq!(
+        info.rendered_body,
+        "- Clause 1: Enforce deterministic SHA-256 verification before loading tensors.\n\
+         - Clause 2: Isolate backend model_id caches so snapshots never cross-pollinate."
+    );
+    assert!(rep.rendered_partial_active_uids.contains("ADR-STAGE2-01"));
+
+    // Zero-starvation fallback truncation: a single oversized single-sentence clause exceeding the
+    // tight byte cap must set `truncated = true` and emit a word-boundary `...` cutoff.
+    let single_long_sentence = "- Enforce deterministic zero-starvation word-boundary truncation across every workspace boundary whenever an oversized normative clause exceeds the remaining envelope byte budget without any intermediate sentence boundary";
+    let trunc_data = RecallEnvelopeData {
+        active_nodes: vec![RecallNodeItem {
+            uid: "ADR-TRUNC-01".to_string(),
+            node_type: "DECISION".to_string(),
+            title: "Trunc".to_string(),
+            body: single_long_sentence.to_string(),
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+            omitted_clauses: 0,
+        }],
+        ..RecallEnvelopeData::default()
+    };
+    let trunc_rep = render_cortex_context_xml_with_report_for_query(
+        &nonce,
+        &trunc_data,
+        160,
+        Some("zero-starvation truncation"),
+    )
+    .expect("render truncated single node");
+    assert_eq!(
+        trunc_rep.rendered_active_uids,
+        vec!["ADR-TRUNC-01".to_string()]
+    );
+    assert_eq!(trunc_rep.active_truncated_count, 1);
+    let trunc_info = trunc_rep
+        .rendered_active_nodes
+        .get("ADR-TRUNC-01")
+        .expect("rendered ADR-TRUNC-01 info");
+    assert!(trunc_info.truncated);
+    assert!(trunc_info.rendered_body.ends_with("..."));
+    assert_eq!(trunc_info.stage2_omitted_clauses, 0);
+    assert_eq!(trunc_info.total_omitted_clauses, 0);
+}

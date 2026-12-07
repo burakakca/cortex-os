@@ -198,6 +198,16 @@ pub struct LoadedRecallGrants {
     pub inactive: HashMap<String, ActiveGrantItem>,
 }
 
+/// Per-node Stage-2 rendering details for an active decision actually serialized into `xml`,
+/// allowing `SessionDedupCache` to track exact rendered clauses (`DF-317-05`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderedActiveNodeInfo {
+    pub rendered_body: String,
+    pub truncated: bool,
+    pub stage2_omitted_clauses: usize,
+    pub total_omitted_clauses: usize,
+}
+
 /// Post-budget rendering report listing ONLY items actually serialized into `xml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderedEnvelopeReport {
@@ -211,6 +221,9 @@ pub struct RenderedEnvelopeReport {
     /// UIDs of rendered active nodes that had `> 0` omitted clauses (from Stage 1 and/or Stage 2)
     /// so `SessionDedupCache` never marks a partially rendered ADR as fully delivered (`R2-1`).
     pub rendered_partial_active_uids: HashSet<String>,
+    /// Stage-2 rendered body and omission counts keyed by UID strictly for active nodes that fit
+    /// within budget (`DF-317-05`).
+    pub rendered_active_nodes: HashMap<String, RenderedActiveNodeInfo>,
 }
 
 /// Compute the maximum UTF-8 body byte budget for `data` under `token_budget` using the unified

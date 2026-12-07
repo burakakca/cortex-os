@@ -13,7 +13,9 @@ use cortex_cli::harnesses::antigravity::evaluate_antigravity_pre_tool_strict;
 use cortex_cli::harnesses::guard_core::evaluate_pre_tool_use_payload;
 use cortex_cli::ipc::RecallContextRequest;
 use cortex_cli::serve::session_dedup::{compute_scoped_session_key_with_epoch, SessionDedupCache};
-use cortex_cli::xml_envelope::{RecallEnvelopeData, RecallNodeItem};
+use cortex_cli::xml_envelope::{
+    RecallEnvelopeData, RecallNodeItem, render_cortex_context_xml_with_report_for_query,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -508,4 +510,116 @@ fn p3_3_offline_and_online_pre_invocation_dedup_and_compaction_epoch_reinject() 
     assert_eq!(n1, n2);
     assert_eq!(n3, n4);
     assert_ne!(n1, n3);
+}
+
+#[test]
+fn df317_05_clause_level_online_dedup_delta_and_epoch_reset() {
+    let cache = SessionDedupCache::with_boot_secret([0x55u8; 32]);
+    let seqs = HashMap::from([("ADR-0006".to_string(), 10u64)]);
+    let key_epoch0 =
+        compute_scoped_session_key_with_epoch("online-df317", "ws:p3", "cloud_llm", None, None);
+    let key_epoch1 = compute_scoped_session_key_with_epoch(
+        "online-df317",
+        "ws:p3",
+        "cloud_llm",
+        None,
+        Some("count=1"),
+    );
+    assert_ne!(key_epoch0, key_epoch1);
+
+    let clause1 =
+        "Clause 1: Enforce deterministic SHA-256 verification across every model artifact.";
+    let clause2 =
+        "Clause 2: Isolate backend model_id caches so runtime snapshots never cross-pollinate.";
+    let clause3 =
+        "Clause 3: Confine all POSIX FFI unsafe blocks strictly inside crates/cortex-sys.";
+    let clause4 = "Clause 4: Enforce mechanical forbid(unsafe_code) across core, admin, and cli.";
+    let clause5 =
+        "Clause 5: Keep PreToolUse hooks strictly StatelessZeroDb with zero SQLite opens.";
+    let clause6 = "Clause 6: Enforce O_NOFOLLOW across every policy and token file read boundary.";
+
+    let make_env = |clauses: &[&str]| RecallEnvelopeData {
+        active_nodes: vec![RecallNodeItem {
+            uid: "ADR-0006".to_string(),
+            node_type: "DECISION".to_string(),
+            title: "Runtime Isolation".to_string(),
+            body: clauses
+                .iter()
+                .map(|clause| format!("- {clause}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+            omitted_clauses: 8,
+        }],
+        ..RecallEnvelopeData::default()
+    };
+
+    // Turn 1: Stage-2 tight budget renders [clause1, clause2] and omits [clause3, clause4].
+    let (filtered1, nonce1, saved1) = cache.filter_envelope_scoped(
+        Some(&key_epoch0),
+        make_env(&[clause1, clause2, clause3, clause4]),
+        &seqs,
+    );
+    assert_eq!(saved1, 0);
+    let report1 = render_cortex_context_xml_with_report_for_query(
+        nonce1.as_deref().unwrap(),
+        &filtered1,
+        190,
+        Some("SHA-256 model_id"),
+    )
+    .expect("render turn 1");
+    let info1 = &report1.rendered_active_nodes["ADR-0006"];
+    assert!(!info1.truncated);
+    assert_eq!(info1.stage2_omitted_clauses, 2);
+    assert_eq!(info1.total_omitted_clauses, 10);
+    cache.record_rendered_scoped(Some(&key_epoch0), &filtered1, &report1, &seqs);
+
+    // Turn 2: re-ordered strict subset [clause2, clause1] is completely suppressed.
+    let (filtered2, nonce2, saved2) =
+        cache.filter_envelope_scoped(Some(&key_epoch0), make_env(&[clause2, clause1]), &seqs);
+    assert_eq!(nonce1, nonce2);
+    assert!(filtered2.active_nodes.is_empty());
+    assert!(saved2 > 0);
+
+    // Turn 3: overlapping [clause2, clause5, clause1, clause6] emits compact delta [clause5, clause6].
+    let env_overlap = make_env(&[clause2, clause5, clause1, clause6]);
+    let (filtered3, _, saved3) =
+        cache.filter_envelope_scoped(Some(&key_epoch0), env_overlap.clone(), &seqs);
+    assert_eq!(filtered3.active_nodes.len(), 1);
+    assert_eq!(
+        filtered3.active_nodes[0].body,
+        format!("- {clause5}\n- {clause6}")
+    );
+    assert_eq!(filtered3.active_nodes[0].omitted_clauses, 8);
+    assert!(saved3 > 0);
+    let report3 = render_cortex_context_xml_with_report_for_query(
+        nonce1.as_deref().unwrap(),
+        &filtered3,
+        600,
+        Some("StatelessZeroDb O_NOFOLLOW"),
+    )
+    .expect("render turn 3");
+    cache.record_rendered_scoped(Some(&key_epoch0), &filtered3, &report3, &seqs);
+
+    // Turn 4: union subset [clause6, clause1, clause5, clause2] is completely suppressed.
+    let (filtered4, _, saved4) = cache.filter_envelope_scoped(
+        Some(&key_epoch0),
+        make_env(&[clause6, clause1, clause5, clause2]),
+        &seqs,
+    );
+    assert!(filtered4.active_nodes.is_empty());
+    assert!(saved4 > 0);
+
+    // Turn 5: compaction epoch reset re-emits the full slice cleanly with a fresh epoch nonce.
+    let (filtered5, nonce5, saved5) =
+        cache.filter_envelope_scoped(Some(&key_epoch1), env_overlap, &seqs);
+    assert_ne!(nonce1, nonce5);
+    assert_eq!(saved5, 0);
+    assert_eq!(filtered5.active_nodes.len(), 1);
+    assert_eq!(
+        filtered5.active_nodes[0].body,
+        format!("- {clause2}\n- {clause5}\n- {clause1}\n- {clause6}")
+    );
 }
