@@ -233,6 +233,39 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
     assert!(mut_set.contains(&vec!["policy".to_string(), "external-host".to_string()]));
     assert!(mut_set.contains(&vec!["policy".to_string(), "git-local-write".to_string()]));
 
+    // `ADR-0027`: `grant reauth-session` is strictly `MutatingForbidden` with zero subcommand/flag
+    // aliases, and `--allow-subagents` on `grant approve`/`add` is strictly boolean with zero aliases.
+    assert!(mut_set.contains(&vec!["grant".to_string(), "reauth-session".to_string()]));
+    let reauth_node = find_clap_node(&root, &["grant", "reauth-session"])
+        .expect("missing Clap node for `grant reauth-session`");
+    assert!(reauth_node.get_all_aliases().next().is_none());
+    for arg in reauth_node.get_arguments() {
+        assert!(
+            arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+            "ADR-0027 invariant violated: `grant reauth-session` arg `{}` must not declare aliases",
+            arg.get_id()
+        );
+    }
+    for grant_leaf in [&["grant", "approve"][..], &["grant", "add"][..]] {
+        let node = find_clap_node(&root, grant_leaf)
+            .unwrap_or_else(|| panic!("missing Clap node for {grant_leaf:?}"));
+        let allow_subagents = node
+            .get_arguments()
+            .find(|a| a.get_long() == Some("allow-subagents"))
+            .unwrap_or_else(|| panic!("missing `--allow-subagents` on {grant_leaf:?}"));
+        assert!(!allow_subagents.get_action().takes_values());
+        assert!(
+            allow_subagents
+                .get_all_aliases()
+                .is_none_or(|a| a.is_empty()),
+            "`--allow-subagents` on {grant_leaf:?} must not declare aliases"
+        );
+        assert!(matches!(
+            classify_cortex_cli_tokens(&[grant_leaf[0], grant_leaf[1], "--allow-subagents"]),
+            CortexCliClass::MutatingForbidden(_)
+        ));
+    }
+
     // Exhaustive: every Clap DFS leaf is classified, and zero stale entries exist.
     let union: BTreeSet<Vec<String>> = ro_set.union(&mut_set).cloned().collect();
     let unclassified: Vec<&Vec<String>> = clap_leaf_set.difference(&union).collect();
@@ -433,6 +466,11 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "cortex rules pack --allow-unsigned install foo.pack",
         "cortex policy external-host hands-off",
         "cortex policy git-local-write workspace-allowed",
+        "cortex grant reauth-session --pid 1234",
+        "cortex grant reauth-session --revoke-all",
+        "cortex grant reauth-session --help",
+        "cortex grant approve GRQ-12345678 --ttl 1h --allow-subagents",
+        "cortex grant add --path docs/ref --mode read --ttl 1h --allow-subagents",
         "cortex ci-check --sarif-out /tmp/x.sarif",
         "cortex ci-check --sarif-out=/tmp/x.sarif",
         "cortex ci-check --policy-approved",
@@ -606,6 +644,7 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "cortex ci-check --sarif-out /tmp/x.sarif",
         "cortex adr lint /tmp/outside.md",
         "cortex stats tokens",
+        "cortex grant reauth-session --pid 1234",
     ] {
         assert_eq!(
             eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,

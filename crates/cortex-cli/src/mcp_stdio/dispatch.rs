@@ -197,6 +197,7 @@ fn stage_request_access_offline(
         reason: req.reason,
         suggested_duration: req.suggested_duration,
         session_id: req.session_id,
+        request_subagent_read: req.request_subagent_read,
     };
     match crate::grants::stage_access_request_for_workspace(
         grants_dir,
@@ -584,6 +585,7 @@ where
                     "recursive",
                     "reason",
                     "suggested_duration",
+                    "request_subagent_read",
                 ],
                 "cortex_request_access",
             ) {
@@ -599,6 +601,18 @@ where
                 return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_request_access requires string `reason`", None);
             };
             let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let request_subagent_read = match args.get("request_subagent_read") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => {
+                    return jsonrpc_err(
+                        id,
+                        JSONRPC_INVALID_PARAMS,
+                        "cortex_request_access `request_subagent_read` must be a boolean",
+                        None,
+                    );
+                }
+            };
             let suggested_duration = args
                 .get("suggested_duration")
                 .and_then(Value::as_str)
@@ -610,6 +624,7 @@ where
                 reason: reason.to_string(),
                 suggested_duration,
                 session_id: session_id.map(ToOwned::to_owned),
+                request_subagent_read,
             };
 
             match connect_uds_classified_for_call(cfg, None).await {
@@ -843,6 +858,7 @@ mod tests {
                 reason: "Update deploy workflow".to_string(),
                 suggested_duration: Some("session".to_string()),
                 session_id: sid,
+                request_subagent_read: false,
             },
             &ws,
             &grants_dir,
@@ -888,6 +904,7 @@ mod tests {
                 reason: "Update build workflow".to_string(),
                 suggested_duration: Some("session".to_string()),
                 session_id: sid_spoof,
+                request_subagent_read: false,
             },
             &ws,
             &grants_dir,
@@ -1350,5 +1367,181 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adr0027_mcp_request_access_subagent_read_validation_and_advisory_hint() {
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        // 1. Manifest exposes boolean `request_subagent_read` on `cortex_request_access`.
+        let manifest = mcp_tools_manifest();
+        let req_tool = manifest["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "cortex_request_access")
+            .expect("cortex_request_access tool");
+        assert_eq!(
+            req_tool["inputSchema"]["properties"]["request_subagent_read"]["type"],
+            json!("boolean")
+        );
+
+        // 2. Non-boolean `request_subagent_read` fails closed with `JSONRPC_INVALID_PARAMS`.
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("build test runtime");
+        let cfg = McpBridgeConfig {
+            socket_path: PathBuf::from("/tmp/nonexistent-adr0027-req.sock"),
+            workspace_dir: PathBuf::from("/tmp"),
+            env_egress_mode: None,
+            local_endpoint_verified: false,
+            env_origin_trace_id: None,
+            rpc_timeout: Duration::from_secs(1),
+        };
+        for bad_val in [json!("true"), json!(1), json!(["yes"])] {
+            let reply = rt
+                .block_on(handle_mcp_request(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 701,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "cortex_request_access",
+                            "arguments": {
+                                "target": ".github/workflows/deploy.yml",
+                                "capability": "fs_read",
+                                "reason": "Subagent read audit",
+                                "request_subagent_read": bad_val
+                            }
+                        }
+                    }),
+                    &cfg,
+                ))
+                .expect("non-bool reply");
+            assert_eq!(reply["error"]["code"], JSONRPC_INVALID_PARAMS);
+        }
+
+        // 3. Valid Tier-2A `fs_read` + `request_subagent_read: true` stages advisory `--allow-subagents`,
+        //    while `fs_write`, `git_local_write`, Tier-2B `.env.local`, and `session` fail closed.
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root_tmp = std::env::temp_dir().join(format!("cx-mcp-subro-{}", &nonce[..12]));
+        let _ = std::fs::remove_dir_all(&root_tmp);
+        let home = root_tmp.join("home");
+        let cortex_home = root_tmp.join("cortex_home");
+        let grants_dir = cortex_home.join("grants");
+        let workspace = root_tmp.join("ws");
+        std::fs::create_dir_all(workspace.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(workspace.join("_genesis")).unwrap();
+        std::fs::create_dir_all(home.join("audit-refs")).unwrap();
+        std::fs::write(workspace.join("_genesis/constitution.yaml"), "axioms: []\n").unwrap();
+        std::fs::write(
+            workspace.join(".github/workflows/audit.yml"),
+            "name: audit\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join(".env.local"), "SECRET=1\n").unwrap();
+        let ext_ref = home.join("audit-refs/prior-findings.json");
+        std::fs::write(&ext_ref, "{}\n").unwrap();
+        let mut controls = cortex_core::policy_ratchet::PolicyControls::from_template(
+            cortex_core::policy_ratchet::PolicyTemplateKind::Balanced,
+        );
+        controls.external_host_policy =
+            Some(cortex_core::policy_ratchet::ExternalHostPolicy::StrictGrantRequired);
+        let lock = cortex_core::policy_ratchet::compute_policy_lock(&workspace, &controls, &[])
+            .expect("compute policy lock");
+        cortex_core::policy_ratchet::write_policy_lock_nofollow(&workspace, &lock)
+            .expect("write policy lock");
+        let ext_ref_str = ext_ref.to_string_lossy().to_string();
+
+        let ok_reply = stage_request_access_offline(
+            json!(702),
+            RequestAccessRequest {
+                target: ext_ref_str.clone(),
+                capability: "fs_read".to_string(),
+                recursive: false,
+                reason: "Subagent workflow inspection".to_string(),
+                suggested_duration: Some("15m".to_string()),
+                session_id: None,
+                request_subagent_read: true,
+            },
+            &workspace,
+            &grants_dir,
+            None,
+            Some(&home),
+        );
+        let ok_sc = ok_reply
+            .pointer("/result/structuredContent")
+            .expect("valid request_subagent_read structuredContent");
+        let ok_cmd = ok_sc["human_command"].as_str().expect("human_command");
+        assert!(
+            ok_cmd.ends_with("--ttl 15m --allow-subagents"),
+            "expected advisory --allow-subagents suffix, got: {ok_cmd}"
+        );
+        assert!(
+            ok_sc["warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--allow-subagents")
+        );
+        let ok_alts = ok_sc["alternatives"].as_array().expect("alternatives");
+        assert!(
+            ok_alts
+                .iter()
+                .all(|val| !val.as_str().unwrap_or("").contains("--session")),
+            "session alternative must be omitted for request_subagent_read: {ok_alts:?}"
+        );
+
+        for invalid_req in [
+            RequestAccessRequest {
+                target: ".github/workflows/audit.yml".to_string(),
+                capability: "fs_write".to_string(),
+                recursive: false,
+                reason: "Write disallowed".to_string(),
+                suggested_duration: Some("once".to_string()),
+                session_id: None,
+                request_subagent_read: true,
+            },
+            RequestAccessRequest {
+                target: "add,commit".to_string(),
+                capability: "git_local_write".to_string(),
+                recursive: false,
+                reason: "Git local disallowed".to_string(),
+                suggested_duration: Some("once".to_string()),
+                session_id: None,
+                request_subagent_read: true,
+            },
+            RequestAccessRequest {
+                target: ".env.local".to_string(),
+                capability: "fs_read".to_string(),
+                recursive: false,
+                reason: "Tier-2B disallowed".to_string(),
+                suggested_duration: Some("once".to_string()),
+                session_id: None,
+                request_subagent_read: true,
+            },
+            RequestAccessRequest {
+                target: ext_ref_str,
+                capability: "fs_read".to_string(),
+                recursive: false,
+                reason: "Session duration disallowed".to_string(),
+                suggested_duration: Some("session".to_string()),
+                session_id: Some("sess-1".to_string()),
+                request_subagent_read: true,
+            },
+        ] {
+            let err_reply = stage_request_access_offline(
+                json!(703),
+                invalid_req,
+                &workspace,
+                &grants_dir,
+                None,
+                Some(&home),
+            );
+            assert_eq!(
+                err_reply["error"]["code"], JSONRPC_INVALID_PARAMS,
+                "invalid request_subagent_read must fail with INVALID_PARAMS: {err_reply}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root_tmp);
     }
 }

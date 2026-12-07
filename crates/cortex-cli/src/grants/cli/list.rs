@@ -22,8 +22,29 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+fn tamper_err(err: impl std::fmt::Display) -> (CanonicalExitCode, String) {
+    (CanonicalExitCode::PolicyTamperDetected, err.to_string())
+}
+
+fn emit_cli_result<T>(
+    res: Result<T, (CanonicalExitCode, String)>,
+    render: impl FnOnce(T),
+) -> ExitCode {
+    match res {
+        Ok(val) => {
+            render(val);
+            ExitCode::SUCCESS
+        }
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            ExitCode::from(code)
+        }
+    }
+}
+
 /// Revoke a single grant or all grants (`all == true`) in `workspace_ns`, removing any `consumed/`
 /// and write receipts immediately and recording `GRANT_REVOKED` / `BREAK_GLASS_GRANT_REVOKED`.
+/// When `all == true`, also atomically revokes all workspace `reauth_sessions` under the same lock.
 pub fn revoke_grants_in_store(
     grants_dir: &Path,
     events_db_opt: Option<&Path>,
@@ -33,49 +54,68 @@ pub fn revoke_grants_in_store(
     revoked_by: &str,
     now_unix: u64,
 ) -> Result<Vec<String>, (CanonicalExitCode, String)> {
+    revoke_grants_and_reauth_in_store(
+        grants_dir,
+        events_db_opt,
+        workspace_ns,
+        grant_id_opt,
+        all,
+        revoked_by,
+        now_unix,
+    )
+    .map(|(revoked_grants, _)| revoked_grants)
+}
+
+/// Revoke workspace grants and (when `all == true`) all workspace `reauth_sessions` atomically
+/// under a single `grants.lock` acquisition (`ADR-0027` §2.3), returning
+/// `(revoked_grant_ids, revoked_reauth_ids)`.
+pub fn revoke_grants_and_reauth_in_store(
+    grants_dir: &Path,
+    events_db_opt: Option<&Path>,
+    workspace_ns: &str,
+    grant_id_opt: Option<&str>,
+    all: bool,
+    revoked_by: &str,
+    now_unix: u64,
+) -> Result<(Vec<String>, Vec<String>), (CanonicalExitCode, String)> {
     let ev_store_opt = open_events_store_for_cli(
         events_db_opt,
         "failed opening grant audit ledger before revoke",
     )?;
-    let _lock = acquire_grants_lock(grants_dir)
-        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
-    let key = load_or_create_grants_key(grants_dir)
-        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
-    let Some(mut snap) = load_verified_workspace_grants(grants_dir, workspace_ns)
-        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?
-    else {
-        return Ok(Vec::new());
-    };
+    let lock = acquire_grants_lock(grants_dir).map_err(tamper_err)?;
+    let key = load_or_create_grants_key(grants_dir).map_err(tamper_err)?;
 
     let now_iso = format_unix_to_rfc3339_utc(now_unix);
     let mut revoked_ids: Vec<(String, GrantTier)> = Vec::new();
-    for g in &mut snap.grants {
-        let should_revoke = all
-            || grant_id_opt.is_some_and(|gid| g.grant_id.eq_ignore_ascii_case(gid.trim()));
-        if should_revoke && g.status != GrantStatus::Revoked {
-            g.status = GrantStatus::Revoked;
-            g.revoked_at = Some(now_iso.clone());
-            if !snap.revoked_tombstones.contains(&g.grant_id) {
-                snap.revoked_tombstones.push(g.grant_id.clone());
+    if let Some(mut snap) =
+        load_verified_workspace_grants(grants_dir, workspace_ns).map_err(tamper_err)?
+    {
+        for g in &mut snap.grants {
+            let should_revoke =
+                all || grant_id_opt.is_some_and(|gid| g.grant_id.eq_ignore_ascii_case(gid.trim()));
+            if should_revoke && g.status != GrantStatus::Revoked {
+                g.status = GrantStatus::Revoked;
+                g.revoked_at = Some(now_iso.clone());
+                if !snap.revoked_tombstones.contains(&g.grant_id) {
+                    snap.revoked_tombstones.push(g.grant_id.clone());
+                }
+                revoked_ids.push((g.grant_id.clone(), g.tier));
             }
-            revoked_ids.push((g.grant_id.clone(), g.tier));
+        }
+
+        if !revoked_ids.is_empty() {
+            snap.updated_at = now_iso.clone();
+            save_verified_workspace_grants_locked(grants_dir, &key, &mut snap)
+                .map_err(tamper_err)?;
+
+            for (gid, _) in &revoked_ids {
+                remove_consumed_once_receipt(grants_dir, gid);
+                let _ = remove_write_receipts_locked(grants_dir, &key, workspace_ns, Some(gid));
+            }
         }
     }
 
-    if revoked_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    snap.updated_at = now_iso.clone();
-    save_verified_workspace_grants_locked(grants_dir, &key, &mut snap)
-        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
-
-    for (gid, _) in &revoked_ids {
-        remove_consumed_once_receipt(grants_dir, gid);
-        let _ = remove_write_receipts_locked(grants_dir, &key, workspace_ns, Some(gid));
-    }
-
-    if let Some(ev_store) = ev_store_opt {
+    if let Some(ref ev_store) = ev_store_opt {
         for (gid, tier) in &revoked_ids {
             ev_store
                 .mark_access_grant_revoked(gid, &now_iso, revoked_by)
@@ -108,7 +148,26 @@ pub fn revoke_grants_in_store(
         }
     }
 
-    Ok(revoked_ids.into_iter().map(|(id, _)| id).collect())
+    let revoked_reauth_ids = if all {
+        crate::grants::reauth::revoke_reauth_sessions_locked(
+            grants_dir,
+            &lock,
+            &key,
+            workspace_ns,
+            None,
+            true,
+            now_unix,
+            ev_store_opt.as_ref(),
+        )
+        .map_err(tamper_err)?
+    } else {
+        Vec::new()
+    };
+
+    Ok((
+        revoked_ids.into_iter().map(|(id, _)| id).collect(),
+        revoked_reauth_ids,
+    ))
 }
 
 /// Prune expired/consumed/revoked grants and stale pending requests in `workspace_ns`,
@@ -124,21 +183,19 @@ pub fn prune_grants_in_store(
         events_db_opt,
         "failed opening grant audit ledger before prune",
     )?;
-    let _lock = acquire_grants_lock(grants_dir)
-        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
+    let _lock = acquire_grants_lock(grants_dir).map_err(tamper_err)?;
     let expired_pending =
         prune_pending_requests_detailed_locked(grants_dir, workspace_ns, now_unix)
-            .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
+            .map_err(tamper_err)?;
     let pruned_pending = expired_pending.len();
     let now_iso = format_unix_to_rfc3339_utc(now_unix);
 
     let mut pruned_grants = 0usize;
     let mut expired_active_grants: Vec<(String, GrantTier, Option<String>)> = Vec::new();
-    if let Some(mut snap) = load_verified_workspace_grants(grants_dir, workspace_ns)
-        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?
+    if let Some(mut snap) =
+        load_verified_workspace_grants(grants_dir, workspace_ns).map_err(tamper_err)?
     {
-        let key = load_or_create_grants_key(grants_dir)
-            .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
+        let key = load_or_create_grants_key(grants_dir).map_err(tamper_err)?;
         let mut removed_ids = Vec::new();
         snap.grants.retain(|g| {
             let is_expired_active = g.status == GrantStatus::Active
@@ -156,7 +213,7 @@ pub fn prune_grants_in_store(
         if pruned_grants > 0 {
             snap.updated_at = now_iso.clone();
             save_verified_workspace_grants_locked(grants_dir, &key, &mut snap)
-                .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
+                .map_err(tamper_err)?;
             for gid in &removed_ids {
                 remove_consumed_once_receipt(grants_dir, gid);
                 let _ = remove_write_receipts_locked(grants_dir, &key, workspace_ns, Some(gid));
@@ -165,34 +222,20 @@ pub fn prune_grants_in_store(
     }
 
     if let Some(ev_store) = ev_store_opt {
-        for (gid, tier, expires_at) in &expired_active_grants {
-            let action = grant_audit_action(*tier, "expired");
-            let detail = json!({
-                "grant_id": gid,
-                "tier": tier.as_str(),
-                "kind": "active_grant",
-                "expires_at": expires_at,
+        let mut expired_entries: Vec<(GrantTier, String, String)> = expired_active_grants
+            .iter()
+            .map(|(gid, tier, expires_at)| {
+                let detail = json!({
+                    "grant_id": gid,
+                    "tier": tier.as_str(),
+                    "kind": "active_grant",
+                    "expires_at": expires_at,
+                })
+                .to_string();
+                (*tier, gid.clone(), detail)
             })
-            .to_string();
-            ev_store
-                .record_grant_audit_entry(
-                    &generate_audit_entry_id("AUD-EXP"),
-                    "human_tty_cli",
-                    &action,
-                    Some(gid),
-                    workspace_ns,
-                    &detail,
-                    &now_iso,
-                )
-                .map_err(|e| {
-                    map_events_store_cli_err(
-                        &format!("failed persisting `{action}` audit ledger entry"),
-                        e,
-                    )
-                })?;
-        }
+            .collect();
         for req in &expired_pending {
-            let action = grant_audit_action(req.tier, "expired");
             let detail = json!({
                 "request_id": req.request_id,
                 "tier": req.tier.as_str(),
@@ -200,21 +243,22 @@ pub fn prune_grants_in_store(
                 "expires_at": req.expires_at,
             })
             .to_string();
+            expired_entries.push((req.tier, req.request_id.clone(), detail));
+        }
+        for (tier, target_id, detail) in &expired_entries {
+            let action = grant_audit_action(*tier, "expired");
             ev_store
                 .record_grant_audit_entry(
                     &generate_audit_entry_id("AUD-EXP"),
                     "human_tty_cli",
                     &action,
-                    Some(&req.request_id),
+                    Some(target_id),
                     workspace_ns,
-                    &detail,
+                    detail,
                     &now_iso,
                 )
                 .map_err(|e| {
-                    map_events_store_cli_err(
-                        &format!("failed persisting `{action}` audit ledger entry"),
-                        e,
-                    )
+                    map_events_store_cli_err(&format!("failed persisting `{action}` audit"), e)
                 })?;
         }
         if pruned_grants > 0 || pruned_pending > 0 {
@@ -238,7 +282,10 @@ pub fn prune_grants_in_store(
                     &now_iso,
                 )
                 .map_err(|e| {
-                    map_events_store_cli_err("failed persisting `GRANT_PRUNED` audit ledger entry", e)
+                    map_events_store_cli_err(
+                        "failed persisting `GRANT_PRUNED` audit ledger entry",
+                        e,
+                    )
                 })?;
         }
     }
@@ -310,7 +357,11 @@ pub(super) fn run_grant_list(
         );
     } else {
         if !pending_only {
-            println!("Active/Matching Grants ({}) for {}:", grants.len(), ctx.ws_ns);
+            println!(
+                "Active/Matching Grants ({}) for {}:",
+                grants.len(),
+                ctx.ws_ns
+            );
             for g in &grants {
                 let status_label = if is_standing_grant_overdue(g, ctx.now_unix) {
                     "review_overdue"
@@ -375,7 +426,7 @@ pub(super) fn run_grant_revoke(
         Err(code) => return code,
     };
     let target_label = if all {
-        format!("ALL grants in {}", ctx.ws_ns)
+        format!("ALL grants and reauth sessions in {}", ctx.ws_ns)
     } else {
         grant_id_opt.unwrap_or_default().to_string()
     };
@@ -388,35 +439,40 @@ pub(super) fn run_grant_revoke(
         }
     };
 
-    match revoke_grants_in_store(
-        &ctx.grants_dir,
-        ctx.events_db.as_deref(),
-        &ctx.ws_ns,
-        grant_id_opt,
-        all,
-        &revoked_by,
-        ctx.now_unix,
-    ) {
-        Ok(ids) => {
+    emit_cli_result(
+        revoke_grants_and_reauth_in_store(
+            &ctx.grants_dir,
+            ctx.events_db.as_deref(),
+            &ctx.ws_ns,
+            grant_id_opt,
+            all,
+            &revoked_by,
+            ctx.now_unix,
+        ),
+        |(ids, reauth_ids)| {
             if json_out {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "workspace_ns": ctx.ws_ns,
                         "revoked": ids,
+                        "revoked_reauth_sessions": reauth_ids,
                     }))
                     .unwrap_or_default()
+                );
+            } else if all || !reauth_ids.is_empty() {
+                println!(
+                    "Revoked {} grant(s) ({}) and {} reauth session(s) ({})",
+                    ids.len(),
+                    ids.join(", "),
+                    reauth_ids.len(),
+                    reauth_ids.join(", ")
                 );
             } else {
                 println!("Revoked {} grant(s): {}", ids.len(), ids.join(", "));
             }
-            ExitCode::SUCCESS
-        }
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            ExitCode::from(code)
-        }
-    }
+        },
+    )
 }
 
 pub(super) fn run_grant_prune(workspace_opt: Option<PathBuf>, json_out: bool) -> ExitCode {
@@ -425,13 +481,14 @@ pub(super) fn run_grant_prune(workspace_opt: Option<PathBuf>, json_out: bool) ->
         Err(code) => return code,
     };
 
-    match prune_grants_in_store(
-        &ctx.grants_dir,
-        ctx.events_db.as_deref(),
-        &ctx.ws_ns,
-        ctx.now_unix,
-    ) {
-        Ok((pruned_grants, pruned_pending)) => {
+    emit_cli_result(
+        prune_grants_in_store(
+            &ctx.grants_dir,
+            ctx.events_db.as_deref(),
+            &ctx.ws_ns,
+            ctx.now_unix,
+        ),
+        |(pruned_grants, pruned_pending)| {
             if json_out {
                 println!(
                     "{}",
@@ -447,11 +504,6 @@ pub(super) fn run_grant_prune(workspace_opt: Option<PathBuf>, json_out: bool) ->
                     "Pruned {pruned_grants} inactive grant(s) and {pruned_pending} expired pending request(s)."
                 );
             }
-            ExitCode::SUCCESS
-        }
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            ExitCode::from(code)
-        }
-    }
+        },
+    )
 }

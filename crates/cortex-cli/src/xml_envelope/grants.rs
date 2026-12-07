@@ -12,11 +12,38 @@ use crate::grants::{
     load_verified_workspace_grants,
 };
 use cortex_core::grants::{
-    ActiveGrant, GrantDuration, GrantStatus, GrantTarget, is_grant_currently_valid,
-    parse_rfc3339_utc_to_unix, strip_path_prefix_ci,
+    ActiveGrant, GrantCapability, GrantDuration, GrantStatus, GrantTarget, GrantTier,
+    is_grant_currently_valid, is_grant_eligible_for_subagent_read, parse_rfc3339_utc_to_unix,
+    strip_path_prefix_ci,
 };
 use std::collections::HashMap;
 use std::path::Path;
+
+/// Visibility scope controlling which workspace grants may surface in `<active_grants>` (`ADR-0027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallGrantsVisibility {
+    /// Verified human parent (or re-authenticated orphan parent): sees all workspace grants.
+    AllWorkspaceGrants,
+    /// Quarantined subagent with a real `origin_trace_id`: sees strictly ephemeral Tier-2A
+    /// `FsRead` canonical path grants explicitly approved with `allow_subagents == true`.
+    SubagentReadOnlyOnly,
+    /// Unverified orphan (`__unverified_ancestry__:*`) or unverified peer: sees zero grants.
+    None,
+}
+
+/// Return `true` iff `grant` is an opt-in subagent-delegated ephemeral Tier-2A `FsRead` path grant (`ADR-0027`).
+pub fn is_grant_visible_to_subagent(grant: &ActiveGrant) -> bool {
+    is_grant_eligible_for_subagent_read(grant)
+}
+
+/// Return `true` iff an envelope [`ActiveGrantItem`] represents an opt-in ephemeral Tier-2A
+/// `FsRead` subagent grant (`ADR-0027`).
+pub fn is_grant_item_visible_to_subagent(item: &ActiveGrantItem) -> bool {
+    item.allow_subagents
+        && item.tier == GrantTier::Tier2Grantable.short_label()
+        && item.cap == GrantCapability::FsRead.as_str()
+        && matches!(item.mode.as_str(), "once" | "ttl")
+}
 
 fn format_grant_scope_display(
     target: &GrantTarget,
@@ -73,6 +100,7 @@ fn active_grant_to_item(
         mode: grant_mode_envelope_label(&grant.duration).to_string(),
         expires_at: grant.expires_at.clone(),
         status: status.to_string(),
+        allow_subagents: grant.allow_subagents,
     }
 }
 
@@ -100,6 +128,34 @@ pub fn load_recall_grants_for_workspace(
     home_dir: Option<&Path>,
     now_unix: u64,
 ) -> LoadedRecallGrants {
+    load_recall_grants_for_workspace_with_visibility(
+        grants_dir,
+        workspace_root,
+        workspace_ns,
+        session_id,
+        home_dir,
+        now_unix,
+        RecallGrantsVisibility::AllWorkspaceGrants,
+    )
+}
+
+/// Load verified workspace grants from `$CORTEX_HOME/grants/` applying 3-state `ADR-0027` visibility:
+/// - `AllWorkspaceGrants`: all active and inactive workspace grants
+/// - `SubagentReadOnlyOnly`: strictly `is_grant_visible_to_subagent(grant)` for BOTH `active` AND
+///   `inactive` (never exposing write, `GitLocalWrite`, Tier-2B, parent-only grants/revocations, or `reason`)
+/// - `None`: empty `LoadedRecallGrants::default()` with zero store reads
+pub fn load_recall_grants_for_workspace_with_visibility(
+    grants_dir: &Path,
+    workspace_root: &Path,
+    workspace_ns: &str,
+    session_id: Option<&str>,
+    home_dir: Option<&Path>,
+    now_unix: u64,
+    visibility: RecallGrantsVisibility,
+) -> LoadedRecallGrants {
+    if visibility == RecallGrantsVisibility::None {
+        return LoadedRecallGrants::default();
+    }
     let Ok(Some(snap)) = load_verified_workspace_grants(grants_dir, workspace_ns) else {
         return LoadedRecallGrants::default();
     };
@@ -110,6 +166,11 @@ pub fn load_recall_grants_for_workspace(
     let mut inactive: HashMap<String, ActiveGrantItem> = HashMap::new();
 
     for grant in &snap.grants {
+        if visibility == RecallGrantsVisibility::SubagentReadOnlyOnly
+            && !is_grant_visible_to_subagent(grant)
+        {
+            continue;
+        }
         let once_consumed = matches!(grant.duration, GrantDuration::Once { .. })
             && consumed_once_receipt_path(grants_dir, &grant.grant_id)
                 .is_ok_and(|path| path.exists());

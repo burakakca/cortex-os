@@ -3,14 +3,13 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    build_policy_tamper_warning_xml, collect_stateless_fallback_candidates,
-    is_offline_subagent_process, load_stateless_recall_grants,
+    StatelessCandidatesOutcome, build_policy_tamper_warning_xml,
+    collect_stateless_fallback_candidates, load_stateless_recall_grants_with_visibility,
     render_stateless_fallback_xml_with_report, workspace_has_cortex_markers,
-    StatelessCandidatesOutcome,
 };
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::ipc::{constant_time_eq, current_euid};
-use crate::xml_envelope::{ActiveGrantItem, LoadedRecallGrants, RecallNodeItem};
+use crate::xml_envelope::{ActiveGrantItem, RecallGrantsVisibility, RecallNodeItem};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -109,6 +108,7 @@ fn compute_uid_key_and_hash(canonical_ws: &Path, item: &RecallNodeItem) -> (Stri
 
 fn compute_grant_state_hash(canonical_ws: &Path, item: &ActiveGrantItem) -> String {
     let ws = canonical_ws.to_string_lossy();
+    let subagent_flag = [u8::from(item.allow_subagents)];
     let mut h = blake3::Hasher::new();
     for f in [
         ws.as_bytes(),
@@ -119,6 +119,7 @@ fn compute_grant_state_hash(canonical_ws: &Path, item: &ActiveGrantItem) -> Stri
         item.mode.as_bytes(),
         item.expires_at.as_deref().unwrap_or("").as_bytes(),
         item.status.as_bytes(),
+        &subagent_flag,
     ] {
         h.update(f);
         h.update(b"\0");
@@ -501,20 +502,17 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
     };
     let (wall_secs, now_nanos) = current_unix_time();
     let now_secs = now_secs_override.unwrap_or(wall_secs);
-    let is_subagent = is_offline_subagent_process(origin_trace_override);
     let sid_opt = normalize_session_id(session_key_opt);
-    let loaded_grants = if is_subagent {
-        LoadedRecallGrants::default()
-    } else {
-        load_stateless_recall_grants(
+    let (grants_visibility, resolved_trace_opt, loaded_grants) =
+        load_stateless_recall_grants_with_visibility(
             workspace_root,
             sid_opt,
             now_secs,
             grants_dir_override,
             home_override,
             origin_trace_override,
-        )
-    };
+        );
+    let grants_visible = grants_visibility != RecallGrantsVisibility::None;
 
     let Some(sid) = sid_opt else {
         if node_candidates.is_empty() && loaded_grants.active.is_empty() {
@@ -531,11 +529,7 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
     };
 
     let canonical_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let trace_opt = origin_trace_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(current_origin_trace_id);
+    let trace_opt = resolved_trace_opt.or_else(current_origin_trace_id);
     let scope_hex = compute_session_scope_hex_with_epoch(
         &canonical_ws,
         sid,
@@ -568,7 +562,7 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
         }
     }
 
-    let has_seen_active_grants = !is_subagent
+    let has_seen_active_grants = grants_visible
         && seen
             .iter()
             .any(|(k, (h, _))| k.starts_with("grt:") && h.starts_with("active:"));
@@ -588,7 +582,7 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
 
     let mut delta_grants: Vec<ActiveGrantItem> = Vec::new();
     let mut delta_grant_states: HashMap<String, (String, String)> = HashMap::new();
-    if !is_subagent {
+    if grants_visible {
         let mut active_ids: HashSet<String> = HashSet::with_capacity(loaded_grants.active.len());
         for g in loaded_grants.active {
             active_ids.insert(g.grant_id.clone());
@@ -622,6 +616,8 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
                     mode: "unknown".to_string(),
                     expires_at: None,
                     status: "revoked".to_string(),
+                    allow_subagents: grants_visibility
+                        == RecallGrantsVisibility::SubagentReadOnlyOnly,
                 }
             };
             let k = format!("grt:{gid}");
@@ -1234,6 +1230,246 @@ mod tests {
             StepFastPathDecision::RunRecall {
                 implicit_reset_epoch: None
             }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn adr0027_offline_dedup_subagent_visibility_delta_and_unverified_orphan_isolation() {
+        use cortex_core::grants::{
+            ActiveGrant, GRANT_STORE_SCHEMA_VERSION, GrantStatus, GrantStoreSnapshot,
+        };
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-offline-vis-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let cortex_home = base.join("cortex_home");
+        let grants_dir = cortex_home.join("grants");
+        let workspace = base.join("repo");
+        fs::create_dir_all(workspace.join(".github/workflows")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            workspace.join(".github/workflows/sub-ro.yml"),
+            "name: sub\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".github/workflows/parent-wr.yml"),
+            "name: parent\n",
+        )
+        .unwrap();
+
+        let ws_ns = super::super::resolve_workspace_namespace_readonly(&workspace);
+        let (now, _) = current_unix_time();
+        let sub_cls = crate::grants::classify_target_for_workspace(
+            ".github/workflows/sub-ro.yml",
+            &workspace,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
+        let parent_cls = crate::grants::classify_target_for_workspace(
+            ".github/workflows/parent-wr.yml",
+            &workspace,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
+
+        let mut snap = GrantStoreSnapshot {
+            schema_version: GRANT_STORE_SCHEMA_VERSION,
+            workspace_ns: ws_ns.clone(),
+            store_generation: 0,
+            updated_at: format_unix_to_rfc3339_utc(now),
+            grants: vec![
+                ActiveGrant {
+                    grant_id: "GRT-OFF-SUB-RO".to_string(),
+                    request_id: None,
+                    workspace_ns: ws_ns.clone(),
+                    tier: GrantTier::Tier2Grantable,
+                    capability: GrantCapability::FsRead,
+                    target: GrantTarget::Path {
+                        canonical_path: sub_cls.canonical_path,
+                        recursive: false,
+                        anchor_ancestor: None,
+                        rel_tail: None,
+                    },
+                    duration: GrantDuration::Ttl { ttl_secs: 1800 },
+                    status: GrantStatus::Active,
+                    reason: "OFFLINE_SUB_REASON_DO_NOT_LEAK".to_string(),
+                    approved_by: "human_tty_pin".to_string(),
+                    created_at: format_unix_to_rfc3339_utc(now),
+                    created_at_unix: now,
+                    expires_at: Some(format_unix_to_rfc3339_utc(now + 1800)),
+                    expires_at_unix: Some(now + 1800),
+                    consumed_at: None,
+                    revoked_at: None,
+                    use_count: 0,
+                    allow_subagents: true,
+                    mac_hex: String::new(),
+                },
+                ActiveGrant {
+                    grant_id: "GRT-OFF-PARENT-WR".to_string(),
+                    request_id: None,
+                    workspace_ns: ws_ns.clone(),
+                    tier: GrantTier::Tier2Grantable,
+                    capability: GrantCapability::FsWrite,
+                    target: GrantTarget::Path {
+                        canonical_path: parent_cls.canonical_path,
+                        recursive: false,
+                        anchor_ancestor: None,
+                        rel_tail: None,
+                    },
+                    duration: GrantDuration::Once { max_idle_secs: 600 },
+                    status: GrantStatus::Active,
+                    reason: "OFFLINE_PARENT_REASON_DO_NOT_LEAK".to_string(),
+                    approved_by: "human_tty_pin".to_string(),
+                    created_at: format_unix_to_rfc3339_utc(now),
+                    created_at_unix: now,
+                    expires_at: Some(format_unix_to_rfc3339_utc(now + 600)),
+                    expires_at_unix: Some(now + 600),
+                    consumed_at: None,
+                    revoked_at: None,
+                    use_count: 0,
+                    allow_subagents: false,
+                    mac_hex: String::new(),
+                },
+            ],
+            revoked_tombstones: Vec::new(),
+            store_mac_hex: String::new(),
+        };
+        {
+            let _lock = crate::grants::acquire_grants_lock(&grants_dir).unwrap();
+            let key = crate::grants::load_or_create_grants_key(&grants_dir).unwrap();
+            crate::grants::save_verified_workspace_grants_locked(&grants_dir, &key, &mut snap)
+                .unwrap();
+        }
+
+        // 1. Unverified orphan (`__unverified_ancestry__:*`) MUST receive 0 grants!
+        let orphan_out = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &workspace,
+            "workflow",
+            Some("sess-off-vis"),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            Some("__unverified_ancestry__:pid1_untrusted"),
+            Some(now + 1),
+        );
+        assert_eq!(orphan_out, StatelessFallbackOutcome::NoLocalSnapshot);
+
+        // 2. Real subagent sees ONLY `GRT-OFF-SUB-RO` on Turn 1, suppresses on Turn 2, ignores
+        //    parent revocation, and receives one-shot `"revoked"` delta on subagent grant revocation.
+        let sub_t1 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &workspace,
+            "workflow",
+            Some("sess-off-vis"),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            Some("trace-sub-off-vis"),
+            Some(now + 2),
+        );
+        let sub_xml1 = match sub_t1 {
+            StatelessFallbackOutcome::Emit(xml) => xml,
+            other => panic!("expected Emit for subagent Turn 1, got {other:?}"),
+        };
+        assert!(sub_xml1.contains("GRT-OFF-SUB-RO"));
+        assert!(!sub_xml1.contains("GRT-OFF-PARENT-WR"));
+        assert!(!sub_xml1.contains("OFFLINE_SUB_REASON_DO_NOT_LEAK"));
+        assert!(!sub_xml1.contains("OFFLINE_PARENT_REASON_DO_NOT_LEAK"));
+
+        let sub_t2 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &workspace,
+            "workflow",
+            Some("sess-off-vis"),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            Some("trace-sub-off-vis"),
+            Some(now + 3),
+        );
+        assert_eq!(sub_t2, StatelessFallbackOutcome::AlreadyEmittedForSession);
+
+        crate::grants::revoke_grants_in_store(
+            &grants_dir,
+            None,
+            &ws_ns,
+            Some("GRT-OFF-PARENT-WR"),
+            false,
+            "human_tty_pin",
+            now + 4,
+        )
+        .unwrap();
+        let sub_t2b = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &workspace,
+            "workflow",
+            Some("sess-off-vis"),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            Some("trace-sub-off-vis"),
+            Some(now + 5),
+        );
+        assert_eq!(sub_t2b, StatelessFallbackOutcome::AlreadyEmittedForSession);
+
+        crate::grants::revoke_grants_in_store(
+            &grants_dir,
+            None,
+            &ws_ns,
+            Some("GRT-OFF-SUB-RO"),
+            false,
+            "human_tty_pin",
+            now + 6,
+        )
+        .unwrap();
+        let sub_t3 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &workspace,
+            "workflow",
+            Some("sess-off-vis"),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            Some("trace-sub-off-vis"),
+            Some(now + 7),
+        );
+        let sub_xml3 = match sub_t3 {
+            StatelessFallbackOutcome::Emit(xml) => xml,
+            other => panic!("expected Emit revoked delta for subagent Turn 3, got {other:?}"),
+        };
+        assert!(sub_xml3.contains("GRT-OFF-SUB-RO"));
+        assert!(sub_xml3.contains("status=\"revoked\""));
+
+        let sub_t4 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &workspace,
+            "workflow",
+            Some("sess-off-vis"),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            Some("trace-sub-off-vis"),
+            Some(now + 8),
+        );
+        assert_eq!(sub_t4, StatelessFallbackOutcome::NoLocalSnapshot);
+
+        // 3. `compute_grant_state_hash` incorporates `allow_subagents`.
+        let item_parent = ActiveGrantItem {
+            grant_id: "GRT-HASH".to_string(),
+            tier: "2a".to_string(),
+            cap: "fs_read".to_string(),
+            scope: ".github/workflows/sub-ro.yml".to_string(),
+            mode: "ttl".to_string(),
+            expires_at: None,
+            status: "active".to_string(),
+            allow_subagents: false,
+        };
+        let mut item_sub = item_parent.clone();
+        item_sub.allow_subagents = true;
+        assert_ne!(
+            compute_grant_state_hash(&workspace, &item_parent),
+            compute_grant_state_hash(&workspace, &item_sub)
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -15,9 +15,10 @@ use crate::ipc::{
     SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
 };
 use crate::xml_envelope::{
-    generate_csprng_nonce_128, load_recall_grants_for_workspace,
-    render_cortex_context_xml_with_report_for_query, CodeSymbolItem, LoadedRecallGrants,
-    RecallEnvelopeData, RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
+    CodeSymbolItem, LoadedRecallGrants, RecallEnvelopeData, RecallGrantsVisibility, RecallNodeItem,
+    ReviewReminderItem, RevokedDecisionItem, generate_csprng_nonce_128,
+    is_grant_item_visible_to_subagent, load_recall_grants_for_workspace_with_visibility,
+    render_cortex_context_xml_with_report_for_query,
 };
 use cortex_core::{execute_hybrid_recall_for_paths, RecallRequest, Sensitivity};
 use std::collections::{HashMap, HashSet};
@@ -331,34 +332,90 @@ impl RecallBackend for CortexCoreBackend {
     }
 }
 
+/// Prefix set on `origin_trace_id` when OS peer ancestry is unverified (`ADR-0005`, `ADR-0027`).
+pub(crate) const UNVERIFIED_ANCESTRY_TRACE_PREFIX: &str = "__unverified_ancestry__:";
+
+/// Resolve 3-state `<active_grants>` visibility for an authenticated UDS recall session (`ADR-0027`).
+///
+/// Never exposes `allow_subagents` grants to `UnverifiedOrphan` (`__unverified_ancestry__:*`) or
+/// unverified peers (`peer_privilege_verified == false`).
+pub(crate) fn resolve_session_recall_grants_visibility(
+    session: &AuthenticatedSession,
+) -> RecallGrantsVisibility {
+    if let Some(trace) = session
+        .origin_trace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+    {
+        if trace.starts_with(UNVERIFIED_ANCESTRY_TRACE_PREFIX) {
+            RecallGrantsVisibility::None
+        } else {
+            RecallGrantsVisibility::SubagentReadOnlyOnly
+        }
+    } else if session.peer_privilege_verified {
+        RecallGrantsVisibility::AllWorkspaceGrants
+    } else {
+        RecallGrantsVisibility::None
+    }
+}
+
 /// Defense-in-depth post-filter guaranteeing `PROVISIONAL` nodes never leave `recall_context`,
 /// `local_only` records never leave when `effective_egress_mode != "strictly_local"`, and
-/// subagents (`origin_trace_id.is_some()`) never see `<active_grants>` (`ADR-0002` §4).
+/// `<active_grants>` honors strict 3-state `ADR-0027` visibility.
+#[cfg(test)]
 pub(crate) fn enforce_epistemic_and_egress_wall(
-    mut envelope: RecallEnvelopeData,
+    envelope: RecallEnvelopeData,
     effective_egress_mode: &str,
     is_subagent: bool,
 ) -> RecallEnvelopeData {
+    let visibility = if is_subagent {
+        RecallGrantsVisibility::None
+    } else {
+        RecallGrantsVisibility::AllWorkspaceGrants
+    };
+    enforce_epistemic_and_egress_wall_with_visibility(envelope, effective_egress_mode, visibility)
+}
+
+/// Defense-in-depth post-filter enforcing epistemic status, egress ceiling, and 3-state
+/// `<active_grants>` visibility (`ADR-0002` §4, `ADR-0027`).
+pub(crate) fn enforce_epistemic_and_egress_wall_with_visibility(
+    mut envelope: RecallEnvelopeData,
+    effective_egress_mode: &str,
+    visibility: RecallGrantsVisibility,
+) -> RecallEnvelopeData {
     let allow_local_only = effective_egress_mode == "strictly_local";
-    envelope.active_nodes.retain(|n| {
+    envelope.active_nodes.retain(|node| {
         let verified = matches!(
-            n.epistemic_status.as_str(),
+            node.epistemic_status.as_str(),
             "HUMAN_VERIFIED" | "CONSTITUTIONAL"
         );
-        let sens_ok = allow_local_only || n.sensitivity != "local_only";
+        let sens_ok = allow_local_only || node.sensitivity != "local_only";
         verified && sens_ok
     });
     if !allow_local_only {
         envelope
             .revoked_decisions
-            .retain(|r| r.sensitivity != "local_only");
+            .retain(|revoked| revoked.sensitivity != "local_only");
     }
-    let live_uids: HashSet<&str> = envelope.active_nodes.iter().map(|n| n.uid.as_str()).collect();
+    let live_uids: HashSet<&str> = envelope
+        .active_nodes
+        .iter()
+        .map(|node| node.uid.as_str())
+        .collect();
     envelope
         .review_reminders
         .retain(|rem| live_uids.contains(rem.uid.as_str()));
-    if is_subagent {
-        envelope.active_grants.clear();
+    match visibility {
+        RecallGrantsVisibility::AllWorkspaceGrants => {}
+        RecallGrantsVisibility::SubagentReadOnlyOnly => {
+            envelope
+                .active_grants
+                .retain(is_grant_item_visible_to_subagent);
+        }
+        RecallGrantsVisibility::None => {
+            envelope.active_grants.clear();
+        }
     }
     envelope
 }
@@ -382,6 +439,21 @@ pub(crate) fn execute_recall_context(
         active_paths: req.active_paths.clone(),
     };
 
+    let grants_visibility = resolve_session_recall_grants_visibility(session);
+    // Isolate dedup scope keys across verified parent, quarantined subagent, and unverified peer
+    // so an unverified peer can never collide on a parent's cached `sent_grants` (`ADR-0027`).
+    let scope_origin_trace = match grants_visibility {
+        RecallGrantsVisibility::None => Some(
+            session
+                .origin_trace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+                .unwrap_or("__unverified_ancestry__:unprivileged_peer"),
+        ),
+        RecallGrantsVisibility::AllWorkspaceGrants
+        | RecallGrantsVisibility::SubagentReadOnlyOnly => session.origin_trace_id.as_deref(),
+    };
     let scoped_key_opt = req
         .session_id
         .as_deref()
@@ -392,7 +464,7 @@ pub(crate) fn execute_recall_context(
                 sid,
                 &params.namespace,
                 session.effective_egress_mode,
-                session.origin_trace_id.as_deref(),
+                scope_origin_trace,
                 req.compaction_epoch.as_deref(),
             )
         });
@@ -436,21 +508,20 @@ pub(crate) fn execute_recall_context(
             .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
     };
 
-    let is_subagent = session.is_subagent();
-    let loaded_grants = if !is_subagent {
+    let loaded_grants = if grants_visibility != RecallGrantsVisibility::None {
         let cortex_backend = state.backend.as_cortex_backend();
         let ch_env = cortex_backend
             .and_then(|cb| cb.cortex_home_override.clone())
             .or_else(|| {
                 std::env::var_os("CORTEX_HOME")
-                    .filter(|v| !v.is_empty())
+                    .filter(|val| !val.is_empty())
                     .map(PathBuf::from)
             });
         let home_env = cortex_backend
             .and_then(|cb| cb.home_dir_override.clone())
             .or_else(|| {
                 std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
+                    .filter(|val| !val.is_empty())
                     .map(PathBuf::from)
             });
         let grants_dir_opt = crate::grants::resolve_strict_cortex_home_with_env(
@@ -466,13 +537,14 @@ pub(crate) fn execute_recall_context(
         grants_dir_opt
             .as_deref()
             .map(|gd| {
-                load_recall_grants_for_workspace(
+                load_recall_grants_for_workspace_with_visibility(
                     gd,
                     &session.canonical_workspace_root,
                     &session.bound_namespace,
                     req.session_id.as_deref(),
                     home_env.as_deref(),
                     now_unix,
+                    grants_visibility,
                 )
             })
             .unwrap_or_default()
@@ -480,22 +552,25 @@ pub(crate) fn execute_recall_context(
         LoadedRecallGrants::default()
     };
 
-    if !is_subagent && raw_out.envelope.active_grants.is_empty() {
+    if grants_visibility != RecallGrantsVisibility::None
+        && raw_out.envelope.active_grants.is_empty()
+    {
         raw_out.envelope.active_grants = loaded_grants.active;
     }
 
-    let sanitized = enforce_epistemic_and_egress_wall(
+    let sanitized = enforce_epistemic_and_egress_wall_with_visibility(
         raw_out.envelope,
         session.effective_egress_mode,
-        is_subagent,
+        grants_visibility,
     );
     let (deduped, session_nonce_opt, saved_tokens) = state
         .session_dedup
-        .filter_envelope_scoped_with_grant_deltas(
+        .filter_envelope_scoped_with_grant_visibility(
             scoped_key_opt.as_deref(),
             sanitized,
             &raw_out.node_wal_seqs,
             &loaded_grants.inactive,
+            grants_visibility,
         );
 
     let nonce = match session_nonce_opt {
@@ -550,6 +625,7 @@ pub(crate) fn execute_request_access(
         reason: req.reason.clone(),
         suggested_duration: req.suggested_duration.clone(),
         session_id: req.session_id.clone(),
+        request_subagent_read: req.request_subagent_read,
     };
     let out = crate::grants::stage_access_request_for_workspace(
         &grants_dir,
@@ -1710,6 +1786,343 @@ mod tests {
         .expect("turn 4 followup standing-rule suppression");
         assert_eq!(turn4_followup.matched_nodes, 0);
         assert!(!turn4_followup.xml_context.contains("RULE-STAND-01"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn adr0027_recall_grants_3state_visibility_subagent_unverified_orphan_and_parent() {
+        use crate::xml_envelope::ActiveGrantItem;
+        use cortex_core::grants::{
+            ActiveGrant, GRANT_STORE_SCHEMA_VERSION, GrantStatus, GrantStoreSnapshot,
+        };
+
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-rpc-vis-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let cortex_home = base.join("cortex_home");
+        let grants_dir = cortex_home.join("grants");
+        let workspace = base.join("repo");
+        fs::create_dir_all(workspace.join(".github/workflows")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            workspace.join(".github/workflows/sub-ro.yml"),
+            "name: sub-ro\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".github/workflows/parent-ro.yml"),
+            "name: parent-ro\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".github/workflows/parent-wr.yml"),
+            "name: parent-wr\n",
+        )
+        .unwrap();
+        fs::write(workspace.join(".env.local"), "API_KEY=secret\n").unwrap();
+        let ws_canon = fs::canonicalize(&workspace).unwrap();
+        let ws_ns = "ws:11223344556677889900aabbccddeeff";
+
+        let now = 1_795_000_000u64;
+        let now_iso = format_unix_to_rfc3339_utc(now + 10);
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let backend = Arc::new(
+            CortexCoreBackend::with_now_iso(engine, &now_iso)
+                .with_home_dir(&home)
+                .with_cortex_home(&cortex_home),
+        );
+        let cfg = DaemonConfig {
+            socket_path: base.join("serve.sock"),
+            launchd_socket_name: None,
+            systemd_notify: false,
+            local_endpoint_verified: false,
+            expected_version: "3.18.0".to_string(),
+            expected_build_hash: "test-hash".to_string(),
+            code_db_sub_budget: std::time::Duration::from_millis(15),
+        };
+        let state = DaemonState::new(
+            cfg,
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+
+        let classify = |rel: &str| {
+            crate::grants::classify_target_for_workspace(
+                rel,
+                &ws_canon,
+                Some(&home),
+                Some(&cortex_home),
+            )
+            .unwrap()
+        };
+        let sub_ro_cls = classify(".github/workflows/sub-ro.yml");
+        let parent_ro_cls = classify(".github/workflows/parent-ro.yml");
+        let parent_wr_cls = classify(".github/workflows/parent-wr.yml");
+        let t2b_cls = classify(".env.local");
+
+        let mk_grant = |grant_id: &str,
+                        tier: GrantTier,
+                        capability: GrantCapability,
+                        canonical_path: String,
+                        duration: GrantDuration,
+                        allow_subagents: bool,
+                        reason: &str,
+                        ttl_secs: u64| ActiveGrant {
+            grant_id: grant_id.to_string(),
+            request_id: None,
+            workspace_ns: ws_ns.to_string(),
+            tier,
+            capability,
+            target: GrantTarget::Path {
+                canonical_path,
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            duration,
+            status: GrantStatus::Active,
+            reason: reason.to_string(),
+            approved_by: "human_tty_pin".to_string(),
+            created_at: format_unix_to_rfc3339_utc(now),
+            created_at_unix: now,
+            expires_at: Some(format_unix_to_rfc3339_utc(now + ttl_secs)),
+            expires_at_unix: Some(now + ttl_secs),
+            consumed_at: None,
+            revoked_at: None,
+            use_count: 0,
+            allow_subagents,
+            mac_hex: String::new(),
+        };
+
+        let mut snap = GrantStoreSnapshot {
+            schema_version: GRANT_STORE_SCHEMA_VERSION,
+            workspace_ns: ws_ns.to_string(),
+            store_generation: 0,
+            updated_at: format_unix_to_rfc3339_utc(now),
+            grants: vec![
+                mk_grant(
+                    "GRT-RPC-SUB-RO",
+                    GrantTier::Tier2Grantable,
+                    GrantCapability::FsRead,
+                    sub_ro_cls.canonical_path,
+                    GrantDuration::Ttl { ttl_secs: 1800 },
+                    true,
+                    "SUB_RO_SECRET_REASON",
+                    1800,
+                ),
+                mk_grant(
+                    "GRT-RPC-PARENT-RO",
+                    GrantTier::Tier2Grantable,
+                    GrantCapability::FsRead,
+                    parent_ro_cls.canonical_path,
+                    GrantDuration::Ttl { ttl_secs: 1800 },
+                    false,
+                    "PARENT_RO_SECRET_REASON",
+                    1800,
+                ),
+                mk_grant(
+                    "GRT-RPC-PARENT-WR",
+                    GrantTier::Tier2Grantable,
+                    GrantCapability::FsWrite,
+                    parent_wr_cls.canonical_path,
+                    GrantDuration::Once { max_idle_secs: 600 },
+                    false,
+                    "PARENT_WR_SECRET_REASON",
+                    600,
+                ),
+                mk_grant(
+                    "GRT-RPC-T2B-RO",
+                    GrantTier::Tier2SensitiveBreakGlass,
+                    GrantCapability::FsRead,
+                    t2b_cls.canonical_path,
+                    GrantDuration::Ttl { ttl_secs: 900 },
+                    false,
+                    "T2B_RO_SECRET_REASON",
+                    900,
+                ),
+            ],
+            revoked_tombstones: Vec::new(),
+            store_mac_hex: String::new(),
+        };
+        {
+            let _lock = crate::grants::acquire_grants_lock(&grants_dir).unwrap();
+            let key = crate::grants::load_or_create_grants_key(&grants_dir).unwrap();
+            crate::grants::save_verified_workspace_grants_locked(&grants_dir, &key, &mut snap)
+                .unwrap();
+        }
+
+        let req = RecallContextRequest {
+            query: "workflow audit".to_string(),
+            namespace: None,
+            token_budget: 1200,
+            session_id: Some("sess-adr0027-rpc".to_string()),
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+        };
+
+        // 1. Unverified orphan (`__unverified_ancestry__:*`): MUST see 0 grants!
+        let orphan_session = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: Some("__unverified_ancestry__:pid1_untrusted".to_string()),
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: false,
+        };
+        assert_eq!(
+            resolve_session_recall_grants_visibility(&orphan_session),
+            RecallGrantsVisibility::None
+        );
+        let orphan_resp = execute_recall_context(&req, &orphan_session, &state).unwrap();
+        assert_eq!(orphan_resp.active_grants_count, 0);
+        assert!(!orphan_resp.xml_context.contains("<active_grants>"));
+        assert!(!orphan_resp.xml_context.contains("GRT-RPC-SUB-RO"));
+
+        // 2. Unverified peer (`origin_trace_id: None`, `peer_privilege_verified: false`): 0 grants!
+        let unverified_peer = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: None,
+            peer_privilege_verified: false,
+        };
+        assert_eq!(
+            resolve_session_recall_grants_visibility(&unverified_peer),
+            RecallGrantsVisibility::None
+        );
+        let unverified_resp = execute_recall_context(&req, &unverified_peer, &state).unwrap();
+        assert_eq!(unverified_resp.active_grants_count, 0);
+        assert!(!unverified_resp.xml_context.contains("<active_grants>"));
+
+        // 3. Real subagent (`origin_trace_id: Some("trace-sub-ro")`): sees strictly `GRT-RPC-SUB-RO`!
+        let subagent_session = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: Some("trace-sub-ro".to_string()),
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: false,
+        };
+        assert_eq!(
+            resolve_session_recall_grants_visibility(&subagent_session),
+            RecallGrantsVisibility::SubagentReadOnlyOnly
+        );
+        let sub_t1 = execute_recall_context(&req, &subagent_session, &state).unwrap();
+        assert_eq!(sub_t1.active_grants_count, 1);
+        assert!(sub_t1.xml_context.contains("GRT-RPC-SUB-RO"));
+        for forbidden in [
+            "GRT-RPC-PARENT-RO",
+            "GRT-RPC-PARENT-WR",
+            "GRT-RPC-T2B-RO",
+            "SUB_RO_SECRET_REASON",
+            "PARENT_RO_SECRET_REASON",
+            "PARENT_WR_SECRET_REASON",
+            "T2B_RO_SECRET_REASON",
+        ] {
+            assert!(
+                !sub_t1.xml_context.contains(forbidden),
+                "subagent RPC recall leaked `{forbidden}`: {}",
+                sub_t1.xml_context
+            );
+        }
+
+        // Turn 2: unchanged -> suppressed.
+        let sub_t2 = execute_recall_context(&req, &subagent_session, &state).unwrap();
+        assert_eq!(sub_t2.active_grants_count, 0);
+
+        // Revoking a parent-only grant emits ZERO delta to subagent.
+        crate::grants::revoke_grants_in_store(
+            &grants_dir,
+            None,
+            ws_ns,
+            Some("GRT-RPC-PARENT-WR"),
+            false,
+            "human_tty_pin",
+            now + 15,
+        )
+        .unwrap();
+        let sub_t2b = execute_recall_context(&req, &subagent_session, &state).unwrap();
+        assert_eq!(sub_t2b.active_grants_count, 0);
+        assert!(!sub_t2b.xml_context.contains("GRT-RPC-PARENT-WR"));
+
+        // 4. Verified human parent sees all remaining active workspace grants (3 active).
+        let parent_session = AuthenticatedSession {
+            canonical_workspace_root: ws_canon,
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        assert_eq!(
+            resolve_session_recall_grants_visibility(&parent_session),
+            RecallGrantsVisibility::AllWorkspaceGrants
+        );
+        let parent_resp = execute_recall_context(&req, &parent_session, &state).unwrap();
+        assert_eq!(parent_resp.active_grants_count, 3);
+        assert!(parent_resp.xml_context.contains("GRT-RPC-SUB-RO"));
+        assert!(parent_resp.xml_context.contains("GRT-RPC-PARENT-RO"));
+        assert!(parent_resp.xml_context.contains("GRT-RPC-T2B-RO"));
+
+        // Revoking `GRT-RPC-SUB-RO` delivers a one-shot `"revoked"` delta to subagent, then suppresses.
+        crate::grants::revoke_grants_in_store(
+            &grants_dir,
+            None,
+            ws_ns,
+            Some("GRT-RPC-SUB-RO"),
+            false,
+            "human_tty_pin",
+            now + 20,
+        )
+        .unwrap();
+        let sub_t3 = execute_recall_context(&req, &subagent_session, &state).unwrap();
+        assert_eq!(sub_t3.active_grants_count, 1);
+        assert!(sub_t3.xml_context.contains("GRT-RPC-SUB-RO"));
+        assert!(sub_t3.xml_context.contains("status=\"revoked\""));
+        let sub_t4 = execute_recall_context(&req, &subagent_session, &state).unwrap();
+        assert_eq!(sub_t4.active_grants_count, 0);
+
+        // 5. Defense-in-depth wall unit check across all 3 visibility levels + legacy wrapper.
+        let sample_env = RecallEnvelopeData {
+            active_grants: vec![
+                ActiveGrantItem {
+                    grant_id: "GRT-WALL-SUB".to_string(),
+                    tier: "2a".to_string(),
+                    cap: "fs_read".to_string(),
+                    scope: ".github/workflows/sub-ro.yml".to_string(),
+                    mode: "ttl".to_string(),
+                    expires_at: None,
+                    status: "active".to_string(),
+                    allow_subagents: true,
+                },
+                ActiveGrantItem {
+                    grant_id: "GRT-WALL-PARENT".to_string(),
+                    tier: "2a".to_string(),
+                    cap: "fs_write".to_string(),
+                    scope: ".github/workflows/parent-wr.yml".to_string(),
+                    mode: "once".to_string(),
+                    expires_at: None,
+                    status: "active".to_string(),
+                    allow_subagents: false,
+                },
+            ],
+            ..RecallEnvelopeData::default()
+        };
+        let sub_filtered = enforce_epistemic_and_egress_wall_with_visibility(
+            sample_env.clone(),
+            "cloud_llm",
+            RecallGrantsVisibility::SubagentReadOnlyOnly,
+        );
+        assert_eq!(sub_filtered.active_grants.len(), 1);
+        assert_eq!(sub_filtered.active_grants[0].grant_id, "GRT-WALL-SUB");
+        let none_filtered =
+            enforce_epistemic_and_egress_wall(sample_env.clone(), "cloud_llm", true);
+        assert!(none_filtered.active_grants.is_empty());
+        let all_filtered = enforce_epistemic_and_egress_wall(sample_env, "cloud_llm", false);
+        assert_eq!(all_filtered.active_grants.len(), 2);
 
         let _ = fs::remove_dir_all(&base);
     }

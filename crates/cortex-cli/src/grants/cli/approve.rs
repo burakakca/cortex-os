@@ -4,9 +4,9 @@
 
 use super::review::{canonical_standing_grant_payload, verify_standing_grant_sshsig_for_workspace};
 use super::{
-    GrantCliContext, confirm_grant_on_dev_tty, generate_audit_entry_id, generate_prefixed_id,
-    map_events_store_cli_err, open_events_store_for_cli, resolve_grant_cli_context,
-    resolve_requested_duration,
+    GrantCliContext, confirm_grant_on_dev_tty_with_options, generate_audit_entry_id,
+    generate_prefixed_id, map_events_store_cli_err, open_events_store_for_cli,
+    resolve_grant_cli_context, resolve_requested_duration_with_subagents,
 };
 use crate::commands::common::resolve_home_dir_opt;
 use crate::exit_codes::CanonicalExitCode;
@@ -39,6 +39,7 @@ pub(super) struct ApproveGrantOptions<'a> {
     pub(super) sign_key: Option<&'a Path>,
     pub(super) sig: Option<&'a str>,
     pub(super) ack_secret_risk: bool,
+    pub(super) allow_subagents: bool,
     pub(super) workspace_opt: Option<PathBuf>,
     pub(super) json_out: bool,
 }
@@ -57,6 +58,7 @@ pub(super) struct AddGrantOptions<'a> {
     pub(super) sign_key: Option<&'a Path>,
     pub(super) sig: Option<&'a str>,
     pub(super) ack_secret_risk: bool,
+    pub(super) allow_subagents: bool,
     pub(super) reason_opt: Option<&'a str>,
     pub(super) workspace_opt: Option<PathBuf>,
     pub(super) json_out: bool,
@@ -81,8 +83,45 @@ pub fn mint_grant_into_store(
     expires_at: Option<String>,
     now_unix: u64,
 ) -> Result<ActiveGrant, (CanonicalExitCode, String)> {
-    let grant_id = generate_prefixed_id("GRT")
-        .map_err(|e| (CanonicalExitCode::SandboxUnavailable, e))?;
+    mint_grant_into_store_with_subagents(
+        grants_dir,
+        events_db_opt,
+        workspace_ns,
+        request_id,
+        tier,
+        capability,
+        target,
+        duration,
+        reason,
+        approved_by,
+        expires_at_unix,
+        expires_at,
+        now_unix,
+        false,
+    )
+}
+
+/// Persist a validated, human-confirmed [`ActiveGrant`] with explicit opt-in `allow_subagents`
+/// delegation (`ADR-0027` §1).
+#[allow(clippy::too_many_arguments)]
+pub fn mint_grant_into_store_with_subagents(
+    grants_dir: &Path,
+    events_db_opt: Option<&Path>,
+    workspace_ns: &str,
+    request_id: Option<&str>,
+    tier: GrantTier,
+    capability: GrantCapability,
+    target: GrantTarget,
+    duration: GrantDuration,
+    reason: &str,
+    approved_by: &str,
+    expires_at_unix: Option<u64>,
+    expires_at: Option<String>,
+    now_unix: u64,
+    allow_subagents: bool,
+) -> Result<ActiveGrant, (CanonicalExitCode, String)> {
+    let grant_id =
+        generate_prefixed_id("GRT").map_err(|e| (CanonicalExitCode::SandboxUnavailable, e))?;
     let created_at = format_unix_to_rfc3339_utc(now_unix);
     let clean_reason = sanitize_grant_reason(reason);
 
@@ -104,10 +143,10 @@ pub fn mint_grant_into_store(
         consumed_at: None,
         revoked_at: None,
         use_count: 0,
+        allow_subagents,
         mac_hex: String::new(),
     };
-    validate_grant_invariants(&grant)
-        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e))?;
+    validate_grant_invariants(&grant).map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e))?;
 
     let ev_store_opt = open_events_store_for_cli(
         events_db_opt,
@@ -161,6 +200,7 @@ pub fn mint_grant_into_store(
             "mode": grant.duration.mode_str(),
             "expires_at": grant.expires_at,
             "approved_by": grant.approved_by,
+            "allow_subagents": grant.allow_subagents,
         })
         .to_string();
         ev_store
@@ -200,7 +240,30 @@ struct FinalizeMintParams<'a> {
     signer: Option<&'a str>,
     sign_key: Option<&'a Path>,
     sig: Option<&'a str>,
+    allow_subagents: bool,
     json_out: bool,
+}
+
+fn validate_allow_subagents_pre_tty(
+    tier: GrantTier,
+    capability: GrantCapability,
+    target: &GrantTarget,
+    allow_subagents: bool,
+) -> Result<(), (CanonicalExitCode, String)> {
+    if !allow_subagents {
+        return Ok(());
+    }
+    if tier != GrantTier::Tier2Grantable
+        || capability != GrantCapability::FsRead
+        || !matches!(target, GrantTarget::Path { .. })
+    {
+        return Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            "POLICY_TAMPER_DETECTED: --allow-subagents is permitted ONLY on Tier-2A (`tier2_grantable`) read-only (`fs_read`) canonical path grants"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn finalize_and_mint_grant(p: FinalizeMintParams<'_>) -> ExitCode {
@@ -219,12 +282,7 @@ fn finalize_and_mint_grant(p: FinalizeMintParams<'_>) -> ExitCode {
         );
         let now_iso = format_unix_to_rfc3339_utc(p.ctx.now_unix);
         match verify_standing_grant_sshsig_for_workspace(
-            &p.ctx.ws,
-            &payload,
-            p.signer,
-            p.sign_key,
-            p.sig,
-            &now_iso,
+            &p.ctx.ws, &payload, p.signer, p.sign_key, p.sig, &now_iso,
         ) {
             Ok(id) => id,
             Err((code, msg)) => {
@@ -236,13 +294,14 @@ fn finalize_and_mint_grant(p: FinalizeMintParams<'_>) -> ExitCode {
         None
     };
 
-    let tty_channel = match confirm_grant_on_dev_tty(
+    let tty_channel = match confirm_grant_on_dev_tty_with_options(
         p.action_label,
         p.tier,
         p.capability,
         &target_disp,
         &p.duration,
         p.reason,
+        p.allow_subagents,
     ) {
         Ok(ch) => ch,
         Err(msg) => {
@@ -255,7 +314,7 @@ fn finalize_and_mint_grant(p: FinalizeMintParams<'_>) -> ExitCode {
         None => tty_channel,
     };
 
-    match mint_grant_into_store(
+    match mint_grant_into_store_with_subagents(
         &p.ctx.grants_dir,
         p.ctx.events_db.as_deref(),
         &p.ctx.ws_ns,
@@ -269,20 +328,30 @@ fn finalize_and_mint_grant(p: FinalizeMintParams<'_>) -> ExitCode {
         p.exp_unix,
         p.exp_iso,
         p.ctx.now_unix,
+        p.allow_subagents,
     ) {
         Ok(grant) => {
             if p.json_out {
-                println!("{}", serde_json::to_string_pretty(&grant).unwrap_or_default());
-            } else {
                 println!(
-                    "{} {} (tier={}, cap={}, mode={}, target={}, expires={})",
+                    "{}",
+                    serde_json::to_string_pretty(&grant).unwrap_or_default()
+                );
+            } else {
+                let subagent_suffix = if grant.allow_subagents {
+                    ", allow_subagents=true"
+                } else {
+                    ""
+                };
+                println!(
+                    "{} {} (tier={}, cap={}, mode={}, target={}, expires={}{})",
                     p.verb_label,
                     grant.grant_id,
                     grant.tier.as_str(),
                     grant.capability.as_str(),
                     grant.duration.mode_str(),
                     grant.target.display_summary(),
-                    grant.expires_at.as_deref().unwrap_or("standing")
+                    grant.expires_at.as_deref().unwrap_or("standing"),
+                    subagent_suffix
                 );
             }
             ExitCode::SUCCESS
@@ -295,25 +364,27 @@ fn finalize_and_mint_grant(p: FinalizeMintParams<'_>) -> ExitCode {
 }
 
 pub(super) fn run_grant_approve(opts: ApproveGrantOptions<'_>) -> ExitCode {
-    let ctx = match resolve_grant_cli_context("cortex grant approve", opts.workspace_opt, true, true) {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
+    let ctx =
+        match resolve_grant_cli_context("cortex grant approve", opts.workspace_opt, true, true) {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
 
-    let pending = match find_pending_request(&ctx.grants_dir, &ctx.ws_ns, opts.request_id, ctx.now_unix) {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            eprintln!(
-                "pending grant request `{}` not found or expired for workspace `{}`",
-                opts.request_id, ctx.ws_ns
-            );
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
+    let pending =
+        match find_pending_request(&ctx.grants_dir, &ctx.ws_ns, opts.request_id, ctx.now_unix) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                eprintln!(
+                    "pending grant request `{}` not found or expired for workspace `{}`",
+                    opts.request_id, ctx.ws_ns
+                );
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
 
     // Re-classify path targets at approval time to defeat TOCTOU between request and approve (`TM-01`, `TM-07`).
     let mut effective_tier = pending.tier;
@@ -387,7 +458,20 @@ pub(super) fn run_grant_approve(opts: ApproveGrantOptions<'_>) -> ExitCode {
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
-    let (duration, exp_unix, exp_iso) = match resolve_requested_duration(
+    // `pending.request_subagent_read` is an untrusted advisory hint only and MUST NEVER enable
+    // `allow_subagents`; strictly require explicit human `--allow-subagents` flag (`ADR-0027` §1).
+    let allow_subagents = opts.allow_subagents;
+    if let Err((code, msg)) = validate_allow_subagents_pre_tty(
+        effective_tier,
+        pending.capability,
+        &pending.target,
+        allow_subagents,
+    ) {
+        eprintln!("{msg}");
+        return ExitCode::from(code);
+    }
+
+    let (duration, exp_unix, exp_iso) = match resolve_requested_duration_with_subagents(
         effective_tier,
         pending.capability,
         opts.once,
@@ -397,6 +481,7 @@ pub(super) fn run_grant_approve(opts: ApproveGrantOptions<'_>) -> ExitCode {
         opts.permanent,
         opts.review_days,
         ctx.now_unix,
+        allow_subagents,
     ) {
         Ok(v) => v,
         Err((code, msg)) => {
@@ -421,6 +506,7 @@ pub(super) fn run_grant_approve(opts: ApproveGrantOptions<'_>) -> ExitCode {
         signer: opts.signer,
         sign_key: opts.sign_key,
         sig: opts.sig,
+        allow_subagents,
         json_out: opts.json_out,
     })
 }
@@ -549,7 +635,14 @@ pub(super) fn run_grant_add(opts: AddGrantOptions<'_>) -> ExitCode {
         }
     };
 
-    let (duration, exp_unix, exp_iso) = match resolve_requested_duration(
+    if let Err((code, msg)) =
+        validate_allow_subagents_pre_tty(tier, capability, &target, opts.allow_subagents)
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(code);
+    }
+
+    let (duration, exp_unix, exp_iso) = match resolve_requested_duration_with_subagents(
         tier,
         capability,
         opts.once,
@@ -559,6 +652,7 @@ pub(super) fn run_grant_add(opts: AddGrantOptions<'_>) -> ExitCode {
         opts.permanent,
         opts.review_days,
         ctx.now_unix,
+        opts.allow_subagents,
     ) {
         Ok(v) => v,
         Err((code, msg)) => {
@@ -584,6 +678,7 @@ pub(super) fn run_grant_add(opts: AddGrantOptions<'_>) -> ExitCode {
         signer: opts.signer,
         sign_key: opts.sign_key,
         sig: opts.sig,
+        allow_subagents: opts.allow_subagents,
         json_out: opts.json_out,
     })
 }

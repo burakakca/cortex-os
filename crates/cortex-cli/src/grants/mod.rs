@@ -4,12 +4,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod caller;
 pub mod classify;
 pub mod cli;
 pub use cli as cli_cmd;
 pub mod consume;
+pub mod reauth;
+mod runtime_audit;
 pub mod store;
 
+pub use caller::{
+    BatchCallerScope, GrantCallerIdentity, classify_ancestry_for_grant_use,
+    classify_current_process_for_grant_use, is_current_process_allowed_for_stop_receipts,
+};
 pub use classify::{
     ClassifiedTarget, canonical_workspace_root_str, classify_target_for_workspace,
     classify_target_for_workspace_with_policy, collect_cortex_home_roots, collect_home_roots,
@@ -26,7 +33,14 @@ pub use cli::{
 };
 pub use consume::{
     BatchGrantDecision, BatchGrantRequirement, check_and_consume_grants_for_batch,
-    check_non_subagent_for_grant_use,
+    check_and_consume_grants_for_batch_with_caller, check_non_subagent_for_grant_use,
+};
+pub use reauth::{
+    CLOCK_ROLLBACK_TOLERANCE_SECS, MAX_REAUTH_SESSIONS, MAX_REAUTH_STORE_BYTES,
+    REAUTH_TTL_DEFAULT_SECS, REAUTH_TTL_MAX_SECS, REAUTH_TTL_MIN_SECS, ReauthSessionAttestation,
+    attestation_matches_proc, audit_reauth_store_readonly, find_matching_reauth_attestation,
+    load_verified_reauth_sessions, mint_reauth_session_in_store, revoke_reauth_sessions_locked,
+    validate_reauth_target_proc,
 };
 pub use store::{
     GRANTS_CONSUMED_DIRNAME, GRANTS_EPOCH_FILENAME, GRANTS_KEY_FILENAME, GRANTS_LOCK_FILENAME,
@@ -333,7 +347,11 @@ mod tests {
         );
         write_manifest_nofollow(&ws, &manifest).unwrap();
         fs::create_dir_all(ws.join(".github/workflows")).unwrap();
-        fs::write(ws.join(".github/workflows/managed-by-cortex.yml"), "managed").unwrap();
+        fs::write(
+            ws.join(".github/workflows/managed-by-cortex.yml"),
+            "managed",
+        )
+        .unwrap();
         fs::write(ws.join(".github/workflows/user.yml"), "user").unwrap();
 
         let c_managed = classify_target_for_workspace(
@@ -509,6 +527,7 @@ mod tests {
                     reason: format!("Run job {i}"),
                     suggested_duration: Some("once".to_string()),
                     session_id: None,
+                    request_subagent_read: false,
                 },
                 now,
             )
@@ -530,6 +549,7 @@ mod tests {
                 reason: "Updated reason".to_string(),
                 suggested_duration: Some("15m".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now + 5,
         )
@@ -551,10 +571,14 @@ mod tests {
                 reason: "Overflow".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now + 5,
         );
-        assert!(matches!(over, Err(StageAccessRequestError::ResourceLimit(_))));
+        assert!(matches!(
+            over,
+            Err(StageAccessRequestError::ResourceLimit(_))
+        ));
 
         // After 10m TTL (601s), expired requests auto-prune and a new request succeeds!
         fs::write(ws.join(".env.local"), "API_KEY=demo\n").unwrap();
@@ -572,6 +596,7 @@ mod tests {
                 reason: "Debug\x1b[2A\r\u{202e}local env".to_string(),
                 suggested_duration: Some("1h".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now + 601,
         )
@@ -786,30 +811,34 @@ mod tests {
             crate::exit_codes::CanonicalExitCode::PolicyTamperDetected
         );
         // Tier 2A --ttl 8h passes; 9h fails
-        assert!(resolve_requested_duration(
-            GrantTier::Tier2Grantable,
-            GrantCapability::FsWrite,
-            false,
-            Some("8h"),
-            None,
-            None,
-            false,
-            None,
-            now
-        )
-        .is_ok());
-        assert!(resolve_requested_duration(
-            GrantTier::Tier2Grantable,
-            GrantCapability::FsWrite,
-            false,
-            Some("9h"),
-            None,
-            None,
-            false,
-            None,
-            now
-        )
-        .is_err());
+        assert!(
+            resolve_requested_duration(
+                GrantTier::Tier2Grantable,
+                GrantCapability::FsWrite,
+                false,
+                Some("8h"),
+                None,
+                None,
+                false,
+                None,
+                now
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_requested_duration(
+                GrantTier::Tier2Grantable,
+                GrantCapability::FsWrite,
+                false,
+                Some("9h"),
+                None,
+                None,
+                false,
+                None,
+                now
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -852,6 +881,7 @@ mod tests {
                 reason: "Edit deploy script".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         )
@@ -870,6 +900,7 @@ mod tests {
                 reason: "Inspect local env".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         )
@@ -1203,11 +1234,15 @@ mod tests {
                 reason: "Test fail-closed".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             now,
         )
         .expect_err("symlinked events.sqlite must fail closed on request");
-        assert!(matches!(stage_err, StageAccessRequestError::PermissionDenied(_)));
+        assert!(matches!(
+            stage_err,
+            StageAccessRequestError::PermissionDenied(_)
+        ));
 
         // 2. `mint_grant_into_store` fails closed BEFORE creating grant snapshot!
         let mint_err = mint_grant_into_store(
@@ -1233,7 +1268,10 @@ mod tests {
             now,
         )
         .expect_err("symlinked events.sqlite must fail closed on mint");
-        assert_eq!(mint_err.0, crate::exit_codes::CanonicalExitCode::PolicyTamperDetected);
+        assert_eq!(
+            mint_err.0,
+            crate::exit_codes::CanonicalExitCode::PolicyTamperDetected
+        );
         assert!(
             !workspace_snapshot_path(&grants_dir, ws_ns).exists(),
             "failed audit open must abort before persisting grant snapshot"
@@ -1280,7 +1318,10 @@ mod tests {
             now + 10,
         )
         .expect_err("symlinked events.sqlite must fail closed on review");
-        assert_eq!(revw_err.0, crate::exit_codes::CanonicalExitCode::PolicyTamperDetected);
+        assert_eq!(
+            revw_err.0,
+            crate::exit_codes::CanonicalExitCode::PolicyTamperDetected
+        );
 
         let rev_err = revoke_grants_in_store(
             &grants_dir,
@@ -1292,7 +1333,10 @@ mod tests {
             now + 20,
         )
         .expect_err("symlinked events.sqlite must fail closed on revoke");
-        assert_eq!(rev_err.0, crate::exit_codes::CanonicalExitCode::PolicyTamperDetected);
+        assert_eq!(
+            rev_err.0,
+            crate::exit_codes::CanonicalExitCode::PolicyTamperDetected
+        );
 
         let consume_dec = check_and_consume_grants_for_batch(
             &grants_dir,

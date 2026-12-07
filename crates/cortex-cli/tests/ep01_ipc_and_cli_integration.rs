@@ -7,6 +7,8 @@
 //! - End-to-end UDS `recall_context` `P95 <= 50 ms` and `code_db <= 15 ms` SLO verification
 //! - Stateless CLI fast-paths (`doctor`, `ci-check`, `hook-agy pre-tool-use`) touching `0` SQLite/model files
 
+#![forbid(unsafe_code)]
+
 use cortex_cli::exit_codes::CORTEX_ERR_SHALLOW_REPO;
 use cortex_cli::ipc::{
     adopt_owned_unix_socket_fd, bind_unix_socket_0600, compute_binary_build_hash,
@@ -1145,6 +1147,7 @@ fn security_15_and_61_subagent_child_env_spoofing_and_shutdown_denied() {
                         reason: "Subagent privilege escalation probe".into(),
                         suggested_duration: Some("once".into()),
                         session_id: None,
+                        request_subagent_read: false,
                     }))
                     .await
                     .expect("request_access frame");

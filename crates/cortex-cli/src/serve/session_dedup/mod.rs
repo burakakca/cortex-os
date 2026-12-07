@@ -17,7 +17,10 @@ pub use keys::{
     compute_scoped_session_key, compute_scoped_session_key_with_epoch, derive_session_nonce_hex,
 };
 
-use crate::xml_envelope::{ActiveGrantItem, RecallEnvelopeData, RenderedEnvelopeReport};
+use crate::xml_envelope::{
+    ActiveGrantItem, RecallEnvelopeData, RecallGrantsVisibility, RenderedEnvelopeReport,
+    is_grant_item_visible_to_subagent,
+};
 use clauses::{
     ActiveNodeFilterOutcome, NodeDedupState, filter_active_node, record_rendered_active_node,
 };
@@ -123,9 +126,29 @@ impl SessionDedupCache {
     pub fn filter_envelope_scoped_with_grant_deltas(
         &self,
         scoped_key_opt: Option<&str>,
+        envelope: RecallEnvelopeData,
+        node_wal_seqs: &HashMap<String, u64>,
+        inactive_grants: &HashMap<String, ActiveGrantItem>,
+    ) -> (RecallEnvelopeData, Option<String>, u64) {
+        self.filter_envelope_scoped_with_grant_visibility(
+            scoped_key_opt,
+            envelope,
+            node_wal_seqs,
+            inactive_grants,
+            RecallGrantsVisibility::AllWorkspaceGrants,
+        )
+    }
+
+    /// Filter unchanged items and synthesize grant-lifecycle deltas strictly within `visibility`
+    /// (`ADR-0027`), ensuring `RecallGrantsVisibility::None` never emits or synthesizes grants and
+    /// `RecallGrantsVisibility::SubagentReadOnlyOnly` only surfaces `allow_subagents` Tier-2A RO grants.
+    pub fn filter_envelope_scoped_with_grant_visibility(
+        &self,
+        scoped_key_opt: Option<&str>,
         mut envelope: RecallEnvelopeData,
         node_wal_seqs: &HashMap<String, u64>,
         inactive_grants: &HashMap<String, ActiveGrantItem>,
+        visibility: RecallGrantsVisibility,
     ) -> (RecallEnvelopeData, Option<String>, u64) {
         let Some(key) = scoped_key_opt.map(str::trim).filter(|val| !val.is_empty()) else {
             return (envelope, None, 0);
@@ -206,9 +229,19 @@ impl SessionDedupCache {
             keep
         });
 
+        if visibility == RecallGrantsVisibility::None {
+            envelope.active_grants.clear();
+            return (envelope, Some(nonce), saved_tokens);
+        }
+
         let mut incoming_grant_ids = HashSet::with_capacity(envelope.active_grants.len());
         let mut kept_grants = Vec::with_capacity(envelope.active_grants.len());
         for grant in envelope.active_grants {
+            if visibility == RecallGrantsVisibility::SubagentReadOnlyOnly
+                && !is_grant_item_visible_to_subagent(&grant)
+            {
+                continue;
+            }
             incoming_grant_ids.insert(grant.grant_id.clone());
             let ver = grant_version_tag(&grant);
             if entry
@@ -225,6 +258,11 @@ impl SessionDedupCache {
         }
         let mut synthesized_deltas: Vec<ActiveGrantItem> = Vec::new();
         for (grant_id, (_prev_ver, prev_item)) in &entry.sent_grants {
+            if visibility == RecallGrantsVisibility::SubagentReadOnlyOnly
+                && !is_grant_item_visible_to_subagent(prev_item)
+            {
+                continue;
+            }
             if prev_item.status == "active" && !incoming_grant_ids.contains(grant_id) {
                 let delta = if let Some(inactive) = inactive_grants.get(grant_id) {
                     inactive.clone()
@@ -233,7 +271,11 @@ impl SessionDedupCache {
                     revoked.status = "revoked".to_string();
                     revoked
                 };
-                synthesized_deltas.push(delta);
+                if visibility != RecallGrantsVisibility::SubagentReadOnlyOnly
+                    || is_grant_item_visible_to_subagent(&delta)
+                {
+                    synthesized_deltas.push(delta);
+                }
             }
         }
         synthesized_deltas.sort_by(|left, right| left.grant_id.cmp(&right.grant_id));

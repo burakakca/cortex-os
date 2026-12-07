@@ -184,6 +184,7 @@ fn adr0011_scenario_b_custom_tier1_read_allow_write_deny_and_tier2a_grant_stop_l
             reason: "Try granting custom T1".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now,
     );
@@ -220,6 +221,7 @@ fn adr0011_scenario_b_custom_tier1_read_allow_write_deny_and_tier2a_grant_stop_l
             reason: "Add column migration".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         now,
     )
@@ -494,6 +496,7 @@ fn adr0011_relaxed_workflows_precedence_and_layer1_layer5_overrides() {
             reason: "Already relaxed".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
+            request_subagent_read: false,
         },
         current_unix_secs(),
     );
@@ -643,6 +646,7 @@ fn adr0011_tampered_and_symlinked_policy_lock_fail_closed_write_exec_vs_read_ope
                 reason: "test".to_string(),
                 suggested_duration: Some("once".to_string()),
                 session_id: None,
+                request_subagent_read: false,
             },
             current_unix_secs(),
         );

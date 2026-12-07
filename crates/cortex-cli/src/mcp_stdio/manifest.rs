@@ -80,7 +80,8 @@ pub fn mcp_tools_manifest() -> Value {
                         "capability": { "type": "string", "enum": ["fs_read", "fs_write", "git_local_write"], "description": "Requested minimal capability." },
                         "recursive": { "type": "boolean", "default": false, "description": "For Tier-2A directory targets only (forbidden for Tier-2B sensitive targets)." },
                         "reason": { "type": "string", "maxLength": 200, "description": "Concise sanitized justification shown to the human operator on /dev/tty." },
-                        "suggested_duration": { "type": "string", "enum": ["once", "15m", "1h", "session"], "default": "once", "description": "Advisory duration hint (agents may NEVER request permanent)." }
+                        "suggested_duration": { "type": "string", "enum": ["once", "15m", "1h", "session"], "default": "once", "description": "Advisory duration hint (agents may NEVER request permanent)." },
+                        "request_subagent_read": { "type": "boolean", "default": false, "description": "Optional advisory hint requesting human --allow-subagents confirmation for read-only Tier-2A paths (holds zero authority without human /dev/tty --allow-subagents approval)." }
                     },
                     "required": ["target", "capability", "reason"],
                     "additionalProperties": false

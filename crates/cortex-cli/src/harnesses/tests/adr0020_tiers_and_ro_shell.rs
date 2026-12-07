@@ -493,6 +493,7 @@ fn adr0020_c_symlink_escape_rejection_and_operation_aware_grant_staging() {
         reason: "Read external dataset".to_string(),
         suggested_duration: Some("once".to_string()),
         session_id: None,
+        request_subagent_read: false,
     };
     let req_write = StageAccessRequestInput {
         target: ext_csv,
@@ -501,6 +502,7 @@ fn adr0020_c_symlink_escape_rejection_and_operation_aware_grant_staging() {
         reason: "Write external dataset".to_string(),
         suggested_duration: Some("once".to_string()),
         session_id: None,
+        request_subagent_read: false,
     };
     // `hands_off`: neither read nor write requires a grant.
     assert!(

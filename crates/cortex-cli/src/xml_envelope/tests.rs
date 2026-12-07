@@ -161,6 +161,7 @@ fn active_grants_omitted_when_empty_escapes_xml_and_never_emits_reason() {
             mode: "once".to_string(),
             expires_at: Some("2026-11-24T17:30:00Z\"<>".to_string()),
             status: "active".to_string(),
+            allow_subagents: false,
         }],
         ..RecallEnvelopeData::default()
     };
@@ -352,6 +353,7 @@ fn active_grants_budget_cap_never_starves_active_or_revoked_decisions() {
             mode: "once".to_string(),
             expires_at: Some("2026-11-24T17:30:00Z".to_string()),
             status: "active".to_string(),
+            allow_subagents: false,
         })
         .collect();
 
@@ -1168,4 +1170,332 @@ fn df317_05_rendered_active_nodes_reports_only_surviving_stage2_clauses() {
     assert!(trunc_info.rendered_body.ends_with("..."));
     assert_eq!(trunc_info.stage2_omitted_clauses, 0);
     assert_eq!(trunc_info.total_omitted_clauses, 0);
+}
+
+#[test]
+fn adr0027_recall_grants_visibility_filters_subagent_and_unverified_orphan() {
+    use cortex_core::grants::{
+        ActiveGrant, GRANT_STORE_SCHEMA_VERSION, GitLocalAction, GrantCapability, GrantStatus,
+        GrantStoreSnapshot, GrantTier, format_unix_to_rfc3339_utc,
+    };
+
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let root_tmp = std::env::temp_dir().join(format!("cx-xml-vis-{}", &nonce[..12]));
+    let _ = std::fs::remove_dir_all(&root_tmp);
+    let home = root_tmp.join("home");
+    let cortex_home = root_tmp.join("cortex_home");
+    let grants_dir = cortex_home.join("grants");
+    let workspace = root_tmp.join("repo");
+    std::fs::create_dir_all(workspace.join(".github/workflows")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        workspace.join(".github/workflows/sub-ro.yml"),
+        "name: sub\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".github/workflows/sub-revoked.yml"),
+        "name: rev\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".github/workflows/parent-ro.yml"),
+        "name: parent-ro\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".github/workflows/parent-wr.yml"),
+        "name: parent-wr\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join(".env.local"), "SECRET=1\n").unwrap();
+
+    let ws_ns = "ws:0123456789abcdef0123456789abcdef";
+    let now = 1_795_000_000u64;
+    let classify = |rel: &str| {
+        crate::grants::classify_target_for_workspace(
+            rel,
+            &workspace,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap()
+    };
+
+    let sub_ro_cls = classify(".github/workflows/sub-ro.yml");
+    let sub_rev_cls = classify(".github/workflows/sub-revoked.yml");
+    let parent_ro_cls = classify(".github/workflows/parent-ro.yml");
+    let parent_wr_cls = classify(".github/workflows/parent-wr.yml");
+    let t2b_cls = classify(".env.local");
+
+    let build_grant = |grant_id: &str,
+                       tier: GrantTier,
+                       capability: GrantCapability,
+                       target: GrantTarget,
+                       duration: GrantDuration,
+                       status: GrantStatus,
+                       allow_subagents: bool,
+                       reason: &str,
+                       exp_offset: u64| ActiveGrant {
+        grant_id: grant_id.to_string(),
+        request_id: None,
+        workspace_ns: ws_ns.to_string(),
+        tier,
+        capability,
+        target,
+        duration,
+        status,
+        reason: reason.to_string(),
+        approved_by: "human_tty_pin".to_string(),
+        created_at: format_unix_to_rfc3339_utc(now),
+        created_at_unix: now,
+        expires_at: Some(format_unix_to_rfc3339_utc(now + exp_offset)),
+        expires_at_unix: Some(now + exp_offset),
+        consumed_at: None,
+        revoked_at: (status == GrantStatus::Revoked).then(|| format_unix_to_rfc3339_utc(now + 5)),
+        use_count: 0,
+        allow_subagents,
+        mac_hex: String::new(),
+    };
+
+    let mut snap = GrantStoreSnapshot {
+        schema_version: GRANT_STORE_SCHEMA_VERSION,
+        workspace_ns: ws_ns.to_string(),
+        store_generation: 0,
+        updated_at: format_unix_to_rfc3339_utc(now),
+        grants: vec![
+            build_grant(
+                "GRT-SUB-RO-01",
+                GrantTier::Tier2Grantable,
+                GrantCapability::FsRead,
+                GrantTarget::Path {
+                    canonical_path: sub_ro_cls.canonical_path,
+                    recursive: false,
+                    anchor_ancestor: None,
+                    rel_tail: None,
+                },
+                GrantDuration::Ttl { ttl_secs: 1800 },
+                GrantStatus::Active,
+                true,
+                "SECRET_SUB_RO_REASON",
+                1800,
+            ),
+            build_grant(
+                "GRT-SUB-REV-02",
+                GrantTier::Tier2Grantable,
+                GrantCapability::FsRead,
+                GrantTarget::Path {
+                    canonical_path: sub_rev_cls.canonical_path,
+                    recursive: false,
+                    anchor_ancestor: None,
+                    rel_tail: None,
+                },
+                GrantDuration::Once { max_idle_secs: 600 },
+                GrantStatus::Revoked,
+                true,
+                "SECRET_SUB_REV_REASON",
+                600,
+            ),
+            build_grant(
+                "GRT-PARENT-RO-03",
+                GrantTier::Tier2Grantable,
+                GrantCapability::FsRead,
+                GrantTarget::Path {
+                    canonical_path: parent_ro_cls.canonical_path,
+                    recursive: false,
+                    anchor_ancestor: None,
+                    rel_tail: None,
+                },
+                GrantDuration::Ttl { ttl_secs: 1800 },
+                GrantStatus::Active,
+                false,
+                "SECRET_PARENT_RO_REASON",
+                1800,
+            ),
+            build_grant(
+                "GRT-PARENT-WR-04",
+                GrantTier::Tier2Grantable,
+                GrantCapability::FsWrite,
+                GrantTarget::Path {
+                    canonical_path: parent_wr_cls.canonical_path,
+                    recursive: false,
+                    anchor_ancestor: None,
+                    rel_tail: None,
+                },
+                GrantDuration::Once { max_idle_secs: 600 },
+                GrantStatus::Revoked,
+                false,
+                "SECRET_PARENT_WR_REASON",
+                600,
+            ),
+            build_grant(
+                "GRT-GIT-05",
+                GrantTier::Tier2Grantable,
+                GrantCapability::GitLocalWrite,
+                GrantTarget::GitLocal {
+                    actions: vec![GitLocalAction::Add],
+                },
+                GrantDuration::Ttl { ttl_secs: 900 },
+                GrantStatus::Active,
+                false,
+                "SECRET_GIT_REASON",
+                900,
+            ),
+            build_grant(
+                "GRT-T2B-06",
+                GrantTier::Tier2SensitiveBreakGlass,
+                GrantCapability::FsRead,
+                GrantTarget::Path {
+                    canonical_path: t2b_cls.canonical_path,
+                    recursive: false,
+                    anchor_ancestor: None,
+                    rel_tail: None,
+                },
+                GrantDuration::Ttl { ttl_secs: 900 },
+                GrantStatus::Active,
+                false,
+                "SECRET_T2B_REASON",
+                900,
+            ),
+        ],
+        revoked_tombstones: vec!["GRT-SUB-REV-02".to_string(), "GRT-PARENT-WR-04".to_string()],
+        store_mac_hex: String::new(),
+    };
+    {
+        let _lock = crate::grants::acquire_grants_lock(&grants_dir).unwrap();
+        let key = crate::grants::load_or_create_grants_key(&grants_dir).unwrap();
+        crate::grants::save_verified_workspace_grants_locked(&grants_dir, &key, &mut snap).unwrap();
+    }
+
+    // 1. AllWorkspaceGrants returns all 4 active and both inactive grants with accurate flags.
+    let all_loaded = load_recall_grants_for_workspace_with_visibility(
+        &grants_dir,
+        &workspace,
+        ws_ns,
+        None,
+        Some(&home),
+        now + 10,
+        RecallGrantsVisibility::AllWorkspaceGrants,
+    );
+    assert_eq!(all_loaded.active.len(), 4);
+    assert_eq!(all_loaded.inactive.len(), 2);
+    assert!(
+        all_loaded
+            .active
+            .iter()
+            .any(|item| item.grant_id == "GRT-SUB-RO-01" && item.allow_subagents)
+    );
+    assert!(
+        all_loaded
+            .active
+            .iter()
+            .any(|item| item.grant_id == "GRT-PARENT-RO-03" && !item.allow_subagents)
+    );
+
+    // 2. SubagentReadOnlyOnly exposes strictly `allow_subagents == true` Tier-2A `FsRead` grants
+    //    for BOTH `active` AND `inactive` (never parent-only, write, GitLocal, Tier-2B, or reason).
+    let sub_loaded = load_recall_grants_for_workspace_with_visibility(
+        &grants_dir,
+        &workspace,
+        ws_ns,
+        None,
+        Some(&home),
+        now + 10,
+        RecallGrantsVisibility::SubagentReadOnlyOnly,
+    );
+    assert_eq!(sub_loaded.active.len(), 1);
+    assert_eq!(sub_loaded.active[0].grant_id, "GRT-SUB-RO-01");
+    assert!(sub_loaded.active[0].allow_subagents);
+    assert_eq!(sub_loaded.inactive.len(), 1);
+    assert_eq!(
+        sub_loaded
+            .inactive
+            .get("GRT-SUB-REV-02")
+            .map(|item| item.status.as_str()),
+        Some("revoked")
+    );
+    assert!(!sub_loaded.inactive.contains_key("GRT-PARENT-WR-04"));
+
+    let rendered_sub = render_cortex_context_xml_with_report(
+        &nonce,
+        &RecallEnvelopeData {
+            active_grants: sub_loaded.active,
+            ..RecallEnvelopeData::default()
+        },
+        1200,
+    )
+    .unwrap();
+    assert!(rendered_sub.xml.contains("GRT-SUB-RO-01"));
+    for forbidden in [
+        "GRT-PARENT-RO-03",
+        "GRT-PARENT-WR-04",
+        "GRT-GIT-05",
+        "GRT-T2B-06",
+        "SECRET_SUB_RO_REASON",
+        "SECRET_PARENT_RO_REASON",
+        "SECRET_T2B_REASON",
+    ] {
+        assert!(
+            !rendered_sub.xml.contains(forbidden),
+            "subagent XML leaked `{forbidden}`: {}",
+            rendered_sub.xml
+        );
+    }
+
+    // 3. None returns zero grants in both `active` and `inactive`.
+    let none_loaded = load_recall_grants_for_workspace_with_visibility(
+        &grants_dir,
+        &workspace,
+        ws_ns,
+        None,
+        Some(&home),
+        now + 10,
+        RecallGrantsVisibility::None,
+    );
+    assert!(none_loaded.active.is_empty());
+    assert!(none_loaded.inactive.is_empty());
+
+    // 4. `is_grant_item_visible_to_subagent` checks tier, cap, mode, and `allow_subagents`.
+    let make_item = |tier: &str, cap: &str, mode: &str, allow_subagents: bool| ActiveGrantItem {
+        grant_id: "GRT-PRED".to_string(),
+        tier: tier.to_string(),
+        cap: cap.to_string(),
+        scope: ".github/workflows/sub-ro.yml".to_string(),
+        mode: mode.to_string(),
+        expires_at: None,
+        status: "active".to_string(),
+        allow_subagents,
+    };
+    assert!(is_grant_item_visible_to_subagent(&make_item(
+        "2a", "fs_read", "once", true
+    )));
+    assert!(is_grant_item_visible_to_subagent(&make_item(
+        "2a", "fs_read", "ttl", true
+    )));
+    assert!(!is_grant_item_visible_to_subagent(&make_item(
+        "2a", "fs_read", "ttl", false
+    )));
+    assert!(!is_grant_item_visible_to_subagent(&make_item(
+        "2a", "fs_write", "once", true
+    )));
+    assert!(!is_grant_item_visible_to_subagent(&make_item(
+        "2a",
+        "git_local_write",
+        "once",
+        true
+    )));
+    assert!(!is_grant_item_visible_to_subagent(&make_item(
+        "2b", "fs_read", "once", true
+    )));
+    assert!(!is_grant_item_visible_to_subagent(&make_item(
+        "2a", "fs_read", "session", true
+    )));
+    assert!(!is_grant_item_visible_to_subagent(&make_item(
+        "2a",
+        "fs_read",
+        "permanent",
+        true
+    )));
+
+    let _ = std::fs::remove_dir_all(&root_tmp);
 }

@@ -198,7 +198,7 @@ pub(crate) const MUTATING_FORBIDDEN_CLI_PATHS: &[&[&str]] = &[
     &["ingest-hook"],
     &["synthesize-rule"],
     &["orchestrate"],
-    // All-forbidden nested subtrees (29)
+    // All-forbidden nested subtrees (30)
     &["service", "install"],
     &["service", "uninstall"],
     &["service", "status"],
@@ -211,6 +211,7 @@ pub(crate) const MUTATING_FORBIDDEN_CLI_PATHS: &[&[&str]] = &[
     &["grant", "list"],
     &["grant", "revoke"],
     &["grant", "prune"],
+    &["grant", "reauth-session"],
     &["policy", "show"],
     &["policy", "verify"],
     &["policy", "reseal"],

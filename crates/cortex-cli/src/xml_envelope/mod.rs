@@ -11,7 +11,10 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-pub use grants::load_recall_grants_for_workspace;
+pub use grants::{
+    RecallGrantsVisibility, is_grant_item_visible_to_subagent, is_grant_visible_to_subagent,
+    load_recall_grants_for_workspace, load_recall_grants_for_workspace_with_visibility,
+};
 pub use render::{
     render_cortex_context_xml, render_cortex_context_xml_with_report,
     render_cortex_context_xml_with_report_for_query,
@@ -180,6 +183,8 @@ pub struct ActiveGrantItem {
     pub mode: String,  // "once" | "ttl" | "session" | "permanent"
     pub expires_at: Option<String>,
     pub status: String, // "active" | "consumed" | "expired" | "revoked"
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_subagents: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

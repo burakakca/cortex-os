@@ -163,18 +163,30 @@ pub fn workspace_ns_file_stem(workspace_ns: &str) -> String {
 }
 
 pub fn workspace_snapshot_path(grants_dir: &Path, workspace_ns: &str) -> PathBuf {
-    grants_dir.join(format!("{}.grants.json", workspace_ns_file_stem(workspace_ns)))
+    grants_dir.join(format!(
+        "{}.grants.json",
+        workspace_ns_file_stem(workspace_ns)
+    ))
 }
 
 pub fn workspace_pending_path(grants_dir: &Path, workspace_ns: &str) -> PathBuf {
-    grants_dir.join(format!("{}.pending.json", workspace_ns_file_stem(workspace_ns)))
+    grants_dir.join(format!(
+        "{}.pending.json",
+        workspace_ns_file_stem(workspace_ns)
+    ))
 }
 
 pub fn workspace_receipts_path(grants_dir: &Path, workspace_ns: &str) -> PathBuf {
-    grants_dir.join(format!("{}.receipts.json", workspace_ns_file_stem(workspace_ns)))
+    grants_dir.join(format!(
+        "{}.receipts.json",
+        workspace_ns_file_stem(workspace_ns)
+    ))
 }
 
-pub fn consumed_once_receipt_path(grants_dir: &Path, grant_id: &str) -> Result<PathBuf, GrantStoreError> {
+pub fn consumed_once_receipt_path(
+    grants_dir: &Path,
+    grant_id: &str,
+) -> Result<PathBuf, GrantStoreError> {
     if grant_id.is_empty()
         || grant_id.len() > 64
         || !grant_id
@@ -225,6 +237,22 @@ pub fn verify_private_dir_strict(dir: &Path) -> Result<bool, GrantStoreError> {
     Ok(true)
 }
 
+fn ensure_single_private_dir(dir: &Path) -> Result<(), GrantStoreError> {
+    if !verify_private_dir_strict(dir)? {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|err| {
+                GrantStoreError::Io(format!("failed creating `{}`: {err}", dir.display()))
+            })?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            GrantStoreError::Io(format!("failed chmod 0700 `{}`: {err}", dir.display()))
+        })?;
+        verify_private_dir_strict(dir)?;
+    }
+    Ok(())
+}
+
 /// Verify parent (`$CORTEX_HOME`) and `$CORTEX_HOME/grants` exist (or create them `0700`),
 /// rejecting symlinks, foreign UID, or group/world permissions.
 pub fn ensure_private_grants_dir(grants_dir: &Path) -> Result<(), GrantStoreError> {
@@ -236,10 +264,7 @@ pub fn ensure_private_grants_dir(grants_dir: &Path) -> Result<(), GrantStoreErro
                     .mode(0o700)
                     .create(parent)
                     .map_err(|e| {
-                        GrantStoreError::Io(format!(
-                            "failed creating `{}`: {e}",
-                            parent.display()
-                        ))
+                        GrantStoreError::Io(format!("failed creating `{}`: {e}", parent.display()))
                     })?;
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
                     GrantStoreError::Io(format!("failed chmod 0700 `{}`: {e}", parent.display()))
@@ -269,59 +294,20 @@ pub fn ensure_private_grants_dir(grants_dir: &Path) -> Result<(), GrantStoreErro
         }
     }
 
-    match verify_private_dir_strict(grants_dir)? {
-        true => {}
-        false => {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(grants_dir)
-                .map_err(|e| {
-                    GrantStoreError::Io(format!(
-                        "failed creating `{}`: {e}",
-                        grants_dir.display()
-                    ))
-                })?;
-            fs::set_permissions(grants_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                GrantStoreError::Io(format!(
-                    "failed chmod 0700 `{}`: {e}",
-                    grants_dir.display()
-                ))
-            })?;
-            verify_private_dir_strict(grants_dir)?;
-        }
-    }
-
-    let consumed_dir = grants_dir.join(GRANTS_CONSUMED_DIRNAME);
-    match verify_private_dir_strict(&consumed_dir)? {
-        true => {}
-        false => {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&consumed_dir)
-                .map_err(|e| {
-                    GrantStoreError::Io(format!(
-                        "failed creating `{}`: {e}",
-                        consumed_dir.display()
-                    ))
-                })?;
-            fs::set_permissions(&consumed_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                GrantStoreError::Io(format!(
-                    "failed chmod 0700 `{}`: {e}",
-                    consumed_dir.display()
-                ))
-            })?;
-            verify_private_dir_strict(&consumed_dir)?;
-        }
-    }
-
+    ensure_single_private_dir(grants_dir)?;
+    ensure_single_private_dir(&grants_dir.join(GRANTS_CONSUMED_DIRNAME))?;
     Ok(())
 }
 
 /// Strictly verify an open `File` handle (`is_file`, `uid == euid`, `mode & 0o077 == 0`, `<= max_bytes`).
-fn verify_private_file_meta(file: &File, path: &Path, max_bytes: u64) -> Result<(), GrantStoreError> {
-    let meta = file.metadata().map_err(|e| {
-        GrantStoreError::Io(format!("failed fstat `{}`: {e}", path.display()))
-    })?;
+fn verify_private_file_meta(
+    file: &File,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(), GrantStoreError> {
+    let meta = file
+        .metadata()
+        .map_err(|e| GrantStoreError::Io(format!("failed fstat `{}`: {e}", path.display())))?;
     if !meta.file_type().is_file() {
         return Err(GrantStoreError::Tampered(format!(
             "POLICY_TAMPER_DETECTED: `{}` is not a regular file",
@@ -351,7 +337,10 @@ fn verify_private_file_meta(file: &File, path: &Path, max_bytes: u64) -> Result<
     Ok(())
 }
 
-fn read_private_file_nofollow(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, GrantStoreError> {
+pub(crate) fn read_private_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, GrantStoreError> {
     let mut opts = OpenOptions::new();
     opts.read(true)
         .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
@@ -396,7 +385,10 @@ fn sync_parent_dir(dir: &Path) {
     }
 }
 
-fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), GrantStoreError> {
+pub(crate) fn write_private_file_atomic(
+    path: &Path,
+    content: &[u8],
+) -> Result<(), GrantStoreError> {
     if content.len() > MAX_GRANT_STORE_BYTES {
         return Err(GrantStoreError::ResourceLimit(format!(
             "grant store file `{}` exceeds {MAX_GRANT_STORE_BYTES}-byte limit",
@@ -419,7 +411,11 @@ fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), GrantSto
 
     let nonce = generate_csprng_nonce_128()
         .map_err(|e| GrantStoreError::Io(format!("CSPRNG nonce failed: {e}")))?;
-    let tmp = parent.join(format!(".grants-tmp-{}-{}.tmp", std::process::id(), &nonce[..16]));
+    let tmp = parent.join(format!(
+        ".grants-tmp-{}-{}.tmp",
+        std::process::id(),
+        &nonce[..16]
+    ));
     let mut opts = OpenOptions::new();
     opts.write(true)
         .create_new(true)
@@ -513,7 +509,11 @@ pub fn load_or_create_grants_key(grants_dir: &Path) -> Result<[u8; 32], GrantSto
     let key_path = grants_dir.join(GRANTS_KEY_FILENAME);
     let nonce = generate_csprng_nonce_128()
         .map_err(|e| GrantStoreError::Io(format!("CSPRNG nonce failed: {e}")))?;
-    let tmp = grants_dir.join(format!(".grants-key-{}-{}.tmp", std::process::id(), &nonce[..12]));
+    let tmp = grants_dir.join(format!(
+        ".grants-key-{}-{}.tmp",
+        std::process::id(),
+        &nonce[..12]
+    ));
     {
         let mut f = OpenOptions::new()
             .write(true)
@@ -524,7 +524,9 @@ pub fn load_or_create_grants_key(grants_dir: &Path) -> Result<[u8; 32], GrantSto
             .map_err(|e| GrantStoreError::Io(format!("failed creating temp grants.key: {e}")))?;
         if let Err(e) = f.write_all(&key).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp);
-            return Err(GrantStoreError::Io(format!("failed writing grants.key: {e}")));
+            return Err(GrantStoreError::Io(format!(
+                "failed writing grants.key: {e}"
+            )));
         }
     }
 
@@ -543,7 +545,9 @@ pub fn load_or_create_grants_key(grants_dir: &Path) -> Result<[u8; 32], GrantSto
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
-            Err(GrantStoreError::Io(format!("failed linking grants.key: {e}")))
+            Err(GrantStoreError::Io(format!(
+                "failed linking grants.key: {e}"
+            )))
         }
     }
 }
@@ -700,10 +704,7 @@ pub fn audit_grants_store_readonly(
 
     // 5. Scan directory entries so symlinked or loose-mode grant store files cannot hide.
     let entries = fs::read_dir(grants_dir).map_err(|e| {
-        GrantStoreError::Io(format!(
-            "failed reading `{}`: {e}",
-            grants_dir.display()
-        ))
+        GrantStoreError::Io(format!("failed reading `{}`: {e}", grants_dir.display()))
     })?;
     for entry in entries.flatten() {
         let p = entry.path();
@@ -801,7 +802,10 @@ pub fn save_verified_workspace_grants_locked(
     }
 
     save_epoch_lock_locked(grants_dir, key, &ws_stem, snap.store_generation)?;
-    write_private_file_atomic(&workspace_snapshot_path(grants_dir, &snap.workspace_ns), &bytes)
+    write_private_file_atomic(
+        &workspace_snapshot_path(grants_dir, &snap.workspace_ns),
+        &bytes,
+    )
 }
 
 /// Atomically claim a `--once` grant via kernel `O_CREAT | O_EXCL` (`create_new(true)`) + `O_NOFOLLOW`.
@@ -862,10 +866,7 @@ pub fn load_verified_consumed_once_receipts(
     }
     let mut out = Vec::new();
     let entries = fs::read_dir(&consumed_dir).map_err(|e| {
-        GrantStoreError::Io(format!(
-            "failed reading `{}`: {e}",
-            consumed_dir.display()
-        ))
+        GrantStoreError::Io(format!("failed reading `{}`: {e}", consumed_dir.display()))
     })?;
     for entry in entries.flatten() {
         let p = entry.path();
@@ -940,7 +941,9 @@ pub fn load_verified_write_receipts(
         return Ok(Vec::new());
     };
     let parsed: WriteReceiptsFile = serde_json::from_slice(&bytes).map_err(|e| {
-        GrantStoreError::Tampered(format!("POLICY_TAMPER_DETECTED: malformed receipts file: {e}"))
+        GrantStoreError::Tampered(format!(
+            "POLICY_TAMPER_DETECTED: malformed receipts file: {e}"
+        ))
     })?;
     if parsed.schema_version != GRANT_STORE_SCHEMA_VERSION
         || !constant_time_eq(parsed.workspace_ns.as_bytes(), workspace_ns.as_bytes())
@@ -1041,6 +1044,21 @@ fn count_global_live_pending_requests(grants_dir: &Path, now_unix: u64) -> usize
     total
 }
 
+fn write_pending_queue_file(
+    path: &Path,
+    workspace_ns: &str,
+    requests: Vec<PendingGrantRequest>,
+) -> Result<(), GrantStoreError> {
+    let file_obj = PendingQueueFile {
+        schema_version: GRANT_STORE_SCHEMA_VERSION,
+        workspace_ns: workspace_ns.to_string(),
+        requests,
+    };
+    let bytes = serde_json::to_vec_pretty(&file_obj)
+        .map_err(|err| GrantStoreError::Io(format!("failed serializing pending queue: {err}")))?;
+    write_private_file_atomic(path, &bytes)
+}
+
 /// Stage a `PROVISIONAL` pending request into `<ws_blake3>.pending.json` enforcing `16`/ws cap,
 /// `64`/global cap, `10m` TTL auto-pruning, and `(workspace_ns, target, capability)` dedup (`TM-27`).
 pub fn stage_pending_request(
@@ -1060,17 +1078,11 @@ pub fn stage_pending_request(
     }) {
         existing.reason = req.reason;
         existing.suggested_duration = req.suggested_duration;
+        existing.request_subagent_read = req.request_subagent_read;
         existing.expires_at = req.expires_at;
         existing.expires_at_unix = req.expires_at_unix;
         let out = existing.clone();
-        let file_obj = PendingQueueFile {
-            schema_version: GRANT_STORE_SCHEMA_VERSION,
-            workspace_ns: out.workspace_ns.clone(),
-            requests: list,
-        };
-        let bytes = serde_json::to_vec_pretty(&file_obj)
-            .map_err(|e| GrantStoreError::Io(format!("failed serializing pending queue: {e}")))?;
-        write_private_file_atomic(&path, &bytes)?;
+        write_pending_queue_file(&path, &out.workspace_ns, list)?;
         return Ok(out);
     }
 
@@ -1087,14 +1099,7 @@ pub fn stage_pending_request(
     }
 
     list.push(req.clone());
-    let file_obj = PendingQueueFile {
-        schema_version: GRANT_STORE_SCHEMA_VERSION,
-        workspace_ns: req.workspace_ns.clone(),
-        requests: list,
-    };
-    let bytes = serde_json::to_vec_pretty(&file_obj)
-        .map_err(|e| GrantStoreError::Io(format!("failed serializing pending queue: {e}")))?;
-    write_private_file_atomic(&path, &bytes)?;
+    write_pending_queue_file(&path, &req.workspace_ns, list)?;
     Ok(req)
 }
 
@@ -1139,14 +1144,7 @@ pub fn remove_pending_request_locked(
     let before = list.len();
     list.retain(|r| !r.request_id.eq_ignore_ascii_case(request_id.trim()));
     let removed = list.len() != before;
-    let file_obj = PendingQueueFile {
-        schema_version: GRANT_STORE_SCHEMA_VERSION,
-        workspace_ns: workspace_ns.to_string(),
-        requests: list,
-    };
-    let bytes = serde_json::to_vec_pretty(&file_obj)
-        .map_err(|e| GrantStoreError::Io(format!("failed serializing pending queue: {e}")))?;
-    write_private_file_atomic(&path, &bytes)?;
+    write_pending_queue_file(&path, workspace_ns, list)?;
     Ok(removed)
 }
 
@@ -1162,7 +1160,9 @@ pub fn prune_pending_requests_detailed_locked(
         return Ok(Vec::new());
     };
     let parsed: PendingQueueFile = serde_json::from_slice(&bytes).map_err(|e| {
-        GrantStoreError::Tampered(format!("POLICY_TAMPER_DETECTED: malformed pending file: {e}"))
+        GrantStoreError::Tampered(format!(
+            "POLICY_TAMPER_DETECTED: malformed pending file: {e}"
+        ))
     })?;
     let mut live: Vec<PendingGrantRequest> = Vec::with_capacity(parsed.requests.len());
     let mut expired: Vec<PendingGrantRequest> = Vec::new();
@@ -1174,14 +1174,7 @@ pub fn prune_pending_requests_detailed_locked(
         }
     }
     if !expired.is_empty() {
-        let file_obj = PendingQueueFile {
-            schema_version: GRANT_STORE_SCHEMA_VERSION,
-            workspace_ns: workspace_ns.to_string(),
-            requests: live,
-        };
-        let out = serde_json::to_vec_pretty(&file_obj)
-            .map_err(|e| GrantStoreError::Io(format!("failed serializing pending queue: {e}")))?;
-        write_private_file_atomic(&path, &out)?;
+        write_pending_queue_file(&path, workspace_ns, live)?;
     }
     Ok(expired)
 }

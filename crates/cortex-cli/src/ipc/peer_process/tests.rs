@@ -3,9 +3,10 @@
 #![forbid(unsafe_code)]
 
 use super::ancestry::{
-    extract_origin_trace_from_nul_env, inspect_ancestry_with, inspect_ancestry_with_home,
+    OsPlatform, ProcInspector, extract_origin_trace_from_nul_env,
+    inspect_ancestry_detailed_with_home, inspect_ancestry_with, inspect_ancestry_with_home,
     load_admin_trusted_session_roots_from, parse_linux_proc_stat_ppid,
-    parse_macos_procargs2_origin_trace, OsPlatform, ProcInspector,
+    parse_macos_procargs2_origin_trace,
 };
 use super::*;
 use crate::ipc::current_euid;
@@ -15,18 +16,25 @@ use std::io;
 
 struct MockProcTable {
     entries: HashMap<u32, (ProcInfo, Option<String>)>,
+    env_errors: HashMap<u32, String>,
 }
 
 impl MockProcTable {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            env_errors: HashMap::new(),
         }
     }
 
     fn insert(mut self, info: ProcInfo, trace: Option<&str>) -> Self {
         self.entries
             .insert(info.pid, (info, trace.map(ToOwned::to_owned)));
+        self
+    }
+
+    fn with_env_error(mut self, pid: u32, message: &str) -> Self {
+        self.env_errors.insert(pid, message.to_string());
         self
     }
 }
@@ -40,6 +48,12 @@ impl ProcInspector for MockProcTable {
     }
 
     fn read_origin_trace(&mut self, pid: u32) -> io::Result<Option<String>> {
+        if let Some(message) = self.env_errors.get(&pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                message.clone(),
+            ));
+        }
         self.entries
             .get(&pid)
             .map(|(_, trace)| trace.clone())
@@ -64,10 +78,11 @@ fn proc_node(
         uid,
         exe_path: exe.map(ToOwned::to_owned),
         comm: exe
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .and_then(|s| s.to_str())
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .and_then(|name| name.to_str())
             .map(ToOwned::to_owned),
         has_controlling_tty: tty,
+        start_time_token: Some(1_000_000 + u64::from(pid)),
     }
 }
 
@@ -149,9 +164,18 @@ fn privileged_human_peer_enforces_subagent_and_pid_guards() {
 fn c2_macos_legitimate_terminals_mux_and_ides_return_clean() {
     // 1. Direct terminal (`launchd -> Terminal.app -> login(uid=0) -> zsh -> cortex`)
     let mut direct_shell = MockProcTable::new()
-        .insert(proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true), None)
-        .insert(proc_node(300, 200, 300, 300, 501, Some("/bin/zsh"), true), None)
-        .insert(proc_node(200, 100, 200, 200, 0, Some("/usr/bin/login"), true), None)
+        .insert(
+            proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true),
+            None,
+        )
+        .insert(
+            proc_node(300, 200, 300, 300, 501, Some("/bin/zsh"), true),
+            None,
+        )
+        .insert(
+            proc_node(200, 100, 200, 200, 0, Some("/usr/bin/login"), true),
+            None,
+        )
         .insert(
             proc_node(
                 100,
@@ -171,8 +195,14 @@ fn c2_macos_legitimate_terminals_mux_and_ides_return_clean() {
 
     // 2. Direct user-owned GUI terminal (`launchd -> Ghostty.app -> zsh -> cortex`)
     let mut ghostty_chain = MockProcTable::new()
-        .insert(proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true), None)
-        .insert(proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true), None)
+        .insert(
+            proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true),
+            None,
+        )
+        .insert(
+            proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true),
+            None,
+        )
         .insert(
             proc_node(
                 100,
@@ -193,8 +223,14 @@ fn c2_macos_legitimate_terminals_mux_and_ides_return_clean() {
     // 3. Unprivileged detached PID-1 tmux (`env -i tmux -L sub new-session -d`) MUST be Unverified
     // by default (C2 escape prevention), unless explicitly allowlisted by root-owned admin config.
     let mut tmux_chain = MockProcTable::new()
-        .insert(proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true), None)
-        .insert(proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true), None)
+        .insert(
+            proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true),
+            None,
+        )
+        .insert(
+            proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true),
+            None,
+        )
         .insert(
             proc_node(100, 1, 100, 100, 501, Some("/opt/homebrew/bin/tmux"), false),
             None,
@@ -208,14 +244,35 @@ fn c2_macos_legitimate_terminals_mux_and_ides_return_clean() {
     );
     let admin_tmux = vec!["/opt/homebrew/bin/tmux".to_string()];
     assert_eq!(
-        inspect_ancestry_with(400, 9999, 501, OsPlatform::MacOs, &admin_tmux, &mut tmux_chain),
+        inspect_ancestry_with(
+            400,
+            9999,
+            501,
+            OsPlatform::MacOs,
+            &admin_tmux,
+            &mut tmux_chain
+        ),
         PeerTraceInspection::Clean
     );
 
     // 4. IDE bundle (`launchd -> Antigravity.app/Contents/MacOS/Electron -> zsh -> cortex`)
     let mut ide_chain = MockProcTable::new()
-        .insert(proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), false), None)
-        .insert(proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true), None)
+        .insert(
+            proc_node(
+                400,
+                300,
+                400,
+                300,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true),
+            None,
+        )
         .insert(
             proc_node(
                 100,
@@ -235,8 +292,14 @@ fn c2_macos_legitimate_terminals_mux_and_ides_return_clean() {
 
     // 5. Subagent-spawned tmux server inherits CORTEX_ORIGIN_TRACE_ID -> FoundTrace!
     let mut tainted_tmux = MockProcTable::new()
-        .insert(proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true), None)
-        .insert(proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true), None)
+        .insert(
+            proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true),
+            None,
+        )
+        .insert(
+            proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true),
+            None,
+        )
         .insert(
             proc_node(100, 1, 100, 100, 501, Some("/opt/homebrew/bin/tmux"), false),
             Some("trace-sub-tmux"),
@@ -251,14 +314,44 @@ fn c2_macos_legitimate_terminals_mux_and_ides_return_clean() {
 fn c2_linux_legitimate_systemd_tmux_and_sshd_return_clean() {
     // 1. `PID 1 -> systemd --user -> gnome-terminal -> bash -> cortex`
     let mut systemd_term = MockProcTable::new()
-        .insert(proc_node(500, 400, 500, 400, 1000, Some("/usr/local/bin/cortex"), true), None)
-        .insert(proc_node(400, 300, 400, 400, 1000, Some("/usr/bin/bash"), true), None)
         .insert(
-            proc_node(300, 200, 300, 200, 1000, Some("/usr/bin/gnome-terminal-server"), false),
+            proc_node(
+                500,
+                400,
+                500,
+                400,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                true,
+            ),
             None,
         )
         .insert(
-            proc_node(200, 1, 200, 200, 1000, Some("/usr/lib/systemd/systemd"), false),
+            proc_node(400, 300, 400, 400, 1000, Some("/usr/bin/bash"), true),
+            None,
+        )
+        .insert(
+            proc_node(
+                300,
+                200,
+                300,
+                200,
+                1000,
+                Some("/usr/bin/gnome-terminal-server"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                200,
+                1,
+                200,
+                200,
+                1000,
+                Some("/usr/lib/systemd/systemd"),
+                false,
+            ),
             None,
         );
     assert_eq!(
@@ -270,8 +363,22 @@ fn c2_linux_legitimate_systemd_tmux_and_sshd_return_clean() {
     // while admin-allowlisted root or real sshd parent remains Clean.
     for mux in ["/usr/bin/tmux", "/usr/bin/screen", "/usr/bin/zellij"] {
         let mut linux_mux = MockProcTable::new()
-            .insert(proc_node(500, 400, 500, 400, 1000, Some("/usr/local/bin/cortex"), true), None)
-            .insert(proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true), None)
+            .insert(
+                proc_node(
+                    500,
+                    400,
+                    500,
+                    400,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    true,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true),
+                None,
+            )
             .insert(proc_node(300, 1, 300, 300, 1000, Some(mux), false), None);
         assert!(
             matches!(
@@ -282,9 +389,26 @@ fn c2_linux_legitimate_systemd_tmux_and_sshd_return_clean() {
         );
     }
     let mut sshd_chain = MockProcTable::new()
-        .insert(proc_node(500, 400, 500, 400, 1000, Some("/usr/local/bin/cortex"), true), None)
-        .insert(proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true), None)
-        .insert(proc_node(300, 1, 300, 300, 0, Some("/usr/sbin/sshd"), false), None);
+        .insert(
+            proc_node(
+                500,
+                400,
+                500,
+                400,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                true,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true),
+            None,
+        )
+        .insert(
+            proc_node(300, 1, 300, 300, 0, Some("/usr/sbin/sshd"), false),
+            None,
+        );
     assert_eq!(
         inspect_ancestry_with(500, 9999, 1000, OsPlatform::Linux, &[], &mut sshd_chain),
         PeerTraceInspection::Clean
@@ -296,12 +420,70 @@ fn c2_linux_hosted_compute_agent_exact_path_only_and_rejects_spoofs() {
     // 1. Multi-hop Ubuntu GitHub Actions runner chain (`PID 1 -> /opt/hca/hosted-compute-agent
     //    (uid=1001, pid=sid, tty=false) -> Runner.Listener -> Runner.Worker -> bash -> cargo -> cortex`) -> Clean.
     let mut gha_chain = MockProcTable::new()
-        .insert(proc_node(700, 600, 700, 1874, 1001, Some("/usr/local/bin/cortex"), false), None)
-        .insert(proc_node(600, 500, 600, 1874, 1001, Some("/home/runner/.cargo/bin/cargo"), false), None)
-        .insert(proc_node(500, 400, 500, 1874, 1001, Some("/usr/bin/bash"), false), None)
-        .insert(proc_node(400, 300, 400, 1874, 1001, Some("/home/runner/actions-runner/bin/Runner.Worker"), false), None)
-        .insert(proc_node(300, 1874, 300, 1874, 1001, Some("/home/runner/actions-runner/bin/Runner.Listener"), false), None)
-        .insert(proc_node(1874, 1, 1874, 1874, 1001, Some("/opt/hca/hosted-compute-agent"), false), None);
+        .insert(
+            proc_node(
+                700,
+                600,
+                700,
+                1874,
+                1001,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                1874,
+                1001,
+                Some("/home/runner/.cargo/bin/cargo"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(500, 400, 500, 1874, 1001, Some("/usr/bin/bash"), false),
+            None,
+        )
+        .insert(
+            proc_node(
+                400,
+                300,
+                400,
+                1874,
+                1001,
+                Some("/home/runner/actions-runner/bin/Runner.Worker"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                300,
+                1874,
+                300,
+                1874,
+                1001,
+                Some("/home/runner/actions-runner/bin/Runner.Listener"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                1874,
+                1,
+                1874,
+                1874,
+                1001,
+                Some("/opt/hca/hosted-compute-agent"),
+                false,
+            ),
+            None,
+        );
     assert_eq!(
         inspect_ancestry_with(700, 9999, 1001, OsPlatform::Linux, &[], &mut gha_chain),
         PeerTraceInspection::Clean
@@ -309,7 +491,15 @@ fn c2_linux_hosted_compute_agent_exact_path_only_and_rejects_spoofs() {
 
     // 2. Direct 1-hop reparent to PID 1 (`hop == 1`) MUST stay Unverified even if exe matches.
     let mut hop1_hca = MockProcTable::new().insert(
-        proc_node(1874, 1, 1874, 1874, 1001, Some("/opt/hca/hosted-compute-agent"), false),
+        proc_node(
+            1874,
+            1,
+            1874,
+            1874,
+            1001,
+            Some("/opt/hca/hosted-compute-agent"),
+            false,
+        ),
         None,
     );
     assert!(
@@ -322,10 +512,46 @@ fn c2_linux_hosted_compute_agent_exact_path_only_and_rejects_spoofs() {
 
     // 3. Tainted intermediate ancestor under `/opt/hca/hosted-compute-agent` MUST return FoundTrace.
     let mut tainted_gha = MockProcTable::new()
-        .insert(proc_node(700, 600, 700, 1874, 1001, Some("/usr/local/bin/cortex"), false), None)
-        .insert(proc_node(600, 500, 600, 1874, 1001, Some("/usr/bin/bash"), false), Some("trace-sub-gha"))
-        .insert(proc_node(500, 1874, 500, 1874, 1001, Some("/home/runner/actions-runner/bin/Runner.Worker"), false), None)
-        .insert(proc_node(1874, 1, 1874, 1874, 1001, Some("/opt/hca/hosted-compute-agent"), false), None);
+        .insert(
+            proc_node(
+                700,
+                600,
+                700,
+                1874,
+                1001,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(600, 500, 600, 1874, 1001, Some("/usr/bin/bash"), false),
+            Some("trace-sub-gha"),
+        )
+        .insert(
+            proc_node(
+                500,
+                1874,
+                500,
+                1874,
+                1001,
+                Some("/home/runner/actions-runner/bin/Runner.Worker"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                1874,
+                1,
+                1874,
+                1874,
+                1001,
+                Some("/opt/hca/hosted-compute-agent"),
+                false,
+            ),
+            None,
+        );
     assert_eq!(
         inspect_ancestry_with(700, 9999, 1001, OsPlatform::Linux, &[], &mut tainted_gha),
         PeerTraceInspection::FoundTrace("trace-sub-gha".to_string())
@@ -340,8 +566,22 @@ fn c2_linux_hosted_compute_agent_exact_path_only_and_rejects_spoofs() {
         "/opt/hca/../bin/sh",
     ] {
         let mut tbl = MockProcTable::new()
-            .insert(proc_node(500, 400, 500, 300, 1001, Some("/usr/local/bin/cortex"), false), None)
-            .insert(proc_node(400, 300, 400, 300, 1001, Some("/usr/bin/bash"), false), None)
+            .insert(
+                proc_node(
+                    500,
+                    400,
+                    500,
+                    300,
+                    1001,
+                    Some("/usr/local/bin/cortex"),
+                    false,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(400, 300, 400, 300, 1001, Some("/usr/bin/bash"), false),
+                None,
+            )
             .insert(proc_node(300, 1, 300, 300, 1001, Some(spoof), false), None);
         assert!(
             matches!(
@@ -374,7 +614,9 @@ fn c2_wave6_all_four_cases_empty_argv_systemd_mux_and_ide_roots() {
     procargs.resize(procargs.len() + pad, 0);
     procargs.extend_from_slice(b"\0\0approve\0CORTEX_ORIGIN_TRACE_ID=trace-empty-argv\0");
     assert_eq!(
-        parse_macos_procargs2_origin_trace(&procargs).unwrap().as_deref(),
+        parse_macos_procargs2_origin_trace(&procargs)
+            .unwrap()
+            .as_deref(),
         Some("trace-empty-argv")
     );
 
@@ -387,11 +629,33 @@ fn c2_wave6_all_four_cases_empty_argv_systemd_mux_and_ide_roots() {
         ("/usr/bin/tmux", 300, false),   // detached tmux under systemd --user
     ] {
         let mut tbl = MockProcTable::new()
-            .insert(proc_node(500, 400, 500, 400, 1000, Some("/usr/local/bin/cortex"), true), None)
-            .insert(proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true), None)
+            .insert(
+                proc_node(
+                    500,
+                    400,
+                    500,
+                    400,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    true,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true),
+                None,
+            )
             .insert(proc_node(300, 200, 300, sid, 1000, Some(exe), tty), None)
             .insert(
-                proc_node(200, 1, 200, 200, 1000, Some("/usr/lib/systemd/systemd"), false),
+                proc_node(
+                    200,
+                    1,
+                    200,
+                    200,
+                    1000,
+                    Some("/usr/lib/systemd/systemd"),
+                    false,
+                ),
                 None,
             );
         assert!(
@@ -413,8 +677,22 @@ fn c2_wave6_all_four_cases_empty_argv_systemd_mux_and_ide_roots() {
         (OsPlatform::Linux, "/usr/bin/zellij"),
     ] {
         let mut tbl = MockProcTable::new()
-            .insert(proc_node(400, 300, 400, 300, 1000, Some("/usr/local/bin/cortex"), true), None)
-            .insert(proc_node(300, 100, 300, 300, 1000, Some("/bin/zsh"), true), None)
+            .insert(
+                proc_node(
+                    400,
+                    300,
+                    400,
+                    300,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    true,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(300, 100, 300, 300, 1000, Some("/bin/zsh"), true),
+                None,
+            )
             .insert(proc_node(100, 1, 100, 100, 1000, Some(exe), false), None);
         assert!(
             matches!(
@@ -438,11 +716,36 @@ fn c2_wave6_all_four_cases_empty_argv_systemd_mux_and_ide_roots() {
         "/opt/zed/libexec/zed-editor",
     ] {
         let mut tbl = MockProcTable::new()
-            .insert(proc_node(500, 400, 500, 400, 1000, Some("/usr/local/bin/cortex"), true), None)
-            .insert(proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true), None)
-            .insert(proc_node(300, 200, 300, 300, 1000, Some(legit_linux), false), None)
             .insert(
-                proc_node(200, 1, 200, 200, 1000, Some("/usr/lib/systemd/systemd"), false),
+                proc_node(
+                    500,
+                    400,
+                    500,
+                    400,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    true,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true),
+                None,
+            )
+            .insert(
+                proc_node(300, 200, 300, 300, 1000, Some(legit_linux), false),
+                None,
+            )
+            .insert(
+                proc_node(
+                    200,
+                    1,
+                    200,
+                    200,
+                    1000,
+                    Some("/usr/lib/systemd/systemd"),
+                    false,
+                ),
                 None,
             );
         assert_eq!(
@@ -453,9 +756,26 @@ fn c2_wave6_all_four_cases_empty_argv_systemd_mux_and_ide_roots() {
     }
     for bad_linux in ["/opt/evil/sh", "/opt/evil/python3", "/usr/share/code/bash"] {
         let mut tbl = MockProcTable::new()
-            .insert(proc_node(500, 400, 500, 400, 1000, Some("/usr/local/bin/cortex"), true), None)
-            .insert(proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true), None)
-            .insert(proc_node(300, 1, 300, 300, 1000, Some(bad_linux), false), None);
+            .insert(
+                proc_node(
+                    500,
+                    400,
+                    500,
+                    400,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    true,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true),
+                None,
+            )
+            .insert(
+                proc_node(300, 1, 300, 300, 1000, Some(bad_linux), false),
+                None,
+            );
         assert!(matches!(
             inspect_ancestry_with(500, 9999, 1000, OsPlatform::Linux, &[], &mut tbl),
             PeerTraceInspection::Unverified(_)
@@ -487,9 +807,26 @@ fn c2_wave6_all_four_cases_empty_argv_systemd_mux_and_ide_roots() {
         iterm_srv.to_string_lossy().into_owned(),
     ] {
         let mut tbl = MockProcTable::new()
-            .insert(proc_node(400, 300, 400, 300, euid, Some("/usr/local/bin/cortex"), true), None)
-            .insert(proc_node(300, 100, 300, 300, euid, Some("/bin/zsh"), true), None)
-            .insert(proc_node(100, 1, 100, 100, euid, Some(&legit_mac), false), None);
+            .insert(
+                proc_node(
+                    400,
+                    300,
+                    400,
+                    300,
+                    euid,
+                    Some("/usr/local/bin/cortex"),
+                    true,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(300, 100, 300, 300, euid, Some("/bin/zsh"), true),
+                None,
+            )
+            .insert(
+                proc_node(100, 1, 100, 100, euid, Some(&legit_mac), false),
+                None,
+            );
         assert_eq!(
             inspect_ancestry_with_home(
                 400,
@@ -513,9 +850,26 @@ fn c2_wave6_all_four_cases_empty_argv_systemd_mux_and_ide_roots() {
             .into_owned(),
     ] {
         let mut tbl = MockProcTable::new()
-            .insert(proc_node(400, 300, 400, 300, euid, Some("/usr/local/bin/cortex"), true), None)
-            .insert(proc_node(300, 100, 300, 300, euid, Some("/bin/zsh"), true), None)
-            .insert(proc_node(100, 1, 100, 100, euid, Some(&bad_mac), false), None);
+            .insert(
+                proc_node(
+                    400,
+                    300,
+                    400,
+                    300,
+                    euid,
+                    Some("/usr/local/bin/cortex"),
+                    true,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(300, 100, 300, 300, euid, Some("/bin/zsh"), true),
+                None,
+            )
+            .insert(
+                proc_node(100, 1, 100, 100, euid, Some(&bad_mac), false),
+                None,
+            );
         assert!(
             matches!(
                 inspect_ancestry_with_home(
@@ -553,8 +907,22 @@ fn c2_rejects_1hop_2hop_3hop_clean_env_reparent_and_detached_setsid_orphans() {
 
         // 2. 2-hop clean-env reparent (`launcher(exits) -> helper(ppid=1, /bin/sh) -> cortex`) -> Unverified
         let mut hop2_sh = MockProcTable::new()
-            .insert(proc_node(600, 500, 600, 500, 1000, Some("/usr/local/bin/cortex"), false), None)
-            .insert(proc_node(500, 1, 500, 500, 1000, Some("/bin/sh"), false), None);
+            .insert(
+                proc_node(
+                    600,
+                    500,
+                    600,
+                    500,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    false,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(500, 1, 500, 500, 1000, Some("/bin/sh"), false),
+                None,
+            );
         assert!(
             matches!(
                 inspect_ancestry_with(600, 9999, 1000, platform, &[], &mut hop2_sh),
@@ -565,8 +933,22 @@ fn c2_rejects_1hop_2hop_3hop_clean_env_reparent_and_detached_setsid_orphans() {
 
         // 3. 2-hop clean-env reparent via /tmp/Terminal spoof binary -> Unverified
         let mut hop2_spoof = MockProcTable::new()
-            .insert(proc_node(600, 500, 600, 500, 1000, Some("/usr/local/bin/cortex"), true), None)
-            .insert(proc_node(500, 1, 500, 500, 1000, Some("/tmp/Terminal"), true), None);
+            .insert(
+                proc_node(
+                    600,
+                    500,
+                    600,
+                    500,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    true,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(500, 1, 500, 500, 1000, Some("/tmp/Terminal"), true),
+                None,
+            );
         assert!(
             matches!(
                 inspect_ancestry_with(600, 9999, 1000, platform, &[], &mut hop2_spoof),
@@ -577,9 +959,26 @@ fn c2_rejects_1hop_2hop_3hop_clean_env_reparent_and_detached_setsid_orphans() {
 
         // 4. 3-hop clean-env reparent (`launcher -> h1(ppid=1, python3) -> h2(/bin/sh) -> cortex`) -> Unverified
         let mut hop3 = MockProcTable::new()
-            .insert(proc_node(700, 600, 700, 500, 1000, Some("/usr/local/bin/cortex"), false), None)
-            .insert(proc_node(600, 500, 600, 500, 1000, Some("/bin/sh"), false), None)
-            .insert(proc_node(500, 1, 500, 500, 1000, Some("/usr/bin/python3"), false), None);
+            .insert(
+                proc_node(
+                    700,
+                    600,
+                    700,
+                    500,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    false,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(600, 500, 600, 500, 1000, Some("/bin/sh"), false),
+                None,
+            )
+            .insert(
+                proc_node(500, 1, 500, 500, 1000, Some("/usr/bin/python3"), false),
+                None,
+            );
         assert!(
             matches!(
                 inspect_ancestry_with(700, 9999, 1000, platform, &[], &mut hop3),
@@ -590,8 +989,22 @@ fn c2_rejects_1hop_2hop_3hop_clean_env_reparent_and_detached_setsid_orphans() {
 
         // 5. Detached `setsid()` orphan session with no controlling TTY -> Unverified
         let mut detached_orphan = MockProcTable::new()
-            .insert(proc_node(600, 500, 600, 600, 1000, Some("/usr/local/bin/cortex"), false), None)
-            .insert(proc_node(500, 1, 500, 500, 1000, Some("/usr/bin/env"), false), None);
+            .insert(
+                proc_node(
+                    600,
+                    500,
+                    600,
+                    600,
+                    1000,
+                    Some("/usr/local/bin/cortex"),
+                    false,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(500, 1, 500, 500, 1000, Some("/usr/bin/env"), false),
+                None,
+            );
         let res = inspect_ancestry_with(600, 9999, 1000, platform, &[], &mut detached_orphan);
         assert!(
             matches!(res, PeerTraceInspection::Unverified(ref m) if m.contains("detached orphan")),
@@ -601,19 +1014,70 @@ fn c2_rejects_1hop_2hop_3hop_clean_env_reparent_and_detached_setsid_orphans() {
 
     // 6. Linux `systemd --user` subreaper reparenting (`systemd --user -> orphan /bin/sh -> cortex`) -> Unverified
     let mut subreaper_orphan = MockProcTable::new()
-        .insert(proc_node(600, 500, 600, 500, 1000, Some("/usr/local/bin/cortex"), false), None)
-        .insert(proc_node(500, 200, 500, 500, 1000, Some("/bin/sh"), false), None)
-        .insert(proc_node(200, 1, 200, 200, 1000, Some("/usr/lib/systemd/systemd"), false), None);
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(500, 200, 500, 500, 1000, Some("/bin/sh"), false),
+            None,
+        )
+        .insert(
+            proc_node(
+                200,
+                1,
+                200,
+                200,
+                1000,
+                Some("/usr/lib/systemd/systemd"),
+                false,
+            ),
+            None,
+        );
     assert!(matches!(
-        inspect_ancestry_with(600, 9999, 1000, OsPlatform::Linux, &[], &mut subreaper_orphan),
+        inspect_ancestry_with(
+            600,
+            9999,
+            1000,
+            OsPlatform::Linux,
+            &[],
+            &mut subreaper_orphan
+        ),
         PeerTraceInspection::Unverified(_)
     ));
 
     // 7. Deleted binary masquerading as tmux (`"/usr/bin/tmux (deleted)"`) -> Unverified
     let mut deleted_exe = MockProcTable::new()
-        .insert(proc_node(600, 500, 600, 500, 1000, Some("/usr/local/bin/cortex"), true), None)
         .insert(
-            proc_node(500, 1, 500, 500, 1000, Some("/usr/bin/tmux (deleted)"), false),
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                true,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                500,
+                1,
+                500,
+                500,
+                1000,
+                Some("/usr/bin/tmux (deleted)"),
+                false,
+            ),
             None,
         );
     assert!(matches!(
@@ -650,9 +1114,7 @@ fn c2_live_os_2hop_clean_env_reparent_and_setsid_orphan_return_unverified() {
     let mut launcher = Command::new("/bin/sh");
     launcher
         .arg("-c")
-        .arg(
-            "env -i PATH=/usr/bin:/bin /bin/sh -c 'sleep 5 & echo $!; wait' <&- 2>/dev/null &",
-        )
+        .arg("env -i PATH=/usr/bin:/bin /bin/sh -c 'sleep 5 & echo $!; wait' <&- 2>/dev/null &")
         .env("CORTEX_ORIGIN_TRACE_ID", "live-subagent-escape-test")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -710,4 +1172,415 @@ fn macos_proc_info_reads_root_boundary_and_self_without_eperm() {
     let missing = cortex_sys::proc::read_proc_info(i32::MAX as u32)
         .expect_err("non-existent PID must fail closed");
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn adr0027_detailed_ancestry_extracts_systemd_child_rejects_spoof_and_handles_pid1_orphans() {
+    // 1. Linux `systemd --user` subreaper orphan extracts direct child under verified systemd.
+    let mut systemd_orphan = MockProcTable::new()
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(500, 200, 500, 500, 1000, Some("/usr/bin/node"), false),
+            None,
+        )
+        .insert(
+            proc_node(
+                200,
+                1,
+                200,
+                200,
+                1000,
+                Some("/usr/lib/systemd/systemd"),
+                false,
+            ),
+            None,
+        );
+    let systemd_insp = inspect_ancestry_detailed_with_home(
+        600,
+        9999,
+        1000,
+        OsPlatform::Linux,
+        &[],
+        None,
+        &mut systemd_orphan,
+    );
+    assert!(matches!(
+        systemd_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(systemd_insp.all_hops_env_clean);
+    let candidate = systemd_insp
+        .orphan_reauth_candidate
+        .expect("direct child under verified systemd --user must be selected");
+    assert_eq!(candidate.pid, 500);
+    assert_eq!(candidate.exe_path.as_deref(), Some("/usr/bin/node"));
+
+    // 2. Linux `systemd --user` itself at chain.len() == 1 is NEVER returned as candidate.
+    let mut systemd_only = MockProcTable::new().insert(
+        proc_node(
+            200,
+            1,
+            200,
+            200,
+            1000,
+            Some("/usr/lib/systemd/systemd"),
+            false,
+        ),
+        None,
+    );
+    let systemd_only_insp = inspect_ancestry_detailed_with_home(
+        200,
+        9999,
+        1000,
+        OsPlatform::Linux,
+        &[],
+        None,
+        &mut systemd_only,
+    );
+    assert!(matches!(
+        systemd_only_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(systemd_only_insp.all_hops_env_clean);
+    assert_eq!(systemd_only_insp.orphan_reauth_candidate, None);
+
+    // 3. Spoofed `/tmp/systemd` is NOT treated as a subreaper; root itself (PID 200) is selected,
+    // never its child (PID 500).
+    let mut spoof_systemd = MockProcTable::new()
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(500, 200, 500, 500, 1000, Some("/usr/bin/node"), false),
+            None,
+        )
+        .insert(
+            proc_node(200, 1, 200, 200, 1000, Some("/tmp/systemd"), false),
+            None,
+        );
+    let spoof_insp = inspect_ancestry_detailed_with_home(
+        600,
+        9999,
+        1000,
+        OsPlatform::Linux,
+        &[],
+        None,
+        &mut spoof_systemd,
+    );
+    assert!(matches!(
+        spoof_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(spoof_insp.all_hops_env_clean);
+    let spoof_candidate = spoof_insp
+        .orphan_reauth_candidate
+        .expect("spoofed /tmp/systemd falls back to root ancestor");
+    assert_eq!(spoof_candidate.pid, 200);
+    assert_eq!(spoof_candidate.exe_path.as_deref(), Some("/tmp/systemd"));
+
+    // 4. Detached macOS PID-1 orphan selects the root ancestor when start_time_token is present,
+    // and yields None if start_time_token is absent.
+    let mut mac_orphan = MockProcTable::new()
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(500, 1, 500, 500, 501, Some("/opt/homebrew/bin/node"), false),
+            None,
+        );
+    let mac_insp = inspect_ancestry_detailed_with_home(
+        600,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut mac_orphan,
+    );
+    assert!(matches!(
+        mac_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(mac_insp.all_hops_env_clean);
+    assert_eq!(
+        mac_insp
+            .orphan_reauth_candidate
+            .map(|proc_info| proc_info.pid),
+        Some(500)
+    );
+
+    let mut no_start_time_root =
+        proc_node(500, 1, 500, 500, 501, Some("/opt/homebrew/bin/node"), false);
+    no_start_time_root.start_time_token = None;
+    let mut missing_token_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(no_start_time_root, None);
+    let missing_token_insp = inspect_ancestry_detailed_with_home(
+        600,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut missing_token_tbl,
+    );
+    assert!(missing_token_insp.all_hops_env_clean);
+    assert_eq!(missing_token_insp.orphan_reauth_candidate, None);
+
+    // 5. Clean ancestry has `all_hops_env_clean == true` and `orphan_reauth_candidate == None`.
+    let mut clean_tbl = MockProcTable::new()
+        .insert(
+            proc_node(400, 300, 400, 300, 501, Some("/usr/local/bin/cortex"), true),
+            None,
+        )
+        .insert(
+            proc_node(300, 100, 300, 300, 501, Some("/bin/zsh"), true),
+            None,
+        )
+        .insert(
+            proc_node(
+                100,
+                1,
+                100,
+                100,
+                501,
+                Some("/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+                false,
+            ),
+            None,
+        );
+    let clean_insp = inspect_ancestry_detailed_with_home(
+        400,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut clean_tbl,
+    );
+    assert_eq!(clean_insp.verdict, PeerTraceInspection::Clean);
+    assert!(clean_insp.all_hops_env_clean);
+    assert_eq!(clean_insp.orphan_reauth_candidate, None);
+}
+
+#[test]
+fn adr0027_detailed_ancestry_fails_closed_on_trace_depth_cycle_env_error_and_foreign_uid() {
+    // 1. FoundTrace takes strict precedence over clean orphan parent (anti-laundering).
+    let mut tainted_child = MockProcTable::new()
+        .insert(
+            proc_node(
+                700,
+                600,
+                700,
+                500,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(600, 500, 600, 500, 501, Some("/bin/sh"), false),
+            Some("trace-child-subagent"),
+        )
+        .insert(
+            proc_node(500, 1, 500, 500, 501, Some("/opt/homebrew/bin/node"), false),
+            None,
+        );
+    let tainted_insp = inspect_ancestry_detailed_with_home(
+        700,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut tainted_child,
+    );
+    assert_eq!(
+        tainted_insp.verdict,
+        PeerTraceInspection::FoundTrace("trace-child-subagent".to_string())
+    );
+    assert!(!tainted_insp.all_hops_env_clean);
+    assert_eq!(tainted_insp.orphan_reauth_candidate, None);
+
+    // 2. >8 hops -> Unverified, all_hops_env_clean == false, orphan_reauth_candidate == None.
+    let mut deep_tbl = MockProcTable::new();
+    for offset in 0..=MAX_PEER_ANCESTOR_HOPS {
+        let pid = 1000 + offset as u32;
+        let ppid = if offset == MAX_PEER_ANCESTOR_HOPS {
+            1
+        } else {
+            pid + 1
+        };
+        deep_tbl = deep_tbl.insert(
+            proc_node(pid, ppid, pid, 1000, 501, Some("/bin/sh"), false),
+            None,
+        );
+    }
+    let deep_insp = inspect_ancestry_detailed_with_home(
+        1000,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut deep_tbl,
+    );
+    assert!(matches!(
+        deep_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(!deep_insp.all_hops_env_clean);
+    assert_eq!(deep_insp.orphan_reauth_candidate, None);
+
+    // 3. Env error (>256 KiB / EACCES) -> Unverified, all_hops_env_clean == false, candidate None.
+    let mut env_err_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(500, 1, 500, 500, 501, Some("/opt/homebrew/bin/node"), false),
+            None,
+        )
+        .with_env_error(500, "peer environment exceeded 256 KiB");
+    let env_err_insp = inspect_ancestry_detailed_with_home(
+        600,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut env_err_tbl,
+    );
+    assert!(matches!(
+        env_err_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(!env_err_insp.all_hops_env_clean);
+    assert_eq!(env_err_insp.orphan_reauth_candidate, None);
+
+    // 4. Foreign non-root UID hop -> Unverified, all_hops_env_clean == false, candidate None.
+    let mut foreign_uid_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(500, 1, 500, 500, 502, Some("/opt/homebrew/bin/node"), false),
+            None,
+        );
+    let foreign_insp = inspect_ancestry_detailed_with_home(
+        600,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut foreign_uid_tbl,
+    );
+    assert!(matches!(
+        foreign_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(!foreign_insp.all_hops_env_clean);
+    assert_eq!(foreign_insp.orphan_reauth_candidate, None);
+
+    // 5. Cycle -> Unverified, all_hops_env_clean == false, candidate None.
+    let mut cycle_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                500,
+                600,
+                500,
+                500,
+                501,
+                Some("/opt/homebrew/bin/node"),
+                false,
+            ),
+            None,
+        );
+    let cycle_insp = inspect_ancestry_detailed_with_home(
+        600,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut cycle_tbl,
+    );
+    assert!(matches!(
+        cycle_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(!cycle_insp.all_hops_env_clean);
+    assert_eq!(cycle_insp.orphan_reauth_candidate, None);
 }

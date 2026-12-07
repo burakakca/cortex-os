@@ -4,14 +4,15 @@
 #![forbid(unsafe_code)]
 
 pub mod ancestry;
-mod trusted_roots;
 #[cfg(test)]
 mod tests;
+mod trusted_roots;
 
 pub use ancestry::{
-    ensure_human_non_subagent_process, inspect_current_process_origin_trace,
-    inspect_current_process_quarantine, inspect_peer_process_origin_trace, PeerTraceInspection,
-    MAX_PEER_ANCESTOR_HOPS, MAX_PEER_ENV_BYTES,
+    MAX_PEER_ANCESTOR_HOPS, MAX_PEER_ENV_BYTES, PeerAncestryInspection, PeerTraceInspection,
+    ensure_human_non_subagent_process, inspect_current_process_ancestry,
+    inspect_current_process_origin_trace, inspect_current_process_quarantine,
+    inspect_peer_process_ancestry, inspect_peer_process_origin_trace,
 };
 
 use super::{current_euid, verify_peer_uid_raw_fd};
@@ -42,7 +43,10 @@ pub fn verify_privileged_human_peer(
     creds: &PeerCredentials,
     origin_trace_id: Option<&str>,
 ) -> Result<(), String> {
-    if origin_trace_id.map(str::trim).is_some_and(|s| !s.is_empty()) {
+    if origin_trace_id
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
         return Err(
             "SelfCorroborationForbidden: subagent session carrying origin_trace_id cannot invoke privileged human operations"
                 .to_string(),

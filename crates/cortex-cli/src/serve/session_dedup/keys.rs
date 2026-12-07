@@ -119,6 +119,7 @@ pub(super) fn symbol_version_tag(symbol: &CodeSymbolItem) -> u64 {
 }
 
 pub(super) fn grant_version_tag(grant: &ActiveGrantItem) -> u64 {
+    let subagent_flag = [u8::from(grant.allow_subagents)];
     hash_u64_nonzero(&[
         grant.grant_id.as_bytes(),
         grant.tier.as_bytes(),
@@ -127,6 +128,7 @@ pub(super) fn grant_version_tag(grant: &ActiveGrantItem) -> u64 {
         grant.mode.as_bytes(),
         grant.expires_at.as_deref().unwrap_or("").as_bytes(),
         grant.status.as_bytes(),
+        &subagent_flag,
     ])
 }
 
