@@ -14,7 +14,7 @@ on:
         type: boolean
         default: true
       run_neural_parity:
-        description: "Run cached real-weight multilingual-e5-small neural parity gate on macOS (>= 0.992 cosine)"
+        description: "Run cached real-weight multilingual-e5-small neural parity gate on macOS, Linux GNU, and Linux musl (>= 0.992 cosine)"
         required: false
         type: boolean
         default: false
@@ -273,17 +273,19 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked
 
-      - name: Build cortex binary (debug on PR, release on main/dispatch)
+      - name: Build cortex binary (debug on PR, release on main/dispatch/neural parity)
         id: build_bin
         shell: bash
+        env:
+          NEED_RELEASE: ${{ github.event_name != 'pull_request' || needs.changes.outputs.neural_parity == 'true' }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            cargo build --locked --package cortex-cli --bin cortex
-            echo "cortex_bin=./target/debug/cortex" >> "${GITHUB_OUTPUT}"
-          else
+          if [ "${NEED_RELEASE}" = "true" ]; then
             cargo build --release --locked --package cortex-cli --bin cortex
             echo "cortex_bin=./target/release/cortex" >> "${GITHUB_OUTPUT}"
+          else
+            cargo build --locked --package cortex-cli --bin cortex
+            echo "cortex_bin=./target/debug/cortex" >> "${GITHUB_OUTPUT}"
           fi
 
       - name: Run offline_smoke eval, version-check parity, and cortex doctor
@@ -394,6 +396,65 @@ jobs:
               sys.exit(rc or int(rep.get("exit_code") or 1))
           PY
 
+      - name: Cache verified multilingual-e5-small weights (opt-in neural parity)
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/cortex-home/models/multilingual-e5-small
+          key: cortex-e5-small-linux-gnu-x86_64-${{ hashFiles('toolchains.lock.json') }}
+
+      - name: Install verified weights, verify DOC-05, run real --embedder neural eval & dump parity vectors
+        if: needs.changes.outputs.neural_parity == 'true'
+        shell: bash
+        env:
+          CORTEX_HOME: ${{ runner.temp }}/cortex-home
+          CORTEX_BIN: ${{ steps.build_bin.outputs.cortex_bin }}
+          CORTEX_DISABLE_LOCAL_METRICS: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p -m 0700 "${CORTEX_HOME}"
+          chmod 0700 "${CORTEX_HOME}"
+          MODEL_DIR="${CORTEX_HOME}/models/multilingual-e5-small"
+          if [ -d "${MODEL_DIR}" ]; then
+            chmod 0700 "${CORTEX_HOME}/models" "${MODEL_DIR}"
+            find "${MODEL_DIR}" -maxdepth 1 -type f -exec chmod 0600 {} +
+          fi
+          if [ ! -f "${MODEL_DIR}/sha256.manifest" ]; then
+            "${CORTEX_BIN}" toolchain install multilingual-e5-small
+          fi
+          "${CORTEX_BIN}" doctor --cortex-home "${CORTEX_HOME}" --json > "${TMPDIR}/doctor-neural-linux-gnu.json"
+          "${CORTEX_BIN}" eval --embedder neural --json > "${TMPDIR}/eval-neural-linux-gnu.json"
+          python3 - "${TMPDIR}/doctor-neural-linux-gnu.json" "${TMPDIR}/eval-neural-linux-gnu.json" <<'PY'
+          import json, sys
+          doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          ev = json.loads(open(sys.argv[2], encoding="utf-8").read())
+          assert doc.get("exit_code") == 0, f"doctor failed: {doc}"
+          doc05 = next((c for c in doc.get("checks", []) if c.get("id") == "DOC-05"), {})
+          assert "verified_models=1" in doc05.get("detail", ""), f"DOC-05 missing verified_models=1: {doc05}"
+          assert ev.get("embedder_kind") == "neural_ort", f"expected neural_ort, got {ev.get('embedder_kind')!r}"
+          assert ev.get("all_gates_passed") is True, f"neural_semantic eval failed: {ev.get('failures')}"
+          assert ev.get("gate_profile") == "neural_semantic", f"expected neural_semantic, got {ev.get('gate_profile')!r}"
+          print(f"OK neural eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')}")
+          PY
+          CORTEX_PARITY_OUT="${TMPDIR}/vectors-neural-linux-gnu-ort.json" \
+            cargo test --release --locked -p cortex-cli --test neural_parity_dump -- --ignored --nocapture
+
+      - name: Upload real neural eval artifact (Linux GNU ORT)
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: eval-neural-linux-gnu-ort
+          path: ${{ runner.temp }}/cortex-tmp/eval-neural-linux-gnu.json
+          retention-days: 7
+
+      - name: Upload real neural parity vectors (Linux GNU ORT)
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: vectors-neural-linux-gnu-ort
+          path: ${{ runner.temp }}/cortex-tmp/vectors-neural-linux-gnu-ort.json
+          retention-days: 7
+
   rust-linux-musl:
     name: "Rust 1.100.0 (ubuntu-24.04, musl + tract)"
     needs: [changes]
@@ -404,10 +465,10 @@ jobs:
       contents: read
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (non-shallow for DOC-01)
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Prepare non-/tmp TMPDIR (DF-05), musl-tools, and Rust 1.100.0 musl target
         shell: bash
@@ -454,6 +515,66 @@ jobs:
           assert ev.get("gate_profile") == "offline_smoke", f"expected offline_smoke gate_profile, got {ev.get('gate_profile')!r}"
           print(f"OK offline_smoke eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')}")
           PY
+
+      - name: Cache verified multilingual-e5-small weights (opt-in neural parity)
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/cortex-home/models/multilingual-e5-small
+          key: cortex-e5-small-linux-musl-x86_64-${{ hashFiles('toolchains.lock.json') }}
+
+      - name: Build release musl binary, install verified weights, verify DOC-05 & run real --embedder neural parity
+        if: needs.changes.outputs.neural_parity == 'true'
+        shell: bash
+        env:
+          CORTEX_HOME: ${{ runner.temp }}/cortex-home
+          CORTEX_DISABLE_LOCAL_METRICS: "1"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target x86_64-unknown-linux-musl --package cortex-cli --bin cortex
+          CORTEX_BIN="./target/x86_64-unknown-linux-musl/release/cortex"
+          mkdir -p -m 0700 "${CORTEX_HOME}"
+          chmod 0700 "${CORTEX_HOME}"
+          MODEL_DIR="${CORTEX_HOME}/models/multilingual-e5-small"
+          if [ -d "${MODEL_DIR}" ]; then
+            chmod 0700 "${CORTEX_HOME}/models" "${MODEL_DIR}"
+            find "${MODEL_DIR}" -maxdepth 1 -type f -exec chmod 0600 {} +
+          fi
+          if [ ! -f "${MODEL_DIR}/sha256.manifest" ]; then
+            "${CORTEX_BIN}" toolchain install multilingual-e5-small
+          fi
+          "${CORTEX_BIN}" doctor --cortex-home "${CORTEX_HOME}" --json > "${TMPDIR}/doctor-neural-linux-musl.json"
+          "${CORTEX_BIN}" eval --embedder neural --json > "${TMPDIR}/eval-neural-linux-musl.json"
+          python3 - "${TMPDIR}/doctor-neural-linux-musl.json" "${TMPDIR}/eval-neural-linux-musl.json" <<'PY'
+          import json, sys
+          doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          ev = json.loads(open(sys.argv[2], encoding="utf-8").read())
+          assert doc.get("exit_code") == 0, f"doctor failed: {doc}"
+          doc05 = next((c for c in doc.get("checks", []) if c.get("id") == "DOC-05"), {})
+          assert "verified_models=1" in doc05.get("detail", ""), f"DOC-05 missing verified_models=1: {doc05}"
+          assert ev.get("embedder_kind") == "neural_tract", f"expected neural_tract, got {ev.get('embedder_kind')!r}"
+          assert ev.get("all_gates_passed") is True, f"neural_semantic eval failed: {ev.get('failures')}"
+          assert ev.get("gate_profile") == "neural_semantic", f"expected neural_semantic, got {ev.get('gate_profile')!r}"
+          print(f"OK neural eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')}")
+          PY
+          CORTEX_PARITY_OUT="${TMPDIR}/vectors-neural-linux-musl-tract.json" \
+            cargo test --release --locked --target x86_64-unknown-linux-musl -p cortex-cli --test neural_parity_dump -- --ignored --nocapture
+
+      - name: Upload real neural eval artifact (Linux musl tract)
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: eval-neural-linux-musl-tract
+          path: ${{ runner.temp }}/cortex-tmp/eval-neural-linux-musl.json
+          retention-days: 7
+
+      - name: Upload real neural parity vectors (Linux musl tract)
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: vectors-neural-linux-musl-tract
+          path: ${{ runner.temp }}/cortex-tmp/vectors-neural-linux-musl-tract.json
+          retention-days: 7
 
   rust-macos:
     name: "Rust 1.100.0 (macos-15, arm64 + Candle)"
@@ -682,6 +803,8 @@ jobs:
           assert ev.get("gate_profile") == "neural_semantic", f"expected neural_semantic gate_profile, got {ev.get('gate_profile')!r}"
           print(f"OK neural eval verified: model_id={ev.get('model_id')} embedder_kind={kind} gate_profile={ev.get('gate_profile')}")
           PY
+          CORTEX_DISABLE_LOCAL_METRICS=1 CORTEX_PARITY_OUT="${TMPDIR}/vectors-neural-macos-candle.json" \
+            cargo test --release --locked -p cortex-cli --test neural_parity_dump -- --ignored --nocapture
 
       - name: Upload real neural eval artifact
         if: needs.changes.outputs.neural_parity == 'true'
@@ -689,4 +812,96 @@ jobs:
         with:
           name: eval-neural-macos-arm64-candle
           path: ${{ runner.temp }}/cortex-tmp/eval-neural-macos.json
+          retention-days: 7
+
+      - name: Upload real neural parity vectors (macOS Candle)
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: vectors-neural-macos-candle
+          path: ${{ runner.temp }}/cortex-tmp/vectors-neural-macos-candle.json
+          retention-days: 7
+
+  neural-cross-target-parity:
+    name: "Triple-Target Neural Cosine Parity (>= 0.992)"
+    needs: [changes, rust-linux-gnu, rust-linux-musl, rust-macos]
+    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.neural_parity == 'true'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download macOS Candle parity vectors
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: vectors-neural-macos-candle
+          path: vectors
+
+      - name: Download Linux GNU ORT parity vectors
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: vectors-neural-linux-gnu-ort
+          path: vectors
+
+      - name: Download Linux musl tract parity vectors
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: vectors-neural-linux-musl-tract
+          path: vectors
+
+      - name: Verify pairwise cosine similarity >= 0.992 across Candle, ORT, and tract
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import itertools, json, math, pathlib, sys
+
+          threshold = 0.992
+          targets = [
+              ("candle", json.loads(pathlib.Path("vectors/vectors-neural-macos-candle.json").read_text(encoding="utf-8"))),
+              ("ort", json.loads(pathlib.Path("vectors/vectors-neural-linux-gnu-ort.json").read_text(encoding="utf-8"))),
+              ("tract", json.loads(pathlib.Path("vectors/vectors-neural-linux-musl-tract.json").read_text(encoding="utf-8"))),
+          ]
+
+          def cos_f64(a, b):
+              assert len(a) == 384 and len(b) == 384, f"unexpected dim {len(a)}/{len(b)}"
+              dot = sum(float(x) * float(y) for x, y in zip(a, b))
+              na = math.sqrt(sum(float(x) * float(x) for x in a))
+              nb = math.sqrt(sum(float(y) * float(y) for y in b))
+              return dot / (na * nb)
+
+          report = {"threshold": threshold, "pairs": {}, "passed": True}
+          for (la, da), (lb, db) in itertools.combinations(targets, 2):
+              pa, pb = da["probes"], db["probes"]
+              assert len(pa) == len(pb) and len(pa) > 0, f"probe count mismatch {la}/{lb}"
+              scores = []
+              for ia, ib in zip(pa, pb):
+                  assert ia["id"] == ib["id"] and ia["text_sha256"] == ib["text_sha256"], (
+                      f"probe mismatch {la}/{lb}: {ia['id']} vs {ib['id']}"
+                  )
+                  scores.append((ia["id"], cos_f64(ia["vector"], ib["vector"])))
+              worst_id, min_cos = min(scores, key=lambda x: x[1])
+              mean_cos = sum(s for _, s in scores) / len(scores)
+              passed = min_cos >= threshold
+              report["passed"] = report["passed"] and passed
+              report["pairs"][f"{la}_vs_{lb}"] = {
+                  "probe_count": len(scores),
+                  "min_cosine": round(min_cos, 6),
+                  "mean_cosine": round(mean_cos, 6),
+                  "worst_probe_id": worst_id,
+                  "passed": passed,
+              }
+              print(f"{la}_vs_{lb}: min={min_cos:.6f} (worst={worst_id}) mean={mean_cos:.6f} passed={passed}")
+
+          pathlib.Path("parity-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          if not report["passed"]:
+              sys.exit("ERROR: cross-target neural cosine parity failed (< 0.992)")
+          PY
+
+      - name: Upload triple-target neural parity report
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: neural-cross-target-parity-report
+          path: parity-report.json
           retention-days: 7
