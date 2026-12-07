@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.17.0`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.18.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces. Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.x.y`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, Migration v5 / `user_version = 5`):**
@@ -12,6 +12,18 @@ All notable changes in this project are documented in accordance with [Keep a Ch
    - Upgrading across `3.3.0-FINAL -> 3.4.0-FINAL` (`ADR-0005` §1) and `3.4.0-FINAL -> 3.5.0-FINAL` (`ADR-0009` §1) runs automatically with a verified `0600` `O_NOFOLLOW` SQLite Online Backup (`$CORTEX_HOME/backups/cortex-pre-v{4,5}-<utc-ts>.sqlite`), `PRAGMA integrity_check`, atomic rollback on failure, and `restore_pre_v{4,5}_backup` recovery.
 
 ---
+
+## [3.18.0] - 2026-12-07
+
+### Added
+- feat(wave-e): merge presets, RulePackManifest v1.1, curated SRT egress, and UX polish (`dd84cb1`)
+- feat(srt,ux,doctor): implement ADR-0026 SRT allowlists, DF-314-17 advisories, DF-317-01, and DF-314-05 (`0a51761`)
+- feat(packs,critic): implement ADR-0025 RulePackManifest v1.1, builtins, and critic hardening (`0c4e8dc`)
+- feat(presets,cli): implement ADR-0024 multi-preset calibration and DF-317-02 help parity (`df5aa7b`)
+
+### Documentation
+- docs(wave-e): sync ADR-0024..0026 registry and living guides (`76b17b1`)
+- docs(adr): seal ADR-0024, ADR-0025, and ADR-0026 for Wave E (`34f1dd3`)
 
 ## [3.17.0] - 2026-12-07
 
