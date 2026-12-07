@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# CORTEX-OS v3.18.0 Reproducible CI & SCIP Toolchain Container Manifest
+# CORTEX-OS v3.19.0 Reproducible CI & SCIP Toolchain Container Manifest
 #
 # Targets:
 #   - runtime (default): Minimal non-root `cortex-ci` image on Alpine 3.24 with a
@@ -19,7 +19,7 @@
 #     digests in GitHub repository variables `vars.CORTEX_CI_IMAGE` / `vars.CORTEX_SCIP_IMAGE`
 #     (do NOT hand-edit Tier-1 `.github/workflows/cortex-ci.yml`):
 #   export OWNER="<github-owner-lowercase>"
-#   export VERSION="v3.18.0"
+#   export VERSION="v3.19.0"
 #   export VCS_REF="$(git rev-parse HEAD)"
 #   export BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 #
@@ -109,7 +109,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 
 FROM rust:1.100.0-slim-bookworm AS scip-toolchains
 
-ARG CORTEX_VERSION=3.18.0
+ARG CORTEX_VERSION=3.19.0
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 ARG REPO_URL=https://github.com/cortex-os/cortex-os
@@ -146,7 +146,7 @@ CMD ["/bin/sh"]
 
 FROM alpine:3.24 AS runtime
 
-ARG CORTEX_VERSION=3.18.0
+ARG CORTEX_VERSION=3.19.0
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 ARG REPO_URL=https://github.com/cortex-os/cortex-os
