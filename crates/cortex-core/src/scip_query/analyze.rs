@@ -1,0 +1,197 @@
+//! Language-agnostic SCIP search query tokenization, specificity ranking, and `CodeSearchQuerySpec`
+//! construction (`ADR-0008`: zero static stop-word lexicons; `Wave 1 / DF-B`, `DF-314-03a`).
+
+#![forbid(unsafe_code)]
+
+use super::classify::{
+    is_dotted_code_core, is_hyphen_code_core, normalize_path_core, query_mentions_test_intent,
+};
+use super::{
+    CodeSearchQuerySpec, LONG_PROSE_ESSAY_MIN_WORDS, MAX_SCIP_QUERY_TOKENS,
+    is_code_shaped_raw_word, is_test_scip_symbol, trim_code_word_core,
+};
+use std::collections::HashSet;
+
+fn push_unique_str(out: &mut Vec<String>, val: String) {
+    if !val.is_empty() && !out.contains(&val) {
+        out.push(val);
+    }
+}
+
+/// Analyze `raw_query` + normalized `active_paths` into a [`CodeSearchQuerySpec`].
+pub(crate) fn analyze_code_search_query(
+    raw_query: &str,
+    norm_active_paths: &[String],
+) -> CodeSearchQuerySpec {
+    let ws_words: Vec<&str> = raw_query.split_whitespace().collect();
+    let ws_word_count = ws_words.len();
+    let is_long_prose_essay = ws_word_count >= LONG_PROSE_ESSAY_MIN_WORDS;
+
+    let mut has_code_shaped_word = false;
+    let mut code_shaped_cores = Vec::new();
+    let mut explicit_code_idents = Vec::new();
+    let mut camel_code_idents = Vec::new();
+    let mut path_cores = Vec::new();
+    let mut slash_path_token_groups = Vec::new();
+    let mut non_slash_path_tokens = HashSet::new();
+    let mut hyphen_compounds = Vec::new();
+    let mut ranked: Vec<(u8, usize, usize, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut tok_idx = 0usize;
+
+    for raw_word in ws_words {
+        let word_is_code = is_code_shaped_raw_word(raw_word);
+        let core = trim_code_word_core(raw_word);
+        let core_lower = core.to_ascii_lowercase();
+        let is_code_core = word_is_code && !core.is_empty();
+        let is_double_colon = is_code_core && core.contains("::");
+        let is_slash_path = is_code_core && !is_double_colon && core.contains('/');
+        let is_path_like =
+            is_slash_path || (is_code_core && !is_double_colon && is_dotted_code_core(core));
+        let is_hyphen_only = is_code_core
+            && !is_double_colon
+            && !is_path_like
+            && !core.contains('_')
+            && is_hyphen_code_core(core);
+
+        if is_code_core {
+            has_code_shaped_word = true;
+            code_shaped_cores.push(core_lower.clone());
+            if is_double_colon {
+                push_unique_str(&mut explicit_code_idents, core_lower.clone());
+            } else if is_path_like {
+                push_unique_str(&mut path_cores, core_lower.clone());
+            } else if is_hyphen_only {
+                let parts: Vec<String> = core_lower
+                    .split('-')
+                    .filter(|part| part.chars().count() >= 2)
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if parts.len() >= 2 {
+                    hyphen_compounds.push((core_lower.clone(), parts));
+                }
+            }
+        }
+
+        let mut slash_word_tokens = Vec::new();
+        for raw in raw_word
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .filter(|seg| !seg.is_empty())
+        {
+            let idx = tok_idx;
+            tok_idx += 1;
+            if raw.chars().count() < 2 {
+                continue;
+            }
+            let lower = raw.to_lowercase();
+            if is_slash_path {
+                slash_word_tokens.push(lower.clone());
+            } else {
+                non_slash_path_tokens.insert(lower.clone());
+            }
+            let has_underscore = raw.contains('_');
+            let has_alpha_digit = raw.chars().any(|ch| ch.is_ascii_digit())
+                && raw.chars().any(|ch| ch.is_ascii_alphabetic());
+            let is_camel =
+                raw.chars().any(char::is_lowercase) && raw.chars().skip(1).any(char::is_uppercase);
+            if !is_path_like {
+                if has_underscore || has_alpha_digit {
+                    push_unique_str(&mut explicit_code_idents, lower.clone());
+                } else if is_camel && !is_double_colon && !is_hyphen_only && !is_long_prose_essay {
+                    push_unique_str(&mut camel_code_idents, lower.clone());
+                }
+            }
+            if !seen.insert(lower.clone()) {
+                continue;
+            }
+            let is_direct_code = !is_path_like
+                && (has_underscore
+                    || has_alpha_digit
+                    || (is_camel && (!is_long_prose_essay || is_double_colon)));
+            let is_demoted_essay_camel = is_long_prose_essay
+                && is_camel
+                && !is_double_colon
+                && !is_path_like
+                && !is_hyphen_only;
+            let char_len = lower.chars().count();
+            let (tier, rev_len) = if is_direct_code {
+                (0u8, 0usize)
+            } else if word_is_code && !is_demoted_essay_camel && char_len >= 3 {
+                (1u8, 0usize)
+            } else {
+                match char_len {
+                    6.. => (2u8, 12usize.saturating_sub(char_len.min(12))),
+                    5 => (3u8, 0usize),
+                    4 => (4u8, 0usize),
+                    _ => (5u8, 0usize),
+                }
+            };
+            ranked.push((tier, rev_len, idx, lower));
+        }
+
+        if is_slash_path && !slash_word_tokens.is_empty() {
+            slash_path_token_groups.push((normalize_path_core(core), slash_word_tokens));
+        }
+    }
+
+    let is_prose_only = ws_word_count >= 4 && !has_code_shaped_word;
+    ranked.sort_by_key(|(tier, rev_len, idx, _)| (*tier, *rev_len, *idx));
+    let long_prose_content_count = ranked.iter().filter(|(tier, _, _, _)| *tier <= 2).count();
+    let has_specific_code_token = ranked.iter().any(|(tier, _, _, _)| *tier <= 1);
+    let max_tier = if is_prose_only && long_prose_content_count >= 5 {
+        3u8
+    } else if has_code_shaped_word && has_specific_code_token {
+        if ws_word_count >= 4 { 3u8 } else { 2u8 }
+    } else {
+        5u8
+    };
+    let primary_code_tokens: Vec<String> = ranked
+        .iter()
+        .filter(|(tier, _, _, _)| *tier == 0)
+        .take(MAX_SCIP_QUERY_TOKENS)
+        .map(|(_, _, _, tok)| tok.clone())
+        .collect();
+    let tokens: Vec<String> = ranked
+        .into_iter()
+        .filter(|(tier, _, _, _)| *tier <= max_tier)
+        .take(MAX_SCIP_QUERY_TOKENS)
+        .map(|(_, _, _, tok)| tok)
+        .collect();
+    let allow_prefix = ws_word_count < 4 || !primary_code_tokens.is_empty();
+    let prose_coherence_tokens: Vec<String> = tokens
+        .iter()
+        .filter(|tok| non_slash_path_tokens.contains(tok.as_str()))
+        .cloned()
+        .collect();
+    let allow_test_symbols = norm_active_paths
+        .iter()
+        .any(|path| is_test_scip_symbol(path, ""))
+        || query_mentions_test_intent(raw_query);
+
+    CodeSearchQuerySpec {
+        tokens,
+        primary_code_tokens,
+        allow_prefix,
+        is_multiword_non_code_prose: ws_word_count >= 2
+            && !has_code_shaped_word
+            && norm_active_paths.is_empty(),
+        is_mixed_long_prompt: ws_word_count >= 4 && has_code_shaped_word,
+        allow_test_symbols,
+        ws_word_count,
+        raw_trimmed: raw_query.trim().to_string(),
+        code_shaped_cores,
+        prose_coherence_tokens,
+        explicit_code_idents,
+        camel_code_idents,
+        path_cores,
+        slash_path_token_groups,
+        non_slash_path_tokens,
+        hyphen_compounds,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn extract_code_search_tokens(raw_query: &str) -> (Vec<String>, bool) {
+    let spec = analyze_code_search_query(raw_query, &[]);
+    (spec.tokens, spec.allow_prefix)
+}

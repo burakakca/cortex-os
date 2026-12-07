@@ -1495,4 +1495,297 @@ mod tests {
             "Rust root crate placeholder must stay excluded from active_paths: {rust_crate_active:?}"
         );
     }
+
+    #[test]
+    fn df317_03_ubiquitous_brand_token_guard_stops_prose_symbol_leaks_and_preserves_code_recall() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+
+        // Part 1: 5-file Rust `cortex-os` namespace (`ubiq` contains `crates`, `cortex`, `cli`, `src`, `rs`).
+        let rust_ns = "ws:df317-03-rust";
+        let rust_seed = [
+            (
+                "crates/cortex-cli/src/commands/common.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 commands/common/resolve_cortex_db_path_no_create().",
+                "Function",
+                "resolve_cortex_db_path_no_create",
+            ),
+            (
+                "crates/cortex-cli/src/serve/backend.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 serve/backend/CortexCoreBackend#",
+                "Struct",
+                "CortexCoreBackend",
+            ),
+            (
+                "crates/cortex-cli/src/db.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 db/open_db().",
+                "Function",
+                "open_db",
+            ),
+            (
+                "crates/cortex-cli/src/db.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 db/CortexDb#",
+                "Struct",
+                "CortexDb",
+            ),
+            (
+                "crates/cortex-core/src/scip_cache.rs",
+                "rust-analyzer cargo cortex-core 3.17.0 scip_cache/TRACKED_LOCKFILES.",
+                "Constant",
+                "TRACKED_LOCKFILES",
+            ),
+            (
+                "crates/cortex-cli/src/serve/session_dedup.rs",
+                "rust-analyzer cargo cortex-cli 3.17.0 serve/session_dedup/SessionDedupCache#tracked_session_count().",
+                "Method",
+                "tracked_session_count",
+            ),
+        ];
+        for (file_path, symbol, kind, display_name) in rust_seed {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                rust_ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: file_path.to_string(),
+                    symbol: symbol.to_string(),
+                    kind: kind.to_string(),
+                    display_name: display_name.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert rust seed");
+        }
+
+        let rust_stats = compute_workspace_path_stats(&conn, rust_ns).expect("rust path stats");
+        assert!(
+            rust_stats.ubiquitous_path_tokens.contains("cortex"),
+            "expected 'cortex' in ubiquitous_path_tokens: {:?}",
+            rust_stats.ubiquitous_path_tokens
+        );
+
+        // Prose / mixed-prompt queries mentioning ubiquitous repo brand + 1 generic verb abstain cleanly.
+        for noisy_prompt in [
+            "create a doc inside target/track-dogfoods for cortex-os",
+            "create a doc for cortex codebase",
+        ] {
+            let hits = search_code_symbols(&conn, rust_ns, "cloud_llm", noisy_prompt, 8)
+                .expect("noisy rust search");
+            assert!(
+                hits.is_empty(),
+                "DF-317-03: prose prompt `{noisy_prompt}` must abstain cleanly, got {hits:?}"
+            );
+        }
+
+        // Exact ident, compound `cortex_db`, `CamelCase`, file path, and multi-token prose recall cleanly.
+        let exact_hits = search_code_symbols(
+            &conn,
+            rust_ns,
+            "cloud_llm",
+            "resolve_cortex_db_path_no_create",
+            8,
+        )
+        .expect("exact rust ident");
+        assert!(
+            exact_hits
+                .iter()
+                .any(|hit| hit.display_name == "resolve_cortex_db_path_no_create"),
+            "expected exact ident recall: {exact_hits:?}"
+        );
+
+        let compound_hits = search_code_symbols(
+            &conn,
+            rust_ns,
+            "cloud_llm",
+            "how does cortex-cli open cortex_db without creating",
+            8,
+        )
+        .expect("compound cortex_db");
+        assert!(
+            compound_hits
+                .iter()
+                .any(|hit| hit.display_name == "resolve_cortex_db_path_no_create"),
+            "expected cortex_db compound recall on resolve_cortex_db_path_no_create: {compound_hits:?}"
+        );
+        assert!(
+            compound_hits
+                .iter()
+                .all(|hit| hit.display_name != "open_db"),
+            "compound cortex_db must not leak unrelated db/open_db: {compound_hits:?}"
+        );
+
+        let camel_hits = search_code_symbols(
+            &conn,
+            rust_ns,
+            "cloud_llm",
+            "how does cortex-cli construct CortexCoreBackend on startup",
+            8,
+        )
+        .expect("camel CortexCoreBackend");
+        assert_eq!(
+            camel_hits.len(),
+            1,
+            "expected CortexCoreBackend: {camel_hits:?}"
+        );
+        assert_eq!(camel_hits[0].display_name, "CortexCoreBackend");
+
+        let path_hits = search_code_symbols(
+            &conn,
+            rust_ns,
+            "cloud_llm",
+            "inspect crates/cortex-cli/src/commands/common.rs",
+            8,
+        )
+        .expect("file path recall");
+        assert_eq!(
+            path_hits.len(),
+            1,
+            "expected common.rs symbol recall: {path_hits:?}"
+        );
+        assert_eq!(
+            path_hits[0].display_name,
+            "resolve_cortex_db_path_no_create"
+        );
+
+        let multi_prose_hits = search_code_symbols(
+            &conn,
+            rust_ns,
+            "cloud_llm",
+            "in cortex-os how do we resolve path without create",
+            8,
+        )
+        .expect("multi-token rust prose");
+        assert_eq!(
+            multi_prose_hits.len(),
+            1,
+            "expected multi-token prose recall: {multi_prose_hits:?}"
+        );
+        assert_eq!(
+            multi_prose_hits[0].display_name,
+            "resolve_cortex_db_path_no_create"
+        );
+
+        // Part 2: 5-file polyglot TS/Go/Python `apps/acme-app/src/...` namespace
+        // (`ubiq` contains `apps`, `acme`, `app`, `src` — zero static stop-word lexicons).
+        let poly_ns = "ws:df317-03-polyglot";
+        let poly_seed = [
+            (
+                "apps/acme-app/src/db.ts",
+                "scip-typescript npm acme-app 1.0.0 src/db.ts/resolve_acme_db_no_create().",
+                "Function",
+                "resolve_acme_db_no_create",
+            ),
+            (
+                "apps/acme-app/src/backend.go",
+                "scip-go gomod acme.example/acme-app 1.0.0 backend/AcmeCoreBackend#",
+                "Struct",
+                "AcmeCoreBackend",
+            ),
+            (
+                "apps/acme-app/src/pool.py",
+                "scip-python python acme-app 1.0.0 pool/open_db().",
+                "Function",
+                "open_db",
+            ),
+            (
+                "apps/acme-app/src/billing.ts",
+                "scip-typescript npm acme-app 1.0.0 src/billing.ts/calculateInvoiceTotal().",
+                "Function",
+                "calculateInvoiceTotal",
+            ),
+            (
+                "apps/acme-app/src/metrics.py",
+                "scip-python python acme-app 1.0.0 metrics/emit_latency_histogram().",
+                "Function",
+                "emit_latency_histogram",
+            ),
+        ];
+        for (file_path, symbol, kind, display_name) in poly_seed {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                poly_ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: file_path.to_string(),
+                    symbol: symbol.to_string(),
+                    kind: kind.to_string(),
+                    display_name: display_name.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert polyglot seed");
+        }
+
+        let poly_stats = compute_workspace_path_stats(&conn, poly_ns).expect("poly path stats");
+        for brand_tok in ["apps", "acme", "app", "src"] {
+            assert!(
+                poly_stats.ubiquitous_path_tokens.contains(brand_tok),
+                "expected '{brand_tok}' in polyglot ubiquitous_path_tokens: {:?}",
+                poly_stats.ubiquitous_path_tokens
+            );
+        }
+
+        let poly_noisy =
+            search_code_symbols(&conn, poly_ns, "cloud_llm", "create a doc for acme-app", 8)
+                .expect("noisy polyglot search");
+        assert!(
+            poly_noisy.is_empty(),
+            "DF-317-03: polyglot prose mentioning ubiquitous 'acme-app' + 'create' must abstain: {poly_noisy:?}"
+        );
+
+        let poly_exact =
+            search_code_symbols(&conn, poly_ns, "cloud_llm", "resolve_acme_db_no_create", 8)
+                .expect("polyglot exact ident");
+        assert!(
+            poly_exact
+                .iter()
+                .any(|hit| hit.display_name == "resolve_acme_db_no_create"),
+            "expected polyglot exact recall: {poly_exact:?}"
+        );
+
+        let poly_compound = search_code_symbols(
+            &conn,
+            poly_ns,
+            "cloud_llm",
+            "where is acme_db resolved in acme-app",
+            8,
+        )
+        .expect("polyglot compound acme_db");
+        assert_eq!(
+            poly_compound.len(),
+            1,
+            "expected polyglot acme_db compound recall only: {poly_compound:?}"
+        );
+        assert_eq!(poly_compound[0].display_name, "resolve_acme_db_no_create");
+
+        let poly_camel = search_code_symbols(
+            &conn,
+            poly_ns,
+            "cloud_llm",
+            "how does acme-app construct AcmeCoreBackend on startup",
+            8,
+        )
+        .expect("polyglot Go CamelCase");
+        assert_eq!(
+            poly_camel.len(),
+            1,
+            "expected Go AcmeCoreBackend recall: {poly_camel:?}"
+        );
+        assert_eq!(poly_camel[0].display_name, "AcmeCoreBackend");
+
+        let poly_prose = search_code_symbols(
+            &conn,
+            poly_ns,
+            "cloud_llm",
+            "in acme-app how do we resolve without create",
+            8,
+        )
+        .expect("polyglot multi-token prose");
+        assert_eq!(
+            poly_prose.len(),
+            1,
+            "expected polyglot multi-token prose recall: {poly_prose:?}"
+        );
+        assert_eq!(poly_prose[0].display_name, "resolve_acme_db_no_create");
+    }
 }

@@ -298,6 +298,14 @@
       "display_name": "run_doc10_template_drift_check",
       "doc_summary": "Checks managed template hashes against .cortex/managed.lock.json for DOC-10.",
       "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/commands/common.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.17.0 commands/common/resolve_cortex_db_path_no_create().",
+      "kind": "Function",
+      "display_name": "resolve_cortex_db_path_no_create",
+      "doc_summary": "Resolves workspace cortex.sqlite path without creating directories or database files.",
+      "is_test": false
     }
   ],
   "queries": [
@@ -567,6 +575,28 @@
       "active_paths": [],
       "expected_display_names": ["run_doc10_template_drift_check"],
       "forbidden_display_names": ["TRACKED_LOCKFILES", "ProjectMarkerKind", "CheckTenantQuota"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF317-03-BRAND-01",
+      "bucket": "meta_ood",
+      "query": "create a doc inside target/track-dogfoods for cortex-os",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": [
+        "resolve_cortex_db_path_no_create",
+        "TRACKED_LOCKFILES",
+        "tracked_session_count"
+      ],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-DF317-03-EXPLICIT-01",
+      "bucket": "code_identifier",
+      "query": "where is cortex_db resolved in cortex-cli",
+      "active_paths": [],
+      "expected_display_names": ["resolve_cortex_db_path_no_create"],
+      "forbidden_display_names": ["TRACKED_LOCKFILES", "ProjectMarkerKind"],
       "expect_empty": false
     }
   ]
