@@ -12,30 +12,32 @@ pub mod types;
 mod tests;
 
 pub use policy::{globs_overlap, maintainer_scope_covers_target};
+pub use sigs::{
+    AdrSignedMetadata, adr_frontmatter_bound_digest, canonical_adr_signing_payload,
+    canonical_adr_veto_signing_payload, canonical_hitl_reject_signing_payload,
+    canonical_rule_pack_v1_1_signing_payload, sign_adr_ssh_keygen, sign_adr_veto_sshsig,
+    sign_hitl_reject_sshsig, sign_rule_pack_v1_1_ssh_keygen, verify_adr_signature,
+    verify_adr_veto_sshsig, verify_hitl_reject_sshsig, verify_rule_pack_v1_1_sshsig,
+};
 #[cfg(test)]
 pub use sigs::{
     format_test_ring_pubkey, sign_adr_test_ring, sign_adr_veto_test_ring,
-    sign_hitl_reject_test_ring,
-};
-pub use sigs::{
-    AdrSignedMetadata, adr_frontmatter_bound_digest, canonical_adr_signing_payload,
-    canonical_adr_veto_signing_payload, canonical_hitl_reject_signing_payload, sign_adr_ssh_keygen,
-    sign_adr_veto_sshsig, sign_hitl_reject_sshsig, verify_adr_signature, verify_adr_veto_sshsig,
-    verify_hitl_reject_sshsig,
-};
-#[cfg(test)]
-pub use types::{
-    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_SIG_PREFIX,
-    TEST_RING_VETO_SIG_PREFIX,
+    sign_hitl_reject_test_ring, sign_rule_pack_v1_1_test_ring,
 };
 pub use types::{
     AdrSignatureAuditResult, AdrSignatureEntry, ApprovalPolicy, CORTEX_ADR_VETO_SSHSIG_NAMESPACE,
     CORTEX_HITL_REJECT_SSHSIG_NAMESPACE, CORTEX_SSHSIG_NAMESPACE, DecisionScopeTarget,
     EffectiveApprovalPolicy, GovernanceVerdict, MAX_ADR_SIGNATURES, MAX_APPROVAL_POLICIES,
     MAX_MAINTAINERS_TOML_BYTES, MAX_POLICY_LIST_ITEMS, MAX_SSH_PUBKEY_BLOB_LEN, MaintainerEntry,
-    MaintainersRegistry, SignatureDecision, TRUSTED_SSH_KEYGEN_PATHS, UNSATISFIABLE_QUORUM,
-    create_private_sshsig_tmp_dir, parse_canonical_ssh_pubkey, resolve_trusted_ssh_keygen_in,
-    trusted_ssh_keygen_command, validate_trusted_system_binary,
+    MaintainersRegistry, RULE_PACK_V1_1_SSHSIG_NAMESPACE, SignatureDecision,
+    TRUSTED_SSH_KEYGEN_PATHS, UNSATISFIABLE_QUORUM, create_private_sshsig_tmp_dir,
+    parse_canonical_ssh_pubkey, resolve_trusted_ssh_keygen_in, trusted_ssh_keygen_command,
+    validate_trusted_system_binary,
+};
+#[cfg(test)]
+pub use types::{
+    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_RULE_PACK_V1_1_SIG_PREFIX,
+    TEST_RING_SIG_PREFIX, TEST_RING_VETO_SIG_PREFIX,
 };
 
 use sigs::{extract_embedded_signer_id, is_valid_64_hex, verify_sshsig_with_namespace};

@@ -228,35 +228,19 @@ pub(super) fn snapshot_workspace_policy_digests(
     let mut packs_blake3 = BTreeMap::new();
     let packs_dir = workspace_root.join(".cortex-pack");
     verify_workspace_target_no_symlink_chain(workspace_root, &packs_dir)?;
-    if let Ok(pmeta) = fs::symlink_metadata(&packs_dir) {
-        if pmeta.file_type().is_symlink() {
-            return Err("POLICY_TAMPER_DETECTED: `.cortex-pack` is a symlink".to_string());
-        }
-        if pmeta.is_dir() {
-            let entries = fs::read_dir(&packs_dir)
-                .map_err(|e| format!("POLICY_TAMPER_DETECTED: failed reading `.cortex-pack`: {e}"))?;
-            let mut paths = Vec::new();
-            for entry_res in entries {
-                paths.push(entry_res.map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?.path());
+    let pack_files =
+        crate::critic::collect_pack_files_recursive_nofollow(&packs_dir).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("POLICY_TAMPER_DETECTED") {
+                msg
+            } else {
+                format!("POLICY_TAMPER_DETECTED: {msg}")
             }
-            paths.sort();
-            for path in paths {
-                let meta = fs::symlink_metadata(&path).map_err(|e| {
-                    format!("POLICY_TAMPER_DETECTED: lstat `{}` failed: {e}", path.display())
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(format!("POLICY_TAMPER_DETECTED: symlink pack `{}`", path.display()));
-                }
-                if meta.file_type().is_file()
-                    && path.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pack"))
-                {
-                    let bytes = read_regular_bytes_nofollow(&path, MAX_PACK_FILE_BYTES)
-                        .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
-                    let rel = path.strip_prefix(&packs_dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                    packs_blake3.insert(rel, blake3::hash(&bytes).to_hex().to_string());
-                }
-            }
-        }
+        })?;
+    for (rel, path) in pack_files {
+        let bytes = read_regular_bytes_nofollow(&path, MAX_PACK_FILE_BYTES)
+            .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
+        packs_blake3.insert(rel, blake3::hash(&bytes).to_hex().to_string());
     }
 
     Ok(WorkspacePolicyDigests {

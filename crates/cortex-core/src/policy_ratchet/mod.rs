@@ -258,4 +258,57 @@ veto_roles = [\"security\", \"architect\"]
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn adr0025_policy_lock_hashes_nested_packs_recursively_and_rejects_nested_symlinks() {
+        let base = std::env::temp_dir().join(format!("cx-adr25-packs-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        fs::create_dir_all(ws.join(".cortex-pack/nested")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join(".cortex-pack/top.pack"), "{\"pack_id\":\"top\"}\n").unwrap();
+        fs::write(
+            ws.join(".cortex-pack/nested/sub.pack"),
+            "{\"pack_id\":\"sub\"}\n",
+        )
+        .unwrap();
+        fs::write(outside.join("decoy.txt"), "decoy").unwrap();
+
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let lock = compute_policy_lock(&ws, &controls, &[]).expect("compute lock with nested pack");
+        assert!(lock.packs_blake3.contains_key("top.pack"));
+        assert!(lock.packs_blake3.contains_key("nested/sub.pack"));
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+        assert!(
+            verify_policy_lock_nofollow(&ws)
+                .expect("verify ok")
+                .is_some()
+        );
+
+        // Tampering the nested pack invalidates policy.lock.json!
+        fs::write(
+            ws.join(".cortex-pack/nested/sub.pack"),
+            "{\"pack_id\":\"tampered\"}\n",
+        )
+        .unwrap();
+        assert!(verify_policy_lock_nofollow(&ws).is_err());
+
+        // Restoring and planting a nested non-`.pack` symlink fails closed!
+        fs::write(
+            ws.join(".cortex-pack/nested/sub.pack"),
+            "{\"pack_id\":\"sub\"}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("decoy.txt"),
+            ws.join(".cortex-pack/nested/decoy.txt"),
+        )
+        .unwrap();
+        let sym_err = verify_policy_lock_nofollow(&ws)
+            .expect_err("nested non-.pack symlink must fail closed");
+        assert!(sym_err.contains("POLICY_TAMPER_DETECTED"), "{sym_err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

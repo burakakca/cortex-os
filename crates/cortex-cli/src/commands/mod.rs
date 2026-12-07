@@ -20,6 +20,10 @@ pub(crate) mod hooks_stop;
 pub mod init_cmd;
 pub mod memory;
 pub mod outbox_cmd;
+pub mod pack_cmd;
+pub(crate) mod pack_cmd_install;
+pub(crate) mod pack_cmd_lifecycle;
+pub(crate) mod pack_cmd_ops;
 pub mod policy_cmd;
 pub mod policy_cmd_ops;
 pub mod relay_cmd;
@@ -63,9 +67,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             rules_cmd::run_synthesize_rule_cli(args, heavy_gate)
         }
         Commands::Rules(args) => {
-            if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {
-                let _ = heavy_gate.get_or_try_init(|| Ok(()));
-            }
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
             rules_cmd::run_rules_cli(args)
         }
         Commands::ExportRule(args) => {

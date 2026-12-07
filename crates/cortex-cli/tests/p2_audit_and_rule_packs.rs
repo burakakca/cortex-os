@@ -420,10 +420,12 @@ fn p2_signed_rule_pack_verify_and_install_forces_provisional_and_writes_receipt(
         pack_id: "ts-zero-trust-pack".to_string(),
         version: "1.2.0".to_string(),
         description: "Signed TypeScript eval guard + ADR cartridge".to_string(),
+        tags: Vec::new(),
         signer_id: None,
         signature: None,
         rules: vec![sample_valid_rule()],
         adrs: vec![sample_external_adr_claiming_verified()],
+        critic_packs: Vec::new(),
     };
     let sig_alice = sign_rule_pack_ssh_keygen(&mut pack, &k_alice, "alice").expect("sign alice");
     assert!(sig_alice.contains("-----BEGIN SSH SIGNATURE-----"));
@@ -538,10 +540,12 @@ fn p2_rule_pack_rejects_broken_must_catch_false_positive_must_pass_and_injected_
         pack_id: "bad-catch-pack".to_string(),
         version: "0.1.0".to_string(),
         description: String::new(),
+        tags: Vec::new(),
         signer_id: None,
         signature: None,
         rules: vec![bad_catch_rule],
         adrs: vec![],
+        critic_packs: Vec::new(),
     };
     let rep_catch = verify_rule_pack(&bad_catch_pack, None, "2026-11-19T19:10:00Z");
     assert!(!rep_catch.ok);
@@ -565,10 +569,12 @@ fn p2_rule_pack_rejects_broken_must_catch_false_positive_must_pass_and_injected_
         pack_id: "fp-pass-pack".to_string(),
         version: "0.1.0".to_string(),
         description: String::new(),
+        tags: Vec::new(),
         signer_id: None,
         signature: None,
         rules: vec![fp_pass_rule],
         adrs: vec![],
+        critic_packs: Vec::new(),
     };
     let rep_fp = verify_rule_pack(&fp_pass_pack, None, "2026-11-19T19:10:00Z");
     assert!(!rep_fp.ok);
@@ -586,6 +592,7 @@ fn p2_rule_pack_rejects_broken_must_catch_false_positive_must_pass_and_injected_
         pack_id: "injected-adr-pack".to_string(),
         version: "0.1.0".to_string(),
         description: String::new(),
+        tags: Vec::new(),
         signer_id: None,
         signature: None,
         rules: vec![sample_valid_rule()],
@@ -598,6 +605,7 @@ fn p2_rule_pack_rejects_broken_must_catch_false_positive_must_pass_and_injected_
                 concat!("ast-grep", "-ignore")
             ),
         }],
+        critic_packs: Vec::new(),
     };
     let rep_inj = verify_rule_pack(&injected_pack, None, "2026-11-19T19:10:00Z");
     assert!(!rep_inj.ok);
@@ -642,10 +650,12 @@ fn p2_rule_pack_install_denies_subagent_origin_trace_session() {
         pack_id: "clean-pack".to_string(),
         version: "1.0.0".to_string(),
         description: String::new(),
+        tags: Vec::new(),
         signer_id: None,
         signature: None,
         rules: vec![sample_valid_rule()],
         adrs: vec![sample_external_adr_claiming_verified()],
+        critic_packs: Vec::new(),
     };
     let pack_file = tmp.path().join("clean-pack.yaml");
     fs::write(&pack_file, serde_yaml::to_string(&valid_pack).unwrap()).unwrap();

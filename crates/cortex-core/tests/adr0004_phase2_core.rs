@@ -972,6 +972,7 @@ fn p2_adr_registry_df09_hygiene_warnings_cortex_sigs_strip_and_rule_pack_compat(
         pack_id: "df09-warning-pack".to_string(),
         version: "1.0.0".to_string(),
         description: "Test pack with minimal ADR".to_string(),
+        tags: Vec::new(),
         signer_id: None,
         signature: None,
         rules: vec![],
@@ -981,6 +982,7 @@ fn p2_adr_registry_df09_hygiene_warnings_cortex_sigs_strip_and_rule_pack_compat(
             markdown: "---\nuid: ADR-PACK-WARN\nepistemic_status: PROVISIONAL\n---\n\nShort rule body.\n"
                 .to_string(),
         }],
+        critic_packs: Vec::new(),
     };
     let pack_rep = verify_rule_pack(&pack, None, "2026-11-26T12:00:00Z");
     assert!(pack_rep.ok, "non-blocking ADR warnings must not fail verify_rule_pack: {:?}", pack_rep.errors);

@@ -1,4 +1,4 @@
-//! Governance, contributor `init`, calibration, HITL `decide`/`approve`, team `adr`, `rules`,
+//! Governance, contributor `init`, calibration, HITL `decide`/`approve`, team `adr`,
 //! `export-rule`, `outbox`, `feedback`, and `ingest-hook` CLI argument structs.
 
 #![forbid(unsafe_code)]
@@ -412,69 +412,6 @@ pub struct ExportRuleArgs {
     pub db: Option<PathBuf>,
     #[arg(long)]
     pub json: bool,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct RulesArgs {
-    #[command(subcommand)]
-    pub action: RulesSubcommand,
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum RulesSubcommand {
-    /// Statically lint `.cortex/rules/*.yml` for duplicate IDs, invalid `ast-grep` YAML, and conflicting Tier 2 targets.
-    Lint {
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long = "rules-dir")]
-        rules_dir: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify or install acceptance-tested rule/ADR cartridges (`PROVISIONAL` quarantine).
-    Pack {
-        #[command(subcommand)]
-        action: RulesPackSubcommand,
-    },
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum RulesPackSubcommand {
-    /// Verify signature (required by default), run `must_catch`/`must_pass` `ast-grep` acceptance fixtures, and lint ADRs.
-    Verify {
-        pack: PathBuf,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        /// Explicitly require a verified active maintainer signature (default behavior).
-        #[arg(long = "require-signature")]
-        require_signature: bool,
-        /// Explicitly opt into verifying an unsigned rule pack without `_genesis/maintainers.toml` signature verification.
-        #[arg(long = "allow-unsigned", conflicts_with = "require_signature")]
-        allow_unsigned: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify (signature required by default) and install rules + `PROVISIONAL` quarantined ADRs (`CORTEX_ORIGIN_TRACE_ID` blocked).
-    Install {
-        pack: PathBuf,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long = "rules-dir")]
-        rules_dir: Option<PathBuf>,
-        #[arg(long = "adr-dir")]
-        adr_dir: Option<PathBuf>,
-        /// Explicitly require a verified active maintainer signature (default behavior).
-        #[arg(long = "require-signature")]
-        require_signature: bool,
-        /// Explicitly opt into installing an unsigned rule pack without `_genesis/maintainers.toml` signature verification.
-        #[arg(long = "allow-unsigned", conflicts_with = "require_signature")]
-        allow_unsigned: bool,
-        /// Allow overwriting existing `.cortex/rules/<id>.yml` files (requires `/dev/tty` human PIN confirmation).
-        #[arg(long)]
-        force: bool,
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Debug, Clone, Args)]

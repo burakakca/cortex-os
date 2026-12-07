@@ -27,6 +27,10 @@ pub use crate::ast_synthesis_blind_gate::{
     stage_synthesized_rule_yaml_nofollow, verify_and_stage_blind_synthesized_rule,
     verify_blind_dual_agent_synthesis,
 };
+pub use crate::yaml_rule_severity::{
+    INVALID_YAML_RULE_SEVERITY, collect_yaml_rule_mappings, effective_yaml_rule_severity,
+    extract_yaml_rule_severities_from_str, is_scip_path_assertion_mapping,
+};
 
 /// Upper bound (`256 KiB`) per `.cortex/rules/*.yml` policy file.
 pub const MAX_POLICY_RULE_YAML_BYTES: usize = 256 * 1024;
@@ -137,11 +141,7 @@ fn compile_single_rule_value(
     };
 
     // Skip Tier-2 `scip_path_assertion` YAML files cleanly when loading Tier-1 AST rules.
-    if let Some(rule_type) = map
-        .get(serde_yaml::Value::String("type".to_string()))
-        .and_then(|v| v.as_str())
-        && rule_type.eq_ignore_ascii_case("scip_path_assertion")
-    {
+    if is_scip_path_assertion_mapping(map) {
         return Ok(None);
     }
 
@@ -152,10 +152,30 @@ fn compile_single_rule_value(
         ));
     }
 
+    if effective_yaml_rule_severity(map) == INVALID_YAML_RULE_SEVERITY {
+        return Err(format!(
+            "invalid `severity` in policy YAML `{source_hint}` (must be a non-empty string or omitted/null)"
+        ));
+    }
+
     let files = extract_string_list(map.get(serde_yaml::Value::String("files".to_string())));
     let ignores = extract_string_list(map.get(serde_yaml::Value::String("ignores".to_string())));
 
-    let normalized_yaml = serde_yaml::to_string(doc_val)
+    // Strip explicit `severity: null` so `ast-grep-config` resolves omitted/null identically to `"hint"`.
+    let cleaned_doc;
+    let effective_doc = if matches!(
+        map.get(serde_yaml::Value::String("severity".to_string())),
+        Some(serde_yaml::Value::Null)
+    ) {
+        let mut cloned = map.clone();
+        cloned.remove(serde_yaml::Value::String("severity".to_string()));
+        cleaned_doc = serde_yaml::Value::Mapping(cloned);
+        &cleaned_doc
+    } else {
+        doc_val
+    };
+
+    let normalized_yaml = serde_yaml::to_string(effective_doc)
         .map_err(|e| format!("failed re-serializing rule `{source_hint}`: {e}"))?;
     let globals = GlobalRules::<SupportLang>::default();
     let mut cfgs = from_yaml_string::<SupportLang>(&normalized_yaml, &globals)
@@ -176,7 +196,7 @@ fn compile_single_rule_value(
 
     let tsx_config = if cfg.language == SupportLang::TypeScript {
         Some(compile_tsx_variant_from_doc_val(
-            doc_val,
+            effective_doc,
             &globals,
             &cfg.id,
             source_hint,

@@ -121,8 +121,8 @@ pub struct ScipAssertionReport {
     pub base_preexisting_count: usize,
 }
 
-/// Parse one or more `type: "scip_path_assertion"` rules from YAML text, cleanly ignoring
-/// Tier-1 `ast-grep` rule documents.
+/// Parse one or more `type: "scip_path_assertion"` rules from YAML text (supporting multi-doc
+/// `---` and `rules: [...]` sequences), cleanly ignoring Tier-1 `ast-grep` rule documents.
 pub fn load_scip_assertions_from_yaml_str(
     raw_yaml: &str,
     source_hint: &str,
@@ -137,22 +137,22 @@ pub fn load_scip_assertions_from_yaml_str(
     for doc_res in serde_yaml::Deserializer::from_str(raw_yaml) {
         let val: serde_yaml::Value = serde::Deserialize::deserialize(doc_res)
             .map_err(|e| format!("YAML syntax error in `{source_hint}`: {e}"))?;
-        let Some(map) = val.as_mapping() else {
-            continue;
-        };
-        let is_scip_assertion = map
-            .get(serde_yaml::Value::String("type".to_string()))
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| t.eq_ignore_ascii_case("scip_path_assertion"));
-        if !is_scip_assertion {
-            continue;
+        for map in crate::yaml_rule_severity::collect_yaml_rule_mappings(&val, source_hint)? {
+            let Some(norm_val) =
+                crate::yaml_rule_severity::normalize_scip_assertion_mapping(map, source_hint)?
+            else {
+                continue;
+            };
+            let parsed: ScipPathAssertionRule = serde_yaml::from_value(norm_val).map_err(|e| {
+                format!("invalid scip_path_assertion schema in `{source_hint}`: {e}")
+            })?;
+            if parsed.id.trim().is_empty() {
+                return Err(format!(
+                    "scip_path_assertion in `{source_hint}` has empty `id`"
+                ));
+            }
+            rules.push(parsed);
         }
-        let parsed: ScipPathAssertionRule = serde_yaml::from_value(val)
-            .map_err(|e| format!("invalid scip_path_assertion schema in `{source_hint}`: {e}"))?;
-        if parsed.id.trim().is_empty() {
-            return Err(format!("scip_path_assertion in `{source_hint}` has empty `id`"));
-        }
-        rules.push(parsed);
     }
     Ok(rules)
 }
@@ -2027,5 +2027,48 @@ mod tests {
                 .any(|e| e.dst_symbol == sym_type && e.rel_kind == "TYPE_REF"),
             "type target proto is_reference must classify as TYPE_REF: {edges:?}"
         );
+    }
+
+    #[test]
+    fn adr0025_scip_assertions_unwrap_rules_sequence_and_resolve_omitted_or_invalid_severity() {
+        let yaml = "\
+id: BUNDLE-SCIP
+rules:
+  - id: SCIP-SEQ-OMITTED
+    type: scip_path_assertion
+    entrypoints:
+      - file_glob: \"src/api/**\"
+    must_not_reach:
+      - symbol_glob: \"*raw_sql*\"
+  - id: SCIP-SEQ-NULL
+    type: scip_path_assertion
+    severity: null
+    entrypoints:
+      - file_glob: \"src/api/**\"
+    must_not_reach:
+      - symbol_glob: \"*exec*\"
+  - id: AST-IGNORED
+    language: Rust
+    rule:
+      pattern: todo!()
+";
+        let rules = load_scip_assertions_from_yaml_str(yaml, "bundle.yml").expect("parse bundle");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].id, "SCIP-SEQ-OMITTED");
+        assert_eq!(rules[0].severity, "block");
+        assert_eq!(rules[1].id, "SCIP-SEQ-NULL");
+        assert_eq!(rules[1].severity, "block");
+
+        let bad_sev_yaml = "\
+rules:
+  - id: SCIP-BAD-SEV
+    type: scip_path_assertion
+    severity: \"   \"
+    entrypoints:
+      - file_glob: \"src/api/**\"
+    must_not_reach:
+      - symbol_glob: \"*exec*\"
+";
+        assert!(load_scip_assertions_from_yaml_str(bad_sev_yaml, "bad.yml").is_err());
     }
 }

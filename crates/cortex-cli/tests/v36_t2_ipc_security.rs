@@ -285,10 +285,12 @@ fn t2_rules_pack_allow_unsigned_requires_tty_and_refuses_overwrite_without_force
         pack_id: "unsigned-pack".to_string(),
         version: "1.0.0".to_string(),
         description: String::new(),
+        tags: Vec::new(),
         signer_id: None,
         signature: None,
         rules: vec![sample_rule("no-eval-call", "eval($$$ARGS)")],
         adrs: vec![],
+        critic_packs: Vec::new(),
     };
     let pack_path = tmp.0.join("unsigned.yaml");
     fs::write(&pack_path, serde_yaml::to_string(&unsigned_pack).unwrap()).unwrap();
@@ -364,10 +366,12 @@ fn t2_rules_pack_allow_unsigned_requires_tty_and_refuses_overwrite_without_force
         pack_id: "signed-fresh-pack".to_string(),
         version: "1.0.0".to_string(),
         description: String::new(),
+        tags: Vec::new(),
         signer_id: None,
         signature: None,
         rules: vec![sample_rule("no-fresh-eval", "eval($$$ARGS)")],
         adrs: vec![],
+        critic_packs: Vec::new(),
     };
     let _fresh_sig = cortex_core::sign_rule_pack_ssh_keygen(&mut fresh_pack, &key_priv, "alice").unwrap();
     let fresh_path = tmp.0.join("signed_fresh.yaml");

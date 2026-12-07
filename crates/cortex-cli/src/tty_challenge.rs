@@ -113,23 +113,14 @@ pub fn verify_tty_pin_exchange<R: BufRead, W: Write>(
     }
 }
 
-/// Verify interactive human presence strictly on controlling `/dev/tty` (`O_RDWR | O_NOFOLLOW`),
-/// returning `"tty_pin_verified"`. Always fails closed without any environment or temp-DB bypass.
-pub fn verify_human_tty_presence_for_db(
+/// Verify interactive human presence strictly on controlling `/dev/tty` (`O_RDWR | O_NOFOLLOW`)
+/// for stateless actions without touching any SQLite path, returning `"tty_pin_verified"`.
+/// Always fails closed without any environment or temp-DB bypass.
+pub fn verify_human_pin_for_action(
     action_label: &str,
     target_summary: &str,
-    target_db_path: Option<&Path>,
-    _non_interactive_test_bypass: bool,
 ) -> Result<String, String> {
     crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
-
-    let resolved_db = resolve_cortex_db_path_no_create(target_db_path);
-    if fs::symlink_metadata(&resolved_db).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlinked database target `{}`",
-            resolved_db.display()
-        ));
-    }
 
     let mut tty_writer = OpenOptions::new()
         .read(true)
@@ -157,6 +148,27 @@ pub fn verify_human_tty_presence_for_db(
     let pin =
         generate_csprng_4digit_pin().map_err(|e| format!("CSPRNG `/dev/tty` PIN error: {e}"))?;
     verify_tty_pin_exchange(&mut reader, &mut tty_writer, action_label, target_summary, &pin)
+}
+
+/// Verify interactive human presence strictly on controlling `/dev/tty` (`O_RDWR | O_NOFOLLOW`),
+/// returning `"tty_pin_verified"`. Always fails closed without any environment or temp-DB bypass.
+pub fn verify_human_tty_presence_for_db(
+    action_label: &str,
+    target_summary: &str,
+    target_db_path: Option<&Path>,
+    _non_interactive_test_bypass: bool,
+) -> Result<String, String> {
+    crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
+
+    let resolved_db = resolve_cortex_db_path_no_create(target_db_path);
+    if fs::symlink_metadata(&resolved_db).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlinked database target `{}`",
+            resolved_db.display()
+        ));
+    }
+
+    verify_human_pin_for_action(action_label, target_summary)
 }
 
 #[cfg(test)]

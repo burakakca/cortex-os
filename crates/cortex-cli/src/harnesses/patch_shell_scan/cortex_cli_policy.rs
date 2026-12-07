@@ -63,11 +63,20 @@ fn validate_readonly_leaf_args(
     if spec.disallow_pre_flags && saw_pre_flag {
         return CortexCliClass::UnknownOrAmbiguous(label());
     }
+    let is_pack_verify = spec.path == ["rules", "pack", "verify"];
     let allow_dd = matches!(
         spec.positional,
         PositionalPolicy::MaxOne | PositionalPolicy::MaxOneWorkspaceConfined
     );
-    let (mut after_dd, mut pos_count, mut pos_token_idx, mut j) = (false, 0usize, None, start_idx);
+    let (
+        mut after_dd,
+        mut pos_count,
+        mut pos_token_idx,
+        mut saw_builtin,
+        mut saw_req_sig,
+        mut saw_allow_unsigned,
+        mut j,
+    ) = (false, 0usize, None, false, false, false, start_idx);
     while j < tokens.len() {
         let tok = tokens[j];
         if !after_dd {
@@ -89,12 +98,28 @@ fn validate_readonly_leaf_args(
                         && !val.is_empty()
                         && !val.starts_with('-')
                     {
+                        if is_pack_verify && flag == "--builtin" {
+                            if saw_builtin || !cortex_core::is_valid_builtin_pack_slug(val) {
+                                return CortexCliClass::UnknownOrAmbiguous(format!(
+                                    "{} ({tok})",
+                                    label()
+                                ));
+                            }
+                            saw_builtin = true;
+                        }
                         j += 1;
                         continue;
                     }
                     return CortexCliClass::UnknownOrAmbiguous(format!("{} ({tok})", label()));
                 }
                 if spec.allowed_bool_flags.contains(&tok) {
+                    if is_pack_verify {
+                        if tok == "--require-signature" {
+                            saw_req_sig = true;
+                        } else if tok == "--allow-unsigned" {
+                            saw_allow_unsigned = true;
+                        }
+                    }
                     j += 1;
                     continue;
                 }
@@ -104,6 +129,15 @@ fn validate_readonly_leaf_args(
                     };
                     if val.is_empty() || val.starts_with('-') {
                         return CortexCliClass::UnknownOrAmbiguous(format!("{} ({tok})", label()));
+                    }
+                    if is_pack_verify && tok == "--builtin" {
+                        if saw_builtin || !cortex_core::is_valid_builtin_pack_slug(val) {
+                            return CortexCliClass::UnknownOrAmbiguous(format!(
+                                "{} ({tok} {val})",
+                                label()
+                            ));
+                        }
+                        saw_builtin = true;
                     }
                     j += 2;
                     continue;
@@ -133,6 +167,12 @@ fn validate_readonly_leaf_args(
                 j += 1;
             }
         }
+    }
+    if is_pack_verify
+        && ((saw_req_sig && saw_allow_unsigned)
+            || (saw_builtin && (pos_count > 0 || saw_req_sig || saw_allow_unsigned)))
+    {
+        return CortexCliClass::UnknownOrAmbiguous(label());
     }
     CortexCliClass::ReadOnlySafe {
         workspace_confined: spec.positional == PositionalPolicy::MaxOneWorkspaceConfined,

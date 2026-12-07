@@ -278,7 +278,13 @@ fn run_adr_stamp_cli(
         }
         Err(e) => {
             eprintln!("cortex adr stamp --staged aborted: {e}");
-            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                || e.to_string().contains("POLICY_TAMPER_DETECTED")
+            {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            }
         }
     }
 }

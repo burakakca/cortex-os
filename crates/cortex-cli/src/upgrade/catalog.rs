@@ -589,6 +589,10 @@ pub fn is_explicit_user_data_path(rel_path: &str) -> bool {
     let norm = rel_path.trim().replace('\\', "/");
     let low = norm.trim_start_matches("./").to_ascii_lowercase();
     low.starts_with("_cortex/decisions/")
+        || low.starts_with("_cortex/packs/")
+        || low == "_cortex/pack-receipt.json"
+        || low == "_cortex/adr.lock"
+        || low.starts_with(".cortex-pack/")
         || low.starts_with("docs/adr/")
         || (low.starts_with(".cortex/rules/") && (low.ends_with(".yml") || low.ends_with(".yaml")))
         || low == "maintainers.toml"
@@ -651,9 +655,13 @@ fn collect_files_recursive_bounded(
 pub fn discover_user_data_paths(workspace_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     collect_files_recursive_bounded(workspace_root, "_cortex/decisions", &mut out, 128);
-    collect_files_recursive_bounded(workspace_root, "docs/adr", &mut out, 256);
-    collect_files_recursive_bounded(workspace_root, ".cortex/rules", &mut out, 384);
+    collect_files_recursive_bounded(workspace_root, "_cortex/packs", &mut out, 256);
+    collect_files_recursive_bounded(workspace_root, ".cortex-pack", &mut out, 384);
+    collect_files_recursive_bounded(workspace_root, "docs/adr", &mut out, 512);
+    collect_files_recursive_bounded(workspace_root, ".cortex/rules", &mut out, 640);
     for candidate in [
+        "_cortex/pack-receipt.json",
+        "_cortex/adr.lock",
         "maintainers.toml",
         "maintainers.yaml",
         "_genesis/maintainers.toml",

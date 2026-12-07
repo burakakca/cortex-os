@@ -52,6 +52,9 @@ pub const CORTEX_ADR_VETO_SSHSIG_NAMESPACE: &str = "cortex-adr-veto-v1";
 /// Domain-separated OpenSSH `SSHSIG` namespace for HITL SQLite rejection/veto signatures (`ADR-0004`).
 pub const CORTEX_HITL_REJECT_SSHSIG_NAMESPACE: &str = "cortex-hitl-reject-v1";
 
+/// Domain-separated OpenSSH `SSHSIG` namespace for `RulePackManifest` v1.1 signatures (`ADR-0025`).
+pub const RULE_PACK_V1_1_SSHSIG_NAMESPACE: &str = "cortex-rule-pack-v1.1";
+
 /// Hermetic deterministic keyed-BLAKE3 test-ring public-key prefix for sandboxed unit tests.
 #[cfg(test)]
 pub const TEST_RING_PUBKEY_PREFIX: &str = "test-blake3-v1:";
@@ -67,6 +70,10 @@ pub const TEST_RING_VETO_SIG_PREFIX: &str = "test-blake3-veto-sig-v1:";
 /// Hermetic deterministic keyed-BLAKE3 HITL reject signature prefix (`test-blake3-hitl-reject-sig-v1:<id>:<64-hex>`).
 #[cfg(test)]
 pub const TEST_RING_HITL_REJECT_SIG_PREFIX: &str = "test-blake3-hitl-reject-sig-v1:";
+
+/// Hermetic deterministic keyed-BLAKE3 RulePack v1.1 signature prefix (`test-blake3-rule-pack-v1.1-sig:<id>:<64-hex>`).
+#[cfg(test)]
+pub const TEST_RING_RULE_PACK_V1_1_SIG_PREFIX: &str = "test-blake3-rule-pack-v1.1-sig:";
 
 static SSHSIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

@@ -107,6 +107,13 @@ pub(crate) const READ_ONLY_SAFE_SPECS: &[ReadOnlyCliSpec] = &[
         false,
     ),
     ro(
+        &["rules", "pack", "list"],
+        &["--builtin", "--installed", "--json", "-h", "--help"],
+        &[],
+        PositionalPolicy::None,
+        false,
+    ),
+    ro(
         &["rules", "pack", "verify"],
         &[
             "--require-signature",
@@ -115,7 +122,7 @@ pub(crate) const READ_ONLY_SAFE_SPECS: &[ReadOnlyCliSpec] = &[
             "-h",
             "--help",
         ],
-        &[],
+        &["--builtin"],
         PositionalPolicy::MaxOneWorkspaceConfined,
         false,
     ),
@@ -222,7 +229,7 @@ pub(crate) const MUTATING_FORBIDDEN_CLI_PATHS: &[&[&str]] = &[
     &["outbox", "list"],
     &["outbox", "resolve"],
     &["toolchain", "install"],
-    // Mutating leaves inside conditional parents (12)
+    // Mutating leaves inside conditional parents (14)
     &["adr", "stamp"],
     &["adr", "adopt"],
     &["adr", "revoke"],
@@ -232,6 +239,8 @@ pub(crate) const MUTATING_FORBIDDEN_CLI_PATHS: &[&[&str]] = &[
     &["adr", "veto"],
     &["adr", "supersede"],
     &["rules", "pack", "install"],
+    &["rules", "pack", "uninstall"],
+    &["rules", "pack", "sign"],
     &["stats", "tokens"],
     &["audit", "export"],
     &["scip", "ingest"],

@@ -2,16 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+use super::types::{
+    CORTEX_ADR_VETO_SSHSIG_NAMESPACE, CORTEX_HITL_REJECT_SSHSIG_NAMESPACE, CORTEX_SSHSIG_NAMESPACE,
+    MaintainerEntry, MaintainersRegistry, RULE_PACK_V1_1_SSHSIG_NAMESPACE,
+    SSH_KEYGEN_VERIFY_TIMEOUT, create_private_sshsig_tmp_dir, is_valid_maintainer_id,
+    parse_canonical_ssh_pubkey, trusted_ssh_keygen_command,
+};
 #[cfg(test)]
 use super::types::{
-    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_SIG_PREFIX,
-    TEST_RING_VETO_SIG_PREFIX,
-};
-use super::types::{
-    CORTEX_ADR_VETO_SSHSIG_NAMESPACE, CORTEX_HITL_REJECT_SSHSIG_NAMESPACE,
-    CORTEX_SSHSIG_NAMESPACE, MaintainerEntry, MaintainersRegistry, SSH_KEYGEN_VERIFY_TIMEOUT,
-    create_private_sshsig_tmp_dir, is_valid_maintainer_id, parse_canonical_ssh_pubkey,
-    trusted_ssh_keygen_command,
+    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_RULE_PACK_V1_1_SIG_PREFIX,
+    TEST_RING_SIG_PREFIX, TEST_RING_VETO_SIG_PREFIX,
 };
 #[cfg(test)]
 use crate::ipc_auth::constant_time_eq;
@@ -55,6 +55,16 @@ pub fn canonical_hitl_reject_signing_payload(
         target_uid.trim(),
         content_blake3.trim().to_ascii_lowercase(),
         reviewer_id.trim(),
+    )
+}
+
+/// Domain-separated canonical UTF-8 stdin framing for `RulePackManifest` v1.1
+/// (`ssh-keygen -Y sign -n cortex-rule-pack-v1.1`, `ADR-0025`).
+pub fn canonical_rule_pack_v1_1_signing_payload(pack_id: &str, canonical_digest: &str) -> String {
+    format!(
+        "{RULE_PACK_V1_1_SSHSIG_NAMESPACE}\npack_id:{}\ncanonical_digest:{}\n",
+        pack_id.trim(),
+        canonical_digest.trim().to_ascii_lowercase()
     )
 }
 
@@ -224,6 +234,23 @@ pub fn sign_hitl_reject_test_ring(
     )
 }
 
+/// Deterministic keyed-BLAKE3 test-ring `RulePackManifest` v1.1 signer for hermetic unit tests only.
+#[cfg(test)]
+pub fn sign_rule_pack_v1_1_test_ring(
+    maintainer_id: &str,
+    key: &[u8; 32],
+    pack_id: &str,
+    canonical_digest: &str,
+) -> String {
+    let payload = canonical_rule_pack_v1_1_signing_payload(pack_id, canonical_digest);
+    let mac = blake3::keyed_hash(key, payload.as_bytes());
+    format!(
+        "{TEST_RING_RULE_PACK_V1_1_SIG_PREFIX}{}:{}",
+        maintainer_id.trim(),
+        mac.to_hex()
+    )
+}
+
 fn sign_payload_ssh_keygen(
     privkey_path: &Path,
     namespace: &str,
@@ -323,6 +350,25 @@ pub fn sign_hitl_reject_sshsig(
     sign_payload_ssh_keygen(privkey_path, CORTEX_HITL_REJECT_SSHSIG_NAMESPACE, &payload)
 }
 
+/// Sign `(pack_id, canonical_digest)` for a `RulePackManifest` v1.1 via
+/// `ssh-keygen -Y sign -n cortex-rule-pack-v1.1` (`ADR-0025`).
+pub fn sign_rule_pack_v1_1_ssh_keygen(
+    privkey_path: &Path,
+    pack_id: &str,
+    canonical_digest: &str,
+) -> io::Result<String> {
+    let id_clean = pack_id.trim();
+    let digest_clean = canonical_digest.trim().to_ascii_lowercase();
+    if id_clean.is_empty() || has_ascii_control(id_clean) || !is_valid_64_hex(&digest_clean) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid pack_id or 64-hex canonical_digest for cortex-rule-pack-v1.1 signing",
+        ));
+    }
+    let payload = canonical_rule_pack_v1_1_signing_payload(id_clean, &digest_clean);
+    sign_payload_ssh_keygen(privkey_path, RULE_PACK_V1_1_SSHSIG_NAMESPACE, &payload)
+}
+
 fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -365,6 +411,7 @@ pub(crate) fn extract_embedded_signer_id(sig_trimmed: &str) -> Option<&str> {
         TEST_RING_SIG_PREFIX,
         TEST_RING_VETO_SIG_PREFIX,
         TEST_RING_HITL_REJECT_SIG_PREFIX,
+        TEST_RING_RULE_PACK_V1_1_SIG_PREFIX,
     ] {
         if let Some(rest) = sig_trimmed.strip_prefix(prefix) {
             return rest.split_once(':').map(|(id, _)| id.trim()).filter(|s| !s.is_empty());
@@ -610,3 +657,31 @@ pub fn verify_hitl_reject_sshsig(
     )
 }
 
+/// Verify a `RulePackManifest` v1.1 signature over `(pack_id, canonical_digest)` against active
+/// maintainers in `registry` under `cortex-rule-pack-v1.1` (`ADR-0025`).
+pub fn verify_rule_pack_v1_1_sshsig(
+    registry: &MaintainersRegistry,
+    pack_id: &str,
+    canonical_digest: &str,
+    raw_sig: &str,
+    signer_hint: Option<&str>,
+    reference_iso: &str,
+) -> Option<String> {
+    let id_clean = pack_id.trim();
+    let digest_clean = canonical_digest.trim().to_ascii_lowercase();
+    if id_clean.is_empty() || has_ascii_control(id_clean) || !is_valid_64_hex(&digest_clean) {
+        return None;
+    }
+    let payload = canonical_rule_pack_v1_1_signing_payload(id_clean, &digest_clean);
+    verify_sshsig_with_namespace(
+        registry,
+        RULE_PACK_V1_1_SSHSIG_NAMESPACE,
+        &payload,
+        raw_sig,
+        signer_hint,
+        reference_iso,
+        None,
+        #[cfg(test)]
+        TEST_RING_RULE_PACK_V1_1_SIG_PREFIX,
+    )
+}
