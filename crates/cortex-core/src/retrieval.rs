@@ -631,39 +631,72 @@ pub fn execute_hybrid_recall_for_paths(
     let token_budget = req.token_budget.max(1);
     let mut used_tokens = 0usize;
     let mut active_hits = Vec::new();
-    let total_candidates = filtered.len().min(top_k);
-    // Uniform slot budgeting (eliminates `(2/3)^k` compounding decay across retrieval + XML envelope; `P0.1`).
+    let candidates: Vec<(RecallNodeHit, usize, String, bool, usize)> = filtered
+        .into_iter()
+        .take(top_k)
+        .map(|hit| {
+            let header_tokens = crate::bpe_budget::estimate_bpe_tokens(&hit.uid)
+                .saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.title))
+                .saturating_add(8);
+            let cleaned_body = crate::bpe_budget::strip_node_metadata_headers(&hit.body);
+            let has_adr_sections = cleaned_body.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("## ") || t.starts_with("| ")
+            });
+            let est_tokens =
+                header_tokens.saturating_add(crate::bpe_budget::estimate_bpe_tokens(&cleaned_body));
+            (hit, header_tokens, cleaned_body, has_adr_sections, est_tokens)
+        })
+        .collect();
+    let total_candidates = candidates.len();
+    let cand_demands: Vec<usize> = candidates.iter().map(|c| c.4).collect();
+    // Order-independent max-min water-filling slot budgeting: preserves exact `1 / planned_slots`
+    // baseline fairness (zero `(2/3)^k` decay; `P0.1`) while redistributing slack from compact
+    // axioms/rules evenly to large ADRs regardless of rank order.
     let max_distilled_slots = (token_budget / 380).clamp(2, 5);
     let planned_slots = total_candidates.clamp(1, max_distilled_slots);
-    let uniform_slot_tokens = (token_budget / planned_slots).max(120);
-    for mut hit in filtered {
-        if active_hits.len() >= top_k {
-            break;
-        }
-        let header_tokens = crate::bpe_budget::estimate_bpe_tokens(&hit.uid)
-            .saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.title))
-            .saturating_add(8);
-        let cleaned_body = crate::bpe_budget::strip_node_metadata_headers(&hit.body);
-        let has_adr_sections = cleaned_body.lines().any(|l| {
-            let t = l.trim();
-            t.starts_with("## ") || t.starts_with("| ")
-        });
-        let cleaned_body_tokens = crate::bpe_budget::estimate_bpe_tokens(&cleaned_body);
-        let est_tokens = header_tokens.saturating_add(cleaned_body_tokens);
+    let baseline_slot_tokens = (token_budget / planned_slots).max(120);
+    for (idx, (mut hit, header_tokens, cleaned_body, has_adr_sections, est_tokens)) in
+        candidates.into_iter().enumerate()
+    {
         let remaining_tokens = token_budget.saturating_sub(used_tokens);
+        let dynamic_slot_tokens = if idx < planned_slots {
+            if idx + 1 == planned_slots && total_candidates > planned_slots {
+                let window_end = (idx + max_distilled_slots).min(total_candidates);
+                crate::bpe_budget::compute_waterfill_slot_cap(
+                    remaining_tokens,
+                    &cand_demands[idx..window_end],
+                    120,
+                )
+                .max(baseline_slot_tokens)
+            } else {
+                crate::bpe_budget::compute_waterfill_slot_cap(
+                    remaining_tokens,
+                    &cand_demands[idx..planned_slots],
+                    120,
+                )
+            }
+        } else {
+            let window_end = (idx + max_distilled_slots).min(total_candidates);
+            crate::bpe_budget::compute_waterfill_slot_cap(
+                remaining_tokens,
+                &cand_demands[idx..window_end],
+                120,
+            )
+        };
 
         if token_budget >= 256 {
             if !active_hits.is_empty() && remaining_tokens < header_tokens.saturating_add(48) {
                 break;
             }
             if !has_adr_sections
-                && est_tokens <= uniform_slot_tokens
+                && est_tokens <= dynamic_slot_tokens
                 && used_tokens.saturating_add(est_tokens) <= token_budget
             {
                 hit.body = cleaned_body;
                 used_tokens = used_tokens.saturating_add(est_tokens);
             } else {
-                let target_slot_tokens = uniform_slot_tokens.max(header_tokens.saturating_add(64));
+                let target_slot_tokens = dynamic_slot_tokens.max(header_tokens.saturating_add(64));
                 let capped_body_budget = target_slot_tokens
                     .saturating_sub(header_tokens)
                     .min(remaining_tokens.saturating_sub(header_tokens))
@@ -3317,6 +3350,145 @@ echo ok\n\
             fts_shell.iter().any(|h| h.node.uid == "ADR-FENCE-SHELL"),
             "Fenced `## comment` inside `## Decision` must NOT suppress subsequent `### Quasar Isolation`: {:?}",
             fts_shell.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn budget_opt_stage1_dynamic_slot_redistributes_compact_axiom_slack_to_adrs() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+        let ns = "ws:stage1-slack";
+        let att = crate::db::ApprovalAttestation::TestSynthetic {
+            reviewer_id: "budget-opt".to_string(),
+        };
+
+        let make_large_adr_body = |tag: &str| {
+            let mut body = String::from("## Decision\n\n");
+            for i in 1..=14 {
+                body.push_str(&format!(
+                    "- Clause {i:02} ({tag}): Enforce zephyrine ledger quorum isolation invariant #{i} with deterministic BLAKE3 digest sealing across every storage boundary.\n"
+                ));
+            }
+            body
+        };
+
+        {
+            let conn = pool.acquire().expect("conn");
+            let nodes = vec![
+                NewNode {
+                    uid: "AX-SHORT-01".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Axiom,
+                    title: "Zephyrine Ledger Quorum Axiom".to_string(),
+                    body: "Enforce zephyrine ledger quorum isolation on every write boundary."
+                        .to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::Constitutional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some(embedder.model_id().to_string()),
+                    valid_from: "2026-12-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:00Z".to_string(),
+                },
+                NewNode {
+                    uid: "ADR-SLACK-01".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Zephyrine Ledger Storage Protocol".to_string(),
+                    body: make_large_adr_body("storage"),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some(embedder.model_id().to_string()),
+                    valid_from: "2026-12-01T00:00:01Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:01Z".to_string(),
+                },
+                NewNode {
+                    uid: "ADR-SLACK-02".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Zephyrine Ledger Replication Protocol".to_string(),
+                    body: make_large_adr_body("replication"),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some(embedder.model_id().to_string()),
+                    valid_from: "2026-12-01T00:00:02Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:02Z".to_string(),
+                },
+            ];
+            for node in nodes {
+                let rec = crate::db::insert_node_attested(&conn, &node, &att).expect("insert");
+                let vec = embedder.embed_passage(&rec.title, &rec.body);
+                rcu.upsert_node(
+                    None,
+                    crate::rcu::IndexedNode::from_record(&rec),
+                    vec,
+                    &rec.updated_at,
+                )
+                .expect("upsert");
+            }
+        }
+
+        let resp = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "zephyrine ledger quorum isolation storage replication protocol",
+                namespace: ns,
+                egress_mode: "cloud_llm",
+                top_k: 6,
+                token_budget: 1200,
+                now_iso_opt: Some("2026-12-05T00:00:00Z"),
+            },
+        )
+        .expect("recall");
+
+        assert_eq!(resp.active_hits.len(), 3, "all 3 hits must be recalled");
+        let adr1 = resp
+            .active_hits
+            .iter()
+            .find(|h| h.uid == "ADR-SLACK-01")
+            .expect("ADR-SLACK-01");
+        let adr2 = resp
+            .active_hits
+            .iter()
+            .find(|h| h.uid == "ADR-SLACK-02")
+            .expect("ADR-SLACK-02");
+        let adr1_tokens = crate::bpe_budget::estimate_bpe_tokens(&adr1.body);
+        let adr2_tokens = crate::bpe_budget::estimate_bpe_tokens(&adr2.body);
+        let total_tokens: usize = resp
+            .active_hits
+            .iter()
+            .map(|h| {
+                crate::bpe_budget::estimate_bpe_tokens(&h.uid)
+                    + crate::bpe_budget::estimate_bpe_tokens(&h.title)
+                    + crate::bpe_budget::estimate_bpe_tokens(&h.body)
+                    + 8
+            })
+            .sum();
+
+        // Both large ADRs must absorb the compact axiom's unused slack (> 400 static baseline share).
+        assert!(
+            adr1_tokens > 400 && adr2_tokens > 400,
+            "expected dynamic slack redistribution (> 400 body tokens each), got adr1={adr1_tokens}, adr2={adr2_tokens}"
+        );
+        assert!(
+            total_tokens <= 1200,
+            "Stage-1 total tokens ({total_tokens}) must stay within 1200 budget"
         );
     }
 }

@@ -63,7 +63,7 @@ fn render_revoked_section(
             None => (String::new(), String::new()),
         };
         let entry = format!(
-            "  <decision uid=\"{esc_uid}\" title=\"{esc_title}\"{sup_attr}>\nRevoked [{esc_uid}]: {esc_title}{sup_note}\nDetail: {esc_body}\n  </decision>\n\n",
+            "  <decision uid=\"{esc_uid}\"{sup_attr}>\nRevoked [{esc_uid}]: {esc_title}{sup_note}\nDetail: {esc_body}\n  </decision>\n\n",
         );
         let projected_sec = section.len() + entry.len() + "</revoked_decisions>\n".len();
         if projected_sec <= revoked_quota_bytes && inner.len() + projected_sec <= max_body_bytes {
@@ -86,6 +86,56 @@ struct ActiveRenderState {
     active_omitted_clauses_total: usize,
     rendered_partial_active_uids: HashSet<String>,
     rendered_active_nodes: HashMap<String, RenderedActiveNodeInfo>,
+}
+
+fn escaped_xml_len(raw: &str) -> usize {
+    raw.bytes()
+        .map(|b| match b {
+            b'&' => 5,
+            b'<' | b'>' => 4,
+            b'"' | b'\'' => 6,
+            _ => 1,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, usize, usize) {
+    let esc_uid = escape_xml(&node.uid);
+    let esc_title = escape_xml(&node.title);
+    let mut open_attrs = format!(
+        "  <node uid=\"{esc_uid}\" type=\"{}\"",
+        escape_xml(&node.node_type),
+    );
+    let epistemic = node.epistemic_status.trim();
+    if !epistemic.is_empty() && !epistemic.eq_ignore_ascii_case("HUMAN_VERIFIED") {
+        open_attrs.push_str(" epistemic_status=\"");
+        open_attrs.push_str(&escape_xml(epistemic));
+        open_attrs.push('"');
+    }
+    let rev = node.reversibility.trim();
+    if !rev.is_empty() && !rev.eq_ignore_ascii_case("two_way_door") {
+        open_attrs.push_str(" reversibility=\"");
+        open_attrs.push_str(&escape_xml(rev));
+        open_attrs.push('"');
+    }
+    let sens = node.sensitivity.trim();
+    if !sens.is_empty()
+        && !sens.eq_ignore_ascii_case("public")
+        && !sens.eq_ignore_ascii_case("shareable")
+    {
+        open_attrs.push_str(" sensitivity=\"");
+        open_attrs.push_str(&escape_xml(sens));
+        open_attrs.push('"');
+    }
+    let header_line = format!("[{esc_uid}] {esc_title}\n");
+    let suffix_len = "\n  </node>\n\n".len();
+    let base_omitted_len = if node.omitted_clauses > 0 {
+        format!(" omitted_clauses=\"{}\"", node.omitted_clauses).len()
+    } else {
+        0
+    };
+    let base_overhead = open_attrs.len() + 2 + header_line.len() + suffix_len;
+    (open_attrs, header_line, base_overhead, base_omitted_len)
 }
 
 fn render_active_decisions_section(
@@ -116,28 +166,27 @@ fn render_active_decisions_section(
     let planned_slots = data.active_nodes.len().clamp(1, max_distilled_slots);
     let initial_used = inner.len() + section.len() + CLOSE_ACTIVE_TAG.len();
     let active_budget_total = active_ceiling.saturating_sub(initial_used);
-    let uniform_slot_bytes = (active_budget_total / planned_slots).clamp(320, 1400);
+    let baseline_slot_bytes = (active_budget_total / planned_slots).max(320);
 
-    for node in &data.active_nodes {
-        let esc_uid = escape_xml(&node.uid);
-        let esc_title = escape_xml(&node.title);
-        let open_attrs = format!(
-            "  <node uid=\"{}\" type=\"{}\" epistemic_status=\"{}\" reversibility=\"{}\" sensitivity=\"{}\"",
-            esc_uid,
-            escape_xml(&node.node_type),
-            escape_xml(&node.epistemic_status),
-            escape_xml(&node.reversibility),
-            escape_xml(&node.sensitivity),
-        );
-        let header_line = format!("[{esc_uid}] {esc_title}\n");
+    let framed: Vec<(String, String, usize, usize, usize)> = data
+        .active_nodes
+        .iter()
+        .map(|node| {
+            let (open_attrs, header_line, base_overhead, base_omitted_len) =
+                build_active_node_framing(node);
+            let demand = base_overhead
+                .saturating_add(base_omitted_len)
+                .saturating_add(escaped_xml_len(&node.body));
+            (open_attrs, header_line, base_overhead, base_omitted_len, demand)
+        })
+        .collect();
+    let node_demands: Vec<usize> = framed.iter().map(|f| f.4).collect();
+
+    for (idx, (node, (open_attrs, header_line, base_overhead, base_omitted_len, _))) in
+        data.active_nodes.iter().zip(framed).enumerate()
+    {
         let suffix = "\n  </node>\n\n";
         let trunc_attr = " truncated=\"true\"";
-        let base_omitted_len = if node.omitted_clauses > 0 {
-            format!(" omitted_clauses=\"{}\"", node.omitted_clauses).len()
-        } else {
-            0
-        };
-        let base_overhead = open_attrs.len() + 2 + header_line.len() + suffix.len();
         let used_so_far = inner.len() + section.len() + CLOSE_ACTIVE_TAG.len();
         let ceiling = if !added_any
             && active_ceiling.saturating_sub(used_so_far) <= base_overhead + base_omitted_len + 32
@@ -151,11 +200,30 @@ fn render_active_decisions_section(
             break;
         }
         let avail_body_bytes = avail_for_entry.saturating_sub(base_overhead + base_omitted_len);
-        let fair_body_bytes = if data.active_nodes.len() > 1 {
-            let slot_body = uniform_slot_bytes.saturating_sub(base_overhead).max(180);
-            slot_body.min(avail_body_bytes)
-        } else {
+        let remaining_nodes = data.active_nodes.len() - idx;
+        let fair_body_bytes = if remaining_nodes == 1 {
             avail_body_bytes
+        } else {
+            let window_end = (idx + max_distilled_slots + 2).min(data.active_nodes.len());
+            let dynamic_slot_bytes = if idx < planned_slots {
+                cortex_core::bpe_budget::compute_waterfill_slot_cap(
+                    avail_for_entry,
+                    &node_demands[idx..window_end],
+                    320,
+                )
+                .max(baseline_slot_bytes)
+            } else {
+                let extra_end = (idx + max_distilled_slots).min(data.active_nodes.len());
+                cortex_core::bpe_budget::compute_waterfill_slot_cap(
+                    avail_for_entry,
+                    &node_demands[idx..extra_end],
+                    320,
+                )
+            };
+            let slot_body = dynamic_slot_bytes
+                .saturating_sub(base_overhead + base_omitted_len)
+                .max(180);
+            slot_body.min(avail_body_bytes)
         };
 
         let mut cap = fair_body_bytes;

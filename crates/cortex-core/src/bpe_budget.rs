@@ -1,8 +1,10 @@
-//! Deterministic TR/EN-aware BPE token budget estimator for hook context envelopes (`D4`).
+//! Deterministic TR/EN- & code/XML-aware BPE token budget estimator for hook context envelopes (`D4`).
 //!
-//! Models English/code ASCII at `4.0 B/token` (`ceil(ascii_bytes / 4.0)`) and non-ASCII UTF-8
-//! codepoints at `1.35 tokens/char` (`ceil(non_ascii_chars * 1.35)`), accurately capturing
-//! agglutinative Turkish morphology (`~2.8–3.1 B/token`) without loading external BPE tables.
+//! Models ASCII prose/word/glue bytes at `0.25 tokens/byte` (`4.0 B/token`), ASCII code/XML
+//! syntax delimiters (`< > / = " ' & ; ( ) [ ] { } ! # * + | \ ~ ^ @ $ % ? \``) at
+//! `0.50 tokens/byte` (`2.0 B/token`), and non-ASCII UTF-8 codepoints at `1.35 tokens/char`,
+//! accurately capturing both code/XML tokenization and agglutinative Turkish morphology
+//! (`~2.8–3.1 B/token`) without loading external BPE tables.
 
 #![forbid(unsafe_code)]
 
@@ -30,28 +32,51 @@ pub const DEFAULT_HOOK_TOKEN_BUDGET: usize = 1200;
 /// and untrusted-data preamble line.
 pub const HEX_NONCE_PAIR_TOKENS: usize = 40;
 
+/// Fixed ASCII XML framing allowance (preamble + section tags + compact node framing)
+/// used by [`BpeSampleCounter::max_xml_body_bytes`] to replace the legacy proportional `+30%`
+/// overestimate.
+const XML_ENVELOPE_FIXED_FRAMING_BYTES: usize = 420;
+
+/// Calibrated token density for compact XML tag/attribute framing (`0.30 tok/byte`, ~`3.33 B/token`).
+const XML_FRAMING_TOKENS_PER_100_BYTES: usize = 30;
+
+/// Returns `true` for ASCII code/XML syntax delimiters that routinely break BPE merges
+/// (excluding prose/identifier glue `. , - _ :` which commonly merges with adjacent words).
+#[inline]
+fn is_ascii_syntax_punct(ch: char) -> bool {
+    ch.is_ascii()
+        && !ch.is_ascii_alphanumeric()
+        && !ch.is_ascii_whitespace()
+        && !matches!(ch, '.' | ',' | '-' | '_' | ':')
+}
+
 /// Streaming single-source-of-truth BPE token accumulator (`DF-314-33`).
 ///
-/// Models ASCII bytes at `4.0 B/token` (`ceil(ascii_bytes / 4.0)`) and non-ASCII UTF-8
-/// codepoints at `1.35 tokens/char` (`ceil(non_ascii_chars * 1.35)`) across one or more text
-/// slices without per-slice rounding drift or intermediate heap allocations.
+/// Models ASCII prose/word/glue bytes at `0.25 tokens/byte`, ASCII code/XML syntax delimiters at
+/// `0.50 tokens/byte`, and non-ASCII UTF-8 codepoints at `1.35 tokens/char` across one or more
+/// text slices in exact integer hundredths without per-slice rounding drift or heap allocations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BpeSampleCounter {
     total_bytes: usize,
-    ascii_bytes: usize,
+    ascii_word_bytes: usize,
+    ascii_punct_bytes: usize,
     non_ascii_chars: usize,
 }
 
 impl BpeSampleCounter {
-    /// Accumulate UTF-8 byte & ASCII/non-ASCII counts from `text`.
+    /// Accumulate UTF-8 byte & ASCII prose / syntax-delimiter / non-ASCII counts from `text`.
     #[inline]
     pub fn push(&mut self, text: &str) {
         self.total_bytes = self.total_bytes.saturating_add(text.len());
         for ch in text.chars() {
             if ch.is_ascii() {
-                self.ascii_bytes += 1;
+                if is_ascii_syntax_punct(ch) {
+                    self.ascii_punct_bytes = self.ascii_punct_bytes.saturating_add(1);
+                } else {
+                    self.ascii_word_bytes = self.ascii_word_bytes.saturating_add(1);
+                }
             } else {
-                self.non_ascii_chars += 1;
+                self.non_ascii_chars = self.non_ascii_chars.saturating_add(1);
             }
         }
     }
@@ -62,41 +87,58 @@ impl BpeSampleCounter {
         self.total_bytes
     }
 
+    /// Unrounded estimated token count scaled by `100` (`u128` to prevent overflow).
+    #[inline]
+    fn estimated_token_hundredths(&self) -> u128 {
+        (self.ascii_word_bytes as u128)
+            .saturating_mul(25)
+            .saturating_add((self.ascii_punct_bytes as u128).saturating_mul(50))
+            .saturating_add((self.non_ascii_chars as u128).saturating_mul(135))
+    }
+
     /// Estimated BPE tokens for all accumulated text using the canonical integer formula.
     #[inline]
     pub fn estimated_tokens(&self) -> usize {
-        let ascii_tokens = self.ascii_bytes.div_ceil(4);
-        let non_ascii_tokens = self.non_ascii_chars.saturating_mul(135).div_ceil(100);
-        ascii_tokens.saturating_add(non_ascii_tokens)
+        let hundredths = self.estimated_token_hundredths();
+        usize::try_from(hundredths.div_ceil(100)).unwrap_or(usize::MAX)
     }
 
-    /// Compute the maximum UTF-8 XML body byte budget for `body_tokens`, calibrated against this
-    /// sample's exact [`estimate_bpe_tokens`] density plus ~30% ASCII XML tag/attribute overhead
-    /// (`DF-314-33`).
+    /// Compute the maximum UTF-8 XML body byte budget for `body_tokens`, reserving a bounded
+    /// fixed XML framing allowance (`420 B` @ `0.30 tok/byte`) and scaling remaining tokens by
+    /// this sample's exact unrounded [`BpeSampleCounter`] density (`DF-314-33`).
     pub fn max_xml_body_bytes(&self, body_tokens: usize) -> usize {
         if body_tokens == 0 {
             return 0;
         }
-        let ascii_cap = body_tokens.saturating_mul(4);
-        if self.total_bytes == 0 || self.non_ascii_chars == 0 {
-            return ascii_cap.max(256);
-        }
-        let xml_overhead_bytes = (self.total_bytes * 3) / 10;
-        let adj_bytes = self.total_bytes.saturating_add(xml_overhead_bytes);
-        let adj_tokens = self
-            .estimated_tokens()
-            .saturating_add(xml_overhead_bytes.div_ceil(4))
-            .max(1);
-        let scaled = (body_tokens as u128)
-            .saturating_mul(adj_bytes as u128)
-            / (adj_tokens as u128);
-        (scaled as usize).clamp(body_tokens, ascii_cap).max(256)
+        let framing_bytes = XML_ENVELOPE_FIXED_FRAMING_BYTES.min(body_tokens.saturating_mul(2));
+        let framing_tokens = framing_bytes
+            .saturating_mul(XML_FRAMING_TOKENS_PER_100_BYTES)
+            .div_ceil(100)
+            .min(body_tokens);
+        let payload_tokens = body_tokens.saturating_sub(framing_tokens);
+        let payload_bytes = if self.total_bytes == 0 {
+            payload_tokens.saturating_mul(4)
+        } else {
+            let sample_hundredths = self.estimated_token_hundredths().max(1);
+            let scaled = (payload_tokens as u128)
+                .saturating_mul(self.total_bytes as u128)
+                .saturating_mul(100)
+                / sample_hundredths;
+            let scaled_usize = usize::try_from(scaled).unwrap_or(usize::MAX);
+            scaled_usize.clamp(payload_tokens, payload_tokens.saturating_mul(4))
+        };
+        framing_bytes
+            .saturating_add(payload_bytes)
+            .clamp(body_tokens, body_tokens.saturating_mul(4))
     }
 }
 
 /// Estimate BPE token count for `text`:
-/// - ASCII bytes: `ceil(ascii_bytes / 4.0)`
-/// - Non-ASCII UTF-8 codepoints: `ceil(non_ascii_chars * 1.35)` (exact integer `(n * 135).div_ceil(100)`).
+/// - ASCII prose/word/glue bytes: `0.25 tokens/byte` (`25 / 100`)
+/// - ASCII code/XML syntax delimiters: `0.50 tokens/byte` (`50 / 100`)
+/// - Non-ASCII UTF-8 codepoints: `1.35 tokens/char` (`135 / 100`)
+///
+/// Rounded upward once across the whole string (`div_ceil(100)`).
 pub fn estimate_bpe_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
@@ -126,7 +168,7 @@ fn floor_utf8_char_boundary(s: &str, index: usize) -> usize {
 }
 
 /// Compute the maximum UTF-8 byte budget corresponding to `token_budget` calibrated to the
-/// ASCII / non-ASCII character density of `text_sample`.
+/// ASCII word / punctuation / non-ASCII character density of `text_sample`.
 ///
 /// When the computed byte limit falls inside `text_sample`, snaps downward to a valid UTF-8
 /// codepoint boundary so slicing `&text_sample[..limit]` can never panic.
@@ -138,19 +180,57 @@ pub fn max_utf8_bytes_for_token_budget(text_sample: &str, token_budget: usize) -
         return token_budget.saturating_mul(4);
     }
 
-    let sample_tokens = estimate_bpe_tokens(text_sample).max(1);
+    let mut sample = BpeSampleCounter::default();
+    sample.push(text_sample);
+    let sample_hundredths = sample.estimated_token_hundredths().max(1);
     let sample_bytes = text_sample.len();
 
-    // Exact integer floor of `token_budget * (sample_bytes / sample_tokens)` using u128 to prevent overflow.
+    // Exact integer floor of `token_budget * (sample_bytes / (sample_hundredths / 100))` in u128.
     let scaled = (token_budget as u128)
         .saturating_mul(sample_bytes as u128)
-        / (sample_tokens as u128);
-    let clamped = (scaled as usize).clamp(token_budget, token_budget.saturating_mul(4));
+        .saturating_mul(100)
+        / sample_hundredths;
+    let clamped = usize::try_from(scaled)
+        .unwrap_or(usize::MAX)
+        .clamp(token_budget, token_budget.saturating_mul(4));
 
     if clamped < text_sample.len() {
         floor_utf8_char_boundary(text_sample, clamped)
     } else {
         clamped
+    }
+}
+
+/// Compute the max-min fair ("water-filling") per-slot cap across `demands` within `budget`,
+/// floored at `min_slot`.
+///
+/// Any slot whose demand fits inside the current equal share reserves its exact demand and
+/// redistributes the leftover slack evenly to larger slots regardless of rank order. When every
+/// slot fits inside `budget`, returns `budget.max(min_slot)` (no clipping needed).
+pub fn compute_waterfill_slot_cap(budget: usize, demands: &[usize], min_slot: usize) -> usize {
+    if demands.is_empty() {
+        return min_slot;
+    }
+    let mut satisfied = vec![false; demands.len()];
+    let mut remaining_budget = budget;
+    let mut remaining_count = demands.len();
+    loop {
+        if remaining_count == 0 {
+            return budget.max(min_slot);
+        }
+        let share = remaining_budget / remaining_count;
+        let mut progressed = false;
+        for (idx, &demand) in demands.iter().enumerate() {
+            if !satisfied[idx] && demand <= share {
+                satisfied[idx] = true;
+                remaining_budget = remaining_budget.saturating_sub(demand);
+                remaining_count -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            return share.max(min_slot);
+        }
     }
 }
 
@@ -229,11 +309,24 @@ pub fn truncate_utf8_word_boundary_to_token_budget(raw: &str, token_budget: usiz
     if estimate_bpe_tokens(&normalized) <= token_budget {
         return normalized;
     }
-    // Reserve 1 token for the trailing "...".
-    let content_budget = token_budget.saturating_sub(1).max(1);
+    // Reserve tokens for trailing "..." and guarantee the final string never exceeds `token_budget`.
+    let ellipsis_tokens = estimate_bpe_tokens("...");
+    if token_budget <= ellipsis_tokens {
+        return truncate_utf8_to_token_budget(&normalized, token_budget).to_string();
+    }
+    let content_budget = token_budget.saturating_sub(ellipsis_tokens).max(1);
     let raw_prefix = truncate_utf8_to_token_budget(&normalized, content_budget);
-    let cut = snap_prefix_to_word_boundary(&normalized, raw_prefix.len());
-    format!("{cut}...")
+    let mut cut = snap_prefix_to_word_boundary(&normalized, raw_prefix.len());
+    let mut out = format!("{cut}...");
+    if estimate_bpe_tokens(&out) > token_budget {
+        let tighter = token_budget
+            .saturating_sub(ellipsis_tokens.saturating_add(1))
+            .max(1);
+        let raw_tighter = truncate_utf8_to_token_budget(&normalized, tighter);
+        cut = snap_prefix_to_word_boundary(&normalized, raw_tighter.len());
+        out = format!("{cut}...");
+    }
+    out
 }
 
 /// Truncate `raw` to at most `max_bytes` UTF-8 bytes on a clean UTF-8 word boundary with trailing
@@ -668,11 +761,26 @@ mod tests {
         let mut ascii_sample = BpeSampleCounter::default();
         ascii_sample.push("Parameterized SQL queries are mandatory for payment endpoints.");
         let ascii_xml_bytes = ascii_sample.max_xml_body_bytes(1160);
-        assert_eq!(ascii_xml_bytes, 1160 * 4);
         assert!(
-            tr_xml_bytes < ascii_xml_bytes && tr_xml_bytes >= 1160,
-            "Turkish XML byte budget ({tr_xml_bytes}) must tighten below ASCII ({ascii_xml_bytes})"
+            ascii_xml_bytes < 1160 * 4 && ascii_xml_bytes > 1160 * 3,
+            "ASCII XML byte budget ({ascii_xml_bytes}) should reserve fixed XML framing below 4 B/tok"
         );
+        let mut code_sample = BpeSampleCounter::default();
+        code_sample.push(
+            "<symbol file_path=\"crates/cortex-core/src/bpe_budget.rs\" kind=\"Function\">#![forbid(unsafe_code)] &amp; O_NOFOLLOW | O_NONBLOCK</symbol>",
+        );
+        let code_xml_bytes = code_sample.max_xml_body_bytes(1160);
+        assert!(
+            code_xml_bytes < ascii_xml_bytes,
+            "code/XML punctuation sample ({code_xml_bytes}) must tighten below plain English prose ({ascii_xml_bytes})"
+        );
+        assert!(
+            tr_xml_bytes < code_xml_bytes && tr_xml_bytes >= 1160,
+            "Turkish XML byte budget ({tr_xml_bytes}) must tighten below ASCII code/prose ({code_xml_bytes})"
+        );
+        // Tiny budgets (e.g. token_budget=64 -> body_tokens=24) must stay strictly <= body_tokens * 4.
+        assert!(ascii_sample.max_xml_body_bytes(24) <= 24 * 4);
+        assert!(sample.max_xml_body_bytes(24) <= 24 * 4);
     }
 
     #[test]
@@ -708,6 +816,10 @@ mod tests {
         assert!(tok_cut.ends_with("..."));
         assert!(estimate_bpe_tokens(&tok_cut) <= 10);
         assert!(!tok_cut.contains("ci-ch"));
+
+        // Exact 1-token budget must never overshoot to 2 tokens by appending "...".
+        let one_tok = truncate_utf8_word_boundary_to_token_budget("abcdefghi", 1);
+        assert!(estimate_bpe_tokens(&one_tok) <= 1);
     }
 
     #[test]
@@ -892,7 +1004,7 @@ mod tests {
             "P6 ADR-0014 must surface .env / secret-sweep invariant, got:\n{}",
             d14.text
         );
-        let d17 = distill_decision_body_to_token_budget_detailed_for_query(&adr17, 280, p6_q);
+        let d17 = distill_decision_body_to_token_budget_detailed_for_query(&adr17, 300, p6_q);
         assert!(
             d17.text.contains("research") && d17.text.contains("invoke_subagent"),
             "P6 ADR-0017 must surface read-only research exemption invariant, got:\n{}",
@@ -1093,5 +1205,39 @@ Never use unsafe in cortex-core. Rules:\n";
         );
         assert!(r2_3_out.contains("Rate Limiting: Limit requests to 100/sec per workspace."));
         assert!(r2_3_out.contains("Security rule: Never leak secrets."));
+    }
+
+    #[test]
+    fn waterfill_slot_cap_handles_edge_cases_cascading_and_permutation_invariance() {
+        // Empty demands and zero budget respect `min_slot`.
+        assert_eq!(compute_waterfill_slot_cap(1200, &[], 120), 120);
+        assert_eq!(compute_waterfill_slot_cap(0, &[500, 500], 120), 120);
+
+        // When all demands fit inside budget, returns `budget.max(min_slot)` (no clipping).
+        assert_eq!(compute_waterfill_slot_cap(1200, &[200, 250, 300], 120), 1200);
+        assert_eq!(compute_waterfill_slot_cap(100, &[30, 40], 120), 120);
+
+        // Multi-round cascading redistribution:
+        // Round 1: share=1200/3=400 -> 100 & 400 satisfied -> rem=700, cnt=1
+        // Round 2: share=700 -> 800 unsatisfied -> cap=700.
+        assert_eq!(compute_waterfill_slot_cap(1200, &[100, 400, 800], 120), 700);
+        // True two-round cascade:
+        // Round 1: share=1200/3=400 -> 100 satisfied -> rem=1100, cnt=2
+        // Round 2: share=550 -> 500 satisfied -> rem=600, cnt=1
+        // Round 3: share=600 -> 900 unsatisfied -> cap=600.
+        assert_eq!(compute_waterfill_slot_cap(1200, &[100, 500, 900], 120), 600);
+
+        // Exact permutation invariance across all 6 orderings of `[50, 700, 700]`.
+        let expected = 575;
+        for perm in [
+            [50, 700, 700],
+            [700, 50, 700],
+            [700, 700, 50],
+        ] {
+            assert_eq!(compute_waterfill_slot_cap(1200, &perm, 120), expected);
+        }
+
+        // Tight budget enforces `min_slot` floor.
+        assert_eq!(compute_waterfill_slot_cap(512, &[500, 500], 320), 320);
     }
 }
