@@ -245,14 +245,16 @@ pub fn compute_tr_aware_body_byte_budget(data: &RecallEnvelopeData, token_budget
         .take(MAX_REVOKED_DECISIONS_ITEMS)
     {
         sample.push(&rev.title);
+        let stripped_rev = cortex_core::strip_node_metadata_headers(&rev.body);
         sample.push(truncate_utf8_at_char_boundary(
-            &rev.body,
+            &stripped_rev,
             MAX_REVOKED_BODY_SNIPPET_BYTES,
         ));
     }
     for node in &data.active_nodes {
         sample.push(&node.title);
-        sample.push(&node.body);
+        let stripped_body = cortex_core::strip_node_metadata_headers(&node.body);
+        sample.push(&stripped_body);
     }
     for sym in &data.code_symbols {
         sample.push(&sym.display_name);

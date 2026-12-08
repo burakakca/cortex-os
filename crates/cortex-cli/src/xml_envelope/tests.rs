@@ -1104,7 +1104,7 @@ fn df317_05_rendered_active_nodes_reports_only_surviving_stage2_clauses() {
     let rep = render_cortex_context_xml_with_report_for_query(
         &nonce,
         &data,
-        220,
+        195,
         Some("SHA-256 verification"),
     )
     .expect("render tight multi-node budget");
@@ -1498,4 +1498,443 @@ fn adr0027_recall_grants_visibility_filters_subagent_and_unverified_orphan() {
     )));
 
     let _ = std::fs::remove_dir_all(&root_tmp);
+}
+
+#[test]
+fn budget_opt_stage2_uncaps_two_adr_slots_at_1200_and_2048_and_redistributes_slack() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let make_long_adr = |uid: &str, title: &str, topic: &str| {
+        let mut body = String::from("## Decision\n\n");
+        for i in 1..=20 {
+            body.push_str(&format!(
+                "- Clause {i:02}: Enforce {topic} isolation invariant #{i} with deterministic BLAKE3 digest verification across every workspace boundary.\n"
+            ));
+        }
+        RecallNodeItem {
+            uid: uid.to_string(),
+            node_type: "DECISION".to_string(),
+            title: title.to_string(),
+            body,
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+            omitted_clauses: 0,
+        }
+    };
+
+    // 1. Two large ADRs at 1200 tokens: both must exceed the old 1400 B slot wall without
+    //    breaching the 1200-token envelope ceiling.
+    let two_adrs = RecallEnvelopeData {
+        active_nodes: vec![
+            make_long_adr("ADR-CAP-01", "Storage Isolation", "storage"),
+            make_long_adr("ADR-CAP-02", "Transport Isolation", "transport"),
+        ],
+        ..RecallEnvelopeData::default()
+    };
+    let rep_1200 = render_cortex_context_xml_with_report_for_query(
+        &nonce,
+        &two_adrs,
+        1200,
+        Some("storage transport isolation"),
+    )
+    .expect("render 2 ADRs at 1200");
+    assert_eq!(
+        rep_1200.rendered_active_uids,
+        vec!["ADR-CAP-01".to_string(), "ADR-CAP-02".to_string()]
+    );
+    let len1_1200 = rep_1200.rendered_active_nodes["ADR-CAP-01"]
+        .rendered_body
+        .len();
+    let len2_1200 = rep_1200.rendered_active_nodes["ADR-CAP-02"]
+        .rendered_body
+        .len();
+    assert!(
+        len1_1200 > 1400 && len2_1200 > 1400,
+        "2-ADR 1200-token envelope must exceed old 1400 B cap: len1={len1_1200}, len2={len2_1200}"
+    );
+    assert!(
+        cortex_core::estimate_bpe_tokens(&rep_1200.xml) <= 1200,
+        "1200-token envelope exceeded ceiling: {}",
+        cortex_core::estimate_bpe_tokens(&rep_1200.xml)
+    );
+
+    // 2. Two large ADRs at 2048 tokens (MCP recall default): both must scale well past 2200 B.
+    let rep_2048 = render_cortex_context_xml_with_report_for_query(
+        &nonce,
+        &two_adrs,
+        2048,
+        Some("storage transport isolation"),
+    )
+    .expect("render 2 ADRs at 2048");
+    let len1_2048 = rep_2048.rendered_active_nodes["ADR-CAP-01"]
+        .rendered_body
+        .len();
+    let len2_2048 = rep_2048.rendered_active_nodes["ADR-CAP-02"]
+        .rendered_body
+        .len();
+    assert!(
+        len1_2048 > 2200 && len2_2048 > 2200,
+        "2-ADR 2048-token envelope must scale beyond 1400 B: len1={len1_2048}, len2={len2_2048}"
+    );
+    assert!(
+        cortex_core::estimate_bpe_tokens(&rep_2048.xml) <= 2048,
+        "2048-token envelope exceeded ceiling: {}",
+        cortex_core::estimate_bpe_tokens(&rep_2048.xml)
+    );
+
+    // 3. Compact axiom + 2 large ADRs + waiting standing rule at 1200 tokens:
+    //    ADRs absorb the axiom's unused slack while preserving room for the 4th standing rule.
+    let mixed = RecallEnvelopeData {
+        active_nodes: vec![
+            RecallNodeItem {
+                uid: "AX-COMPACT".to_string(),
+                node_type: "Axiom".to_string(),
+                title: "Compact Axiom".to_string(),
+                body: "Never bypass fail-closed verification.".to_string(),
+                epistemic_status: "CONSTITUTIONAL".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "public".to_string(),
+                omitted_clauses: 0,
+            },
+            make_long_adr("ADR-SLACK-A", "Storage Isolation", "storage"),
+            make_long_adr("ADR-SLACK-B", "Transport Isolation", "transport"),
+            RecallNodeItem {
+                uid: "RULE-STAND-SLACK".to_string(),
+                node_type: "RULE".to_string(),
+                title: "Standing Rule".to_string(),
+                body: "Always verify formatting before opening a PR.".to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "two_way_door".to_string(),
+                sensitivity: "public".to_string(),
+                omitted_clauses: 0,
+            },
+        ],
+        ..RecallEnvelopeData::default()
+    };
+    let rep_mixed = render_cortex_context_xml_with_report_for_query(
+        &nonce,
+        &mixed,
+        1200,
+        Some("storage transport isolation"),
+    )
+    .expect("render mixed slack envelope");
+    assert_eq!(
+        rep_mixed.rendered_active_uids,
+        vec![
+            "AX-COMPACT".to_string(),
+            "ADR-SLACK-A".to_string(),
+            "ADR-SLACK-B".to_string(),
+            "RULE-STAND-SLACK".to_string(),
+        ],
+        "compact axiom slack must expand ADRs without starving waiting standing rule"
+    );
+    assert!(
+        rep_mixed.rendered_active_nodes["ADR-SLACK-A"]
+            .rendered_body
+            .len()
+            > 1400,
+        "ADR-SLACK-A must absorb compact axiom slack beyond 1400 B: {}",
+        rep_mixed.rendered_active_nodes["ADR-SLACK-A"]
+            .rendered_body
+            .len()
+    );
+    assert!(
+        cortex_core::estimate_bpe_tokens(&rep_mixed.xml) <= 1200,
+        "mixed envelope exceeded 1200-token ceiling: {}",
+        cortex_core::estimate_bpe_tokens(&rep_mixed.xml)
+    );
+
+    // 4. Reverse order (two large ADRs followed by a trailing compact standing rule):
+    //    water-filling must donate the trailing rule's unused slack to BOTH preceding ADRs
+    //    without starving the trailing rule itself.
+    let trailing_rule = RecallEnvelopeData {
+        active_nodes: vec![
+            make_long_adr("ADR-REV-A", "Storage Isolation", "storage"),
+            make_long_adr("ADR-REV-B", "Transport Isolation", "transport"),
+            RecallNodeItem {
+                uid: "RULE-TRAILING".to_string(),
+                node_type: "RULE".to_string(),
+                title: "Trailing Standing Rule".to_string(),
+                body: "Always verify formatting before opening a PR.".to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "two_way_door".to_string(),
+                sensitivity: "public".to_string(),
+                omitted_clauses: 0,
+            },
+        ],
+        ..RecallEnvelopeData::default()
+    };
+    let rep_trailing = render_cortex_context_xml_with_report_for_query(
+        &nonce,
+        &trailing_rule,
+        1200,
+        Some("storage transport isolation"),
+    )
+    .expect("render trailing rule envelope");
+    assert_eq!(
+        rep_trailing.rendered_active_uids,
+        vec![
+            "ADR-REV-A".to_string(),
+            "ADR-REV-B".to_string(),
+            "RULE-TRAILING".to_string(),
+        ],
+        "trailing compact rule must never be starved"
+    );
+    let rev_a_len = rep_trailing.rendered_active_nodes["ADR-REV-A"]
+        .rendered_body
+        .len();
+    let rev_b_len = rep_trailing.rendered_active_nodes["ADR-REV-B"]
+        .rendered_body
+        .len();
+    assert!(
+        rev_a_len > 1600 && rev_b_len > 1600,
+        "both preceding ADRs must absorb trailing compact rule slack (> 1600 B each): a={rev_a_len}, b={rev_b_len}"
+    );
+    assert!(
+        cortex_core::estimate_bpe_tokens(&rep_trailing.xml) <= 1200,
+        "trailing-rule envelope exceeded 1200-token ceiling: {}",
+        cortex_core::estimate_bpe_tokens(&rep_trailing.xml)
+    );
+}
+
+#[test]
+fn budget_opt_compact_xml_omits_default_attributes_and_preserves_security_and_readability() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let data = RecallEnvelopeData {
+        revoked_decisions: vec![RevokedDecisionItem {
+            uid: "ADR-OLD-99".to_string(),
+            title: "Legacy Polling Loop".to_string(),
+            body: "Retired polling implementation.".to_string(),
+            sensitivity: "public".to_string(),
+            superseded_by: Some("ADR-NEW-100".to_string()),
+        }],
+        active_nodes: vec![
+            RecallNodeItem {
+                uid: "RULE-DEF-01".to_string(),
+                node_type: "RULE".to_string(),
+                title: "Default Rule".to_string(),
+                body: "Keep reversible helpers concise.".to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "two_way_door".to_string(),
+                sensitivity: "public".to_string(),
+                omitted_clauses: 0,
+            },
+            RecallNodeItem {
+                uid: "ADR-OWD-01".to_string(),
+                node_type: "DECISION".to_string(),
+                title: "Irreversible Decision".to_string(),
+                body: "Use composite namespace primary keys.".to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "shareable".to_string(),
+                omitted_clauses: 0,
+            },
+            RecallNodeItem {
+                uid: "AX-CONST-01".to_string(),
+                node_type: "Axiom".to_string(),
+                title: "Constitutional Axiom".to_string(),
+                body: "Never self-approve epistemic promotions.".to_string(),
+                epistemic_status: "CONSTITUTIONAL".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "public".to_string(),
+                omitted_clauses: 0,
+            },
+            RecallNodeItem {
+                uid: "ADR-LOC-01".to_string(),
+                node_type: "DECISION".to_string(),
+                title: "Local Secret Policy".to_string(),
+                body: "Internal local-only vault configuration.".to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "local_only".to_string(),
+                omitted_clauses: 0,
+            },
+        ],
+        ..RecallEnvelopeData::default()
+    };
+
+    let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200).expect("render compact");
+
+    // 1. `<decision>` omits duplicate `title="..."` while retaining `superseded_by` and tag-stripped header.
+    assert!(
+        rep.xml
+            .contains("<decision uid=\"ADR-OLD-99\" superseded_by=\"ADR-NEW-100\">"),
+        "expected compact <decision> tag without duplicate title attribute: {}",
+        rep.xml
+    );
+    assert!(
+        !rep.xml.contains("title=\"Legacy Polling Loop\""),
+        "duplicate title attribute must be omitted on <decision>: {}",
+        rep.xml
+    );
+
+    // 2. `<node>` omits default HUMAN_VERIFIED / two_way_door / public / shareable attributes,
+    //    while preserving non-default CONSTITUTIONAL / one_way_door / local_only markers.
+    assert!(
+        rep.xml.contains("<node uid=\"RULE-DEF-01\" type=\"RULE\">"),
+        "default rule node must omit redundant default attributes: {}",
+        rep.xml
+    );
+    assert!(
+        rep.xml
+            .contains("<node uid=\"ADR-OWD-01\" type=\"DECISION\" reversibility=\"one_way_door\">"),
+        "verified one_way_door shareable decision must omit default epistemic_status & sensitivity: {}",
+        rep.xml
+    );
+    assert!(
+        rep.xml.contains(
+            "<node uid=\"AX-CONST-01\" type=\"Axiom\" epistemic_status=\"CONSTITUTIONAL\" reversibility=\"one_way_door\">"
+        ),
+        "constitutional axiom must retain epistemic_status=\"CONSTITUTIONAL\": {}",
+        rep.xml
+    );
+    assert!(
+        rep.xml.contains(
+            "<node uid=\"ADR-LOC-01\" type=\"DECISION\" reversibility=\"one_way_door\" sensitivity=\"local_only\">"
+        ),
+        "local_only decision must retain sensitivity=\"local_only\": {}",
+        rep.xml
+    );
+
+    // 3. Tag-stripped readability and quality_metrics parsers remain 100% compatible.
+    let stripped = strip_xml_tags(&rep.xml);
+    assert!(stripped.contains("Revoked [ADR-OLD-99]: Legacy Polling Loop (superseded by ADR-NEW-100)"));
+    assert!(stripped.contains("[RULE-DEF-01] Default Rule\nKeep reversible helpers concise."));
+    let (active_cnt, revoked_cnt, scip_cnt, truncated, tokens_est) =
+        crate::quality_metrics::inspect_recall_xml_metrics(&rep.xml);
+    assert_eq!(active_cnt, 4);
+    assert_eq!(revoked_cnt, 1);
+    assert_eq!(scip_cnt, 0);
+    assert!(!truncated);
+    assert!(tokens_est > 0 && tokens_est <= 1200);
+}
+
+#[test]
+fn bpe_recalibration_prevents_turkish_2adr_and_code_punctuation_overshoot_at_1200_and_2048() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+
+    // 1. Dense Turkish 2-ADR payload (with raw ASCII `path_globs:`/`risk_tags:` metadata headers
+    //    that get stripped during Stage-2 rendering) MUST stay <= budget at both 1200 and 2048.
+    let make_turkish_adr = |uid: &str, title: &str| {
+        let mut body = String::from(
+            "path_globs: [\"crates/cortex-core/src/bpe_budget.rs\", \"crates/cortex-cli/src/xml_envelope/**\"]\n\
+             risk_tags: [\"security\", \"governance\", \"one_way_door\", \"turkish\"]\n\
+             ## Decision\n\n",
+        );
+        for i in 1..=22 {
+            body.push_str(&format!(
+                "- Kural {i:02}: Ödeme ağ geçidi katmanında çğıİöşü şifreleme doğrulaması, önbellekleme güvenliği ve erişim sınırları zorunludur.\n"
+            ));
+        }
+        RecallNodeItem {
+            uid: uid.to_string(),
+            node_type: "DECISION".to_string(),
+            title: title.to_string(),
+            body,
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+            omitted_clauses: 0,
+        }
+    };
+    let tr_two_adrs = RecallEnvelopeData {
+        active_nodes: vec![
+            make_turkish_adr("ADR-TR-01", "Ödeme Güvenlik Duvarı"),
+            make_turkish_adr("ADR-TR-02", "Şifreleme Bütünlük Kuralı"),
+        ],
+        ..RecallEnvelopeData::default()
+    };
+    for budget in [1200usize, 2048usize] {
+        let rep = render_cortex_context_xml_with_report_for_query(
+            &nonce,
+            &tr_two_adrs,
+            budget,
+            Some("ödeme şifreleme güvenlik doğrulaması"),
+        )
+        .expect("render Turkish 2-ADR");
+        assert_eq!(rep.rendered_active_uids.len(), 2);
+        let est = cortex_core::estimate_bpe_tokens(&rep.xml);
+        assert!(
+            est <= budget,
+            "dense Turkish 2-ADR envelope ({est} tok) overshot {budget}-token ceiling"
+        );
+    }
+
+    // 2. Adversarial 100% Turkish diacritics 2-ADR payload MUST stay <= 1200 tokens.
+    let make_pure_diacritics = |uid: &str| {
+        let mut body = String::from("## Decision\n\n");
+        for i in 1..=20 {
+            body.push_str(&format!(
+                "- {i:02} çğıİöşüçğıİöşüçğıİöşüçğıİöşüçğıİöşüçğıİöşüçğıİöşüçğıİöşü.\n"
+            ));
+        }
+        RecallNodeItem {
+            uid: uid.to_string(),
+            node_type: "DECISION".to_string(),
+            title: "Çğıİöşü".to_string(),
+            body,
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+            omitted_clauses: 0,
+        }
+    };
+    let diacritics_env = RecallEnvelopeData {
+        active_nodes: vec![
+            make_pure_diacritics("ADR-DIA-01"),
+            make_pure_diacritics("ADR-DIA-02"),
+        ],
+        ..RecallEnvelopeData::default()
+    };
+    let rep_dia =
+        render_cortex_context_xml_with_report(&nonce, &diacritics_env, 1200).expect("render dia");
+    let est_dia = cortex_core::estimate_bpe_tokens(&rep_dia.xml);
+    assert!(
+        est_dia <= 1200,
+        "pure diacritics 2-ADR envelope ({est_dia} tok) overshot 1200-token ceiling"
+    );
+
+    // 3. Punctuation-dense pure-ASCII code/XML/SCIP envelope MUST tighten below 4 B/tok and stay <= 1200.
+    let make_code_adr = |uid: &str| {
+        let mut body = String::from("## Decision\n\n");
+        for i in 1..=22 {
+            body.push_str(&format!(
+                "- Clause {i:02}: Enforce `#![forbid(unsafe_code)]`, `O_NOFOLLOW | O_NONBLOCK`, `UNIQUE(namespace, uid)`, and `&quot;<xml>&amp;</xml>&apos;` in `crates/cortex-core/src/bpe_budget.rs`.\n"
+            ));
+        }
+        RecallNodeItem {
+            uid: uid.to_string(),
+            node_type: "DECISION".to_string(),
+            title: "Code/XML Syntax Heavy Invariant".to_string(),
+            body,
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+            omitted_clauses: 0,
+        }
+    };
+    let code_env = RecallEnvelopeData {
+        active_nodes: vec![make_code_adr("ADR-CODE-01"), make_code_adr("ADR-CODE-02")],
+        code_symbols: vec![CodeSymbolItem {
+            file_path: "crates/cortex-core/src/bpe_budget.rs".to_string(),
+            symbol: "rust-analyzer cargo cortex-core 3.19.1 bpe_budget/BpeSampleCounter#max_xml_body_bytes()."
+                .to_string(),
+            kind: "Method".to_string(),
+            display_name: "max_xml_body_bytes".to_string(),
+            doc_summary: Some("Computes XML byte cap via `u128` hundredths scaling.".to_string()),
+        }],
+        ..RecallEnvelopeData::default()
+    };
+    let code_bytes = compute_tr_aware_body_byte_budget(&code_env, 1200);
+    assert!(
+        code_bytes < (1200 - ENVELOPE_NONCE_OVERHEAD_TOKENS) * 4,
+        "punctuation-heavy pure-ASCII code payload ({code_bytes} B) must tighten below flat 4 B/tok"
+    );
+    let rep_code =
+        render_cortex_context_xml_with_report(&nonce, &code_env, 1200).expect("render code");
+    let est_code = cortex_core::estimate_bpe_tokens(&rep_code.xml);
+    assert!(
+        est_code <= 1200,
+        "punctuation-dense code/XML envelope ({est_code} tok) overshot 1200-token ceiling"
+    );
 }
