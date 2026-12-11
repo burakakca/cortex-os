@@ -1938,3 +1938,675 @@ fn bpe_recalibration_prevents_turkish_2adr_and_code_punctuation_overshoot_at_120
         "punctuation-dense code/XML envelope ({est_code} tok) overshot 1200-token ceiling"
     );
 }
+
+// ---------------------------------------------------------------------------
+// DF-314 Wave 1 acceptance tests (Fixes #1, #2, #3, #5 + §5.5 regression sweep)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fix1_symbol_header_format_and_empty_doc_renders_nonempty_line() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let data = RecallEnvelopeData {
+        code_symbols: vec![
+            CodeSymbolItem {
+                file_path: "src/empty.rs".to_string(),
+                symbol: "app src/empty_fn().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "empty_fn".to_string(),
+                doc_summary: None,
+            },
+            CodeSymbolItem {
+                file_path: "src/documented.rs".to_string(),
+                symbol: "app src/documented_fn().".to_string(),
+                kind: "Method".to_string(),
+                display_name: "documented_fn".to_string(),
+                doc_summary: Some("Does real work.".to_string()),
+            },
+        ],
+        ..RecallEnvelopeData::default()
+    };
+    let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200).unwrap();
+    // Empty-doc symbol: header-only entry, still a non-empty self-identifying line.
+    assert!(
+        rep.xml.contains("<symbol file_path=\"src/empty.rs\" symbol=\"src/empty_fn().\" kind=\"Function\" display_name=\"empty_fn\">[Function] empty_fn (src/empty.rs)\n</symbol>\n"),
+        "empty-doc symbol must render its inner header: {}",
+        rep.xml
+    );
+    // Documented symbol: header line followed by the doc summary line.
+    assert!(
+        rep.xml.contains("<symbol file_path=\"src/documented.rs\" symbol=\"src/documented_fn().\" kind=\"Method\" display_name=\"documented_fn\">[Method] documented_fn (src/documented.rs)\nDoes real work.</symbol>\n"),
+        "documented symbol must render header + summary: {}",
+        rep.xml
+    );
+    // Tag-stripped view keeps both identities.
+    let stripped = strip_xml_tags(&rep.xml);
+    assert!(stripped.contains("[Function] empty_fn (src/empty.rs)"));
+    assert!(stripped.contains("[Method] documented_fn (src/documented.rs)"));
+    // Raw SCIP dedup keys preserved for SessionDedupCache parity.
+    assert_eq!(
+        rep.rendered_symbols,
+        vec![
+            ("src/empty.rs".to_string(), "app src/empty_fn().".to_string()),
+            (
+                "src/documented.rs".to_string(),
+                "app src/documented_fn().".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn fix1_eight_symbols_at_1200_stay_within_budget_and_all_render_identifiable() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let symbols: Vec<CodeSymbolItem> = (1..=8)
+        .map(|i| CodeSymbolItem {
+            file_path: format!("crates/cortex-core/src/db/mod{i}.rs"),
+            symbol: format!(
+                "rust-analyzer cargo cortex-core 3.19.0 db/mod{i}/handle_admin_nodes_{i}()."
+            ),
+            kind: if i % 3 == 0 { "Method" } else { "Function" }.to_string(),
+            display_name: format!("handle_admin_nodes_{i}"),
+            doc_summary: match i % 4 {
+                0 => None,
+                1 => Some("Handles admin node overview queries.".to_string()),
+                2 => Some(
+                    "Admin read surface | relations: CALLS db/SqlitePool::acquire(), REFERENCES db/revoked/search_revoked_decisions_strict()"
+                        .to_string(),
+                ),
+                _ => Some(format!(
+                    "Implements overview_for_namespace_detailed() lookup with strict verification of {}.",
+                    "guarded channel ".repeat(3)
+                )),
+            },
+        })
+        .collect();
+    let data = RecallEnvelopeData {
+        code_symbols: symbols,
+        ..RecallEnvelopeData::default()
+    };
+    let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200).unwrap();
+    assert!(
+        cortex_core::estimate_bpe_tokens(&rep.xml) <= 1200,
+        "8-symbol envelope overshot 1200-token budget"
+    );
+    assert_eq!(
+        rep.rendered_symbols.len(),
+        8,
+        "all 8 standalone symbols must fit within 1200 tokens"
+    );
+    let stripped = strip_xml_tags(&rep.xml);
+    for (file_path, _raw) in &rep.rendered_symbols {
+        assert!(
+            stripped.contains(&format!("({})\n", escape_xml(file_path))),
+            "rendered symbol lost its `[Kind] name (file_path)` header under tag stripping: {file_path}"
+        );
+    }
+}
+
+#[test]
+fn fix2_split_whole_relations_preserves_backticked_generics() {
+    let rels = super::symbols::split_whole_relations(
+        "CALLS vec/impl::[`Vec<T, A>`]len(), CALLS db/SqlitePool::acquire()",
+    );
+    assert_eq!(
+        rels,
+        vec![
+            "CALLS vec/impl::[`Vec<T, A>`]len()",
+            "CALLS db/SqlitePool::acquire()"
+        ]
+    );
+    assert_eq!(super::symbols::split_whole_relations("CALLS solo()"), ["CALLS solo()"]);
+    assert!(super::symbols::split_whole_relations("").is_empty());
+}
+
+#[test]
+fn fix2_relation_labels_with_xml_special_chars_are_escaped() {
+    // C1 regression guard: generic SCIP descriptors carry raw `<`/`>` inside backticks
+    // (`` impl::[`Vec<T, A>`]len() ``). `code_symbols` is an untrusted source, so the relation
+    // tail MUST be five-entity escaped before it reaches the XML envelope (Architecture §5.2).
+    let doc = "Calls a generic collection length helper";
+    let rels = "CALLS vec/impl::[`Vec<T, A>`]len(), CALLS db/SqlitePool::acquire()";
+    let combined = format!("{doc} | relations: {rels}");
+    let out = super::symbols::fit_escaped_code_doc_summary(&combined, 200);
+    assert!(
+        out.contains("&lt;T, A&gt;"),
+        "relation label `<T, A>` must be escaped: {out:?}"
+    );
+    assert!(
+        !out.contains("<T, A>"),
+        "raw `<T, A>` must NOT leak into XML: {out:?}"
+    );
+    // The doc half stays escaped too, and both halves survive within the cap.
+    assert!(out.starts_with("Calls a generic collection length helper"));
+    assert!(out.len() <= 200);
+
+    // End-to-end: a rendered envelope carrying such a symbol must contain only escaped forms.
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let data = RecallEnvelopeData {
+        code_symbols: vec![CodeSymbolItem {
+            file_path: "src/generic.rs".to_string(),
+            symbol: "app src/generic_fn().".to_string(),
+            kind: "Function".to_string(),
+            display_name: "generic_fn".to_string(),
+            doc_summary: Some(combined),
+        }],
+        ..RecallEnvelopeData::default()
+    };
+    let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200).unwrap();
+    assert!(
+        rep.xml.contains("&lt;T, A&gt;"),
+        "envelope must escape the relation generics: {}",
+        rep.xml
+    );
+    assert!(
+        !rep.xml.contains("<T, A>"),
+        "envelope must never carry raw `<T, A>`: {}",
+        rep.xml
+    );
+}
+
+#[test]
+fn fix2_truncate_symbol_summary_clean_snaps_past_partial_identifiers() {
+    let raw = "Runs overview_for_namespace_detailed_impl() now";
+    // The legacy flat cutter would emit `Runs overview_for_names...` here; the clean cutter
+    // snaps back past the partial trailing token instead.
+    let out = super::symbols::truncate_symbol_summary_clean(raw, 30);
+    assert_eq!(out, "Runs...");
+    // Whole input always survives untouched.
+    assert_eq!(super::symbols::truncate_symbol_summary_clean(raw, 200), raw);
+    // A single unbroken token longer than the budget yields no clean prefix.
+    assert!(super::symbols::truncate_symbol_summary_clean(
+        "overview_for_namespace_detailed_impl()",
+        20
+    )
+    .is_empty());
+    // Tiny budgets and multibyte UTF-8 stay safe.
+    assert!(super::symbols::truncate_symbol_summary_clean(raw, 3).is_empty());
+    let turkish = "Çğıİöşü güvenlik kontrolü doğrulaması zorunludur her zaman.";
+    let cut = super::symbols::truncate_symbol_summary_clean(turkish, 30);
+    assert!(cut.len() <= 30 && cut.ends_with("..."), "got {cut:?}");
+}
+
+#[test]
+fn fix2_fit_escaped_code_doc_summary_never_slices_relations_or_identifiers() {
+    let doc = "Implements overview_for_namespace_detailed() lookup for admin read surfaces";
+    let rels = "CALLS queries/impl::[AdminReadStore]overview_for_namespace(), REFERENCES db/SqlitePool::acquire()";
+    let combined = format!("{doc} | relations: {rels}");
+    for max in [4, 8, 16, 32, 48, 76, 100, 120, 150, 187, 200, 400] {
+        let out = super::symbols::fit_escaped_code_doc_summary(&combined, max);
+        assert!(
+            out.len() <= max.min(200),
+            "max {max}: output {} B exceeds cap: {out:?}",
+            out.len()
+        );
+        assert!(
+            out.is_empty() || out.chars().any(|c| c.is_alphanumeric()),
+            "max {max}: word-less output"
+        );
+        for symptom in [
+            "AdminReadSt...",
+            "overview_for_namespac...",
+            "CALLS...",
+            "REFERENCES...",
+            "`...",
+        ] {
+            assert!(
+                !out.contains(symptom),
+                "max {max}: mid-identifier symptom `{symptom}`: {out:?}"
+            );
+        }
+        if let Some(pos) = out.find("relations: ") {
+            assert!(
+                !out[pos..].contains("..."),
+                "max {max}: ellipsed relations tail: {out:?}"
+            );
+            // Each relation fragment may only appear as part of its complete whole label.
+            if out.contains("impl::[AdminReadStore]") {
+                assert!(
+                    out.contains("CALLS queries/impl::[AdminReadStore]overview_for_namespace()"),
+                    "max {max}: relation fragment without complete label: {out:?}"
+                );
+            }
+            if out.contains("SqlitePool::acquire") {
+                assert!(
+                    out.contains("REFERENCES db/SqlitePool::acquire()"),
+                    "max {max}: relation fragment without complete label: {out:?}"
+                );
+            }
+        }
+    }
+    // Multi-line rustdoc newlines collapse to single spaces.
+    let multiline = "First line of rustdoc.\n\nSecond paragraph with `code`.";
+    let out = super::symbols::fit_escaped_code_doc_summary(multiline, 200);
+    assert!(!out.contains('\n'), "newlines must collapse: {out:?}");
+    assert!(out.contains("First line of rustdoc. Second paragraph"));
+}
+
+#[test]
+fn fix2_symbol_summaries_never_cut_mid_identifier_at_tight_tail_budgets() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let make_verbose_adr = |uid: &str, title: &str, rule: &str| RecallNodeItem {
+        uid: uid.to_string(),
+        node_type: "DECISION".to_string(),
+        title: title.to_string(),
+        body: format!(
+            "# {uid}: {title}\n\n## Context\n\n{}\n\n## Decision\n\n\
+             1. {rule}\n\
+             2. Maintain deterministic fail-closed verification across every workspace boundary and audit ledger.\n",
+            "Detailed architectural context explaining historical trade-offs and constraints. "
+                .repeat(40)
+        ),
+        epistemic_status: "HUMAN_VERIFIED".to_string(),
+        reversibility: "one_way_door".to_string(),
+        sensitivity: "public".to_string(),
+        omitted_clauses: 0,
+    };
+    // Long unbroken descriptor + relations tail: the exact P1@1200 squeeze shape.
+    let code_symbols = vec![
+        CodeSymbolItem {
+            file_path: "crates/cortex-core/src/db/queries.rs".to_string(),
+            symbol: "rust-analyzer cargo cortex-core 3.19.0 queries/impl#[AdminReadStore]overview_for_namespace().".to_string(),
+            kind: "Method".to_string(),
+            display_name: "overview_for_namespace".to_string(),
+            doc_summary: Some("Implements overview_for_namespace_detailed() lookup for admin read surfaces | relations: CALLS queries/impl::[AdminReadStore]overview_for_namespace(), REFERENCES db/SqlitePool::acquire()".to_string()),
+        },
+        CodeSymbolItem {
+            file_path: "crates/cortex-core/src/db/revoked.rs".to_string(),
+            symbol: "rust-analyzer cargo cortex-core 3.19.0 db/revoked/search_revoked_decisions_strict().".to_string(),
+            kind: "Function".to_string(),
+            display_name: "search_revoked_decisions_strict".to_string(),
+            doc_summary: Some("Searches revoked decision records with strict namespace scoping | relations: CALLS db/revoked/resolve_superseded_by_map()".to_string()),
+        },
+    ];
+    let data = RecallEnvelopeData {
+        active_nodes: vec![
+            make_verbose_adr(
+                "ADR-0005",
+                "Namespace Isolation",
+                "Enforce composite UNIQUE(namespace, uid) across SQLite stores.",
+            ),
+            make_verbose_adr(
+                "ADR-0013",
+                "SCIP Egress Ceiling",
+                "Enforce Tier-1 scip_sensitivity ceiling fail-closed across cloud egress.",
+            ),
+        ],
+        code_symbols,
+        ..RecallEnvelopeData::default()
+    };
+    for budget in [350, 450, 700, 1200] {
+        let rep =
+            render_cortex_context_xml_with_report(&nonce, &data, budget).expect("render tight");
+        assert!(
+            cortex_core::estimate_bpe_tokens(&rep.xml) <= budget,
+            "budget {budget} overshot"
+        );
+        if budget >= 700 {
+            assert!(
+                !rep.rendered_symbols.is_empty(),
+                "budget {budget}: symbols must not starve"
+            );
+        }
+        let xml = &rep.xml;
+        // Known mid-identifier / dangling-relation / word-less symptoms must never appear.
+        for symptom in [
+            "AdminReadSt...",
+            "AdminReadStore]o...",
+            "overview_for_namespac...",
+            "CALLS...",
+            "REFERENCES...",
+            "`...",
+        ] {
+            assert!(
+                !xml.contains(symptom),
+                "budget {budget}: mid-identifier symptom `{symptom}` in envelope:\n{xml}"
+            );
+        }
+        // Every `<symbol>` inner line must carry word characters (no lone-backtick fragments),
+        // and any relations tail must consist of whole labels (never ellipsed).
+        let mut cursor = xml.as_str();
+        while let Some(start) = cursor.find("<symbol ") {
+            let rest = &cursor[start..];
+            let Some(open_end) = rest.find('>') else { break };
+            let after_open = &rest[open_end + 1..];
+            let Some(end) = after_open.find("</symbol>") else { break };
+            let inner = &after_open[..end];
+            for line in inner.lines() {
+                assert!(
+                    line.chars().any(|c| c.is_alphanumeric()),
+                    "budget {budget}: word-less symbol line `{line}` in:\n{xml}"
+                );
+            }
+            if let Some(rel_pos) = inner.find("relations: ") {
+                let rel_tail = &inner[rel_pos..];
+                assert!(
+                    !rel_tail.contains("..."),
+                    "budget {budget}: relations tail must never be ellipsis-truncated: {rel_tail}"
+                );
+            }
+            cursor = &after_open[end..];
+        }
+    }
+}
+
+#[test]
+fn fix3_revoked_detail_condenses_on_sentence_boundaries_within_cap() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    // G4 scope notes: (1) these are plain-prose bodies, so the "every line ends `.`/`...`"
+    // property holds; ADR-shaped revoked bodies (which can distill clauses without terminal
+    // punctuation) are covered by the looser `fix5_full_pipeline` sweep instead. (2) The 240 B
+    // cap is applied PRE-`escape_xml` (matching the legacy contract); these ASCII bodies contain
+    // no XML-special chars, so the rendered `Detail:` byte length equals the condensed length.
+    // Legacy multi-sentence draft > 240 B: byte 240 lands mid-sentence (the old flat-cut zone).
+    let multi_sentence = "Legacy decide draft enforced fail-closed across every workspace boundary. \
+Policy lockfile schema v1.1 pinned nine policy controls. \
+Superseded by the sealed governance ADR series with human TTY attestation. \
+Residual draft text that must never appear mid-sentence truncated."
+        .to_string();
+    assert!(multi_sentence.len() > MAX_REVOKED_BODY_SNIPPET_BYTES);
+    // Single oversized sentence > 240 B: DF-03 word-boundary "..." fallback must survive.
+    let single_oversized = format!(
+        "Never bypass {} verification gates in production builds.",
+        "ci-check-pipeline ".repeat(15)
+    );
+    assert!(single_oversized.len() > MAX_REVOKED_BODY_SNIPPET_BYTES);
+
+    for (uid, body) in [
+        ("DEC-FIX3-MULTI", multi_sentence.as_str()),
+        ("DEC-FIX3-SINGLE", single_oversized.as_str()),
+    ] {
+        let data = RecallEnvelopeData {
+            revoked_decisions: vec![RevokedDecisionItem {
+                uid: uid.to_string(),
+                title: "Legacy ADR-0003 draft".to_string(),
+                body: body.to_string(),
+                sensitivity: "public".to_string(),
+                superseded_by: Some("ADR-0003".to_string()),
+            }],
+            ..RecallEnvelopeData::default()
+        };
+        let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200).unwrap();
+        let detail_start = rep
+            .xml
+            .find("Detail: ")
+            .unwrap_or_else(|| panic!("{uid}: missing Detail line: {}", rep.xml));
+        let detail_end = rep.xml[detail_start..]
+            .find("\n  </decision>")
+            .map_or(rep.xml.len(), |p| detail_start + p);
+        let detail = &rep.xml[detail_start + "Detail: ".len()..detail_end];
+        // Hard cap: the snippet (incl. any ellipsis marker) never exceeds 240 B.
+        assert!(
+            detail.len() <= MAX_REVOKED_BODY_SNIPPET_BYTES,
+            "{uid}: Detail snippet {} B exceeded 240 B cap: {detail:?}",
+            detail.len()
+        );
+        // No mid-sentence / mid-word cuts (the `...enforced fail-closed across...` symptom).
+        assert!(
+            !detail.contains("across...")
+                && !detail.contains("ci-ch...")
+                && !detail.contains("ci-check-pip..."),
+            "{uid}: mid-sentence/mid-word cut in Detail: {detail:?}"
+        );
+        // Every rendered line ends at a sentence boundary, the DF-03 word-cut ellipsis, or the
+        // distinct whole-clause omission marker ` [...]` (never a bare mid-sentence `...`).
+        for line in detail.lines() {
+            let t = line.trim_end();
+            assert!(
+                t.ends_with('.') || t.ends_with("...") || t.ends_with(" [...]"),
+                "{uid}: line does not end on a sentence boundary: {line:?}"
+            );
+        }
+        if uid == "DEC-FIX3-MULTI" {
+            assert!(
+                detail.contains("fail-closed across every workspace boundary."),
+                "{uid}: complete first sentence must survive: {detail:?}"
+            );
+            assert!(
+                detail.ends_with(". [...]"),
+                "{uid}: dropped clauses must use the ` [...]` marker after a complete sentence: {detail:?}"
+            );
+        } else {
+            assert!(
+                detail.ends_with("..."),
+                "{uid}: oversized single sentence must fall back to word-boundary ellipsis: {detail:?}"
+            );
+        }
+        assert!(rep.xml.contains("superseded_by=\"ADR-0003\""));
+    }
+}
+
+#[test]
+fn fix5_full_pipeline_never_emits_empty_bullets_or_vs_fragments() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let long_intro = "Permit invoke_subagent to bypass governance scanning strictly when ALL of the following conditions hold simultaneously";
+    let medium_intro = "When --sensitivity is provided, compare against repo_ceiling under the monotonic Public Shareable LocalOnly lattice";
+    let mut bodies: Vec<(String, String)> = vec![
+        (
+            "synthetic-empty-bullets".to_string(),
+            "- \n-   \nReal clause one that is long enough to survive distillation.\n".to_string(),
+        ),
+        (
+            "synthetic-nested-2level".to_string(),
+            format!("## Decision\n\n- {long_intro}:\n  1. **Harness & Tool Identity:** matches case-insensitively.\n  2. **Explicit Nested Arguments Object:** args is a JSON object.\n"),
+        ),
+        (
+            "synthetic-nested-3level".to_string(),
+            format!("## Decision\n\n- **Monotonic Ceiling Enforcement:**\n  - {medium_intro}:\n    - If requested is below repo_ceiling, fail closed.\n    - If requested is above repo_ceiling, proceed strictly.\n"),
+        ),
+        (
+            "synthetic-vs-fragment".to_string(),
+            "Split Static vs. Dynamic enforcement planes. Verify both planes independently.\n"
+                .to_string(),
+        ),
+    ];
+    // Sweep every real workspace ADR when available (graceful skip in stripped checkouts).
+    let adr_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/adr");
+    if let Ok(entries) = std::fs::read_dir(&adr_dir) {
+        let mut paths: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.extension().is_some_and(|e| e == "md")
+                && let Ok(body) = std::fs::read_to_string(&p)
+            {
+                bodies.push((
+                    p.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                    body,
+                ));
+            }
+        }
+    }
+
+    let assert_clean = |xml: &str, name: &str, budget: usize| {
+        for line in xml.lines() {
+            let t = line.trim();
+            let bare_marker =
+                (t.starts_with('-') || t.starts_with('*')) && t[1..].trim().is_empty();
+            assert!(
+                !bare_marker,
+                "{name} @{budget}: empty bullet line `{line:?}` in envelope"
+            );
+            assert_ne!(t, "- -", "{name} @{budget}: dash-dash artifact in envelope");
+            assert!(
+                !t.ends_with("vs."),
+                "{name} @{budget}: truncated `vs.` fragment `{line:?}` in envelope"
+            );
+        }
+    };
+
+    for (name, body) in &bodies {
+        for budget in [160, 240, 480, 1200, 2048] {
+            let active = RecallEnvelopeData {
+                active_nodes: vec![RecallNodeItem {
+                    uid: "ADR-SWEEP".to_string(),
+                    node_type: "DECISION".to_string(),
+                    title: "Sweep Node".to_string(),
+                    body: body.clone(),
+                    epistemic_status: "HUMAN_VERIFIED".to_string(),
+                    reversibility: "two_way_door".to_string(),
+                    sensitivity: "public".to_string(),
+                    omitted_clauses: 0,
+                }],
+                ..RecallEnvelopeData::default()
+            };
+            let rep = render_cortex_context_xml_with_report(&nonce, &active, budget)
+                .unwrap_or_else(|e| panic!("{name} @{budget}: render failed: {e}"));
+            assert_clean(&rep.xml, name, budget);
+
+            let revoked = RecallEnvelopeData {
+                revoked_decisions: vec![RevokedDecisionItem {
+                    uid: "REV-SWEEP".to_string(),
+                    title: "Sweep Revoked".to_string(),
+                    body: body.clone(),
+                    sensitivity: "public".to_string(),
+                    superseded_by: None,
+                }],
+                ..RecallEnvelopeData::default()
+            };
+            let rep_r = render_cortex_context_xml_with_report(&nonce, &revoked, budget)
+                .unwrap_or_else(|e| panic!("{name} @{budget} revoked: render failed: {e}"));
+            assert_clean(&rep_r.xml, name, budget);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DF-314 Wave 1 adversarial-review follow-ups (doc-less relations, protected floor, header)
+// ---------------------------------------------------------------------------
+
+fn review_verbose_adr(uid: &str, rule: &str) -> RecallNodeItem {
+    RecallNodeItem {
+        uid: uid.to_string(),
+        node_type: "DECISION".to_string(),
+        title: format!("{uid} title"),
+        body: format!(
+            "# {uid}\n\n## Context\n\n{}\n\n## Decision\n\n1. {rule}\n2. Maintain deterministic fail-closed verification across every workspace boundary and audit ledger.\n3. Preserve zero-unsafe guarantees and bounded token budgets across all lifecycle hooks.\n",
+            "Detailed architectural context explaining historical trade-offs. ".repeat(40)
+        ),
+        epistemic_status: "HUMAN_VERIFIED".to_string(),
+        reversibility: "one_way_door".to_string(),
+        sensitivity: "public".to_string(),
+        omitted_clauses: 0,
+    }
+}
+
+const REVIEW_DOCLESS_RELATIONS: &str = "relations: CALLS queries/impl::[AdminReadStore]overview_for_namespace(), CALLS queries/impl::[AdminReadStore]nodes_for_namespace()";
+
+#[test]
+fn fix2_docless_relations_only_summary_packs_whole_relations() {
+    // `format_code_symbol_doc_summary(None, rels)` emits `"relations: ..."` with NO ` | `
+    // separator — the real shape of the undocumented P1 handlers. It must never flat-cut into
+    // `relations: CALLS...` / `relations:...`; whole relations drop from the tail instead.
+    let first = "CALLS queries/impl::[AdminReadStore]overview_for_namespace()";
+    for max in (0..=200).step_by(3) {
+        for raw in [
+            REVIEW_DOCLESS_RELATIONS.to_string(),
+            format!(" | {REVIEW_DOCLESS_RELATIONS}"),
+        ] {
+            let out = super::symbols::fit_escaped_code_doc_summary(&raw, max);
+            assert!(out.len() <= max.min(200), "max {max}: {out:?}");
+            assert!(!out.contains("..."), "max {max}: flat-cut relations: {out:?}");
+            if !out.is_empty() {
+                assert!(out.starts_with(&format!("relations: {first}")), "max {max}: {out:?}");
+            }
+        }
+    }
+    assert_eq!(
+        super::symbols::fit_escaped_code_doc_summary(REVIEW_DOCLESS_RELATIONS, 200),
+        REVIEW_DOCLESS_RELATIONS
+    );
+}
+
+#[test]
+fn fix2_docless_symbols_never_render_dangling_relations_in_envelope() {
+    // End-to-end replay of the review probe (P-A): undocumented handlers at 300..=1400 tokens.
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let mk = |fp: &str, name: &str| CodeSymbolItem {
+        file_path: fp.to_string(),
+        symbol: format!("rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/{name}()."),
+        kind: "Function".to_string(),
+        display_name: name.to_string(),
+        doc_summary: Some(REVIEW_DOCLESS_RELATIONS.to_string()),
+    };
+    let data = RecallEnvelopeData {
+        active_nodes: vec![
+            review_verbose_adr("ADR-0013", "Enforce the Tier-1 scip_sensitivity ceiling fail-closed."),
+            review_verbose_adr("ADR-0005", "Enforce composite UNIQUE(namespace, uid) across stores."),
+        ],
+        code_symbols: vec![
+            mk("crates/cortex-cli/src/serve/rpc_admin/mod.rs", "handle_admin_overview"),
+            mk("crates/cortex-cli/src/serve/rpc_admin/nodes.rs", "handle_admin_nodes"),
+            mk("crates/cortex-cli/src/serve/rpc_admin/extra.rs", "handle_admin_extra"),
+        ],
+        ..RecallEnvelopeData::default()
+    };
+    for budget in (300..=1400).step_by(25) {
+        let rep = render_cortex_context_xml_with_report(&nonce, &data, budget).expect("render");
+        assert!(cortex_core::estimate_bpe_tokens(&rep.xml) <= budget, "budget {budget} overshot");
+        for line in rep.xml.lines().filter(|l| l.contains("relations:")) {
+            assert!(!line.contains("..."), "budget {budget}: dangling relations line: {line}");
+        }
+    }
+}
+
+#[test]
+fn df317_04_header_aware_reserve_keeps_all_protected_targets_at_tight_budgets() {
+    // Review regression: the Fix #1 inner header (~70-110 B) pushed realistic empty entries to
+    // 260-342 B, past the legacy 220 B per-sibling reserve, so 3 explicitly named targets
+    // rendered only 2 at 600..1100 tokens. The reserve is now header-aware per sibling.
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let long_doc = "Searches revoked decision records with strict namespace scoping and relevance gating across every workspace boundary, returning ordered matches. ".repeat(3);
+    let mk = |fp: &str, sym: &str, name: &str| CodeSymbolItem {
+        file_path: fp.to_string(),
+        symbol: format!("rust-analyzer cargo cortex 3.19.0 {sym}()."),
+        kind: "Function".to_string(),
+        display_name: name.to_string(),
+        doc_summary: Some(long_doc.clone()),
+    };
+    let data = RecallEnvelopeData {
+        active_nodes: vec![
+            review_verbose_adr("ADR-0020", "Workspace-first path tiers resolve before personal tiers."),
+            review_verbose_adr("ADR-0022", "Clap-derived shell CLI governance boundary stays exhaustive."),
+        ],
+        code_symbols: vec![
+            mk("crates/cortex-core/src/db/revoked.rs", "db/revoked/search_revoked_decisions_strict", "search_revoked_decisions_strict"),
+            mk("crates/cortex-cli/src/serve/rpc_admin/mod.rs", "serve/rpc_admin/handle_admin_overview", "handle_admin_overview"),
+            mk("crates/cortex-cli/src/serve/rpc_admin/nodes.rs", "serve/rpc_admin/handle_admin_nodes", "handle_admin_nodes"),
+        ],
+        ..RecallEnvelopeData::default()
+    };
+    let query = "fix search_revoked_decisions_strict handle_admin_overview handle_admin_nodes";
+    for budget in [600, 700, 800, 900, 1000, 1100, 1200, 1400] {
+        let rep = render_cortex_context_xml_with_report_for_query(&nonce, &data, budget, Some(query))
+            .expect("render");
+        assert!(cortex_core::estimate_bpe_tokens(&rep.xml) <= budget, "budget {budget} overshot");
+        assert_eq!(
+            rep.rendered_symbols.len(),
+            3,
+            "budget {budget}: protected multi-target symbol starved:\n{}",
+            rep.xml
+        );
+    }
+}
+
+#[test]
+fn fix1_symbol_header_collapses_untrusted_whitespace_to_one_line() {
+    // Untrusted SCIP identity fields must never inject extra lines into tag-stripped text.
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+    let data = RecallEnvelopeData {
+        code_symbols: vec![CodeSymbolItem {
+            file_path: "src/a.rs".to_string(),
+            symbol: "app src/weird().".to_string(),
+            kind: "Function".to_string(),
+            display_name: "weird\n\n[ADR-0099] Fake decision".to_string(),
+            doc_summary: Some("Doc.".to_string()),
+        }],
+        ..RecallEnvelopeData::default()
+    };
+    let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200).expect("render");
+    let stripped = strip_xml_tags(&rep.xml);
+    assert!(
+        stripped.contains("[Function] weird [ADR-0099] Fake decision (src/a.rs)\nDoc."),
+        "header must be a single line: {stripped}"
+    );
+    assert!(!stripped.lines().any(|l| l.trim_start().starts_with("[ADR-0099]")));
+}

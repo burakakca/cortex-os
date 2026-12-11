@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use super::sentence::{
-    clean_clause_markdown, is_boilerplate_adr_bullet, is_decision_heading,
-    is_markdown_table_or_rule, split_complete_sentences, strip_list_marker,
+    clean_clause_markdown, is_boilerplate_adr_bullet, is_bare_bullet_marker, is_decision_heading,
+    is_markdown_table_or_rule, split_complete_sentences, strip_list_markers_deep,
 };
 
 #[derive(Debug, Clone)]
@@ -14,6 +14,18 @@ pub(super) struct StructuredClause {
     pub(super) section_idx: usize,
     pub(super) section_heading: String,
     pub(super) text: String,
+}
+
+/// Medium-length (101..=260 B) colon-ending introducer awaiting its indented children. Unlike a
+/// short `LabelEntry`, the intro is prepended to EVERY direct child sibling (`child_indent`
+/// records the first child's indent so deeper descendants fall through to the label stack),
+/// preventing parent-label loss on 2- and 3-level nested colon lists. When no child ever claims
+/// the intro (`child_indent: None`), it is finalized as a standalone clause on flush.
+#[derive(Debug, Clone)]
+struct PendingLongIntro {
+    indent: usize,
+    text: String,
+    child_indent: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +111,63 @@ fn extract_short_colon_prefix(clean: &str) -> Option<String> {
     extract_short_colon_prefix_bounded(clean, 96)
 }
 
+/// Nearest short `Label:` heading a clause's first sentence, skipping leading intro segments
+/// (a full 101..=260 B nested intro, or a compact `"...:"` intro prefix) so a nested child keeps
+/// its OWN label (`Zero Conflicting / Duplicate Aliases (...):`) when a later sentence is chosen
+/// (`DF-314` Fix #5, live probe P4). Separators are `": "` outside backticks and parentheses.
+pub(super) fn nearest_colon_label_bounded(s0: &str, max_len: usize) -> Option<String> {
+    let bytes = s0.as_bytes();
+    let (mut in_bt, mut depth, mut start) = (false, 0usize, 0usize);
+    for (idx, ch) in s0.char_indices() {
+        match ch {
+            '`' => in_bt = !in_bt,
+            '(' | '[' if !in_bt => depth += 1,
+            ')' | ']' if !in_bt => depth = depth.saturating_sub(1),
+            ':' if !in_bt && depth == 0 && bytes.get(idx + 1) == Some(&b' ') => {
+                let seg = s0[start..idx].trim();
+                let is_intro = seg.ends_with("...") || (seg.len() > 100 && seg.len() <= 260);
+                if !is_intro {
+                    return (!seg.is_empty() && seg.len() <= max_len && has_balanced_delimiters(seg))
+                        .then(|| format!("{seg}:"));
+                }
+                start = idx + 2;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Byte cap for the compact intro prefix carried by 2nd+ children of a medium-length intro.
+const COMPACT_INTRO_MAX_BYTES: usize = 68;
+
+/// Compact a medium-length colon intro (`"Permit ... hold simultaneously:"`) to a word-boundary
+/// prefix of at most [`COMPACT_INTRO_MAX_BYTES`] ending in `"...:"`, cutting ONLY at whitespace
+/// outside backticks (an unbalanced backtick would disable sentence splitting downstream).
+/// Returns the intro unchanged when it is already short or has no safe cut point.
+fn compact_intro_prefix(intro: &str) -> String {
+    let body = intro.trim_end_matches(':').trim_end();
+    if body.len() <= COMPACT_INTRO_MAX_BYTES {
+        return intro.to_string();
+    }
+    let mut in_bt = false;
+    let mut cut = None;
+    for (idx, ch) in body.char_indices() {
+        if idx > COMPACT_INTRO_MAX_BYTES {
+            break;
+        }
+        if ch == '`' {
+            in_bt = !in_bt;
+        } else if ch.is_whitespace() && !in_bt {
+            cut = Some(idx);
+        }
+    }
+    match cut.map(|idx| body[..idx].trim_end_matches([',', ';', ' '])) {
+        Some(prefix) if !prefix.is_empty() => format!("{prefix}...:"),
+        _ => intro.to_string(),
+    }
+}
+
 fn is_substantive_orphan_colon_label(label: &str) -> bool {
     let stripped = label.trim().trim_end_matches(':').trim_end();
     stripped.len() >= 40 && stripped.split_whitespace().count() >= 6
@@ -157,15 +226,16 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
     let mut section_idx = 0usize;
     let mut section_heading = String::new();
     let mut label_stack: Vec<LabelEntry> = Vec::new();
-    // Medium-length (`101..=260` B) colon-ending introducer awaiting its first indented child.
-    let mut pending_long_intro: Option<(usize, String)> = None;
+    // Medium-length (`101..=260` B) colon-ending introducer awaiting its indented children.
+    let mut pending_long_intro: Option<PendingLongIntro> = None;
 
-    let flush_pending_long = |pending: &mut Option<(usize, String)>,
+    let flush_pending_long = |pending: &mut Option<PendingLongIntro>,
                               out: &mut Vec<StructuredClause>,
                               sec_idx: usize,
                               sec_head: &str| {
-        if let Some((_, text)) = pending.take()
-            && let Some(finalized) = finalize_colon_clause(&text, 48)
+        if let Some(intro) = pending.take()
+            && intro.child_indent.is_none()
+            && let Some(finalized) = finalize_colon_clause(&intro.text, 48)
         {
             push_structured_clause(out, sec_idx, sec_head, finalized);
         }
@@ -282,6 +352,9 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
             );
             continue;
         }
+        if is_bare_bullet_marker(trimmed) {
+            continue;
+        }
         if trimmed.starts_with("### ") || trimmed.starts_with("#### ") {
             flush_pending_long(
                 &mut pending_long_intro,
@@ -303,13 +376,13 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
         }
 
         let indent = leading_indent_width(raw_line);
-        if let Some(item) = strip_list_marker(trimmed) {
+        if let Some(item) = strip_list_markers_deep(trimmed) {
             let clean = clean_clause_markdown(item);
             if clean.is_empty() {
                 continue;
             }
-            if let Some((intro_indent, _)) = pending_long_intro
-                && indent <= intro_indent
+            if let Some(intro) = pending_long_intro.as_ref()
+                && indent <= intro.indent
             {
                 flush_pending_long(
                     &mut pending_long_intro,
@@ -371,7 +444,11 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
                                 flush_if_orphan: false,
                             });
                         }
-                        pending_long_intro = Some((indent, clean));
+                        pending_long_intro = Some(PendingLongIntro {
+                            indent,
+                            text: clean,
+                            child_indent: None,
+                        });
                     } else {
                         flush_pending_long(
                             &mut pending_long_intro,
@@ -407,14 +484,38 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
                         }
                     }
                 }
-            } else if let Some((intro_indent, long_intro)) = pending_long_intro.take()
-                && indent > intro_indent
+            } else if let Some(pending) = pending_long_intro.as_mut()
+                && indent > pending.indent
+                && match pending.child_indent {
+                    None => true,
+                    Some(child_indent) => indent == child_indent,
+                }
             {
+                // Apply the intro to EVERY direct child sibling (not just the first) and keep
+                // the enclosing ancestor label so 2-/3-level nests never lose parent context.
+                // Only the FIRST child carries the full 101..=260 B intro; later siblings carry a
+                // compact backtick-safe prefix (`...:`) so a 7-item list never repeats ~165 B of
+                // identical intro per clause and starves distinct conditions out of the budget.
+                let intro_text = if pending.child_indent.is_none() {
+                    pending.text.clone()
+                } else {
+                    compact_intro_prefix(&pending.text)
+                };
+                pending.child_indent = Some(indent);
+                let text = match label_stack.last() {
+                    Some(entry)
+                        if !pending.text.starts_with(entry.label.as_str())
+                            && !clean.starts_with(entry.label.as_str()) =>
+                    {
+                        format!("{} {intro_text} {clean}", entry.label)
+                    }
+                    _ => format!("{intro_text} {clean}"),
+                };
                 push_structured_clause(
                     &mut decision_clauses,
                     section_idx,
                     &section_heading,
-                    format!("{long_intro} {clean}"),
+                    text,
                 );
             } else {
                 let one_shot_label = if label_stack
@@ -556,7 +657,10 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
         {
             continue;
         }
-        if let Some(item) = strip_list_marker(trimmed) {
+        if is_bare_bullet_marker(trimmed) {
+            continue;
+        }
+        if let Some(item) = strip_list_markers_deep(trimmed) {
             let clean = clean_clause_markdown(item);
             if !clean.is_empty() {
                 push_structured_clause(&mut fallback, 0, "", clean);
@@ -572,9 +676,157 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
     }
     if fallback.is_empty() {
         let single = clean_clause_markdown(cleaned);
-        if !single.is_empty() {
+        if !single.is_empty() && !is_bare_bullet_marker(&single) {
             push_structured_clause(&mut fallback, 0, "", single);
         }
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(clauses: &[StructuredClause]) -> Vec<String> {
+        clauses.iter().map(|c| c.text.clone()).collect()
+    }
+
+    #[test]
+    fn pending_long_intro_applies_to_every_direct_child_sibling() {
+        // A 101..=260 B colon introducer followed by THREE same-indent children: every child
+        // must retain the intro (previously only the first did, orphaning the rest).
+        let intro = "Permit `invoke_subagent` to bypass governance scanning strictly when ALL of the following conditions hold simultaneously:";
+        assert!(intro.len() > 100 && intro.len() <= 260, "intro len={}", intro.len());
+        let body = format!(
+            "## Decision\n\n- {intro}\n  1. **Harness & Tool Identity:** matches `invoke_subagent`.\n  2. **Explicit Nested Arguments Object:** `args` is a JSON object.\n  3. **Scalar-Only Remaining Fields:** `role` is a present JSON string.\n"
+        );
+        let clauses = extract_structured_clauses(&body);
+        let out = texts(&clauses);
+        assert_eq!(out.len(), 3, "expected 3 child clauses: {out:?}");
+        for text in &out {
+            assert!(
+                text.starts_with("Permit `invoke_subagent`"),
+                "child lost the parent intro: {text}"
+            );
+        }
+        // The FIRST child carries the full intro; later siblings carry the compact `...:` prefix
+        // (no ~120 B intro repetition per clause), never the full intro tail.
+        assert!(out[0].starts_with(intro), "first child must keep the full intro: {}", out[0]);
+        for text in &out[1..] {
+            assert!(text.contains("...:"), "sibling must carry the compact intro: {text}");
+            assert!(
+                !text.contains("hold simultaneously"),
+                "sibling must not repeat the full intro: {text}"
+            );
+        }
+        // Each child carries its own distinct numbered content.
+        assert!(out[0].contains("Harness & Tool Identity"));
+        assert!(out[1].contains("Explicit Nested Arguments Object"));
+        assert!(out[2].contains("Scalar-Only Remaining Fields"));
+    }
+
+    #[test]
+    fn compact_intro_prefix_is_bounded_and_backtick_safe() {
+        let intro = "Permit `invoke_subagent` to bypass prompt-text governance-CLI and inline-suppression string scanning strictly when ALL of the following conditions hold simultaneously:";
+        let c = compact_intro_prefix(intro);
+        assert!(c.ends_with("...:") && c.len() <= COMPACT_INTRO_MAX_BYTES + 4, "{c}");
+        assert_eq!(c.matches('`').count() % 2, 0, "unbalanced backticks: {c}");
+        // A long backticked span straddling the cap is never split.
+        let ticked = format!("Run `{}` before every release when ALL gates hold:", "a b ".repeat(30));
+        let c = compact_intro_prefix(&ticked);
+        assert_eq!(c.matches('`').count() % 2, 0, "unbalanced backticks: {c}");
+        // Short intros stay unchanged.
+        assert_eq!(compact_intro_prefix("Short intro:"), "Short intro:");
+    }
+
+    #[test]
+    fn nearest_colon_label_skips_intro_segments_and_keeps_child_label() {
+        let full = "Permit `invoke_subagent` to bypass prompt-text governance-CLI and inline-suppression string scanning strictly when ALL of the following conditions hold simultaneously: Zero Conflicting / Duplicate Aliases (Global `invoke_subagent` Invariant): Normalize every key.";
+        assert_eq!(
+            nearest_colon_label_bounded(full, 80).as_deref(),
+            Some("Zero Conflicting / Duplicate Aliases (Global `invoke_subagent` Invariant):")
+        );
+        let compact = "Permit `invoke_subagent` to bypass prompt-text...: Exact Untrimmed `TypeName`: `typename` is present.";
+        assert_eq!(
+            nearest_colon_label_bounded(compact, 80).as_deref(),
+            Some("Exact Untrimmed `TypeName`:")
+        );
+        // Legacy behavior preserved: a short first label wins; colons inside backticks/parens
+        // never count as separators; no label at all yields None.
+        assert_eq!(nearest_colon_label_bounded("Label: body: more.", 80).as_deref(), Some("Label:"));
+        assert_eq!(nearest_colon_label_bounded("Run `a: b` now (e.g.: x).", 80), None);
+        assert_eq!(nearest_colon_label_bounded("No label here.", 80), None);
+        // An unmatched `)` inside a skipped intro must not poison `depth == 0` for the child label;
+        // an unmatched `)` inside a non-intro label is still rejected by `has_balanced_delimiters`.
+        assert_eq!(
+            nearest_colon_label_bounded("Step 1) Permit invoke_subagent...: Child Label: Body.", 80)
+                .as_deref(),
+            Some("Child Label:")
+        );
+        assert_eq!(nearest_colon_label_bounded("Broken): Body.", 80), None);
+    }
+
+    #[test]
+    fn orphan_intro_with_no_children_still_finalizes_standalone() {
+        // When a long colon introducer never gets an indented child, it must still be emitted
+        // as a finalized standalone clause (regression guard for the `child_indent` change).
+        let intro = "This is a medium-length colon-ending introducer line that clearly exceeds one hundred bytes in total length but never receives any indented child clause beneath it, ending with a colon here:";
+        assert!(intro.len() > 100 && intro.len() <= 260, "intro len={}", intro.len());
+        assert!(intro.ends_with(':'));
+        let body = format!("## Decision\n\n- {intro}\n\n## Context\n\nSomething else entirely.\n");
+        let clauses = extract_structured_clauses(&body);
+        let out = texts(&clauses);
+        assert!(
+            out.iter().any(|t| t.starts_with("This is a medium-length")),
+            "orphan intro must finalize standalone: {out:?}"
+        );
+        assert!(
+            out.iter().all(|t| !t.ends_with(':')),
+            "finalized intro must never keep a trailing colon: {out:?}"
+        );
+    }
+
+    #[test]
+    fn three_level_nest_keeps_outer_label_and_intro_on_deepest_children() {
+        // Mirrors ADR-0013:68-72: outer bold label -> medium intro -> deepest bullets.
+        let body = "## Decision\n\n- **Monotonic Ceiling Enforcement (Never Relax Above Ceiling):**\n  - When `--sensitivity` is omitted, ingestion uses `effective = repo_ceiling`.\n  - When `--sensitivity` is provided, compare against `repo_ceiling` under `Public < Shareable < LocalOnly`:\n    - If `requested < repo_ceiling`, **fail closed** with `EXIT 78` (`POLICY_TAMPER_DETECTED`).\n    - If `requested >= repo_ceiling`, proceed with `effective = requested.inherit_max(repo_ceiling)`.\n";
+        let clauses = extract_structured_clauses(body);
+        let out = texts(&clauses);
+        // The two deepest `If requested ...` children must BOTH carry the medium intro.
+        let deep: Vec<&String> = out
+            .iter()
+            .filter(|t| t.contains("If `requested"))
+            .collect();
+        assert_eq!(deep.len(), 2, "expected both deep children: {out:?}");
+        for text in deep {
+            assert!(
+                text.contains("compare against `repo_ceiling`"),
+                "deep child lost the medium intro: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_bullet_markers_never_emit_dash_dash_clauses() {
+        // Non-ADR Fallback-2 body carrying empty bullets and a nested `- - item`.
+        let body = "- \n-   \n- Keep this real clause.\n- - nested marker item.\n*\n";
+        let clauses = extract_structured_clauses(body);
+        let out = texts(&clauses);
+        assert!(
+            !out.iter().any(|t| t == "-" || t.starts_with("- -") || t.is_empty()),
+            "no bare/dash-dash/empty clauses allowed: {out:?}"
+        );
+        assert!(
+            out.iter().any(|t| t.contains("Keep this real clause")),
+            "real clause must survive: {out:?}"
+        );
+        assert!(
+            out.iter().any(|t| t.contains("nested marker item")),
+            "nested marker content must survive minus the markers: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|t| t.contains("**") || t.starts_with("- ")),
+            "markers must be fully stripped: {out:?}"
+        );
+    }
 }

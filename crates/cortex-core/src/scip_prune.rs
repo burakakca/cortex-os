@@ -222,7 +222,35 @@ pub fn format_compact_scip_relations(
     if labels.is_empty() {
         return String::new();
     }
-    truncate_doc_summary_utf8(&format!("relations: {}", labels.join(", ")), max_bytes)
+    // Pack relations whole-entry-at-a-time: keep whole labels while the joined string fits
+    // `max_bytes`; the first label that does not fit as a whole terminates packing (and an
+    // empty result when not even the first fits). Never slice mid-identifier (`DF-314` Fix #2:
+    // no `overview_for_namespac...` / dangling `CALLS...` from a flat byte cut). Deliberate
+    // trade-off: packing BREAKS at the first non-fitting label rather than skipping it to try a
+    // shorter later label — this preserves the workspace-first ranking order (a high-priority
+    // relation is never reordered behind a low-priority one just to squeeze in an extra label).
+    let mut joined = String::from("relations: ");
+    let mut packed = 0usize;
+    for label in &labels {
+        let extra = if packed == 0 {
+            label.len()
+        } else {
+            label.len() + 2
+        };
+        if joined.len() + extra > max_bytes {
+            break;
+        }
+        if packed > 0 {
+            joined.push_str(", ");
+        }
+        joined.push_str(label);
+        packed += 1;
+    }
+    if packed == 0 {
+        String::new()
+    } else {
+        joined
+    }
 }
 
 /// Format a SCIP symbol hit as a compact, workspace-first Socratic `code_anchors` entry without
@@ -886,6 +914,33 @@ mod tests {
         assert!(anchor.starts_with("RcuIndex (Struct) @ crates/cortex-core/src/rcu.rs -> ["));
         assert!(!anchor.contains("rust-lang/rust/library/alloc"));
         assert!(anchor.contains("db/SqlitePool::acquire()"));
+    }
+
+    #[test]
+    fn whole_relation_packing_never_slices_mid_identifier() {
+        let long_rels = vec![
+            "CALLS -> crates/x.rs::rust-analyzer cargo app 0.1.0 queries/impl#[AdminReadStore]overview_for_namespace().".to_string(),
+            "REFERENCES -> crates/x.rs::rust-analyzer cargo app 0.1.0 queries/impl#[AdminReadStore]overview_for_namespace_detailed().".to_string(),
+            "CALLS -> crates/y.rs::rust-analyzer cargo app 0.1.0 db/SqlitePool#acquire().".to_string(),
+        ];
+        // At the 110 B with-doc cap only the first whole label fits; the rest drop whole.
+        let compact = format_compact_scip_relations(&long_rels, 3, 110);
+        assert!(compact.starts_with("relations: "));
+        assert!(
+            compact.contains("queries/impl::[AdminReadStore]overview_for_namespace()"),
+            "first whole relation must survive: {compact}"
+        );
+        assert!(
+            !compact.contains("detailed"),
+            "non-fitting trailing relation must drop whole: {compact}"
+        );
+        assert!(
+            !compact.contains("...") && !compact.contains("AdminReadSt..."),
+            "no flat ellipsis / mid-identifier cut: {compact}"
+        );
+        assert!(compact.len() <= 110);
+        // When not even the first relation fits, return empty rather than a mid-identifier slice.
+        assert!(format_compact_scip_relations(&long_rels, 3, 20).is_empty());
     }
 
     #[test]

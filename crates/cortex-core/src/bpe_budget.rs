@@ -16,7 +16,7 @@ pub(crate) use query_rank::{
     collect_present_query_tokens, extract_distill_tokens_with_flags,
     extract_normative_decision_headings_and_body, extract_query_word_token_groups,
 };
-pub use sentence::strip_node_metadata_headers;
+pub use sentence::{strip_bare_bullet_lines, strip_node_metadata_headers};
 
 use clause_extract::{StructuredClause, extract_structured_clauses};
 use query_rank::{build_direct_query_term_weights, rank_clauses_for_query};
@@ -544,8 +544,10 @@ pub fn distill_stage2_body_bytes_detailed(
         return pack_clauses_within_bytes_for_query(&clauses, max_bytes, query);
     }
     if cleaned.len() <= max_bytes {
+        // Non-ADR verbatim pass-through: drop bare `- ` / `* ` bullet lines so empty bullets
+        // stored in a node body can never reach the envelope (Issue 4 hypothesis 2).
         return DistilledBody {
-            text: cleaned,
+            text: strip_bare_bullet_lines(&cleaned),
             truncated: false,
             omitted_clauses: 0,
         };
@@ -620,7 +622,7 @@ pub fn distill_decision_body_bytes_detailed_for_query(
     });
     if !has_adr_sections && cleaned.len() <= max_bytes {
         return DistilledBody {
-            text: cleaned,
+            text: strip_bare_bullet_lines(&cleaned),
             truncated: false,
             omitted_clauses: 0,
         };
@@ -657,7 +659,7 @@ pub fn distill_decision_body_to_token_budget_detailed_for_query(
     });
     if !has_adr_sections && estimate_bpe_tokens(&cleaned) <= token_budget {
         return DistilledBody {
-            text: cleaned,
+            text: strip_bare_bullet_lines(&cleaned),
             truncated: false,
             omitted_clauses: 0,
         };
@@ -1239,5 +1241,21 @@ Never use unsafe in cortex-core. Rules:\n";
 
         // Tight budget enforces `min_slot` floor.
         assert_eq!(compute_waterfill_slot_cap(512, &[500, 500], 320), 320);
+    }
+
+    #[test]
+    fn stage1_and_direct_verbatim_passthrough_strip_bare_bullet_lines() {
+        let body = "Keep this line.\n- \n-   \n*\n```\n-\n```\nAlso keep.";
+        let expected = "Keep this line.\n```\n-\n```\nAlso keep.";
+
+        let by_bytes = distill_decision_body_bytes_detailed_for_query(body, 512, "keep");
+        assert_eq!(by_bytes.text, expected);
+        assert!(!by_bytes.truncated);
+        assert_eq!(by_bytes.omitted_clauses, 0);
+
+        let by_tokens = distill_decision_body_to_token_budget_detailed_for_query(body, 256, "keep");
+        assert_eq!(by_tokens.text, expected);
+        assert!(!by_tokens.truncated);
+        assert_eq!(by_tokens.omitted_clauses, 0);
     }
 }

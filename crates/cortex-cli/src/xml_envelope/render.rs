@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::grants::render_active_grants_section;
+use super::symbols::{SymbolSectionBudget, render_code_symbols_section};
 use super::{
     MAX_REVOKED_BODY_SNIPPET_BYTES, MAX_REVOKED_DECISIONS_ITEMS, RecallEnvelopeData,
     RenderedActiveNodeInfo, RenderedEnvelopeReport, compute_multi_target_slots,
@@ -12,13 +13,68 @@ use super::{
 };
 use std::collections::{HashMap, HashSet};
 
-const PROTECTED_SIBLING_RESERVE_BYTES: usize = 220;
-const MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES: usize = 200;
+/// Clause-omission marker for revoked `Detail:` snippets: visually distinct from the `DF-03`
+/// word-boundary `"..."` so a complete final sentence never reads as a mid-sentence cut.
+const REVOKED_OMISSION_MARKER: &str = " [...]";
+
+/// Condense a revoked body to a complete-sentence snippet within `max_bytes` (`DF-314` Fix #3):
+/// prefer whole sentences via the shared Stage-2 distiller (query-guided, `## Decision`-aware)
+/// over the legacy flat word clip so `Detail:` lines never cut mid-sentence. Keep the `DF-03`
+/// word-boundary `"..."` fallback when a single sentence exceeds the cap, and append the
+/// distinct `" [...]"` omission marker when whole clauses were dropped (always within `max_bytes`).
+fn condense_revoked_detail(cleaned: &str, max_bytes: usize, query: &str) -> String {
+    // Drop bare `- ` / `* ` bullet lines first: whitespace normalization would otherwise
+    // collapse them into `"- -"` tokens in the flat snippet (DF-314 Fix #5 / Issue 4).
+    let cleaned = cortex_core::strip_bare_bullet_lines(cleaned);
+    if cleaned.trim().is_empty() {
+        return String::new();
+    }
+    if cleaned.len() <= max_bytes {
+        return truncate_body_word_boundary_bytes(&cleaned, max_bytes);
+    }
+    // Reserve room so the omission marker always fits inside the cap.
+    let distilled = cortex_core::distill_stage2_body_bytes_detailed(
+        &cleaned,
+        max_bytes.saturating_sub(REVOKED_OMISSION_MARKER.len()),
+        query,
+    );
+    if distilled.text.is_empty() {
+        return truncate_body_word_boundary_bytes(&cleaned, max_bytes);
+    }
+    // Condense to a SINGLE line (consistent with the <= max_bytes fast path): strip bullet
+    // markers and join the surviving sentences with spaces so `Detail:` never becomes a
+    // multi-line block. Length only shrinks here, so the 6-byte marker reserve still holds.
+    // Both `- ` and `* ` bullets are stripped (the distiller emits `- ` exclusively; `* ` is
+    // belt-and-braces so an upstream format change cannot leak a marker into `Detail:`).
+    let mut out = distilled
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            l.strip_prefix("- ")
+                .or_else(|| l.strip_prefix("* "))
+                .unwrap_or(l)
+                .trim()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if distilled.truncated {
+        // Mid-clause word-boundary cut (`DF-03`): the distiller already ends with `"..."`.
+        if !out.ends_with("...") {
+            out = format!("{}...", out.trim_end_matches('.'));
+        }
+    } else if distilled.omitted_clauses > 0 {
+        out.push_str(REVOKED_OMISSION_MARKER);
+    }
+    out
+}
 
 fn render_revoked_section(
     data: &RecallEnvelopeData,
     available_body_bytes: usize,
     max_body_bytes: usize,
+    query: &str,
     inner: &mut String,
     rendered_revoked_uids: &mut Vec<String>,
 ) {
@@ -43,7 +99,7 @@ fn render_revoked_section(
     {
         let cleaned_body = cortex_core::strip_node_metadata_headers(&item.body);
         let body_cow =
-            truncate_body_word_boundary_bytes(&cleaned_body, MAX_REVOKED_BODY_SNIPPET_BYTES);
+            condense_revoked_detail(&cleaned_body, MAX_REVOKED_BODY_SNIPPET_BYTES, query);
         let esc_uid = escape_xml(&item.uid);
         let esc_title = escape_xml(&item.title);
         let esc_body = escape_xml(&body_cow);
@@ -88,7 +144,7 @@ struct ActiveRenderState {
     rendered_active_nodes: HashMap<String, RenderedActiveNodeInfo>,
 }
 
-fn escaped_xml_len(raw: &str) -> usize {
+pub(super) fn escaped_xml_len(raw: &str) -> usize {
     raw.bytes()
         .map(|b| match b {
             b'&' => 5,
@@ -305,105 +361,6 @@ fn render_active_decisions_section(
     state
 }
 
-fn fit_escaped_code_doc_summary(raw_doc: &str, max_esc_bytes: usize) -> String {
-    if max_esc_bytes == 0 || raw_doc.is_empty() {
-        return String::new();
-    }
-    let mut cap = MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES.min(max_esc_bytes);
-    for _ in 0..4 {
-        if cap == 0 {
-            break;
-        }
-        let truncated = cortex_core::truncate_doc_summary_utf8(raw_doc, cap);
-        let escaped = escape_xml(&truncated);
-        if escaped.len() <= max_esc_bytes {
-            return escaped;
-        }
-        let next_cap = (cap.saturating_mul(max_esc_bytes)) / escaped.len().max(1);
-        cap = next_cap.min(cap.saturating_sub(8));
-    }
-    String::new()
-}
-
-fn render_code_symbols_section(
-    data: &RecallEnvelopeData,
-    available_body_bytes: usize,
-    max_body_bytes: usize,
-    multi_target_slots: usize,
-    distinct_symbol_files: usize,
-    inner: &mut String,
-    rendered_symbols: &mut Vec<(String, String)>,
-) {
-    if data.code_symbols.is_empty() {
-        return;
-    }
-    let reminder_reserve = if !data.review_reminders.is_empty() {
-        ((available_body_bytes * 5) / 100).clamp(110, 240)
-    } else {
-        0
-    };
-    let symbols_ceiling = max_body_bytes.saturating_sub(reminder_reserve);
-    let protected_slots = multi_target_slots
-        .max(if distinct_symbol_files >= 2 { 2 } else { 0 })
-        .min(data.code_symbols.len());
-    const CLOSE_SYMBOLS_TAG: &str = "</code_symbols>\n";
-    let mut section = String::from("<code_symbols>\n");
-    let mut added_any = false;
-
-    for (idx, sym) in data.code_symbols.iter().enumerate() {
-        let compact_sym = {
-            let stripped = cortex_core::scip_prune::strip_scip_symbol_prefix(&sym.symbol);
-            if stripped.is_empty() {
-                sym.symbol.as_str()
-            } else {
-                stripped
-            }
-        };
-        let tag_prefix = format!(
-            "  <symbol file_path=\"{}\" symbol=\"{}\" kind=\"{}\" display_name=\"{}\">",
-            escape_xml(&sym.file_path),
-            escape_xml(compact_sym),
-            escape_xml(&sym.kind),
-            escape_xml(&sym.display_name),
-        );
-        let tag_suffix = "</symbol>\n";
-        let used = inner.len() + section.len() + CLOSE_SYMBOLS_TAG.len();
-        let empty_entry_len = tag_prefix.len() + tag_suffix.len();
-        if used + empty_entry_len > symbols_ceiling {
-            break;
-        }
-        let sibling_reserve = if idx < protected_slots {
-            (protected_slots - 1 - idx).saturating_mul(PROTECTED_SIBLING_RESERVE_BYTES)
-        } else {
-            0
-        };
-        let reserved_ceiling = symbols_ceiling.saturating_sub(sibling_reserve);
-        let effective_ceiling = if used + empty_entry_len <= reserved_ceiling {
-            reserved_ceiling
-        } else {
-            used + empty_entry_len
-        };
-        let max_esc_summary = effective_ceiling.saturating_sub(used + empty_entry_len);
-        let esc_summary = sym
-            .doc_summary
-            .as_deref()
-            .map(|raw| fit_escaped_code_doc_summary(raw, max_esc_summary))
-            .unwrap_or_default();
-        let entry = format!("{tag_prefix}{esc_summary}{tag_suffix}");
-        if used + entry.len() <= symbols_ceiling {
-            section.push_str(&entry);
-            rendered_symbols.push((sym.file_path.clone(), sym.symbol.clone()));
-            added_any = true;
-        } else {
-            break;
-        }
-    }
-    if added_any {
-        section.push_str(CLOSE_SYMBOLS_TAG);
-        inner.push_str(&section);
-    }
-}
-
 fn render_review_reminders_section(
     data: &RecallEnvelopeData,
     max_body_bytes: usize,
@@ -472,6 +429,7 @@ pub fn render_cortex_context_xml_with_report_for_query(
         data,
         available_body_bytes,
         max_body_bytes,
+        query,
         &mut inner,
         &mut rendered_revoked_uids,
     );
@@ -506,15 +464,16 @@ pub fn render_cortex_context_xml_with_report_for_query(
     );
 
     // 4. `<code_symbols>` & 5. `<review_reminders>` share the tail reserve + unused active budget.
-    render_code_symbols_section(
-        data,
+    let sym_budget = SymbolSectionBudget {
+        token_budget,
         available_body_bytes,
         max_body_bytes,
         multi_target_slots,
         distinct_symbol_files,
-        &mut inner,
-        &mut rendered_symbols,
-    );
+        open_tag: &open_tag,
+        close_tag: &close_tag,
+    };
+    render_code_symbols_section(data, &sym_budget, &mut inner, &mut rendered_symbols);
     render_review_reminders_section(data, max_body_bytes, &mut inner);
 
     let mut full = String::with_capacity(open_tag.len() + inner.len() + close_tag.len());

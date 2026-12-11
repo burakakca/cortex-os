@@ -195,11 +195,13 @@ fn strip_xml_tags(xml: &str) -> String {
 }
 
 /// Verify that stripping every XML tag leaves clean blank-line separation between rendered
-/// entries and never mashes a title directly into its body (`DF-Q13`).
+/// entries, never mashes a title directly into its body (`DF-Q13`), and keeps every rendered
+/// `<symbol>` self-identifying via its inner `[Kind] name (file_path)` header (`DF-314` Fix #1).
 fn envelope_passes_tag_stripped_readability(
     xml: &str,
     rendered_active_uids: &[String],
     rendered_revoked_uids: &[String],
+    rendered_symbols: &[(String, String)],
 ) -> bool {
     let plain = strip_xml_tags(xml);
     for uid in rendered_active_uids {
@@ -221,6 +223,13 @@ fn envelope_passes_tag_stripped_readability(
     for uid in rendered_revoked_uids {
         let marker = format!("Revoked [{uid}]: ");
         if !plain.contains(&marker) {
+            return false;
+        }
+    }
+    for (file_path, _) in rendered_symbols {
+        // The `[Kind] name (file_path)` header line must survive tag stripping (`(path)\n` tail).
+        let needle = format!("({})\n", crate::xml_envelope::escape_xml(file_path));
+        if !plain.contains(needle.as_str()) {
             return false;
         }
     }
@@ -587,6 +596,7 @@ pub fn run_recall_real_adr_e2e_eval(
                 &rep.xml,
                 &rep.rendered_active_uids,
                 &rep.rendered_revoked_uids,
+                &rep.rendered_symbols,
             ) {
                 readability_ok += 1;
             } else {

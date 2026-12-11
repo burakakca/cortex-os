@@ -117,8 +117,8 @@ pub use bpe_budget::{
     distill_decision_body_to_token_budget_detailed_for_query,
     distill_decision_body_to_token_budget_for_query, distill_stage2_body_bytes,
     distill_stage2_body_bytes_detailed, estimate_bpe_tokens,
-    max_utf8_bytes_for_token_budget, strip_node_metadata_headers, truncate_utf8_to_token_budget,
-    truncate_utf8_word_boundary_bytes,
+    max_utf8_bytes_for_token_budget, strip_bare_bullet_lines, strip_node_metadata_headers,
+    truncate_utf8_to_token_budget, truncate_utf8_word_boundary_bytes,
 };
 pub use ci_ast_diff::{
     DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,

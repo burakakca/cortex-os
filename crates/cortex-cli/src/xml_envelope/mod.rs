@@ -8,6 +8,7 @@
 
 mod grants;
 mod render;
+mod symbols;
 #[cfg(test)]
 mod tests;
 
@@ -94,12 +95,15 @@ pub fn truncate_utf8_at_char_boundary(text: &str, max_bytes: usize) -> &str {
 
 /// Normalize whitespace and truncate `text` to at most `max_bytes` UTF-8 bytes on a clean
 /// UTF-8 word boundary with trailing `"..."` when truncated (`DF-03`), never cutting mid-word.
+/// The result NEVER exceeds `max_bytes`: 3 bytes are reserved for the ellipsis (the legacy path
+/// computed `max_chars` for the full budget and overflowed by up to 3 B, `DF-314` Fix #3).
 pub(super) fn truncate_body_word_boundary_bytes(text: &str, max_bytes: usize) -> String {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.len() <= max_bytes {
         return normalized;
     }
-    let max_chars = cortex_core::util::truncate_utf8_bytes(&normalized, max_bytes)
+    let content_budget = max_bytes.saturating_sub(3);
+    let max_chars = cortex_core::util::truncate_utf8_bytes(&normalized, content_budget)
         .chars()
         .count();
     cortex_core::util::truncate_utf8_word_boundary(&normalized, max_chars)
@@ -334,7 +338,10 @@ pub(crate) fn effective_active_budget_pct(
 /// Compute tail byte reserve for `<active_grants>`, `<code_symbols>`, and `<review_reminders>`:
 /// defaults to `15%`, scales to `22%` (2 explicit multi-file targets) or `25%` (3+) when
 /// `token_budget >= 600`, and hard-clamps so `<active_decisions>` NEVER drops below `65%`
-/// (even when `<revoked_decisions>` consumes its full `20%` quota) (`DF-317-04`).
+/// (even when `<revoked_decisions>` consumes its full `20%` quota) (`DF-317-04`). Since the
+/// `DF-314` Fix #1 inner header, the reserve is also floored at the header-inclusive bytes of the
+/// first symbol (or every protected multi-target slot), still clamped by the `65%` active floor,
+/// so the header can never starve `<code_symbols>` to zero entries on tight budgets.
 pub(super) fn compute_tail_reserve_bytes(
     data: &RecallEnvelopeData,
     token_budget: usize,
@@ -349,16 +356,21 @@ pub(super) fn compute_tail_reserve_bytes(
         return 0;
     }
     let base_reserve_15pct = (available_body_bytes * 15) / 100;
-    if multi_target_slots < 2 || token_budget < MULTI_TARGET_MIN_TOKEN_BUDGET {
-        return base_reserve_15pct;
-    }
-    let desired_pct = if multi_target_slots >= 3 { 25 } else { 22 };
-    let desired_bytes = (available_body_bytes * desired_pct) / 100;
     let active_floor_65pct = (available_body_bytes * 65) / 100;
     let max_tail_preserving_active = available_body_bytes
         .saturating_sub(revoked_used)
         .saturating_sub(active_floor_65pct);
+    let multi = multi_target_slots >= 2 && token_budget >= MULTI_TARGET_MIN_TOKEN_BUDGET;
+    let floor_slots = if multi { multi_target_slots } else { 1 };
+    let symbol_floor = symbols::header_aware_symbol_floor_bytes(&data.code_symbols, floor_slots)
+        .min(max_tail_preserving_active);
+    if !multi {
+        return base_reserve_15pct.max(symbol_floor);
+    }
+    let desired_pct = if multi_target_slots >= 3 { 25 } else { 22 };
+    let desired_bytes = (available_body_bytes * desired_pct) / 100;
     desired_bytes
+        .max(symbol_floor)
         .min(max_tail_preserving_active)
         .max(base_reserve_15pct)
 }
