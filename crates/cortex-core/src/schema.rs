@@ -589,6 +589,8 @@ CREATE TABLE IF NOT EXISTS scip_symbols (
 
 CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_sens
     ON scip_symbols(namespace, sensitivity, file_path);
+CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_kind_lower_dn
+    ON scip_symbols(namespace, kind, lower(display_name));
 
 CREATE TABLE IF NOT EXISTS scip_relationships (
     namespace TEXT NOT NULL DEFAULT '',

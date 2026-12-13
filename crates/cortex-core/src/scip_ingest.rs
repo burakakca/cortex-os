@@ -1026,279 +1026,261 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
         })
         .unwrap_or_else(|| format!("scip-proto-{}", index.protocol_version));
 
-    // Pass 2: Atomic transaction upserting `scip_meta`, `scip_symbols`, `scip_occurrences`, `scip_relationships`.
-    let tx = conn.unchecked_transaction()?;
-
-    tx.execute(
-        "INSERT INTO scip_meta (namespace, scip_version, commit_sha, indexed_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(namespace) DO UPDATE SET
-             scip_version = excluded.scip_version,
-             commit_sha = excluded.commit_sha,
-             indexed_at = excluded.indexed_at",
-        params![namespace, &scip_version, commit_sha, indexed_at],
-    )?;
-
-    // Refresh each unique document path strictly within `namespace` (`ON DELETE CASCADE` clears stale occurrences/edges).
-    let mut cleared_paths = HashSet::with_capacity(validated_doc_paths.len());
-    for rel_path in &validated_doc_paths {
-        if cleared_paths.insert(rel_path.as_str()) {
-            tx.execute(
-                "DELETE FROM scip_symbols WHERE namespace = ?1 AND file_path = ?2",
-                params![namespace, rel_path],
-            )?;
-        }
-    }
-    if prune_absent_files {
-        crate::scip_prune::prune_absent_scip_files_in_tx(&tx, namespace, &cleared_paths)?;
-    }
-
-    let mut symbols_upserted = 0usize;
-    let mut occurrences_upserted = 0usize;
-    let mut relationships_upserted = 0usize;
+    // Pass 2: Stage all validated symbols, stubs, occurrences, and edges into connection-local
+    // `TEMP` tables outside any `main` write lock, then swap atomically in one `BEGIN IMMEDIATE`.
+    let _stage_guard = crate::scip_stage::ScipTempStageGuard::create(conn)?;
+    let mut explicit_syms_count = 0usize;
+    let mut staged_occs_count = 0usize;
 
     {
-        let mut upsert_sym = tx.prepare(
-            "INSERT INTO scip_symbols (
-                 namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(namespace, file_path, symbol) DO UPDATE SET
-                 kind = excluded.kind,
-                 display_name = excluded.display_name,
-                 doc_summary = COALESCE(excluded.doc_summary, scip_symbols.doc_summary),
-                 sensitivity = excluded.sensitivity",
-        )?;
-        let mut ensure_stub_sym = tx.prepare(
-            "INSERT OR IGNORE INTO scip_symbols (
-                 namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity
-             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
-        )?;
-        let mut upsert_occ = tx.prepare(
-            "INSERT INTO scip_occurrences (
-                 namespace, file_path, symbol, start_line, start_col, end_line, end_col, role_flags
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(namespace, file_path, symbol, start_line, start_col) DO UPDATE SET
-                 end_line = excluded.end_line,
-                 end_col = excluded.end_col,
-                 role_flags = excluded.role_flags",
-        )?;
-        let mut upsert_rel = tx.prepare(
-            "INSERT INTO scip_relationships (
-                 namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind) DO NOTHING",
-        )?;
+        let stage_tx = conn.unchecked_transaction()?;
+        {
+            let mut stage_sym = stage_tx.prepare(
+                "INSERT INTO temp._scip_stage_syms (
+                     file_path, symbol, kind, display_name, doc_summary, sensitivity
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut stage_stub = stage_tx.prepare(
+                "INSERT INTO temp._scip_stage_stubs (
+                     file_path, symbol, kind, display_name, sensitivity
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut stage_occ = stage_tx.prepare(
+                "INSERT INTO temp._scip_stage_occs (
+                     file_path, symbol, start_line, start_col, end_line, end_col, role_flags
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut stage_rel = stage_tx.prepare(
+                "INSERT INTO temp._scip_stage_rels (
+                     src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
 
-        let resolve_dst_file = |src_file: &str, dst_sym: &str, explicit_opt: Option<&String>| -> String {
-            if let Some(exp) = explicit_opt {
-                return exp.clone();
-            }
-            if dst_sym.starts_with("local ") {
-                return src_file.to_string();
-            }
-            global_symbol_defs
-                .get(dst_sym)
-                .cloned()
-                .unwrap_or_else(|| SCIP_EXTERNAL_FILE_SENTINEL.to_string())
-        };
-
-        for (doc, rel_path) in index.documents.iter().zip(validated_doc_paths.iter()) {
-            let doc_sensitivity = if crate::scip_prune::is_sensitive_scip_document_path(rel_path) {
-                sensitivity.inherit_max(Sensitivity::LocalOnly)
-            } else {
-                sensitivity
-            };
-            let doc_sens_str = doc_sensitivity.as_str();
-            for sym in &doc.symbols {
-                let display = derive_display_name(&sym.symbol, &sym.display_name);
-                if crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
-                    &sym.symbol,
-                    &display,
-                    &sym.kind,
-                ) {
-                    continue;
-                }
-                let doc_summary = if sym.documentation.is_empty() {
-                    None
-                } else {
-                    Some(truncate_utf8_bytes(&sym.documentation.join("\n"), 2048))
+            let resolve_dst_file =
+                |src_file: &str, dst_sym: &str, explicit_opt: Option<&String>| -> String {
+                    if let Some(exp) = explicit_opt {
+                        return exp.clone();
+                    }
+                    if dst_sym.starts_with("local ") {
+                        return src_file.to_string();
+                    }
+                    global_symbol_defs
+                        .get(dst_sym)
+                        .cloned()
+                        .unwrap_or_else(|| SCIP_EXTERNAL_FILE_SENTINEL.to_string())
                 };
-                upsert_sym.execute(params![
-                    namespace,
-                    rel_path,
-                    &sym.symbol,
-                    &sym.kind,
-                    &display,
-                    doc_summary,
-                    doc_sens_str,
-                ])?;
-                symbols_upserted += 1;
-            }
 
-            // Collect enclosing definitions and explicit implementation pairs so occurrences inside
-            // an enclosing range emit accurately classified edges (`CALLS`, `REFERENCES`, `TYPE_REF`,
-            // `IMPLEMENTS`) rather than labeling every non-definition occurrence `"CALLS"` (`H17`).
-            let mut doc_impl_pairs: HashSet<(&str, &str)> = HashSet::new();
-            for sym in &doc.symbols {
-                for rel in &sym.relationships {
-                    if rel.is_implementation
-                        || rel
-                            .rel_kind
-                            .as_deref()
-                            .is_some_and(|k| k.eq_ignore_ascii_case("IMPLEMENTS"))
-                    {
-                        doc_impl_pairs.insert((sym.symbol.as_str(), rel.dst_symbol.as_str()));
+            for (doc, rel_path) in index.documents.iter().zip(validated_doc_paths.iter()) {
+                let doc_sensitivity = if crate::scip_prune::is_sensitive_scip_document_path(rel_path) {
+                    sensitivity.inherit_max(Sensitivity::LocalOnly)
+                } else {
+                    sensitivity
+                };
+                let doc_sens_str = doc_sensitivity.as_str();
+                for sym in &doc.symbols {
+                    let display = derive_display_name(&sym.symbol, &sym.display_name);
+                    if crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
+                        &sym.symbol,
+                        &display,
+                        &sym.kind,
+                    ) {
+                        continue;
+                    }
+                    let doc_summary = if sym.documentation.is_empty() {
+                        None
+                    } else {
+                        Some(truncate_utf8_bytes(&sym.documentation.join("\n"), 2048))
+                    };
+                    stage_sym.execute(params![
+                        rel_path,
+                        &sym.symbol,
+                        &sym.kind,
+                        &display,
+                        doc_summary,
+                        doc_sens_str,
+                    ])?;
+                    explicit_syms_count += 1;
+                }
+
+                let mut doc_impl_pairs: HashSet<(&str, &str)> = HashSet::new();
+                for sym in &doc.symbols {
+                    for rel in &sym.relationships {
+                        if rel.is_implementation
+                            || rel
+                                .rel_kind
+                                .as_deref()
+                                .is_some_and(|k| k.eq_ignore_ascii_case("IMPLEMENTS"))
+                        {
+                            doc_impl_pairs.insert((sym.symbol.as_str(), rel.dst_symbol.as_str()));
+                        }
                     }
                 }
-            }
-            for er in &doc.relationships {
-                if er.rel_kind.eq_ignore_ascii_case("IMPLEMENTS") {
-                    doc_impl_pairs.insert((er.src_symbol.as_str(), er.dst_symbol.as_str()));
+                for er in &doc.relationships {
+                    if er.rel_kind.eq_ignore_ascii_case("IMPLEMENTS") {
+                        doc_impl_pairs.insert((er.src_symbol.as_str(), er.dst_symbol.as_str()));
+                    }
                 }
-            }
 
-            let enclosing_defs: Vec<(&str, &[i32])> = doc
-                .occurrences
-                .iter()
-                .filter(|o| {
-                    !o.symbol.is_empty()
-                        && !crate::scip_prune::is_synthetic_rust_slice_impl_symbol(&o.symbol, "", "")
-                        && (o.symbol_roles & SCIP_ROLE_DEFINITION) != 0
-                        && o.enclosing_range.len() >= 3
-                })
-                .map(|o| (o.symbol.as_str(), o.enclosing_range.as_slice()))
-                .collect();
+                let enclosing_defs: Vec<(&str, &[i32])> = doc
+                    .occurrences
+                    .iter()
+                    .filter(|o| {
+                        !o.symbol.is_empty()
+                            && !crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
+                                &o.symbol, "", "",
+                            )
+                            && (o.symbol_roles & SCIP_ROLE_DEFINITION) != 0
+                            && o.enclosing_range.len() >= 3
+                    })
+                    .map(|o| (o.symbol.as_str(), o.enclosing_range.as_slice()))
+                    .collect();
 
-            for occ in &doc.occurrences {
-                if occ.symbol.is_empty()
-                    || crate::scip_prune::is_synthetic_rust_slice_impl_symbol(&occ.symbol, "", "")
-                {
-                    continue;
+                for occ in &doc.occurrences {
+                    if occ.symbol.is_empty()
+                        || crate::scip_prune::is_synthetic_rust_slice_impl_symbol(&occ.symbol, "", "")
+                    {
+                        continue;
+                    }
+                    let stub_kind = if occ.symbol.starts_with("local ") {
+                        "Local"
+                    } else if (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 {
+                        "Definition"
+                    } else {
+                        "Reference"
+                    };
+                    let stub_display = derive_display_name(&occ.symbol, "");
+                    stage_stub.execute(params![
+                        rel_path,
+                        &occ.symbol,
+                        stub_kind,
+                        &stub_display,
+                        doc_sens_str,
+                    ])?;
+
+                    let (s_line, s_col, e_line, e_col) = normalize_occ_range(&occ.range);
+                    stage_occ.execute(params![
+                        rel_path,
+                        &occ.symbol,
+                        s_line,
+                        s_col,
+                        e_line,
+                        e_col,
+                        i64::from(occ.symbol_roles)
+                    ])?;
+                    staged_occs_count += 1;
+
+                    if (occ.symbol_roles & SCIP_ROLE_DEFINITION) == 0
+                        && !occ.symbol.starts_with("local ")
+                    {
+                        let occ_kind = global_symbol_kinds.get(&occ.symbol).map(String::as_str);
+                        for &(enc_sym, enc_range) in &enclosing_defs {
+                            if enc_sym != occ.symbol && range_contains_span(enc_range, &occ.range) {
+                                let enc_kind = global_symbol_kinds.get(enc_sym).map(String::as_str);
+                                let is_impl_pair =
+                                    doc_impl_pairs.contains(&(enc_sym, occ.symbol.as_str()));
+                                let rel_kind = classify_scip_occurrence_rel_kind(
+                                    enc_sym,
+                                    enc_kind,
+                                    &occ.symbol,
+                                    occ_kind,
+                                    occ.symbol_roles,
+                                    is_impl_pair,
+                                );
+                                let dst_fp = resolve_dst_file(rel_path, &occ.symbol, None);
+                                stage_rel.execute(params![
+                                    rel_path,
+                                    enc_sym,
+                                    &dst_fp,
+                                    &occ.symbol,
+                                    rel_kind
+                                ])?;
+                            }
+                        }
+                    }
                 }
-                let stub_kind = if occ.symbol.starts_with("local ") {
-                    "Local"
-                } else if (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 {
-                    "Definition"
-                } else {
-                    "Reference"
-                };
-                let stub_display = derive_display_name(&occ.symbol, "");
-                let inserted_stub = ensure_stub_sym.execute(params![
-                    namespace,
-                    rel_path,
-                    &occ.symbol,
-                    stub_kind,
-                    &stub_display,
-                    doc_sens_str,
-                ])?;
-                symbols_upserted += inserted_stub;
 
-                let (s_line, s_col, e_line, e_col) = normalize_occ_range(&occ.range);
-                upsert_occ.execute(params![
-                    namespace,
-                    rel_path,
-                    &occ.symbol,
-                    s_line,
-                    s_col,
-                    e_line,
-                    e_col,
-                    i64::from(occ.symbol_roles)
-                ])?;
-                occurrences_upserted += 1;
-
-                if (occ.symbol_roles & SCIP_ROLE_DEFINITION) == 0 && !occ.symbol.starts_with("local ") {
-                    let occ_kind = global_symbol_kinds.get(&occ.symbol).map(String::as_str);
-                    for &(enc_sym, enc_range) in &enclosing_defs {
-                        if enc_sym != occ.symbol && range_contains_span(enc_range, &occ.range) {
-                            let enc_kind = global_symbol_kinds.get(enc_sym).map(String::as_str);
-                            let is_impl_pair = doc_impl_pairs.contains(&(enc_sym, occ.symbol.as_str()));
-                            let rel_kind = classify_scip_occurrence_rel_kind(
-                                enc_sym,
-                                enc_kind,
-                                &occ.symbol,
-                                occ_kind,
-                                occ.symbol_roles,
-                                is_impl_pair,
-                            );
-                            let dst_fp = resolve_dst_file(rel_path, &occ.symbol, None);
-                            relationships_upserted += upsert_rel.execute(params![
-                                namespace,
+                for sym in &doc.symbols {
+                    let display = derive_display_name(&sym.symbol, &sym.display_name);
+                    if crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
+                        &sym.symbol,
+                        &display,
+                        &sym.kind,
+                    ) {
+                        continue;
+                    }
+                    let src_kind = global_symbol_kinds
+                        .get(&sym.symbol)
+                        .map(String::as_str)
+                        .or(Some(sym.kind.as_str()));
+                    for rel in &sym.relationships {
+                        let dst_fp = resolve_dst_file(
+                            rel_path,
+                            &rel.dst_symbol,
+                            rel.dst_file_path.as_ref(),
+                        );
+                        let dst_kind =
+                            global_symbol_kinds.get(&rel.dst_symbol).map(String::as_str);
+                        for rk in
+                            proto_rel_to_classified_kinds(&sym.symbol, src_kind, rel, dst_kind)?
+                        {
+                            stage_rel.execute(params![
                                 rel_path,
-                                enc_sym,
+                                &sym.symbol,
                                 &dst_fp,
-                                &occ.symbol,
-                                rel_kind
+                                &rel.dst_symbol,
+                                rk
                             ])?;
                         }
                     }
                 }
-            }
 
-            for sym in &doc.symbols {
-                let display = derive_display_name(&sym.symbol, &sym.display_name);
-                if crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
-                    &sym.symbol,
-                    &display,
-                    &sym.kind,
-                ) {
-                    continue;
-                }
-                let src_kind = global_symbol_kinds
-                    .get(&sym.symbol)
-                    .map(String::as_str)
-                    .or(Some(sym.kind.as_str()));
-                for rel in &sym.relationships {
+                for er in &doc.relationships {
+                    let stub_display = derive_display_name(&er.src_symbol, "");
+                    stage_stub.execute(params![
+                        rel_path,
+                        &er.src_symbol,
+                        "Symbol",
+                        &stub_display,
+                        doc_sens_str,
+                    ])?;
+                    let rk = validate_rel_kind_str(&er.rel_kind)?;
                     let dst_fp =
-                        resolve_dst_file(rel_path, &rel.dst_symbol, rel.dst_file_path.as_ref());
-                    let dst_kind = global_symbol_kinds.get(&rel.dst_symbol).map(String::as_str);
-                    for rk in proto_rel_to_classified_kinds(&sym.symbol, src_kind, rel, dst_kind)? {
-                        relationships_upserted += upsert_rel.execute(params![
-                            namespace,
-                            rel_path,
-                            &sym.symbol,
-                            &dst_fp,
-                            &rel.dst_symbol,
-                            rk
-                        ])?;
-                    }
+                        resolve_dst_file(rel_path, &er.dst_symbol, er.dst_file_path.as_ref());
+                    stage_rel.execute(params![
+                        rel_path,
+                        &er.src_symbol,
+                        &dst_fp,
+                        &er.dst_symbol,
+                        rk
+                    ])?;
                 }
-            }
-
-            for er in &doc.relationships {
-                let stub_display = derive_display_name(&er.src_symbol, "");
-                symbols_upserted += ensure_stub_sym.execute(params![
-                    namespace,
-                    rel_path,
-                    &er.src_symbol,
-                    "Symbol",
-                    &stub_display,
-                    doc_sens_str,
-                ])?;
-                let rk = validate_rel_kind_str(&er.rel_kind)?;
-                let dst_fp =
-                    resolve_dst_file(rel_path, &er.dst_symbol, er.dst_file_path.as_ref());
-                relationships_upserted += upsert_rel.execute(params![
-                    namespace,
-                    rel_path,
-                    &er.src_symbol,
-                    &dst_fp,
-                    &er.dst_symbol,
-                    rk
-                ])?;
             }
         }
+        stage_tx.commit()?;
     }
 
-    tx.commit()?;
+    let counts = crate::scip_stage::commit_staged_scip_tables_immediate(
+        conn,
+        &crate::scip_stage::ScipSwapParams {
+            namespace,
+            scip_version: &scip_version,
+            commit_sha,
+            indexed_at,
+            validated_doc_paths: &validated_doc_paths,
+            prune_absent_files,
+            explicit_syms_count,
+            staged_occs_count,
+        },
+    )?;
     crate::db::bump_code_db_write_epoch();
 
     Ok(ScipIngestSummary {
         scip_version,
         commit_sha: commit_sha.to_string(),
         documents_ingested: validated_doc_paths.len(),
-        symbols_upserted,
-        occurrences_upserted,
-        relationships_upserted,
+        symbols_upserted: counts.symbols_upserted,
+        occurrences_upserted: counts.occurrences_upserted,
+        relationships_upserted: counts.relationships_upserted,
     })
 }
 

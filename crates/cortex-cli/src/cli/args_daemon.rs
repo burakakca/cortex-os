@@ -27,9 +27,13 @@ pub struct ServeArgs {
     #[arg(long = "code-db")]
     pub code_db: Option<PathBuf>,
 
-    /// Worker thread budget (`2 MiB` stack per thread).
+    /// Tokio async worker thread budget (`2 MiB` stack per thread).
     #[arg(long, default_value_t = 2)]
     pub workers: usize,
+
+    /// Rayon compute thread budget for neural/index operations (defaults to `RAYON_NUM_THREADS` or host cores clamped to `1..=8`).
+    #[arg(long = "compute-threads")]
+    pub compute_threads: Option<usize>,
 
     /// Mark local LLM endpoint verified (allows `strictly_local` when requested; default false = fail-closed `cloud_llm`).
     #[arg(long = "verify-local-endpoint")]
@@ -201,6 +205,9 @@ pub enum StatsSubcommand {
         days: u32,
         #[arg(long = "metrics-file")]
         metrics_file: Option<PathBuf>,
+        /// Filter events to records emitted by the current `cortex` build version.
+        #[arg(long = "since-current-build")]
+        since_current_build: bool,
         #[arg(long)]
         json: bool,
     },

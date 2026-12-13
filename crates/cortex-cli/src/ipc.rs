@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bin_hash_cache;
 pub mod client;
 pub mod peer_process;
 pub mod protocol;
@@ -14,7 +15,7 @@ pub use protocol::*;
 pub use transport::*;
 
 use crate::runtime_init::active_quant_profile_id;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -49,8 +50,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Stream a file at `path` into `blake3` using [`BINARY_HASH_READ_BUFFER_BYTES`] (`256 KiB`) chunks.
+#[cfg(test)]
 fn hash_file_blake3(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; BINARY_HASH_READ_BUFFER_BYTES];
     loop {
@@ -75,13 +77,13 @@ fn hash_file_blake3(path: &Path) -> io::Result<String> {
 pub fn compute_current_exe_build_hash() -> Result<String, String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("failed to resolve current executable path: {e}"))?;
-    match hash_file_blake3(&exe_path) {
+    match bin_hash_cache::hash_file_blake3_cached(&exe_path) {
         Ok(digest) => Ok(digest),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if let Some(raw) = exe_path.to_str()
                 && let Some(stripped) = raw.strip_suffix(" (deleted)")
             {
-                return hash_file_blake3(Path::new(stripped)).map_err(|e| {
+                return bin_hash_cache::hash_file_blake3_cached(Path::new(stripped)).map_err(|e| {
                     format!(
                         "failed to hash replaced executable `{stripped}` (original `{raw}` unlinked): {e}"
                     )

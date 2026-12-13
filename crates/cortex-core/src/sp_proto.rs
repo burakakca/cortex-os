@@ -219,6 +219,8 @@ pub(crate) struct ViterbiUnigramVocab {
     byte_pieces: Option<[u32; 256]>,
     unk_sp_id: u32,
     unk_score: f64,
+    max_piece_chars: usize,
+    metaspace_is_prefix_only: bool,
 }
 
 impl std::fmt::Debug for ViterbiUnigramVocab {
@@ -240,6 +242,8 @@ impl ViterbiUnigramVocab {
         let mut unk_sp_id = 0u32;
         let mut min_normal_score = 0.0f64;
         let mut saw_normal = false;
+        let mut max_piece_chars = 1usize;
+        let mut metaspace_is_prefix_only = true;
 
         for (idx, entry) in entries.into_iter().enumerate() {
             let sp_id = idx as u32;
@@ -261,6 +265,12 @@ impl ViterbiUnigramVocab {
                     }
                     if let Some(first_ch) = entry.piece.chars().next() {
                         let char_len = entry.piece.chars().count();
+                        max_piece_chars = max_piece_chars.max(char_len);
+                        if metaspace_is_prefix_only
+                            && entry.piece.chars().skip(1).any(|c| c == '\u{2581}')
+                        {
+                            metaspace_is_prefix_only = false;
+                        }
                         let slot = first_char_max_len.entry(first_ch).or_insert(0);
                         if char_len > *slot {
                             *slot = char_len;
@@ -297,14 +307,83 @@ impl ViterbiUnigramVocab {
             byte_pieces,
             unk_sp_id,
             unk_score,
+            max_piece_chars,
+            metaspace_is_prefix_only,
         }
+    }
+
+    /// Segment a Metaspace-normalized string into at most `max_tokens` raw SentencePiece IDs.
+    ///
+    /// When no vocabulary piece contains an interior metaspace (`\u{2581}` at char index `>= 1`),
+    /// every `\u{2581}` is an exact Viterbi articulation boundary; streaming word chunks stops as
+    /// soon as `max_tokens` IDs are produced with bit-exact parity against full-string DP while
+    /// avoiding `O(N)` DP over huge trailing pasted logs.
+    pub(crate) fn segment_bounded(&self, normalized: &str, max_tokens: usize) -> Vec<u32> {
+        if max_tokens == 0 || normalized.is_empty() {
+            return Vec::new();
+        }
+        if !self.metaspace_is_prefix_only {
+            let mut full = self.segment(normalized);
+            full.truncate(max_tokens);
+            return full;
+        }
+        let mut out = Vec::with_capacity(max_tokens.min(64));
+        let mut chunk_start = 0usize;
+        let metaspace_len = '\u{2581}'.len_utf8();
+        for (byte_idx, ch) in normalized.char_indices() {
+            if ch == '\u{2581}' && byte_idx > chunk_start {
+                self.segment_chunk_bounded(&normalized[chunk_start..byte_idx], max_tokens, &mut out);
+                if out.len() >= max_tokens {
+                    return out;
+                }
+                chunk_start = byte_idx;
+            }
+        }
+        if chunk_start < normalized.len() && out.len() < max_tokens {
+            let tail = &normalized[chunk_start..];
+            // Single trailing metaspace without payload cannot happen from standard preprocessing,
+            // but guard cleanly if invoked directly.
+            if !tail.is_empty() && (tail.len() > metaspace_len || tail != "\u{2581}" || self.piece_to_info.contains_key("\u{2581}")) {
+                self.segment_chunk_bounded(tail, max_tokens, &mut out);
+            }
+        }
+        out
+    }
+
+    fn segment_chunk_bounded(&self, chunk: &str, max_tokens: usize, out: &mut Vec<u32>) {
+        let remaining = max_tokens.saturating_sub(out.len());
+        if remaining == 0 || chunk.is_empty() {
+            return;
+        }
+        // Bound adversarial spaceless runs (e.g., minified JSON/base64 with zero spaces) to a safe
+        // char prefix when byte fallback pieces exist (every byte emits >= 1 token). When
+        // `byte_pieces` is absent, long OOV runs collapse to a single `<unk>`, so keep the full
+        // chunk intact to preserve trailing tokens after OOV runs.
+        let safe_char_limit = remaining
+            .saturating_mul(self.max_piece_chars.max(1))
+            .saturating_add(self.max_piece_chars.max(1));
+        let bounded = if self.byte_pieces.is_some() && chunk.len() > safe_char_limit {
+            match chunk.char_indices().nth(safe_char_limit) {
+                Some((cut_byte, _)) => &chunk[..cut_byte],
+                None => chunk,
+            }
+        } else {
+            chunk
+        };
+        self.segment_into(bounded, max_tokens, out);
     }
 
     /// Segment a Metaspace-normalized string into raw SentencePiece token IDs via Viterbi DP
     /// maximizing total unigram log-probability (breaking ties by fewest tokens).
     pub(crate) fn segment(&self, normalized: &str) -> Vec<u32> {
-        if normalized.is_empty() {
-            return Vec::new();
+        let mut out = Vec::new();
+        self.segment_into(normalized, usize::MAX, &mut out);
+        out
+    }
+
+    fn segment_into(&self, normalized: &str, max_tokens: usize, out: &mut Vec<u32>) {
+        if normalized.is_empty() || out.len() >= max_tokens {
+            return;
         }
         let mut chars = Vec::with_capacity(normalized.len());
         let mut char_offsets = Vec::with_capacity(normalized.len() + 1);
@@ -382,11 +461,16 @@ impl ViterbiUnigramVocab {
         }
         rev_spans.reverse();
 
-        let mut out = Vec::with_capacity(rev_spans.len());
         for (start, end, sp_id) in rev_spans {
+            if out.len() >= max_tokens {
+                break;
+            }
             if sp_id == self.unk_sp_id {
                 if let Some(ref byte_table) = self.byte_pieces {
                     for &b in &normalized.as_bytes()[char_offsets[start]..char_offsets[end]] {
+                        if out.len() >= max_tokens {
+                            break;
+                        }
                         out.push(byte_table[b as usize]);
                     }
                 } else if out.last().copied() != Some(self.unk_sp_id) {
@@ -396,7 +480,6 @@ impl ViterbiUnigramVocab {
                 out.push(sp_id);
             }
         }
-        out
     }
 }
 
@@ -433,5 +516,34 @@ mod tests {
     fn rejects_empty_and_truncated_protobuf_inputs() {
         assert!(decode_sentencepiece_model_proto(&[]).is_err());
         assert!(decode_sentencepiece_model_proto(&[0x0a, 0x7f, 0x01]).is_err());
+    }
+
+    #[test]
+    fn streaming_viterbi_segment_bounded_is_bit_exact_with_full_segment() {
+        let model_bytes = encode_sentencepiece_model_proto(&[
+            ("<unk>", 0.0, SP_PIECE_TYPE_UNKNOWN),
+            ("<s>", 0.0, SP_PIECE_TYPE_CONTROL),
+            ("</s>", 0.0, SP_PIECE_TYPE_CONTROL),
+            ("\u{2581}hello", -10.0, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}he", -1.5, SP_PIECE_TYPE_NORMAL),
+            ("llo", -1.5, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}world", -1.0, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}", -4.0, SP_PIECE_TYPE_NORMAL),
+            ("rust", -1.0, SP_PIECE_TYPE_NORMAL),
+        ]);
+        let decoded = decode_sentencepiece_model_proto(&model_bytes).expect("decode proto");
+        let vocab = ViterbiUnigramVocab::from_entries(decoded);
+        assert!(vocab.metaspace_is_prefix_only);
+
+        let long_norm = format!(
+            "\u{2581}hello\u{2581}world\u{2581}🚀\u{2581}🚀\u{2581}rust{}",
+            "\u{2581}world".repeat(200)
+        );
+        let full = vocab.segment(&long_norm);
+        for cap in [1usize, 3, 5, 16, 64] {
+            let bounded = vocab.segment_bounded(&long_norm, cap);
+            let expected: Vec<u32> = full.iter().copied().take(cap).collect();
+            assert_eq!(bounded, expected, "parity mismatch at cap={cap}");
+        }
     }
 }

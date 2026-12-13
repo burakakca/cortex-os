@@ -109,6 +109,8 @@ impl CortexCoreBackend {
     }
 
     pub(crate) fn exec_graceful_shutdown(&self) -> Result<(), String> {
+        self.ingest_worker
+            .drain_and_shutdown(super::ingest_worker::INGEST_DRAIN_TIMEOUT);
         let _ = self.sync_external_sqlite_wal();
         let _ = self.engine.compact();
         let _ = self.engine.persist_snapshot();

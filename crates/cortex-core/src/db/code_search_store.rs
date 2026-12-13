@@ -156,7 +156,43 @@ pub fn query_code_db_cache_stamp(
     })
 }
 
-/// Additive `FTS5` virtual table and synchronization triggers for `scip_symbols`.
+/// RAII guard installing a bounded synchronous SQLite `progress_handler` deadline on a
+/// connection and unconditionally clearing it on scope exit.
+pub struct SqliteDeadlineGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> SqliteDeadlineGuard<'a> {
+    pub fn install(conn: &'a Connection, deadline_opt: Option<std::time::Instant>) -> Self {
+        if let Some(deadline) = deadline_opt {
+            conn.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+        }
+        Self { conn }
+    }
+}
+
+impl Drop for SqliteDeadlineGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+/// Returns `true` strictly when `err` is `SQLITE_INTERRUPT` (`ErrorCode::OperationInterrupted`).
+#[inline]
+pub fn is_sqlite_interrupted(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if inner.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
+/// Content-storing `FTS5` virtual table and filtered synchronization triggers for `scip_symbols`.
+///
+/// Drops non-searchable `Reference`, `Local`, `Parameter`, anonymous `local %`, synthetic Rust
+/// `impl#` / `crate`, and blank-name stubs at index time while keeping `Field` and `Variable`
+/// indexed for secondary definition fallback. The `AFTER UPDATE` trigger deletes unconditionally
+/// before conditionally inserting so `Function -> Reference` updates never leave ghost FTS rows.
 pub const SCIP_SYMBOLS_FTS_DDL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS scip_symbols_fts USING fts5(
     symbol,
@@ -167,6 +203,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS scip_symbols_fts USING fts5(
 
 CREATE TRIGGER IF NOT EXISTS trg_scip_symbols_fts_ai
 AFTER INSERT ON scip_symbols
+WHEN NEW.kind NOT IN ('Reference', 'Local', 'Parameter')
+  AND NEW.symbol NOT LIKE 'local %'
+  AND NEW.symbol NOT LIKE '%/impl#[%]'
+  AND trim(NEW.display_name) != ''
+  AND NOT (lower(NEW.display_name) = 'crate'
+    AND (NEW.symbol LIKE 'rust-analyzer %' OR NEW.symbol LIKE 'scip-rust %'))
 BEGIN
     DELETE FROM scip_symbols_fts WHERE rowid = NEW.rowid;
     INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
@@ -184,31 +226,90 @@ AFTER UPDATE ON scip_symbols
 BEGIN
     DELETE FROM scip_symbols_fts WHERE rowid = OLD.rowid;
     INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
-    VALUES (NEW.rowid, NEW.symbol, NEW.display_name, NEW.file_path);
+    SELECT NEW.rowid, NEW.symbol, NEW.display_name, NEW.file_path
+    WHERE NEW.kind NOT IN ('Reference', 'Local', 'Parameter')
+      AND NEW.symbol NOT LIKE 'local %'
+      AND NEW.symbol NOT LIKE '%/impl#[%]'
+      AND trim(NEW.display_name) != ''
+      AND NOT (lower(NEW.display_name) = 'crate'
+        AND (NEW.symbol LIKE 'rust-analyzer %' OR NEW.symbol LIKE 'scip-rust %'));
 END;
 "#;
 
-/// Provision `scip_symbols_fts` + triggers, additive `(namespace, symbol)` lookup index,
-/// and backfill existing `scip_symbols` rows if needed.
+const SCIP_SYMBOLS_FTS_BACKFILL_SQL: &str = r#"
+INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
+SELECT rowid, symbol, display_name, file_path
+FROM scip_symbols
+WHERE kind NOT IN ('Reference', 'Local', 'Parameter')
+  AND symbol NOT LIKE 'local %'
+  AND symbol NOT LIKE '%/impl#[%]'
+  AND trim(display_name) != ''
+  AND NOT (lower(display_name) = 'crate'
+    AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'));
+"#;
+
+const SCIP_SYMBOLS_HAS_INDEXABLE_SQL: &str = r#"
+SELECT EXISTS(
+    SELECT 1 FROM scip_symbols
+    WHERE kind NOT IN ('Reference', 'Local', 'Parameter')
+      AND symbol NOT LIKE 'local %'
+      AND symbol NOT LIKE '%/impl#[%]'
+      AND trim(display_name) != ''
+      AND NOT (lower(display_name) = 'crate'
+        AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
+    LIMIT 1
+)
+"#;
+
+/// Provision `scip_symbols_fts` + filtered triggers, migrate legacy unfiltered triggers atomically
+/// on pre-existing databases, add `(namespace, symbol)` lookup index, and backfill indexable rows.
 pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(SCIP_SYMBOLS_FTS_DDL)?;
-    conn.execute_batch(crate::db::code_migrations::SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
-    let has_symbols: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM scip_symbols LIMIT 1)",
+    let existing_ai_sql: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_scip_symbols_fts_ai'",
         [],
         |r| r.get(0),
-    )?;
-    if has_symbols {
+    ))?;
+    let needs_trigger_upgrade = match existing_ai_sql.as_deref() {
+        Some(sql) => !sql.contains("'Reference'") || !sql.contains("trim(NEW.display_name)"),
+        None => false,
+    };
+
+    if needs_trigger_upgrade {
+        conn.execute_batch("SAVEPOINT sp_scip_fts_migrate;")?;
+        let migrate_res: rusqlite::Result<()> = (|| {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_scip_symbols_fts_ai;
+                 DROP TRIGGER IF EXISTS trg_scip_symbols_fts_ad;
+                 DROP TRIGGER IF EXISTS trg_scip_symbols_fts_au;",
+            )?;
+            conn.execute_batch(SCIP_SYMBOLS_FTS_DDL)?;
+            conn.execute_batch("DELETE FROM scip_symbols_fts;")?;
+            conn.execute_batch(SCIP_SYMBOLS_FTS_BACKFILL_SQL)?;
+            Ok(())
+        })();
+        if let Err(err) = migrate_res {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_scip_fts_migrate; RELEASE SAVEPOINT sp_scip_fts_migrate;",
+            );
+            return Err(err);
+        }
+        conn.execute_batch("RELEASE SAVEPOINT sp_scip_fts_migrate;")?;
+        conn.execute_batch(crate::db::code_migrations::SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
+        return Ok(());
+    }
+
+    conn.execute_batch(SCIP_SYMBOLS_FTS_DDL)?;
+    conn.execute_batch(crate::db::code_migrations::SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
+    let has_indexable: bool =
+        conn.query_row(SCIP_SYMBOLS_HAS_INDEXABLE_SQL, [], |r| r.get(0))?;
+    if has_indexable {
         let has_fts_rows: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM scip_symbols_fts LIMIT 1)",
             [],
             |r| r.get(0),
         )?;
         if !has_fts_rows {
-            conn.execute_batch(
-                "INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
-                 SELECT rowid, symbol, display_name, file_path FROM scip_symbols;",
-            )?;
+            conn.execute_batch(SCIP_SYMBOLS_FTS_BACKFILL_SQL)?;
         }
     }
     Ok(())
@@ -346,4 +447,111 @@ pub fn upsert_scip_relationship_for_namespace(
 
 pub fn upsert_scip_relationship(conn: &Connection, rel: &ScipRelationship) -> rusqlite::Result<()> {
     upsert_scip_relationship_for_namespace(conn, "", rel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::CORTEX_CODE_SQLITE_DDL;
+
+    #[test]
+    fn scip_fts_migration_filters_bloat_keeps_fields_and_variables_and_avoids_ghost_rows_on_update() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(CORTEX_CODE_SQLITE_DDL).unwrap();
+        ensure_scip_symbols_fts(&conn).unwrap();
+
+        // Simulate a legacy unfiltered `trg_scip_symbols_fts_ai` trigger with bloated FTS rows.
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_scip_symbols_fts_ai;
+             DROP TRIGGER IF EXISTS trg_scip_symbols_fts_ad;
+             DROP TRIGGER IF EXISTS trg_scip_symbols_fts_au;
+             CREATE TRIGGER trg_scip_symbols_fts_ai AFTER INSERT ON scip_symbols BEGIN
+                 INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
+                 VALUES (NEW.rowid, NEW.symbol, NEW.display_name, NEW.file_path);
+             END;",
+        )
+        .unwrap();
+
+        let rows = [
+            ("src/a.rs", "sym/fn_one()", "Function", "alpha_fn"),
+            ("src/a.rs", "sym/field_one", "Field", "beta_field"),
+            ("src/a.rs", "sym/var_one", "Variable", "gamma_var"),
+            ("src/a.rs", "sym/ref_one", "Reference", "delta_ref"),
+            ("src/a.rs", "local 42", "Local", "eps_local"),
+            ("src/a.rs", "sym/param_one", "Parameter", "zeta_param"),
+            ("src/a.rs", "rust-analyzer cargo demo 0.1.0 crate/", "Module", "crate"),
+            ("src/a.rs", "sym/blank", "Function", "   "),
+        ];
+        for (fp, sym, kind, dn) in rows {
+            conn.execute(
+                "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity)
+                 VALUES ('ws:t', ?1, ?2, ?3, ?4, '', 'shareable')",
+                params![fp, sym, kind, dn],
+            )
+            .unwrap();
+        }
+        let pre_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM scip_symbols_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pre_count, 8, "legacy trigger should have indexed all 8 rows");
+
+        // Atomic migration replaces triggers and rebuilds `scip_symbols_fts` with only indexable rows.
+        ensure_scip_symbols_fts(&conn).unwrap();
+        let post_names: Vec<String> = {
+            let mut st = conn
+                .prepare("SELECT display_name FROM scip_symbols_fts ORDER BY display_name ASC")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(post_names, vec!["alpha_fn", "beta_field", "gamma_var"]);
+
+        // Updating an indexed Function into a Reference must leave zero ghost rows in FTS.
+        conn.execute(
+            "UPDATE scip_symbols SET kind = 'Reference' WHERE symbol = 'sym/fn_one()'",
+            [],
+        )
+        .unwrap();
+        let after_update_names: Vec<String> = {
+            let mut st = conn
+                .prepare("SELECT display_name FROM scip_symbols_fts ORDER BY display_name ASC")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(after_update_names, vec!["beta_field", "gamma_var"]);
+    }
+
+    #[test]
+    fn sqlite_deadline_guard_interrupts_expired_query_and_clears_progress_handler_on_drop() {
+        let conn = Connection::open_in_memory().unwrap();
+        {
+            let expired = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(5))
+                .unwrap_or_else(std::time::Instant::now);
+            let _guard = SqliteDeadlineGuard::install(&conn, Some(expired));
+            let res: rusqlite::Result<i64> = conn.query_row(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 200000)
+                 SELECT SUM(x) FROM cnt",
+                [],
+                |r| r.get(0),
+            );
+            let err = res.expect_err("expired deadline must interrupt recursive query");
+            assert!(is_sqlite_interrupted(&err), "expected SQLITE_INTERRUPT, got {err:?}");
+        }
+        // After guard drop, the connection must execute queries normally without spurious interrupts.
+        let ok_sum: i64 = conn
+            .query_row(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 5000)
+                 SELECT SUM(x) FROM cnt",
+                [],
+                |r| r.get(0),
+            )
+            .expect("connection must be clean after deadline guard drops");
+        assert_eq!(ok_sum, 5000 * 5001 / 2);
+    }
 }

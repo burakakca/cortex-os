@@ -725,6 +725,14 @@ fn collect_effective_routes<D: Doc>(root: &Node<'_, D>) -> Vec<(RouteCallSite, b
     effective
 }
 
+pub(super) fn head_has_unguarded_routes(file_path: &str, head_source: &str) -> bool {
+    let Some(lang) = detect_ast_language_from_path(file_path) else {
+        return false;
+    };
+    let head_grep = lang.ast_grep(head_source);
+    collect_effective_routes(&head_grep.root()).iter().any(|(_, guarded)| !*guarded)
+}
+
 pub(super) fn evaluate_route_guard_removal_on_file(
     file_path: &str,
     base_source_opt: Option<&str>,
@@ -738,6 +746,15 @@ pub(super) fn evaluate_route_guard_removal_on_file(
     if head_routes.is_empty() {
         return Vec::new();
     }
+    let head_guarded_count = head_routes.iter().filter(|(_, g)| *g).count();
+    let head_unguarded: Vec<&RouteCallSite> = head_routes
+        .iter()
+        .filter(|(_, g)| !*g)
+        .map(|(site, _)| site)
+        .collect();
+    if head_unguarded.is_empty() {
+        return Vec::new();
+    }
 
     let (is_brand_new_file, base_guarded_count, base_unguarded_count) = match base_source_opt {
         Some(bs) => {
@@ -748,19 +765,12 @@ pub(super) fn evaluate_route_guard_removal_on_file(
         }
         None => (true, 0, 0),
     };
-    let head_guarded_count = head_routes.iter().filter(|(_, g)| *g).count();
-    let head_unguarded: Vec<&RouteCallSite> = head_routes
-        .iter()
-        .filter(|(_, g)| !*g)
-        .map(|(site, _)| site)
-        .collect();
 
     let mut violations = Vec::new();
-    if !head_unguarded.is_empty()
-        && (is_brand_new_file
-            || head_guarded_count < base_guarded_count
-            || base_guarded_count > 0
-            || head_unguarded.len() > base_unguarded_count)
+    if is_brand_new_file
+        || head_guarded_count < base_guarded_count
+        || base_guarded_count > 0
+        || head_unguarded.len() > base_unguarded_count
     {
         for ug in head_unguarded {
             violations.push(AstRuleViolation {

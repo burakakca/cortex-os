@@ -4,7 +4,11 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::HarnessId;
-use crate::harnesses::agy_transcript::{MAX_STOP_SYNC_BYTES, extract_transcript_utterances};
+use crate::harnesses::agy_transcript::{
+    extract_transcript_utterances, is_non_empty_tool_payload,
+    object_has_disqualifying_meta_or_tool, read_bounded_transcript_delta,
+    sanitize_transcript_utterance_text,
+};
 use crate::harnesses::transcript_sync::{
     ExtractedTranscriptTurn, MAX_JSON_TRANSCRIPT_BYTES, MAX_UTTERANCES_PER_SYNC, TranscriptFormat,
     VerifiedTranscriptHandle, path_matches_workspace_variants, workspace_path_variants,
@@ -14,51 +18,19 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// Read at most `MAX_STOP_SYNC_BYTES` (`64 KiB`) from an append-only `.jsonl` transcript,
-/// resetting cleanly on truncation (`saved_offset > file_len`) and NEVER advancing past a partial
-/// trailing EOF line without `\n` (`ADR-0016` §3).
+/// Stream complete `\n`-terminated lines from an append-only `.jsonl` transcript using the
+/// shared O(1)-memory streaming reader (`256 KiB` line cap, `8 MiB` scan cap, mid-line
+/// self-healing, stopping cleanly before lines exceeding the return budget, and never advancing
+/// past an unterminated trailing EOF line).
 pub fn read_bounded_jsonl_delta_strict(
     file: &mut File,
     saved_offset: u64,
 ) -> io::Result<(String, u64)> {
-    let file_len = file.metadata()?.len();
-    let start = if saved_offset > file_len {
-        0
-    } else {
-        saved_offset
-    };
-    if start == file_len {
-        return Ok((String::new(), start));
-    }
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::with_capacity(MAX_STOP_SYNC_BYTES.min((file_len - start) as usize));
-    file.take(MAX_STOP_SYNC_BYTES as u64)
-        .read_to_end(&mut buf)?;
-    if buf.is_empty() {
-        return Ok((String::new(), start));
-    }
-    let reached_eof = start + (buf.len() as u64) >= file_len;
-    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
-        if !reached_eof {
-            return Ok((String::new(), start + (buf.len() as u64)));
-        }
-        return Ok((String::new(), start));
-    };
-    let slice = &buf[..=last_nl];
-    Ok((
-        String::from_utf8_lossy(slice).into_owned(),
-        start + (slice.len() as u64),
-    ))
+    read_bounded_transcript_delta(file, saved_offset)
 }
 
-fn is_injected_command_wrapper(text: &str) -> bool {
-    let trimmed = text.trim();
-    trimmed.is_empty()
-        || trimmed.starts_with("<command-message>")
-        || trimmed.starts_with("<command-name>")
-        || trimmed.starts_with("<local-command-stdout>")
-        || trimmed.starts_with("<local-command-caveat>")
-        || trimmed.starts_with("<system-reminder>")
+fn sanitize_user_text(text: &str) -> Option<String> {
+    sanitize_transcript_utterance_text(text)
 }
 
 fn check_embedded_workspace_field(
@@ -105,9 +77,7 @@ fn extract_claude_jsonl_utterances(
             continue;
         };
         let _ = check_embedded_workspace_field(&obj, &["cwd"], ws_variants)?;
-        if obj.get("isMeta") == Some(&Value::Bool(true))
-            || obj.get("isSidechain") == Some(&Value::Bool(true))
-        {
+        if object_has_disqualifying_meta_or_tool(&obj) {
             continue;
         }
         if let Some(t) = obj.get("type").and_then(Value::as_str)
@@ -115,13 +85,19 @@ fn extract_claude_jsonl_utterances(
         {
             continue;
         }
+        if let Some(outer_role) = obj.get("role").and_then(Value::as_str)
+            && !outer_role.eq_ignore_ascii_case("user")
+        {
+            continue;
+        }
         let content_val = if let Some(msg) = obj.get("message").and_then(Value::as_object) {
-            if msg
-                .get("role")
-                .and_then(Value::as_str)
-                .map(str::to_ascii_lowercase)
-                .as_deref()
-                != Some("user")
+            if object_has_disqualifying_meta_or_tool(msg)
+                || msg
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                    != Some("user")
             {
                 continue;
             }
@@ -140,17 +116,23 @@ fn extract_claude_jsonl_utterances(
 
         match content_val {
             Some(Value::String(s)) => {
-                if !is_injected_command_wrapper(s) {
-                    out.push(s.trim().to_string());
+                if let Some(clean) = sanitize_user_text(s) {
+                    out.push(clean);
                 }
             }
             Some(Value::Array(blocks)) => {
                 let has_tool_result = blocks.iter().any(|b| {
                     b.as_object().is_some_and(|bm| {
-                        bm.get("type")
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| t.eq_ignore_ascii_case("tool_result"))
-                            || bm.contains_key("tool_use_id")
+                        object_has_disqualifying_meta_or_tool(bm)
+                            || bm
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| {
+                                    matches!(
+                                        t.to_ascii_lowercase().as_str(),
+                                        "tool_result" | "tool_use" | "thinking" | "thought"
+                                    )
+                                })
                     })
                 });
                 if has_tool_result {
@@ -166,9 +148,9 @@ fn extract_claude_jsonl_utterances(
                         .and_then(Value::as_str)
                         .is_some_and(|t| t.eq_ignore_ascii_case("text"))
                         && let Some(txt) = bm.get("text").and_then(Value::as_str)
-                        && !is_injected_command_wrapper(txt)
+                        && let Some(clean) = sanitize_user_text(txt)
                     {
-                        joined.push(txt.trim().to_string());
+                        joined.push(clean);
                     }
                 }
                 if !joined.is_empty() {
@@ -207,6 +189,11 @@ fn extract_pi_jsonl_utterances(
         {
             continue;
         }
+        if let Some(outer_role) = obj.get("role").and_then(Value::as_str)
+            && !outer_role.eq_ignore_ascii_case("user")
+        {
+            continue;
+        }
         let Some(msg) = obj.get("message").and_then(Value::as_object) else {
             continue;
         };
@@ -216,27 +203,27 @@ fn extract_pi_jsonl_utterances(
             .map(str::to_ascii_lowercase)
             .as_deref()
             != Some("user")
-            || msg.contains_key("toolResult")
-            || msg.contains_key("tool_result")
-            || msg.contains_key("toolCall")
+            || object_has_disqualifying_meta_or_tool(&obj)
+            || object_has_disqualifying_meta_or_tool(msg)
         {
             continue;
         }
         match msg.get("content") {
             Some(Value::String(s)) => {
-                if !is_injected_command_wrapper(s) {
-                    out.push(s.trim().to_string());
+                if let Some(clean) = sanitize_user_text(s) {
+                    out.push(clean);
                 }
             }
             Some(Value::Array(blocks)) => {
                 let has_tool = blocks.iter().any(|b| {
                     b.as_object().is_some_and(|bm| {
-                        bm.get("type").and_then(Value::as_str).is_some_and(|t| {
-                            matches!(
-                                t.to_ascii_lowercase().as_str(),
-                                "toolresult" | "tool_result" | "toolcall" | "tool_call"
-                            )
-                        })
+                        object_has_disqualifying_meta_or_tool(bm)
+                            || bm.get("type").and_then(Value::as_str).is_some_and(|t| {
+                                matches!(
+                                    t.to_ascii_lowercase().as_str(),
+                                    "toolresult" | "tool_result" | "toolcall" | "tool_call" | "tool_use" | "thinking" | "thought"
+                                )
+                            })
                     })
                 });
                 if has_tool {
@@ -252,9 +239,9 @@ fn extract_pi_jsonl_utterances(
                         .and_then(Value::as_str)
                         .is_some_and(|t| t.eq_ignore_ascii_case("text"))
                         && let Some(txt) = bm.get("text").and_then(Value::as_str)
-                        && !is_injected_command_wrapper(txt)
+                        && let Some(clean) = sanitize_user_text(txt)
                     {
-                        joined.push(txt.trim().to_string());
+                        joined.push(clean);
                     }
                 }
                 if !joined.is_empty() {
@@ -267,68 +254,88 @@ fn extract_pi_jsonl_utterances(
     Ok(out)
 }
 
+fn verify_message_obj_user_role(
+    obj: &serde_json::Map<String, Value>,
+    accept_type_as_role: bool,
+) -> Option<bool> {
+    if object_has_disqualifying_meta_or_tool(obj) {
+        return None;
+    }
+    let mut saw_user = false;
+    for field in ["role", "author", "sender", "source"] {
+        if let Some(val) = obj.get(field) {
+            let s = val.as_str()?;
+            if !matches!(s.trim().to_ascii_lowercase().as_str(), "user" | "human") {
+                return None;
+            }
+            saw_user = true;
+        }
+    }
+    if let Some(val) = obj.get("type") {
+        let s = val.as_str()?;
+        let low = s.trim().to_ascii_lowercase();
+        if accept_type_as_role && matches!(low.as_str(), "user" | "human") {
+            saw_user = true;
+        } else if !matches!(low.as_str(), "message" | "turn" | "chat_message")
+            && !(accept_type_as_role && matches!(low.as_str(), "user" | "human"))
+        {
+            return None;
+        }
+    }
+    Some(saw_user)
+}
+
 fn extract_user_text_from_message_obj(
     obj: &serde_json::Map<String, Value>,
     accept_type_as_role: bool,
 ) -> Option<String> {
-    if obj.get("thought") == Some(&Value::Bool(true))
-        || obj.get("isMeta") == Some(&Value::Bool(true))
-        || obj.contains_key("toolCall")
-        || obj.contains_key("toolResult")
-        || obj.contains_key("tool_call")
-        || obj.contains_key("tool_result")
-        || obj.contains_key("functionCall")
-        || obj.contains_key("functionResponse")
-    {
+    let mut saw_user = verify_message_obj_user_role(obj, accept_type_as_role)?;
+    let container = if let Some(msg) = obj.get("message").and_then(Value::as_object) {
+        saw_user |= verify_message_obj_user_role(msg, accept_type_as_role)?;
+        msg
+    } else {
+        obj
+    };
+    if !saw_user {
         return None;
     }
-    let role_opt = obj
-        .get("role")
-        .or_else(|| obj.get("author"))
-        .or_else(|| obj.get("sender"))
-        .or_else(|| obj.get("message").and_then(|m| m.get("role")))
-        .or_else(|| if accept_type_as_role { obj.get("type") } else { None })
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    if !matches!(role_opt.as_deref(), Some("user" | "human")) {
-        return None;
-    }
-    let container = obj.get("message").and_then(Value::as_object).unwrap_or(obj);
     let body_val = container
         .get("content")
         .or_else(|| container.get("parts"))
         .or_else(|| container.get("text"));
     match body_val {
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            (!is_injected_command_wrapper(t)).then(|| t.to_string())
-        }
+        Some(Value::String(s)) => sanitize_user_text(s),
         Some(Value::Array(parts)) => {
             let mut joined = Vec::new();
             for p in parts {
                 let Some(pm) = p.as_object() else {
                     continue;
                 };
-                if let Some(pt) = pm.get("type").and_then(Value::as_str)
-                    && !pt.eq_ignore_ascii_case("text")
-                {
-                    continue;
+                if object_has_disqualifying_meta_or_tool(pm) {
+                    return None;
                 }
-                if pm.contains_key("tool_result")
-                    || pm.contains_key("toolResult")
-                    || pm.contains_key("tool_call")
-                    || pm.contains_key("toolCall")
-                    || pm.contains_key("diff")
-                {
+                if let Some(pt) = pm.get("type").and_then(Value::as_str) {
+                    let ptl = pt.trim().to_ascii_lowercase();
+                    if matches!(
+                        ptl.as_str(),
+                        "tool_result" | "toolresult" | "tool_call" | "toolcall" | "tool_use" | "thinking" | "thought"
+                    ) {
+                        return None;
+                    }
+                    if !matches!(ptl.as_str(), "text" | "input_text") {
+                        continue;
+                    }
+                }
+                if pm.get("diff").is_some_and(is_non_empty_tool_payload) {
                     continue;
                 }
                 if let Some(txt) = pm
                     .get("text")
                     .or_else(|| pm.get("content"))
                     .and_then(Value::as_str)
-                    && !is_injected_command_wrapper(txt)
+                    && let Some(clean) = sanitize_user_text(txt)
                 {
-                    joined.push(txt.trim().to_string());
+                    joined.push(clean);
                 }
             }
             (!joined.is_empty()).then(|| joined.join("\n"))
@@ -443,14 +450,15 @@ fn read_and_extract_rewritten_json(
             }
             consumed += 1;
             if turn.role == cortex_core::GeminiMessageRole::User
-                && !is_injected_command_wrapper(&turn.content)
+                && let Some(clean) = sanitize_user_text(&turn.content)
             {
-                utterances.push(turn.content.trim().to_string());
+                utterances.push(clean);
             }
         }
         return Ok(ExtractedTranscriptTurn {
             utterances,
             next_watermark: consumed as u64,
+            oversized_lines_skipped: 0,
         });
     }
 
@@ -497,11 +505,16 @@ fn read_and_extract_rewritten_json(
     Ok(ExtractedTranscriptTurn {
         utterances,
         next_watermark: consumed as u64,
+        oversized_lines_skipped: 0,
     })
 }
 
 /// Read and extract strictly human-`User` utterances from a verified [`VerifiedTranscriptHandle`]
 /// starting at `saved_watermark` (byte offset for `.jsonl`, message index for rewritten `.json`).
+///
+/// For `.jsonl` transcripts, streams line-by-line via `cortex_core::stream_jsonl_lines_bounded`
+/// with O(1) memory, skipping lines `> 256 KiB` cleanly and stopping on the exact line boundary
+/// when `MAX_UTTERANCES_PER_SYNC` (`128`) is reached so turns `129+` are never dropped.
 pub fn read_and_extract_verified_transcript_turn(
     handle: &mut VerifiedTranscriptHandle,
     saved_watermark: u64,
@@ -510,23 +523,83 @@ pub fn read_and_extract_verified_transcript_turn(
     let ws_variants = workspace_root.map(workspace_path_variants).unwrap_or_default();
     match handle.format {
         TranscriptFormat::Jsonl => {
-            let (delta, next_offset) =
-                read_bounded_jsonl_delta_strict(&mut handle.file, saved_watermark)
-                    .map_err(|e| format!("bounded JSONL transcript read failed: {e}"))?;
-            let utterances = match handle.harness {
-                HarnessId::Antigravity => extract_transcript_utterances(&delta)
-                    .into_iter()
-                    .take(MAX_UTTERANCES_PER_SYNC)
-                    .collect(),
-                HarnessId::Claude => extract_claude_jsonl_utterances(&delta, &ws_variants)?,
-                HarnessId::Pi => extract_pi_jsonl_utterances(&delta, &ws_variants)?,
-                HarnessId::Cursor | HarnessId::OpenCode | HarnessId::GeminiLegacy => {
-                    extract_generic_jsonl_utterances(&delta, handle.harness, &ws_variants)?
-                }
-            };
+            let mut utterances = Vec::new();
+            let mut saw_any_non_empty_line = false;
+            let mut saw_opencode_ws_meta = false;
+            let mut bola_error: Option<String> = None;
+
+            let stream_out = cortex_core::stream_jsonl_lines_bounded(
+                &mut handle.file,
+                saved_watermark,
+                cortex_core::MAX_JSONL_SCAN_BYTES_PER_CALL,
+                cortex_core::MAX_JSONL_LINE_PARSE_BYTES,
+                |line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        return Ok(cortex_core::JsonlLineAction::Continue);
+                    }
+                    saw_any_non_empty_line = true;
+                    let line_res: Result<Vec<String>, String> = match handle.harness {
+                        HarnessId::Antigravity => Ok(extract_transcript_utterances(trimmed)),
+                        HarnessId::Claude => extract_claude_jsonl_utterances(trimmed, &ws_variants),
+                        HarnessId::Pi => extract_pi_jsonl_utterances(trimmed, &ws_variants),
+                        HarnessId::Cursor | HarnessId::GeminiLegacy => {
+                            extract_generic_jsonl_utterances(trimmed, handle.harness, &ws_variants)
+                        }
+                        HarnessId::OpenCode => {
+                            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                                match check_embedded_workspace_field(
+                                    &obj,
+                                    &["directory", "worktree", "cwd", "projectRoot"],
+                                    &ws_variants,
+                                ) {
+                                    Ok(matched) => {
+                                        saw_opencode_ws_meta |= matched;
+                                        Ok(extract_user_text_from_message_obj(&obj, false)
+                                            .into_iter()
+                                            .collect())
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        }
+                    };
+                    match line_res {
+                        Ok(mut line_utts) => {
+                            utterances.append(&mut line_utts);
+                            if utterances.len() >= MAX_UTTERANCES_PER_SYNC {
+                                utterances.truncate(MAX_UTTERANCES_PER_SYNC);
+                                return Ok(cortex_core::JsonlLineAction::StopAfterLine);
+                            }
+                            Ok(cortex_core::JsonlLineAction::Continue)
+                        }
+                        Err(e) => {
+                            bola_error = Some(e);
+                            Ok(cortex_core::JsonlLineAction::StopAfterLine)
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("bounded JSONL transcript read failed: {e}"))?;
+
+            if let Some(err) = bola_error {
+                return Err(err);
+            }
+            if handle.harness == HarnessId::OpenCode
+                && saw_any_non_empty_line
+                && !saw_opencode_ws_meta
+            {
+                return Err(
+                    "PermissionDenied: OpenCode JSONL transcript missing directory/worktree workspace metadata (BOLA)"
+                        .to_string(),
+                );
+            }
             Ok(ExtractedTranscriptTurn {
                 utterances,
-                next_watermark: next_offset,
+                next_watermark: stream_out.next_watermark,
+                oversized_lines_skipped: stream_out.oversized_lines_skipped,
             })
         }
         TranscriptFormat::Json => read_and_extract_rewritten_json(

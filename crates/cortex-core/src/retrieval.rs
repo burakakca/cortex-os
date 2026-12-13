@@ -11,6 +11,7 @@ pub mod standing_rules;
 mod xml_render;
 
 pub use cache::{QUERY_LRU_CAPACITY, QueryLruCache};
+pub use fts_tokens::sanitize_fts5_query;
 pub use graph::{
     GRAPH_RRF_WEIGHT, MAX_GRAPH_DEGREE, RRF_K, expand_2hop_neighbors, rrf_fuse_ranked_lists,
     rrf_fuse_weighted_ranked_lists,
@@ -24,7 +25,7 @@ pub use standing_rules::{
     StandingWorkflowRule, collect_standing_workflow_rules, estimate_standing_rule_tokens,
 };
 
-use crate::db::code_search::search_code_symbols_for_paths_pooled;
+use crate::db::code_search::search_code_symbols_for_paths_pooled_budgeted;
 use crate::db::revoked::resolve_superseded_by_map;
 use crate::db::{CodeContextSymbolHit, SqlitePool, query_code_db_cache_stamp_for_pool};
 use crate::path_globs::{PathGlobMatch, node_matches_active_paths};
@@ -43,42 +44,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::Instant;
-
-/// Sanitize raw user/agent search input into a safe FTS5 query string (§3.4).
-/// Strips FTS5 syntax/operator hazards (`AND`, `OR`, `NOT`, `NEAR`, `()`, `:`, `-`, `+`, `*`, `^`),
-/// quotes remaining alphanumeric/`_` tokens, and joins them with `" OR "`.
-/// Returns `None` when no valid search tokens remain so the caller skips SQL `MATCH` completely.
-pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
-    let mut quoted_tokens: Vec<String> = Vec::new();
-    let mut current = String::new();
-
-    for ch in raw.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            current.push(ch);
-        } else if !current.is_empty() {
-            let upper = current.to_ascii_uppercase();
-            if !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
-                let escaped = current.replace('"', "\"\"");
-                quoted_tokens.push(format!("\"{escaped}\""));
-            }
-            current.clear();
-        }
-    }
-
-    if !current.is_empty() {
-        let upper = current.to_ascii_uppercase();
-        if !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
-            let escaped = current.replace('"', "\"\"");
-            quoted_tokens.push(format!("\"{escaped}\""));
-        }
-    }
-
-    if quoted_tokens.is_empty() {
-        None
-    } else {
-        Some(quoted_tokens.join(" OR "))
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct FtsSearchHit {
@@ -318,31 +283,62 @@ pub fn execute_hybrid_recall_for_paths(
 /// fallback paths: `1.25x` match boost with zero out-of-scope exclusion).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_hybrid_recall_with_path_scope(
-    cortex_pool: &SqlitePool,
-    code_pool_opt: Option<&SqlitePool>,
-    rcu: &RcuIndex,
-    embedder: &dyn Embedder,
-    cache: &QueryLruCache,
-    req: &RecallRequest<'_>,
-    active_paths: &[String],
-    path_scope_mode: crate::path_globs::PathGlobScopeMode,
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>, rcu: &RcuIndex,
+    embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
+    active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
+    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+        cortex_pool, code_pool_opt, None, None, rcu, embedder, cache, req, active_paths, path_scope_mode,
+    )
+    .map(|(resp, _)| resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_hybrid_recall_with_path_scope_budgeted(
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
+    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_deadline: Option<Instant>,
+    rcu: &RcuIndex, embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
+    active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
+) -> rusqlite::Result<RecallResponse> {
+    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_deadline, rcu, embedder, cache,
+        req, active_paths, path_scope_mode,
+    )
+    .map(|(resp, _)| resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_hybrid_recall_with_path_scope_and_qvec(
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>, rcu: &RcuIndex,
+    embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
+    active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
+) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
+    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+        cortex_pool, code_pool_opt, None, None, rcu, embedder, cache, req, active_paths, path_scope_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
+    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_deadline: Option<Instant>,
+    rcu: &RcuIndex, embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
+    active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
+) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
     let started = Instant::now();
     let effective_egress = normalize_retrieval_egress(req.egress_mode);
     let normalized_query = req.query.trim().to_lowercase();
     let top_k = req.top_k.max(1);
     let candidate_k = (top_k * 4).clamp(16, 64);
 
-    let code_db_stamp = match code_pool_opt {
-        Some(cp) => {
-            let code_conn = cp.acquire()?;
-            Some(query_code_db_cache_stamp_for_pool(
-                &code_conn,
-                req.namespace,
-            )?)
-        }
-        None => None,
+    let owned_code_conn = match (preacquired_code_conn, code_pool_opt) {
+        (None, Some(cp)) => Some(cp.acquire()?),
+        _ => None,
     };
+    let active_code_conn = preacquired_code_conn.or(owned_code_conn.as_ref());
+    let code_db_stamp = active_code_conn
+        .map(|code_conn| query_code_db_cache_stamp_for_pool(code_conn, req.namespace))
+        .transpose()?;
 
     let snap = rcu.load_snapshot();
     let cache_key = CacheKey {
@@ -368,7 +364,7 @@ pub fn execute_hybrid_recall_with_path_scope(
     if let Some(mut cached) = cache.get(&cache_key) {
         cached.cache_hit = true;
         cached.total_latency_micros = started.elapsed().as_micros() as u64;
-        return Ok(cached);
+        return Ok((cached, None));
     }
 
     let query_vec = embedder.embed_query(req.query);
@@ -396,7 +392,7 @@ pub fn execute_hybrid_recall_with_path_scope(
             code_symbols: Vec::new(),
         };
         cache.insert(cache_key, response.clone());
-        return Ok(response);
+        return Ok((response, Some(query_vec)));
     }
 
     // Apply embedder-aware cosine similarity floor so out-of-domain prompts abstain cleanly
@@ -741,19 +737,17 @@ pub fn execute_hybrid_recall_with_path_scope(
         } else {
             active_paths
         };
-    let code_symbols = match code_pool_opt {
-        Some(cp) => {
-            let code_conn = cp.acquire()?;
-            search_code_symbols_for_paths_pooled(
-                &code_conn,
-                req.namespace,
-                effective_egress,
-                req.query,
-                scip_active_paths,
-                8,
-            )?
-        }
-        None => Vec::new(),
+    let (code_symbols, code_db_timed_out) = match active_code_conn {
+        Some(code_conn) => search_code_symbols_for_paths_pooled_budgeted(
+            code_conn,
+            req.namespace,
+            effective_egress,
+            req.query,
+            scip_active_paths,
+            8,
+            code_db_deadline,
+        )?,
+        None => (Vec::new(), false),
     };
     let code_db_latency_micros = code_started.elapsed().as_micros() as u64;
 
@@ -770,8 +764,10 @@ pub fn execute_hybrid_recall_with_path_scope(
         code_symbols,
     };
 
-    cache.insert(cache_key, response.clone());
-    Ok(response)
+    if !code_db_timed_out {
+        cache.insert(cache_key, response.clone());
+    }
+    Ok((response, Some(query_vec)))
 }
 
 #[cfg(test)]

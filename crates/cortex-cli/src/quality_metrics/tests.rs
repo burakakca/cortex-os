@@ -26,6 +26,8 @@ fn sample_event(now: u64, event_kind: &str, harness: &str, latency_ms: f64) -> Q
         stop_continue: None,
         transcript_sync_outcome: None,
         transcript_sync_accepted: None,
+        build_version: None,
+        git_sha: None,
     }
 }
 
@@ -762,6 +764,93 @@ fn df317_04_zero_mcp_thresholded_advisory_and_legacy_json_compat() {
         decoded_legacy.pre_invocation_calls,
         at_threshold.pre_invocation_calls
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn build_version_filter_async_transcript_completed_and_locked_rotation_guards() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-c2-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    // 1. Mix current build, prior build, and legacy unversioned records.
+    let mut cur_stop = sample_event(now - 2, "stop", "antigravity", 12.0);
+    cur_stop.build_version = Some(crate::CORTEX_BUILD_VERSION.to_string());
+    cur_stop.git_sha = Some(crate::CORTEX_GIT_SHA.to_string());
+    cur_stop.outcome_kind = Some("stop_clean".to_string());
+    cur_stop.transcript_sync_outcome = Some("queued".to_string());
+    append_quality_metric_to_path(&metrics_path, &cur_stop).unwrap();
+
+    let mut cur_done = sample_event(now - 1, "transcript_sync_completed", "antigravity", 45.0);
+    cur_done.build_version = Some(crate::CORTEX_BUILD_VERSION.to_string());
+    cur_done.git_sha = Some(crate::CORTEX_GIT_SHA.to_string());
+    cur_done.outcome_kind = Some("synced".to_string());
+    cur_done.transcript_sync_outcome = Some("synced".to_string());
+    cur_done.transcript_sync_accepted = Some(3);
+    append_quality_metric_to_path(&metrics_path, &cur_done).unwrap();
+
+    let mut old_stop = sample_event(now - 3, "stop", "antigravity", 900.0);
+    old_stop.build_version = Some("3.4.0+oldbuild".to_string());
+    old_stop.outcome_kind = Some("stop_clean".to_string());
+    append_quality_metric_to_path(&metrics_path, &old_stop).unwrap();
+
+    let legacy_unversioned = sample_event(now - 4, "pre_tool_use", "claude", 2.0);
+    append_quality_metric_to_path(&metrics_path, &legacy_unversioned).unwrap();
+
+    let unfiltered = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).unwrap();
+    assert_eq!(unfiltered.total_events, 4);
+    assert_eq!(unfiltered.excluded_other_builds, 0);
+    assert_eq!(unfiltered.filter_build_version, None);
+    assert_eq!(unfiltered.transcript_sync_completed_calls, 1);
+    assert_eq!(unfiltered.transcript_sync_completed_accepted_total, 3);
+    assert_eq!(
+        unfiltered.transcript_sync_completed_outcomes.get("synced"),
+        Some(&1)
+    );
+
+    let filtered = summarize_metrics_file_nofollow_with_options(
+        &metrics_path,
+        7,
+        now + 1,
+        Some(crate::CORTEX_BUILD_VERSION),
+    )
+    .unwrap();
+    assert_eq!(
+        filtered.filter_build_version.as_deref(),
+        Some(crate::CORTEX_BUILD_VERSION)
+    );
+    assert_eq!(filtered.total_events, 2);
+    assert_eq!(filtered.excluded_other_builds, 2);
+    assert_eq!(filtered.stop_calls, 1);
+    assert!(filtered.stop_latency_ms_p95 < 20.0);
+    assert_eq!(filtered.transcript_sync_completed_calls, 1);
+    assert_eq!(filtered.transcript_sync_completed_accepted_total, 3);
+
+    // 2. Locked rotation at >= MAX_METRICS_FILE_BYTES rotates atomically and rejects symlinked `.prev`.
+    let rot_dir = base.join("rot");
+    fs::create_dir_all(&rot_dir).unwrap();
+    let rot_path = rot_dir.join("metrics.jsonl");
+    let big = vec![b' '; MAX_METRICS_FILE_BYTES as usize];
+    fs::write(&rot_path, &big).unwrap();
+    append_quality_metric_to_path(&rot_path, &cur_stop).expect("locked rotation succeeds");
+    assert!(prev_metrics_path(&rot_path).is_file());
+    assert!(fs::metadata(&rot_path).unwrap().len() < 4096);
+
+    // Symlinked `.prev` must refuse rotation with PermissionDenied.
+    let sym_dir = base.join("rot-sym");
+    fs::create_dir_all(&sym_dir).unwrap();
+    let sym_metrics = sym_dir.join("metrics.jsonl");
+    fs::write(&sym_metrics, &big).unwrap();
+    let outside = sym_dir.join("outside.jsonl");
+    fs::write(&outside, b"").unwrap();
+    std::os::unix::fs::symlink(&outside, prev_metrics_path(&sym_metrics)).unwrap();
+    let rot_err = append_quality_metric_to_path(&sym_metrics, &cur_stop)
+        .expect_err("rotation must refuse symlinked .prev");
+    assert_eq!(rot_err.kind(), std::io::ErrorKind::PermissionDenied);
 
     let _ = fs::remove_dir_all(&base);
 }

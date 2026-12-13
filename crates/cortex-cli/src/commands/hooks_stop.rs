@@ -222,7 +222,11 @@ pub(crate) fn maybe_sync_transcript_turn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return TranscriptSyncTelemetry::skipped("skipped_missing_path");
+        return if harness == HarnessId::OpenCode {
+            TranscriptSyncTelemetry::skipped("skipped_unsupported")
+        } else {
+            TranscriptSyncTelemetry::skipped("skipped_missing_path")
+        };
     };
     // ADR-0016 §3: require verified non-sentinel session_id so missing IDs never falsely corroborate.
     let Some(sid) = extract_verified_hook_session_id(payload) else {
@@ -246,6 +250,10 @@ pub(crate) fn maybe_sync_transcript_turn(
         TranscriptSyncOutcome::Synced { accepted_count, .. } => TranscriptSyncTelemetry {
             outcome: "synced",
             accepted_count: Some(accepted_count),
+        },
+        TranscriptSyncOutcome::Queued => TranscriptSyncTelemetry {
+            outcome: "queued",
+            accepted_count: None,
         },
         TranscriptSyncOutcome::SkippedDaemonOffline => {
             TranscriptSyncTelemetry::skipped("skipped_daemon_offline")
@@ -397,7 +405,7 @@ mod tests {
             TranscriptSyncTelemetry::skipped("skipped_missing_workspace")
         );
 
-        // 3. skipped_missing_path
+        // 3. skipped_missing_path (non-OpenCode) and skipped_unsupported (OpenCode empty path)
         assert_eq!(
             maybe_sync_transcript_turn(
                 HarnessId::Claude,
@@ -409,6 +417,18 @@ mod tests {
                 None,
             ),
             TranscriptSyncTelemetry::skipped("skipped_missing_path")
+        );
+        assert_eq!(
+            maybe_sync_transcript_turn(
+                HarnessId::OpenCode,
+                false,
+                &json!({"session_id": "sess-oc"}),
+                Some(&ws),
+                Some(&home),
+                None,
+                None,
+            ),
+            TranscriptSyncTelemetry::skipped("skipped_unsupported")
         );
 
         // 4. skipped_unverified_session

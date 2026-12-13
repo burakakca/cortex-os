@@ -255,6 +255,8 @@ pub struct ActiveSnapshot {
     pub uid_to_slot: Arc<HashMap<String, usize>>,
     pub ns_uid_to_slot: Arc<HashMap<(String, String), usize>>,
     pub rowid_to_slot: Arc<HashMap<i64, usize>>,
+    /// Exact normalized `(namespace, body)` BLAKE3 dedup index mapping `exact_dedup_hash` -> base slots.
+    pub exact_dedup_slots: Arc<HashMap<String, Vec<usize>>>,
     pub ivf: Option<Arc<IvfIndex>>,
     pub edges_by_id: HashMap<String, IndexedEdge>,
     pub adj_out: HashMap<String, Vec<IndexedEdge>>,
@@ -275,6 +277,7 @@ impl ActiveSnapshot {
             uid_to_slot: Arc::new(HashMap::new()),
             ns_uid_to_slot: Arc::new(HashMap::new()),
             rowid_to_slot: Arc::new(HashMap::new()),
+            exact_dedup_slots: Arc::new(HashMap::new()),
             ivf: None,
             edges_by_id: HashMap::new(),
             adj_out: HashMap::new(),
@@ -306,12 +309,15 @@ impl ActiveSnapshot {
         let mut uid_to_slot = HashMap::with_capacity(n);
         let mut ns_uid_to_slot = HashMap::with_capacity(n);
         let mut rowid_to_slot = HashMap::with_capacity(n);
+        let mut exact_dedup_slots: HashMap<String, Vec<usize>> = HashMap::with_capacity(n);
 
         for (slot, (node, vec)) in live_entries.into_iter().enumerate() {
             raw_words[slot / 64] |= 1u64 << (slot % 64);
             uid_to_slot.insert(node.uid.clone(), slot);
             ns_uid_to_slot.insert((node.namespace.clone(), node.uid.clone()), slot);
             rowid_to_slot.insert(node.rowid_id, slot);
+            let dedup_key = crate::ugate::exact_dedup_hash(&node.namespace, &node.body);
+            exact_dedup_slots.entry(dedup_key).or_default().push(slot);
             nodes.push(node);
             vectors.extend_from_slice(&vec);
         }
@@ -348,6 +354,7 @@ impl ActiveSnapshot {
             uid_to_slot: Arc::new(uid_to_slot),
             ns_uid_to_slot: Arc::new(ns_uid_to_slot),
             rowid_to_slot: Arc::new(rowid_to_slot),
+            exact_dedup_slots: Arc::new(exact_dedup_slots),
             ivf,
             edges_by_id,
             adj_out,
@@ -459,6 +466,39 @@ impl ActiveSnapshot {
             let node = &self.nodes[slot];
             if node.is_live_recallable() {
                 return Some(node);
+            }
+        }
+        None
+    }
+
+    /// O(1) exact normalized-body duplicate lookup across live recallable nodes in `namespace`
+    /// (`HUMAN_VERIFIED` / `CONSTITUTIONAL`), checking the bounded `DeltaOverlay` first and then
+    /// the immutable compacted `exact_dedup_slots` index (respecting atomic tombstones).
+    pub fn find_live_exact_body_duplicate(
+        &self,
+        namespace: &str,
+        dedup_hex: &str,
+        norm_raw: &str,
+    ) -> Option<String> {
+        for entry in self.delta.iter_active() {
+            if entry.node.namespace == namespace
+                && entry.node.is_live_recallable()
+                && crate::util::normalize_unicode_lower(&entry.node.body) == norm_raw
+            {
+                return Some(entry.node.uid.clone());
+            }
+        }
+        if let Some(slots) = self.exact_dedup_slots.get(dedup_hex) {
+            for &slot in slots {
+                if self.is_slot_active(slot) {
+                    let node = &self.nodes[slot];
+                    if node.namespace == namespace
+                        && node.is_live_recallable()
+                        && crate::util::normalize_unicode_lower(&node.body) == norm_raw
+                    {
+                        return Some(node.uid.clone());
+                    }
+                }
             }
         }
         None
@@ -638,6 +678,7 @@ impl RcuIndex {
             uid_to_slot: Arc::clone(&snap.uid_to_slot),
             ns_uid_to_slot: Arc::clone(&snap.ns_uid_to_slot),
             rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
+            exact_dedup_slots: Arc::clone(&snap.exact_dedup_slots),
             ivf: snap.ivf.as_ref().map(Arc::clone),
             edges_by_id,
             adj_out,

@@ -128,7 +128,7 @@ pub(crate) const READ_ONLY_SAFE_SPECS: &[ReadOnlyCliSpec] = &[
     ),
     ro(
         &["stats", "quality"],
-        JSON_HELP,
+        &["--json", "--since-current-build", "-h", "--help"],
         &["--days"],
         PositionalPolicy::None,
         false,

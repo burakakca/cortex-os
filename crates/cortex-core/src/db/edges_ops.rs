@@ -178,6 +178,21 @@ pub fn get_transcript_watermark(
     .optional()
 }
 
+/// Fetch `(transcript_path, byte_offset)` for `(conversation_id, namespace)` so callers can reset
+/// the byte offset cleanly if the canonical transcript path changed.
+pub fn get_transcript_watermark_with_path(
+    conn: &Connection,
+    conversation_id: &str,
+    namespace: &str,
+) -> rusqlite::Result<Option<(String, i64)>> {
+    conn.query_row(
+        "SELECT transcript_path, byte_offset FROM transcript_watermarks WHERE conversation_id = ?1 AND namespace = ?2",
+        params![conversation_id, namespace],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
 /// Enqueue an `outbox_queue` item with sensitivity inheritance (`MAX(event_sens, matched_nodes_sens)`).
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_outbox_with_inherited_sensitivity(

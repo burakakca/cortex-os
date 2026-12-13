@@ -10,12 +10,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod hitl_stats;
 mod summarize;
 #[cfg(test)]
 mod tests;
 
+pub use hitl_stats::{UgateHitlStatsReport, query_ugate_hitl_stats_readonly};
 pub use summarize::{
     RECALL_P95_ALERT_THRESHOLD_MS, ZERO_MCP_ADVISORY_MIN_RECALLS, summarize_metrics_file_nofollow,
+    summarize_metrics_file_nofollow_with_options,
 };
 
 use crate::commands::common::{
@@ -39,7 +42,7 @@ pub(crate) const MAX_READ_METRICS_LINES: usize = 50_000;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QualityMetricEvent {
     pub ts_unix: u64,
-    /// `"pre_invocation"`, `"pre_tool_use"`, `"stop"`, or `"mcp_tool"`.
+    /// `"pre_invocation"`, `"pre_tool_use"`, `"stop"`, `"transcript_sync_completed"`, or `"mcp_tool"`.
     pub event_kind: String,
     pub harness: String,
     pub latency_ms: f64,
@@ -69,12 +72,20 @@ pub struct QualityMetricEvent {
     pub transcript_sync_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_sync_accepted: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QualityStatsReport {
     pub metrics_path: String,
     pub days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_build_version: Option<String>,
+    #[serde(default)]
+    pub excluded_other_builds: usize,
     pub total_events: usize,
     pub pre_invocation_calls: usize,
     pub pre_invocation_fastpath_skips: usize,
@@ -135,6 +146,14 @@ pub struct QualityStatsReport {
     pub stop_transcript_sync_outcomes: BTreeMap<String, usize>,
     #[serde(default)]
     pub stop_transcript_sync_accepted_total: usize,
+    #[serde(default)]
+    pub transcript_sync_completed_calls: usize,
+    #[serde(default)]
+    pub transcript_sync_completed_outcomes: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub transcript_sync_completed_accepted_total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ugate_hitl_stats: Option<UgateHitlStatsReport>,
     pub mcp_calls: usize,
     #[serde(default)]
     pub mcp_errors: usize,
@@ -192,6 +211,8 @@ pub fn record_pre_tool_metric(harness: &str, latency_ms: f64, denied_rule_id: Op
         stop_continue: None,
         transcript_sync_outcome: None,
         transcript_sync_accepted: None,
+        build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
+        git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
     });
 }
 
@@ -222,6 +243,8 @@ pub fn record_pre_invocation_metric(
         stop_continue: None,
         transcript_sync_outcome: None,
         transcript_sync_accepted: None,
+        build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
+        git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
     });
 }
 
@@ -252,6 +275,38 @@ pub fn record_stop_metric(
         stop_continue: Some(stop_continue),
         transcript_sync_outcome: transcript_sync_outcome.map(ToOwned::to_owned),
         transcript_sync_accepted,
+        build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
+        git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
+    });
+}
+
+/// Record completion telemetry for an asynchronous background transcript ingestion job.
+pub fn record_transcript_sync_completed(
+    harness: &str,
+    latency_ms: f64,
+    outcome: &str,
+    accepted_count: usize,
+) {
+    record_quality_metric_best_effort(QualityMetricEvent {
+        ts_unix: current_unix_secs(),
+        event_kind: "transcript_sync_completed".to_string(),
+        harness: harness.to_string(),
+        latency_ms,
+        fastpath_skipped: false,
+        active_count: 0,
+        revoked_count: 0,
+        scip_count: 0,
+        active_truncated: false,
+        tokens_est: 0,
+        denied_rule_id: None,
+        mcp_tool_name: None,
+        outcome_kind: Some(outcome.to_string()),
+        stop_violations: None,
+        stop_continue: None,
+        transcript_sync_outcome: Some(outcome.to_string()),
+        transcript_sync_accepted: Some(accepted_count),
+        build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
+        git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
     });
 }
 
@@ -320,6 +375,8 @@ pub fn record_mcp_tool_metric(tool_name: &str, reply: &serde_json::Value, latenc
         stop_continue: None,
         transcript_sync_outcome: None,
         transcript_sync_accepted: None,
+        build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
+        git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
     });
 }
 
@@ -355,8 +412,90 @@ fn ensure_private_parent_dir(path: &Path, euid: u32) -> io::Result<()> {
     }
 }
 
+fn metrics_rotation_lock_path(path: &Path) -> PathBuf {
+    path.with_extension("lock")
+}
+
+/// Serialize `metrics.jsonl` -> `metrics.jsonl.prev` rotation across concurrent hook and worker
+/// writers using a bounded non-blocking OS `flock`, re-checking file size under lock and refusing
+/// symlinked targets. Performs a single atomic `rename` without pre-unlinking `.prev`.
+fn rotate_metrics_file_locked(path: &Path, euid: u32) -> io::Result<()> {
+    let prev = prev_metrics_path(path);
+    if prev == path {
+        return Ok(());
+    }
+    let lock_path = metrics_rotation_lock_path(path);
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(HARNESS_O_NOFOLLOW)
+        .open(&lock_path)?;
+    let lock_meta = lock_file.metadata()?;
+    if !lock_meta.file_type().is_file() || lock_meta.uid() != euid {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "metrics rotation lock failed regular/UID check",
+        ));
+    }
+
+    let mut locked = false;
+    for attempt in 0..4u8 {
+        match lock_file.try_lock() {
+            Ok(()) => {
+                locked = true;
+                break;
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    if !locked {
+        // Another process holds the rotation lock and is rotating now; proceed to append.
+        return Ok(());
+    }
+
+    let Ok(rechecked) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if rechecked.file_type().is_symlink()
+        || !rechecked.file_type().is_file()
+        || rechecked.uid() != euid
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "metrics.jsonl failed non-symlink/regular/UID check under rotation lock",
+        ));
+    }
+    if rechecked.len() < MAX_METRICS_FILE_BYTES {
+        return Ok(());
+    }
+
+    if let Ok(prev_meta) = fs::symlink_metadata(&prev)
+        && (prev_meta.file_type().is_symlink()
+            || !prev_meta.file_type().is_file()
+            || prev_meta.uid() != euid)
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "metrics.jsonl.prev failed non-symlink/regular/UID check before rotation",
+        ));
+    }
+
+    match fs::rename(path, &prev) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Append a single JSONL telemetry record to `path` (`0600`, `O_NOFOLLOW`, bounded `<= 2 MiB`).
-/// Never writes through symlinks and rotates to `metrics.jsonl.prev` when capped.
+/// Never writes through symlinks and rotates to `metrics.jsonl.prev` under an exclusive `flock`.
 pub fn append_quality_metric_to_path(path: &Path, event: &QualityMetricEvent) -> io::Result<()> {
     let euid = current_euid();
     ensure_private_parent_dir(path, euid)?;
@@ -369,9 +508,7 @@ pub fn append_quality_metric_to_path(path: &Path, event: &QualityMetricEvent) ->
             ));
         }
         if meta.len() >= MAX_METRICS_FILE_BYTES {
-            let prev = prev_metrics_path(path);
-            let _ = fs::remove_file(&prev);
-            let _ = fs::rename(path, &prev);
+            rotate_metrics_file_locked(path, euid)?;
         }
     }
 

@@ -9,6 +9,7 @@ pub mod dispatch;
 pub mod framing;
 pub mod manifest;
 pub mod offline;
+pub(crate) mod session;
 
 pub use dispatch::{handle_mcp_request, resolve_request_origin_trace_id};
 pub use framing::{read_jsonrpc_message, write_jsonrpc_message, StdioFraming};
@@ -361,12 +362,17 @@ where
     W: Write,
     F: FnMut() -> Result<String, String>,
 {
+    let mut session_pool = session::McpUdsSessionPool::new();
     loop {
         match read_jsonrpc_message(&mut reader) {
             Ok(Some((msg, framing))) => {
-                if let Some(reply) =
-                    dispatch::handle_mcp_request_with_hash_probe(&msg, cfg, &mut on_disk_hash_probe)
-                        .await
+                if let Some(reply) = dispatch::handle_mcp_request_with_session_and_hash_probe(
+                    &msg,
+                    cfg,
+                    Some(&mut session_pool),
+                    &mut on_disk_hash_probe,
+                )
+                .await
                 {
                     write_jsonrpc_message(&mut writer, &reply, framing)?;
                     if exit_on_stale_mcp_client && reply_requires_mcp_client_reload(&reply) {

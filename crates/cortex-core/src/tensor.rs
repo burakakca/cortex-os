@@ -693,11 +693,12 @@ fn greedy_segment_pieces(
     vocab: &HashMap<String, u32>,
     unk_id: u32,
     max_piece_chars: usize,
+    max_tokens: usize,
 ) -> Vec<u32> {
     let chars: Vec<char> = normalized.chars().collect();
-    let mut ids = Vec::with_capacity(chars.len() / 2 + 2);
+    let mut ids = Vec::with_capacity((chars.len() / 2 + 2).min(max_tokens));
     let mut pos = 0usize;
-    while pos < chars.len() {
+    while pos < chars.len() && ids.len() < max_tokens {
         let end_cap = (pos + max_piece_chars).min(chars.len());
         let mut matched: Option<(usize, u32)> = None;
         for end in (pos + 1..=end_cap).rev() {
@@ -775,13 +776,13 @@ impl SpFairseqTokenizer {
         self.total_sp_pieces + 1
     }
 
-    fn segment_normalized_sp_ids(&self, normalized: &str) -> Vec<u32> {
+    fn segment_normalized_sp_ids_bounded(&self, normalized: &str, max_tokens: usize) -> Vec<u32> {
         match &self.vocab {
             SpTokenizerVocab::Greedy {
                 sp_piece_to_id,
                 max_piece_chars,
-            } => greedy_segment_pieces(normalized, sp_piece_to_id, 0, *max_piece_chars),
-            SpTokenizerVocab::Viterbi(viterbi) => viterbi.segment(normalized),
+            } => greedy_segment_pieces(normalized, sp_piece_to_id, 0, *max_piece_chars, max_tokens),
+            SpTokenizerVocab::Viterbi(viterbi) => viterbi.segment_bounded(normalized, max_tokens),
         }
     }
 
@@ -789,10 +790,10 @@ impl SpFairseqTokenizer {
     /// truncating to `max_length` (default `512`), and optionally padding with `<pad>=1`.
     pub fn encode(&self, text: &str, max_length: usize, pad_to: Option<usize>) -> EncodedXlmrBatch {
         let cap = max_length.clamp(2, E5_MAX_LENGTH);
-        let normalized = preprocess_sentencepiece_text(text);
-        let raw_sp_ids = self.segment_normalized_sp_ids(&normalized);
-
         let max_body = cap - 2;
+        let normalized = preprocess_sentencepiece_text(text);
+        let raw_sp_ids = self.segment_normalized_sp_ids_bounded(&normalized, max_body);
+
         let mut input_ids = Vec::with_capacity(cap);
         // BOS: SP `<s>` = 1 -> sp_to_xlmr_token_id(1) == 0
         input_ids.push(sp_to_xlmr_token_id(1));
@@ -883,15 +884,16 @@ impl HfXlmrReferenceTokenizer {
 
     pub fn encode(&self, text: &str, max_length: usize, pad_to: Option<usize>) -> EncodedXlmrBatch {
         let cap = max_length.clamp(2, E5_MAX_LENGTH);
+        let max_body = cap - 2;
         let normalized = preprocess_sentencepiece_text(text);
         let body_ids = greedy_segment_pieces(
             &normalized,
             &self.xlmr_piece_to_id,
             XLMR_UNK_TOKEN_ID,
             self.max_piece_chars,
+            max_body,
         );
 
-        let max_body = cap - 2;
         let mut input_ids = Vec::with_capacity(cap);
         input_ids.push(XLMR_BOS_TOKEN_ID);
         input_ids.extend(body_ids.into_iter().take(max_body));

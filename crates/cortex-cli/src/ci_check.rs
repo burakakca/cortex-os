@@ -25,9 +25,11 @@
 #![forbid(unsafe_code)]
 
 pub mod git_batch;
+pub(crate) mod git_diff;
 pub mod policy_lock;
 pub mod protected;
 pub mod tier1;
+pub(crate) mod tier1_clean;
 pub mod tier2;
 
 #[cfg(test)]
@@ -685,6 +687,7 @@ fn execute_unborn_head_ci_check(
             min_normalized_tokens: opts.min_normalized_tokens.max(1),
             max_fanout_files: opts.max_fanout_files.max(1),
             min_rename_jaccard: MIN_RENAME_JACCARD,
+            collect_moved_symbols_when_clean: true,
         };
         if let Some(ref lock) = unborn_lock {
             let ec = &lock.effective_controls;
@@ -1364,6 +1367,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
             min_normalized_tokens: opts.min_normalized_tokens.max(1),
             max_fanout_files: opts.max_fanout_files.max(1),
             min_rename_jaccard: MIN_RENAME_JACCARD,
+            collect_moved_symbols_when_clean: true,
         };
         if let Some(ref lock) = resolved_locks.effective_policy_lock {
             let ec = &lock.effective_controls;

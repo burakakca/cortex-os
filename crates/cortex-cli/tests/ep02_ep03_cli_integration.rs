@@ -1229,7 +1229,8 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
         assert_eq!(stop2_val["decision"], "stop");
     }
 
-    // Verify watermarks reached full `big_jsonl.len()` in `cortex.sqlite`!
+    // Without neural E5 (`!is_neural_e5()`), passive Stop sync MUST write zero watermarks so
+    // turns are never silently dropped before neural weights are installed.
     let verify_eng =
         CortexEngine::open(&db_path, None, None, None, 2).expect("open stop_db engine");
     let ns = cortex_cli::ipc::workspace_namespace_from_token_path(
@@ -1239,10 +1240,68 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
     )
     .unwrap();
     let conn = verify_eng.cortex_pool().acquire().unwrap();
-    let wm = cortex_core::db::get_transcript_watermark(&conn, "conv-antigravity-acp", &ns)
-        .unwrap()
-        .expect("watermark saved");
-    assert!(wm > 65_536, "watermark must advance past 64 KiB on second turn (got {wm})");
+    assert_eq!(
+        cortex_core::db::get_transcript_watermark(&conn, "conv-antigravity-acp", &ns).unwrap(),
+        None,
+        "non-neural fallback must never commit transcript watermarks"
+    );
+
+    // With a neural E5 embedder active, all 4 Antigravity surfaces verify and advance watermarks
+    // strictly on line boundaries across consecutive turns.
+    {
+        use cortex_cli::serve::RecallBackend;
+        use cortex_core::tensor::{
+            E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place,
+        };
+        struct TestNeuralAgy;
+        impl Embedder for TestNeuralAgy {
+            fn model_id(&self) -> &str {
+                MODEL_ID_CANDLE_F16
+            }
+            fn dim(&self) -> usize {
+                E5_HIDDEN_SIZE
+            }
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn embed_query(&self, _text: &str) -> Vec<f32> {
+                let mut v = vec![0.1f32; E5_HIDDEN_SIZE];
+                l2_normalize_in_place(&mut v);
+                v
+            }
+            fn embed_passage(&self, title: &str, _body: &str) -> Vec<f32> {
+                self.embed_query(title)
+            }
+        }
+        let neural_eng = Arc::new(
+            CortexEngine::open_in_memory_with_embedder(Arc::new(TestNeuralAgy))
+                .expect("open neural engine"),
+        );
+        let neural_backend = cortex_cli::serve::CortexCoreBackend::new(Arc::clone(&neural_eng))
+            .with_home_dir(fake_home.clone());
+        let acp_path = fake_home
+            .join(".gemini/antigravity-acp/brain/conv-antigravity-acp/.system_generated/logs/conv.jsonl");
+        let req = cortex_cli::ipc::IngestTranscriptRequest {
+            conversation_id: "conv-antigravity-acp".to_string(),
+            transcript_path: acp_path.to_string_lossy().into_owned(),
+            namespace: None,
+            harness: Some("antigravity".to_string()),
+            async_ack: false,
+        };
+        let r1 = neural_backend
+            .ingest_transcript(&repo_dir, &ns, None, &req)
+            .expect("neural agy turn 1");
+        let r2 = neural_backend
+            .ingest_transcript(&repo_dir, &ns, None, &req)
+            .expect("neural agy turn 2");
+        assert!(r1.watermarked_offset > 0);
+        assert!(
+            r2.watermarked_offset > r1.watermarked_offset,
+            "second neural turn must advance watermark ({} -> {})",
+            r1.watermarked_offset,
+            r2.watermarked_offset
+        );
+    }
 }
 
 #[test]
@@ -1531,9 +1590,11 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
     {
         let conn = engine.cortex_pool().acquire().unwrap();
         let wm1 = cortex_core::db::get_transcript_watermark(&conn, "uds-80k-conv", &bound_ns)
-            .unwrap()
-            .expect("wm1 must exist on daemon DB");
-        assert_eq!(wm1, 65_500, "Turn 1 must watermark exact 655 lines (65,500 bytes)");
+            .unwrap();
+        assert_eq!(
+            wm1, None,
+            "non-neural daemon embedder must NOT advance transcript watermark (zero dropped turns)"
+        );
         let outbox1: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM outbox_queue WHERE namespace = ?1",
@@ -1558,7 +1619,8 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
         );
     }
 
-    // Turn 2: Run `cortex hook-agy stop --socket <sock_path>` (`continuationActive: true`).
+    // Turn 2: Run `cortex hook-agy stop --socket <sock_path>` (`continuationActive: true`) ->
+    // skips passive transcript sync and emits `"stop"`.
     let mut stop2 = cortex_cmd()
         .current_dir(&agy_dir)
         .env("HOME", &fake_home)
@@ -1588,36 +1650,49 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
     let stop2_json: Value = serde_json::from_slice(&stop2_out.stdout).expect("parse stop2");
     assert_eq!(stop2_json["decision"], "stop");
 
+    // Verify neural streaming watermark advances line-exact by 128 utterances (`12,800` -> `25,600`)
+    // without dropping turns 129+ across consecutive syncs.
     {
-        let conn = engine.cortex_pool().acquire().unwrap();
-        let wm2 = cortex_core::db::get_transcript_watermark(&conn, "uds-80k-conv", &bound_ns)
-            .unwrap()
-            .expect("wm2 must exist");
-        assert_eq!(
-            wm2, 80_000,
-            "Turn 2 must advance watermark to full 80,000 bytes (not stuck at 65,500)"
+        use cortex_cli::serve::RecallBackend;
+        use cortex_core::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place};
+        struct TestNeural80k;
+        impl Embedder for TestNeural80k {
+            fn model_id(&self) -> &str { MODEL_ID_CANDLE_F16 }
+            fn dim(&self) -> usize { E5_HIDDEN_SIZE }
+            fn is_neural_e5(&self) -> bool { true }
+            fn embed_query(&self, _text: &str) -> Vec<f32> {
+                let mut v = vec![0.1f32; E5_HIDDEN_SIZE];
+                l2_normalize_in_place(&mut v);
+                v
+            }
+            fn embed_passage(&self, title: &str, _body: &str) -> Vec<f32> { self.embed_query(title) }
+        }
+        let neural_eng = Arc::new(
+            CortexEngine::open_in_memory_with_embedder(Arc::new(TestNeural80k))
+                .expect("open neural engine"),
         );
-        let outbox2: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM outbox_queue WHERE namespace = ?1",
-                rusqlite::params![bound_ns],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let neural_backend = cortex_cli::serve::CortexCoreBackend::new(Arc::clone(&neural_eng))
+            .with_home_dir(fake_home.clone());
+        let req_80k = cortex_cli::ipc::IngestTranscriptRequest {
+            conversation_id: "uds-80k-conv".to_string(),
+            transcript_path: tpath.to_string_lossy().into_owned(),
+            namespace: None,
+            harness: Some("antigravity".to_string()),
+            async_ack: false,
+        };
+        let r1 = neural_backend
+            .ingest_transcript(&repo_dir, &bound_ns, None, &req_80k)
+            .expect("neural turn 1");
         assert_eq!(
-            outbox2, 0,
-            "ADR-0009 §4: passive Stop-hook must never write to dormant outbox_queue"
+            r1.watermarked_offset, 12_800,
+            "Turn 1 must stop on exact line boundary at 128 utterances (12,800 bytes)"
         );
-        let shadow2: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM shadow_rule_candidates WHERE namespace = ?1",
-                rusqlite::params![bound_ns],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let r2 = neural_backend
+            .ingest_transcript(&repo_dir, &bound_ns, None, &req_80k)
+            .expect("neural turn 2");
         assert_eq!(
-            shadow2, 0,
-            "ADR-0008 §3: non-neural daemon embedder must keep passive shadow buffer at 0"
+            r2.watermarked_offset, 25_600,
+            "Turn 2 must resume at byte 12,800 and advance to 25,600 bytes (zero dropped turns)"
         );
     }
 
@@ -1656,6 +1731,7 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
             transcript_path: outside_jsonl.to_string_lossy().into_owned(),
             namespace: None,
             harness: Some("antigravity".to_string()),
+            async_ack: false,
         },
     );
     assert!(

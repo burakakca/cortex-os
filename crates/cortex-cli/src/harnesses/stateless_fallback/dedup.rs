@@ -27,6 +27,9 @@ pub const OFFLINE_DAEMON_SESSION_WARNING: &str =
 pub const STATELESS_DEDUP_TTL_SECS: u64 = 1800;
 
 const CLOCK_SKEW_TOLERANCE_SECS: u64 = 5;
+const DEDUP_PRUNE_INTERVAL_SECS: u64 = 60;
+const TIMEOUT_CIRCUIT_BREAKER_WINDOW_SECS: u64 = 30;
+const TIMEOUT_CIRCUIT_BREAKER_THRESHOLD: u32 = 2;
 const MAX_DEDUP_MARKER_FILES: usize = 512;
 const MAX_TRACKED_UIDS_PER_SESSION: usize = 256;
 
@@ -48,11 +51,11 @@ pub(super) fn current_origin_trace_id() -> Option<String> {
     std::env::var("CORTEX_ORIGIN_TRACE_ID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-pub(super) fn current_unix_time() -> (u64, u32) {
+pub(crate) fn current_unix_time() -> (u64, u32) {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-pub(super) fn is_timestamp_fresh(stored_ts: u64, now_secs: u64) -> bool {
+pub(crate) fn is_timestamp_fresh(stored_ts: u64, now_secs: u64) -> bool {
     stored_ts <= now_secs.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
         && now_secs.saturating_sub(stored_ts) < STATELESS_DEDUP_TTL_SECS
 }
@@ -179,7 +182,7 @@ fn ensure_private_dedup_chain(base: &Path, segments: &[&str], euid: u32) -> io::
     Ok(cur)
 }
 
-pub(super) fn resolve_private_dedup_dir(euid: u32) -> Option<PathBuf> {
+pub(crate) fn resolve_private_dedup_dir(euid: u32) -> Option<PathBuf> {
     let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(ch) = env_dir("CORTEX_HOME") && let Ok(d) = ensure_private_dedup_chain(&ch, &["run", "dedup"], euid) {
         return Some(d);
@@ -205,7 +208,7 @@ fn read_verified_dedup_key(key_path: &Path, euid: u32) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 
-pub(super) fn load_or_create_dedup_key(dir: &Path, euid: u32) -> Option<[u8; 32]> {
+pub(crate) fn load_or_create_dedup_key(dir: &Path, euid: u32) -> Option<[u8; 32]> {
     let key_path = dir.join(".dedup.key");
     match read_verified_dedup_key(&key_path, euid) {
         Ok(k) => return Some(k),
@@ -229,7 +232,7 @@ pub(super) fn load_or_create_dedup_key(dir: &Path, euid: u32) -> Option<[u8; 32]
     }
 }
 
-pub(super) fn read_verified_marker(path: &Path, max_bytes: u64, euid: u32) -> Option<String> {
+pub(crate) fn read_verified_marker(path: &Path, max_bytes: u64, euid: u32) -> Option<String> {
     let f = OpenOptions::new().read(true).custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK).open(path).ok()?;
     let m = f.metadata().ok()?;
     if !m.file_type().is_file() || m.uid() != euid || (m.mode() & 0o077) != 0 || m.len() > max_bytes {
@@ -238,6 +241,22 @@ pub(super) fn read_verified_marker(path: &Path, max_bytes: u64, euid: u32) -> Op
     let mut raw = String::new();
     f.take(max_bytes + 1).read_to_string(&mut raw).ok()?;
     (raw.len() as u64 <= max_bytes).then_some(raw)
+}
+
+fn maybe_prune_dedup_dir(dir: &Path, now_secs: u64) {
+    let stamp = dir.join(".last_prune");
+    if let Ok(meta) = fs::symlink_metadata(&stamp) && meta.file_type().is_file() {
+        let last = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        if last <= now_secs.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
+            && now_secs.saturating_sub(last) < DEDUP_PRUNE_INTERVAL_SECS
+        {
+            return;
+        }
+    }
+    let _ = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
+        .custom_flags(HARNESS_O_NOFOLLOW).open(&stamp)
+        .and_then(|mut f| f.write_all(format!("{now_secs}\n").as_bytes()));
+    prune_dedup_dir(dir, now_secs);
 }
 
 fn prune_dedup_dir(dir: &Path, now_secs: u64) {
@@ -263,7 +282,7 @@ fn prune_dedup_dir(dir: &Path, now_secs: u64) {
     }
 }
 
-pub(super) fn write_marker_atomic(dir: &Path, target: &Path, prefix: &str, payload: &[u8], now_secs: u64, now_nanos: u32) {
+pub(crate) fn write_marker_atomic(dir: &Path, target: &Path, prefix: &str, payload: &[u8], now_secs: u64, now_nanos: u32) {
     let seq = STATELESS_MARKER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{prefix}.{}.{seq}.{now_nanos}.tmp", std::process::id()));
     let opened = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(HARNESS_O_NOFOLLOW).open(&tmp);
@@ -271,7 +290,7 @@ pub(super) fn write_marker_atomic(dir: &Path, target: &Path, prefix: &str, paylo
         let ok = f.write_all(payload).is_ok();
         drop(f);
         if !ok || fs::rename(&tmp, target).is_err() { let _ = fs::remove_file(&tmp); }
-        else { prune_dedup_dir(dir, now_secs); }
+        else { maybe_prune_dedup_dir(dir, now_secs); }
     }
 }
 
@@ -315,65 +334,159 @@ pub fn format_offline_notice_once_for_workspace(ws: &Path, session_key_opt: Opti
     Some(OFFLINE_DAEMON_SESSION_WARNING)
 }
 
+fn compute_drift_cache_key(ws: &Path) -> Option<String> {
+    let lock_path = ws.join(crate::upgrade::MANIFEST_REL_PATH);
+    let lock_stat = match fs::symlink_metadata(&lock_path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => "absent".to_string(),
+        _ => return None,
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(b"drift-cache-v1\0");
+    h.update(crate::CORTEX_CLI_VERSION.as_bytes());
+    h.update(b"\0");
+    h.update(lock_stat.as_bytes());
+    Some(h.finalize().to_hex().as_str()[..24].to_string())
+}
+
 /// Emit a passive once-per-session workspace template drift notice (HMAC-authenticated `0700`
 /// dedup marker bounded by [`STATELESS_DEDUP_TTL_SECS`]) suggesting `cortex upgrade --dry-run`.
-/// Strictly read-only, `0` heavy init, and never blocks.
+/// Caches both clean and drifted states keyed on `(binary_version, .cortex/managed.lock.json stat)`.
 pub fn format_drift_notice_once_for_workspace(ws: &Path, session_key_opt: Option<&str>) -> Option<String> {
-    let notice = crate::upgrade::quick_drift_notice_line(ws)?;
-    let notice_hash = blake3::hash(notice.as_bytes()).to_hex().as_str()[..24].to_string();
     let Some(sid) = normalize_session_id(session_key_opt) else {
+        let notice = crate::upgrade::quick_drift_notice_line(ws)?;
+        let notice_hash = blake3::hash(notice.as_bytes()).to_hex().as_str()[..24].to_string();
         static SEEN_DRIFT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
         let key = format!("{}::{notice_hash}", ws.display());
-        let mut guard = SEEN_DRIFT
-            .get_or_init(|| Mutex::new(HashSet::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.contains(&key) {
-            return None;
-        }
-        if guard.len() >= 256 {
-            guard.clear();
-        }
+        let mut guard = SEEN_DRIFT.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains(&key) { return None; }
+        if guard.len() >= 256 { guard.clear(); }
         guard.insert(key);
         return Some(notice);
     };
     let canonical_ws = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-    let trace_opt = current_origin_trace_id();
-    let scope_hex = compute_session_scope_hex(&canonical_ws, sid, trace_opt.as_deref());
+    let scope_hex = compute_session_scope_hex(&canonical_ws, sid, current_origin_trace_id().as_deref());
     let euid = current_euid();
-    let Some(dir) = resolve_private_dedup_dir(euid) else {
-        return Some(notice);
-    };
-    let Some(dk) = load_or_create_dedup_key(&dir, euid) else {
-        return Some(notice);
-    };
+    let dir_opt = resolve_private_dedup_dir(euid);
+    let dk_opt = dir_opt.as_deref().and_then(|d| load_or_create_dedup_key(d, euid));
     let (now_secs, now_nanos) = current_unix_time();
     let prefix = format!("cortex-drift-notice-{}", &scope_hex[..24]);
-    let marker = dir.join(format!("{prefix}.seen"));
-    if let Some(raw) = read_verified_marker(&marker, 256, euid) {
+    let marker_opt = dir_opt.as_ref().map(|d| d.join(format!("{prefix}.seen")));
+    let cache_key_opt = compute_drift_cache_key(&canonical_ws);
+
+    if let (Some(marker), Some(dk), Some(cache_key)) = (marker_opt.as_ref(), dk_opt.as_ref(), cache_key_opt.as_deref())
+        && let Some(raw) = read_verified_marker(marker, 256, euid)
+    {
         let mut p = raw.trim().split('\t');
-        if let (Some(h_stored), Some(ts_s), Some(mac), None) = (p.next(), p.next(), p.next(), p.next())
+        if let (Some(st), Some(ck), Some(ts_s), Some(mac), None) = (p.next(), p.next(), p.next(), p.next(), p.next())
             && let Ok(t) = ts_s.parse::<u64>()
             && is_timestamp_fresh(t, now_secs)
-            && constant_time_eq(h_stored.as_bytes(), notice_hash.as_bytes())
+            && constant_time_eq(ck.as_bytes(), cache_key.as_bytes())
             && constant_time_eq(
-                compute_seen_entry_mac(&dk, &scope_hex, "drift-notice", &notice_hash, t).as_bytes(),
+                compute_seen_entry_mac(dk, &scope_hex, "drift-notice-v2", &format!("{st}:{ck}"), t).as_bytes(),
                 mac.as_bytes(),
             )
         {
             return None;
         }
     }
-    let mac = compute_seen_entry_mac(&dk, &scope_hex, "drift-notice", &notice_hash, now_secs);
-    write_marker_atomic(
-        &dir,
-        &marker,
-        &prefix,
-        format!("{notice_hash}\t{now_secs}\t{mac}\n").as_bytes(),
-        now_secs,
-        now_nanos,
-    );
-    Some(notice)
+
+    let notice_opt = crate::upgrade::quick_drift_notice_line(ws);
+    if let (Some(dir), Some(marker), Some(dk), Some(cache_key)) =
+        (dir_opt.as_deref(), marker_opt.as_ref(), dk_opt.as_ref(), cache_key_opt.as_deref())
+    {
+        let st = match notice_opt.as_deref() {
+            Some(notice) => format!("drifted:{}", &blake3::hash(notice.as_bytes()).to_hex().as_str()[..24]),
+            None => "clean".to_string(),
+        };
+        let mac = compute_seen_entry_mac(dk, &scope_hex, "drift-notice-v2", &format!("{st}:{cache_key}"), now_secs);
+        write_marker_atomic(dir, marker, &prefix, format!("{st}\t{cache_key}\t{now_secs}\t{mac}\n").as_bytes(), now_secs, now_nanos);
+    }
+    notice_opt
+}
+
+fn timeout_cb_marker_scope(
+    ws: &Path,
+    session_key_opt: Option<&str>,
+    query: &str,
+) -> (String, String) {
+    let sid = normalize_session_id(session_key_opt).unwrap_or("default-session");
+    let canonical_ws = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let base_scope = compute_session_scope_hex(&canonical_ws, sid, current_origin_trace_id().as_deref());
+    let prompt_tag = blake3::hash(query.trim().as_bytes()).to_hex().as_str()[..16].to_string();
+    let scope_hex = format!("{base_scope}:{prompt_tag}");
+    let prefix = format!("cortex-timeout-cb-{}-{prompt_tag}", &base_scope[..16]);
+    (scope_hex, prefix)
+}
+
+/// Return `true` when the `PreInvocation` timeout circuit breaker is currently tripped
+/// (`>= 2` consecutive timeouts within `30 s`) for `(workspace, session, trace, prompt_hash)`.
+pub fn is_timeout_circuit_open(ws: &Path, session_key_opt: Option<&str>, query: &str) -> bool {
+    let (scope_hex, prefix) = timeout_cb_marker_scope(ws, session_key_opt, query);
+    let euid = current_euid();
+    let Some(dir) = resolve_private_dedup_dir(euid) else { return false };
+    let Some(dk) = load_or_create_dedup_key(&dir, euid) else { return false };
+    let (now_secs, _) = current_unix_time();
+    let marker = dir.join(format!("{prefix}.seen"));
+    let Some(raw) = read_verified_marker(&marker, 256, euid) else { return false };
+    let mut p = raw.trim().split('\t');
+    let (Some(cnt_s), Some(ts_s), Some(mac), None) = (p.next(), p.next(), p.next(), p.next()) else {
+        return false;
+    };
+    let (Ok(cnt), Ok(prev_ts)) = (cnt_s.parse::<u32>(), ts_s.parse::<u64>()) else {
+        return false;
+    };
+    cnt >= TIMEOUT_CIRCUIT_BREAKER_THRESHOLD
+        && prev_ts <= now_secs.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
+        && now_secs.saturating_sub(prev_ts) <= TIMEOUT_CIRCUIT_BREAKER_WINDOW_SECS
+        && constant_time_eq(
+            compute_seen_entry_mac(&dk, &scope_hex, "timeout-cb", cnt_s, prev_ts).as_bytes(),
+            mac.as_bytes(),
+        )
+}
+
+/// Clear the timeout circuit-breaker marker after a successful daemon recall.
+pub fn reset_timeout_circuit_breaker(ws: &Path, session_key_opt: Option<&str>, query: &str) {
+    let (_scope_hex, prefix) = timeout_cb_marker_scope(ws, session_key_opt, query);
+    let euid = current_euid();
+    let Some(dir) = resolve_private_dedup_dir(euid) else { return };
+    let marker = dir.join(format!("{prefix}.seen"));
+    let _ = fs::remove_file(marker);
+}
+
+/// Record a `PreInvocation` daemon IPC timeout in the `0700` HMAC-authenticated marker store and
+/// return `true` once `>= 2` timeouts occur within a `30 s` window for `(workspace, session, trace, prompt_hash)`.
+pub fn record_timeout_and_should_fallback(
+    ws: &Path,
+    session_key_opt: Option<&str>,
+    query: &str,
+) -> bool {
+    let (scope_hex, prefix) = timeout_cb_marker_scope(ws, session_key_opt, query);
+    let euid = current_euid();
+    let Some(dir) = resolve_private_dedup_dir(euid) else { return false };
+    let Some(dk) = load_or_create_dedup_key(&dir, euid) else { return false };
+    let (now_secs, now_nanos) = current_unix_time();
+    let marker = dir.join(format!("{prefix}.seen"));
+
+    let mut count: u32 = 1;
+    if let Some(raw) = read_verified_marker(&marker, 256, euid) {
+        let mut p = raw.trim().split('\t');
+        if let (Some(cnt_s), Some(ts_s), Some(mac), None) = (p.next(), p.next(), p.next(), p.next())
+            && let (Ok(prev_cnt), Ok(prev_ts)) = (cnt_s.parse::<u32>(), ts_s.parse::<u64>())
+            && prev_ts <= now_secs.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
+            && now_secs.saturating_sub(prev_ts) <= TIMEOUT_CIRCUIT_BREAKER_WINDOW_SECS
+            && constant_time_eq(compute_seen_entry_mac(&dk, &scope_hex, "timeout-cb", cnt_s, prev_ts).as_bytes(), mac.as_bytes())
+        {
+            count = prev_cnt.saturating_add(1);
+        }
+    }
+    let cnt_str = count.to_string();
+    let mac = compute_seen_entry_mac(&dk, &scope_hex, "timeout-cb", &cnt_str, now_secs);
+    write_marker_atomic(&dir, &marker, &prefix, format!("{cnt_str}\t{now_secs}\t{mac}\n").as_bytes(), now_secs, now_nanos);
+    count >= TIMEOUT_CIRCUIT_BREAKER_THRESHOLD
 }
 
 /// Return `true` at most once per `(workspace, session, origin_trace, code)` within
@@ -1470,6 +1583,69 @@ mod tests {
         assert_ne!(
             compute_grant_state_hash(&workspace, &item_parent),
             compute_grant_state_hash(&workspace, &item_sub)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn timeout_circuit_breaker_trips_on_second_timeout_within_window() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-timeout-cb-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let sid = format!("sess-cb-{}", &nonce[..10]);
+
+        assert!(
+            !is_timeout_circuit_open(&ws, Some(&sid), "same prompt"),
+            "circuit starts closed"
+        );
+        assert!(
+            !record_timeout_and_should_fallback(&ws, Some(&sid), "same prompt"),
+            "first transient timeout must not trip circuit breaker"
+        );
+        assert!(!is_timeout_circuit_open(&ws, Some(&sid), "same prompt"));
+        assert!(
+            record_timeout_and_should_fallback(&ws, Some(&sid), "same prompt"),
+            "second timeout within 30s must trip circuit breaker to stateless fallback"
+        );
+        assert!(is_timeout_circuit_open(&ws, Some(&sid), "same prompt"));
+        assert!(
+            !is_timeout_circuit_open(&ws, Some(&sid), "different prompt"),
+            "circuit breaker is scoped per prompt hash"
+        );
+        reset_timeout_circuit_breaker(&ws, Some(&sid), "same prompt");
+        assert!(!is_timeout_circuit_open(&ws, Some(&sid), "same prompt"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clean_workspace_drift_cache_hits_and_invalidates_on_lock_change() {
+        use crate::upgrade::{ManagedLockManifest, write_manifest_nofollow};
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-drift-cache-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let m_clean = ManagedLockManifest::new(crate::CORTEX_CLI_VERSION);
+        write_manifest_nofollow(&ws, &m_clean).unwrap();
+        let sid = format!("sess-dc-{}", &nonce[..10]);
+
+        // First call computes clean state and caches it in the authenticated dedup marker.
+        assert!(format_drift_notice_once_for_workspace(&ws, Some(&sid)).is_none());
+        // Second call hits cached clean marker without returning a notice.
+        assert!(format_drift_notice_once_for_workspace(&ws, Some(&sid)).is_none());
+
+        // Replacing `.cortex/managed.lock.json` with an older version changes its stat fingerprint
+        // and invalidates the cached clean entry, surfacing a drift notice immediately.
+        let m_old = ManagedLockManifest::new("3.4.0");
+        write_manifest_nofollow(&ws, &m_old).unwrap();
+        let after_change = format_drift_notice_once_for_workspace(&ws, Some(&sid));
+        assert!(
+            after_change.as_deref().is_some_and(|s| s.contains("cortex upgrade --dry-run")),
+            "lockfile stat change must invalidate clean cache, got: {after_change:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

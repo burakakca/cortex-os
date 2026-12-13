@@ -671,13 +671,13 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
             .unwrap()
             .unwrap_or(0)
     };
-    assert_eq!(wm_after_1, 2, "watermark must equal messages.len() == 2");
+    assert_eq!(
+        wm_after_1, 0,
+        "ADR-0008 §3: non-neural daemon embedder must commit zero watermarks so turns are never silently dropped"
+    );
 
-    let total_persisted_after_1: i64 = {
+    {
         let conn = engine.cortex_pool().acquire().unwrap();
-        let n_cnt: i64 = conn
-            .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
-            .unwrap();
         let o_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
             .unwrap();
@@ -703,116 +703,129 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
             leaked_thought, 0,
             "`thought: true` internal reasoning parts must NEVER be ingested"
         );
-        n_cnt + s_cnt
     };
 
-    // Repeat `after-agent` with unchanged `session-*.json` -> `0` duplicates!
-    let _ = run_cortex_with_stdin(
-        &[
-            "hook-gemini",
-            "after-agent",
-            "--socket",
-            sock_path.to_str().unwrap(),
-        ],
-        &json!({
-            "session_id": "gem-sess-01",
-            "transcript_path": session_json_path.to_string_lossy(),
-            "cwd": canon_ws.to_string_lossy(),
-            "stop_hook_active": false
-        }),
-        &[("HOME", &fake_home)],
-    );
-    let total_persisted_repeat: i64 = {
-        let conn = engine.cortex_pool().acquire().unwrap();
-        let n_cnt: i64 = conn
-            .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
-            .unwrap();
-        let s_cnt: i64 = conn
-            .query_row("SELECT COUNT(*) FROM shadow_rule_candidates", [], |r| r.get(0))
-            .unwrap();
-        n_cnt + s_cnt
-    };
-    assert_eq!(
-        total_persisted_repeat, total_persisted_after_1,
-        "repeated after-agent must produce 0 duplicate rows across nodes + shadow_rule_candidates"
-    );
-
-    // Append message 3 -> watermark advances to `3`!
-    let turn2_doc = json!({
-        "sessionId": "gem-sess-01",
-        "messages": [
-            turn1_doc["messages"][0],
-            turn1_doc["messages"][1],
-            {
-                "id": "m3",
-                "type": "user",
-                "content": "Every IPC endpoint must strictly validate peer UID via LOCAL_PEERCRED or SO_PEERCRED before accepting frames."
+    // With a neural E5 embedder active, `session-*.json` watermarks advance 0 -> 2 -> 3 and
+    // reset safely on truncation (3 -> 1) with zero duplicates and zero `thought: true` leaks.
+    {
+        use cortex_cli::serve::RecallBackend;
+        use cortex_core::tensor::{
+            E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place,
+        };
+        struct MockNeuralGemini;
+        impl Embedder for MockNeuralGemini {
+            fn model_id(&self) -> &str {
+                MODEL_ID_CANDLE_F16
             }
-        ]
-    });
-    fs::write(
-        &session_json_path,
-        serde_json::to_string_pretty(&turn2_doc).unwrap(),
-    )
-    .unwrap();
+            fn dim(&self) -> usize {
+                E5_HIDDEN_SIZE
+            }
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn embed_query(&self, _text: &str) -> Vec<f32> {
+                let mut v = vec![0.1f32; E5_HIDDEN_SIZE];
+                l2_normalize_in_place(&mut v);
+                v
+            }
+            fn embed_passage(&self, title: &str, _body: &str) -> Vec<f32> {
+                self.embed_query(title)
+            }
+        }
+        let neural_eng = Arc::new(
+            CortexEngine::open_in_memory_with_embedder(Arc::new(MockNeuralGemini))
+                .expect("open neural engine"),
+        );
+        let neural_backend =
+            CortexCoreBackend::new(Arc::clone(&neural_eng)).with_home_dir(fake_home.clone());
+        let mk_req = || cortex_cli::ipc::IngestTranscriptRequest {
+            conversation_id: "gem-sess-01".to_string(),
+            transcript_path: session_json_path.to_string_lossy().into_owned(),
+            namespace: None,
+            harness: Some("gemini-legacy".to_string()),
+            async_ack: false,
+        };
 
-    let _ = run_cortex_with_stdin(
-        &[
-            "hook-gemini",
-            "after-agent",
-            "--socket",
-            sock_path.to_str().unwrap(),
-        ],
-        &json!({
-            "session_id": "gem-sess-01",
-            "transcript_path": session_json_path.to_string_lossy(),
-            "cwd": canon_ws.to_string_lossy(),
-            "stop_hook_active": false
-        }),
-        &[("HOME", &fake_home)],
-    );
-    let wm_after_2 = {
-        let conn = engine.cortex_pool().acquire().unwrap();
-        cortex_core::db::get_transcript_watermark(&conn, "gem-sess-01", &bound_ns)
-            .unwrap()
-            .unwrap_or(0)
-    };
-    assert_eq!(wm_after_2, 3);
+        let r1 = neural_backend
+            .ingest_transcript(&canon_ws, &bound_ns, None, &mk_req())
+            .expect("neural turn 1");
+        assert_eq!(r1.watermarked_offset, 2, "watermark must equal messages.len() == 2");
 
-    // Truncate/reset `session-*.json` to `1` message -> truncation-safe reset (`watermark == 1`)!
-    let reset_doc = json!({
-        "sessionId": "gem-sess-01",
-        "messages": [
-            { "id": "r1", "type": "user", "content": "ok thanks" }
-        ]
-    });
-    fs::write(
-        &session_json_path,
-        serde_json::to_string_pretty(&reset_doc).unwrap(),
-    )
-    .unwrap();
-    let _ = run_cortex_with_stdin(
-        &[
-            "hook-gemini",
-            "after-agent",
-            "--socket",
-            sock_path.to_str().unwrap(),
-        ],
-        &json!({
-            "session_id": "gem-sess-01",
-            "transcript_path": session_json_path.to_string_lossy(),
-            "cwd": canon_ws.to_string_lossy(),
-            "stop_hook_active": false
-        }),
-        &[("HOME", &fake_home)],
-    );
-    let wm_after_reset = {
-        let conn = engine.cortex_pool().acquire().unwrap();
-        cortex_core::db::get_transcript_watermark(&conn, "gem-sess-01", &bound_ns)
-            .unwrap()
-            .unwrap_or(0)
-    };
-    assert_eq!(wm_after_reset, 1);
+        let count_persisted = || -> i64 {
+            let conn = neural_eng.cortex_pool().acquire().unwrap();
+            let n_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+                .unwrap();
+            let o_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
+                .unwrap();
+            let s_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM shadow_rule_candidates", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(o_cnt, 0, "ADR-0009 §4: zero outbox_queue rows");
+            let leaked_thought: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM nodes WHERE body LIKE '%Internal model thinking%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(leaked_thought, 0, "`thought: true` parts must NEVER be ingested");
+            n_cnt + s_cnt
+        };
+        let total_persisted_after_1 = count_persisted();
+
+        // Repeat with unchanged `session-*.json` -> 0 duplicates and unchanged watermark!
+        let r1_rep = neural_backend
+            .ingest_transcript(&canon_ws, &bound_ns, None, &mk_req())
+            .expect("neural repeat");
+        assert_eq!(r1_rep.watermarked_offset, 2);
+        assert_eq!(
+            count_persisted(),
+            total_persisted_after_1,
+            "repeated after-agent must produce 0 duplicate rows across nodes + shadow_rule_candidates"
+        );
+
+        // Append message 3 -> watermark advances to `3`!
+        let turn2_doc = json!({
+            "sessionId": "gem-sess-01",
+            "messages": [
+                turn1_doc["messages"][0],
+                turn1_doc["messages"][1],
+                {
+                    "id": "m3",
+                    "type": "user",
+                    "content": "Every IPC endpoint must strictly validate peer UID via LOCAL_PEERCRED or SO_PEERCRED before accepting frames."
+                }
+            ]
+        });
+        fs::write(
+            &session_json_path,
+            serde_json::to_string_pretty(&turn2_doc).unwrap(),
+        )
+        .unwrap();
+        let r2 = neural_backend
+            .ingest_transcript(&canon_ws, &bound_ns, None, &mk_req())
+            .expect("neural turn 2");
+        assert_eq!(r2.watermarked_offset, 3);
+
+        // Truncate/reset `session-*.json` to `1` message -> truncation-safe reset (`watermark == 1`)!
+        let reset_doc = json!({
+            "sessionId": "gem-sess-01",
+            "messages": [
+                { "id": "r1", "type": "user", "content": "ok thanks" }
+            ]
+        });
+        fs::write(
+            &session_json_path,
+            serde_json::to_string_pretty(&reset_doc).unwrap(),
+        )
+        .unwrap();
+        let r_reset = neural_backend
+            .ingest_transcript(&canon_ws, &bound_ns, None, &mk_req())
+            .expect("neural reset");
+        assert_eq!(r_reset.watermarked_offset, 1);
+    }
 
     // 3. Spoofed `~/.gemini/oauth_creds.json` MUST be rejected (`EXIT 78` on `ingest-hook --transcript`)!
     let oauth_path = fake_home.join(".gemini/oauth_creds.json");

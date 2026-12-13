@@ -16,9 +16,9 @@ use crate::grants::{
 };
 use crate::harnesses::guard_core::{
     is_suppression_exempt_non_code_path, resolve_effective_cortex_home_with_override,
-    resolve_git_head_oid,
 };
 use crate::harnesses::path_policy::PathContext;
+use crate::harnesses::stop_index::{RepoHeadState, detect_repo_head_state};
 pub use crate::harnesses::stop_gate_diag::{
     CORTEX_MERGE_SIDECAR_SUFFIX, MAX_STOP_DIAGNOSTIC_ITEMS, StopHookDecision, Tier1StopScanResult,
     decide_stop_action, decide_stop_action_for_scan, decide_stop_action_with_details,
@@ -33,7 +33,8 @@ use crate::harnesses::stop_gate_diag::{
 };
 use crate::harnesses::stop_policy::{
     is_step2_ignored_protected_candidate_ctx, is_stop_protected_or_merge_sidecar_ctx,
-    run_git_ls_files_ignored_for_stop, seed_stop_temp_index_from_git_index,
+    load_stop_strictest_repo_path_policy_with_reader, run_git_ls_files_ignored_for_stop,
+    seed_stop_temp_index_from_git_index,
 };
 pub use crate::harnesses::stop_policy::{
     is_stop_protected_or_merge_sidecar_with_policy, load_stop_strictest_repo_path_policy,
@@ -49,22 +50,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Canonical Git empty-tree SHA-1 OID used to diff unborn-`HEAD` repositories (`M9`).
 const GIT_EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-/// Top-level workspace markers indicating a governed repository even if `.git` was removed (`M9`).
-const GOVERNED_WORKSPACE_MARKERS: &[&str] = &[
-    ".cortex",
-    "_genesis",
-    ".agents",
-    ".claude",
-    ".cursor",
-    ".opencode",
-    ".pi",
-    ".gemini",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "GEMINI.md",
-    "policy.lock.json",
-];
 
 static STOP_IDX_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -143,102 +128,6 @@ pub(crate) fn create_private_stop_index_dir() -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "failed allocating unique private 0700 stop index directory",
     ))
-}
-
-// ============================================================================
-// Unborn `HEAD` / Corrupt-Repo Detection (`M9`)
-// ============================================================================
-
-struct CommittedHeadInfo {
-    head_oid: String,
-    head_tree_oid: Option<String>,
-    git_index_path: Option<PathBuf>,
-}
-
-enum RepoHeadState {
-    Commit(CommittedHeadInfo),
-    Unborn,
-    NonGitClean,
-    FailClosed(String),
-}
-
-fn is_valid_git_oid_hex(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn workspace_has_governance_markers(workspace_root: &Path) -> bool {
-    GOVERNED_WORKSPACE_MARKERS
-        .iter()
-        .any(|marker| fs::symlink_metadata(workspace_root.join(marker)).is_ok())
-}
-
-fn detect_repo_head_state(workspace_root: &Path) -> RepoHeadState {
-    if let Ok(out) = Command::new("git")
-        .current_dir(workspace_root)
-        .args([
-            "rev-parse",
-            "HEAD^{commit}",
-            "HEAD^{tree}",
-            "--git-path",
-            "index",
-        ])
-        .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut lines = text.lines();
-        if let (Some(head_oid), Some(head_tree_oid), Some(raw_index_path), None) = (
-            lines.next().map(str::trim),
-            lines.next().map(str::trim),
-            lines.next().map(str::trim),
-            lines.next(),
-        ) && is_valid_git_oid_hex(head_oid)
-            && is_valid_git_oid_hex(head_tree_oid)
-        {
-            let git_index_path = (!raw_index_path.is_empty()).then(|| {
-                let p = Path::new(raw_index_path);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    workspace_root.join(p)
-                }
-            });
-            return RepoHeadState::Commit(CommittedHeadInfo {
-                head_oid: head_oid.to_string(),
-                head_tree_oid: Some(head_tree_oid.to_string()),
-                git_index_path,
-            });
-        }
-        if let Some(head_oid) = resolve_git_head_oid(workspace_root) {
-            return RepoHeadState::Commit(CommittedHeadInfo {
-                head_oid,
-                head_tree_oid: None,
-                git_index_path: None,
-            });
-        }
-    }
-
-    let inside_worktree = Command::new("git")
-        .current_dir(workspace_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
-    if inside_worktree {
-        return RepoHeadState::Unborn;
-    }
-
-    if fs::symlink_metadata(workspace_root.join(".git")).is_ok() {
-        return RepoHeadState::FailClosed(
-            "[SNAPSHOT_ERROR] corrupt or unreadable .git repository".to_string(),
-        );
-    }
-    if workspace_has_governance_markers(workspace_root) {
-        return RepoHeadState::FailClosed(
-            "[SNAPSHOT_ERROR] governed workspace missing git repository/HEAD".to_string(),
-        );
-    }
-    RepoHeadState::NonGitClean
 }
 
 // ============================================================================
@@ -376,7 +265,16 @@ fn run_add_and_write_tree(workspace_root: &Path, tmp_index: &Path) -> Result<Str
     let add_out = Command::new("git")
         .current_dir(workspace_root)
         .env("GIT_INDEX_FILE", tmp_index)
-        .args(["add", "-A"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.ignoreStat=false",
+            "add",
+            "-A",
+        ])
         .output();
     if add_out.map(|o| !o.status.success()).unwrap_or(true) {
         return Err("[SNAPSHOT_ERROR] git add -A failed");
@@ -449,23 +347,41 @@ fn snapshot_working_tree_tier1_scan_inner(
             RepoHeadState::FailClosed(msg) => return non_tamper_error_scan(msg),
         };
 
-    let strictest_policy =
-        match load_stop_strictest_repo_path_policy(workspace_root, has_committed_head) {
-            Ok(p) => p,
-            Err(err_msg) => {
-                let clean = err_msg
-                    .strip_prefix("POLICY_TAMPER_DETECTED: ")
-                    .unwrap_or(&err_msg);
-                return Tier1StopScanResult {
-                    total_violations: 1,
-                    tamper_violations: 1,
-                    non_tamper_violations: 0,
-                    details: vec![format!(
-                        "[POLICY_TAMPER_DETECTED] policy.lock.json ({clean})"
-                    )],
-                };
-            }
-        };
+    let mut shared_batch = crate::ci_check::GitBatchBlobReader::new_scoped(workspace_root);
+    if has_committed_head {
+        let _ = shared_batch.ensure_scoped_tree_index(
+            &head_oid,
+            &[
+                ".cortex",
+                ".cortex/rules",
+                ".cortex-pack",
+                cortex_core::POLICY_LOCK_FILENAME,
+                "_genesis",
+                "_genesis/constitution.yaml",
+            ],
+        );
+    }
+    let (strictest_policy, head_lock_opt) = match load_stop_strictest_repo_path_policy_with_reader(
+        workspace_root,
+        has_committed_head,
+        &head_oid,
+        &mut shared_batch,
+    ) {
+        Ok(pair) => pair,
+        Err(err_msg) => {
+            let clean = err_msg
+                .strip_prefix("POLICY_TAMPER_DETECTED: ")
+                .unwrap_or(&err_msg);
+            return Tier1StopScanResult {
+                total_violations: 1,
+                tamper_violations: 1,
+                non_tamper_violations: 0,
+                details: vec![format!(
+                    "[POLICY_TAMPER_DETECTED] policy.lock.json ({clean})"
+                )],
+            };
+        }
+    };
     let path_ctx = PathContext::new_with_policy(workspace_root, home_dir_opt, strictest_policy);
 
     let Ok(tmp_dir) = create_private_stop_index_dir() else {
@@ -525,74 +441,72 @@ fn snapshot_working_tree_tier1_scan_inner(
             }
         };
 
-        // 1. Modified/added/deleted tracked + untracked paths in `<snap_tree>` vs `HEAD` (or empty tree).
-        // `--no-renames` guarantees `git mv` of a protected file emits the deleted protected source path.
-        // Skipped on clean tracked trees (`snap_tree == HEAD^{tree}`) where the diff is empty (`DF-314-42`).
+        // 1. Modified/added/deleted/renamed tracked + untracked paths in `<snap_tree>` vs `HEAD`.
+        // Inspects BOTH `old_path` and `new_path` on renames (`ADR-0010` §2.4) and reuses the
+        // parsed diff entries during Tier-1 AST scanning so only a single `git diff` subprocess runs on dirty trees.
+        let mut step1_diff_entries: Option<Vec<crate::ci_check::git_batch::DiffFileEntry>> = None;
         if !is_clean_tree {
-            match Command::new("git")
-                .current_dir(workspace_root)
-                .args([
-                    "-c",
-                    "core.quotePath=false",
-                    "diff",
-                    "-z",
-                    "--no-renames",
-                    "--name-only",
-                    base_tree_ref,
-                    &snap_tree,
-                ])
-                .output()
-            {
-                Ok(diff_names) if diff_names.status.success() => {
-                    let mut recs: Vec<&[u8]> = diff_names.stdout.split(|&b| b == 0).collect();
-                    if recs.last().copied() == Some(&b""[..]) {
-                        recs.pop();
-                    }
-                    for raw in recs {
-                        if raw.is_empty() {
-                            continue;
+            let diff_base = if has_committed_head {
+                head_oid.as_str()
+            } else {
+                base_tree_ref
+            };
+            match crate::ci_check::git_batch::collect_diff_entries_and_renames(
+                workspace_root,
+                diff_base,
+                &snap_tree,
+                None,
+            ) {
+                Ok((entries, _)) => {
+                    let mut check_rel = |rel: &str| {
+                        let is_quoted = rel.starts_with('"') || rel.ends_with('"');
+                        let is_merge_sidecar = strip_cortex_merge_sidecar_suffix(rel).is_some();
+                        if is_quoted
+                            || (is_stop_protected_or_merge_sidecar_ctx(rel, &path_ctx)
+                                && (is_merge_sidecar
+                                    || !is_tier2_stop_exempt(
+                                        workspace_root,
+                                        rel,
+                                        &head_oid,
+                                        session_id,
+                                        home_dir_opt,
+                                        cortex_home_override,
+                                        &path_ctx.policy,
+                                    )))
+                        {
+                            record_tamper(
+                                &mut tamper_violations,
+                                &mut details,
+                                format!("[POLICY_TAMPER_DETECTED] {rel}"),
+                            );
                         }
-                        match std::str::from_utf8(raw) {
-                            Ok(rel) => {
-                                let is_quoted = rel.starts_with('"') || rel.ends_with('"');
-                                let is_merge_sidecar =
-                                    strip_cortex_merge_sidecar_suffix(rel).is_some();
-                                if is_quoted
-                                    || (is_stop_protected_or_merge_sidecar_ctx(rel, &path_ctx)
-                                        && (is_merge_sidecar
-                                            || !is_tier2_stop_exempt(
-                                                workspace_root,
-                                                rel,
-                                                &head_oid,
-                                                session_id,
-                                                home_dir_opt,
-                                                cortex_home_override,
-                                                &path_ctx.policy,
-                                            )))
-                                {
-                                    record_tamper(
-                                        &mut tamper_violations,
-                                        &mut details,
-                                        format!("[POLICY_TAMPER_DETECTED] {rel}"),
-                                    );
-                                }
-                            }
-                            Err(_) => {
-                                record_tamper(
-                                    &mut tamper_violations,
-                                    &mut details,
-                                    "[POLICY_TAMPER_DETECTED] <non-utf8-path>".to_string(),
-                                );
-                            }
+                    };
+                    for entry in &entries {
+                        if let crate::ci_check::git_batch::DiffFileKind::Renamed { old_path } =
+                            &entry.kind
+                        {
+                            check_rel(old_path);
                         }
+                        check_rel(&entry.path);
                     }
+                    step1_diff_entries = Some(entries);
                 }
-                _ => {
-                    record_non_tamper(
-                        &mut non_tamper_violations,
-                        &mut details,
-                        "[SNAPSHOT_ERROR] git diff --no-renames --name-only failed".to_string(),
-                    );
+                Err((code, msg)) => {
+                    if code == crate::exit_codes::POLICY_TAMPER_DETECTED
+                        || msg.contains("POLICY_TAMPER_DETECTED")
+                    {
+                        record_tamper(
+                            &mut tamper_violations,
+                            &mut details,
+                            format!("[POLICY_TAMPER_DETECTED] {msg}"),
+                        );
+                    } else {
+                        record_non_tamper(
+                            &mut non_tamper_violations,
+                            &mut details,
+                            format!("[SNAPSHOT_ERROR] {msg}"),
+                        );
+                    }
                 }
             }
         }
@@ -722,11 +636,24 @@ fn snapshot_working_tree_tier1_scan_inner(
         // Skipped only on unborn `HEAD` where no committed `HEAD:.cortex/rules` exist yet
         // (working-tree `.cortex/rules` mutations are already blocked by step 1 above).
         if has_committed_head {
-            match crate::ci_check::evaluate_tier1_snapshot_ast_diff(
-                workspace_root,
-                "HEAD",
-                &snap_tree,
-            ) {
+            let tier1_res = if let Some(base_tree_oid) = head_tree_oid.as_deref() {
+                crate::ci_check::tier1::evaluate_tier1_snapshot_ast_diff_with_context(
+                    workspace_root,
+                    &mut shared_batch,
+                    &head_oid,
+                    base_tree_oid,
+                    &snap_tree,
+                    Some(head_lock_opt.as_ref()),
+                    step1_diff_entries.as_deref(),
+                )
+            } else {
+                crate::ci_check::evaluate_tier1_snapshot_ast_diff(
+                    workspace_root,
+                    "HEAD",
+                    &snap_tree,
+                )
+            };
+            match tier1_res {
                 Ok(tier1_report) => {
                     if tier1_report.fanout_limit_reached {
                         record_non_tamper(

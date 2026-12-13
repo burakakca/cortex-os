@@ -22,10 +22,12 @@
 #![forbid(unsafe_code)]
 
 use super::artifacts::{VerifiedNeuralArtifacts, MAX_MODEL_WEIGHTS_BYTES};
+use super::gelu_op::apply_fast_gelu_erf;
 use super::{
     bert_position_ids, masked_mean_pool_and_l2_normalize, roberta_position_ids, PositionIdScheme,
     XlmrConfig, E5_QUERY_MAX_SEQ_LEN,
 };
+use crate::runtime_init::InferencePermitPool;
 use candle_core::{DType, Device, Module, Tensor, D};
 use candle_nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear, VarBuilder};
 use cortex_core::{
@@ -144,16 +146,18 @@ impl XlmrSelfAttention {
         extended_attention_mask: Option<&Tensor>,
     ) -> candle_core::Result<Tensor> {
         let (b, seq_len, hidden_size) = hidden_states.dims3()?;
-        let q = self.transpose_for_scores(&self.query.forward(hidden_states)?)?;
+        // Scale `q` (`[B, H, L, D]`) prior to `matmul` rather than scaling `scores` (`[B, H, L, L]`),
+        // and pass transposed `k_t` directly since BLAS/Accelerate `sgemm` handles `transa = 'T'`.
+        let q = (self.transpose_for_scores(&self.query.forward(hidden_states)?)? * self.scale)?;
         let k = self.transpose_for_scores(&self.key.forward(hidden_states)?)?;
         let v = self.transpose_for_scores(&self.value.forward(hidden_states)?)?;
 
-        let k_t = k.transpose(D::Minus2, D::Minus1)?.contiguous()?;
-        let mut scores = (q.matmul(&k_t)? * self.scale)?;
+        let k_t = k.transpose(D::Minus2, D::Minus1)?;
+        let mut scores = q.matmul(&k_t)?;
         if let Some(mask) = extended_attention_mask {
             scores = scores.broadcast_add(mask)?;
         }
-        let probs = candle_nn::ops::softmax_last_dim(&scores.contiguous()?)?;
+        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
         let context = probs
             .matmul(&v)?
             .transpose(1, 2)?
@@ -216,7 +220,8 @@ impl XlmrIntermediate {
     }
 
     fn forward(&self, hidden_states: &Tensor) -> candle_core::Result<Tensor> {
-        self.dense.forward(hidden_states)?.gelu_erf()
+        let projected = self.dense.forward(hidden_states)?;
+        apply_fast_gelu_erf(&projected)
     }
 }
 
@@ -397,8 +402,7 @@ impl XlmrEncoderModel {
         }
 
         hidden
-            .contiguous()
-            .and_then(|t| t.flatten_all())
+            .flatten_all()
             .and_then(|t| t.to_vec1::<f32>())
             .map_err(|e| format!("failed extracting final XLM-R hidden states: {e}"))
     }
@@ -408,6 +412,7 @@ impl XlmrEncoderModel {
 pub struct CandleXlmrEmbedder {
     model: XlmrEncoderModel,
     tokenizer: SpFairseqTokenizer,
+    permits: InferencePermitPool,
 }
 
 impl CandleXlmrEmbedder {
@@ -426,7 +431,11 @@ impl CandleXlmrEmbedder {
         config: XlmrConfig,
     ) -> Result<Self, String> {
         let model = XlmrEncoderModel::from_safetensors_bytes(weights_bytes, config)?;
-        Ok(Self { model, tokenizer })
+        Ok(Self {
+            model,
+            tokenizer,
+            permits: InferencePermitPool::for_host_parallelism(),
+        })
     }
 
     /// Load from disk strictly via single-pass `O_NOFOLLOW` `SHA-256` verification (zero `mmap`).
@@ -454,6 +463,7 @@ impl CandleXlmrEmbedder {
 
     /// Execute the full XLM-R encoder + masked mean pooling + L2 norm on a pre-tokenized sequence.
     pub fn embed_encoded(&self, seq: &EncodedSequence) -> Result<Vec<f32>, String> {
+        let _permit = self.permits.acquire();
         let seq_len = seq.input_ids.len().min(self.model.config.max_seq_len);
         let hidden = self.model.forward_hidden_states(seq)?;
         masked_mean_pool_and_l2_normalize(

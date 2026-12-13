@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::{MAX_READ_METRICS_LINES, QualityMetricEvent, QualityStatsReport, prev_metrics_path};
+use super::{
+    MAX_READ_METRICS_LINES, QualityMetricEvent, QualityStatsReport, hitl_stats, prev_metrics_path,
+};
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -31,6 +33,8 @@ fn read_metrics_file_nofollow(
     path: &Path,
     cutoff: u64,
     max_lines: usize,
+    build_version_filter: Option<&str>,
+    excluded_other_builds: &mut usize,
     events: &mut Vec<QualityMetricEvent>,
 ) -> Result<usize, String> {
     match fs::symlink_metadata(path) {
@@ -80,7 +84,15 @@ fn read_metrics_file_nofollow(
                 if let Ok(ev) = serde_json::from_str::<QualityMetricEvent>(trimmed)
                     && ev.ts_unix >= cutoff
                 {
-                    events.push(ev);
+                    if let Some(req_ver) = build_version_filter {
+                        if ev.build_version.as_deref() == Some(req_ver) {
+                            events.push(ev);
+                        } else {
+                            *excluded_other_builds = excluded_other_builds.saturating_add(1);
+                        }
+                    } else {
+                        events.push(ev);
+                    }
                 }
             }
             Ok(lines_read)
@@ -95,16 +107,43 @@ pub fn summarize_metrics_file_nofollow(
     days: u32,
     now_unix: u64,
 ) -> Result<QualityStatsReport, String> {
+    summarize_metrics_file_nofollow_with_options(path, days, now_unix, None)
+}
+
+/// Read and summarize local `metrics.jsonl` (plus `.jsonl.prev` backfill and optional read-only
+/// sibling `cortex.sqlite` U-Gate HITL aggregate counts), optionally filtering events to a single
+/// `build_version`.
+pub fn summarize_metrics_file_nofollow_with_options(
+    path: &Path,
+    days: u32,
+    now_unix: u64,
+    build_version_filter: Option<&str>,
+) -> Result<QualityStatsReport, String> {
     let cutoff = now_unix.saturating_sub((days as u64).saturating_mul(86_400));
     let mut events: Vec<QualityMetricEvent> = Vec::new();
+    let mut excluded_other_builds = 0usize;
 
-    let primary_lines =
-        read_metrics_file_nofollow(path, cutoff, MAX_READ_METRICS_LINES, &mut events)?;
+    let primary_lines = read_metrics_file_nofollow(
+        path,
+        cutoff,
+        MAX_READ_METRICS_LINES,
+        build_version_filter,
+        &mut excluded_other_builds,
+        &mut events,
+    )?;
     let prev = prev_metrics_path(path);
     if prev != path {
         let remaining = MAX_READ_METRICS_LINES.saturating_sub(primary_lines);
-        let _ = read_metrics_file_nofollow(&prev, cutoff, remaining, &mut events)?;
+        let _ = read_metrics_file_nofollow(
+            &prev,
+            cutoff,
+            remaining,
+            build_version_filter,
+            &mut excluded_other_builds,
+            &mut events,
+        )?;
     }
+    let ugate_hitl_stats = hitl_stats::query_ugate_hitl_stats_readonly(path)?;
 
     let mut pre_inv_calls = 0usize;
     let mut pre_inv_skips = 0usize;
@@ -134,6 +173,9 @@ pub fn summarize_metrics_file_nofollow(
     let mut stop_outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut stop_transcript_sync_outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut stop_transcript_sync_accepted_total = 0usize;
+    let mut transcript_sync_completed_calls = 0usize;
+    let mut transcript_sync_completed_outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut transcript_sync_completed_accepted_total = 0usize;
     let mut mcp_calls = 0usize;
     let mut mcp_errors = 0usize;
     let mut mcp_latencies: Vec<f64> = Vec::new();
@@ -239,6 +281,24 @@ pub fn summarize_metrics_file_nofollow(
                 if let Some(accepted) = ev.transcript_sync_accepted {
                     stop_transcript_sync_accepted_total =
                         stop_transcript_sync_accepted_total.saturating_add(accepted);
+                }
+            }
+            "transcript_sync_completed" => {
+                transcript_sync_completed_calls += 1;
+                if let Some(sync_outcome) = ev
+                    .transcript_sync_outcome
+                    .as_deref()
+                    .or(ev.outcome_kind.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *transcript_sync_completed_outcomes
+                        .entry(sync_outcome.to_string())
+                        .or_insert(0) += 1;
+                }
+                if let Some(accepted) = ev.transcript_sync_accepted {
+                    transcript_sync_completed_accepted_total =
+                        transcript_sync_completed_accepted_total.saturating_add(accepted);
                 }
             }
             "mcp_tool" => {
@@ -361,6 +421,8 @@ pub fn summarize_metrics_file_nofollow(
     Ok(QualityStatsReport {
         metrics_path: path.display().to_string(),
         days,
+        filter_build_version: build_version_filter.map(ToOwned::to_owned),
+        excluded_other_builds,
         total_events: events.len(),
         pre_invocation_calls: pre_inv_calls,
         pre_invocation_fastpath_skips: pre_inv_skips,
@@ -397,6 +459,10 @@ pub fn summarize_metrics_file_nofollow(
         stop_outcomes,
         stop_transcript_sync_outcomes,
         stop_transcript_sync_accepted_total,
+        transcript_sync_completed_calls,
+        transcript_sync_completed_outcomes,
+        transcript_sync_completed_accepted_total,
+        ugate_hitl_stats,
         mcp_calls,
         mcp_errors,
         mcp_error_rate,

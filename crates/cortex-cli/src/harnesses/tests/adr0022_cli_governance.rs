@@ -408,6 +408,7 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "cortex scip --json 2>&1",
         "cortex adr lint docs/adr 2>/dev/null",
         "cortex stats quality --days 7 --json",
+        "cortex stats quality --days 7 --since-current-build --json",
         "cortex audit verify --json",
         "cortex audit revisions --limit 10",
         "cortex audit revisions --entity-id ADR-0019 --json",

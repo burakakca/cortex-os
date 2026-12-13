@@ -185,7 +185,7 @@ pub struct SocraticResponse {
     pub related_decisions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestTranscriptRequest {
     pub conversation_id: String,
     pub transcript_path: String,
@@ -195,13 +195,39 @@ pub struct IngestTranscriptRequest {
     /// `"antigravity" | "gemini-legacy" | "claude" | "cursor" | "opencode" | "pi"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
+    /// When `true`, the daemon validates BOLA/delta/prefilter synchronously and returns immediately
+    /// after enqueueing surviving sentences onto the coalesced background ingest worker.
+    #[serde(default)]
+    pub async_ack: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestTranscriptResponse {
     pub accepted_count: usize,
     pub dropped_count: usize,
     pub watermarked_offset: u64,
+    #[serde(default)]
+    pub queued: bool,
+    #[serde(default)]
+    pub parsed_utterances: usize,
+    #[serde(default)]
+    pub parsed_sentences: usize,
+    #[serde(default)]
+    pub oversized_lines_skipped: usize,
+    #[serde(default)]
+    pub prefilter_dropped: usize,
+    #[serde(default)]
+    pub duplicate_dropped: usize,
+    #[serde(default)]
+    pub neural_unavailable_dropped: usize,
+    #[serde(default)]
+    pub subagent_quarantined: usize,
+    #[serde(default)]
+    pub decision_head_dropped: usize,
+    #[serde(default)]
+    pub shadow_staged: usize,
+    #[serde(default)]
+    pub escalated_conflict: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

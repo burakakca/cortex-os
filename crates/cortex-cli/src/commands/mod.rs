@@ -225,8 +225,14 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                 StatsSubcommand::Quality {
                     days,
                     metrics_file,
+                    since_current_build,
                     json,
-                } => admin_cmd::run_stats_quality_cli_impl(days, metrics_file, json),
+                } => admin_cmd::run_stats_quality_cli_impl(
+                    days,
+                    metrics_file,
+                    since_current_build,
+                    json,
+                ),
             }
         }
         Commands::Gc(args) => {
@@ -387,7 +393,9 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             scip_eval::run_eval_cli(args)
         }
         Commands::Serve(args) => {
-            if let Err(e) = heavy_gate.get_or_try_init(|| init_cortex_runtimes(args.workers)) {
+            let compute_threads =
+                crate::runtime_init::resolve_compute_thread_budget(args.compute_threads);
+            if let Err(e) = heavy_gate.get_or_try_init(|| init_cortex_runtimes(compute_threads)) {
                 eprintln!("runtime initialization failed: {e}");
                 return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
             }

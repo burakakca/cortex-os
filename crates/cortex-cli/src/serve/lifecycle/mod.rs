@@ -148,8 +148,11 @@ pub fn validate_hello_frame_with_peer(
     );
 
     // Enforce verified `policy.lock.json` integrity, `egress_mode` floor, and `required_axiom_ids`
-    // fail-closed during `HELLO` (`ADR-0003`). Workspaces without `policy.lock.json` pass cleanly.
-    if let Some(lock) = cortex_core::verify_policy_lock_nofollow(&resolved_repo_root)
+    // fail-closed during `HELLO` (reusing `CortexCoreBackend`'s stat-fingerprint policy cache when
+    // available). Workspaces without `policy.lock.json` pass cleanly.
+    if let Some(cb) = state.backend.as_cortex_backend() {
+        cb.verify_hello_policy_lock_cached(&resolved_repo_root, effective_egress_mode)?;
+    } else if let Some(lock) = cortex_core::verify_policy_lock_nofollow(&resolved_repo_root)
         .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?
     {
         cortex_core::check_egress_allowed(&lock.effective_controls, effective_egress_mode)
@@ -209,10 +212,13 @@ pub fn validate_hello_frame_with_peer(
     })
 }
 
-/// Returns `true` for CPU-, neural-, or I/O-heavy RPCs that MUST run on Tokio's blocking pool
-/// so concurrent lightweight frames (`HELLO`, `Status`, `Shutdown`) never starve on `--workers 2`.
+const MAX_CONCURRENT_DAEMON_CONNS: usize = 128;
+const DAEMON_IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Returns `true` for CPU-, neural-, or I/O-heavy RPCs gated behind `heavy_rpc_semaphore`
+/// so lightweight `HELLO`, `Status`, `RequestAccess`, and `Shutdown` frames never starve.
 #[inline]
-fn should_offload_to_blocking(req: &IpcRequest) -> bool {
+fn is_heavy_compute_rpc(req: &IpcRequest) -> bool {
     matches!(
         req,
         IpcRequest::RecallContext(_)
@@ -224,6 +230,13 @@ fn should_offload_to_blocking(req: &IpcRequest) -> bool {
     )
 }
 
+/// Returns `true` for lightweight RPCs that still perform synchronous filesystem or SQLite I/O
+/// and should run on unthrottled Tokio blocking slots rather than on async workers.
+#[inline]
+fn is_light_blocking_rpc(req: &IpcRequest) -> bool {
+    matches!(req, IpcRequest::Status | IpcRequest::RequestAccess(_))
+}
+
 async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let Ok(peer_creds) = verify_stream_peer_credentials(&stream) else {
         return;
@@ -233,14 +246,31 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let mut session: Option<AuthenticatedSession> = None;
 
     loop {
-        let next_msg = match conn.recv_frame::<IpcRequest>().await {
-            Ok(Some(req)) => req,
-            Ok(None) | Err(_) => return,
+        let next_msg = match tokio::time::timeout(
+            DAEMON_IDLE_CONN_TIMEOUT,
+            conn.recv_frame::<IpcRequest>(),
+        )
+        .await
+        {
+            Ok(Ok(Some(req))) => req,
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return,
         };
 
         match (&session, next_msg) {
             (None, IpcRequest::Hello(hello)) => {
-                match validate_hello_frame_with_peer(&hello, &state, Some(peer_creds)) {
+                let state_for_hello = Arc::clone(&state);
+                let hello_res = tokio::task::spawn_blocking(move || {
+                    validate_hello_frame_with_peer(&hello, &state_for_hello, Some(peer_creds))
+                })
+                .await;
+                let verified_res = match hello_res {
+                    Ok(res) => res,
+                    Err(join_err) => Err((
+                        "HELLO_WORKER_ERROR".to_string(),
+                        format!("HELLO validation worker failed: {join_err}"),
+                    )),
+                };
+                match verified_res {
                     Ok(verified) => {
                         let daemon_model_id = state
                             .backend
@@ -285,10 +315,30 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
                 return;
             }
             (Some(sess), req) => {
-                let (resp, close_after) = if should_offload_to_blocking(&req) {
-                    let sess_owned = sess.clone();
+                let heavy = is_heavy_compute_rpc(&req);
+                let offload = heavy || is_light_blocking_rpc(&req);
+                let (resp, close_after) = if offload {
+                    let _heavy_permit = if heavy {
+                        match Arc::clone(&state.heavy_rpc_semaphore).acquire_owned().await {
+                            Ok(p) => Some(p),
+                            Err(_) => return,
+                        }
+                    } else {
+                        None
+                    };
+                    let mut sess_owned = sess.clone();
                     let state_owned = Arc::clone(&state);
                     match tokio::task::spawn_blocking(move || {
+                        // On persistent `strictly_local` sessions, downgrade immediately to
+                        // `cloud_llm` if `local_endpoint.json` was revoked after `HELLO`.
+                        if sess_owned.effective_egress_mode == "strictly_local"
+                            && !state_owned.config.local_endpoint_verified
+                            && !crate::ipc::verify_local_endpoint_from_config(
+                                &sess_owned.canonical_workspace_root,
+                            )
+                        {
+                            sess_owned.effective_egress_mode = "cloud_llm";
+                        }
                         dispatch_authenticated_request(
                             &sess_owned,
                             &peer_creds,
@@ -328,6 +378,8 @@ pub async fn serve_with_listener(
         let _ = notify_systemd_ready()?;
     }
 
+    let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DAEMON_CONNS));
+
     loop {
         if state.shutdown_flag.load(Ordering::SeqCst) {
             break;
@@ -337,8 +389,13 @@ pub async fn serve_with_listener(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _addr)) => {
+                        let Ok(conn_permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let st = Arc::clone(&state);
                         tokio::spawn(async move {
+                            let _permit = conn_permit;
                             handle_client_connection(stream, st).await;
                         });
                     }
@@ -424,13 +481,14 @@ mod tests {
                 accepted_count: 1,
                 dropped_count: 0,
                 watermarked_offset: 64,
+                ..IngestTranscriptResponse::default()
             })
         }
     }
 
     #[test]
     fn offload_classifier_routes_all_six_heavy_rpcs_to_spawn_blocking() {
-        assert!(should_offload_to_blocking(&IpcRequest::RecallContext(
+        assert!(is_heavy_compute_rpc(&IpcRequest::RecallContext(
             RecallContextRequest {
                 query: "q".into(),
                 namespace: None,
@@ -440,7 +498,7 @@ mod tests {
                 compaction_epoch: None,
             }
         )));
-        assert!(should_offload_to_blocking(&IpcRequest::SteelmanChallenge(
+        assert!(is_heavy_compute_rpc(&IpcRequest::SteelmanChallenge(
             SteelmanRequest {
                 decision_summary: "d".into(),
                 reversibility: "one_way_door".into(),
@@ -448,7 +506,7 @@ mod tests {
                 changed_files: Vec::new(),
             }
         )));
-        assert!(should_offload_to_blocking(&IpcRequest::TeachRule(
+        assert!(is_heavy_compute_rpc(&IpcRequest::TeachRule(
             TeachRuleRequest {
                 title: "t".into(),
                 body: "b".into(),
@@ -458,39 +516,42 @@ mod tests {
                 polarity_hint: None,
             }
         )));
-        assert!(should_offload_to_blocking(&IpcRequest::SocraticExplain(
+        assert!(is_heavy_compute_rpc(&IpcRequest::SocraticExplain(
             SocraticRequest {
                 concept: "c".into(),
                 scip_symbol_opt: None,
                 namespace: None,
             }
         )));
-        assert!(should_offload_to_blocking(&IpcRequest::IngestTranscript(
+        assert!(is_heavy_compute_rpc(&IpcRequest::IngestTranscript(
             IngestTranscriptRequest {
                 conversation_id: "conv".into(),
                 transcript_path: "/tmp/t.jsonl".into(),
                 namespace: None,
                 harness: None,
+                async_ack: false,
             }
         )));
-        assert!(should_offload_to_blocking(&IpcRequest::RunScip(
+        assert!(is_heavy_compute_rpc(&IpcRequest::RunScip(
             RunScipRequest::default()
         )));
 
-        assert!(!should_offload_to_blocking(&IpcRequest::Status));
-        assert!(!should_offload_to_blocking(&IpcRequest::Shutdown));
-        assert!(!should_offload_to_blocking(&IpcRequest::RequestAccess(
-            RequestAccessRequest {
-                target: "foo".into(),
-                capability: "read".into(),
-                recursive: false,
-                reason: "r".into(),
-                suggested_duration: None,
-                session_id: None,
-                request_subagent_read: false,
-            }
-        )));
-        assert!(!should_offload_to_blocking(&IpcRequest::Hello(HelloFrame {
+        assert!(!is_heavy_compute_rpc(&IpcRequest::Status));
+        assert!(is_light_blocking_rpc(&IpcRequest::Status));
+        assert!(!is_heavy_compute_rpc(&IpcRequest::Shutdown));
+        assert!(!is_light_blocking_rpc(&IpcRequest::Shutdown));
+        let ra = IpcRequest::RequestAccess(RequestAccessRequest {
+            target: "foo".into(),
+            capability: "read".into(),
+            recursive: false,
+            reason: "r".into(),
+            suggested_duration: None,
+            session_id: None,
+            request_subagent_read: false,
+        });
+        assert!(!is_heavy_compute_rpc(&ra));
+        assert!(is_light_blocking_rpc(&ra));
+        assert!(!is_heavy_compute_rpc(&IpcRequest::Hello(HelloFrame {
             version: PROTOCOL_VERSION.into(),
             build_hash: "0".into(),
             schema_version: SCHEMA_VERSION.into(),
@@ -602,6 +663,7 @@ mod tests {
                         transcript_path: "/tmp/nonexistent.jsonl".into(),
                         namespace: None,
                         harness: Some("antigravity".into()),
+                        async_ack: false,
                     })
                     .await
             });

@@ -5,12 +5,9 @@
 
 use crate::db::{CodeContextSymbolHit, SqlitePool, lookup_scip_symbol_exact_or_query};
 use crate::exocortex::{ActiveGrowthEntry, Constitution, ConstitutionAxiom, MasteryEntry};
-use crate::exocortex_cognitive::{rank_axioms_with_overlap, score_domain_match};
+use crate::exocortex_cognitive::score_domain_match;
 use crate::rcu::RcuIndex;
-use crate::retrieval::{
-    QueryLruCache, RecallNodeHit, RecallRequest, execute_hybrid_recall_for_paths,
-    normalize_retrieval_egress,
-};
+use crate::retrieval::{QueryLruCache, RecallNodeHit, RecallRequest, normalize_retrieval_egress};
 use crate::schema::EpistemicStatus;
 use crate::tensor::Embedder;
 use serde::{Deserialize, Serialize};
@@ -233,28 +230,30 @@ pub fn execute_socratic_explain_grounded(
         }
     }
 
+    let mut shared_query_vec: Option<Vec<f32>> = None;
     let related_decisions: Vec<RecallNodeHit> =
         if let (Some(cortex_pool), Some(rcu), Some(embedder), Some(cache)) =
             (cortex_pool_opt, rcu_opt, embedder_opt, cache_opt)
         {
-            let recall = execute_hybrid_recall_for_paths(
-                cortex_pool,
-                None,
-                rcu,
-                embedder,
-                cache,
-                &RecallRequest {
-                    query: req.concept,
-                    namespace: req.namespace,
-                    egress_mode: effective_egress,
-                    // Over-fetch before filtering out synced CONSTITUTIONAL axioms so overlapping
-                    // axioms cannot crowd out up to 3 HUMAN_VERIFIED workspace ADRs (`DF-314-25`).
-                    top_k: 6,
-                    token_budget: 1024,
-                    now_iso_opt: None,
-                },
-                &[],
-            )?;
+            let (recall, qvec_opt) =
+                crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec(
+                    cortex_pool,
+                    None,
+                    rcu,
+                    embedder,
+                    cache,
+                    &RecallRequest {
+                        query: req.concept,
+                        namespace: req.namespace,
+                        egress_mode: effective_egress,
+                        top_k: 6,
+                        token_budget: 1024,
+                        now_iso_opt: None,
+                    },
+                    &[],
+                    crate::path_globs::PathGlobScopeMode::StrictFilter,
+                )?;
+            shared_query_vec = qvec_opt;
             recall
                 .active_hits
                 .into_iter()
@@ -265,7 +264,13 @@ pub fn execute_socratic_explain_grounded(
             Vec::new()
         };
 
-    let ranked_axioms_overlap = rank_axioms_with_overlap(constitution, req.concept, embedder_opt);
+    let ranked_axioms_overlap = crate::exocortex_cognitive::rank_axioms_with_overlap_cached(
+        constitution,
+        req.concept,
+        embedder_opt,
+        &mut shared_query_vec,
+        cache_opt.map(|c| (c, req.namespace)),
+    );
     let matched_axioms: Vec<(Vec<String>, ConstitutionAxiom)> = ranked_axioms_overlap
         .into_iter()
         .filter(|(hits, _, _)| *hits > 0)

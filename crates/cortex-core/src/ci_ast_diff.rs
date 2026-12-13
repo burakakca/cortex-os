@@ -16,18 +16,20 @@
 use crate::ast_synthesis::{
     AstRuleViolation, CompiledAstPolicyRule, detect_ast_language_from_path,
     extract_enclosing_type_or_impl, extract_function_name_from_node, format_scoped_function_name,
-    scan_source_with_ast_rules, split_scoped_function_name,
+    scan_source_with_ast_rules, scan_source_with_ast_rules_filtered, split_scoped_function_name,
 };
 use crate::critic::glob_matches_path;
 use ast_grep_core::{Doc, Node};
 use ast_grep_language::{Language, SupportLang};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 mod route_guard;
 mod tokenizer;
 
-use route_guard::evaluate_route_guard_removal_on_file;
+use route_guard::{evaluate_route_guard_removal_on_file, head_has_unguarded_routes};
 use tokenizer::normalize_ast_tokens_from_cst_node;
 pub use tokenizer::{
     is_hash_comment_language_path, normalize_ast_tokens_preserving_taint_sinks,
@@ -57,12 +59,18 @@ pub const ROUTE_GUARD_TARGET_GLOBS: &[&str] = &[
     "**/app/api/**/route.*",
 ];
 
+fn default_collect_moved_symbols_when_clean() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tier1AstDiffConfig {
     pub min_ast_nodes: usize,
     pub min_normalized_tokens: usize,
     pub max_fanout_files: usize,
     pub min_rename_jaccard: f64,
+    #[serde(default = "default_collect_moved_symbols_when_clean")]
+    pub collect_moved_symbols_when_clean: bool,
 }
 
 impl Default for Tier1AstDiffConfig {
@@ -72,6 +80,7 @@ impl Default for Tier1AstDiffConfig {
             min_normalized_tokens: DEFAULT_MIN_NORMALIZED_TOKENS,
             max_fanout_files: DEFAULT_MAX_FANOUT_FILES,
             min_rename_jaccard: MIN_RENAME_JACCARD,
+            collect_moved_symbols_when_clean: true,
         }
     }
 }
@@ -731,6 +740,36 @@ fn head_escalates_taint_or_sink(base: &ExtractedAstFunction, head: &ExtractedAst
         .any(|(cls, head_cnt)| head_cnt > base_counts.get(cls).copied().unwrap_or(0))
 }
 
+/// Bounded `<= 4` thread Rayon pool with explicit `2 MiB` worker stacks so deep tree-sitter
+/// AST traversals never hit macOS's `512 KiB` default pthread stack limit.
+fn bounded_ast_diff_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .clamp(2, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(2 * 1024 * 1024)
+            .thread_name(|idx| format!("cortex-ast-diff-{idx}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn run_in_bounded_ast_pool<T: Send>(item_count: usize, work: impl FnOnce() -> T + Send) -> T {
+    if item_count <= 1 {
+        return work();
+    }
+    if let Some(pool) = bounded_ast_diff_pool() {
+        pool.install(work)
+    } else {
+        work()
+    }
+}
+
 /// Run `Tier 1` AST policy scanning, route-guard AST evaluation (`max_fanout_files`), and
 /// 4-rule function rename reconciliation across `changed_files` (`AC-05.2`).
 pub fn reconcile_tier1_ast_diff(
@@ -738,87 +777,250 @@ pub fn reconcile_tier1_ast_diff(
     policy_rules: &[CompiledAstPolicyRule],
     cfg: &Tier1AstDiffConfig,
 ) -> Tier1AstDiffReport {
-    let mut all_base_fns: Vec<ExtractedAstFunction> = Vec::new();
-    let mut all_head_fns: Vec<ExtractedAstFunction> = Vec::new();
-    // Key `(file_path, enclosing_type_or_impl, method_name, rule_id)` -> violation count in BASE (`H16`)
-    let mut base_fn_violation_counts: BTreeMap<(String, String, String, String), usize> =
-        BTreeMap::new();
-    let mut raw_head_violations: Vec<AstRuleViolation> = Vec::new();
+    reconcile_tier1_ast_diff_lazy_base(changed_files, policy_rules, cfg, |_| None)
+}
 
+/// Two-phase `Tier 1` AST & route-guard reconciliation with on-demand `BASE` blob loading:
+/// 1. Pre-assigns route-guard fanout slots sequentially and scans `HEAD` sources in parallel
+///    (bounded `<= 4` threads, `2 MiB` stacks), fetching `BASE` for a route file only if `HEAD`
+///    actually contains unguarded routes.
+/// 2. Short-circuits immediately when `HEAD` has zero enclosing-function violations and
+///    `!cfg.collect_moved_symbols_when_clean`, skipping all `BASE` extraction and bipartite matching.
+/// 3. When reconciliation is needed, loads `BASE` across all changed/deleted same-language files
+///    (preserving cross-file move exemptions) and scans `BASE` strictly against violated rule IDs.
+pub fn reconcile_tier1_ast_diff_lazy_base<F>(
+    changed_files: &[Tier1ChangedFile],
+    policy_rules: &[CompiledAstPolicyRule],
+    cfg: &Tier1AstDiffConfig,
+    mut load_base: F,
+) -> Tier1AstDiffReport
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let mut route_files_evaluated = Vec::new();
     let mut skipped_unrelated_route_files = Vec::new();
     let mut fanout_limit_reached = false;
+    let mut active_entries: Vec<(usize, bool)> = Vec::new();
+    let mut deleted_indices: Vec<usize> = Vec::new();
 
-    for cf in changed_files {
+    for (idx, cf) in changed_files.iter().enumerate() {
         let Some(head_src) = cf.head_source.as_deref() else {
-            // Deleted file in HEAD -> extract BASE functions in case a symbol was moved to another file!
-            if let (Some(bp), Some(bs)) = (cf.base_path.as_deref(), cf.base_source.as_deref()) {
-                all_base_fns.extend(extract_ast_functions_from_source(bp, bs));
-                for v in scan_source_with_ast_rules(bp, bs, policy_rules) {
-                    if let Some(fn_name) = v.enclosing_function {
-                        let (scope, method) = split_scoped_function_name(&fn_name);
-                        *base_fn_violation_counts
-                            .entry((
-                                bp.to_string(),
-                                scope.to_string(),
-                                method.to_string(),
-                                v.rule_id,
-                            ))
-                            .or_insert(0) += 1;
-                    }
-                }
-            }
+            deleted_indices.push(idx);
             continue;
         };
-
-        // Unchanged file guard (`count_HEAD - count_BASE == 0` on non-route files like `controller.ts`):
-        // never waste AST parse cycles on unchanged files!
         if cf.base_source.as_deref() == Some(head_src)
             && cf.base_path.as_deref().unwrap_or(&cf.head_path) == cf.head_path
         {
             skipped_unrelated_route_files.push(cf.head_path.clone());
             continue;
         }
-
-        let base_path = cf.base_path.as_deref().unwrap_or(&cf.head_path);
-        if let Some(bs) = cf.base_source.as_deref() {
-            all_base_fns.extend(extract_ast_functions_from_source(base_path, bs));
-            for v in scan_source_with_ast_rules(base_path, bs, policy_rules) {
-                if let Some(fn_name) = v.enclosing_function {
-                    let (scope, method) = split_scoped_function_name(&fn_name);
-                    *base_fn_violation_counts
-                        .entry((
-                            base_path.to_string(),
-                            scope.to_string(),
-                            method.to_string(),
-                            v.rule_id,
-                        ))
-                        .or_insert(0) += 1;
-                }
-            }
-        }
-
-        all_head_fns.extend(extract_ast_functions_from_source(&cf.head_path, head_src));
-        raw_head_violations.extend(scan_source_with_ast_rules(
-            &cf.head_path,
-            head_src,
-            policy_rules,
-        ));
-
-        // Route-guard AST evaluation strictly scoped to `ROUTE_GUARD_TARGET_GLOBS` and `max_fanout_files`.
-        if is_route_guard_target_path(&cf.head_path) {
+        let eval_route = if is_route_guard_target_path(&cf.head_path) {
             if route_files_evaluated.len() < cfg.max_fanout_files {
                 route_files_evaluated.push(cf.head_path.clone());
-                raw_head_violations.extend(evaluate_route_guard_removal_on_file(
-                    &cf.head_path,
-                    cf.base_source.as_deref(),
-                    head_src,
-                ));
+                true
             } else {
                 fanout_limit_reached = true;
+                false
             }
         } else {
             skipped_unrelated_route_files.push(cf.head_path.clone());
+            false
+        };
+        active_entries.push((idx, eval_route));
+    }
+
+    // First pass: head-only AST rule scan and fast unguarded-route check in parallel.
+    struct HeadPhaseItem {
+        idx: usize,
+        violations: Vec<AstRuleViolation>,
+        needs_lazy_route_base: bool,
+    }
+    let phase1_results: Vec<HeadPhaseItem> = run_in_bounded_ast_pool(active_entries.len(), || {
+        active_entries
+            .par_iter()
+            .map(|&(idx, eval_route)| {
+                let cf = &changed_files[idx];
+                let head_src = cf.head_source.as_deref().unwrap_or("");
+                let mut violations = scan_source_with_ast_rules(&cf.head_path, head_src, policy_rules);
+                let mut needs_lazy_route_base = false;
+                if eval_route {
+                    if cf.base_source.is_some() || cf.base_path.is_none() {
+                        violations.extend(evaluate_route_guard_removal_on_file(
+                            &cf.head_path,
+                            cf.base_source.as_deref(),
+                            head_src,
+                        ));
+                    } else if head_has_unguarded_routes(&cf.head_path, head_src) {
+                        needs_lazy_route_base = true;
+                    }
+                }
+                HeadPhaseItem {
+                    idx,
+                    violations,
+                    needs_lazy_route_base,
+                }
+            })
+            .collect()
+    });
+
+    let mut lazy_base_cache: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    let mut raw_head_violations: Vec<AstRuleViolation> = Vec::new();
+    for mut item in phase1_results {
+        raw_head_violations.append(&mut item.violations);
+        if item.needs_lazy_route_base {
+            let cf = &changed_files[item.idx];
+            let base_opt = cf.base_path.as_deref().and_then(&mut load_base);
+            let head_src = cf.head_source.as_deref().unwrap_or("");
+            raw_head_violations.extend(evaluate_route_guard_removal_on_file(
+                &cf.head_path,
+                base_opt.as_deref(),
+                head_src,
+            ));
+            lazy_base_cache.insert(item.idx, base_opt);
+        }
+    }
+
+    let lang_family = |lang: SupportLang| -> u8 {
+        match lang {
+            SupportLang::JavaScript | SupportLang::TypeScript | SupportLang::Tsx => 1,
+            SupportLang::Rust => 2,
+            SupportLang::Python => 3,
+            SupportLang::Go => 4,
+            SupportLang::Java | SupportLang::Kotlin => 5,
+            SupportLang::C | SupportLang::Cpp => 6,
+            _ => 7,
+        }
+    };
+    let mut violated_rule_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut violated_lang_families: BTreeSet<u8> = BTreeSet::new();
+    for v in &raw_head_violations {
+        if v.enclosing_function.is_some() {
+            violated_rule_ids.insert(v.rule_id.as_str());
+            if let Some(lang) = detect_ast_language_from_path(&v.file_path) {
+                violated_lang_families.insert(lang_family(lang));
+            }
+        }
+    }
+
+    if violated_rule_ids.is_empty() && !cfg.collect_moved_symbols_when_clean {
+        return Tier1AstDiffReport {
+            blocking_violations: raw_head_violations,
+            exempted_legacy_violations: Vec::new(),
+            matched_renames: Vec::new(),
+            moved_symbol_candidates: Vec::new(),
+            short_wrapper_blocks: 0,
+            route_files_evaluated,
+            skipped_unrelated_route_files,
+            fanout_limit_reached,
+        };
+    }
+
+    // Second pass: resolve needed `BASE` sources sequentially (preserving cross-file move coverage
+    // across all changed/deleted same-family files), then extract functions & scan violated rules.
+    let lang_in_scope = |path: &str| -> bool {
+        cfg.collect_moved_symbols_when_clean
+            || detect_ast_language_from_path(path)
+                .is_some_and(|l| violated_lang_families.contains(&lang_family(l)))
+    };
+
+    let mut head_extract_indices: Vec<usize> = Vec::new();
+    let mut base_extract_indices: Vec<usize> = Vec::new();
+    for &(idx, _) in &active_entries {
+        let cf = &changed_files[idx];
+        if lang_in_scope(&cf.head_path) {
+            head_extract_indices.push(idx);
+        }
+        let base_path = cf.base_path.as_deref().unwrap_or(&cf.head_path);
+        if (cf.base_source.is_some() || cf.base_path.is_some()) && lang_in_scope(base_path) {
+            if cf.base_source.is_none()
+                && !lazy_base_cache.contains_key(&idx)
+                && let Some(bp) = cf.base_path.as_deref()
+            {
+                lazy_base_cache.insert(idx, load_base(bp));
+            }
+            base_extract_indices.push(idx);
+        }
+    }
+    for &idx in &deleted_indices {
+        let cf = &changed_files[idx];
+        if let Some(bp) = cf.base_path.as_deref()
+            && lang_in_scope(bp)
+        {
+            if cf.base_source.is_none() && !lazy_base_cache.contains_key(&idx) {
+                lazy_base_cache.insert(idx, load_base(bp));
+            }
+            base_extract_indices.push(idx);
+        }
+    }
+
+    let resolve_base_src = |idx: usize| -> Option<&str> {
+        changed_files[idx]
+            .base_source
+            .as_deref()
+            .or_else(|| lazy_base_cache.get(&idx).and_then(|o| o.as_deref()))
+    };
+
+    let head_fn_batches: Vec<Vec<ExtractedAstFunction>> =
+        run_in_bounded_ast_pool(head_extract_indices.len(), || {
+            head_extract_indices
+                .par_iter()
+                .map(|&idx| {
+                    let cf = &changed_files[idx];
+                    cf.head_source
+                        .as_deref()
+                        .map(|hs| extract_ast_functions_from_source(&cf.head_path, hs))
+                        .unwrap_or_default()
+                })
+                .collect()
+        });
+    let mut all_head_fns: Vec<ExtractedAstFunction> = Vec::new();
+    for mut batch in head_fn_batches {
+        all_head_fns.append(&mut batch);
+    }
+
+    let allowed_rules_opt = (!violated_rule_ids.is_empty()).then_some(&violated_rule_ids);
+    let base_batches: Vec<(Vec<ExtractedAstFunction>, Vec<AstRuleViolation>)> =
+        run_in_bounded_ast_pool(base_extract_indices.len(), || {
+            base_extract_indices
+                .par_iter()
+                .map(|&idx| {
+                    let cf = &changed_files[idx];
+                    let base_path = cf.base_path.as_deref().unwrap_or(&cf.head_path);
+                    let Some(bs) = resolve_base_src(idx) else {
+                        return (Vec::new(), Vec::new());
+                    };
+                    let fns = extract_ast_functions_from_source(base_path, bs);
+                    let viols = match allowed_rules_opt {
+                        Some(ids) => scan_source_with_ast_rules_filtered(
+                            base_path,
+                            bs,
+                            policy_rules,
+                            Some(ids),
+                        ),
+                        None => Vec::new(),
+                    };
+                    (fns, viols)
+                })
+                .collect()
+        });
+
+    let mut all_base_fns: Vec<ExtractedAstFunction> = Vec::new();
+    let mut base_fn_violation_counts: BTreeMap<(String, String, String, String), usize> =
+        BTreeMap::new();
+    for (mut fns, viols) in base_batches {
+        all_base_fns.append(&mut fns);
+        for v in viols {
+            if let Some(fn_name) = v.enclosing_function {
+                let (scope, method) = split_scoped_function_name(&fn_name);
+                *base_fn_violation_counts
+                    .entry((
+                        v.file_path,
+                        scope.to_string(),
+                        method.to_string(),
+                        v.rule_id,
+                    ))
+                    .or_insert(0) += 1;
+            }
         }
     }
 
@@ -1927,5 +2129,93 @@ sql::raw(req.query.id);
         let (_sql_toks, sql_cls) =
             normalize_ast_tokens_preserving_taint_sinks_for_path("db/init.sql", sql_src);
         assert!(sql_cls.is_empty(), "SQL -- comment must be stripped: {sql_cls:?}");
+    }
+
+    #[test]
+    fn lazy_base_skips_base_reads_when_clean_and_preserves_cross_file_move_exemption() {
+        use crate::ast_synthesis::load_ast_rules_from_yaml_str;
+        let rules = load_ast_rules_from_yaml_str(
+            "id: no-eval\nlanguage: TypeScript\nseverity: error\nmessage: no eval\nrule:\n  pattern: eval($X)\n",
+            "test-rule.yml",
+        )
+        .expect("compile rule");
+        let cfg = Tier1AstDiffConfig {
+            collect_moved_symbols_when_clean: false,
+            max_fanout_files: 1,
+            ..Tier1AstDiffConfig::default()
+        };
+
+        // 1. Clean HEAD (including guarded-only route files + fanout overflow) -> 0 base loads!
+        let mut clean_loads = 0usize;
+        let clean_files = vec![
+            Tier1ChangedFile {
+                head_path: "src/a_routes.ts".to_string(),
+                base_path: Some("src/a_routes.ts".to_string()),
+                base_source: None,
+                head_source: Some("router.get('/ok', requireAuth, handler);".to_string()),
+            },
+            Tier1ChangedFile {
+                head_path: "src/b_routes.ts".to_string(),
+                base_path: Some("src/b_routes.ts".to_string()),
+                base_source: None,
+                head_source: Some("router.get('/ok2', requireAuth, handler2);".to_string()),
+            },
+            Tier1ChangedFile {
+                head_path: "src/util.ts".to_string(),
+                base_path: Some("src/util.ts".to_string()),
+                base_source: None,
+                head_source: Some("export function add(a: number, b: number) { return a + b; }".to_string()),
+            },
+        ];
+        let clean_rep = reconcile_tier1_ast_diff_lazy_base(&clean_files, &rules, &cfg, |_| {
+            clean_loads += 1;
+            Some("".to_string())
+        });
+        assert_eq!(clean_loads, 0, "clean HEAD with guarded routes must perform 0 base loads");
+        assert!(clean_rep.blocking_violations.is_empty());
+        assert_eq!(clean_rep.route_files_evaluated, vec!["src/a_routes.ts"]);
+        assert!(clean_rep.fanout_limit_reached, "fanout_limit_reached must stay populated");
+
+        // 2. Cross-file move from a deleted TS file into a new TS file preserves legacy exemption
+        //    under `collect_moved_symbols_when_clean = false` via lazy Phase-2 loading!
+        let legacy_fn = r#"
+export function runLegacyBatchJob(items: string[], tag: string, flag: boolean) {
+    const out: string[] = [];
+    for (let i = 0; i < items.length; i++) {
+        const cur = items[i].trim();
+        if (cur.length > 0 && flag) {
+            out.push(tag + ":" + cur);
+        }
+    }
+    const summary = out.join(",");
+    return eval(summary);
+}
+"#;
+        let moved_files = vec![
+            Tier1ChangedFile {
+                head_path: "src/old_batch.ts".to_string(),
+                base_path: Some("src/old_batch.ts".to_string()),
+                base_source: None,
+                head_source: None,
+            },
+            Tier1ChangedFile {
+                head_path: "src/new_batch.ts".to_string(),
+                base_path: None,
+                base_source: None,
+                head_source: Some(legacy_fn.to_string()),
+            },
+        ];
+        let mut loaded_paths = Vec::new();
+        let moved_rep = reconcile_tier1_ast_diff_lazy_base(&moved_files, &rules, &cfg, |bp| {
+            loaded_paths.push(bp.to_string());
+            (bp == "src/old_batch.ts").then(|| legacy_fn.to_string())
+        });
+        assert_eq!(loaded_paths, vec!["src/old_batch.ts"]);
+        assert!(
+            moved_rep.blocking_violations.is_empty(),
+            "moved legacy function must be exempted: {:?}",
+            moved_rep.blocking_violations
+        );
+        assert_eq!(moved_rep.exempted_legacy_violations.len(), 1);
     }
 }

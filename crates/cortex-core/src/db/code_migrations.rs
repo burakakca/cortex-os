@@ -13,9 +13,11 @@ use crate::schema::CORTEX_CODE_SQLITE_DDL;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
 
-/// Additive lookup index accelerating exact `(namespace, symbol)` queries without a schema bump.
+/// Additive lookup indexes accelerating `(namespace, symbol)` and Reference `lower(display_name)`
+/// queries without a schema bump.
 pub const SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL: &str =
-    "CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_symbol ON scip_symbols(namespace, symbol);";
+    "CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_symbol ON scip_symbols(namespace, symbol);
+     CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_kind_lower_dn ON scip_symbols(namespace, kind, lower(display_name));";
 
 fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
     let sql = format!("PRAGMA table_info({table});");

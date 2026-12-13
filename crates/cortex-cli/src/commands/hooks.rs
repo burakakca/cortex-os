@@ -116,20 +116,21 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
                     StdinJsonRead::Ok(payload) => {
                         let ws_opt = agy_workspace_from_payload(&payload);
                         let session_id = extract_verified_hook_session_id(&payload);
+                        let term = payload
+                            .get("terminationReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let cont = is_continuation_active(&payload);
+                        let skip_sync = cont || (!term.is_empty() && term != "NO_TOOL_CALL");
                         let sync_telemetry = maybe_sync_transcript_turn(
                             HarnessId::Antigravity,
-                            false,
+                            skip_sync,
                             &payload,
                             ws_opt.as_deref(),
                             home_opt.as_deref(),
                             args.socket,
                             args.db,
                         );
-                        let term = payload
-                            .get("terminationReason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let cont = is_continuation_active(&payload);
                         let (violations, details) = snapshot_tier1_if_active(
                             cont || term != "NO_TOOL_CALL",
                             ws_opt.as_deref(),

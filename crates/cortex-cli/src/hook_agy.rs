@@ -6,8 +6,9 @@
 pub use crate::harnesses::antigravity::{
     evaluate_antigravity_pre_tool_strict, extract_transcript_utterances,
     format_pre_invocation_output, is_verified_antigravity_artifact_target,
-    open_verified_antigravity_transcript, read_bounded_transcript_delta, run_hook_agy_self_test,
-    ALLOWED_ANTIGRAVITY_SURFACES, MAX_STOP_SYNC_BYTES,
+    open_verified_antigravity_transcript, open_verified_antigravity_transcript_for_conversation,
+    read_bounded_transcript_delta, run_hook_agy_self_test, ALLOWED_ANTIGRAVITY_SURFACES,
+    MAX_STOP_SYNC_BYTES,
 };
 pub use crate::harnesses::guard_core::{
     contains_inline_suppression, detect_forbidden_governance_shell_bypass,

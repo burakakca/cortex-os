@@ -4,8 +4,8 @@
 
 use super::backend_ops_policy::compute_workspace_policy_fingerprint;
 use super::{
-    extract_utterances_from_jsonl_delta, monotonic_iso8601_utc, CachedWorkspacePolicyBundle,
-    CortexCoreBackend, VerifiedWorkspaceBundle, MAX_POLICY_CACHE_WORKSPACES,
+    monotonic_iso8601_utc, CachedWorkspacePolicyBundle, CortexCoreBackend, VerifiedWorkspaceBundle,
+    MAX_POLICY_CACHE_WORKSPACES,
 };
 use crate::ipc::{
     IngestTranscriptRequest, IngestTranscriptResponse, RelatedRuleCandidateDto, SocraticRequest,
@@ -16,7 +16,7 @@ use cortex_core::{
     enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain_grounded,
     execute_steelman_challenge_for_paths, load_packs_from_dir_nofollow,
     merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
-    IngestOrigin, PersonalProfile, Reversibility, Sensitivity, SocraticExplainRequest,
+    PersonalProfile, Reversibility, Sensitivity, SocraticExplainRequest,
     SteelmanRequest as CoreSteelmanRequest, TeachRuleContext, TeachRuleError, TeachRuleOptions,
     TeachRuleRequest as CoreTeachRuleRequest, DEFAULT_STEELMAN_SCIP_DEADLINE,
 };
@@ -70,10 +70,14 @@ impl CortexCoreBackend {
         let cache_key = (workspace_root.to_path_buf(), cortex_home.clone());
 
         if let Some(ref fp) = fp_opt {
-            let guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.get(&cache_key)
-                && cached.fingerprint == *fp
-            {
+            let cached_opt = {
+                let guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&cache_key)
+                    .filter(|c| c.fingerprint == *fp)
+                    .cloned()
+            };
+            if let Some(cached) = cached_opt {
                 if let (Some(egress_mode), Some(lock)) = (egress_mode_opt, cached.policy_lock.as_ref()) {
                     check_egress_allowed(&lock.effective_controls, egress_mode).map_err(|e| {
                         if e.starts_with("POLICY_EGRESS_DENIED") {
@@ -83,12 +87,35 @@ impl CortexCoreBackend {
                         }
                     })?;
                 }
+                let packs = match (&cached.packs, load_packs) {
+                    (Some(loaded), _) => Arc::clone(loaded),
+                    (None, false) => Arc::new(Vec::new()),
+                    (None, true) => {
+                        let loaded = Arc::new(
+                            load_packs_from_dir_nofollow(&workspace_root.join(".cortex-pack"))
+                                .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?,
+                        );
+                        if let Some(fp_after) =
+                            compute_workspace_policy_fingerprint(workspace_root, &cortex_home)
+                            && fp_after == *fp
+                            && super::backend_ops_policy::is_fingerprint_cache_safe(&fp_after)
+                        {
+                            let mut guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(entry) = guard.get_mut(&cache_key)
+                                && entry.fingerprint == fp_after
+                            {
+                                entry.packs = Some(Arc::clone(&loaded));
+                            }
+                        }
+                        loaded
+                    }
+                };
                 return Ok(VerifiedWorkspaceBundle {
-                    effective_constitution: cached.effective_constitution.clone(),
-                    policy_lock: cached.policy_lock.clone(),
-                    packs: Arc::clone(&cached.packs),
+                    effective_constitution: cached.effective_constitution,
+                    policy_lock: cached.policy_lock,
+                    packs,
                     constitution_on_disk: cached.constitution_on_disk,
-                    repo_constitution_blake3: cached.repo_constitution_blake3.clone(),
+                    repo_constitution_blake3: cached.repo_constitution_blake3,
                 });
             }
         }
@@ -133,9 +160,9 @@ impl CortexCoreBackend {
         };
 
         if let Some(fp_before) = fp_opt
-            && (load_packs || fp_before.packs_entries.is_empty())
             && let Some(fp_after) = compute_workspace_policy_fingerprint(workspace_root, &cortex_home)
             && fp_after == fp_before
+            && super::backend_ops_policy::is_fingerprint_cache_safe(&fp_after)
         {
             let mut guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= MAX_POLICY_CACHE_WORKSPACES && !guard.contains_key(&cache_key) {
@@ -149,7 +176,7 @@ impl CortexCoreBackend {
                     effective_constitution: effective_constitution.clone(),
                     constitution_on_disk,
                     repo_constitution_blake3: repo_constitution_blake3.clone(),
-                    packs: Arc::clone(&packs),
+                    packs: load_packs.then(|| Arc::clone(&packs)),
                 },
             );
         }
@@ -161,6 +188,52 @@ impl CortexCoreBackend {
             constitution_on_disk,
             repo_constitution_blake3,
         })
+    }
+
+    /// Fast cached policy-lock verification for UDS `HELLO` frames: checks `policy_cache` first
+    /// (zero tree re-walk on hit) and falls back to `verify_policy_lock_nofollow` + repo
+    /// `Constitution` ONLY when `policy.lock.json` exists, keeping `$CORTEX_HOME/profile.yaml`
+    /// outside the `HELLO` gate.
+    pub(crate) fn verify_hello_policy_lock_cached(
+        &self,
+        workspace_root: &Path,
+        effective_egress_mode: &str,
+    ) -> Result<(), (String, String)> {
+        let cortex_home = self.resolve_effective_cortex_home();
+        if let Some(fp) = compute_workspace_policy_fingerprint(workspace_root, &cortex_home) {
+            let cache_key = (workspace_root.to_path_buf(), cortex_home);
+            let cached_lock_opt = {
+                let guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&cache_key)
+                    .filter(|c| c.fingerprint == fp)
+                    .map(|c| c.policy_lock.clone())
+            };
+            if let Some(lock_opt) = cached_lock_opt {
+                if let Some(ref lock) = lock_opt {
+                    check_egress_allowed(&lock.effective_controls, effective_egress_mode)
+                        .map_err(|msg| ("POLICY_EGRESS_DENIED".to_string(), msg))?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some(lock) = verify_policy_lock_nofollow(workspace_root)
+            .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?
+        {
+            check_egress_allowed(&lock.effective_controls, effective_egress_mode)
+                .map_err(|msg| ("POLICY_EGRESS_DENIED".to_string(), msg))?;
+            let (constitution, _) = Constitution::load_from_workspace(workspace_root).map_err(|e| {
+                (
+                    "POLICY_TAMPER_DETECTED".to_string(),
+                    format!("constitution load failed under policy.lock.json: {e}"),
+                )
+            })?;
+            let axiom_violations = check_required_axioms(&lock.effective_controls, &constitution);
+            if !axiom_violations.is_empty() {
+                return Err(("POLICY_TAMPER_DETECTED".to_string(), axiom_violations.join("; ")));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve the effective Tier-1 repository SCIP sensitivity ceiling (`ADR-0013` §1, §4).
@@ -485,190 +558,20 @@ impl CortexCoreBackend {
                 .clone()
                 .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
                 .ok_or_else(|| "PermissionDenied: daemon HOME directory is unavailable for verified transcript open".to_string())?;
-            let raw_tp = Path::new(&req.transcript_path);
             let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
-
             self.sync_external_sqlite_wal()?;
-
-            // ADR-0016 §1–§3: When `req.harness` is provided, enforce strict single-harness
-            // `$HOME` confinement, workspace/session BOLA binding, and format-accurate
-            // human-`User`-only extraction (ZERO cross-harness waterfall).
-            if let Some(raw_harness) = req.harness.as_deref() {
-                let harness =
-                    crate::harnesses::transcript_sync::parse_harness_discriminator(raw_harness)
-                        .ok_or_else(|| {
-                            format!(
-                                "PermissionDenied: unknown transcript harness discriminator `{raw_harness}`"
-                            )
-                        })?;
-                let mut handle =
-                    crate::harnesses::transcript_sync::open_verified_harness_transcript(
-                        harness,
-                        raw_tp,
-                        &home_dir,
-                        workspace_root,
-                        &req.conversation_id,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "PermissionDenied: verified {} server transcript open failed: {e}",
-                            harness.as_str()
-                        )
-                    })?;
-
-                let saved_offset = {
-                    let conn = self
-                        .engine
-                        .cortex_pool()
-                        .acquire()
-                        .map_err(|e| format!("failed acquiring SQLite connection for watermark read: {e}"))?;
-                    cortex_core::db::get_transcript_watermark(
-                        &conn,
-                        &req.conversation_id,
-                        authorized_namespace,
-                    )
-                    .map_err(|e| format!("get_transcript_watermark failed: {e}"))?
-                    .unwrap_or(0)
-                    .max(0) as u64
-                };
-                let turn =
-                    crate::harnesses::transcript_sync::read_and_extract_verified_transcript_turn(
-                        &mut handle,
-                        saved_offset,
-                        workspace_root,
-                    )?;
-                let (mut accepted_count, mut dropped_count) = (0usize, 0usize);
-                for utt in turn.utterances {
-                    let outcomes = self
-                        .engine
-                        .ingest_ugate_text_block(
-                            authorized_namespace,
-                            &utt,
-                            &req.conversation_id,
-                            IngestOrigin::AutoIngestHook,
-                            origin_trace_id,
-                            &now_iso,
-                        )
-                        .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
-                    for oc in outcomes {
-                        if oc.decision.is_dropped() {
-                            dropped_count += 1;
-                        } else {
-                            accepted_count += 1;
-                        }
-                    }
-                }
-                let conn = self
-                    .engine
-                    .cortex_pool()
-                    .acquire()
-                    .map_err(|e| format!("failed acquiring SQLite connection for watermark: {e}"))?;
-                cortex_core::db::upsert_transcript_watermark(
-                    &conn,
-                    &req.conversation_id,
+            super::ingest_worker::exec_ingest_transcript_impl(
+                &super::ingest_worker::ExecIngestContext {
+                    engine: &self.engine,
+                    worker: &self.ingest_worker,
+                    home_dir: &home_dir,
+                    now_iso: &now_iso,
+                    workspace_root,
                     authorized_namespace,
-                    &req.transcript_path,
-                    turn.next_watermark as i64,
-                    &now_iso,
-                )
-                .map_err(|e| format!("upsert_transcript_watermark failed: {e}"))?;
-                return Ok(IngestTranscriptResponse {
-                    accepted_count,
-                    dropped_count,
-                    watermarked_offset: turn.next_watermark,
-                });
-            }
-
-            // N-1 legacy clients omitting `harness`: restrict strictly to pre-existing
-            // Antigravity/Gemini verification (never widening to Claude/Cursor/OpenCode/Pi).
-            let mut file = match crate::hook_agy::open_verified_antigravity_transcript(raw_tp, &home_dir) {
-                Ok(f) => f,
-                Err(agy_err) => {
-                    let sid_opt = Some(req.conversation_id.as_str()).filter(|s| !s.trim().is_empty());
-                    let (delta, outcomes) = self
-                        .engine
-                        .ingest_gemini_transcript_incremental(
-                            raw_tp,
-                            Some(&home_dir),
-                            sid_opt,
-                            authorized_namespace,
-                            Sensitivity::LocalOnly,
-                            origin_trace_id,
-                            &now_iso,
-                        )
-                        .map_err(|gem_err| {
-                            format!("PermissionDenied: verified server transcript open/ingest failed (agy: {agy_err}; gemini: {gem_err})")
-                        })?;
-                    let (mut accepted_count, mut dropped_count) = (0usize, 0usize);
-                    for oc in outcomes {
-                        if oc.decision.is_dropped() {
-                            dropped_count += 1;
-                        } else {
-                            accepted_count += 1;
-                        }
-                    }
-                    return Ok(IngestTranscriptResponse {
-                        accepted_count,
-                        dropped_count,
-                        watermarked_offset: delta.next_watermark,
-                    });
-                }
-            };
-
-            let saved_offset = {
-                let conn = self
-                    .engine
-                    .cortex_pool()
-                    .acquire()
-                    .map_err(|e| format!("failed acquiring SQLite connection for watermark read: {e}"))?;
-                cortex_core::db::get_transcript_watermark(&conn, &req.conversation_id, authorized_namespace)
-                    .map_err(|e| format!("get_transcript_watermark failed: {e}"))?
-                    .unwrap_or(0)
-                    .max(0) as u64
-            };
-            let (delta_text, next_offset) =
-                crate::harnesses::transcript_sync::read_bounded_jsonl_delta_strict(&mut file, saved_offset)
-                    .map_err(|e| format!("bounded server transcript read failed: {e}"))?;
-            let (mut accepted_count, mut dropped_count) = (0usize, 0usize);
-            for utt in extract_utterances_from_jsonl_delta(&delta_text) {
-                let outcomes = self
-                    .engine
-                    .ingest_ugate_text_block(
-                        authorized_namespace,
-                        &utt,
-                        &req.conversation_id,
-                        IngestOrigin::AutoIngestHook,
-                        origin_trace_id,
-                        &now_iso,
-                    )
-                    .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
-                for oc in outcomes {
-                    if oc.decision.is_dropped() {
-                        dropped_count += 1;
-                    } else {
-                        accepted_count += 1;
-                    }
-                }
-            }
-            let conn = self
-                .engine
-                .cortex_pool()
-                .acquire()
-                .map_err(|e| format!("failed acquiring SQLite connection for watermark: {e}"))?;
-            cortex_core::db::upsert_transcript_watermark(
-                &conn,
-                &req.conversation_id,
-                authorized_namespace,
-                &req.transcript_path,
-                next_offset as i64,
-                &now_iso,
+                    origin_trace_id,
+                },
+                req,
             )
-            .map_err(|e| format!("upsert_transcript_watermark failed: {e}"))?;
-            Ok(IngestTranscriptResponse {
-                accepted_count,
-                dropped_count,
-                watermarked_offset: next_offset,
-            })
         })
     }
 }
@@ -977,6 +880,7 @@ mod l7_tests {
             transcript_path: tpath.to_string_lossy().into_owned(),
             namespace: None,
             harness: Some("antigravity".to_string()),
+            async_ack: false,
         };
         let wire_json = serde_json::to_value(&req).unwrap();
         let wire_obj = wire_json.as_object().unwrap();
@@ -1004,12 +908,55 @@ mod l7_tests {
             1,
             "daemon RCU must reflect externally committed HUMAN_VERIFIED node after WAL sync"
         );
-        assert_eq!(resp.watermarked_offset, jsonl.len() as u64);
         assert_eq!(
-            resp.accepted_count + resp.dropped_count,
-            1,
-            "only the single explicit User turn should reach ugate (resp={resp:?})"
+            resp.watermarked_offset, 0,
+            "non-neural DeterministicEmbedder must fail closed with zero watermark writes"
         );
+        assert_eq!(resp.accepted_count, 0);
+        assert_eq!(resp.parsed_utterances, 0, "non-neural short-circuit must skip body parsing");
+        assert_eq!(resp.neural_unavailable_dropped, 1);
+
+        // With a neural E5 embedder, watermark advances cleanly on primary sessions, while
+        // subagent requests (`origin_trace_id = Some(...)`) still perform zero watermark writes.
+        struct MockNeuralTestEmbedder;
+        impl cortex_core::Embedder for MockNeuralTestEmbedder {
+            fn dim(&self) -> usize { cortex_core::E5_HIDDEN_SIZE }
+            fn model_id(&self) -> &'static str { cortex_core::MODEL_ID_CANDLE_F16 }
+            fn is_neural_e5(&self) -> bool { true }
+            fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+                cortex_core::DeterministicEmbedder::default().embed_passage(title, body)
+            }
+            fn embed_query(&self, query: &str) -> Vec<f32> {
+                cortex_core::DeterministicEmbedder::default().embed_query(query)
+            }
+        }
+        let neural_eng = Arc::new(
+            CortexEngine::open_with_embedder(
+                &db_path,
+                None,
+                None,
+                None,
+                2,
+                Arc::new(MockNeuralTestEmbedder),
+            )
+            .unwrap(),
+        );
+        let neural_backend = CortexCoreBackend::new(Arc::clone(&neural_eng)).with_home_dir(&home);
+        let sub_resp = rt
+            .block_on(async {
+                neural_backend.exec_ingest_transcript(Some(&dir), ns, Some("sub-trace-01"), &req)
+            })
+            .unwrap();
+        assert_eq!(sub_resp.watermarked_offset, 0, "subagent must not advance watermark");
+        assert_eq!(sub_resp.accepted_count, 0);
+
+        let neural_resp = rt
+            .block_on(async {
+                neural_backend.exec_ingest_transcript(Some(&dir), ns, None, &req)
+            })
+            .unwrap();
+        assert_eq!(neural_resp.watermarked_offset, jsonl.len() as u64);
+        assert_eq!(neural_resp.accepted_count + neural_resp.dropped_count, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1084,7 +1031,22 @@ mod l7_tests {
         )
         .unwrap();
 
-        let eng = Arc::new(CortexEngine::open_in_memory().unwrap());
+        struct MockNeuralAdr0016Embedder;
+        impl cortex_core::Embedder for MockNeuralAdr0016Embedder {
+            fn dim(&self) -> usize { cortex_core::E5_HIDDEN_SIZE }
+            fn model_id(&self) -> &'static str { cortex_core::MODEL_ID_CANDLE_F16 }
+            fn is_neural_e5(&self) -> bool { true }
+            fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+                cortex_core::DeterministicEmbedder::default().embed_passage(title, body)
+            }
+            fn embed_query(&self, query: &str) -> Vec<f32> {
+                cortex_core::DeterministicEmbedder::default().embed_query(query)
+            }
+        }
+        let eng = Arc::new(
+            CortexEngine::open_in_memory_with_embedder(Arc::new(MockNeuralAdr0016Embedder))
+                .unwrap(),
+        );
         let backend = CortexCoreBackend::new(eng).with_home_dir(&home);
         let ns = "ws:adr0016-daemon";
 
@@ -1105,6 +1067,7 @@ mod l7_tests {
                 transcript_path: p.to_string_lossy().into_owned(),
                 namespace: None,
                 harness: Some((*h_name).to_string()),
+                async_ack: false,
             };
             let resp = backend
                 .exec_ingest_transcript(Some(&ws_a), ns, None, &req)
@@ -1127,6 +1090,7 @@ mod l7_tests {
                     transcript_path: pi_path.to_string_lossy().into_owned(),
                     namespace: None,
                     harness: Some("claude".to_string()),
+                    async_ack: false,
                 },
             )
             .expect_err("claude discriminator must not open pi transcript");
@@ -1142,6 +1106,7 @@ mod l7_tests {
                     transcript_path: claude_path.to_string_lossy().into_owned(),
                     namespace: None,
                     harness: Some("mystery-harness".to_string()),
+                    async_ack: false,
                 },
             )
             .expect_err("unknown harness discriminator must fail closed");
@@ -1165,6 +1130,7 @@ mod l7_tests {
                         transcript_path: p.to_string_lossy().into_owned(),
                         namespace: None,
                         harness: Some(h_name.to_string()),
+                        async_ack: false,
                     },
                 )
                 .expect_err("cross-workspace BOLA must fail closed");
@@ -1183,6 +1149,7 @@ mod l7_tests {
                         transcript_path: p.to_string_lossy().into_owned(),
                         namespace: None,
                         harness: None,
+                        async_ack: false,
                     },
                 )
                 .expect_err("N-1 legacy client must not gain access to new harness $HOME roots");
@@ -1712,5 +1679,95 @@ mod l7_tests {
         assert!(soc_after.code_anchors.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_cache_hits_without_packs_and_upgrades_lazily_when_packs_requested() {
+        use cortex_core::policy_ratchet::{
+            PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+        };
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-polcache-lazy-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(ws.join(".cortex-pack")).unwrap();
+        Constitution::default()
+            .write_to_workspace_nofollow(&ws)
+            .expect("write default constitution");
+        let mut pack_val: serde_json::Value = serde_json::from_str(
+            r#"{"schema_version":"3.4.0","pack_id":"custom-pack","version":"1.0.0","title":"Custom Pack","description":"Test pack"}"#,
+        )
+        .unwrap();
+        let pack_digest = cortex_core::compute_pack_blake3_digest(&pack_val).unwrap();
+        pack_val["blake3"] = serde_json::Value::String(pack_digest);
+        fs::write(
+            ws.join(".cortex-pack/custom.pack"),
+            serde_json::to_string(&pack_val).unwrap(),
+        )
+        .unwrap();
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let lock = compute_policy_lock(&ws, &controls, &[]).expect("compute lock");
+        write_policy_lock_nofollow(&ws, &lock).expect("write lock");
+
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let ws = fs::canonicalize(&ws).unwrap();
+        struct MockNeuralAdr0016Embedder;
+        impl cortex_core::Embedder for MockNeuralAdr0016Embedder {
+            fn dim(&self) -> usize { cortex_core::E5_HIDDEN_SIZE }
+            fn model_id(&self) -> &'static str { cortex_core::MODEL_ID_CANDLE_F16 }
+            fn is_neural_e5(&self) -> bool { true }
+            fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+                cortex_core::DeterministicEmbedder::default().embed_passage(title, body)
+            }
+            fn embed_query(&self, query: &str) -> Vec<f32> {
+                cortex_core::DeterministicEmbedder::default().embed_query(query)
+            }
+        }
+        let eng = Arc::new(
+            CortexEngine::open_in_memory_with_embedder(Arc::new(MockNeuralAdr0016Embedder))
+                .unwrap(),
+        );
+        let backend = CortexCoreBackend::new(eng).with_home_dir(&home);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        // 1. Recall/policy lookup with `load_packs = false` populates the cache with `packs: None`.
+        let b1 = backend
+            .load_verified_workspace_bundle_full(&ws, Some("cloud_llm"), false)
+            .expect("load without packs");
+        assert!(b1.packs.is_empty());
+        {
+            let cache = backend.policy_cache.lock().unwrap();
+            assert_eq!(cache.len(), 1);
+            assert!(cache.values().next().unwrap().packs.is_none());
+        }
+
+        // 2. Second `load_packs = false` call hits the cache without loading packs.
+        let b2 = backend
+            .load_verified_workspace_bundle_full(&ws, Some("cloud_llm"), false)
+            .expect("cached load without packs");
+        assert_eq!(b1.repo_constitution_blake3, b2.repo_constitution_blake3);
+        assert!(backend.policy_cache.lock().unwrap().values().next().unwrap().packs.is_none());
+
+        // 3. `load_packs = true` upgrades the cached entry lazily to `packs: Some(...)`.
+        let b3 = backend
+            .load_verified_workspace_bundle_full(&ws, Some("cloud_llm"), true)
+            .expect("lazy pack upgrade");
+        assert!(!b3.packs.is_empty());
+        let cached_packs_ptr = {
+            let cache = backend.policy_cache.lock().unwrap();
+            Arc::as_ptr(cache.values().next().unwrap().packs.as_ref().expect("upgraded packs"))
+        };
+        let _b4 = backend
+            .load_verified_workspace_bundle_full(&ws, Some("cloud_llm"), true)
+            .expect("cached load with packs");
+        let cached_packs_ptr_after = {
+            let cache = backend.policy_cache.lock().unwrap();
+            Arc::as_ptr(cache.values().next().unwrap().packs.as_ref().expect("cached packs"))
+        };
+        assert_eq!(cached_packs_ptr, cached_packs_ptr_after, "upgraded pack Arc must be reused");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

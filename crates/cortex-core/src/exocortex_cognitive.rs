@@ -10,9 +10,7 @@ pub use crate::exocortex_socratic::{
     execute_socratic_explain_grounded,
 };
 use crate::rcu::RcuIndex;
-use crate::retrieval::{
-    RecallNodeHit, RecallRequest, RevokedDecisionHit, execute_hybrid_recall_for_paths,
-};
+use crate::retrieval::{RecallNodeHit, RecallRequest, RevokedDecisionHit};
 use crate::schema::Reversibility;
 use crate::tensor::{Embedder, cosine_similarity};
 use serde::{Deserialize, Serialize};
@@ -275,11 +273,12 @@ fn score_entry_lexical_overlap(
     matched
 }
 
-fn rank_axioms_with_overlap_cached(
+pub(crate) fn rank_axioms_with_overlap_cached(
     constitution: &Constitution,
     text: &str,
     neural_embedder: Option<&dyn Embedder>,
     query_vec_cache: &mut Option<Vec<f32>>,
+    passage_cache_opt: Option<(&crate::retrieval::QueryLruCache, &str)>,
 ) -> Vec<(usize, Vec<String>, ConstitutionAxiom)> {
     let neural = neural_embedder.filter(|e| e.is_neural_e5());
     let query_terms = tokenize_domain_terms(text);
@@ -307,7 +306,13 @@ fn rank_axioms_with_overlap_cached(
                 && let Some(emb) = neural
             {
                 let qv = query_vec_cache.get_or_insert_with(|| emb.embed_query(text));
-                let sim = cosine_similarity(qv, &emb.embed_passage(&ax.id, &ax.statement));
+                let sim = match passage_cache_opt {
+                    Some((cache, ns)) => {
+                        let pv = cache.get_or_embed_cognitive_passage(ns, &ax.id, &ax.statement, emb);
+                        cosine_similarity(qv, &pv)
+                    }
+                    None => cosine_similarity(qv, &emb.embed_passage(&ax.id, &ax.statement)),
+                };
                 if sim >= NEURAL_AXIOM_SEMANTIC_FLOOR {
                     hits = 1;
                     matched.push(format!("semantic={sim:.2}"));
@@ -333,7 +338,7 @@ pub(crate) fn rank_axioms_with_overlap(
     neural_embedder: Option<&dyn Embedder>,
 ) -> Vec<(usize, Vec<String>, ConstitutionAxiom)> {
     let mut query_vec_cache = None;
-    rank_axioms_with_overlap_cached(constitution, text, neural_embedder, &mut query_vec_cache)
+    rank_axioms_with_overlap_cached(constitution, text, neural_embedder, &mut query_vec_cache, None)
 }
 
 fn match_guardian_watch_domains_cached(
@@ -341,6 +346,7 @@ fn match_guardian_watch_domains_cached(
     text: &str,
     neural_embedder: Option<&dyn Embedder>,
     query_vec_cache: &mut Option<Vec<f32>>,
+    passage_cache_opt: Option<(&crate::retrieval::QueryLruCache, &str)>,
 ) -> Vec<(usize, f32, GuardianWatchEntry)> {
     let neural = neural_embedder.filter(|e| e.is_neural_e5());
     let query_terms = tokenize_domain_terms(text);
@@ -371,7 +377,13 @@ fn match_guardian_watch_domains_cached(
             }
             if let Some(emb) = neural {
                 let qv = query_vec_cache.get_or_insert_with(|| emb.embed_query(text));
-                let sim = cosine_similarity(qv, &emb.embed_passage("", &g.domain));
+                let sim = match passage_cache_opt {
+                    Some((cache, ns)) => {
+                        let pv = cache.get_or_embed_cognitive_passage(ns, "", &g.domain, emb);
+                        cosine_similarity(qv, &pv)
+                    }
+                    None => cosine_similarity(qv, &emb.embed_passage("", &g.domain)),
+                };
                 if sim >= NEURAL_GUARDIAN_SEMANTIC_FLOOR {
                     return Some((1, sim, g.clone()));
                 }
@@ -388,14 +400,20 @@ fn match_guardian_watch_domains_cached(
 }
 
 /// Match `guardian_watch` domains using domain-agnostic single-term specificity gating +
-/// neural E5 semantic fallback (`NEURAL_GUARDIAN_SEMANTIC_FLOOR`, `DF-314-24`).
+/// neural E5 semantic fallback (`NEURAL_GUARDIAN_SEMANTIC_FLOOR`).
 pub(crate) fn match_guardian_watch_domains(
     constitution: &Constitution,
     text: &str,
     neural_embedder: Option<&dyn Embedder>,
 ) -> Vec<(usize, f32, GuardianWatchEntry)> {
     let mut query_vec_cache = None;
-    match_guardian_watch_domains_cached(constitution, text, neural_embedder, &mut query_vec_cache)
+    match_guardian_watch_domains_cached(
+        constitution,
+        text,
+        neural_embedder,
+        &mut query_vec_cache,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -480,29 +498,31 @@ pub fn execute_steelman_challenge_for_paths(
     req: &SteelmanRequest<'_>,
     changed_files: &[String],
 ) -> rusqlite::Result<SteelmanChallengeResponse> {
-    let recall = execute_hybrid_recall_for_paths(
-        cortex_pool,
-        code_pool_opt,
-        rcu,
-        embedder,
-        cache,
-        &RecallRequest {
-            query: req.decision_summary,
-            namespace: req.namespace,
-            egress_mode: req.egress_mode,
-            top_k: 6,
-            token_budget: 2048,
-            now_iso_opt: None,
-        },
-        changed_files,
-    )?;
+    let (recall, mut shared_query_vec) =
+        crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec(
+            cortex_pool,
+            code_pool_opt,
+            rcu,
+            embedder,
+            cache,
+            &RecallRequest {
+                query: req.decision_summary,
+                namespace: req.namespace,
+                egress_mode: req.egress_mode,
+                top_k: 6,
+                token_budget: 2048,
+                now_iso_opt: None,
+            },
+            changed_files,
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+        )?;
 
-    let mut shared_query_vec: Option<Vec<f32>> = None;
     let ranked_with_hits = rank_axioms_with_overlap_cached(
         constitution,
         req.decision_summary,
         Some(embedder),
         &mut shared_query_vec,
+        Some((cache, req.namespace)),
     );
     let matched_axioms: Vec<(Vec<String>, ConstitutionAxiom)> = ranked_with_hits
         .iter()
@@ -517,6 +537,7 @@ pub fn execute_steelman_challenge_for_paths(
         req.decision_summary,
         Some(embedder),
         &mut shared_query_vec,
+        Some((cache, req.namespace)),
     );
 
     let summary_snippet =
@@ -1363,45 +1384,82 @@ mod tests {
             "multi-tenant query must anchor AX-002 via `tenant_id` segment: {tenant_iso:?}"
         );
 
-        // 3. Shared `query_vec_cache` embeds the query at most ONCE across both matchers.
-        struct CountingNeuralE5(AtomicUsize);
+        // 3. Shared `query_vec_cache` + cognitive passage cache minimize neural embeds across matchers.
+        struct CountingNeuralE5 {
+            query_calls: AtomicUsize,
+            passage_calls: AtomicUsize,
+        }
         impl Embedder for CountingNeuralE5 {
+            fn dim(&self) -> usize {
+                crate::tensor::E5_HIDDEN_SIZE
+            }
+            fn model_id(&self) -> &str {
+                crate::tensor::MODEL_ID_CANDLE_F16
+            }
             fn is_neural_e5(&self) -> bool {
                 true
             }
-            fn model_id(&self) -> &str {
-                "counting-e5"
-            }
             fn embed_query(&self, _query: &str) -> Vec<f32> {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.query_calls.fetch_add(1, Ordering::Relaxed);
                 let mut v = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
                 v[0] = 1.0;
                 v
             }
             fn embed_passage(&self, _title: &str, _body: &str) -> Vec<f32> {
+                self.passage_calls.fetch_add(1, Ordering::Relaxed);
                 let mut v = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
                 v[1] = 1.0;
                 v
             }
         }
-        let counting = CountingNeuralE5(AtomicUsize::new(0));
+        let counting = CountingNeuralE5 {
+            query_calls: AtomicUsize::new(0),
+            passage_calls: AtomicUsize::new(0),
+        };
+        let cache = crate::retrieval::QueryLruCache::new(64);
         let mut shared_vec = None;
         let _ = rank_axioms_with_overlap_cached(
             &c,
             "Unrelated widget tweak",
             Some(&counting),
             &mut shared_vec,
+            Some((&cache, "ws:count-test")),
         );
         let _ = match_guardian_watch_domains_cached(
             &c,
             "Unrelated widget tweak",
             Some(&counting),
             &mut shared_vec,
+            Some((&cache, "ws:count-test")),
         );
         assert_eq!(
-            counting.0.load(Ordering::Relaxed),
+            counting.query_calls.load(Ordering::Relaxed),
             1,
             "shared query_vec_cache must call embed_query at most once across axiom + guardian matchers"
+        );
+        let cold_passages = counting.passage_calls.load(Ordering::Relaxed);
+        assert!(cold_passages >= 1, "cold pass should embed axioms/guardians once");
+
+        // Second call on a brand-new summary must reuse cached passage vectors with 0 new passage embeds.
+        let mut shared_vec_2 = None;
+        let _ = rank_axioms_with_overlap_cached(
+            &c,
+            "Another completely unrelated phrasing",
+            Some(&counting),
+            &mut shared_vec_2,
+            Some((&cache, "ws:count-test")),
+        );
+        let _ = match_guardian_watch_domains_cached(
+            &c,
+            "Another completely unrelated phrasing",
+            Some(&counting),
+            &mut shared_vec_2,
+            Some((&cache, "ws:count-test")),
+        );
+        assert_eq!(
+            counting.passage_calls.load(Ordering::Relaxed),
+            cold_passages,
+            "warm cognitive pass must execute zero additional axiom/guardian passage embeds"
         );
     }
 }

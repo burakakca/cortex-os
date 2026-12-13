@@ -12,8 +12,14 @@ pub use dedup::{
     build_stateless_offline_xml_fallback_deduped,
     build_stateless_offline_xml_fallback_deduped_with_epoch,
     format_drift_notice_once_for_workspace, format_offline_notice_once,
-    format_offline_notice_once_for_workspace, should_emit_mismatch_notice_once_for_workspace,
-    StatelessFallbackOutcome, OFFLINE_DAEMON_SESSION_WARNING, STATELESS_DEDUP_TTL_SECS,
+    format_offline_notice_once_for_workspace, is_timeout_circuit_open,
+    record_timeout_and_should_fallback, reset_timeout_circuit_breaker,
+    should_emit_mismatch_notice_once_for_workspace, StatelessFallbackOutcome,
+    OFFLINE_DAEMON_SESSION_WARNING, STATELESS_DEDUP_TTL_SECS,
+};
+pub(crate) use dedup::{
+    current_unix_time, is_timestamp_fresh, load_or_create_dedup_key, read_verified_marker,
+    resolve_private_dedup_dir, write_marker_atomic,
 };
 pub use step_fast_path::{
     check_pre_invocation_step_fast_path, commit_pre_invocation_step_fast_path,

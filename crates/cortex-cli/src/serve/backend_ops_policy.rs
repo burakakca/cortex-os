@@ -15,6 +15,7 @@ const MAX_RULES_DIR_DEPTH: usize = 8;
 
 fn stat_fingerprint_from_meta(meta: &fs::Metadata) -> FileStatFingerprint {
     FileStatFingerprint {
+        dev: meta.dev(),
         ino: meta.ino(),
         mtime_secs: meta.mtime(),
         mtime_nanos: meta.mtime_nsec(),
@@ -22,6 +23,48 @@ fn stat_fingerprint_from_meta(meta: &fs::Metadata) -> FileStatFingerprint {
         ctime_nanos: meta.ctime_nsec(),
         len: meta.len(),
     }
+}
+
+/// Returns `true` when every stat timestamp in `fp` is strictly older than the current
+/// wall-clock second, preventing same-second in-place edits on coarse-mtime filesystems from
+/// populating a stale cache entry.
+pub(super) fn is_fingerprint_cache_safe(fp: &WorkspacePolicyFingerprint) -> bool {
+    let now_dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let now_ns = i128::from(now_dur.as_secs()) * 1_000_000_000 + i128::from(now_dur.subsec_nanos());
+    let now_secs = now_dur.as_secs() as i64;
+    if now_secs <= 0 {
+        return false;
+    }
+    // Guard against both 1-second coarse filesystems (`nanos == 0`: skip entire current second)
+    // and Linux ~4ms coarse timer ticks (skip files modified within the trailing 50 ms).
+    const COARSE_TICK_GUARD_NS: i128 = 50_000_000;
+    let single_safe = |f: &FileStatFingerprint| {
+        if f.mtime_secs < 0 || f.ctime_secs < 0 {
+            return false;
+        }
+        if f.mtime_nanos == 0 && f.ctime_nanos == 0 {
+            return f.mtime_secs < now_secs && f.ctime_secs < now_secs;
+        }
+        let m_ns = i128::from(f.mtime_secs) * 1_000_000_000 + i128::from(f.mtime_nanos);
+        let c_ns = i128::from(f.ctime_secs) * 1_000_000_000 + i128::from(f.ctime_nanos);
+        now_ns.saturating_sub(m_ns) >= COARSE_TICK_GUARD_NS
+            && now_ns.saturating_sub(c_ns) >= COARSE_TICK_GUARD_NS
+    };
+    let opt_safe = |opt: &Option<FileStatFingerprint>| opt.as_ref().is_none_or(single_safe);
+    single_safe(&fp.workspace_dir)
+        && opt_safe(&fp.genesis_dir)
+        && opt_safe(&fp.cortex_dir)
+        && opt_safe(&fp.cortex_home_dir)
+        && opt_safe(&fp.policy_lock)
+        && opt_safe(&fp.constitution)
+        && opt_safe(&fp.maintainers)
+        && opt_safe(&fp.personal_profile)
+        && opt_safe(&fp.rules_dir)
+        && opt_safe(&fp.packs_dir)
+        && fp.rules_entries.iter().all(|(_, f)| single_safe(f))
+        && fp.packs_entries.iter().all(|(_, f)| single_safe(f))
 }
 
 /// Stat a single regular file without following symlinks.
@@ -141,6 +184,9 @@ pub(super) fn compute_workspace_policy_fingerprint(
     workspace_root: &Path,
     cortex_home: &Path,
 ) -> Option<WorkspacePolicyFingerprint> {
+    if cortex_core::verify_no_symlink_chain_full(workspace_root).is_err() {
+        return None;
+    }
     let ws_meta = fs::symlink_metadata(workspace_root).ok()?;
     if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
         return None;

@@ -313,12 +313,53 @@ pub fn search_code_symbols_for_paths_pooled(
     active_paths: &[String],
     limit: usize,
 ) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
+    search_code_symbols_for_paths_pooled_budgeted(
+        conn,
+        namespace,
+        egress_mode,
+        raw_query,
+        active_paths,
+        limit,
+        None,
+    )
+    .map(|(hits, _)| hits)
+}
+
+/// Deadline-bounded pool-cached SCIP symbol search returning `(hits, timed_out)`.
+///
+/// Installs a synchronous SQLite `progress_handler` cleared unconditionally on scope exit and
+/// fails soft ONLY on `SQLITE_INTERRUPT` (never swallowing corruption or busy errors). Callers
+/// MUST NOT cache responses when `timed_out == true`.
+pub fn search_code_symbols_for_paths_pooled_budgeted(
+    conn: &crate::db::PooledConnection,
+    namespace: &str,
+    egress_mode: &str,
+    raw_query: &str,
+    active_paths: &[String],
+    limit: usize,
+    deadline_opt: Option<std::time::Instant>,
+) -> rusqlite::Result<(Vec<CodeContextSymbolHit>, bool)> {
     if limit == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
+    if deadline_opt.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Ok((Vec::new(), true));
+    }
+    let _deadline_guard =
+        super::code_search_store::SqliteDeadlineGuard::install(conn, deadline_opt);
     let effective_egress = normalize_retrieval_egress(egress_mode);
-    let path_stats = compute_workspace_path_stats_for_pool(conn, namespace, effective_egress)?;
-    search_code_symbols_for_paths_with_stats(
+    let path_stats = match compute_workspace_path_stats_for_pool(conn, namespace, effective_egress)
+    {
+        Ok(stats) => stats,
+        Err(err) if super::code_search_store::is_sqlite_interrupted(&err) => {
+            return Ok((Vec::new(), true));
+        }
+        Err(err) => return Err(err),
+    };
+    if deadline_opt.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Ok((Vec::new(), true));
+    }
+    match search_code_symbols_for_paths_with_stats(
         conn,
         namespace,
         effective_egress,
@@ -326,7 +367,13 @@ pub fn search_code_symbols_for_paths_pooled(
         active_paths,
         limit,
         &path_stats,
-    )
+    ) {
+        Ok(hits) => Ok((hits, false)),
+        Err(err) if super::code_search_store::is_sqlite_interrupted(&err) => {
+            Ok((Vec::new(), true))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn search_code_symbols_for_paths_with_stats(
@@ -554,32 +601,49 @@ fn search_code_symbols_for_paths_with_stats(
                 )?;
             }
 
-            // Explicit-identifier-only `Reference` fallback (never on prose; `DF-Q5a`).
+            // Explicit-identifier-only `Reference` fallback directly against `scip_symbols`
+            // (since `Reference` stubs are excluded from `scip_symbols_fts` to avoid index bloat).
             if collector.len() == 0 && !spec.primary_code_tokens.is_empty() {
-                let mut fts_refs_stmt = conn.prepare(
-                    "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
-                     FROM scip_symbols_fts f
-                     JOIN scip_symbols s ON s.rowid = f.rowid
-                     WHERE f.scip_symbols_fts MATCH ?1
-                       AND s.namespace = ?2
-                       AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
-                       AND s.kind NOT IN ('Local', 'Parameter')
-                       AND s.symbol NOT LIKE 'local %'
-                       AND s.symbol NOT LIKE '%/impl#[%]'
-                       AND NOT (lower(s.display_name) = 'crate'
-                         AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
-                     ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
+                let mut ref_lookup_stmt = conn.prepare(
+                    "SELECT file_path, symbol, kind, display_name, doc_summary
+                     FROM scip_symbols
+                     WHERE namespace = ?1
+                       AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+                       AND kind = 'Reference'
+                       AND lower(display_name) = ?3
+                       AND symbol NOT LIKE 'local %'
+                       AND symbol NOT LIKE '%/impl#[%]'
+                       AND NOT (lower(display_name) = 'crate'
+                         AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
+                     ORDER BY rowid ASC
                      LIMIT ?4",
                 )?;
-                run_fts_candidates(
-                    &mut fts_refs_stmt,
-                    &fts_expr,
-                    &ctx,
-                    TargetGroup::General,
-                    collect_cap.saturating_sub(collector.len()),
-                    false,
-                    &mut collector,
-                )?;
+                let cap_left = collect_cap.saturating_sub(collector.len()) as i64;
+                for tok in spec.primary_code_tokens.iter().take(4) {
+                    if collector.len() >= collect_cap {
+                        break;
+                    }
+                    let tok_lower = tok.to_ascii_lowercase();
+                    let rows: Vec<RawSymbolRow> = ref_lookup_stmt
+                        .query_map(params![namespace, effective_egress, &tok_lower, cap_left], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    append_candidate_rows(
+                        rows,
+                        &ctx,
+                        TargetGroup::General,
+                        collect_cap.saturating_sub(collector.len()),
+                        false,
+                        &mut collector,
+                    );
+                }
             }
         }
 

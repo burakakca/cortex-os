@@ -21,8 +21,8 @@ use crate::xml_envelope::{
     render_cortex_context_xml_with_report_for_query,
 };
 use cortex_core::{
-    PathGlobScopeMode, RecallRequest, Sensitivity, execute_hybrid_recall_with_path_scope,
-    resolve_unambiguous_scip_paths_for_pool,
+    PathGlobScopeMode, RecallRequest, Sensitivity, SqliteDeadlineGuard,
+    execute_hybrid_recall_with_path_scope_budgeted, resolve_unambiguous_scip_paths_for_pool,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -84,6 +84,23 @@ impl CortexCoreBackend {
         suppress_code_db: bool,
         include_standing_rules: bool,
     ) -> Result<BackendRecallOutput, String> {
+        self.recall_with_code_db_policy_and_standing_rules_budgeted(
+            params,
+            suppress_code_db,
+            include_standing_rules,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn recall_with_code_db_policy_and_standing_rules_budgeted(
+        &self,
+        params: &BackendRecallParams,
+        suppress_code_db: bool,
+        include_standing_rules: bool,
+        preacquired_code_conn: Option<&cortex_core::db::PooledConnection>,
+        code_db_deadline: Option<Instant>,
+    ) -> Result<BackendRecallOutput, String> {
         self.sync_external_sqlite_wal()?;
         let effective_now = self
             .now_iso_override
@@ -102,9 +119,11 @@ impl CortexCoreBackend {
         } else {
             self.engine.code_pool()
         };
-        let resp = execute_hybrid_recall_with_path_scope(
+        let resp = execute_hybrid_recall_with_path_scope_budgeted(
             self.engine.cortex_pool(),
             code_pool_opt,
+            preacquired_code_conn,
+            code_db_deadline,
             self.engine.rcu(),
             self.engine.embedder().as_ref(),
             self.engine.cache(),
@@ -436,30 +455,30 @@ pub(crate) fn enforce_epistemic_and_egress_wall_with_visibility(
 /// (`serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) resolved strictly against egress-authorized
 /// `scip_symbols` rows, returning elapsed microseconds (`0` on fast-path skip).
 fn augment_prose_paths_from_scip(
-    cb: &CortexCoreBackend,
+    code_conn_opt: Option<&cortex_core::db::PooledConnection>,
     ws_canon: &Path,
     params: &mut BackendRecallParams,
     suppress_code_db: bool,
+    code_db_deadline: Option<Instant>,
 ) -> u64 {
     use crate::commands::prose_paths::{
         MAX_PROSE_ACTIVE_PATHS, merge_verified_scip_prose_paths, query_may_contain_scip_path_token,
+    };
+    let Some(code_conn) = code_conn_opt else {
+        return 0;
     };
     if suppress_code_db
         || params.path_scope_mode != PathGlobScopeMode::BoostOnly
         || params.active_paths.len() >= MAX_PROSE_ACTIVE_PATHS
         || !query_may_contain_scip_path_token(&params.query)
+        || code_db_deadline.is_some_and(|d| Instant::now() >= d)
     {
         return 0;
     }
     let started = Instant::now();
-    let Some(code_pool) = cb.engine.code_pool() else {
-        return 0;
-    };
-    let Ok(code_conn) = code_pool.acquire() else {
-        return started.elapsed().as_micros() as u64;
-    };
+    let _deadline_guard = SqliteDeadlineGuard::install(code_conn, code_db_deadline);
     if let Ok(scip_paths) = resolve_unambiguous_scip_paths_for_pool(
-        &code_conn,
+        code_conn,
         &params.namespace,
         params.egress_mode,
         &params.query,
@@ -551,17 +570,31 @@ pub(crate) fn execute_recall_context(
                 return Err(("RECALL_BACKEND_ERROR".to_string(), msg));
             }
         };
+        let effective_code_budget = if cfg!(debug_assertions) {
+            params.code_db_budget.max(std::time::Duration::from_millis(250))
+        } else {
+            params.code_db_budget
+        };
+        let code_db_deadline = Some(Instant::now() + effective_code_budget);
+        let shared_code_conn = if suppress_code_db {
+            None
+        } else {
+            cb.engine.code_pool().and_then(|cp| cp.acquire().ok())
+        };
         let scip_aug_us = augment_prose_paths_from_scip(
-            cb,
+            shared_code_conn.as_ref(),
             &session.canonical_workspace_root,
             &mut params,
             suppress_code_db,
+            code_db_deadline,
         );
         let mut out = cb
-            .recall_with_code_db_policy_and_standing_rules(
+            .recall_with_code_db_policy_and_standing_rules_budgeted(
                 &params,
                 suppress_code_db,
                 is_fresh_scoped_session,
+                shared_code_conn.as_ref(),
+                code_db_deadline,
             )
             .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
         out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
@@ -2352,7 +2385,8 @@ mod tests {
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
         };
-        let _ = augment_prose_paths_from_scip(cb_ref, &ws_canon, &mut dir_params, false);
+        let code_conn = cb_ref.engine.code_pool().and_then(|cp| cp.acquire().ok());
+        let _ = augment_prose_paths_from_scip(code_conn.as_ref(), &ws_canon, &mut dir_params, false, None);
         assert!(
             dir_params.active_paths.is_empty(),
             "directory-prefix prose must not populate BoostOnly active_paths: {:?}",
@@ -2369,7 +2403,7 @@ mod tests {
             path_scope_mode: PathGlobScopeMode::BoostOnly,
         };
         assert_eq!(
-            augment_prose_paths_from_scip(cb_ref, &ws_canon, &mut plain_params, false),
+            augment_prose_paths_from_scip(code_conn.as_ref(), &ws_canon, &mut plain_params, false, None),
             0,
             "chatter/plain-prose queries must skip SCIP path augmentation before DB acquire"
         );

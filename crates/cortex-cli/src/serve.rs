@@ -6,6 +6,7 @@
 mod backend_ops;
 mod backend_ops_policy;
 mod backend_ops_scip;
+pub(crate) mod ingest_worker;
 pub mod lifecycle;
 pub mod rpc_admin;
 pub mod rpc_handlers;
@@ -185,6 +186,7 @@ pub trait RecallBackend: Send + Sync + 'static {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileStatFingerprint {
+    pub dev: u64,
     pub ino: u64,
     pub mtime_secs: i64,
     pub mtime_nanos: i64,
@@ -216,7 +218,7 @@ pub(crate) struct CachedWorkspacePolicyBundle {
     pub effective_constitution: cortex_core::Constitution,
     pub(crate) constitution_on_disk: bool,
     pub(crate) repo_constitution_blake3: Option<String>,
-    pub packs: Arc<Vec<cortex_core::CortexPack>>,
+    pub packs: Option<Arc<Vec<cortex_core::CortexPack>>>,
 }
 
 pub(crate) struct VerifiedWorkspaceBundle {
@@ -240,12 +242,14 @@ pub struct CortexCoreBackend {
     pub(crate) cortex_home_override: Option<PathBuf>,
     pub(crate) scip_cache_watermarks: (u64, u64),
     pub(crate) scip_coordinator: Arc<WorkspaceScipCoordinator<RunScipResponse>>,
+    pub(crate) ingest_worker: ingest_worker::TranscriptIngestWorker,
     pub(crate) embedder_mode: crate::neural_embed::EmbedderSelectionMode,
 }
 
 impl CortexCoreBackend {
     pub fn new(engine: Arc<CortexEngine>) -> Self {
         let initial_wal = engine.rcu().load_snapshot().last_wal_seq;
+        let ingest_worker = ingest_worker::TranscriptIngestWorker::new(Arc::clone(&engine));
         Self {
             engine,
             synced_wal_seq: Mutex::new(initial_wal),
@@ -257,6 +261,7 @@ impl CortexCoreBackend {
             cortex_home_override: None,
             scip_cache_watermarks: (SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES),
             scip_coordinator: Arc::new(WorkspaceScipCoordinator::new(DEFAULT_DEBOUNCE_WINDOW)),
+            ingest_worker,
             embedder_mode: crate::neural_embed::EmbedderSelectionMode::Auto,
         }
     }
@@ -614,6 +619,9 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub shutdown_flag: Arc<AtomicBool>,
     pub session_dedup: SessionDedupCache,
+    /// Caps concurrent heavy compute/neural RPCs strictly below `max_tokio_blocking_threads`
+    /// so lightweight `HELLO`, `Status`, `RequestAccess`, and `Shutdown` frames never starve.
+    pub heavy_rpc_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl DaemonState {
@@ -629,6 +637,7 @@ impl DaemonState {
             started_at: Instant::now(),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             session_dedup: SessionDedupCache::new(),
+            heavy_rpc_semaphore: Arc::new(tokio::sync::Semaphore::new(12)),
         }
     }
 

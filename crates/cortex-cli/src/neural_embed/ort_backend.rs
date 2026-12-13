@@ -115,12 +115,18 @@ impl OrtXlmrEmbedder {
     ) -> Result<Self, String> {
         config.validate()?;
         let env = init_or_get_ort_env(verified_dylib_path)?;
+        let intra_threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2)
+            .clamp(1, ORT_MAX_INTRA_THREADS);
         let session = Session::builder(&env)
             .map_err(|e| format!("ort Session::builder failed: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("ort with_optimization_level failed: {e}"))?
-            .with_intra_threads(ORT_MAX_INTRA_THREADS)
-            .map_err(|e| format!("ort with_intra_threads({ORT_MAX_INTRA_THREADS}) failed: {e}"))?
+            .with_intra_threads(intra_threads)
+            .map_err(|e| format!("ort with_intra_threads({intra_threads}) failed: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| format!("ort with_inter_threads(1) failed: {e}"))?
             .commit_from_memory(onnx_bytes)
             .map_err(|e| format!("ort commit_from_memory failed: {e}"))?;
 

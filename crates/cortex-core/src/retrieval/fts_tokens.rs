@@ -4,6 +4,42 @@
 
 #![forbid(unsafe_code)]
 
+/// Sanitize raw user/agent search input into a safe FTS5 query string (§3.4).
+/// Strips FTS5 syntax/operator hazards (`AND`, `OR`, `NOT`, `NEAR`, `()`, `:`, `-`, `+`, `*`, `^`),
+/// quotes remaining alphanumeric/`_` tokens, and joins them with `" OR "`.
+/// Returns `None` when no valid search tokens remain so the caller skips SQL `MATCH` completely.
+pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    let mut quoted_tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else if !current.is_empty() {
+            let upper = current.to_ascii_uppercase();
+            if !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
+                let escaped = current.replace('"', "\"\"");
+                quoted_tokens.push(format!("\"{escaped}\""));
+            }
+            current.clear();
+        }
+    }
+
+    if !current.is_empty() {
+        let upper = current.to_ascii_uppercase();
+        if !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
+            let escaped = current.replace('"', "\"\"");
+            quoted_tokens.push(format!("\"{escaped}\""));
+        }
+    }
+
+    if quoted_tokens.is_empty() {
+        None
+    } else {
+        Some(quoted_tokens.join(" OR "))
+    }
+}
+
 /// Scale-invariant corpus-DF rarity check (`<= 25%` of active docs).
 #[inline]
 pub(crate) fn is_rare_df(doc_freq: usize, total_docs: usize) -> bool {

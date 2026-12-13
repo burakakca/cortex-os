@@ -982,6 +982,7 @@ mod tests {
             "14",
             "--metrics-file",
             "metrics.jsonl",
+            "--since-current-build",
             "--json",
         ])
         .expect("parse cortex stats quality");
@@ -993,11 +994,13 @@ mod tests {
                     StatsSubcommand::Quality {
                         days,
                         metrics_file,
+                        since_current_build,
                         json,
                     },
             }) => {
                 assert_eq!(days, 14);
                 assert_eq!(metrics_file, Some(PathBuf::from("metrics.jsonl")));
+                assert!(since_current_build);
                 assert!(json);
             }
             _ => panic!("expected Stats Quality subcommand"),

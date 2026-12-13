@@ -1,0 +1,819 @@
+//! Bounded coalesced background worker for passive `Stop` transcript U-Gate ingestion.
+//!
+//! Coalesces repeated `Stop` notifications by `(namespace, conversation_id)` inside a bounded map
+//! (`<= 64` total, `<= 8` per namespace), re-opens each transcript via strict BOLA confinement,
+//! runs Stage 5 dedup + neural E5 + `DecisionHead` + `route_ugate_v2` on a single dedicated worker
+//! thread (`2 MiB` stack), commits the byte watermark only after ingestion succeeds, and drains
+//! cleanly before daemon shutdown compaction/snapshot persistence.
+
+#![forbid(unsafe_code)]
+
+use crate::harnesses::agy_transcript::{
+    open_verified_antigravity_transcript_for_conversation_with_path,
+    read_and_extract_antigravity_utterances_from_file,
+};
+use crate::harnesses::transcript_sync::{
+    open_verified_harness_transcript, parse_harness_discriminator,
+    read_and_extract_verified_transcript_turn,
+};
+use crate::ipc::IngestTranscriptResponse;
+use cortex_core::db::ShadowUpsertOutcome;
+use cortex_core::{CortexEngine, IngestOrigin, UGateIngestOutcome, UGateV2Decision};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+pub(crate) const MAX_PENDING_INGEST_JOBS_TOTAL: usize = 64;
+pub(crate) const MAX_PENDING_INGEST_JOBS_PER_NS: usize = 8;
+pub(crate) const INGEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingIngestJob {
+    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) authorized_namespace: String,
+    pub(crate) conversation_id: String,
+    pub(crate) transcript_path: String,
+    pub(crate) harness: Option<String>,
+    pub(crate) home_dir: PathBuf,
+    pub(crate) now_iso: String,
+}
+
+/// Tally per-sentence U-Gate v2 outcomes into [`IngestTranscriptResponse`] counters.
+pub(crate) fn tally_ugate_outcomes(
+    outcomes: &[UGateIngestOutcome],
+    resp: &mut IngestTranscriptResponse,
+) {
+    for oc in outcomes {
+        resp.parsed_sentences += 1;
+        match &oc.decision {
+            UGateV2Decision::DropNoise { reason, .. } => {
+                resp.dropped_count += 1;
+                if *reason == "neural_e5_unavailable" {
+                    resp.neural_unavailable_dropped += 1;
+                } else if reason.starts_with("decision_head") {
+                    resp.decision_head_dropped += 1;
+                } else {
+                    resp.prefilter_dropped += 1;
+                }
+            }
+            UGateV2Decision::DropDuplicate { .. } => {
+                resp.dropped_count += 1;
+                resp.duplicate_dropped += 1;
+            }
+            UGateV2Decision::ShadowStage { .. } => match oc.shadow_outcome {
+                Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+                    resp.dropped_count += 1;
+                    resp.subagent_quarantined += 1;
+                }
+                Some(ShadowUpsertOutcome::DuplicateSameSession { .. }) => {
+                    resp.dropped_count += 1;
+                    resp.duplicate_dropped += 1;
+                }
+                _ => {
+                    resp.accepted_count += 1;
+                    resp.shadow_staged += 1;
+                }
+            },
+            UGateV2Decision::EscalateConflict { .. } => match oc.shadow_outcome {
+                Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+                    resp.dropped_count += 1;
+                    resp.subagent_quarantined += 1;
+                }
+                _ => {
+                    resp.accepted_count += 1;
+                    resp.escalated_conflict += 1;
+                }
+            },
+        }
+    }
+}
+
+fn resolve_effective_watermark_for_path(
+    engine: &CortexEngine,
+    conversation_id: &str,
+    namespace: &str,
+    canonical_path: &str,
+) -> Result<u64, String> {
+    let conn = engine
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| format!("failed acquiring SQLite connection for watermark read: {e}"))?;
+    let stored =
+        cortex_core::db::get_transcript_watermark_with_path(&conn, conversation_id, namespace)
+            .map_err(|e| format!("get_transcript_watermark_with_path failed: {e}"))?;
+    match stored {
+        Some((stored_path, off)) => {
+            if !stored_path.is_empty()
+                && !canonical_path.is_empty()
+                && stored_path != canonical_path
+            {
+                let stored_canon = std::fs::canonicalize(&stored_path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(stored_path);
+                if stored_canon != canonical_path {
+                    return Ok(0);
+                }
+            }
+            Ok(off.max(0) as u64)
+        }
+        None => Ok(0),
+    }
+}
+
+struct ExtractedServerTurn {
+    utterances: Vec<String>,
+    saved_offset: u64,
+    next_watermark: u64,
+    canonical_path: String,
+    oversized_lines_skipped: usize,
+}
+
+enum ServerTranscriptSource {
+    Harness(crate::harnesses::transcript_sync::VerifiedTranscriptHandle),
+    LegacyAgy(std::fs::File, PathBuf),
+    LegacyGemini,
+}
+
+fn open_verified_server_transcript(
+    raw_tp: &std::path::Path,
+    harness_opt: Option<&str>,
+    home_dir: &std::path::Path,
+    workspace_root: Option<&std::path::Path>,
+    conversation_id: &str,
+    allow_legacy_gemini: bool,
+) -> Result<ServerTranscriptSource, String> {
+    if let Some(raw_harness) = harness_opt {
+        let harness = parse_harness_discriminator(raw_harness).ok_or_else(|| {
+            format!("PermissionDenied: unknown transcript harness discriminator `{raw_harness}`")
+        })?;
+        let handle = open_verified_harness_transcript(
+            harness,
+            raw_tp,
+            home_dir,
+            workspace_root,
+            conversation_id,
+        )
+        .map_err(|e| {
+            format!(
+                "PermissionDenied: verified {} server transcript open failed: {e}",
+                harness.as_str()
+            )
+        })?;
+        return Ok(ServerTranscriptSource::Harness(handle));
+    }
+    match open_verified_antigravity_transcript_for_conversation_with_path(
+        raw_tp,
+        home_dir,
+        conversation_id,
+    ) {
+        Ok((file, canon)) => Ok(ServerTranscriptSource::LegacyAgy(file, canon)),
+        Err(agy_err) if allow_legacy_gemini => {
+            cortex_core::open_verified_gemini_transcript(raw_tp, home_dir).map_err(|gem_err| {
+                format!(
+                    "PermissionDenied: verified server transcript open/ingest failed (agy: {agy_err}; gemini: {gem_err})"
+                )
+            })?;
+            Ok(ServerTranscriptSource::LegacyGemini)
+        }
+        Err(agy_err) => Err(format!(
+            "PermissionDenied: verified antigravity transcript open failed: {agy_err}"
+        )),
+    }
+}
+
+fn extract_verified_server_turn(
+    engine: &CortexEngine,
+    source: ServerTranscriptSource,
+    workspace_root: Option<&std::path::Path>,
+    conversation_id: &str,
+    authorized_namespace: &str,
+) -> Result<ExtractedServerTurn, String> {
+    match source {
+        ServerTranscriptSource::Harness(mut handle) => {
+            let canon = handle.canonical_path.to_string_lossy().into_owned();
+            let saved_offset = resolve_effective_watermark_for_path(
+                engine,
+                conversation_id,
+                authorized_namespace,
+                &canon,
+            )?;
+            let turn = read_and_extract_verified_transcript_turn(
+                &mut handle,
+                saved_offset,
+                workspace_root,
+            )?;
+            Ok(ExtractedServerTurn {
+                utterances: turn.utterances,
+                saved_offset,
+                next_watermark: turn.next_watermark,
+                canonical_path: canon,
+                oversized_lines_skipped: turn.oversized_lines_skipped,
+            })
+        }
+        ServerTranscriptSource::LegacyAgy(mut file, canon_path) => {
+            let canon = canon_path.to_string_lossy().into_owned();
+            let saved_offset = resolve_effective_watermark_for_path(
+                engine,
+                conversation_id,
+                authorized_namespace,
+                &canon,
+            )?;
+            let (utterances, next_watermark, oversized_lines_skipped) =
+                read_and_extract_antigravity_utterances_from_file(&mut file, saved_offset)
+                    .map_err(|e| format!("bounded server transcript read failed: {e}"))?;
+            Ok(ExtractedServerTurn {
+                utterances,
+                saved_offset,
+                next_watermark,
+                canonical_path: canon,
+                oversized_lines_skipped,
+            })
+        }
+        ServerTranscriptSource::LegacyGemini => Err(
+            "internal error: LegacyGemini must be routed via ingest_gemini_transcript_incremental"
+                .to_string(),
+        ),
+    }
+}
+
+/// Re-open a queued transcript via strict BOLA, run U-Gate v2 ingestion across all delta
+/// utterances, and commit the byte watermark strictly after ingestion finishes.
+pub(crate) fn run_queued_ingest_job(
+    engine: &CortexEngine,
+    job: &PendingIngestJob,
+) -> Result<IngestTranscriptResponse, String> {
+    if !engine.embedder().is_neural_e5() {
+        return Ok(IngestTranscriptResponse::default());
+    }
+    let raw_tp = std::path::Path::new(&job.transcript_path);
+    let source = open_verified_server_transcript(
+        raw_tp,
+        job.harness.as_deref(),
+        &job.home_dir,
+        job.workspace_root.as_deref(),
+        &job.conversation_id,
+        false,
+    )?;
+    let turn = extract_verified_server_turn(
+        engine,
+        source,
+        job.workspace_root.as_deref(),
+        &job.conversation_id,
+        &job.authorized_namespace,
+    )?;
+
+    let mut resp = IngestTranscriptResponse {
+        parsed_utterances: turn.utterances.len(),
+        oversized_lines_skipped: turn.oversized_lines_skipped,
+        watermarked_offset: turn.next_watermark,
+        ..IngestTranscriptResponse::default()
+    };
+    for utt in turn.utterances {
+        let outcomes = engine
+            .ingest_ugate_text_block(
+                &job.authorized_namespace,
+                &utt,
+                &job.conversation_id,
+                IngestOrigin::AutoIngestHook,
+                None,
+                &job.now_iso,
+            )
+            .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
+        tally_ugate_outcomes(&outcomes, &mut resp);
+    }
+
+    let conn = engine
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| format!("failed acquiring SQLite connection for watermark commit: {e}"))?;
+    cortex_core::db::upsert_transcript_watermark(
+        &conn,
+        &job.conversation_id,
+        &job.authorized_namespace,
+        &turn.canonical_path,
+        turn.next_watermark as i64,
+        &job.now_iso,
+    )
+    .map_err(|e| format!("upsert_transcript_watermark failed: {e}"))?;
+    Ok(resp)
+}
+
+pub(crate) struct ExecIngestContext<'a> {
+    pub(crate) engine: &'a CortexEngine,
+    pub(crate) worker: &'a TranscriptIngestWorker,
+    pub(crate) home_dir: &'a std::path::Path,
+    pub(crate) now_iso: &'a str,
+    pub(crate) workspace_root: Option<&'a std::path::Path>,
+    pub(crate) authorized_namespace: &'a str,
+    pub(crate) origin_trace_id: Option<&'a str>,
+}
+
+/// Execute `IngestTranscript` with synchronous BOLA open, immediate `!is_neural_e5() || is_subagent`
+/// short-circuit (0 file-body reads / 0 writes), delta parse, and Stage 2–4 prefilter; commits
+/// immediately when 0 sentences survive prefilter, or enqueues onto `worker` when `req.async_ack`
+/// is requested and the bounded coalescing queue has capacity.
+pub(crate) fn exec_ingest_transcript_impl(
+    ctx: &ExecIngestContext<'_>,
+    req: &crate::ipc::IngestTranscriptRequest,
+) -> Result<IngestTranscriptResponse, String> {
+    let engine = ctx.engine;
+    let worker = ctx.worker;
+    let home_dir = ctx.home_dir;
+    let now_iso = ctx.now_iso;
+    let workspace_root = ctx.workspace_root;
+    let authorized_namespace = ctx.authorized_namespace;
+    let origin_trace_id = ctx.origin_trace_id;
+
+    let raw_tp = std::path::Path::new(&req.transcript_path);
+    let is_subagent = origin_trace_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+
+    let source = open_verified_server_transcript(
+        raw_tp,
+        req.harness.as_deref(),
+        home_dir,
+        workspace_root,
+        &req.conversation_id,
+        true,
+    )?;
+
+    if matches!(source, ServerTranscriptSource::LegacyGemini) {
+        let sid_opt = Some(req.conversation_id.as_str()).filter(|s| !s.trim().is_empty());
+        let (delta, outcomes) = engine
+            .ingest_gemini_transcript_incremental(
+                raw_tp,
+                Some(home_dir),
+                sid_opt,
+                authorized_namespace,
+                cortex_core::Sensitivity::LocalOnly,
+                origin_trace_id,
+                now_iso,
+            )
+            .map_err(|gem_err| {
+                format!("PermissionDenied: verified server transcript open/ingest failed (gemini: {gem_err})")
+            })?;
+        let mut resp = IngestTranscriptResponse {
+            watermarked_offset: delta.next_watermark,
+            ..IngestTranscriptResponse::default()
+        };
+        tally_ugate_outcomes(&outcomes, &mut resp);
+        return Ok(resp);
+    }
+
+    if !engine.embedder().is_neural_e5() || is_subagent {
+        let canon_str = match &source {
+            ServerTranscriptSource::Harness(h) => h.canonical_path.to_string_lossy().into_owned(),
+            ServerTranscriptSource::LegacyAgy(_, p) => p.to_string_lossy().into_owned(),
+            ServerTranscriptSource::LegacyGemini => String::new(),
+        };
+        let saved_offset = resolve_effective_watermark_for_path(
+            engine,
+            &req.conversation_id,
+            authorized_namespace,
+            &canon_str,
+        )?;
+        return Ok(IngestTranscriptResponse {
+            accepted_count: 0,
+            dropped_count: 0,
+            watermarked_offset: saved_offset,
+            neural_unavailable_dropped: usize::from(!engine.embedder().is_neural_e5()),
+            subagent_quarantined: usize::from(is_subagent),
+            ..IngestTranscriptResponse::default()
+        });
+    }
+
+    let turn = extract_verified_server_turn(
+        engine,
+        source,
+        workspace_root,
+        &req.conversation_id,
+        authorized_namespace,
+    )?;
+    let utterances = turn.utterances;
+    let saved_offset = turn.saved_offset;
+    let next_offset = turn.next_watermark;
+    let canonical_path_str = turn.canonical_path;
+    let oversized_lines_skipped = turn.oversized_lines_skipped;
+
+    let parsed_utterances = utterances.len();
+    let (parsed_sentences, surviving_sentences, prefilter_dropped) =
+        cortex_core::count_prefilter_surviving_sentences(&utterances);
+
+    // Fast path: zero sentences survived Stages 2–4 prefiltering -> commit watermark immediately (0 E5).
+    if surviving_sentences == 0 {
+        if next_offset != saved_offset {
+            let conn = engine
+                .cortex_pool()
+                .acquire()
+                .map_err(|e| format!("failed acquiring SQLite connection for watermark: {e}"))?;
+            cortex_core::db::upsert_transcript_watermark(
+                &conn,
+                &req.conversation_id,
+                authorized_namespace,
+                &canonical_path_str,
+                next_offset as i64,
+                now_iso,
+            )
+            .map_err(|e| format!("upsert_transcript_watermark failed: {e}"))?;
+        }
+        return Ok(IngestTranscriptResponse {
+            accepted_count: 0,
+            dropped_count: prefilter_dropped,
+            watermarked_offset: next_offset,
+            queued: false,
+            parsed_utterances,
+            parsed_sentences,
+            oversized_lines_skipped,
+            prefilter_dropped,
+            ..IngestTranscriptResponse::default()
+        });
+    }
+
+    // Async Stop hook fast-ACK: enqueue onto coalesced single worker thread (watermark commits post-ingest).
+    if req.async_ack {
+        let job = PendingIngestJob {
+            workspace_root: workspace_root.map(std::path::Path::to_path_buf),
+            authorized_namespace: authorized_namespace.to_string(),
+            conversation_id: req.conversation_id.clone(),
+            transcript_path: req.transcript_path.clone(),
+            harness: req.harness.clone(),
+            home_dir: home_dir.to_path_buf(),
+            now_iso: now_iso.to_string(),
+        };
+        if worker.enqueue(job) {
+            return Ok(IngestTranscriptResponse {
+                accepted_count: 0,
+                dropped_count: prefilter_dropped,
+                watermarked_offset: saved_offset,
+                queued: true,
+                parsed_utterances,
+                parsed_sentences,
+                oversized_lines_skipped,
+                prefilter_dropped,
+                ..IngestTranscriptResponse::default()
+            });
+        }
+    }
+
+    let mut resp = IngestTranscriptResponse {
+        parsed_utterances,
+        oversized_lines_skipped,
+        watermarked_offset: next_offset,
+        ..IngestTranscriptResponse::default()
+    };
+    for utt in utterances {
+        let outcomes = engine
+            .ingest_ugate_text_block(
+                authorized_namespace,
+                &utt,
+                &req.conversation_id,
+                IngestOrigin::AutoIngestHook,
+                origin_trace_id,
+                now_iso,
+            )
+            .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
+        tally_ugate_outcomes(&outcomes, &mut resp);
+    }
+    let conn = engine
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| format!("failed acquiring SQLite connection for watermark: {e}"))?;
+    cortex_core::db::upsert_transcript_watermark(
+        &conn,
+        &req.conversation_id,
+        authorized_namespace,
+        &canonical_path_str,
+        next_offset as i64,
+        now_iso,
+    )
+    .map_err(|e| format!("upsert_transcript_watermark failed: {e}"))?;
+    Ok(resp)
+}
+
+#[derive(Default)]
+struct IngestQueueState {
+    pending: HashMap<(String, String), PendingIngestJob>,
+    order: VecDeque<(String, String)>,
+    in_flight: bool,
+    shutting_down: bool,
+    abort_remaining: bool,
+}
+
+impl IngestQueueState {
+    fn try_enqueue(&mut self, job: PendingIngestJob) -> bool {
+        if self.shutting_down {
+            return false;
+        }
+        let key = (job.authorized_namespace.clone(), job.conversation_id.clone());
+        if let Some(existing) = self.pending.get_mut(&key) {
+            *existing = job;
+            return true;
+        }
+        if self.pending.len() >= MAX_PENDING_INGEST_JOBS_TOTAL {
+            return false;
+        }
+        let ns_count = self
+            .pending
+            .keys()
+            .filter(|(ns, _)| *ns == key.0)
+            .count();
+        if ns_count >= MAX_PENDING_INGEST_JOBS_PER_NS {
+            return false;
+        }
+        self.pending.insert(key.clone(), job);
+        self.order.push_back(key);
+        true
+    }
+
+    fn pop_next(&mut self) -> Option<PendingIngestJob> {
+        while let Some(key) = self.order.pop_front() {
+            if let Some(job) = self.pending.remove(&key) {
+                return Some(job);
+            }
+        }
+        None
+    }
+}
+
+/// Lazily-started single-thread coalescing worker for asynchronous passive transcript sync.
+pub(crate) struct TranscriptIngestWorker {
+    engine: Arc<CortexEngine>,
+    shared: Arc<(Mutex<IngestQueueState>, Condvar)>,
+    thread_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TranscriptIngestWorker {
+    pub(crate) fn new(engine: Arc<CortexEngine>) -> Self {
+        Self {
+            engine,
+            shared: Arc::new((Mutex::new(IngestQueueState::default()), Condvar::new())),
+            thread_handle: Mutex::new(None),
+        }
+    }
+
+    fn ensure_worker_started(&self) -> bool {
+        let mut handle_guard = self
+            .thread_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if handle_guard.is_some() {
+            return true;
+        }
+        let engine = Arc::clone(&self.engine);
+        let shared = Arc::clone(&self.shared);
+        let Ok(handle) = crate::runtime_init::spawn_cortex_worker(
+            "cortex-ingest-worker",
+            move || worker_loop(engine, shared),
+        ) else {
+            return false;
+        };
+        *handle_guard = Some(handle);
+        true
+    }
+
+    /// Enqueue or coalesce `job` into the bounded queue. Returns `false` if shutting down,
+    /// thread spawn fails, or queue capacity (`64` total / `8` per namespace) is saturated.
+    pub(crate) fn enqueue(&self, job: PendingIngestJob) -> bool {
+        if !self.ensure_worker_started() {
+            return false;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let accepted = st.try_enqueue(job);
+        if accepted {
+            cv.notify_all();
+        }
+        accepted
+    }
+
+    /// Drain in-flight and queued jobs up to `timeout` and stop the background worker cleanly.
+    /// If `timeout` expires, clears unstarted pending jobs and detaches only if an in-flight
+    /// forward pass has not yet exited so daemon shutdown never hangs unboundedly.
+    pub(crate) fn drain_and_shutdown(&self, timeout: Duration) {
+        let (lock, cv) = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        let finished_cleanly = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutting_down = true;
+            cv.notify_all();
+            while !st.pending.is_empty() || st.in_flight {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next_st, wait_res) = cv
+                    .wait_timeout(st, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next_st;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            if !st.pending.is_empty() || st.in_flight {
+                st.abort_remaining = true;
+                st.pending.clear();
+                st.order.clear();
+                cv.notify_all();
+            }
+            !st.in_flight && st.pending.is_empty()
+        };
+        let handle_opt = self
+            .thread_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if finished_cleanly && let Some(handle) = handle_opt {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TranscriptIngestWorker {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let idle = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutting_down = true;
+            st.abort_remaining = true;
+            st.pending.clear();
+            st.order.clear();
+            cv.notify_all();
+            !st.in_flight
+        };
+        if idle
+            && let Some(handle) = self
+                .thread_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(engine: Arc<CortexEngine>, shared: Arc<(Mutex<IngestQueueState>, Condvar)>) {
+    let (lock, cv) = &*shared;
+    loop {
+        let job = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.abort_remaining {
+                    cv.notify_all();
+                    return;
+                }
+                if let Some(next_job) = st.pop_next() {
+                    st.in_flight = true;
+                    break next_job;
+                }
+                if st.shutting_down {
+                    cv.notify_all();
+                    return;
+                }
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let started = Instant::now();
+        let harness_label = job.harness.as_deref().unwrap_or("antigravity");
+        match run_queued_ingest_job(&engine, &job) {
+            Ok(resp) => {
+                crate::quality_metrics::record_transcript_sync_completed(
+                    harness_label,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    "synced",
+                    resp.accepted_count,
+                );
+            }
+            Err(_) => {
+                crate::quality_metrics::record_transcript_sync_completed(
+                    harness_label,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    "error_or_timeout",
+                    0,
+                );
+            }
+        }
+
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = false;
+        cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_job(ns: &str, conv: &str, path: &str) -> PendingIngestJob {
+        PendingIngestJob {
+            workspace_root: None,
+            authorized_namespace: ns.to_string(),
+            conversation_id: conv.to_string(),
+            transcript_path: path.to_string(),
+            harness: Some("antigravity".to_string()),
+            home_dir: PathBuf::from("/tmp"),
+            now_iso: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn queue_coalesces_by_namespace_and_conversation_and_enforces_per_ns_cap() {
+        let mut q = IngestQueueState::default();
+        assert!(q.try_enqueue(mk_job("ws:a", "conv-1", "/tmp/old.jsonl")));
+        assert!(q.try_enqueue(mk_job("ws:a", "conv-1", "/tmp/new.jsonl")));
+        assert_eq!(q.pending.len(), 1, "same (ns, conv) must coalesce in place");
+        assert_eq!(q.order.len(), 1);
+        assert_eq!(
+            q.pending.get(&("ws:a".into(), "conv-1".into())).unwrap().transcript_path,
+            "/tmp/new.jsonl"
+        );
+
+        for i in 2..=MAX_PENDING_INGEST_JOBS_PER_NS {
+            assert!(q.try_enqueue(mk_job("ws:a", &format!("conv-{i}"), "/tmp/x.jsonl")));
+        }
+        assert!(
+            !q.try_enqueue(mk_job("ws:a", "conv-overflow", "/tmp/x.jsonl")),
+            "per-namespace cap (8) must reject 9th distinct conversation"
+        );
+        // Coalescing an already-queued conversation still succeeds even at the per-ns cap.
+        assert!(q.try_enqueue(mk_job("ws:a", "conv-1", "/tmp/latest.jsonl")));
+        // Another namespace still has capacity.
+        assert!(q.try_enqueue(mk_job("ws:b", "conv-1", "/tmp/b.jsonl")));
+    }
+
+    #[test]
+    fn async_ack_queues_and_drains_on_shutdown_while_chatter_commits_synchronously() {
+        use cortex_core::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place};
+        struct TestNeural;
+        impl Embedder for TestNeural {
+            fn model_id(&self) -> &str { MODEL_ID_CANDLE_F16 }
+            fn dim(&self) -> usize { E5_HIDDEN_SIZE }
+            fn is_neural_e5(&self) -> bool { true }
+            fn embed_query(&self, _text: &str) -> Vec<f32> {
+                let mut v = vec![0.1f32; E5_HIDDEN_SIZE];
+                l2_normalize_in_place(&mut v);
+                v
+            }
+            fn embed_passage(&self, title: &str, _body: &str) -> Vec<f32> { self.embed_query(title) }
+        }
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-ingest-worker-{}", &nonce[..12]));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let log_dir = home.join(".gemini/antigravity/brain/conv-async/.system_generated/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let tpath = log_dir.join("transcript.jsonl");
+        let chatter_line = "{\"role\":\"user\",\"content\":\"ok thanks\"}\n";
+        std::fs::write(&tpath, chatter_line).unwrap();
+
+        let eng = Arc::new(
+            CortexEngine::open_in_memory_with_embedder(Arc::new(TestNeural)).expect("open engine"),
+        );
+        let backend = crate::serve::CortexCoreBackend::with_now_iso(
+            Arc::clone(&eng),
+            "2026-12-06T12:00:00Z",
+        )
+        .with_home_dir(&home);
+        let ns = "ws:async-worker-test";
+
+        // 1. Pure chatter under `async_ack: true` commits watermark synchronously with `queued = false`.
+        let req = crate::ipc::IngestTranscriptRequest {
+            conversation_id: "conv-async".to_string(),
+            transcript_path: tpath.to_string_lossy().into_owned(),
+            namespace: None,
+            harness: Some("antigravity".to_string()),
+            async_ack: true,
+        };
+        let r1 = backend.exec_ingest_transcript(None, ns, None, &req).expect("chatter");
+        assert!(!r1.queued, "chatter-only delta should short-circuit without waking worker");
+        assert_eq!(r1.watermarked_offset, chatter_line.len() as u64);
+
+        // 2. Real standing rule under `async_ack: true` returns `queued = true` immediately,
+        //    leaving watermark uncommitted until the worker finishes, and `exec_graceful_shutdown`
+        //    drains the worker cleanly so the watermark advances before compaction.
+        let rule_line = "{\"role\":\"user\",\"content\":\"Always enforce strict rate limits on public login routes.\"}\n";
+        std::fs::write(&tpath, format!("{chatter_line}{rule_line}")).unwrap();
+        let r2 = backend.exec_ingest_transcript(None, ns, None, &req).expect("enqueue");
+        assert!(r2.queued, "surviving sentence under async_ack must enqueue onto worker");
+        assert_eq!(r2.watermarked_offset, chatter_line.len() as u64);
+
+        backend.exec_graceful_shutdown().expect("graceful drain");
+        let conn = eng.cortex_pool().acquire().unwrap();
+        let final_wm = cortex_core::db::get_transcript_watermark(&conn, "conv-async", ns)
+            .unwrap()
+            .unwrap_or(0) as u64;
+        assert_eq!(
+            final_wm,
+            (chatter_line.len() + rule_line.len()) as u64,
+            "graceful shutdown must drain queued job and commit final watermark"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

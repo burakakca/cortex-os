@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::session::McpUdsSessionPool;
 use super::framing::{jsonrpc_err, jsonrpc_ok};
 use super::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
@@ -287,14 +288,16 @@ async fn dispatch_tool_call_with_hash_probe<F>(
     id: Value,
     tool_name: &str,
     args: &Value,
-    effective_trace: Option<&str>,
-    session_id: Option<&str>,
+    (effective_trace, session_id): (Option<&str>, Option<&str>),
     cfg: &McpBridgeConfig,
+    session_pool: Option<&mut McpUdsSessionPool>,
     on_disk_hash_probe: F,
 ) -> Value
 where
     F: FnOnce() -> Result<String, String>,
 {
+    let mut ephemeral_pool = McpUdsSessionPool::new();
+    let pool = session_pool.unwrap_or(&mut ephemeral_pool);
     match tool_name {
         "recall_context" => {
             if let Err(msg) = validate_allowed_argument_keys(
@@ -313,32 +316,27 @@ where
                 Ok(p) => p,
                 Err(msg) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None),
             };
-            let mut client = match connect_uds_classified_for_call(cfg, effective_trace).await {
-                Ok(c) => c,
-                Err(HookConnectError::DaemonOffline(e)) => {
-                    return super::offline::offline_recall_context(
-                        id,
-                        query,
-                        namespace.as_deref(),
-                        effective_trace,
-                        cfg,
-                        &e,
-                    );
-                }
+            let rpc_res = pool
+                .call_idempotent(cfg, effective_trace, |mut client| {
+                    let q_c = query.to_string();
+                    let ns_c = namespace.clone();
+                    let paths_c = active_paths.clone();
+                    async move {
+                        let res = client
+                            .recall_context_with_paths(q_c, ns_c, token_budget, None, paths_c)
+                            .await;
+                        (client, res)
+                    }
+                })
+                .await;
+            match rpc_res {
+                Err(HookConnectError::DaemonOffline(e)) => super::offline::offline_recall_context(
+                    id, query, namespace.as_deref(), effective_trace, cfg, &e,
+                ),
                 Err(HookConnectError::AuthOrProtocol(e)) => {
-                    return format_auth_or_protocol_error_with_hash_probe(
-                        id,
-                        &e,
-                        false,
-                        on_disk_hash_probe,
-                    );
+                    format_auth_or_protocol_error_with_hash_probe(id, &e, false, on_disk_hash_probe)
                 }
-            };
-            match client
-                .recall_context_with_paths(query, namespace, token_budget, None, active_paths)
-                .await
-            {
-                Ok(resp) => tool_ok(
+                Ok(Ok(resp)) => tool_ok(
                     id,
                     resp.xml_context,
                     json!({
@@ -353,7 +351,7 @@ where
                         "code_db_latency_us": resp.code_db_latency_us
                     }),
                 ),
-                Err(e) => jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, format!("recall_context failed: {e}"), None),
+                Ok(Err(e)) => jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, format!("recall_context failed: {e}"), None),
             }
         }
         "cortex_steelman_challenge" => {
@@ -397,27 +395,28 @@ where
                 namespace,
                 changed_files,
             };
-            let mut client = match connect_uds_classified_for_call(cfg, effective_trace).await {
-                Ok(c) => c,
+            let rpc_res = pool
+                .call_idempotent(cfg, effective_trace, |mut client| {
+                    let req_c = req.clone();
+                    async move {
+                        let res = client.steelman_challenge(req_c).await;
+                        (client, res)
+                    }
+                })
+                .await;
+            match rpc_res {
                 Err(HookConnectError::DaemonOffline(_)) => {
-                    return super::offline::offline_steelman_challenge(id, req, cfg);
+                    super::offline::offline_steelman_challenge(id, req, cfg)
                 }
                 Err(HookConnectError::AuthOrProtocol(e)) => {
-                    return format_auth_or_protocol_error_with_hash_probe(
-                        id,
-                        &e,
-                        false,
-                        on_disk_hash_probe,
-                    );
+                    format_auth_or_protocol_error_with_hash_probe(id, &e, false, on_disk_hash_probe)
                 }
-            };
-            match client.steelman_challenge(req).await {
-                Ok(raw_resp) => {
+                Ok(Ok(raw_resp)) => {
                     let resp = cap_steelman_response_axioms(raw_resp);
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.counter_thesis.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Err(e) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_steelman_challenge failed: {e}"), None),
+                Ok(Err(e)) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_steelman_challenge failed: {e}"), None),
             }
         }
         "cortex_teach_rule" => {
@@ -465,32 +464,6 @@ where
                 Some(Value::String(s)) if matches!(s.as_str(), "affirmative" | "negative" | "revocation") => Some(s.clone()),
                 Some(_) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule `polarity_hint` must be `affirmative`, `negative`, or `revocation`", None),
             };
-            let mut client = match connect_uds_classified_for_call(cfg, None).await {
-                Ok(c) => c,
-                Err(HookConnectError::DaemonOffline(e)) => {
-                    return jsonrpc_err(
-                        id,
-                        JSONRPC_INTERNAL_ERROR,
-                        format_daemon_connect_error(&e),
-                        None,
-                    );
-                }
-                Err(HookConnectError::AuthOrProtocol(e)) => {
-                    return format_auth_or_protocol_error_with_hash_probe(
-                        id,
-                        &e,
-                        false,
-                        on_disk_hash_probe,
-                    );
-                }
-            };
-            let egress = if cfg.effective_egress_mode() == "strictly_local"
-                && client.hello_ack().effective_egress_mode == "strictly_local"
-            {
-                "strictly_local"
-            } else {
-                "cloud_llm"
-            };
             let req = TeachRuleRequest {
                 title: title.to_string(),
                 body: body.to_string(),
@@ -499,13 +472,41 @@ where
                 supersedes_uid,
                 polarity_hint,
             };
-            match client.teach_rule(req).await {
-                Ok(mut resp) => {
-                    redact_teach_rule_response_for_egress(&mut resp, egress);
+            let live_local_verified = cfg.local_endpoint_verified
+                && crate::ipc::verify_local_endpoint_from_config(&cfg.workspace_dir);
+            let cfg_egress = if cfg.effective_egress_mode() == "strictly_local" && live_local_verified {
+                "strictly_local"
+            } else {
+                "cloud_llm"
+            };
+            let rpc_res = pool
+                .call_mutating(cfg, None, |mut client| async move {
+                    let egress = if cfg_egress == "strictly_local"
+                        && client.hello_ack().effective_egress_mode == "strictly_local"
+                    {
+                        "strictly_local"
+                    } else {
+                        "cloud_llm"
+                    };
+                    let res = client.teach_rule(req).await.map(|mut resp| {
+                        redact_teach_rule_response_for_egress(&mut resp, egress);
+                        resp
+                    });
+                    (client, res)
+                })
+                .await;
+            match rpc_res {
+                Err(HookConnectError::DaemonOffline(e)) => {
+                    jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None)
+                }
+                Err(HookConnectError::AuthOrProtocol(e)) => {
+                    format_auth_or_protocol_error_with_hash_probe(id, &e, false, on_disk_hash_probe)
+                }
+                Ok(Ok(resp)) => {
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.staged_uid.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let raw = e.to_string();
                     if e.kind() == io::ErrorKind::PermissionDenied {
                         jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, raw, Some(json!({ "code": "PermissionDenied" })))
@@ -537,26 +538,27 @@ where
                 scip_symbol_opt,
                 namespace,
             };
-            let mut client = match connect_uds_classified_for_call(cfg, effective_trace).await {
-                Ok(c) => c,
+            let rpc_res = pool
+                .call_idempotent(cfg, effective_trace, |mut client| {
+                    let req_c = req.clone();
+                    async move {
+                        let res = client.socratic_explain(req_c).await;
+                        (client, res)
+                    }
+                })
+                .await;
+            match rpc_res {
                 Err(HookConnectError::DaemonOffline(_)) => {
-                    return super::offline::offline_socratic_explain(id, req, cfg);
+                    super::offline::offline_socratic_explain(id, req, cfg)
                 }
                 Err(HookConnectError::AuthOrProtocol(e)) => {
-                    return format_auth_or_protocol_error_with_hash_probe(
-                        id,
-                        &e,
-                        false,
-                        on_disk_hash_probe,
-                    );
+                    format_auth_or_protocol_error_with_hash_probe(id, &e, false, on_disk_hash_probe)
                 }
-            };
-            match client.socratic_explain(req).await {
-                Ok(resp) => {
+                Ok(Ok(resp)) => {
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.synthesis_prompt.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Err(e) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_socratic_explain failed: {e}"), None),
+                Ok(Err(e)) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_socratic_explain failed: {e}"), None),
             }
         }
         "cortex_request_access" => {
@@ -626,23 +628,27 @@ where
                 session_id: session_id.map(ToOwned::to_owned),
                 request_subagent_read,
             };
-
-            match connect_uds_classified_for_call(cfg, None).await {
-                Ok(mut client) => match client.request_access(req).await {
-                    Ok(resp) => {
-                        let rendered = serde_json::to_string(&resp)
-                            .unwrap_or_else(|_| resp.human_command.clone());
-                        tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
-                    }
-                    Err(e) => {
-                        let code = match e.kind() {
-                            io::ErrorKind::InvalidInput => JSONRPC_INVALID_PARAMS,
-                            io::ErrorKind::PermissionDenied => JSONRPC_PERMISSION_DENIED,
-                            _ => JSONRPC_INTERNAL_ERROR,
-                        };
-                        jsonrpc_err(id, code, format!("{e}"), None)
-                    }
-                },
+            let req_for_offline = req.clone();
+            match pool
+                .call_mutating(cfg, None, |mut client| async move {
+                    let res = client.request_access(req).await;
+                    (client, res)
+                })
+                .await
+            {
+                Ok(Ok(resp)) => {
+                    let rendered = serde_json::to_string(&resp)
+                        .unwrap_or_else(|_| resp.human_command.clone());
+                    tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
+                }
+                Ok(Err(e)) => {
+                    let code = match e.kind() {
+                        io::ErrorKind::InvalidInput => JSONRPC_INVALID_PARAMS,
+                        io::ErrorKind::PermissionDenied => JSONRPC_PERMISSION_DENIED,
+                        _ => JSONRPC_INTERNAL_ERROR,
+                    };
+                    jsonrpc_err(id, code, format!("{e}"), None)
+                }
                 Err(HookConnectError::AuthOrProtocol(e)) => {
                     format_auth_or_protocol_error_with_hash_probe(id, &e, true, on_disk_hash_probe)
                 }
@@ -657,7 +663,7 @@ where
                     let home_opt = crate::commands::common::resolve_home_dir_opt();
                     stage_request_access_offline(
                         id,
-                        req,
+                        req_for_offline,
                         &cfg.workspace_dir,
                         &grants_dir,
                         events_db.as_deref(),
@@ -672,12 +678,19 @@ where
 
 /// Handle a single decoded JSON-RPC 2.0 message (`None` for notifications that require no reply).
 pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Value> {
-    handle_mcp_request_with_hash_probe(req, cfg, crate::ipc::compute_current_exe_build_hash).await
+    handle_mcp_request_with_session_and_hash_probe(
+        req,
+        cfg,
+        None,
+        crate::ipc::compute_current_exe_build_hash,
+    )
+    .await
 }
 
-pub(crate) async fn handle_mcp_request_with_hash_probe<F>(
+pub(crate) async fn handle_mcp_request_with_session_and_hash_probe<F>(
     req: &Value,
     cfg: &McpBridgeConfig,
+    session_pool: Option<&mut McpUdsSessionPool>,
     on_disk_hash_probe: F,
 ) -> Option<Value>
 where
@@ -760,9 +773,9 @@ where
                 id,
                 tool_name,
                 &args,
-                effective_trace.as_deref(),
-                session_id.as_deref(),
+                (effective_trace.as_deref(), session_id.as_deref()),
                 cfg,
+                session_pool,
                 on_disk_hash_probe,
             )
             .await;

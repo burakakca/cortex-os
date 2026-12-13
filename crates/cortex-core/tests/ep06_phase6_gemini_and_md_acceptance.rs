@@ -242,9 +242,30 @@ fn phase6_gemini_session_json_incremental_watermark_thought_tool_filtering_and_r
 
     let db_dir = tmp.path().join("cortex-db");
     fs::create_dir_all(&db_dir).unwrap();
+    struct TestNeuralE5;
+    impl cortex_core::Embedder for TestNeuralE5 {
+        fn dim(&self) -> usize { cortex_core::E5_HIDDEN_SIZE }
+        fn model_id(&self) -> &'static str { cortex_core::MODEL_ID_CANDLE_F16 }
+        fn is_neural_e5(&self) -> bool { true }
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            cortex_core::DeterministicEmbedder::default().embed_passage(title, body)
+        }
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            cortex_core::DeterministicEmbedder::default().embed_query(query)
+        }
+    }
+
     // Use `pool_size = 1` intentionally to prove `ingest_gemini_transcript_incremental` never
-    // deadlocks on single-connection pools!
-    let engine = CortexEngine::open(&db_dir.join("cortex.sqlite"), None, None, None, 1).unwrap();
+    // deadlocks on single-connection pools under a neural embedder.
+    let engine = CortexEngine::open_with_embedder(
+        &db_dir.join("cortex.sqlite"),
+        None,
+        None,
+        None,
+        1,
+        std::sync::Arc::new(TestNeuralE5),
+    )
+    .unwrap();
 
     // Turn 1: 4 raw messages (`user`, `tool` noise, `gemini` with `thought: true` + `functionCall` + clean text, `info` noise).
     let turn1_doc = json!({
@@ -282,6 +303,23 @@ fn phase6_gemini_session_json_incremental_watermark_thought_tool_filtering_and_r
         serde_json::to_string_pretty(&turn1_doc).unwrap(),
     )
     .unwrap();
+
+    // Verify fail-closed zero-write behavior when neural E5 is unavailable.
+    let non_neural_engine =
+        CortexEngine::open(&db_dir.join("cortex-non-neural.sqlite"), None, None, None, 1).unwrap();
+    let (nn_delta, nn_outcomes) = non_neural_engine
+        .ingest_gemini_transcript_incremental(
+            &session_path,
+            Some(&home),
+            None,
+            "team-payments",
+            Sensitivity::LocalOnly,
+            None,
+            "2026-11-15T22:00:01Z",
+        )
+        .unwrap();
+    assert_eq!(nn_delta.next_watermark, 0, "non-neural embedder must not advance watermark");
+    assert!(nn_outcomes.is_empty());
 
     let (d1, outcomes1) = engine
         .ingest_gemini_transcript_incremental(
@@ -511,7 +549,8 @@ fn phase6_gemini_jsonl_incremental_byte_offset_and_security_confinement() {
     );
 
     // Truncate file to shorter fresh line -> resets watermark cleanly to 0!
-    let short_reset = "{\"content\":\"Sıfırlanmış oturum politikası aktif.\"}\n";
+    // Explicit role is required; role-less content objects are dropped fail-closed.
+    let short_reset = "{\"type\":\"user\",\"content\":\"Sıfırlanmış oturum politikası aktif.\"}\n{\"content\":\"roleless must drop\"}\n";
     fs::write(&jsonl_path, short_reset).unwrap();
     let d3 = sync_gemini_transcript_with_watermark(
         &conn,

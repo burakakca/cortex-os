@@ -24,7 +24,8 @@ pub use lockfile::{
     compute_policy_lock_with_parent_floor, find_ancestor_policy_lock_nofollow,
     load_verified_repo_path_policy_fast, policy_lock_egress_strictly_local,
     resolve_policy_lock_union_egress_strictly_local, verify_legacy_v1_policy_lock_for_upgrade,
-    verify_policy_lock_for_upgrade, verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
+    verify_policy_lock_canonical_fast, verify_policy_lock_for_upgrade,
+    verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
     write_policy_lock_nofollow,
 };
 pub use presets::{

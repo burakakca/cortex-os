@@ -295,6 +295,13 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
         report.mcp_latency_ms_p50,
         report.mcp_latency_ms_p95,
     );
+    if let Some(ver) = report.filter_build_version.as_deref() {
+        let _ = writeln!(
+            out,
+            "  Build filter:       {ver} (excluded_other_builds={})",
+            report.excluded_other_builds
+        );
+    }
     if !report.stop_outcomes.is_empty() {
         let stop_summary: Vec<String> = report
             .stop_outcomes
@@ -320,6 +327,42 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
                 sync_summary.join(", ")
             },
             report.stop_transcript_sync_accepted_total,
+        );
+    }
+    if report.transcript_sync_completed_calls > 0 {
+        let completed_summary: Vec<String> = report
+            .transcript_sync_completed_outcomes
+            .iter()
+            .map(|(k, c)| format!("{k}={c}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "  Async transcript:   {} completed ({}, accepted={})",
+            report.transcript_sync_completed_calls,
+            if completed_summary.is_empty() {
+                "none".to_string()
+            } else {
+                completed_summary.join(", ")
+            },
+            report.transcript_sync_completed_accepted_total,
+        );
+    }
+    if let Some(hitl) = report.ugate_hitl_stats.as_ref() {
+        let ratio_str = hitl.rejected_ratio.map_or_else(
+            || "n/a".to_string(),
+            |r| format!("{:.1}%", r * 100.0),
+        );
+        let _ = writeln!(
+            out,
+            "  U-Gate conflicts:   pending={}, approved={}, rejected={}, expired={} (resolved={}, rejected_ratio={}, ws_above_10pct_fp={}/{})",
+            hitl.pending,
+            hitl.approved,
+            hitl.rejected,
+            hitl.expired,
+            hitl.resolved_total,
+            ratio_str,
+            hitl.workspaces_above_10pct_fp,
+            hitl.workspaces_with_resolved,
         );
     }
     if !report.by_harness.is_empty() {
@@ -354,11 +397,18 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
 pub fn run_stats_quality_cli_impl(
     days: u32,
     metrics_file: Option<PathBuf>,
+    since_current_build: bool,
     emit_json: bool,
 ) -> ExitCode {
     let path = metrics_file.unwrap_or_else(crate::quality_metrics::default_metrics_jsonl_path);
     let now = crate::quality_metrics::current_unix_secs();
-    let report = match crate::quality_metrics::summarize_metrics_file_nofollow(&path, days, now) {
+    let build_filter = since_current_build.then_some(crate::CORTEX_BUILD_VERSION);
+    let report = match crate::quality_metrics::summarize_metrics_file_nofollow_with_options(
+        &path,
+        days,
+        now,
+        build_filter,
+    ) {
         Ok(r) => r,
         Err(e) => {
             if e.contains("POLICY_TAMPER_DETECTED") {
@@ -467,6 +517,8 @@ mod tests {
                 stop_continue: Some(true),
                 transcript_sync_outcome: Some("synced".to_string()),
                 transcript_sync_accepted: Some(4),
+                build_version: None,
+                git_sha: None,
             },
         )
         .unwrap();
@@ -511,6 +563,8 @@ mod tests {
             stop_continue: None,
             transcript_sync_outcome: None,
             transcript_sync_accepted: None,
+            build_version: None,
+            git_sha: None,
         };
 
         // 1. Clean session below advisory threshold: neither `ALERT:` nor `ADVISORY:` rendered.

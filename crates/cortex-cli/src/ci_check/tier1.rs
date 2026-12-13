@@ -9,16 +9,17 @@ use super::git_batch::{
     collect_diff_entries_and_renames,
 };
 use super::protected::verify_policy_dir_no_intermediate_symlink;
-use crate::exit_codes::{CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED};
-use cortex_core::exocortex::{Constitution, MAX_CONSTITUTION_BYTES};
-use cortex_core::policy_ratchet::{
-    MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, PolicyLockfile, merge_policy_ratchet,
-    verify_policy_lock_str_canonical,
+use super::tier1_clean::{
+    check_worktree_lock_not_weakened, ensure_tamper_prefix, load_git_constitution_for_lock,
+    load_git_policy_lock_strict,
 };
+use crate::exit_codes::{CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED};
+use cortex_core::exocortex::Constitution;
+use cortex_core::policy_ratchet::{POLICY_LOCK_FILENAME, PolicyLockfile};
 use cortex_core::{
     AstRuleViolation, CompiledAstPolicyRule, Tier1AstDiffConfig, Tier1AstDiffReport,
-    Tier1ChangedFile, detect_ast_language_from_path, is_route_guard_target_path,
-    load_ast_rules_from_dir_nofollow, load_ast_rules_from_yaml_str, reconcile_tier1_ast_diff,
+    Tier1ChangedFile, detect_ast_language_from_path, load_ast_rules_from_dir_nofollow,
+    load_ast_rules_from_yaml_str, reconcile_tier1_ast_diff, reconcile_tier1_ast_diff_lazy_base,
 };
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -252,27 +253,76 @@ pub(crate) fn build_tier1_changed_files_strict(
     head_oid: &str,
     diff_entries: &[DiffFileEntry],
 ) -> (Vec<Tier1ChangedFile>, Vec<AstRuleViolation>) {
+    build_tier1_changed_files_inner(batch, effective_base, head_oid, diff_entries, true)
+}
+
+fn build_tier1_changed_files_lazy_head_only(
+    batch: &mut GitBatchBlobReader,
+    effective_base: &str,
+    head_oid: &str,
+    diff_entries: &[DiffFileEntry],
+) -> (Vec<Tier1ChangedFile>, Vec<AstRuleViolation>) {
+    build_tier1_changed_files_inner(batch, effective_base, head_oid, diff_entries, false)
+}
+
+fn build_tier1_changed_files_inner(
+    batch: &mut GitBatchBlobReader,
+    effective_base: &str,
+    head_oid: &str,
+    diff_entries: &[DiffFileEntry],
+    eager_base: bool,
+) -> (Vec<Tier1ChangedFile>, Vec<AstRuleViolation>) {
+    let mut head_specs: Vec<&str> = Vec::new();
+    let mut base_specs: Vec<&str> = Vec::new();
+    for entry in diff_entries {
+        match &entry.kind {
+            DiffFileKind::Added if detect_ast_language_from_path(&entry.path).is_some() => {
+                head_specs.push(&entry.path);
+            }
+            DiffFileKind::Modified if detect_ast_language_from_path(&entry.path).is_some() => {
+                head_specs.push(&entry.path);
+                base_specs.push(&entry.path);
+            }
+            DiffFileKind::Renamed { old_path } => {
+                if detect_ast_language_from_path(&entry.path).is_some() {
+                    head_specs.push(&entry.path);
+                }
+                if detect_ast_language_from_path(old_path).is_some() {
+                    base_specs.push(old_path);
+                }
+            }
+            DiffFileKind::Deleted if detect_ast_language_from_path(&entry.path).is_some() => {
+                base_specs.push(&entry.path);
+            }
+            _ => {}
+        }
+    }
+    if !head_specs.is_empty() {
+        let _ = batch.ensure_scoped_tree_index(head_oid, &head_specs);
+    }
+    if !base_specs.is_empty() {
+        let _ = batch.ensure_scoped_tree_index(effective_base, &base_specs);
+    }
+
     let mut out = Vec::new();
     let mut unscannable_violations = Vec::new();
-
     for entry in diff_entries {
         match &entry.kind {
             DiffFileKind::Added => {
                 if detect_ast_language_from_path(&entry.path).is_none() {
                     continue;
                 }
-                let head_source = extract_head_ast_source_or_violation(
+                if let Some(head_source) = extract_head_ast_source_or_violation(
                     batch,
                     head_oid,
                     &entry.path,
                     &mut unscannable_violations,
-                );
-                if head_source.is_some() {
+                ) {
                     out.push(Tier1ChangedFile {
                         head_path: entry.path.clone(),
                         base_path: None,
                         base_source: None,
-                        head_source,
+                        head_source: Some(head_source),
                     });
                 }
             }
@@ -280,12 +330,25 @@ pub(crate) fn build_tier1_changed_files_strict(
                 if detect_ast_language_from_path(&entry.path).is_none() {
                     continue;
                 }
-                let base_source = extract_base_ast_source(
-                    batch,
-                    effective_base,
-                    &entry.path,
-                    &mut unscannable_violations,
-                );
+                if !eager_base
+                    && let (Ok(Some(bm)), Ok(Some(hm))) = (
+                        batch.lookup_entry(effective_base, &entry.path),
+                        batch.lookup_entry(head_oid, &entry.path),
+                    )
+                    && matches!(bm.mode.as_str(), "100644" | "100755")
+                    && matches!(hm.mode.as_str(), "100644" | "100755")
+                    && bm.oid == hm.oid
+                {
+                    continue;
+                }
+                let base_source = eager_base.then(|| {
+                    extract_base_ast_source(
+                        batch,
+                        effective_base,
+                        &entry.path,
+                        &mut unscannable_violations,
+                    )
+                }).flatten();
                 let head_source = extract_head_ast_source_or_violation(
                     batch,
                     head_oid,
@@ -307,30 +370,30 @@ pub(crate) fn build_tier1_changed_files_strict(
                 if !head_is_ast && !base_is_ast {
                     continue;
                 }
-                let base_source = if base_is_ast {
-                    extract_base_ast_source(
-                        batch,
-                        effective_base,
-                        old_path,
-                        &mut unscannable_violations,
-                    )
-                } else {
-                    None
-                };
-                let head_source = if head_is_ast {
-                    extract_head_ast_source_or_violation(
-                        batch,
-                        head_oid,
-                        &entry.path,
-                        &mut unscannable_violations,
-                    )
-                } else {
-                    None
-                };
-                if head_source.is_some() || base_source.is_some() {
+                let base_source = (eager_base && base_is_ast)
+                    .then(|| {
+                        extract_base_ast_source(
+                            batch,
+                            effective_base,
+                            old_path,
+                            &mut unscannable_violations,
+                        )
+                    })
+                    .flatten();
+                let head_source = head_is_ast
+                    .then(|| {
+                        extract_head_ast_source_or_violation(
+                            batch,
+                            head_oid,
+                            &entry.path,
+                            &mut unscannable_violations,
+                        )
+                    })
+                    .flatten();
+                if head_source.is_some() || base_source.is_some() || (!eager_base && base_is_ast) {
                     out.push(Tier1ChangedFile {
                         head_path: entry.path.clone(),
-                        base_path: Some(old_path.clone()),
+                        base_path: base_is_ast.then(|| old_path.clone()),
                         base_source,
                         head_source,
                     });
@@ -340,79 +403,40 @@ pub(crate) fn build_tier1_changed_files_strict(
                 if detect_ast_language_from_path(&entry.path).is_none() {
                     continue;
                 }
-                let base_source = extract_base_ast_source(
-                    batch,
-                    effective_base,
-                    &entry.path,
-                    &mut unscannable_violations,
-                );
-                if base_source.is_some() {
+                if eager_base {
+                    if let Some(base_source) = extract_base_ast_source(
+                        batch,
+                        effective_base,
+                        &entry.path,
+                        &mut unscannable_violations,
+                    ) {
+                        out.push(Tier1ChangedFile {
+                            head_path: entry.path.clone(),
+                            base_path: Some(entry.path.clone()),
+                            base_source: Some(base_source),
+                            head_source: None,
+                        });
+                    }
+                } else {
                     out.push(Tier1ChangedFile {
                         head_path: entry.path.clone(),
                         base_path: Some(entry.path.clone()),
-                        base_source,
+                        base_source: None,
                         head_source: None,
                     });
                 }
             }
         }
     }
-
     (out, unscannable_violations)
 }
 
-/// Evaluate Tier 1 AST diff using `rayon` parallel iteration across independent newly added files
-/// when safe (`all base_source.is_none()` and route files `<= max_fanout_files`), falling back to
-/// unified bipartite Kuhn-Munkres reconciliation whenever base functions exist.
+/// Evaluate Tier 1 AST diff using `cortex-core`'s bounded two-phase parallel engine.
 pub(crate) fn reconcile_tier1_ast_diff_parallel(
     changed_files: &[Tier1ChangedFile],
     policy_rules: &[CompiledAstPolicyRule],
     cfg: &Tier1AstDiffConfig,
 ) -> Tier1AstDiffReport {
-    let has_any_base = changed_files.iter().any(|cf| cf.base_source.is_some());
-    let route_count = changed_files
-        .iter()
-        .filter(|cf| is_route_guard_target_path(&cf.head_path))
-        .count();
-
-    if !has_any_base && changed_files.len() > 1 && route_count <= cfg.max_fanout_files {
-        let partial_reports: Vec<Tier1AstDiffReport> = changed_files
-            .par_iter()
-            .map(|cf| reconcile_tier1_ast_diff(std::slice::from_ref(cf), policy_rules, cfg))
-            .collect();
-        let mut merged = Tier1AstDiffReport {
-            blocking_violations: Vec::new(),
-            exempted_legacy_violations: Vec::new(),
-            matched_renames: Vec::new(),
-            moved_symbol_candidates: Vec::new(),
-            short_wrapper_blocks: 0,
-            route_files_evaluated: Vec::new(),
-            skipped_unrelated_route_files: Vec::new(),
-            fanout_limit_reached: false,
-        };
-        for mut part in partial_reports {
-            merged
-                .blocking_violations
-                .append(&mut part.blocking_violations);
-            merged
-                .exempted_legacy_violations
-                .append(&mut part.exempted_legacy_violations);
-            merged.short_wrapper_blocks += part.short_wrapper_blocks;
-            merged.matched_renames.append(&mut part.matched_renames);
-            merged
-                .moved_symbol_candidates
-                .append(&mut part.moved_symbol_candidates);
-            merged
-                .route_files_evaluated
-                .append(&mut part.route_files_evaluated);
-            merged
-                .skipped_unrelated_route_files
-                .append(&mut part.skipped_unrelated_route_files);
-            merged.fanout_limit_reached |= part.fanout_limit_reached;
-        }
-        return merged;
-    }
-
     reconcile_tier1_ast_diff(changed_files, policy_rules, cfg)
 }
 
@@ -456,129 +480,27 @@ fn resolve_snapshot_base_and_tree(
     Ok((b_commit.to_string(), b_tree.to_string(), h_tree.to_string()))
 }
 
-fn ensure_tamper_prefix(err: String) -> String {
-    if err.contains("POLICY_TAMPER_DETECTED") {
-        err
-    } else {
-        format!("POLICY_TAMPER_DETECTED: {err}")
-    }
-}
-
-fn load_git_policy_lock_strict(
-    batch: &mut GitBatchBlobReader,
-    base_oid: &str,
-) -> Result<Option<PolicyLockfile>, String> {
-    match batch.inspect_blob(base_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
-        GitTreeBlobOutcome::Missing => Ok(None),
-        GitTreeBlobOutcome::RegularUtf8(raw) => {
-            verify_policy_lock_str_canonical(&raw).map(Some).map_err(ensure_tamper_prefix)
-        }
-        GitTreeBlobOutcome::Symlink { target } => Err(format!(
-            "POLICY_TAMPER_DETECTED: committed `{base_oid}:{POLICY_LOCK_FILENAME}` is a symlink (-> {target})"
-        )),
-        GitTreeBlobOutcome::NonRegularObject { mode, kind } => Err(format!(
-            "POLICY_TAMPER_DETECTED: committed `{base_oid}:{POLICY_LOCK_FILENAME}` is non-regular ({mode} {kind})"
-        )),
-        GitTreeBlobOutcome::Oversize { size_bytes } => Err(format!(
-            "POLICY_TAMPER_DETECTED: committed `{base_oid}:{POLICY_LOCK_FILENAME}` exceeds size cap ({size_bytes} bytes)"
-        )),
-        GitTreeBlobOutcome::InvalidUtf8 { size_bytes } => Err(format!(
-            "POLICY_TAMPER_DETECTED: committed `{base_oid}:{POLICY_LOCK_FILENAME}` is not valid UTF-8 ({size_bytes} bytes)"
-        )),
-        GitTreeBlobOutcome::GitError { reason } => Err(format!(
-            "POLICY_TAMPER_DETECTED: failed reading `{base_oid}:{POLICY_LOCK_FILENAME}`: {reason}"
-        )),
-    }
-}
-
-fn load_git_constitution_for_lock(
-    batch: &mut GitBatchBlobReader,
-    base_oid: &str,
-    head_lock: &PolicyLockfile,
-) -> Result<Constitution, String> {
-    if matches!(
-        batch.inspect_blob(base_oid, "_genesis", 8192),
-        GitTreeBlobOutcome::Symlink { .. }
-    ) {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: committed `{base_oid}:_genesis` is a symlink"
-        ));
-    }
-    match batch.inspect_blob(base_oid, "_genesis/constitution.yaml", MAX_CONSTITUTION_BYTES) {
-        GitTreeBlobOutcome::RegularUtf8(raw) => {
-            let actual = blake3::hash(raw.as_bytes()).to_hex().to_string();
-            let digest_ok = head_lock
-                .constitution_blake3
-                .as_deref()
-                .is_some_and(|exp| crate::ipc::constant_time_eq(actual.as_bytes(), exp.as_bytes()));
-            if !digest_ok {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: committed `{base_oid}:_genesis/constitution.yaml` drifted from committed policy.lock.json"
-                ));
-            }
-            Constitution::from_yaml_str(&raw).map_err(|e| {
-                format!(
-                    "POLICY_TAMPER_DETECTED: committed `{base_oid}:_genesis/constitution.yaml` parse failed: {e}"
-                )
-            })
-        }
-        GitTreeBlobOutcome::Missing => {
-            if head_lock.constitution_blake3.is_some() {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: committed `{base_oid}:_genesis/constitution.yaml` missing under committed policy.lock.json"
-                ));
-            }
-            Ok(Constitution::default_profile())
-        }
-        other => Err(format!(
-            "POLICY_TAMPER_DETECTED: committed `{base_oid}:_genesis/constitution.yaml` unreadable ({other:?})"
-        )),
-    }
-}
-
-fn check_worktree_lock_not_weakened(
-    head_lock: &PolicyLockfile,
-    wt_lock: &PolicyLockfile,
-) -> Result<(), String> {
-    let mut downgrades = Vec::new();
-    if let Err(v) = merge_policy_ratchet(&head_lock.effective_controls, &wt_lock.effective_controls)
-    {
-        downgrades.extend(v);
-    }
-    if let Some(ref base_floor) = head_lock.parent_controls_floor {
-        match wt_lock.parent_controls_floor.as_ref() {
-            None => downgrades
-                .push("parent_controls_floor was dropped from policy.lock.json".to_string()),
-            Some(cand_floor) => {
-                if let Err(v) = merge_policy_ratchet(base_floor, cand_floor) {
-                    downgrades.extend(v);
-                }
-            }
-        }
-        if let Err(v) = merge_policy_ratchet(base_floor, &wt_lock.effective_controls) {
-            downgrades.extend(v);
-        }
-    }
-    if !downgrades.is_empty() {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: working-tree policy.lock.json weakens committed base policy: {}",
-            downgrades.join("; ")
-        ));
-    }
-    Ok(())
-}
-
 /// Validate `HEAD ∪ worktree` `policy.lock.json`, failing closed if EITHER fails, if worktree
 /// deletes or weakens `HEAD:policy.lock.json`, or if locked axioms/severities drift, and return
 /// the strictest [`Tier1AstDiffConfig`] bounds across both (`DF-314-39`).
+#[allow(clippy::too_many_arguments)]
 fn validate_snapshot_policy_locks_head_union_worktree(
     workspace: &Path,
     batch: &mut GitBatchBlobReader,
     resolved_base: &str,
+    preverified_head_lock: Option<Option<&PolicyLockfile>>,
     ast_rules: &mut [CompiledAstPolicyRule],
     head_rules_blake3: &BTreeMap<String, String>,
+    preloaded_all_sevs: Option<&BTreeMap<String, String>>,
 ) -> Result<Tier1AstDiffConfig, String> {
-    let head_lock = load_git_policy_lock_strict(batch, resolved_base)?;
+    let owned_head_lock;
+    let head_lock: Option<&PolicyLockfile> = match preverified_head_lock {
+        Some(opt) => opt,
+        None => {
+            owned_head_lock = load_git_policy_lock_strict(batch, resolved_base)?;
+            owned_head_lock.as_ref()
+        }
+    };
     let wt_lock = cortex_core::verify_policy_lock_nofollow(workspace).map_err(ensure_tamper_prefix)?;
 
     if head_lock.is_some() && wt_lock.is_none() {
@@ -586,11 +508,11 @@ fn validate_snapshot_policy_locks_head_union_worktree(
             "POLICY_TAMPER_DETECTED: working-tree `{POLICY_LOCK_FILENAME}` deleted while locked at `{resolved_base}`"
         ));
     }
-    if let (Some(h), Some(w)) = (head_lock.as_ref(), wt_lock.as_ref()) {
+    if let (Some(h), Some(w)) = (head_lock, wt_lock.as_ref()) {
         check_worktree_lock_not_weakened(h, w)?;
     }
 
-    if let Some(ref h) = head_lock {
+    if let Some(h) = head_lock {
         if head_rules_blake3.len() != h.rules_blake3.len()
             || !head_rules_blake3.iter().all(|(k, v)| {
                 h.rules_blake3
@@ -618,37 +540,45 @@ fn validate_snapshot_policy_locks_head_union_worktree(
         }
     }
 
-    let needs_rule_sevs = [head_lock.as_ref(), wt_lock.as_ref()]
+    let needs_rule_sevs = [head_lock, wt_lock.as_ref()]
         .into_iter()
         .flatten()
         .any(|l| !l.effective_controls.rule_severities.is_empty());
     if needs_rule_sevs {
-        let (scip_rules, _) =
-            super::tier2::load_tier2_scip_policies(batch, Some(resolved_base), None)
-                .map_err(|(_, msg)| msg)?;
-        let mut loaded_sevs = BTreeMap::new();
-        for r in ast_rules.iter() {
-            super::record_rule_severity_fail_closed(&mut loaded_sevs, &r.id, &r.severity);
-        }
-        for r in &scip_rules {
-            super::record_rule_severity_fail_closed(&mut loaded_sevs, &r.id, &r.severity);
-        }
-        for lock in [head_lock.as_ref(), wt_lock.as_ref()].into_iter().flatten() {
+        let owned_sevs;
+        let loaded_sevs: &BTreeMap<String, String> = match preloaded_all_sevs {
+            Some(m) => m,
+            None => {
+                let (scip_rules, _) =
+                    super::tier2::load_tier2_scip_policies(batch, Some(resolved_base), None)
+                        .map_err(|(_, msg)| msg)?;
+                let mut m = BTreeMap::new();
+                for r in ast_rules.iter() {
+                    super::record_rule_severity_fail_closed(&mut m, &r.id, &r.severity);
+                }
+                for r in &scip_rules {
+                    super::record_rule_severity_fail_closed(&mut m, &r.id, &r.severity);
+                }
+                owned_sevs = m;
+                &owned_sevs
+            }
+        };
+        for lock in [head_lock, wt_lock.as_ref()].into_iter().flatten() {
             if !lock.effective_controls.rule_severities.is_empty() {
                 let sev_errs =
-                    cortex_core::check_rule_severities(&lock.effective_controls, &loaded_sevs);
+                    cortex_core::check_rule_severities(&lock.effective_controls, loaded_sevs);
                 if !sev_errs.is_empty() {
                     return Err(format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")));
                 }
             }
         }
     }
-    for lock in [head_lock.as_ref(), wt_lock.as_ref()].into_iter().flatten() {
+    for lock in [head_lock, wt_lock.as_ref()].into_iter().flatten() {
         super::apply_locked_ast_rule_severities(ast_rules, Some(lock));
     }
 
     let mut diff_cfg = Tier1AstDiffConfig::default();
-    for lock in [head_lock.as_ref(), wt_lock.as_ref()].into_iter().flatten() {
+    for lock in [head_lock, wt_lock.as_ref()].into_iter().flatten() {
         let ec = &lock.effective_controls;
         diff_cfg.min_ast_nodes = diff_cfg.min_ast_nodes.max(ec.min_ast_nodes).max(1);
         diff_cfg.min_normalized_tokens = diff_cfg
@@ -663,27 +593,22 @@ fn validate_snapshot_policy_locks_head_union_worktree(
     Ok(diff_cfg)
 }
 
-/// Fast-path Tier 1 AST & Route-Guard snapshot evaluator invoked by `cortex hook-agy stop`
-/// on a temporary `GIT_INDEX_FILE` tree (`base_commit = "HEAD"`, `head_tree_oid = snap_tree`).
-///
-/// Loads policy rules exclusively from `<base_commit>:.cortex/rules/*` via `GitBatchBlobReader`
-/// (`git ls-tree -r -z -l` + `git cat-file --batch`, never from the dirty working tree), validates
-/// `HEAD ∪ worktree` `policy.lock.json`, short-circuits diff/AST work when `base^{tree} == head_tree`,
-/// and returns the full [`Tier1AstDiffReport`], including blocking `TIER1_UNSCANNABLE_SOURCE` /
-/// `TIER1_SYMLINK_SOURCE_FORBIDDEN` violations.
-pub fn evaluate_tier1_snapshot_ast_diff(
+/// Shared-reader, pre-resolved-OID Tier 1 AST & Route-Guard snapshot evaluator used by `Stop`
+/// to avoid duplicate `rev-parse`, `ls-tree`, `cat-file`, `diff`, and clean-tree rule compilation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_tier1_snapshot_ast_diff_with_context(
     workspace: &Path,
-    base_commit: &str,
-    head_tree_oid: &str,
+    batch: &mut GitBatchBlobReader,
+    resolved_base: &str,
+    resolved_base_tree: &str,
+    resolved_tree: &str,
+    preverified_head_lock: Option<Option<&PolicyLockfile>>,
+    precomputed_diff: Option<&[DiffFileEntry]>,
 ) -> Result<Tier1AstDiffReport, String> {
-    let (resolved_base, resolved_base_tree, resolved_tree) =
-        resolve_snapshot_base_and_tree(workspace, base_commit, head_tree_oid)?;
-    let mut batch = GitBatchBlobReader::new(workspace);
-
     if resolved_base_tree == resolved_tree {
         batch
             .ensure_scoped_tree_index(
-                &resolved_base,
+                resolved_base,
                 &[
                     ".cortex",
                     ".cortex/rules",
@@ -693,15 +618,17 @@ pub fn evaluate_tier1_snapshot_ast_diff(
                 ],
             )
             .map_err(|(_, msg)| msg)?;
-        let (mut ast_rules, head_rules_blake3) =
-            load_tier1_ast_policies_from_git_with_digests(&mut batch, &resolved_base)
+        let (head_rules_blake3, loaded_sevs) =
+            super::tier1_clean::validate_clean_tree_rules_metadata_from_git(batch, resolved_base)
                 .map_err(|(_, msg)| msg)?;
         let _diff_cfg = validate_snapshot_policy_locks_head_union_worktree(
             workspace,
-            &mut batch,
-            &resolved_base,
-            &mut ast_rules,
+            batch,
+            resolved_base,
+            preverified_head_lock,
+            &mut [],
             &head_rules_blake3,
+            Some(&loaded_sevs),
         )?;
         return Ok(Tier1AstDiffReport {
             blocking_violations: Vec::new(),
@@ -715,26 +642,60 @@ pub fn evaluate_tier1_snapshot_ast_diff(
         });
     }
 
-    let (diff_entries, _) =
-        collect_diff_entries_and_renames(workspace, &resolved_base, &resolved_tree, None)
-            .map_err(|(_, msg)| msg)?;
+    let owned_diff;
+    let diff_entries: &[DiffFileEntry] = match precomputed_diff {
+        Some(entries) => entries,
+        None => {
+            owned_diff =
+                collect_diff_entries_and_renames(workspace, resolved_base, resolved_tree, None)
+                    .map_err(|(_, msg)| msg)?
+                    .0;
+            &owned_diff
+        }
+    };
     let (mut ast_rules, head_rules_blake3) =
-        load_tier1_ast_policies_from_git_with_digests(&mut batch, &resolved_base)
+        load_tier1_ast_policies_from_git_with_digests(batch, resolved_base)
             .map_err(|(_, msg)| msg)?;
-    let diff_cfg = validate_snapshot_policy_locks_head_union_worktree(
+    let mut diff_cfg = validate_snapshot_policy_locks_head_union_worktree(
+        workspace,
+        batch,
+        resolved_base,
+        preverified_head_lock,
+        &mut ast_rules,
+        &head_rules_blake3,
+        None,
+    )?;
+    diff_cfg.collect_moved_symbols_when_clean = false;
+    let (changed_files, mut unscannable_violations) = build_tier1_changed_files_lazy_head_only(
+        batch,
+        resolved_base,
+        resolved_tree,
+        diff_entries,
+    );
+    let mut out = reconcile_tier1_ast_diff_lazy_base(&changed_files, &ast_rules, &diff_cfg, |bp| {
+        extract_base_ast_source(batch, resolved_base, bp, &mut unscannable_violations)
+    });
+    out.blocking_violations.extend(unscannable_violations);
+    Ok(out)
+}
+
+/// Fast-path Tier 1 AST & Route-Guard snapshot evaluator invoked by `cortex hook-agy stop`
+/// on a temporary `GIT_INDEX_FILE` tree (`base_commit = "HEAD"`, `head_tree_oid = snap_tree`).
+pub fn evaluate_tier1_snapshot_ast_diff(
+    workspace: &Path,
+    base_commit: &str,
+    head_tree_oid: &str,
+) -> Result<Tier1AstDiffReport, String> {
+    let (resolved_base, resolved_base_tree, resolved_tree) =
+        resolve_snapshot_base_and_tree(workspace, base_commit, head_tree_oid)?;
+    let mut batch = GitBatchBlobReader::new(workspace);
+    evaluate_tier1_snapshot_ast_diff_with_context(
         workspace,
         &mut batch,
         &resolved_base,
-        &mut ast_rules,
-        &head_rules_blake3,
-    )?;
-    let (changed_files, unscannable_violations) = build_tier1_changed_files_strict(
-        &mut batch,
-        &resolved_base,
+        &resolved_base_tree,
         &resolved_tree,
-        &diff_entries,
-    );
-    let mut out = reconcile_tier1_ast_diff_parallel(&changed_files, &ast_rules, &diff_cfg);
-    out.blocking_violations.extend(unscannable_violations);
-    Ok(out)
+        None,
+        None,
+    )
 }

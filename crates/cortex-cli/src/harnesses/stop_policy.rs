@@ -7,72 +7,89 @@ use crate::ci_check::{GitBatchBlobReader, GitTreeBlobOutcome};
 use crate::harnesses::guard_core::resolve_git_head_oid;
 use crate::harnesses::path_policy::{PathContext, is_protected_governance_path_ctx};
 use crate::harnesses::stop_gate_diag::strip_cortex_merge_sidecar_suffix;
-use crate::ipc::current_euid;
+#[cfg(test)]
+pub(crate) use crate::harnesses::stop_index::prepare_safe_git_index_for_stop_seed;
+pub(crate) use crate::harnesses::stop_index::seed_stop_temp_index_from_git_index;
 use cortex_core::policy_ratchet::{
-    MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, load_verified_repo_path_policy_fast,
-    verify_policy_lock_str_canonical,
+    MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, PolicyLockfile,
+    load_verified_repo_path_policy_fast, verify_policy_lock_str_canonical,
 };
 use cortex_core::RepoPathPolicy;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::Command;
 
-/// Load `HEAD:policy.lock.json` (via [`GitBatchBlobReader`] when `has_committed_head`) AND
-/// working-tree `policy.lock.json` (via [`load_verified_repo_path_policy_fast`]), failing closed
-/// on EITHER error (including corrupt/symlinked worktree lockfiles on unborn `HEAD`).
-///
-/// When `has_committed_head` is `true`, returns `head_pol.strictest_union(&wt_pol)` so an
-/// uncommitted worktree relaxation can NEVER weaken `HEAD`'s locks or defaults, while newly added
-/// worktree locks still take effect. On unborn `HEAD`, returns the verified worktree policy.
-pub fn load_stop_strictest_repo_path_policy(
+/// Load `HEAD:policy.lock.json` (reusing `reader` when `has_committed_head`) AND working-tree
+/// `policy.lock.json` (via [`load_verified_repo_path_policy_fast`]), returning both the strictest
+/// union [`RepoPathPolicy`] and the pre-verified committed `HEAD` [`PolicyLockfile`] (if present).
+pub(crate) fn load_stop_strictest_repo_path_policy_with_reader(
     workspace_root: &Path,
     has_committed_head: bool,
-) -> Result<RepoPathPolicy, String> {
+    head_ref: &str,
+    reader: &mut GitBatchBlobReader,
+) -> Result<(RepoPathPolicy, Option<PolicyLockfile>), String> {
     let wt_pol = load_verified_repo_path_policy_fast(workspace_root)?;
     if !has_committed_head {
-        return Ok(wt_pol);
+        return Ok((wt_pol, None));
     }
-    let mut reader = GitBatchBlobReader::new(workspace_root);
-    if let Err((_, reason)) = reader.ensure_scoped_tree_index("HEAD", &[POLICY_LOCK_FILENAME]) {
+    if let Err((_, reason)) = reader.ensure_scoped_tree_index(head_ref, &[POLICY_LOCK_FILENAME]) {
         return Err(format!(
             "POLICY_TAMPER_DETECTED: failed reading HEAD:{POLICY_LOCK_FILENAME}: {reason}"
         ));
     }
-    let head_pol = match reader.inspect_blob("HEAD", POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
-        GitTreeBlobOutcome::Missing => RepoPathPolicy::empty(),
-        GitTreeBlobOutcome::RegularUtf8(raw) => {
-            let lock = verify_policy_lock_str_canonical(&raw)?;
-            RepoPathPolicy::from_controls(&lock.effective_controls)?
-        }
-        GitTreeBlobOutcome::Symlink { target } => {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: committed HEAD:{POLICY_LOCK_FILENAME} is a symlink (-> {target})"
-            ));
-        }
-        GitTreeBlobOutcome::NonRegularObject { mode, kind } => {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: committed HEAD:{POLICY_LOCK_FILENAME} is non-regular ({mode} {kind})"
-            ));
-        }
-        GitTreeBlobOutcome::Oversize { size_bytes } => {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: committed HEAD:{POLICY_LOCK_FILENAME} exceeds size cap ({size_bytes} bytes)"
-            ));
-        }
-        GitTreeBlobOutcome::InvalidUtf8 { size_bytes } => {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: committed HEAD:{POLICY_LOCK_FILENAME} is not valid UTF-8 ({size_bytes} bytes)"
-            ));
-        }
-        GitTreeBlobOutcome::GitError { reason } => {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: failed reading HEAD:{POLICY_LOCK_FILENAME}: {reason}"
-            ));
-        }
-    };
-    Ok(head_pol.strictest_union(&wt_pol))
+    let (head_pol, head_lock) =
+        match reader.inspect_blob(head_ref, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
+            GitTreeBlobOutcome::Missing => (RepoPathPolicy::empty(), None),
+            GitTreeBlobOutcome::RegularUtf8(raw) => {
+                let lock = verify_policy_lock_str_canonical(&raw)?;
+                let pol = RepoPathPolicy::from_controls(&lock.effective_controls)?;
+                (pol, Some(lock))
+            }
+            GitTreeBlobOutcome::Symlink { target } => {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: committed HEAD:{POLICY_LOCK_FILENAME} is a symlink (-> {target})"
+                ));
+            }
+            GitTreeBlobOutcome::NonRegularObject { mode, kind } => {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: committed HEAD:{POLICY_LOCK_FILENAME} is non-regular ({mode} {kind})"
+                ));
+            }
+            GitTreeBlobOutcome::Oversize { size_bytes } => {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: committed HEAD:{POLICY_LOCK_FILENAME} exceeds size cap ({size_bytes} bytes)"
+                ));
+            }
+            GitTreeBlobOutcome::InvalidUtf8 { size_bytes } => {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: committed HEAD:{POLICY_LOCK_FILENAME} is not valid UTF-8 ({size_bytes} bytes)"
+                ));
+            }
+            GitTreeBlobOutcome::GitError { reason } => {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: failed reading HEAD:{POLICY_LOCK_FILENAME}: {reason}"
+                ));
+            }
+        };
+    Ok((head_pol.strictest_union(&wt_pol), head_lock))
+}
+
+/// Load `HEAD:policy.lock.json` (via [`GitBatchBlobReader`] when `has_committed_head`) AND
+/// working-tree `policy.lock.json` (via [`load_verified_repo_path_policy_fast`]), failing closed
+/// on EITHER error (including corrupt/symlinked worktree lockfiles on unborn `HEAD`).
+pub fn load_stop_strictest_repo_path_policy(
+    workspace_root: &Path,
+    has_committed_head: bool,
+) -> Result<RepoPathPolicy, String> {
+    let mut reader = GitBatchBlobReader::new_scoped(workspace_root);
+    let (pol, _) = load_stop_strictest_repo_path_policy_with_reader(
+        workspace_root,
+        has_committed_head,
+        "HEAD",
+        &mut reader,
+    )?;
+    Ok(pol)
 }
 
 /// Load the verified `Stop` [`RepoPathPolicy`] when capturing the per-session ignored-file
@@ -192,20 +209,31 @@ pub(crate) fn policy_protects_root_dir(policy: &RepoPathPolicy, dir_lower: &str)
         })
 }
 
+/// Exact-case prunable build/dependency root directory predicate shared in lockstep between
+/// Phase-1 ignored directory pruning and Step-2 candidate filtering.
+///
+/// Prunes exact-case root `target`, `target-*`, `node_modules`, and `.venv` ONLY when the actual
+/// segment name is not matched by any custom Tier-1 or Tier-2A policy glob (never prunes `dist/`).
+fn is_prunable_ignored_root_dir(first_seg: &str, policy: &RepoPathPolicy) -> bool {
+    let matches_build_cache = first_seg == "target"
+        || (first_seg.starts_with("target-") && first_seg.len() > "target-".len())
+        || first_seg == "node_modules"
+        || first_seg == ".venv";
+    matches_build_cache && !policy_protects_root_dir(policy, first_seg)
+}
+
 /// Two-phase `git ls-files -z --others --ignored --exclude-standard` that genuinely prunes
-/// specified exact-case root directories (e.g., `target` / `node_modules`) BEFORE descending:
+/// specified exact-case root build/dependency directories BEFORE descending:
 ///
 /// 1. Phase 1 runs `--directory` (~15-20ms even with 500k+ Cargo artifacts under `target/`).
 /// 2. Any file entry, non-UTF-8 entry, quoted entry, or **symlink** matching a pruned root name
 ///    is preserved directly (never pruned).
-/// 3. Exact-case real directories matching `pruned_root_dirs` are skipped without traversal.
+/// 3. Exact-case real directories accepted by `should_prune_root` are skipped without traversal.
 /// 4. Phase 2 expands ONLY the remaining non-pruned ignored directories using `:(literal)<dir>`
 ///    pathspecs (immune to pathspec-magic injection and subdirectory `:(top)` mis-anchoring).
-///
-/// Returns NUL-delimited relative paths matching `git ls-files -z` stdout format.
-pub(crate) fn run_git_ls_files_ignored_pruned_raw(
+fn run_git_ls_files_ignored_pruned_with(
     workspace_root: &Path,
-    pruned_root_dirs: &[&str],
+    should_prune_root: impl Fn(&str) -> bool,
 ) -> io::Result<std::process::Output> {
     let phase1 = Command::new("git")
         .current_dir(workspace_root)
@@ -250,7 +278,7 @@ pub(crate) fn run_git_ls_files_ignored_pruned_raw(
                 continue;
             }
             let first_seg = dir_rel.split('/').next().unwrap_or("");
-            if pruned_root_dirs.contains(&first_seg)
+            if should_prune_root(first_seg)
                 && fs::symlink_metadata(workspace_root.join(first_seg))
                     .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
             {
@@ -296,20 +324,27 @@ pub(crate) fn run_git_ls_files_ignored_pruned_raw(
     })
 }
 
+/// Run two-phase `git ls-files -z --others --ignored --exclude-standard` pruning an explicit
+/// slice of exact-case root directory names (retained for `ci_check::protected`).
+pub(crate) fn run_git_ls_files_ignored_pruned_raw(
+    workspace_root: &Path,
+    pruned_root_dirs: &[&str],
+) -> io::Result<std::process::Output> {
+    run_git_ls_files_ignored_pruned_with(workspace_root, |first_seg| {
+        pruned_root_dirs.contains(&first_seg)
+    })
+}
+
 /// Run two-phase ignored-file enumeration for `Stop` Step 2 and session baseline capture,
-/// pruning exact lowercase root `target/` and `node_modules/` whenever `policy` does not protect them.
+/// pruning exact lowercase root `target/`, `target-*/`, `node_modules/`, and `.venv/` whenever
+/// `policy` does not protect the actual root directory name (never pruning `dist/`).
 pub(crate) fn run_git_ls_files_ignored_for_stop(
     workspace_root: &Path,
     policy: &RepoPathPolicy,
 ) -> io::Result<std::process::Output> {
-    let mut pruned_dirs: Vec<&str> = Vec::with_capacity(2);
-    if !policy_protects_root_dir(policy, "target") {
-        pruned_dirs.push("target");
-    }
-    if !policy_protects_root_dir(policy, "node_modules") {
-        pruned_dirs.push("node_modules");
-    }
-    run_git_ls_files_ignored_pruned_raw(workspace_root, &pruned_dirs)
+    run_git_ls_files_ignored_pruned_with(workspace_root, |first_seg| {
+        is_prunable_ignored_root_dir(first_seg, policy)
+    })
 }
 
 /// Workspace- and policy-aware `Stop` Step 2 `.gitignore`-hidden candidate check (also used by
@@ -322,9 +357,8 @@ pub(crate) fn is_step2_ignored_protected_candidate_ctx(rel: &str, ctx: &PathCont
     if fname == ".ds_store" {
         return false;
     }
-    if (exact_first_seg == "target" || exact_first_seg == "node_modules")
-        && rel.contains('/')
-        && !policy_protects_root_dir(&ctx.policy, exact_first_seg)
+    if rel.contains('/')
+        && is_prunable_ignored_root_dir(exact_first_seg, &ctx.policy)
         && fs::symlink_metadata(ctx.ws_root.join(exact_first_seg))
             .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
     {
@@ -333,169 +367,6 @@ pub(crate) fn is_step2_ignored_protected_candidate_ctx(rel: &str, ctx: &PathCont
     fname == ".env"
         || (fname.starts_with(".env.") && !cortex_core::is_env_template_filename(fname))
         || is_stop_protected_or_merge_sidecar_ctx(rel, ctx)
-}
-
-/// Upper bound (`64 MiB`) on `.git/index` copied into the private `0700` `Stop` temp index (`DF-314-42`).
-pub(crate) const MAX_SEED_GIT_INDEX_BYTES: usize = 64 * 1024 * 1024;
-
-/// Verify that `buf` is a standard Git index v2 (`DIRC`) safe to seed `GIT_INDEX_FILE`:
-/// - Rejects v3/v4 (`CE_SKIP_WORKTREE`, sparse-checkout, path compression).
-/// - Rejects any entry with `CE_VALID` (`assume-unchanged`), `CE_EXTENDED`, or merge-conflict
-///   stages 1/2/3 (`flags & 0xF000 != 0`).
-/// - Rejects split-index (`link`), sparse-directory (`sdir`), fsmonitor (`FSMN`), untracked cache
-///   (`UNTR`), or unknown extensions, allowing only `TREE`, `REUC`, `EOIE`, `IEOT`.
-pub(crate) fn is_safe_v2_git_index_for_stop_seed(buf: &[u8], oid_len: usize) -> bool {
-    if oid_len != 20 && oid_len != 32 {
-        return false;
-    }
-    if buf.len() < 12 + oid_len || &buf[0..4] != b"DIRC" {
-        return false;
-    }
-    let version = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    if version != 2 {
-        return false;
-    }
-    let entry_count = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
-    let payload_end = buf.len() - oid_len;
-    let fixed_len = 42 + oid_len;
-    let mut pos = 12usize;
-
-    for _ in 0..entry_count {
-        let Some(name_start) = pos.checked_add(fixed_len) else {
-            return false;
-        };
-        if name_start >= payload_end {
-            return false;
-        }
-        let flags = u16::from_be_bytes([buf[name_start - 2], buf[name_start - 1]]);
-        if (flags & 0xF000) != 0 {
-            return false;
-        }
-        let masked_len = (flags & 0x0FFF) as usize;
-        let actual_name_len = if masked_len < 0x0FFF {
-            let Some(nul_pos) = name_start.checked_add(masked_len) else {
-                return false;
-            };
-            if nul_pos >= payload_end || buf[nul_pos] != 0 {
-                return false;
-            }
-            masked_len
-        } else {
-            let Some(rel_nul) = buf[name_start..payload_end].iter().position(|&b| b == 0) else {
-                return false;
-            };
-            rel_nul
-        };
-        let Some(raw_len) = fixed_len.checked_add(actual_name_len) else {
-            return false;
-        };
-        let Some(padded_len) = raw_len.checked_add(8).map(|v| v & !7) else {
-            return false;
-        };
-        let Some(next_pos) = pos.checked_add(padded_len) else {
-            return false;
-        };
-        if next_pos > payload_end {
-            return false;
-        }
-        pos = next_pos;
-    }
-
-    while pos < payload_end {
-        let Some(hdr_end) = pos.checked_add(8) else {
-            return false;
-        };
-        if hdr_end > payload_end {
-            return false;
-        }
-        let sig = &buf[pos..pos + 4];
-        if !matches!(sig, b"TREE" | b"REUC" | b"EOIE" | b"IEOT") {
-            return false;
-        }
-        let ext_size =
-            u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
-        let Some(ext_end) = hdr_end.checked_add(ext_size) else {
-            return false;
-        };
-        if ext_end > payload_end {
-            return false;
-        }
-        pos = ext_end;
-    }
-    pos == payload_end
-}
-
-/// Safely seed `dst_tmp_index` (`0600`, `O_NOFOLLOW`) from the repo's Git index (`git rev-parse
-/// --git-path index`) via `O_NOFOLLOW | O_NONBLOCK`, checking regular file + EUID + `<= 64 MiB` +
-/// safe v2 DIRC layout and preserving `mtime` so racy-git re-hashing remains intact (`DF-314-42`).
-pub(crate) fn seed_stop_temp_index_from_git_index(
-    src_index_path: &Path,
-    dst_tmp_index: &Path,
-    expected_oid_hex_len: usize,
-) -> bool {
-    let oid_len = match expected_oid_hex_len {
-        40 => 20,
-        64 => 32,
-        _ => return false,
-    };
-    let euid = current_euid();
-    let Ok(lmeta) = fs::symlink_metadata(src_index_path) else {
-        return false;
-    };
-    if lmeta.file_type().is_symlink()
-        || !lmeta.file_type().is_file()
-        || lmeta.uid() != euid
-        || lmeta.len() > MAX_SEED_GIT_INDEX_BYTES as u64
-    {
-        return false;
-    }
-    let Ok(mut src_file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(src_index_path)
-    else {
-        return false;
-    };
-    let Ok(fmeta) = src_file.metadata() else {
-        return false;
-    };
-    if !fmeta.file_type().is_file()
-        || fmeta.uid() != euid
-        || fmeta.len() > MAX_SEED_GIT_INDEX_BYTES as u64
-    {
-        return false;
-    }
-    let Ok(src_mtime) = fmeta.modified() else {
-        return false;
-    };
-    let mut buf = Vec::with_capacity(fmeta.len() as usize);
-    if (&mut src_file)
-        .take((MAX_SEED_GIT_INDEX_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.len() > MAX_SEED_GIT_INDEX_BYTES
-    {
-        return false;
-    }
-    if !is_safe_v2_git_index_for_stop_seed(&buf, oid_len) {
-        return false;
-    }
-
-    let Ok(mut dst_file) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dst_tmp_index)
-    else {
-        return false;
-    };
-    if dst_file.write_all(&buf).is_err() || dst_file.set_modified(src_mtime).is_err() {
-        drop(dst_file);
-        let _ = fs::remove_file(dst_tmp_index);
-        return false;
-    }
-    true
 }
 
 #[cfg(test)]
@@ -869,9 +740,67 @@ mod tests {
         crafted.extend_from_slice(&0u32.to_be_bytes());
         crafted.extend_from_slice(&checksum);
         assert!(
-            !is_safe_v2_git_index_for_stop_seed(&crafted, 20),
+            prepare_safe_git_index_for_stop_seed(&crafted, 20).is_none(),
             "split-index `link` extension must fall back"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ignored_pruning_covers_target_prefix_and_venv_preserves_dist_and_custom_target_globs() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-prune-ext-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("target-bench/debug")).unwrap();
+        fs::create_dir_all(base.join(".venv/lib")).unwrap();
+        fs::create_dir_all(base.join("dist")).unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&base)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(base.join(".gitignore"), "target-bench/\n.venv/\ndist/\n").unwrap();
+        fs::write(base.join("target-bench/debug/.env"), "SECRET=1\n").unwrap();
+        fs::write(base.join(".venv/lib/.env"), "SECRET=2\n").unwrap();
+        fs::write(base.join("dist/.env"), "SECRET=3\n").unwrap();
+
+        // Default policy prunes `target-bench/` and `.venv/`, NEVER `dist/`.
+        let empty_pol = RepoPathPolicy::empty();
+        let out = run_git_ls_files_ignored_for_stop(&base, &empty_pol).unwrap();
+        let listed: Vec<String> = out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect();
+        assert!(!listed.iter().any(|p| p.starts_with("target-bench/")));
+        assert!(!listed.iter().any(|p| p.starts_with(".venv/")));
+        assert!(
+            listed.iter().any(|p| p == "dist/.env"),
+            "dist/.env MUST NOT be pruned: {listed:?}"
+        );
+
+        // Custom policy protecting `target-bench/**` must disable pruning for `target-bench/`.
+        let mut ctrls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        ctrls.protected_paths_tier2a.insert("target-bench/**".to_string());
+        let custom_pol = RepoPathPolicy::from_controls(&ctrls).unwrap();
+        let out_custom = run_git_ls_files_ignored_for_stop(&base, &custom_pol).unwrap();
+        let listed_custom: Vec<String> = out_custom
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect();
+        assert!(
+            listed_custom.iter().any(|p| p == "target-bench/debug/.env"),
+            "custom policy protecting target-bench/** must never prune target-bench/: {listed_custom:?}"
+        );
+        let ctx_custom = PathContext::new_with_policy(&base, None, custom_pol);
+        assert!(is_step2_ignored_protected_candidate_ctx("target-bench/debug/.env", &ctx_custom));
 
         let _ = fs::remove_dir_all(&base);
     }

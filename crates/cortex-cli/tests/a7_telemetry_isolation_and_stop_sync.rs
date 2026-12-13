@@ -389,6 +389,8 @@ fn df314_32_stats_quality_cli_aggregates_prev_and_rejects_prev_symlink_exit_78()
         stop_continue: None,
         transcript_sync_outcome: None,
         transcript_sync_accepted: None,
+        build_version: None,
+        git_sha: None,
     };
 
     for i in 0..3 {

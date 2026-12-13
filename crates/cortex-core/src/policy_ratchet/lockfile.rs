@@ -528,15 +528,25 @@ pub fn verify_policy_lock_str_canonical(raw: &str) -> Result<PolicyLockfile, Str
     Ok(parsed)
 }
 
+/// Fast `< 0.2 ms` `policy.lock.json` canonical verifier (`ADR-0003`, `ADR-0011`):
+/// verifies symlink-free chain + `O_NOFOLLOW` read + canonical `lock_blake3` + glob validation
+/// on `<ws_root>/policy.lock.json` WITHOUT walking `_genesis/`, `.cortex/rules/`, or `.cortex-pack/`.
+/// Returns `Ok(None)` when `policy.lock.json` is absent.
+pub fn verify_policy_lock_canonical_fast(ws_root: &Path) -> Result<Option<PolicyLockfile>, String> {
+    let Some(raw) = read_lock_str_nofollow_opt(ws_root)? else {
+        return Ok(None);
+    };
+    verify_policy_lock_str_canonical(&raw).map(Some)
+}
+
 /// Fast `< 0.2 ms` `PreToolUse` / `Stop` / grant-CLI loader (`ADR-0011` §3):
 /// verifies symlink-free chain + `O_NOFOLLOW` read + canonical `lock_blake3` + glob validation
 /// on `<ws_root>/policy.lock.json` WITHOUT walking `_genesis/`, `.cortex/rules/`, or `.cortex-pack/`.
 /// Returns `Ok(RepoPathPolicy::empty())` when `policy.lock.json` is absent.
 pub fn load_verified_repo_path_policy_fast(ws_root: &Path) -> Result<RepoPathPolicy, String> {
-    let Some(raw) = read_lock_str_nofollow_opt(ws_root)? else {
+    let Some(parsed) = verify_policy_lock_canonical_fast(ws_root)? else {
         return Ok(RepoPathPolicy::empty());
     };
-    let parsed = verify_policy_lock_str_canonical(&raw)?;
     RepoPathPolicy::from_controls(&parsed.effective_controls)
 }
 

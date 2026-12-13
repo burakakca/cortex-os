@@ -702,12 +702,25 @@ pub fn scan_source_with_ast_rules(
     source: &str,
     rules: &[CompiledAstPolicyRule],
 ) -> Vec<AstRuleViolation> {
+    scan_source_with_ast_rules_filtered(file_path, source, rules, None)
+}
+
+/// Evaluate a subset of `rules` (optionally restricted to `allowed_rule_ids`) against `(file_path, source)`.
+pub(crate) fn scan_source_with_ast_rules_filtered(
+    file_path: &str,
+    source: &str,
+    rules: &[CompiledAstPolicyRule],
+    allowed_rule_ids: Option<&std::collections::BTreeSet<&str>>,
+) -> Vec<AstRuleViolation> {
     let Some(file_lang) = detect_ast_language_from_path(file_path) else {
         return Vec::new();
     };
     let applicable: Vec<&CompiledAstPolicyRule> = rules
         .iter()
-        .filter(|r| rule_scope_applies_to_path(r.language, &r.files, &r.ignores, file_path, file_lang))
+        .filter(|r| {
+            allowed_rule_ids.is_none_or(|ids| ids.contains(r.id.as_str()))
+                && rule_scope_applies_to_path(r.language, &r.files, &r.ignores, file_path, file_lang)
+        })
         .collect();
     if applicable.is_empty() {
         return Vec::new();

@@ -28,6 +28,7 @@ pub mod skills_templates;
 pub mod stateless_fallback;
 pub mod stop_gate;
 pub(crate) mod stop_gate_diag;
+pub(crate) mod stop_index;
 pub(crate) mod stop_policy;
 pub(crate) mod transcript_parsers;
 pub mod transcript_sync;

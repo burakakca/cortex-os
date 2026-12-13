@@ -12,7 +12,7 @@ pub use cortex_core::db::{
     RuntimeCapabilityTier, ScopedRuntimeCapabilityGuard,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
 #[cfg(all(target_os = "linux", target_env = "musl"))]
@@ -58,8 +58,27 @@ pub fn init_cortex_runtimes(cpu_budget: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Compute the bounded Tokio blocking-pool thread cap (`worker_threads.max(4) * 2`)
-/// for offloaded CPU/neural RPCs so daemon RAM stays bounded on `2 MiB` thread stacks.
+/// Resolve the default Rayon compute thread budget without oversubscribing small CI hosts:
+/// explicit CLI override -> `RAYON_NUM_THREADS` -> host `available_parallelism().clamp(1, 8)`.
+pub fn resolve_compute_thread_budget(explicit: Option<usize>) -> usize {
+    if let Some(n) = explicit.filter(|&n| n > 0) {
+        return n.clamp(1, 32);
+    }
+    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed > 0
+    {
+        return parsed.clamp(1, 32);
+    }
+    thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(1, 8)
+}
+
+/// Compute the bounded Tokio blocking-pool thread cap (`worker_threads.max(4) * 4`)
+/// for offloaded RPCs while reserving headroom for lightweight `HELLO`/`Status`/`Shutdown`
+/// handshakes alongside semaphore-bounded heavy compute calls.
 #[inline]
 pub const fn max_tokio_blocking_threads(worker_threads: usize) -> usize {
     let base = if worker_threads > 4 {
@@ -67,11 +86,11 @@ pub const fn max_tokio_blocking_threads(worker_threads: usize) -> usize {
     } else {
         4
     };
-    base.saturating_mul(2)
+    base.saturating_mul(4)
 }
 
 /// Build the Tokio multi-threaded runtime with explicit `2 MiB` thread stacks and
-/// bounded blocking threads (`worker_threads.max(4) * 2`).
+/// bounded blocking threads (`worker_threads.max(4) * 4`).
 pub fn build_tokio_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads.max(1))
@@ -80,6 +99,55 @@ pub fn build_tokio_runtime(worker_threads: usize) -> std::io::Result<tokio::runt
         .thread_name("cortex-tokio")
         .enable_all()
         .build()
+}
+
+/// Build a lightweight single-thread Tokio runtime for short-lived hook/client IPC round-trips
+/// without allocating extra worker threads or `2 MiB` thread stacks.
+pub fn build_current_thread_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+/// Zero-`unsafe` bounded concurrency semaphore limiting simultaneous neural forward passes
+/// so concurrent daemon RPCs do not thrash BLAS/GCD and CPU caches.
+pub struct InferencePermitPool {
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+pub struct InferencePermitGuard<'a> {
+    pool: &'a InferencePermitPool,
+}
+
+impl Drop for InferencePermitGuard<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        *avail = avail.saturating_add(1);
+        self.pool.cvar.notify_one();
+    }
+}
+
+impl InferencePermitPool {
+    pub fn for_host_parallelism() -> Self {
+        let cores = thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2);
+        let permits = if cores >= 6 { 3 } else { 2 };
+        Self {
+            state: Mutex::new(permits),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub fn acquire(&self) -> InferencePermitGuard<'_> {
+        let mut avail = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        InferencePermitGuard { pool: self }
+    }
 }
 
 /// Spawn a dedicated OS worker thread (e.g. SQLite writer or file watcher) with a `2 MiB` stack.
@@ -374,11 +442,11 @@ mod tests {
         use std::sync::{Arc, Condvar, Mutex};
         use std::time::Duration;
 
-        assert_eq!(max_tokio_blocking_threads(0), 8);
-        assert_eq!(max_tokio_blocking_threads(1), 8);
-        assert_eq!(max_tokio_blocking_threads(2), 8);
-        assert_eq!(max_tokio_blocking_threads(4), 8);
-        assert_eq!(max_tokio_blocking_threads(6), 12);
+        assert_eq!(max_tokio_blocking_threads(0), 16);
+        assert_eq!(max_tokio_blocking_threads(1), 16);
+        assert_eq!(max_tokio_blocking_threads(2), 16);
+        assert_eq!(max_tokio_blocking_threads(4), 16);
+        assert_eq!(max_tokio_blocking_threads(6), 24);
 
         let cap = max_tokio_blocking_threads(2);
         let rt = build_tokio_runtime(2).expect("build tokio runtime");

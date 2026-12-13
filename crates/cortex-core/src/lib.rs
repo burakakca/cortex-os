@@ -56,6 +56,7 @@ pub mod gemini_transcript;
 pub mod governance_paths;
 pub mod grants;
 pub mod ipc_auth;
+pub mod jsonl_delta;
 pub mod maintainers;
 pub mod md_sync;
 pub mod orchestrate_core;
@@ -76,6 +77,7 @@ pub mod scip_cache;
 pub mod scip_ingest;
 pub mod scip_prune;
 pub(crate) mod scip_query;
+mod scip_stage;
 pub mod sha256_verify;
 pub mod sp_proto;
 pub mod suppression_scan;
@@ -128,7 +130,7 @@ pub use ci_ast_diff::{
     Tier1ChangedFile, compute_token_multiset_jaccard, extract_ast_functions_from_source,
     is_route_guard_target_path, match_renamed_functions_bipartite,
     normalize_ast_tokens_preserving_taint_sinks, parse_git_rename_map_tsv,
-    reconcile_tier1_ast_diff,
+    reconcile_tier1_ast_diff, reconcile_tier1_ast_diff_lazy_base,
 };
 pub use critic::{
     ALLOWED_CORTEX_PACK_SCHEMA_VERSIONS, ALLOWED_PACK_RULE_SEVERITIES, ChessCriticContext,
@@ -235,6 +237,11 @@ pub use ipc_auth::{
     constant_time_eq, ensure_ws_cap_token, read_ws_cap_token, resolve_client_egress_mode,
     resolve_cortex_git_token_path, validate_scip_relative_path,
 };
+pub use jsonl_delta::{
+    DEFAULT_JSONL_READ_CHUNK_BYTES, JsonlLineAction, JsonlStreamOutcome,
+    MAX_JSONL_LINE_PARSE_BYTES, MAX_JSONL_SCAN_BYTES_PER_CALL,
+    sanitize_transcript_utterance_text, stream_jsonl_lines_bounded,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use ipc_auth::{HelloHandshake, VerifiedSession, verify_hello_handshake};
 pub use maintainers::{
@@ -312,7 +319,8 @@ pub use policy_ratchet::{
     policy_controls_from_template_and_preset, policy_lock_egress_strictly_local,
     resolve_policy_lock_union_egress_strictly_local, rule_severity_rank,
     validate_policy_controls_paths, verify_legacy_v1_policy_lock_for_upgrade,
-    verify_policy_lock_for_upgrade, verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
+    verify_policy_lock_canonical_fast, verify_policy_lock_for_upgrade,
+    verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
     verify_workspace_target_no_symlink_chain, write_policy_lock_nofollow,
 };
 pub use pr_benchmark::{
@@ -348,7 +356,7 @@ pub use relay_sync::{
 pub use retrieval::{
     MAX_GRAPH_DEGREE, QUERY_LRU_CAPACITY, QueryLruCache, RRF_K, RecallNodeHit, RecallRequest,
     RecallResponse, RevokedDecisionHit, execute_hybrid_recall, execute_hybrid_recall_for_paths,
-    execute_hybrid_recall_with_path_scope,
+    execute_hybrid_recall_with_path_scope, execute_hybrid_recall_with_path_scope_budgeted,
     fts5_joined_search, rrf_fuse_ranked_lists, sanitize_fts5_query,
 };
 pub use rule_packs::{
@@ -414,7 +422,11 @@ pub use scip_ingest::{
     ScipProtoRelationship, decode_scip_index_protobuf, parse_scip_json_index,
     query_one_hop_neighbors_for_files,
 };
-pub use db::code_search::{search_code_symbols_for_paths, search_code_symbols_for_paths_pooled};
+pub use db::code_search::{
+    search_code_symbols_for_paths, search_code_symbols_for_paths_pooled,
+    search_code_symbols_for_paths_pooled_budgeted,
+};
+pub use db::code_search_store::{SqliteDeadlineGuard, is_sqlite_interrupted};
 pub use db::code_search_paths::{resolve_unambiguous_scip_paths_for_pool, resolve_unambiguous_scip_paths_for_query};
 pub type CodeSymbolHit = CodeContextSymbolHit;
 pub use scip_prune::{
@@ -450,10 +462,10 @@ pub use ugate::{
     IntentClass, PROTOTYPE_LOGIT_SCALE_DEFAULT, PrefilterOutcome, T_MARGIN_DEFAULT, T_RULE_DEFAULT,
     UGATE_V2_CONFLICT_THRESHOLD, UGATE_V2_NEAR_VERBATIM_THRESHOLD, UGateCandidateMatch,
     UGateV2Decision, V2_ALPHA_BOOTSTRAP_PROTOTYPES, calibrate_embedder_similarity,
-    exact_dedup_hash, extract_canonical_unit_params, is_ingestible_transcript_turn,
-    is_user_transcript_turn, normalize_e5_anisotropic_cosine, prefilter_sentence,
-    provisional_sentence_dedup_hash, route_ugate_v2, split_sentences_for_ingest,
-    strip_structural_non_prose, unit_params_conflict,
+    count_prefilter_surviving_sentences, exact_dedup_hash, extract_canonical_unit_params,
+    is_ingestible_transcript_turn, is_user_transcript_turn, normalize_e5_anisotropic_cosine,
+    prefilter_sentence, provisional_sentence_dedup_hash, route_ugate_v2,
+    split_sentences_for_ingest, strip_structural_non_prose, unit_params_conflict,
 };
 pub use util::{
     is_http_tchar, next_monotonic_iso, normalize_unicode_lower, strip_file_uri_prefix,
@@ -1370,6 +1382,60 @@ impl CortexEngine {
         origin_trace_id: Option<&str>,
         now_iso: &str,
     ) -> anyhow::Result<(GeminiTranscriptDelta, Vec<UGateIngestOutcome>)> {
+        let is_subagent = origin_trace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if !self.embedder.is_neural_e5() || is_subagent {
+            // Verify transcript path BOLA confinement first so forged/symlink paths still fail
+            // closed, then short-circuit with zero file-body reads, zero parsing, and zero writes.
+            let _verified = match home_dir_opt {
+                Some(home) => open_verified_gemini_transcript(transcript_path, home),
+                None => open_verified_transcript_file_nofollow(transcript_path),
+            }
+            .map_err(|e| anyhow::anyhow!("open Gemini transcript failed: {e}"))?;
+            let sid = session_id_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    transcript_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("gemini-session")
+                        .to_string()
+                });
+            let saved = {
+                let conn = self.cortex_pool.acquire()?;
+                db::get_transcript_watermark(&conn, &sid, namespace)?
+                    .unwrap_or(0)
+                    .max(0) as u64
+            };
+            let format = if transcript_path
+                .extension()
+                .and_then(|e| e.to_str())
+                == Some("jsonl")
+            {
+                GeminiTranscriptFormat::JsonLines
+            } else {
+                GeminiTranscriptFormat::SessionJson
+            };
+            return Ok((
+                GeminiTranscriptDelta {
+                    session_id: sid,
+                    format,
+                    previous_watermark: saved,
+                    next_watermark: saved,
+                    was_reset: false,
+                    turns: Vec::new(),
+                    utterances: Vec::new(),
+                },
+                Vec::new(),
+            ));
+        }
+
         let delta = {
             let conn = self.cortex_pool.acquire()?;
             peek_gemini_transcript_delta_with_watermark(

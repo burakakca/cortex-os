@@ -418,3 +418,21 @@ pub(crate) fn prefilter_sentence_with_display(raw_sentence: &str) -> (String, Pr
 pub fn prefilter_sentence(raw_sentence: &str) -> PrefilterOutcome {
     prefilter_sentence_with_display(raw_sentence).1
 }
+
+/// Evaluate Stages 2–4 across a batch of transcript utterances without invoking SQLite or neural E5,
+/// returning `(parsed_sentences, surviving_sentences, prefilter_dropped)`.
+pub fn count_prefilter_surviving_sentences(utterances: &[String]) -> (usize, usize, usize) {
+    let mut parsed_sentences = 0usize;
+    let mut surviving_sentences = 0usize;
+    let mut prefilter_dropped = 0usize;
+    for utt in utterances {
+        for (raw_display, cleaned) in split_raw_sentences_for_ingest(utt) {
+            parsed_sentences += 1;
+            match prefilter_prepared_sentence(&raw_display, cleaned) {
+                PrefilterOutcome::Pass { .. } => surviving_sentences += 1,
+                PrefilterOutcome::Drop { .. } => prefilter_dropped += 1,
+            }
+        }
+    }
+    (parsed_sentences, surviving_sentences, prefilter_dropped)
+}

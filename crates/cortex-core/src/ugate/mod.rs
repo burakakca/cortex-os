@@ -17,9 +17,10 @@ pub use decision_head::{
     T_MARGIN_DEFAULT, T_RULE_DEFAULT, V2_ALPHA_BOOTSTRAP_PROTOTYPES,
 };
 pub use prefilter::{
-    PrefilterOutcome, exact_dedup_hash, is_ingestible_transcript_turn, is_user_transcript_turn,
-    prefilter_sentence, provisional_sentence_dedup_hash, sanitize_ugate_display_text,
-    split_raw_sentences_for_ingest, split_sentences_for_ingest, strip_structural_non_prose,
+    PrefilterOutcome, count_prefilter_surviving_sentences, exact_dedup_hash,
+    is_ingestible_transcript_turn, is_user_transcript_turn, prefilter_sentence,
+    provisional_sentence_dedup_hash, sanitize_ugate_display_text, split_raw_sentences_for_ingest,
+    split_sentences_for_ingest, strip_structural_non_prose,
 };
 pub use route::{
     UGATE_V2_CONFLICT_THRESHOLD, UGATE_V2_NEAR_VERBATIM_THRESHOLD, UGateCandidateMatch,

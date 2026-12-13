@@ -8,8 +8,10 @@ use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
     build_stateless_offline_xml_fallback_deduped_with_epoch, check_pre_invocation_step_fast_path,
     commit_pre_invocation_step_fast_path, format_drift_notice_once_for_workspace,
-    format_offline_notice_once_for_workspace, should_emit_mismatch_notice_once_for_workspace,
-    StatelessFallbackOutcome, StepFastPathDecision, STATELESS_OFFLINE_BANNER,
+    format_offline_notice_once_for_workspace, is_timeout_circuit_open,
+    record_timeout_and_should_fallback, reset_timeout_circuit_breaker,
+    should_emit_mismatch_notice_once_for_workspace, StatelessFallbackOutcome, StepFastPathDecision,
+    STATELESS_OFFLINE_BANNER,
 };
 use crate::ipc::{
     resolve_client_egress_mode, resolve_default_socket_path, verify_local_endpoint_from_config,
@@ -30,7 +32,9 @@ pub fn build_strictly_local_suppressed_notice_xml() -> String {
         "<cortex_context_{nonce}>\n<policy_notice mode=\"strictly_local\" egress=\"suppressed\">{STRICTLY_LOCAL_CLOUD_SUPPRESSED_NOTICE}</policy_notice>\n</cortex_context_{nonce}>"
     )
 }
-use crate::runtime_init::{build_tokio_runtime, CommandInitPolicy, SubcommandLazyResource};
+use crate::runtime_init::{
+    build_current_thread_tokio_runtime, CommandInitPolicy, SubcommandLazyResource,
+};
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
 use cortex_core::DEFAULT_HOOK_TOKEN_BUDGET;
 use serde::Serialize;
@@ -175,12 +179,17 @@ fn fetch_hook_recall_classified(
     // vars per `AX-002`). On an unverified cloud host, fail closed with an `EXIT 0` notice
     // envelope and ZERO `local_only` or private workspace context leaked!
     let local_endpoint_verified = verify_local_endpoint_from_config(effective_ws);
-    let locked_strictly_local = match cortex_core::verify_policy_lock_nofollow(effective_ws) {
-        Ok(Some(lock)) => lock
-            .effective_controls
-            .egress_mode
-            .trim()
-            .eq_ignore_ascii_case("strictly_local"),
+    let locked_strictly_local = match cortex_core::verify_policy_lock_canonical_fast(effective_ws) {
+        Ok(Some(lock)) => {
+            lock.effective_controls
+                .egress_mode
+                .trim()
+                .eq_ignore_ascii_case("strictly_local")
+                || lock
+                    .parent_controls_floor
+                    .as_ref()
+                    .is_some_and(|f| f.egress_mode.trim().eq_ignore_ascii_case("strictly_local"))
+        }
         Ok(None) => false,
         Err(tamper_msg) => {
             return HookRecallOutcome {
@@ -214,7 +223,7 @@ fn fetch_hook_recall_classified(
             allow_step_commit: true,
         };
     }
-    let Ok(rt) = build_tokio_runtime(1) else {
+    let Ok(rt) = build_current_thread_tokio_runtime() else {
         return HookRecallOutcome {
             xml: None,
             outcome_kind: "ipc_error_or_timeout",
@@ -232,6 +241,19 @@ fn fetch_hook_recall_classified(
     } else {
         resolve_client_egress_mode(env_egress.as_deref(), local_endpoint_verified)
     };
+    if is_timeout_circuit_open(effective_ws, session_id.as_deref(), query) {
+        let (xml, _fallback_kind) = resolve_stateless_offline_fallback_classified(
+            effective_ws,
+            query,
+            session_id.as_deref(),
+            compaction_epoch.as_deref(),
+        );
+        return HookRecallOutcome {
+            xml,
+            outcome_kind: "ipc_error_or_timeout",
+            allow_step_commit: true,
+        };
+    }
     let (rpc_timeout_ms, outer_timeout_ms) = pre_invocation_timeouts_ms(cfg!(debug_assertions));
     let opts = ClientConnectOptions {
         socket_path,
@@ -268,6 +290,7 @@ fn fetch_hook_recall_classified(
     });
     match ipc_outcome {
         Ok(Ok(Ok(out))) => {
+            reset_timeout_circuit_breaker(effective_ws, session_id.as_deref(), query);
             let dedup_saved = out.dedup_suppressed_tokens;
             match extract_non_empty_recall_xml(out) {
                 Some(xml) => HookRecallOutcome {
@@ -358,11 +381,26 @@ fn fetch_hook_recall_classified(
                 }
             }
         }
-        Ok(Ok(Err(_))) | Err(_) => HookRecallOutcome {
-            xml: None,
-            outcome_kind: "ipc_error_or_timeout",
-            allow_step_commit: false,
-        },
+        Ok(Ok(Err(_))) | Err(_) => {
+            if record_timeout_and_should_fallback(effective_ws, session_id.as_deref(), query) {
+                let (xml, _fallback_kind) = resolve_stateless_offline_fallback_classified(
+                    effective_ws,
+                    query,
+                    session_id.as_deref(),
+                    compaction_epoch.as_deref(),
+                );
+                return HookRecallOutcome {
+                    xml,
+                    outcome_kind: "ipc_error_or_timeout",
+                    allow_step_commit: true,
+                };
+            }
+            HookRecallOutcome {
+                xml: None,
+                outcome_kind: "ipc_error_or_timeout",
+                allow_step_commit: false,
+            }
+        }
     }
 }
 

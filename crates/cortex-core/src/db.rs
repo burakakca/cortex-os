@@ -28,8 +28,8 @@ pub use code_search::{
 };
 pub use edges_ops::{
     clear_pending_compaction_ops, enqueue_outbox_with_inherited_sensitivity, get_edge_by_id,
-    get_transcript_watermark, insert_edge, list_active_edges, list_edges_since_wal_seq,
-    log_pending_compaction_op, upsert_transcript_watermark,
+    get_transcript_watermark, get_transcript_watermark_with_path, insert_edge, list_active_edges,
+    list_edges_since_wal_seq, log_pending_compaction_op, upsert_transcript_watermark,
 };
 pub use events_store::{
     DEFAULT_EVENTS_RETENTION_DAYS, EventsStore, GovernanceEventRecord, QueuedEventEnvelope,
@@ -260,6 +260,9 @@ impl DerefMut for PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
+            // Defensively clear any active SQLite progress handler before returning the handle
+            // to the idle pool so an expired deadline can never poison subsequent checkouts.
+            conn.progress_handler(0, None::<fn() -> bool>);
             let (tc, sv) = if self.track_write_epoch {
                 let (cur_tc, cur_sv) = query_conn_mutation_counters(&conn);
                 if cur_tc != self.checkout_total_changes || cur_sv != self.checkout_schema_version {

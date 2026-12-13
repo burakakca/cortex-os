@@ -8,20 +8,20 @@ use super::common::{
 };
 use crate::cli::IngestHookArgs;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::harnesses::agy_transcript::{
+    open_verified_antigravity_transcript_for_conversation_with_path,
+    read_and_extract_antigravity_utterances_from_file,
+};
 use crate::harnesses::transcript_sync::{
     open_verified_harness_transcript, read_and_extract_verified_transcript_turn,
 };
 use crate::harnesses::HarnessId;
-use crate::hook_agy::{
-    extract_transcript_utterances, open_verified_antigravity_transcript,
-    read_bounded_transcript_delta,
-};
 use crate::hook_gemini::open_verified_gemini_transcript;
 use crate::ipc::{
     resolve_default_socket_path, ClientConnectOptions, HookConnectError, IngestTranscriptRequest,
     IpcClient,
 };
-use crate::runtime_init::build_tokio_runtime;
+use crate::runtime_init::build_current_thread_tokio_runtime;
 use crate::serve::monotonic_iso8601_utc;
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
 use cortex_core::{IngestOrigin, Sensitivity};
@@ -39,14 +39,58 @@ pub(crate) enum TranscriptSyncOutcome {
         accepted_count: usize,
         watermarked_offset: u64,
     },
+    Queued,
     SkippedDaemonOffline,
     ErrorOrTimeout(String),
 }
 
 enum VerifiedClientOpen {
     SingleHarness(crate::harnesses::transcript_sync::VerifiedTranscriptHandle),
-    LegacyAgy(std::fs::File),
+    LegacyAgy(std::fs::File, PathBuf),
     LegacyGemini,
+}
+
+fn count_accepted_ugate_outcomes(outcomes: &[cortex_core::UGateIngestOutcome]) -> usize {
+    outcomes
+        .iter()
+        .filter(|o| {
+            !o.decision.is_dropped()
+                && !matches!(
+                    o.shadow_outcome,
+                    Some(
+                        cortex_core::db::ShadowUpsertOutcome::SubagentQuarantined
+                            | cortex_core::db::ShadowUpsertOutcome::DuplicateSameSession { .. }
+                    )
+                )
+        })
+        .count()
+}
+
+fn resolve_local_watermark_for_path(
+    engine: &cortex_core::CortexEngine,
+    conversation_id: &str,
+    ns: &str,
+    canon_str: &str,
+) -> Result<u64, String> {
+    let conn = engine
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| format!("acquire failed: {e}"))?;
+    match cortex_core::db::get_transcript_watermark_with_path(&conn, conversation_id, ns)
+        .map_err(|e| format!("watermark lookup failed: {e}"))?
+    {
+        Some((stored_path, off)) => {
+            let stored_canon = std::fs::canonicalize(&stored_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(stored_path);
+            if !stored_canon.is_empty() && stored_canon != canon_str {
+                Ok(0)
+            } else {
+                Ok(off.max(0) as u64)
+            }
+        }
+        None => Ok(0),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -78,8 +122,12 @@ pub(crate) fn sync_verified_transcript_turn_classified(
             }
         }
     } else {
-        match open_verified_antigravity_transcript(transcript_path, home_dir) {
-            Ok(f) => VerifiedClientOpen::LegacyAgy(f),
+        match open_verified_antigravity_transcript_for_conversation_with_path(
+            transcript_path,
+            home_dir,
+            conversation_id,
+        ) {
+            Ok((f, canon)) => VerifiedClientOpen::LegacyAgy(f, canon),
             Err(agy_err) => match open_verified_gemini_transcript(transcript_path, home_dir) {
                 Ok(_f) => VerifiedClientOpen::LegacyGemini,
                 Err(gem_err) => {
@@ -103,15 +151,20 @@ pub(crate) fn sync_verified_transcript_turn_classified(
                 // (0 in-process SQLite/E5 opens during Stop).
                 return TranscriptSyncOutcome::SkippedDaemonOffline;
             }
-        } else if let Ok(rt) = build_tokio_runtime(1) {
+        } else if let Ok(rt) = build_current_thread_tokio_runtime() {
             let local_endpoint_verified = crate::ipc::verify_local_endpoint_from_config(workspace);
-            let locked_strictly_local = match cortex_core::verify_policy_lock_nofollow(workspace) {
-                Ok(Some(lock)) => lock
-                    .effective_controls
-                    .egress_mode
-                    .trim()
-                    .eq_ignore_ascii_case("strictly_local"),
-                Ok(None) => false,
+            let locked_strictly_local =
+                match cortex_core::verify_policy_lock_canonical_fast(workspace) {
+                    Ok(Some(lock)) => {
+                        lock.effective_controls
+                            .egress_mode
+                            .trim()
+                            .eq_ignore_ascii_case("strictly_local")
+                            || lock.parent_controls_floor.as_ref().is_some_and(|f| {
+                                f.egress_mode.trim().eq_ignore_ascii_case("strictly_local")
+                            })
+                    }
+                    Ok(None) => false,
                 Err(tamper_msg) => {
                     let msg = if tamper_msg.contains("POLICY_TAMPER_DETECTED") {
                         tamper_msg
@@ -148,6 +201,7 @@ pub(crate) fn sync_verified_transcript_turn_classified(
                 transcript_path: transcript_path.to_string_lossy().into_owned(),
                 namespace: None,
                 harness: harness.map(|h| h.as_str().to_string()),
+                async_ack: !allow_local_db_fallback,
             };
             let ipc_outcome = rt.block_on(async move {
                 let mut client = IpcClient::connect_and_handshake_classified(
@@ -196,6 +250,7 @@ fn classify_transcript_sync_ipc_outcome(
     allow_local_db_fallback: bool,
 ) -> Option<TranscriptSyncOutcome> {
     match ipc_outcome {
+        Ok(Ok(resp)) if resp.queued => Some(TranscriptSyncOutcome::Queued),
         Ok(Ok(resp)) => Some(TranscriptSyncOutcome::Synced {
             accepted_count: resp.accepted_count,
             watermarked_offset: resp.watermarked_offset,
@@ -230,18 +285,20 @@ fn sync_verified_transcript_local_db(
     let ns = resolve_workspace_namespace(workspace, None);
     let now_iso = monotonic_iso8601_utc();
 
+    let is_subagent = origin_trace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+
     match verified_open {
         VerifiedClientOpen::SingleHarness(mut handle) => {
-            let saved_offset = {
-                let conn = engine
-                    .cortex_pool()
-                    .acquire()
-                    .map_err(|e| format!("acquire failed: {e}"))?;
-                cortex_core::db::get_transcript_watermark(&conn, conversation_id, &ns)
-                    .map_err(|e| format!("watermark lookup failed: {e}"))?
-                    .unwrap_or(0)
-                    .max(0) as u64
-            };
+            let canon_str = handle.canonical_path.to_string_lossy().into_owned();
+            let saved_offset =
+                resolve_local_watermark_for_path(&engine, conversation_id, &ns, &canon_str)?;
+            if !engine.embedder().is_neural_e5() || is_subagent {
+                return Ok((0, saved_offset));
+            }
             let turn = read_and_extract_verified_transcript_turn(
                 &mut handle,
                 saved_offset,
@@ -259,10 +316,7 @@ fn sync_verified_transcript_local_db(
                         &now_iso,
                     )
                     .map_err(|e| format!("U-Gate ingest failed: {e}"))?;
-                accepted += outcomes
-                    .iter()
-                    .filter(|o| !o.decision.is_dropped())
-                    .count();
+                accepted += count_accepted_ugate_outcomes(&outcomes);
             }
             {
                 let conn = engine
@@ -273,7 +327,7 @@ fn sync_verified_transcript_local_db(
                     &conn,
                     conversation_id,
                     &ns,
-                    &transcript_path.to_string_lossy(),
+                    &canon_str,
                     turn.next_watermark as i64,
                     &now_iso,
                 )
@@ -295,30 +349,26 @@ fn sync_verified_transcript_local_db(
                     &now_iso,
                 )
                 .map_err(|e| format!("Gemini transcript incremental ingest failed: {e}"))?;
-            let accepted = outcomes
-                .iter()
-                .filter(|o| !o.decision.is_dropped())
-                .count();
+            if !engine.embedder().is_neural_e5() || is_subagent {
+                return Ok((0, delta.next_watermark));
+            }
+            let accepted = count_accepted_ugate_outcomes(&outcomes);
             let _ = engine.persist_snapshot();
             Ok((accepted, delta.next_watermark))
         }
-        VerifiedClientOpen::LegacyAgy(mut file) => {
-            let saved_offset = {
-                let conn = engine
-                    .cortex_pool()
-                    .acquire()
-                    .map_err(|e| format!("acquire failed: {e}"))?;
-                cortex_core::db::get_transcript_watermark(&conn, conversation_id, &ns)
-                    .map_err(|e| format!("watermark lookup failed: {e}"))?
-                    .unwrap_or(0)
-                    .max(0) as u64
-            };
-
-            let (delta_text, next_offset) = read_bounded_transcript_delta(&mut file, saved_offset)
-                .map_err(|e| format!("bounded transcript read failed: {e}"))?;
+        VerifiedClientOpen::LegacyAgy(mut file, canon_path) => {
+            let canon_str = canon_path.to_string_lossy().into_owned();
+            let saved_offset =
+                resolve_local_watermark_for_path(&engine, conversation_id, &ns, &canon_str)?;
+            if !engine.embedder().is_neural_e5() || is_subagent {
+                return Ok((0, saved_offset));
+            }
+            let (utterances, next_offset, _) =
+                read_and_extract_antigravity_utterances_from_file(&mut file, saved_offset)
+                    .map_err(|e| format!("bounded transcript read failed: {e}"))?;
 
             let mut accepted = 0usize;
-            for utt in extract_transcript_utterances(&delta_text) {
+            for utt in utterances {
                 let outcomes = engine
                     .ingest_ugate_text_block(
                         &ns,
@@ -329,10 +379,7 @@ fn sync_verified_transcript_local_db(
                         &now_iso,
                     )
                     .map_err(|e| format!("U-Gate ingest failed: {e}"))?;
-                accepted += outcomes
-                    .iter()
-                    .filter(|o| !o.decision.is_dropped())
-                    .count();
+                accepted += count_accepted_ugate_outcomes(&outcomes);
             }
 
             {
@@ -344,7 +391,7 @@ fn sync_verified_transcript_local_db(
                     &conn,
                     conversation_id,
                     &ns,
-                    &transcript_path.to_string_lossy(),
+                    &canon_str,
                     next_offset as i64,
                     &now_iso,
                 )
@@ -383,7 +430,7 @@ pub fn sync_verified_transcript_turn_for_harness(
             accepted_count,
             watermarked_offset,
         } => Ok((accepted_count, watermarked_offset)),
-        TranscriptSyncOutcome::SkippedDaemonOffline => Ok((0, 0)),
+        TranscriptSyncOutcome::Queued | TranscriptSyncOutcome::SkippedDaemonOffline => Ok((0, 0)),
         TranscriptSyncOutcome::ErrorOrTimeout(err) => Err(err),
     }
 }
@@ -424,6 +471,9 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
         }
     };
 
+    let effective_origin_trace_id =
+        crate::ipc::peer_process::inspect_current_process_origin_trace().or(args.origin_trace_id);
+
     if let Some(tp) = args.transcript.as_deref() {
         let Some(home) = resolve_home_dir_opt() else {
             eprintln!("HOME environment variable is required for verified transcript ingestion");
@@ -440,7 +490,7 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
             conv_id,
             args.socket,
             args.db,
-            args.origin_trace_id,
+            effective_origin_trace_id,
         ) {
             Ok((accepted, offset)) => {
                 if args.json {
@@ -534,7 +584,7 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
             text,
             session_id,
             IngestOrigin::AutoIngestHook,
-            args.origin_trace_id.as_deref(),
+            effective_origin_trace_id.as_deref(),
             &now_iso,
         ) {
             Ok(outcomes) => {
@@ -810,6 +860,7 @@ mod m14_tests {
                 accepted_count: 3,
                 dropped_count: 0,
                 watermarked_offset: 512,
+                ..crate::ipc::IngestTranscriptResponse::default()
             })),
             false,
         );

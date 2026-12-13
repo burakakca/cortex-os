@@ -348,10 +348,7 @@ fn collect_clean_text_from_value(val: &Value, out_parts: &mut Vec<String>, depth
     }
 }
 
-fn parse_single_message_object(
-    obj: &serde_json::Map<String, Value>,
-    default_user_when_role_absent: bool,
-) -> GeminiTranscriptTurn {
+fn parse_single_message_object(obj: &serde_json::Map<String, Value>) -> GeminiTranscriptTurn {
     let id = obj
         .get("id")
         .or_else(|| obj.get("messageId"))
@@ -360,25 +357,37 @@ fn parse_single_message_object(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let role = if let Some(r) = obj
-        .get("type")
-        .or_else(|| obj.get("role"))
-        .or_else(|| obj.get("author"))
-        .and_then(Value::as_str)
+    if obj.get("thought") == Some(&Value::Bool(true))
+        || obj.get("isMeta") == Some(&Value::Bool(true))
+        || obj.get("isSidechain") == Some(&Value::Bool(true))
+        || obj.get("isSynthetic") == Some(&Value::Bool(true))
+        || obj.get("systemMessage") == Some(&Value::Bool(true))
     {
-        classify_role_str(r)
-    } else if default_user_when_role_absent {
-        GeminiMessageRole::User
-    } else {
-        GeminiMessageRole::Skipped("unknown".to_string())
-    };
+        return GeminiTranscriptTurn { id, role: GeminiMessageRole::Skipped("meta".to_string()), content: String::new() };
+    }
+    let mut role_opt: Option<GeminiMessageRole> = None;
+    for key in ["type", "role", "author"] {
+        if let Some(r) = obj.get(key).and_then(Value::as_str) {
+            let classified = classify_role_str(r);
+            if !classified.is_conversational() {
+                return GeminiTranscriptTurn { id, role: classified, content: String::new() };
+            }
+            role_opt = Some(classified);
+        }
+    }
+    let role = role_opt.unwrap_or_else(|| {
+        let has_tool_key = ["toolCall", "toolResult", "toolCalls", "functionCall", "functionResponse"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        if !has_tool_key && obj.get("userInput").and_then(Value::as_str).is_some() {
+            GeminiMessageRole::User
+        } else {
+            GeminiMessageRole::Skipped("unknown".to_string())
+        }
+    });
 
     if !role.is_conversational() {
-        return GeminiTranscriptTurn {
-            id,
-            role,
-            content: String::new(),
-        };
+        return GeminiTranscriptTurn { id, role, content: String::new() };
     }
 
     let mut text_parts = Vec::new();
@@ -391,7 +400,9 @@ fn parse_single_message_object(
         }
     }
 
-    let joined = text_parts.join("\n");
+    let joined =
+        crate::jsonl_delta::sanitize_transcript_utterance_text(&text_parts.join("\n"))
+            .unwrap_or_default();
     if joined.trim().is_empty() {
         GeminiTranscriptTurn {
             id,
@@ -459,7 +470,7 @@ pub fn parse_gemini_session_json_str(
             let mut turns = Vec::with_capacity(arr.len());
             for item in arr {
                 if let Some(obj) = item.as_object() {
-                    turns.push(parse_single_message_object(obj, false));
+                    turns.push(parse_single_message_object(obj));
                 } else {
                     turns.push(GeminiTranscriptTurn {
                         id: None,
@@ -474,7 +485,7 @@ pub fn parse_gemini_session_json_str(
             let mut turns = Vec::with_capacity(arr.len());
             for item in arr {
                 if let Some(obj) = item.as_object() {
-                    turns.push(parse_single_message_object(obj, false));
+                    turns.push(parse_single_message_object(obj));
                 } else {
                     turns.push(GeminiTranscriptTurn {
                         id: None,
@@ -504,7 +515,7 @@ pub fn extract_gemini_jsonl_turns(jsonl_chunk: &str) -> Vec<GeminiTranscriptTurn
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let turn = parse_single_message_object(&obj, true);
+        let turn = parse_single_message_object(&obj);
         if turn.is_conversational() {
             out.push(turn);
         }
@@ -515,105 +526,40 @@ pub fn extract_gemini_jsonl_turns(jsonl_chunk: &str) -> Vec<GeminiTranscriptTurn
     out
 }
 
-fn parse_bounded_jsonl_bytes(
-    buf: &[u8],
-    reached_eof: bool,
-) -> (Vec<GeminiTranscriptTurn>, usize) {
-    let mut turns = Vec::new();
-    let mut consumed = 0usize;
-    let mut pos = 0usize;
-
-    while pos < buf.len() {
-        let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') else {
-            // Trailing bytes without '\n':
-            // - If we have not reached EOF and consumed 0 bytes so far, this is a single
-            //   oversized line (> 64 KiB) with no newline; advance past `buf.len()` so the
-            //   watermark cursor never stalls in an infinite loop on subsequent hook runs.
-            // - Otherwise (either split across the 64 KiB chunk boundary OR a partial in-flight
-            //   trailing EOF line), leave it unconsumed so the next sync reads the complete line.
-            if !reached_eof && consumed == 0 {
-                consumed = buf.len();
-            }
-            break;
-        };
-
-        let line_end_excl = pos + rel_nl;
-        let line_end_incl = line_end_excl + 1;
-        let line_str = String::from_utf8_lossy(&buf[pos..line_end_excl]);
-        let trimmed = line_str.trim();
-
-        if !trimmed.is_empty()
-            && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
-        {
-            let turn = parse_single_message_object(&obj, true);
-            if turn.is_conversational() {
-                turns.push(turn);
-            }
-        }
-
-        consumed = line_end_incl;
-        pos = line_end_incl;
-
-        if turns.len() >= MAX_GEMINI_UTTERANCES_PER_SYNC {
-            // Stop immediately after consuming the 128th complete line so turns 129+ remain
-            // strictly at/after `next_watermark` for the subsequent sync pass.
-            break;
-        }
-    }
-
-    (turns, consumed)
-}
-
 fn read_bounded_jsonl_delta_from_file(
     file: &mut File,
     fallback_session_id: &str,
     saved_offset: u64,
 ) -> io::Result<GeminiTranscriptDelta> {
-    let file_len = file.metadata()?.len();
-    let was_reset = saved_offset > file_len;
-    let start = if was_reset { 0 } else { saved_offset };
-
-    if start == file_len {
-        return Ok(GeminiTranscriptDelta {
-            session_id: fallback_session_id.to_string(),
-            format: GeminiTranscriptFormat::JsonLines,
-            previous_watermark: saved_offset,
-            next_watermark: start,
-            was_reset,
-            turns: Vec::new(),
-            utterances: Vec::new(),
-        });
-    }
-
-    file.seek(SeekFrom::Start(start))?;
-    let cap = MAX_GEMINI_JSONL_DELTA_BYTES.min((file_len - start) as usize);
-    let mut buf = Vec::with_capacity(cap);
-    file.take(MAX_GEMINI_JSONL_DELTA_BYTES as u64)
-        .read_to_end(&mut buf)?;
-
-    if buf.is_empty() {
-        return Ok(GeminiTranscriptDelta {
-            session_id: fallback_session_id.to_string(),
-            format: GeminiTranscriptFormat::JsonLines,
-            previous_watermark: saved_offset,
-            next_watermark: start,
-            was_reset,
-            turns: Vec::new(),
-            utterances: Vec::new(),
-        });
-    }
-
-    let reached_eof = start + (buf.len() as u64) >= file_len;
-    let (turns, consumed) = parse_bounded_jsonl_bytes(&buf, reached_eof);
-    let next_offset = start + (consumed as u64);
+    let mut turns = Vec::new();
+    let outcome = crate::jsonl_delta::stream_jsonl_lines_bounded(
+        file,
+        saved_offset,
+        crate::jsonl_delta::MAX_JSONL_SCAN_BYTES_PER_CALL,
+        crate::jsonl_delta::MAX_JSONL_LINE_PARSE_BYTES,
+        |line| {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
+            {
+                let turn = parse_single_message_object(&obj);
+                if turn.is_conversational() {
+                    turns.push(turn);
+                    if turns.len() >= MAX_GEMINI_UTTERANCES_PER_SYNC {
+                        return Ok(crate::jsonl_delta::JsonlLineAction::StopAfterLine);
+                    }
+                }
+            }
+            Ok(crate::jsonl_delta::JsonlLineAction::Continue)
+        },
+    )?;
     let utterances = turns.iter().map(|t| t.content.clone()).collect();
-
     Ok(GeminiTranscriptDelta {
         session_id: fallback_session_id.to_string(),
         format: GeminiTranscriptFormat::JsonLines,
         previous_watermark: saved_offset,
-        next_watermark: next_offset,
-        was_reset,
+        next_watermark: outcome.next_watermark,
+        was_reset: outcome.was_reset,
         turns,
         utterances,
     })

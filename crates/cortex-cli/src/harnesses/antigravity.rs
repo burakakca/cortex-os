@@ -5,8 +5,8 @@
 
 pub use crate::harnesses::agy_transcript::{
     extract_transcript_utterances, is_verified_antigravity_artifact_target,
-    open_verified_antigravity_transcript, read_bounded_transcript_delta,
-    ALLOWED_ANTIGRAVITY_SURFACES, MAX_STOP_SYNC_BYTES,
+    open_verified_antigravity_transcript, open_verified_antigravity_transcript_for_conversation,
+    read_bounded_transcript_delta, ALLOWED_ANTIGRAVITY_SURFACES, MAX_STOP_SYNC_BYTES,
 };
 use crate::harnesses::guard_core::{
     effective_hook_workspace, evaluate_pre_tool_use_for_harness, is_protected_governance_path,

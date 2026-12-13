@@ -50,6 +50,7 @@ pub struct VerifiedTranscriptHandle {
 pub struct ExtractedTranscriptTurn {
     pub utterances: Vec<String>,
     pub next_watermark: u64,
+    pub oversized_lines_skipped: usize,
 }
 
 /// Strictly parse an IPC `IngestTranscriptRequest.harness` discriminator into [`HarnessId`].

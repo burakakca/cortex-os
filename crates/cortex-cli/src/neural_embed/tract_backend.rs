@@ -13,6 +13,7 @@ use super::{
     map_onnx_input_names, masked_mean_pool_and_l2_normalize, OnnxInputSlot, XlmrConfig,
     E5_QUERY_MAX_SEQ_LEN,
 };
+use crate::runtime_init::InferencePermitPool;
 use cortex_core::{
     read_file_verified_sha256_nofollow, Embedder, EncodedSequence, SpFairseqTokenizer,
     MAX_SENTENCEPIECE_MODEL_BYTES, MODEL_ID_TRACT_QINT8, XLMR_UNK_TOKEN_ID,
@@ -29,6 +30,7 @@ pub struct TractXlmrEmbedder {
     input_slots: Vec<OnnxInputSlot>,
     tokenizer: SpFairseqTokenizer,
     config: XlmrConfig,
+    permits: InferencePermitPool,
 }
 
 impl TractXlmrEmbedder {
@@ -83,6 +85,7 @@ impl TractXlmrEmbedder {
             input_slots,
             tokenizer,
             config,
+            permits: InferencePermitPool::for_host_parallelism(),
         })
     }
 
@@ -149,6 +152,7 @@ impl TractXlmrEmbedder {
             }
         }
 
+        let _permit = self.permits.acquire();
         let outputs = self
             .plan
             .run(inputs)

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 pub const QUERY_LRU_CAPACITY: usize = 4096;
 pub const REVOKED_EMBED_LRU_CAPACITY: usize = 512;
+pub const COGNITIVE_EMBED_LRU_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct CacheKey {
@@ -47,16 +48,30 @@ fn compute_revoked_content_hash(title: &str, body: &str) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CognitiveEmbedKey {
+    namespace: String,
+    model_id: String,
+    content_hash: [u8; 32],
+}
+
+type CognitiveEmbedLruState = (
+    VecDeque<CognitiveEmbedKey>,
+    HashMap<CognitiveEmbedKey, Arc<[f32]>>,
+);
+
 type RevokedEmbedLruState = (
     VecDeque<RevokedEmbedKey>,
     HashMap<RevokedEmbedKey, Arc<[f32]>>,
 );
 
-/// Bounded `LRU-4096` query response cache (§3.4) + bounded `LRU-512` revoked-passage vector cache.
+/// Bounded `LRU-4096` query response cache + bounded `LRU-512` revoked-passage vector cache
+/// + bounded `LRU-256` cognitive passage vector cache (axioms & `guardian_watch` domains).
 pub struct QueryLruCache {
     capacity: usize,
     inner: Mutex<(VecDeque<CacheKey>, HashMap<CacheKey, RecallResponse>)>,
     revoked_embeds: Mutex<RevokedEmbedLruState>,
+    cognitive_embeds: Mutex<CognitiveEmbedLruState>,
 }
 
 impl Default for QueryLruCache {
@@ -74,6 +89,10 @@ impl QueryLruCache {
             revoked_embeds: Mutex::new((
                 VecDeque::with_capacity(REVOKED_EMBED_LRU_CAPACITY),
                 HashMap::with_capacity(REVOKED_EMBED_LRU_CAPACITY),
+            )),
+            cognitive_embeds: Mutex::new((
+                VecDeque::with_capacity(COGNITIVE_EMBED_LRU_CAPACITY),
+                HashMap::with_capacity(COGNITIVE_EMBED_LRU_CAPACITY),
             )),
         }
     }
@@ -157,6 +176,65 @@ impl QueryLruCache {
                     order.remove(pos);
                 }
             } else if map.len() >= REVOKED_EMBED_LRU_CAPACITY
+                && let Some(oldest) = order.pop_front()
+            {
+                map.remove(&oldest);
+            }
+            order.push_back(key.clone());
+            map.insert(key, Arc::clone(&computed));
+        }
+        computed
+    }
+
+    /// Return the cached passage embedding for a constitutional axiom or `guardian_watch` domain,
+    /// or compute & cache it outside the mutex lock (keyed strictly by `(namespace, model_id,
+    /// length-prefixed 32-byte blake3(title, body))` so constitution edits auto-invalidate and
+    /// cross-tenant/embedder boundaries remain isolated).
+    pub(crate) fn get_or_embed_cognitive_passage(
+        &self,
+        namespace: &str,
+        title: &str,
+        body: &str,
+        embedder: &dyn Embedder,
+    ) -> Arc<[f32]> {
+        let expected_dim = embedder.dim();
+        if !embedder.is_neural_e5() || expected_dim == 0 {
+            return Arc::from(embedder.embed_passage(title, body));
+        }
+        let key = CognitiveEmbedKey {
+            namespace: namespace.to_string(),
+            model_id: embedder.model_id().to_string(),
+            content_hash: compute_revoked_content_hash(title, body),
+        };
+        {
+            let mut guard = self
+                .cognitive_embeds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (order, map) = &mut *guard;
+            if let Some(vec) = map.get(&key).cloned()
+                && vec.len() == expected_dim
+                && vec.iter().all(|v| v.is_finite())
+            {
+                if let Some(pos) = order.iter().position(|k| k == &key) {
+                    order.remove(pos);
+                }
+                order.push_back(key);
+                return vec;
+            }
+        }
+        let computed: Arc<[f32]> = Arc::from(embedder.embed_passage(title, body));
+        if computed.len() == expected_dim && computed.iter().all(|v| v.is_finite()) {
+            let mut guard = self
+                .cognitive_embeds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (order, map) = &mut *guard;
+            if map.contains_key(&key) {
+                if let Some(pos) = order.iter().position(|k| k == &key) {
+                    order.remove(pos);
+                }
+            } else if map.len() >= COGNITIVE_EMBED_LRU_CAPACITY
                 && let Some(oldest) = order.pop_front()
             {
                 map.remove(&oldest);

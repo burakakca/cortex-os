@@ -25,6 +25,8 @@
 pub mod artifacts;
 #[cfg(all(target_os = "macos", feature = "embed-runtime"))]
 pub mod candle_backend;
+#[cfg(all(target_os = "macos", feature = "embed-runtime"))]
+pub mod gelu_op;
 #[cfg(all(target_os = "linux", target_env = "gnu", feature = "embed-runtime"))]
 pub mod ort_backend;
 #[cfg(all(target_os = "linux", target_env = "musl", feature = "embed-runtime"))]
