@@ -51,10 +51,69 @@ fn push_camel_subtokens(raw: &str, out: &mut Vec<(String, bool)>) {
     }
 }
 
+/// Iterate whitespace-delimited chunks on each line, tracking whether a chunk lies inside a
+/// closed single-line backtick code span (matching exact opening/closing backtick run lengths per
+/// CommonMark, skipping ```` ``` ```` code fences, and leaving unclosed backticks outside code
+/// state so subsequent lines are never affected).
+fn for_each_chunk_with_backtick_state(text: &str, mut f: impl FnMut(&str, bool)) {
+    for line in text.lines() {
+        let trimmed_line = line.trim_start();
+        if trimmed_line.starts_with("```") {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let run_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let run_len = i - run_start;
+                let mut scan = i;
+                let mut close_span = None;
+                while scan < bytes.len() {
+                    if bytes[scan] == b'`' {
+                        let cstart = scan;
+                        while scan < bytes.len() && bytes[scan] == b'`' {
+                            scan += 1;
+                        }
+                        if scan - cstart == run_len {
+                            close_span = Some((cstart, scan));
+                            break;
+                        }
+                    } else {
+                        scan += 1;
+                    }
+                }
+                if let Some((cstart, cend)) = close_span {
+                    for chunk in line[i..cstart].split_whitespace() {
+                        f(chunk, true);
+                    }
+                    i = cend;
+                } else {
+                    for chunk in line[i..].split_whitespace() {
+                        f(chunk, false);
+                    }
+                    break;
+                }
+                continue;
+            }
+            let next_bt = line[i..].find('`').map_or(bytes.len(), |r| i + r);
+            for chunk in line[i..next_bt].split_whitespace() {
+                f(chunk, false);
+            }
+            i = next_bt;
+        }
+    }
+}
+
 /// Language-agnostic (`ADR-0008`-compliant, zero static stop-words) token extractor that emits
-/// `(normalized_token, is_code_shaped)` pairs preserving dotfiles (`.env`), compound identifiers
-/// (`cortex-core` <-> `cortex_core`, `unsafe_code`), paths (`crates/cortex-sys`), qualified symbols
-/// (`libc::getuid`), camelCase tokens (`StatelessZeroDb`), and Unicode words.
+/// `(normalized_token, is_code_shaped)` pairs preserving dotfiles (`.env`), CLI flags (`--base`,
+/// `--accept-local`), backticked kebab-case code (`` `ast-grep` ``, `` `cortex-core` ``), compound
+/// identifiers (`unsafe_code`), paths (`crates/cortex-sys`), qualified symbols (`libc::getuid`),
+/// camelCase tokens (`StatelessZeroDb`), and Unicode words while keeping bare hyphenated prose
+/// (`read-only`, `fail-closed`) non-code.
 fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     let push_tok = |out_vec: &mut Vec<(String, bool)>, tok: String, code: bool| {
@@ -64,7 +123,7 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
         }
     };
 
-    for raw_chunk in text.split_whitespace() {
+    for_each_chunk_with_backtick_state(text, |raw_chunk, in_bt| {
         let trimmed = raw_chunk.trim_matches(|c: char| {
             matches!(
                 c,
@@ -74,7 +133,7 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
         });
         let trimmed = trimmed.trim_end_matches('.');
         if trimmed.is_empty() {
-            continue;
+            return;
         }
         let norm_chunk = crate::util::normalize_unicode_lower(trimmed);
 
@@ -106,6 +165,11 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
         // Scan inner identifier spans (allowing `_` and `-` inside alnum runs, plus leading `.`).
         let mut span_raw = String::new();
         let flush_span = |raw: &str, out_vec: &mut Vec<(String, bool)>| {
+            let is_cli_flag = raw.starts_with("--")
+                && raw[2..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphabetic);
             let s = raw.trim_matches(|c: char| c == '-' || c == '_');
             let s = s.trim_end_matches('.');
             if s.is_empty() {
@@ -130,15 +194,19 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
                 return;
             }
 
-            // Align direct-code detection with `retrieval/fts_filter.rs`: hyphenated prose
-            // (`read-only`, `fail-closed`, `salt-okunur`) and pure numbers are NOT code tokens,
-            // while `-` -> `_` canonicalization stays intact for cross-matching.
+            if is_cli_flag && norm.chars().count() >= 2 {
+                out_vec.push((format!("--{norm}"), true));
+            }
+            // Bare hyphenated prose (`read-only`, `fail-closed`, `salt-okunur`) and pure numbers
+            // are NOT code tokens, while backticked kebab-case spans (`` `ast-grep` ``,
+            // `` `ci-check` ``, `` `cortex-core` ``) and CLI flags retain code weighting.
             let has_underscore = s.contains('_');
             let has_sep = has_underscore || s.contains('-');
             let has_alnum_digit = s.chars().any(|c| c.is_ascii_digit())
                 && s.chars().any(|c| c.is_ascii_alphabetic());
             let has_camel = has_camel_case_boundary(s);
-            let is_code = has_underscore || has_alnum_digit || has_camel;
+            let is_backticked_kebab = in_bt && s.contains('-');
+            let is_code = has_underscore || has_alnum_digit || has_camel || is_backticked_kebab;
             let canonical = if s.contains('-') {
                 norm.replace('-', "_")
             } else {
@@ -180,7 +248,7 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
         if !span_raw.is_empty() {
             flush_span(&span_raw, &mut out);
         }
-    }
+    });
     out
 }
 
@@ -216,12 +284,13 @@ pub(crate) fn extract_distill_tokens_with_flags(text: &str) -> HashMap<String, (
 }
 
 /// Extract deterministically sorted per-whitespace-word deduplicated `(token, is_code, is_acronym)`
-/// groups from `query`, preserving leading dotfiles (`.env`) and canonicalizing `-` -> `_` so
-/// `"cortex-core cortex_core"` cannot double-count as two independent words (`Step 4`).
+/// groups from `query`, preserving leading dotfiles (`.env`), CLI flags (`--base`), and backticked
+/// kebab-case spans while canonicalizing `-` -> `_` so `"cortex-core cortex_core"` cannot
+/// double-count as two independent words.
 pub(crate) fn extract_query_word_token_groups(query: &str) -> Vec<Vec<(String, bool, bool)>> {
-    let mut seen_words: HashSet<String> = HashSet::new();
+    let mut seen_words: HashMap<String, usize> = HashMap::new();
     let mut groups: Vec<Vec<(String, bool, bool)>> = Vec::new();
-    for raw_word in query.split_whitespace() {
+    for_each_chunk_with_backtick_state(query, |raw_word, in_bt| {
         let trimmed = raw_word
             .trim_matches(|c: char| {
                 matches!(
@@ -232,19 +301,41 @@ pub(crate) fn extract_query_word_token_groups(query: &str) -> Vec<Vec<(String, b
             })
             .trim_end_matches('.');
         let norm_word = crate::util::normalize_unicode_lower(trimmed).replace('-', "_");
-        if norm_word.is_empty() || !seen_words.insert(norm_word) {
-            continue;
+        if norm_word.is_empty() {
+            return;
         }
-        let tok_map = extract_distill_tokens_with_flags(raw_word);
-        if !tok_map.is_empty() {
-            let mut items: Vec<(String, bool, bool)> = tok_map
-                .into_iter()
-                .map(|(t, (is_code, is_acr))| (t, is_code, is_acr))
-                .collect();
-            items.sort_by(|a, b| a.0.cmp(&b.0));
-            groups.push(items);
+        let wrapped;
+        let input = if in_bt {
+            wrapped = format!("`{raw_word}`");
+            wrapped.as_str()
+        } else {
+            raw_word
+        };
+        let tok_map = extract_distill_tokens_with_flags(input);
+        if tok_map.is_empty() {
+            return;
         }
-    }
+        if let Some(&idx) = seen_words.get(&norm_word) {
+            let group = &mut groups[idx];
+            for (t, (is_code, is_acr)) in tok_map {
+                if let Some(existing) = group.iter_mut().find(|(et, _, _)| et == &t) {
+                    existing.1 |= is_code;
+                    existing.2 |= is_acr;
+                } else {
+                    group.push((t, is_code, is_acr));
+                }
+            }
+            group.sort_by(|a, b| a.0.cmp(&b.0));
+            return;
+        }
+        let mut items: Vec<(String, bool, bool)> = tok_map
+            .into_iter()
+            .map(|(t, (is_code, is_acr))| (t, is_code, is_acr))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        seen_words.insert(norm_word, groups.len());
+        groups.push(items);
+    });
     // Deterministic specificity order: code-bearing words first, then longer compound words
     // before shorter subwords (`cortex-core` before `core`), then lexical tie-break.
     groups.sort_by(|a, b| {
@@ -651,6 +742,67 @@ mod tests {
         assert!(
             pos_compound < pos_sub,
             "longer compound `cortex-core` must precede subword `core`: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn cli_flags_and_backticked_kebab_spans_are_code_while_bare_prose_stays_non_code() {
+        let map = extract_distill_tokens_with_flags(
+            "Use --accept-local, --base, --superseded-by with `ast-grep`, `ci-check`, `cortex-core` in read-only fail-closed base mode.",
+        );
+        for code_tok in [
+            "--accept-local",
+            "--base",
+            "--superseded-by",
+            "ast_grep",
+            "ci_check",
+            "cortex_core",
+        ] {
+            let entry = map
+                .get(code_tok)
+                .unwrap_or_else(|| panic!("missing expected code token `{code_tok}`: {map:?}"));
+            assert!(entry.0, "expected `{code_tok}` marked is_code = true");
+        }
+        for prose_tok in ["read_only", "fail_closed", "base"] {
+            let entry = map
+                .get(prose_tok)
+                .unwrap_or_else(|| panic!("missing prose token `{prose_tok}`: {map:?}"));
+            assert!(!entry.0, "plain prose `{prose_tok}` must stay is_code = false");
+        }
+
+        // Unclosed single backtick on a line must not poison subsequent lines.
+        let unclosed = extract_distill_tokens_with_flags("broken `unclosed\nplain read-only text");
+        assert!(
+            !unclosed.get("read_only").map(|e| e.0).unwrap_or(false),
+            "unclosed backtick on prior line must not mark next line as backticked code"
+        );
+
+        // Multi-backtick spans (``a ` b``, ``ast-grep``) match exact run lengths without inverting
+        // subsequent inline code spans or prose.
+        let multi = extract_distill_tokens_with_flags(
+            "Use ``a ` b`` for read-only `foo-bar` and ``ast-grep`` checks",
+        );
+        assert!(
+            !multi.get("read_only").map(|e| e.0).unwrap_or(false),
+            "read-only outside multi-backtick span must remain non-code: {multi:?}"
+        );
+        assert!(
+            multi.get("foo_bar").map(|e| e.0).unwrap_or(false),
+            "single-backticked foo-bar after multi-backtick span must be is_code: {multi:?}"
+        );
+        assert!(
+            multi.get("ast_grep").map(|e| e.0).unwrap_or(false),
+            "double-backticked ast-grep must be is_code: {multi:?}"
+        );
+
+        // Repeat word where bare form precedes backticked form still merges `is_code = true`.
+        let groups = extract_query_word_token_groups("check ast-grep using `ast-grep`");
+        assert!(
+            groups
+                .iter()
+                .flatten()
+                .any(|(t, c, _)| t == "ast_grep" && *c),
+            "backticked repeat word must merge is_code=true into existing group: {groups:?}"
         );
     }
 }

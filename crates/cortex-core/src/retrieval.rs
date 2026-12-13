@@ -4,6 +4,7 @@
 
 mod cache;
 pub(crate) mod fts_filter;
+pub(crate) mod fts_tokens;
 mod graph;
 mod normative_rescue;
 pub mod standing_rules;
@@ -23,12 +24,9 @@ pub use standing_rules::{
     StandingWorkflowRule, collect_standing_workflow_rules, estimate_standing_rule_tokens,
 };
 
-use crate::db::code_search::search_code_symbols_for_paths;
+use crate::db::code_search::search_code_symbols_for_paths_pooled;
 use crate::db::revoked::resolve_superseded_by_map;
-use crate::db::{
-    CodeContextSymbolHit, SqlitePool, query_code_db_cache_stamp_for_pool,
-    search_revoked_decisions_strict,
-};
+use crate::db::{CodeContextSymbolHit, SqlitePool, query_code_db_cache_stamp_for_pool};
 use crate::path_globs::{PathGlobMatch, node_matches_active_paths};
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::schema::{
@@ -100,8 +98,8 @@ pub fn normalize_retrieval_egress(egress_mode: &str) -> &'static str {
 }
 
 /// Collect live recallable, egress-allowed nodes in `namespace` from `snap`, walking newest delta
-/// entries before base slots and deduplicating UIDs BEFORE liveness/egress checks (`DF-314-23`/`45`).
-pub(super) fn collect_live_namespace_nodes<'a>(
+/// entries before base slots and deduplicating UIDs BEFORE liveness/egress checks.
+pub(crate) fn collect_live_namespace_nodes<'a>(
     snap: &'a crate::rcu::ActiveSnapshot,
     namespace: &str,
     effective_egress: &str,
@@ -448,8 +446,14 @@ pub fn execute_hybrid_recall_with_path_scope(
             effective_egress,
             candidate_k,
         )?;
-        let revoked =
-            search_revoked_decisions_strict(&conn, req.namespace, req.query, effective_egress, 8)?;
+        let revoked = crate::db::revoked::search_revoked_decisions_strict_with_snapshot(
+            &conn,
+            req.namespace,
+            req.query,
+            effective_egress,
+            8,
+            Some(&snap),
+        )?;
         let rev_uids: Vec<String> = revoked.iter().map(|r| r.uid.clone()).collect();
         let sup_map = resolve_superseded_by_map(&conn, req.namespace, &rev_uids)?;
         (fts, revoked, sup_map)
@@ -740,7 +744,7 @@ pub fn execute_hybrid_recall_with_path_scope(
     let code_symbols = match code_pool_opt {
         Some(cp) => {
             let code_conn = cp.acquire()?;
-            search_code_symbols_for_paths(
+            search_code_symbols_for_paths_pooled(
                 &code_conn,
                 req.namespace,
                 effective_egress,

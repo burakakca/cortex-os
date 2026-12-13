@@ -840,3 +840,174 @@ fn fix4c_multidot_filename_leading_stem_rejects_unrelated_tail_constants_and_kee
         ]
     );
 }
+
+#[test]
+fn scip_coherence_blocks_cross_field_stitching_and_allows_compound_member_calls() {
+    let cortex_ubiq: HashSet<String> = ["crates", "cortex", "src"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+
+    // 1. Cross-field stitching (`scip_only=30` matching `scip` in module path + `only` in leaf)
+    //    must be rejected, while `foo_bar <-> FooBar` and exact module-segment matches stay valid.
+    let metric_spec = analyze_code_search_query("217 emitted [active=187, scip_only=30]", &[]);
+    assert!(
+        !metric_spec.candidate_passes_with_ubiquitous(
+            "crates/cortex-core/src/scip_query/classify.rs",
+            "rust-analyzer cargo cortex-core 3.19.0 scip_query/classify/is_only_double_colon_segment().",
+            "is_only_double_colon_segment",
+            &cortex_ubiq,
+        ),
+        "scip_only must not stitch module `scip` with leaf `only`"
+    );
+    assert!(
+        !metric_spec.candidate_passes_with_ubiquitous(
+            "crates/cortex-cli/src/doctor/scip_checks.rs",
+            "rust-analyzer cargo cortex-cli 3.19.0 doctor/scip_checks/LOCAL_ONLY_OPTIONAL_REMEDIATION.",
+            "LOCAL_ONLY_OPTIONAL_REMEDIATION",
+            &cortex_ubiq,
+        ),
+        "scip_only must not stitch module `scip_checks` with leaf `ONLY`"
+    );
+
+    let camel_bridge = analyze_code_search_query("where is foo_bar implemented in service", &[]);
+    assert!(camel_bridge.candidate_passes_with_ubiquitous(
+        "src/service.rs",
+        "rust-analyzer cargo app 1.0 service/FooBar#",
+        "FooBar",
+        &HashSet::new(),
+    ));
+    let mod_seg = analyze_code_search_query("inspect cortex_cli_policy in config", &[]);
+    assert!(mod_seg.candidate_passes_with_ubiquitous(
+        "crates/cortex-cli/src/policy.rs",
+        "rust-analyzer cargo cortex-cli 3.19.0 cortex_cli_policy/load().",
+        "load",
+        &cortex_ubiq,
+    ));
+
+    // 2. Compound member calls on arbitrary local receivers pass, while multi-dot files & short
+    //    generic names remain blocked.
+    for (q, path, sym, disp) in [
+        (
+            "check c.verify_policy_lock_nofollow on startup",
+            "crates/cortex-cli/src/policy_lock.rs",
+            "rust-analyzer cargo cortex-cli 3.19.0 policy_lock/verify_policy_lock_nofollow().",
+            "verify_policy_lock_nofollow",
+        ),
+        (
+            "trace app.handle_admin_overview error handling",
+            "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+            "rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/handle_admin_overview().",
+            "handle_admin_overview",
+        ),
+        (
+            "inspect svc.settleInvoice failure path",
+            "src/billing/service.ts",
+            "scip-typescript npm app 1.0 src/billing/service.ts/BillingService#settleInvoice().",
+            "settleInvoice",
+        ),
+    ] {
+        let spec = analyze_code_search_query(q, &[]);
+        assert!(
+            spec.candidate_passes_with_ubiquitous(path, sym, disp, &cortex_ubiq),
+            "compound member call `{q}` must match `{disp}`"
+        );
+    }
+    for (q, path, sym, disp) in [
+        (
+            "inspect foo.open right now",
+            "src/store.rs",
+            "rust-analyzer cargo app 1.0 store/impl#[Store]open().",
+            "open",
+        ),
+        (
+            "inspect foo.Config right now",
+            "src/config.rs",
+            "rust-analyzer cargo app 1.0 config/Config#",
+            "Config",
+        ),
+        (
+            "inspect a.lock.json right now",
+            "src/lock.rs",
+            "rust-analyzer cargo app 1.0 lock/EMBEDDED_TOOLCHAINS_LOCK_JSON.",
+            "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+        ),
+        (
+            "check cortex.sqlite migration flow",
+            "src/db.rs",
+            "rust-analyzer cargo app 1.0 db/SQLite#",
+            "SQLite",
+        ),
+        (
+            "check a.lock.sqlite",
+            "src/db.rs",
+            "rust-analyzer cargo app 1.0 db/SQLite#",
+            "SQLite",
+        ),
+        (
+            "check api.github webhook handler",
+            "src/net.rs",
+            "rust-analyzer cargo app 1.0 net/GitHub#",
+            "GitHub",
+        ),
+        (
+            "inspect foo.BarBaz right now",
+            "src/bar.rs",
+            "rust-analyzer cargo app 1.0 bar/BarBaz#",
+            "BarBaz",
+        ),
+    ] {
+        let spec = analyze_code_search_query(q, &[]);
+        assert!(
+            !spec.candidate_passes_with_ubiquitous(path, sym, disp, &cortex_ubiq),
+            "short/non-compound dotted query `{q}` must not falsely pass `{disp}`"
+        );
+    }
+    // Impl-prefixed snake_case method with 1-char leading segment (`[FsGuard]o_nofollow`) matches.
+    let impl_snake = analyze_code_search_query("check o_nofollow enforcement", &[]);
+    assert!(impl_snake.candidate_passes_with_ubiquitous(
+        "src/fs.rs",
+        "rust-analyzer cargo app 1.0 fs/impl#[FsGuard]o_nofollow().",
+        "[FsGuard]o_nofollow",
+        &HashSet::new(),
+    ));
+
+    // 3. Eight-plus word prose prompts reject accidental 2-of-4 or 1-segment collisions while
+    //    preserving genuine inflection & majority identifier matches.
+    let trap_spec = analyze_code_search_query(
+        "verify cortex policy subcommands strictly excluded in shell bypass",
+        &[],
+    );
+    assert!(
+        !trap_spec.candidate_passes_with_ubiquitous(
+            "crates/cortex-cli/src/policy_lock.rs",
+            "rust-analyzer cargo cortex-cli 3.19.0 policy_lock/verify_policy_lock_nofollow().",
+            "verify_policy_lock_nofollow",
+            &cortex_ubiq,
+        ),
+        "2-of-4 prose overlap on 9-word prompt must reject verify_policy_lock_nofollow"
+    );
+    assert!(
+        !trap_spec.candidate_passes_with_ubiquitous(
+            "crates/cortex-cli/src/verify.rs",
+            "rust-analyzer cargo cortex-cli 3.19.0 verify/get_policy().",
+            "get_policy",
+            &cortex_ubiq,
+        ),
+        "single-segment own identifier collision must not pass 9-word prose coherence"
+    );
+
+    let inflection_spec = analyze_code_search_query(
+        "how does xml envelope rendering handle budget truncation",
+        &[],
+    );
+    assert!(
+        inflection_spec.candidate_passes_with_ubiquitous(
+            "crates/cortex-cli/src/xml_envelope/mod.rs",
+            "rust-analyzer cargo cortex-cli 3.19.0 xml_envelope/render_xml_envelope().",
+            "render_xml_envelope",
+            &cortex_ubiq,
+        ),
+        "inflected majority match (`rendering` -> `render`, `envelope`) must pass"
+    );
+}

@@ -143,23 +143,40 @@ const COMPACT_INTRO_MAX_BYTES: usize = 68;
 
 /// Compact a medium-length colon intro (`"Permit ... hold simultaneously:"`) to a word-boundary
 /// prefix of at most [`COMPACT_INTRO_MAX_BYTES`] ending in `"...:"`, cutting ONLY at whitespace
-/// outside backticks (an unbalanced backtick would disable sentence splitting downstream).
-/// Returns the intro unchanged when it is already short or has no safe cut point.
+/// outside backticks and balanced delimiters (`(...)`, `[...]`, `{...}`) so an unclosed opener
+/// never disables sentence splitting or child-label recovery downstream. Returns the intro
+/// unchanged when it is already short or has no safe cut point.
 fn compact_intro_prefix(intro: &str) -> String {
     let body = intro.trim_end_matches(':').trim_end();
     if body.len() <= COMPACT_INTRO_MAX_BYTES {
         return intro.to_string();
     }
     let mut in_bt = false;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut cut = None;
     for (idx, ch) in body.char_indices() {
         if idx > COMPACT_INTRO_MAX_BYTES {
             break;
         }
-        if ch == '`' {
-            in_bt = !in_bt;
-        } else if ch.is_whitespace() && !in_bt {
-            cut = Some(idx);
+        match ch {
+            '`' => in_bt = !in_bt,
+            '(' if !in_bt => paren_depth += 1,
+            ')' if !in_bt => paren_depth = paren_depth.saturating_sub(1),
+            '[' if !in_bt => bracket_depth += 1,
+            ']' if !in_bt => bracket_depth = bracket_depth.saturating_sub(1),
+            '{' if !in_bt => brace_depth += 1,
+            '}' if !in_bt => brace_depth = brace_depth.saturating_sub(1),
+            _ if ch.is_whitespace()
+                && !in_bt
+                && paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0 =>
+            {
+                cut = Some(idx);
+            }
+            _ => {}
         }
     }
     match cut.map(|idx| body[..idx].trim_end_matches([',', ';', ' '])) {
@@ -828,5 +845,29 @@ mod tests {
             !out.iter().any(|t| t.contains("**") || t.starts_with("- ")),
             "markers must be fully stripped: {out:?}"
         );
+    }
+
+    #[test]
+    fn compact_intro_prefix_preserves_balanced_delimiters() {
+        let intros = [
+            "Human '/dev/tty' Merge Resolution Contract ('--resolve <REL_PATH>' + '--accept-local' or '--accept-upstream' flags for verified offline merges):",
+            "Enforce tiered validation across workspace paths [Tier-1 protected, Tier-2A grant-gated, Tier-3 open] before running mutations:",
+            "Validate strict envelope fields {nonce, active_decisions, revoked_decisions, code_symbols} under every token budget ceiling:",
+            "Permit `invoke_subagent` with nested metadata (group [alpha {beta, gamma}] and extra context) when all conditions hold:",
+        ];
+        for intro in intros {
+            let c = compact_intro_prefix(intro);
+            assert!(c.ends_with("...:"), "long intro should compact cleanly: {c}");
+            assert_eq!(c.matches('`').count() % 2, 0, "unbalanced backticks: {c}");
+            assert_eq!(c.matches('(').count(), c.matches(')').count(), "unbalanced parens: {c}");
+            assert_eq!(c.matches('[').count(), c.matches(']').count(), "unbalanced brackets: {c}");
+            assert_eq!(c.matches('{').count(), c.matches('}').count(), "unbalanced braces: {c}");
+        }
+        // When an opening delimiter starts at byte 0 and spans past the cap, fallback returns the
+        // original balanced intro unchanged rather than emitting an empty or unbalanced prefix.
+        let unclosed_at_zero = format!("({} still open before colon):", "word ".repeat(30));
+        let fallback = compact_intro_prefix(&unclosed_at_zero);
+        assert_eq!(fallback, unclosed_at_zero);
+        assert_eq!(fallback.matches('(').count(), fallback.matches(')').count());
     }
 }

@@ -9,7 +9,9 @@ use super::classify::{
     normalize_path_core, normalized_path_core_matches, path_core_matches_file_path,
     push_alnum_and_camel_segments, trim_code_word_core,
 };
-use super::coherence::{candidate_segments, count_distinct_matched_query_tokens_with_ubiquitous};
+use super::coherence::{
+    candidate_segments, count_distinct_matched_query_tokens_with_ubiquitous, symbol_leaf_segments,
+};
 use super::{
     CodeSearchQuerySpec, LONG_PROSE_ESSAY_MIN_WORDS, MAX_SCIP_QUERY_TOKENS, is_test_scip_symbol,
 };
@@ -63,10 +65,15 @@ impl<'a> NormalizedTargetSymbol<'a> {
         }
 
         if ident.contains('_') {
+            let disp_leaf_lower = super::coherence::strip_impl_type_prefix(&self.disp_lower);
+            let sym_leaf_clean = super::coherence::strip_impl_type_prefix(&self.sym_leaf);
             if self.disp_lower == ident
+                || disp_leaf_lower == ident
                 || self.sym_leaf == ident
+                || sym_leaf_clean == ident
+                || self.sym_clean.split(['/', '#', ':']).any(|seg| seg == ident)
                 || (ident.chars().count() >= 5
-                    && (self.disp_lower.starts_with(ident) || self.sym_leaf.starts_with(ident)))
+                    && (disp_leaf_lower.starts_with(ident) || sym_leaf_clean.starts_with(ident)))
             {
                 return true;
             }
@@ -75,16 +82,10 @@ impl<'a> NormalizedTargetSymbol<'a> {
                 .filter(|part| part.chars().count() >= 2)
                 .collect();
             if parts.len() >= 2 {
-                let empty = HashSet::new();
-                let (symbol_segments, _) = candidate_segments(
-                    self.file_path,
-                    strip_scip_symbol_prefix(self.symbol),
-                    self.display_name,
-                    &empty,
-                );
+                let leaf_segs = symbol_leaf_segments(self.display_name, &self.sym_leaf);
                 return parts
                     .iter()
-                    .all(|&part| symbol_segments.iter().any(|seg| seg.as_str() == part));
+                    .all(|&part| leaf_segs.iter().any(|seg| seg.as_str() == part));
             }
             return false;
         }

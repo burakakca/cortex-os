@@ -22,7 +22,7 @@ use crate::xml_envelope::{
 };
 use cortex_core::{
     PathGlobScopeMode, RecallRequest, Sensitivity, execute_hybrid_recall_with_path_scope,
-    resolve_unambiguous_scip_paths_for_query,
+    resolve_unambiguous_scip_paths_for_pool,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,11 +50,19 @@ pub(crate) fn format_code_symbol_doc_summary(
         (Some(doc), Some(rel)) => {
             let doc_budget =
                 MAX_CODE_SYMBOL_SUMMARY_BYTES.saturating_sub(rel.len().saturating_add(3));
-            let short_doc = cortex_core::truncate_doc_summary_utf8(doc, doc_budget);
-            Some(format!("{short_doc} | {rel}"))
+            let short_doc = crate::xml_envelope::truncate_symbol_summary_clean(doc, doc_budget);
+            if short_doc.is_empty() {
+                Some(rel)
+            } else {
+                Some(format!("{short_doc} | {rel}"))
+            }
         }
         (Some(doc), None) => {
-            Some(cortex_core::truncate_doc_summary_utf8(doc, MAX_CODE_SYMBOL_SUMMARY_BYTES))
+            let short_doc = crate::xml_envelope::truncate_symbol_summary_clean(
+                doc,
+                MAX_CODE_SYMBOL_SUMMARY_BYTES,
+            );
+            (!short_doc.is_empty()).then_some(short_doc)
         }
         (None, Some(rel)) => Some(rel),
         (None, None) => None,
@@ -450,7 +458,7 @@ fn augment_prose_paths_from_scip(
     let Ok(code_conn) = code_pool.acquire() else {
         return started.elapsed().as_micros() as u64;
     };
-    if let Ok(scip_paths) = resolve_unambiguous_scip_paths_for_query(
+    if let Ok(scip_paths) = resolve_unambiguous_scip_paths_for_pool(
         &code_conn,
         &params.namespace,
         params.egress_mode,
@@ -2410,7 +2418,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let resolved = resolve_unambiguous_scip_paths_for_query(
+            let resolved = resolve_unambiguous_scip_paths_for_pool(
                 &code_conn,
                 ws_ns,
                 "cloud_llm",
@@ -2451,5 +2459,31 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_code_symbol_doc_summary_avoids_mid_identifier_cuts_and_empty_prefixes() {
+        let rels = vec![
+            "CALLS cortex-core/db/revoked/search_revoked_decisions_strict().".to_string(),
+        ];
+        // Unbroken >200-byte identifier must never chop mid-identifier or emit leading `" | "`.
+        let unbroken = "x".repeat(240);
+        let formatted = format_code_symbol_doc_summary(Some(unbroken), &rels).expect("relations kept");
+        assert!(
+            !formatted.starts_with(" | ") && formatted.starts_with("relations:"),
+            "unbroken oversized doc must omit empty prefix cleanly: {formatted}"
+        );
+
+        // Prose ending with a long snake_case identifier snaps cleanly to a word boundary before it.
+        let prose_with_ident = format!(
+            "{} very_long_unbreakable_identifier_name_that_exceeds_the_remaining_budget_bytes",
+            "Verifies workspace security invariants ".repeat(4)
+        );
+        let clean = format_code_symbol_doc_summary(Some(prose_with_ident), &[]).expect("clean doc");
+        assert!(
+            !clean.contains("very_long_unbreakable"),
+            "clean boundary truncation must not slice inside trailing identifier: {clean}"
+        );
+        assert!(clean.ends_with("..."), "truncated doc should end with ellipsis: {clean}");
     }
 }

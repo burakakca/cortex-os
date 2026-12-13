@@ -268,7 +268,7 @@ fn run_like_candidates(
 pub use super::code_search_paths::lookup_scip_symbol_exact_or_query;
 use super::code_search_paths::{
     RawSymbolRow, active_path_boost_rank, collect_explicit_path_candidates,
-    compute_workspace_path_stats, normalize_rel_path, query_symbols_for_indexed_active_paths,
+    compute_workspace_path_stats, compute_workspace_path_stats_for_pool, normalize_rel_path, query_symbols_for_indexed_active_paths,
     read_symbol_row,
 };
 use super::code_search_rank::{
@@ -291,6 +291,53 @@ pub fn search_code_symbols_for_paths(
         return Ok(Vec::new());
     }
     let effective_egress = normalize_retrieval_egress(egress_mode);
+    let path_stats = compute_workspace_path_stats(conn, namespace, effective_egress)?;
+    search_code_symbols_for_paths_with_stats(
+        conn,
+        namespace,
+        effective_egress,
+        raw_query,
+        active_paths,
+        limit,
+        &path_stats,
+    )
+}
+
+/// Pool-cached variant of [`search_code_symbols_for_paths`] reusing the pool's `WorkspacePathStats`
+/// cache so repeated recalls and prose-path resolution perform zero duplicate `scip_symbols` path scans.
+pub fn search_code_symbols_for_paths_pooled(
+    conn: &crate::db::PooledConnection,
+    namespace: &str,
+    egress_mode: &str,
+    raw_query: &str,
+    active_paths: &[String],
+    limit: usize,
+) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let effective_egress = normalize_retrieval_egress(egress_mode);
+    let path_stats = compute_workspace_path_stats_for_pool(conn, namespace, effective_egress)?;
+    search_code_symbols_for_paths_with_stats(
+        conn,
+        namespace,
+        effective_egress,
+        raw_query,
+        active_paths,
+        limit,
+        &path_stats,
+    )
+}
+
+fn search_code_symbols_for_paths_with_stats(
+    conn: &Connection,
+    namespace: &str,
+    effective_egress: &str,
+    raw_query: &str,
+    active_paths: &[String],
+    limit: usize,
+    path_stats: &super::code_search_paths::WorkspacePathStats,
+) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
     let norm_active: Vec<String> = active_paths
         .iter()
         .map(|path| normalize_rel_path(path))
@@ -307,7 +354,6 @@ pub fn search_code_symbols_for_paths(
         limit.saturating_mul(2).max(limit)
     };
     let collect_cap = fetch_limit.saturating_mul(3).clamp(16, 32);
-    let path_stats = compute_workspace_path_stats(conn, namespace, effective_egress)?;
     let ubiquitous_path_tokens = &path_stats.ubiquitous_path_tokens;
     let unindexed_slash_tokens = spec.unindexed_slash_only_tokens(&path_stats.indexed_paths_lower);
     let filter_search_tokens = |raw_toks: &[String]| -> Vec<String> {
@@ -435,7 +481,7 @@ pub fn search_code_symbols_for_paths(
         namespace,
         effective_egress,
         &spec,
-        &path_stats,
+        path_stats,
         collect_cap,
         &mut collector,
     )? > 0
@@ -631,7 +677,7 @@ pub fn search_code_symbols_for_paths(
             namespace,
             effective_egress,
             &target_active,
-            &path_stats,
+            path_stats,
             spec.allow_test_symbols,
             &mut collector,
             active_cap,
@@ -2654,5 +2700,326 @@ mod tests {
             .expect("unique suffix"),
             vec!["crates/cortex-cli/src/serve/rpc_admin/mod.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn path_stats_pool_cache_shares_hits_isolates_egress_and_invalidates_reliably() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cx_path_stats_cache_{}_{uniq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("code.sqlite");
+
+        let pool = SqlitePool::open_code(&db_path, 2).expect("open file-backed code pool");
+        let ns_a = "ws:cache-a";
+        let ns_b = "ws:cache-b";
+        {
+            let conn = pool.acquire().expect("seed conn");
+            for (fp, sym, disp, sens) in [
+                (
+                    "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+                    "rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/handle_admin_overview().",
+                    "handle_admin_overview",
+                    Sensitivity::Shareable,
+                ),
+                (
+                    "crates/cortex-cli/src/serve/secret_local.rs",
+                    "rust-analyzer cargo cortex-cli 3.19.0 serve/secret_local/local_vault_key().",
+                    "local_vault_key",
+                    Sensitivity::LocalOnly,
+                ),
+            ] {
+                upsert_scip_symbol_for_namespace(
+                    &conn,
+                    ns_a,
+                    sens,
+                    &ScipSymbol {
+                        file_path: fp.to_string(),
+                        symbol: sym.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: disp.to_string(),
+                        doc_summary: Some("Seeded symbol.".to_string()),
+                    },
+                )
+                .expect("seed a");
+            }
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns_b,
+                Sensitivity::Shareable,
+                &ScipSymbol {
+                    file_path: "crates/other/src/other_only.rs".to_string(),
+                    symbol: "rust-analyzer cargo other 1.0.0 other_only/run_other().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "run_other".to_string(),
+                    doc_summary: Some("Namespace B symbol.".to_string()),
+                },
+            )
+            .expect("seed b");
+        }
+
+        // 1. Repeated pooled reads share the exact same Arc<WorkspacePathStats> allocation and
+        //    isolate egress (`cloud_llm` hides LocalOnly; `strictly_local` sees both) + namespaces.
+        let conn = pool.acquire().expect("read conn");
+        let s1 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn,
+            ns_a,
+            "cloud_llm",
+        )
+        .expect("s1");
+        let s2 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn,
+            ns_a,
+            "cloud_llm",
+        )
+        .expect("s2");
+        assert!(Arc::ptr_eq(&s1, &s2), "repeated pooled reads must hit Arc cache");
+        assert_eq!(s1.indexed_paths_lower, vec!["crates/cortex-cli/src/serve/rpc_admin/mod.rs"]);
+
+        let local_s = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn,
+            ns_a,
+            "strictly_local",
+        )
+        .expect("strictly_local");
+        assert!(!Arc::ptr_eq(&s1, &local_s));
+        assert_eq!(local_s.indexed_paths_lower.len(), 2);
+
+        let ns_b_s = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn,
+            ns_b,
+            "cloud_llm",
+        )
+        .expect("ns_b");
+        assert_eq!(ns_b_s.indexed_paths_lower, vec!["crates/other/src/other_only.rs"]);
+
+        // Resolver + pooled path search agree seamlessly on the cached entry.
+        let resolved = crate::db::code_search_paths::resolve_unambiguous_scip_paths_for_pool(
+            &conn,
+            ns_a,
+            "cloud_llm",
+            "inspect rpc_admin/mod.rs",
+            16,
+        )
+        .expect("resolve");
+        assert_eq!(resolved, vec!["crates/cortex-cli/src/serve/rpc_admin/mod.rs"]);
+        let hits = search_code_symbols_for_paths_pooled(
+            &conn,
+            ns_a,
+            "cloud_llm",
+            "inspect rpc_admin/mod.rs",
+            &resolved,
+            4,
+        )
+        .expect("pooled search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].display_name, "handle_admin_overview");
+
+        // 2. In-flight write on the SAME checkout bypasses stale cache immediately.
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            ns_a,
+            Sensitivity::Shareable,
+            &ScipSymbol {
+                file_path: "crates/cortex-cli/src/serve/inflight.rs".to_string(),
+                symbol: "rust-analyzer cargo cortex-cli 3.19.0 serve/inflight/inflight_fn().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "inflight_fn".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("inflight insert");
+        let after_inflight = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn,
+            ns_a,
+            "cloud_llm",
+        )
+        .expect("after inflight");
+        assert!(!Arc::ptr_eq(&s1, &after_inflight));
+        assert!(
+            after_inflight
+                .indexed_paths_lower
+                .iter()
+                .any(|p| p.ends_with("inflight.rs")),
+            "in-flight write on same checkout must be visible immediately: {:?}",
+            after_inflight.indexed_paths_lower
+        );
+        drop(conn);
+
+        // 3. After checkout drop bumps pool write_epoch, fresh checkout caches the new state.
+        let conn2 = pool.acquire().expect("conn2");
+        let post_drop_1 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn2,
+            ns_a,
+            "cloud_llm",
+        )
+        .expect("post drop 1");
+        let post_drop_2 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn2,
+            ns_a,
+            "cloud_llm",
+        )
+        .expect("post drop 2");
+        assert!(Arc::ptr_eq(&post_drop_1, &post_drop_2));
+        assert_eq!(post_drop_1.indexed_paths_lower.len(), 2);
+
+        // 4. External SQL write from another connection invalidates via PRAGMA data_version.
+        {
+            let ext = rusqlite::Connection::open(&db_path).expect("ext open");
+            ext.execute(
+                "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity)
+                 VALUES (?1, 'crates/cortex-cli/src/serve/external_added.rs', 'app external_added/ext_fn().', 'Function', 'ext_fn', NULL, 'shareable')",
+                rusqlite::params![ns_a],
+            )
+            .expect("ext insert");
+        }
+        let after_ext = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn2,
+            ns_a,
+            "cloud_llm",
+        )
+        .expect("after ext");
+        assert!(!Arc::ptr_eq(&post_drop_1, &after_ext));
+        assert!(
+            after_ext
+                .indexed_paths_lower
+                .iter()
+                .any(|p| p.ends_with("external_added.rs")),
+            "external SQLite write must invalidate cached path stats via data_version"
+        );
+
+        // 5. Bounded LRU capacity (`<= 32`): querying 33 distinct namespaces evicts the oldest.
+        let first_evict = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn2,
+            "ws:lru-00",
+            "cloud_llm",
+        )
+        .expect("lru 0");
+        for idx in 1..=32usize {
+            let _ = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+                &conn2,
+                &format!("ws:lru-{idx:02}"),
+                "cloud_llm",
+            )
+            .expect("lru fill");
+        }
+        let reloaded_first = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn2,
+            "ws:lru-00",
+            "cloud_llm",
+        )
+        .expect("lru 0 reload");
+        assert!(
+            !Arc::ptr_eq(&first_evict, &reloaded_first),
+            "33rd distinct namespace must evict the oldest LRU entry"
+        );
+
+        drop(conn2);
+        drop(pool);
+
+        // 6. Multi-connection per-conn `PRAGMA data_version` isolation: neither a newly spawned
+        //    pooled connection nor a staggered existing pooled connection may hit another
+        //    connection's stale cache after an external `local_only` sensitivity downgrade.
+        let db_path_multi = dir.join("code_multi.sqlite");
+        let multi_pool = SqlitePool::open_code(&db_path_multi, 2).expect("open multi pool");
+        let ns_m = "ws:multi-conn-dv";
+        {
+            let seed_conn = multi_pool.acquire().expect("seed multi");
+            upsert_scip_symbol_for_namespace(
+                &seed_conn,
+                ns_m,
+                Sensitivity::Shareable,
+                &ScipSymbol {
+                    file_path: "crates/app/src/secret_drop.rs".to_string(),
+                    symbol: "app secret_drop/drop_me().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "drop_me".to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("seed secret_drop");
+        }
+        // (a) `conn_a` holds checkout with `secret_drop.rs` cached; external downgrade to
+        //     `local_only` lands; newly spawned `conn_b` starts at `data_version = 1` and MUST
+        //     NOT reuse `conn_a`'s stale entry.
+        let conn_a = multi_pool.acquire().expect("conn_a");
+        let a_v1 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_a,
+            ns_m,
+            "cloud_llm",
+        )
+        .expect("a_v1");
+        assert_eq!(a_v1.indexed_paths_lower, vec!["crates/app/src/secret_drop.rs"]);
+        {
+            let ext = rusqlite::Connection::open(&db_path_multi).expect("ext downgrade");
+            ext.execute(
+                "UPDATE scip_symbols SET sensitivity = 'local_only' WHERE namespace = ?1 AND file_path = 'crates/app/src/secret_drop.rs'",
+                rusqlite::params![ns_m],
+            )
+            .expect("downgrade");
+        }
+        let conn_b = multi_pool.acquire().expect("conn_b");
+        let b_v1 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_b,
+            ns_m,
+            "cloud_llm",
+        )
+        .expect("b_v1");
+        assert!(
+            b_v1.indexed_paths_lower.is_empty(),
+            "newly spawned conn_b must not inherit conn_a's stale shareable path: {:?}",
+            b_v1.indexed_paths_lower
+        );
+
+        // (b) Both existing connections (`conn_a` and `conn_b`) are now live; external write #1
+        //     adds `ext_staged.rs` as shareable -> `conn_a` reads (bumps conn_a dv); external
+        //     write #2 downgrades `ext_staged.rs` to `local_only` -> `conn_b` reads (bumps conn_b
+        //     dv to same integer as conn_a) and MUST NOT hit `conn_a`'s stale cached entry.
+        {
+            let ext = rusqlite::Connection::open(&db_path_multi).expect("ext w1");
+            ext.execute(
+                "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity)
+                 VALUES (?1, 'crates/app/src/ext_staged.rs', 'app ext_staged/f().', 'Function', 'f', NULL, 'shareable')",
+                rusqlite::params![ns_m],
+            )
+            .expect("ext w1 insert");
+        }
+        let a_v2 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_a,
+            ns_m,
+            "cloud_llm",
+        )
+        .expect("a_v2");
+        assert_eq!(a_v2.indexed_paths_lower, vec!["crates/app/src/ext_staged.rs"]);
+        {
+            let ext = rusqlite::Connection::open(&db_path_multi).expect("ext w2");
+            ext.execute(
+                "UPDATE scip_symbols SET sensitivity = 'local_only' WHERE namespace = ?1 AND file_path = 'crates/app/src/ext_staged.rs'",
+                rusqlite::params![ns_m],
+            )
+            .expect("ext w2 downgrade");
+        }
+        let b_v2 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_b,
+            ns_m,
+            "cloud_llm",
+        )
+        .expect("b_v2");
+        assert!(
+            b_v2.indexed_paths_lower.is_empty(),
+            "staggered conn_b must not hit conn_a's stale dv cache after local_only downgrade: {:?}",
+            b_v2.indexed_paths_lower
+        );
+
+        drop(conn_b);
+        drop(conn_a);
+        drop(multi_pool);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

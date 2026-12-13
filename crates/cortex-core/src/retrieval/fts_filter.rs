@@ -20,138 +20,13 @@ pub(super) const RECALL_NEURAL_FTS_SECONDARY_COSINE: f32 = 0.835;
 /// explicit UID citations and code-shaped title matches bypass cleanly.
 pub(super) const RECALL_NEURAL_REVOKED_MIN_COSINE: f32 = 0.84;
 
-/// Minimum normalized corpus IDF (`0.0..=1.0`) for a directly code-shaped token to qualify for
-/// single-token bypasses of the neural secondary cosine floor (`0.835`) and `long_prose_query`
-/// gating when `total_docs >= 6` (language-agnostic per `ADR-0008`). Prevents semi-ubiquitous
-/// repo identifiers (`POLICY_TAMPER_DETECTED`, `_genesis`, `O_NOFOLLOW`, `20–40%` DF) from
-/// admitting unrelated ADRs while keeping genuinely specific identifiers (`<= ~15%` DF) eligible.
-const RARE_CODE_MIN_NORM_IDF: f64 = 0.48;
-
-/// Scale-invariant normalized corpus IDF in `[0.0, 1.0]`: `ln((N + 1) / (df + 0.5)) / ln(N + 1)`.
-#[inline]
-pub(crate) fn normalized_corpus_idf(doc_freq: usize, total_docs: usize) -> f64 {
-    if total_docs == 0 {
-        return 1.0;
-    }
-    let denom = ((total_docs as f64) + 1.0).ln().max(1e-6);
-    let raw = (((total_docs as f64) + 1.0) / ((doc_freq as f64) + 0.5)).ln();
-    (raw / denom).clamp(0.0, 1.0)
-}
-
-/// Returns `true` when `raw` (`>= 4` chars) is a genuine code/technical identifier eligible for
-/// revoked-title semantic bypass (`_`, `::`, path-like `/`, multi-char dotted code/filename,
-/// alnum+digit, adjacent `CamelCase`, or ALL-CAPS hyphenated identifier like `CORTEX-OS`),
-/// excluding lowercase or Title-Case hyphenated prose (`multi-developer`, `Multi-Developer`,
-/// `Read-Only`, `drift-lock`), dotted abbreviations (`e.g.`, `i.e.`, `U.S.`), and prose slash
-/// pairs (`read/write`, `and/or`).
-fn is_revoked_title_bypass_code_word(raw: &str) -> bool {
-    if raw.chars().count() < 4 || raw.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
-        return false;
-    }
-    if let Some(after_dot) = raw.strip_prefix('.')
-        && after_dot.chars().next().is_some_and(char::is_alphabetic)
-        && after_dot
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        && after_dot
-            .split('.')
-            .any(|seg| seg.chars().count() >= 2 && seg.chars().any(char::is_alphanumeric))
-    {
-        return true;
-    }
-    if raw.contains('_') || raw.contains("::") {
-        return true;
-    }
-    if raw.contains('/') {
-        let slash_count = raw.bytes().filter(|&b| b == b'/').count();
-        let has_path_signal =
-            slash_count >= 2 || raw.contains('.') || raw.chars().any(|c| c.is_ascii_digit());
-        if has_path_signal {
-            return true;
-        }
-    }
-    let chars: Vec<char> = raw.chars().collect();
-    if chars.iter().any(|c| c.is_alphabetic())
-        && chars
-            .windows(3)
-            .any(|w| w[1] == '.' && w[0].is_alphanumeric() && w[2].is_alphanumeric())
-    {
-        // Require at least one alphabetic char (blocks pure decimals `0.84`, `2026.12`) AND at
-        // least one `.`-segment of `>= 2` identifier/hyphen chars (blocks `e.g.`, `i.e.`, `U.S.`
-        // while keeping `policy.lock.json`, `serve.rs`, `my-app.c`, `v1.1`).
-        let has_long_dot_seg = raw.split('.').any(|seg| {
-            seg.chars().count() >= 2
-                && seg.chars().any(char::is_alphanumeric)
-                && seg
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-        });
-        if has_long_dot_seg {
-            return true;
-        }
-    }
-    let has_digit = chars.iter().any(|c| c.is_ascii_digit());
-    let has_alpha = chars.iter().any(|c| c.is_ascii_alphabetic());
-    if has_digit && has_alpha {
-        return true;
-    }
-    // Adjacent lowercase->uppercase transition only: `-` must never bridge Title-Case hyphenated
-    // prose like `Multi-Developer` or `Read-Only` into CamelCase.
-    if chars
-        .windows(2)
-        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
-    {
-        return true;
-    }
-    raw.contains('-')
-        && chars.iter().any(|c| c.is_ascii_uppercase())
-        && chars
-            .iter()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '-')
-}
-
-/// Case-insensitive Unicode-normalized boundary match of a code/path token inside a revoked
-/// decision's title, excluding identifier AND path/qualifier continuations (`.`, `/`, `:`) so
-/// `"lock.json"` cannot match inside `"policy.lock.json"` and `"libc"` cannot match `"libc::getuid"`,
-/// while allowing heading colons (`"PolicyControls: ..."`) and trailing sentence periods
-/// (`"Legacy policy.lock.json."`).
-fn title_contains_code_token_on_boundaries(title: &str, code_word_norm: &str) -> bool {
-    if code_word_norm.chars().count() < 3 {
-        return false;
-    }
-    let title_norm = crate::util::normalize_unicode_lower(title);
-    let tbytes = title_norm.as_bytes();
-    let mut search_start = 0usize;
-    let is_left_cont = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':');
-    while let Some(rel) = title_norm[search_start..].find(code_word_norm) {
-        let start = search_start + rel;
-        let end = start + code_word_norm.len();
-        let left_ok = start == 0
-            || !title_norm[..start]
-                .chars()
-                .next_back()
-                .is_some_and(is_left_cont);
-        let mut right_chars = title_norm[end..].chars();
-        let right_ok = match right_chars.next() {
-            None => true,
-            Some(':') => !right_chars
-                .next()
-                .is_some_and(|n| n == ':' || n.is_alphanumeric() || n == '_'),
-            Some('.') => !right_chars
-                .next()
-                .is_some_and(|n| n == '.' || n.is_alphanumeric() || n == '_'),
-            Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/')),
-        };
-        if left_ok && right_ok {
-            return true;
-        }
-        search_start = start + 1;
-        while search_start < tbytes.len() && !title_norm.is_char_boundary(search_start) {
-            search_start += 1;
-        }
-    }
-    false
-}
+pub(crate) use super::fts_tokens::{normalized_corpus_idf, query_explicitly_mentions_uid};
+#[cfg(test)]
+use super::fts_tokens::{lower_token_into, title_contains_code_token_on_boundaries};
+use super::fts_tokens::{
+    for_each_fts_token, is_bare_all_caps_acronym, is_rare_df, is_revoked_title_bypass_code_word,
+    is_ultra_rare_df, title_contains_code_token_on_boundaries_cased,
+};
 
 pub(super) fn filter_revoked_rows_by_semantics(
     raw_query: &str,
@@ -163,11 +38,32 @@ pub(super) fn filter_revoked_rows_by_semantics(
     if !embedder.is_neural_e5() || raw_query.trim().is_empty() || revoked_rows.is_empty() {
         return revoked_rows;
     }
-    let code_words: Vec<String> = raw_query
+    let mut alpha_words = 0usize;
+    let mut all_upper_words = 0usize;
+    for w in raw_query.split_whitespace() {
+        let mut has_alpha = false;
+        let mut all_upper = true;
+        for c in w.chars() {
+            if c.is_alphabetic() {
+                has_alpha = true;
+                if !c.is_uppercase() {
+                    all_upper = false;
+                }
+            }
+        }
+        if has_alpha {
+            alpha_words += 1;
+            if all_upper {
+                all_upper_words += 1;
+            }
+        }
+    }
+    let all_caps_query = (alpha_words >= 2 && all_upper_words == alpha_words)
+        || (alpha_words >= 3 && all_upper_words * 2 >= alpha_words);
+
+    let code_words: Vec<(String, bool)> = raw_query
         .split_whitespace()
         .map(|w| {
-            // Preserve leading `.` for dotfiles (`.env`) while trimming sentence-ending `.` and
-            // surrounding wrappers (`PolicyControls`., `(PolicyControls).`, `[CORTEX-OS]`).
             w.trim_start_matches(|c: char| {
                 matches!(
                     c,
@@ -183,8 +79,18 @@ pub(super) fn filter_revoked_rows_by_semantics(
                 )
             })
         })
-        .filter(|w| is_revoked_title_bypass_code_word(w))
-        .map(crate::util::normalize_unicode_lower)
+        .filter_map(|w| {
+            if !is_revoked_title_bypass_code_word(w) {
+                return None;
+            }
+            if is_bare_all_caps_acronym(w) {
+                if all_caps_query {
+                    return None;
+                }
+                return Some((w.to_string(), true));
+            }
+            Some((crate::util::normalize_unicode_lower(w), false))
+        })
         .collect();
 
     revoked_rows
@@ -194,9 +100,9 @@ pub(super) fn filter_revoked_rows_by_semantics(
                 return true;
             }
             if !code_words.is_empty()
-                && code_words
-                    .iter()
-                    .any(|cw| title_contains_code_token_on_boundaries(&r.title, cw))
+                && code_words.iter().any(|(cw, case_sensitive)| {
+                    title_contains_code_token_on_boundaries_cased(&r.title, cw, *case_sensitive)
+                })
             {
                 return true;
             }
@@ -210,63 +116,6 @@ pub(super) fn filter_revoked_rows_by_semantics(
             sim >= RECALL_NEURAL_REVOKED_MIN_COSINE
         })
         .collect()
-}
-
-/// Lowercase `tok` into `buf` with Unicode-aware semantics (preserving context-dependent Greek
-/// `Final_Sigma` `Σ -> ς` and normalizing Turkish `'İ'` (`U+0130`) cleanly to `'i'` without
-/// stray combining dot `U+0307` while avoiding per-token heap allocations).
-#[inline]
-pub(crate) fn lower_token_into(tok: &str, buf: &mut String) {
-    buf.clear();
-    if !tok.contains('Σ') {
-        for ch in tok.chars() {
-            if ch == '\u{0130}' {
-                buf.push('i');
-                continue;
-            }
-            for lc in ch.to_lowercase() {
-                buf.push(lc);
-            }
-        }
-    } else if !tok.contains('\u{0130}') {
-        buf.push_str(&tok.to_lowercase());
-    } else {
-        buf.push_str(&tok.replace('\u{0130}', "i").to_lowercase());
-    }
-}
-
-/// Returns `true` when `raw_query` explicitly cites `uid` on non-identifier token boundaries
-/// (case-insensitive, preventing `"ADR-10"` from falsely matching `"ADR-1"`).
-pub(crate) fn query_explicitly_mentions_uid(raw_query: &str, uid: &str) -> bool {
-    let uid_low = uid.trim().to_ascii_lowercase();
-    if uid_low.len() < 3 {
-        return false;
-    }
-    let query_low = raw_query.to_ascii_lowercase();
-    let qbytes = query_low.as_bytes();
-    let mut search_start = 0usize;
-    while let Some(rel) = query_low[search_start..].find(&uid_low) {
-        let start = search_start + rel;
-        let end = start + uid_low.len();
-        let left_ok = start == 0
-            || !query_low[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
-        let right_ok = end == qbytes.len()
-            || !query_low[end..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
-        if left_ok && right_ok {
-            return true;
-        }
-        search_start = start + 1;
-        while search_start < qbytes.len() && !query_low.is_char_boundary(search_start) {
-            search_start += 1;
-        }
-    }
-    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,50 +136,36 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     let mut query_tokens: Vec<String> = Vec::new();
     let mut code_query_tokens: HashSet<String> = HashSet::new();
     let mut acronym_query_tokens: HashSet<String> = HashSet::new();
-    for raw_word in raw_query.split_whitespace() {
-        for tok in raw_word.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            let char_len = tok.chars().count();
-            if char_len < 3 {
-                continue;
-            }
-            let upper = tok.to_ascii_uppercase();
-            if matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
-                continue;
-            }
-            // Only mark tokens that are THEMSELVES directly code-shaped (`_`, CamelCase, or
-            // alnum+digit) so hyphenated English (`human-readable`) or generic path segments
-            // (`src/time/format.rs`, `src/utils/helper.rs`) never bypass the neural cosine floor
-            // or long-prose gating (`Step 5` Round-2 B3-1).
-            let tok_is_direct_code = tok.contains('_')
-                || (tok.chars().any(|c| c.is_ascii_digit())
-                    && tok.chars().any(|c| c.is_ascii_alphabetic()))
-                || (tok.chars().any(char::is_lowercase)
-                    && tok.chars().skip(1).any(char::is_uppercase));
-            let tok_is_acronym = (3..=6).contains(&char_len)
-                && tok.chars().any(|c| c.is_ascii_uppercase())
-                && tok
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-            let mut low_buf = String::with_capacity(tok.len());
-            lower_token_into(tok, &mut low_buf);
-            let low = low_buf;
-            if tok_is_direct_code {
-                code_query_tokens.insert(low.clone());
-            }
-            if tok_is_acronym {
-                acronym_query_tokens.insert(low.clone());
-            }
-            if !query_tokens.contains(&low) {
-                query_tokens.push(low);
-            }
+    let mut pure_num_query_tokens: HashSet<String> = HashSet::new();
+    let mut q_buf = String::with_capacity(64);
+    for_each_fts_token(raw_query, true, &mut q_buf, |low, is_code, is_acronym, is_pure_num| {
+        if is_code {
+            code_query_tokens.insert(low.to_string());
         }
-    }
-    if query_tokens.len() < 2 {
+        if is_acronym {
+            acronym_query_tokens.insert(low.to_string());
+        }
+        if is_pure_num {
+            pure_num_query_tokens.insert(low.to_string());
+        }
+        if !query_tokens.iter().any(|existing| existing == low) {
+            query_tokens.push(low.to_string());
+        }
+        true
+    });
+    if query_tokens.is_empty() {
         return fts_hits;
     }
 
     let live_nodes = super::collect_live_namespace_nodes(snap, namespace, effective_egress);
     let total_docs = live_nodes.len();
+    if total_docs < 6 {
+        query_tokens
+            .retain(|tok| !(pure_num_query_tokens.contains(tok.as_str()) && tok.len() < 4));
+    }
+    if query_tokens.len() < 2 {
+        return fts_hits;
+    }
 
     let query_token_set: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
     let mut df: HashMap<&str, usize> = HashMap::with_capacity(query_tokens.len());
@@ -338,19 +173,17 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     let mut matched_in_doc: HashSet<&str> = HashSet::with_capacity(query_tokens.len());
     for node in &live_nodes {
         matched_in_doc.clear();
-        for tok in node
-            .title
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .chain(node.body.split(|c: char| !c.is_alphanumeric() && c != '_'))
-        {
-            if tok.chars().count() < 3 {
-                continue;
-            }
-            lower_token_into(tok, &mut lower_buf);
-            if let Some(&qt) = query_token_set.get(lower_buf.as_str())
-                && matched_in_doc.insert(qt)
-                && matched_in_doc.len() == query_token_set.len()
-            {
+        for text in [node.title.as_str(), node.body.as_str()] {
+            for_each_fts_token(text, false, &mut lower_buf, |tok, _, _, _| {
+                if let Some(&qt) = query_token_set.get(tok)
+                    && matched_in_doc.insert(qt)
+                    && matched_in_doc.len() == query_token_set.len()
+                {
+                    return false;
+                }
+                true
+            });
+            if matched_in_doc.len() == query_token_set.len() {
                 break;
             }
         }
@@ -359,10 +192,6 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         }
     }
 
-    // Tightened corpus-DF ceiling (`<= 40%` for code/long `>= 6`-char tokens, `<= 30%` for short
-    // 4..=5-char prose tokens when `total_docs >= 6`, `< 60%` for 4..5 docs, and ALL-CAPS acronym
-    // guard at len 3) so generic short words (`time`, `tests`, `unit`, `src`, `add`) never defeat
-    // OOD abstention (`P1.2` / `DF-Q11` / `Step 5` Round 2).
     let discriminative: HashSet<&str> = query_tokens
         .iter()
         .filter(|qt| {
@@ -370,6 +199,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             let char_len = qt.chars().count();
             let is_code = code_query_tokens.contains(qt.as_str());
             let is_acronym = acronym_query_tokens.contains(qt.as_str());
+            let is_pure_num = pure_num_query_tokens.contains(qt.as_str());
             let rare_enough = if total_docs >= 6 {
                 if is_code || char_len >= 6 {
                     doc_freq * 5 <= total_docs * 2
@@ -383,7 +213,8 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             };
             let len_ok = char_len >= 4
                 || is_code
-                || (char_len == 3 && is_acronym && (total_docs < 4 || doc_freq * 4 <= total_docs));
+                || (char_len == 3 && is_acronym && (total_docs < 4 || doc_freq * 4 <= total_docs))
+                || (is_pure_num && total_docs >= 6 && doc_freq * 5 <= total_docs);
             rare_enough && len_ok
         })
         .map(String::as_str)
@@ -427,7 +258,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         disc_title_matches: usize,
         dominant_heading_disc_matches: usize,
         disc_matches: usize,
-        hit_max_idf: f64,
+        has_ultra_rare_disc_match: bool,
         weighted_idf_score: f64,
     }
 
@@ -438,29 +269,16 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         title_matched.clear();
         h3_matched.clear();
         body_matched.clear();
-        for tok in hit
-            .node
-            .title
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-        {
-            if tok.chars().count() < 3 {
-                continue;
-            }
-            lower_token_into(tok, &mut tok_buf);
-            if let Some(&qt) = query_token_set.get(tok_buf.as_str())
+        for_each_fts_token(&hit.node.title, false, &mut tok_buf, |tok, _, _, _| {
+            if let Some(&qt) = query_token_set.get(tok)
                 && title_matched.insert(qt)
                 && title_matched.len() == query_token_set.len()
             {
-                break;
+                return false;
             }
-        }
+            true
+        });
 
-        // Single fenced-code-block-aware pass over `hit.node.body`:
-        // 1. Collects `### ` headings inside `## Decision` into `h3_matched` (ignoring fenced
-        //    code blocks, `## Context`, `## Alternatives Considered`, and `## Steelman Coverage`).
-        // 2. Counts per-token occurrences in `body_matched` (for `dominant_heading_disc_matches`).
-        // 3. Detects co-occurrence of >= 2 distinct ultra-rare (`<= 20%` DF, len >= 7) query
-        //    tokens on the same non-table, non-fenced, non-metadata prose line.
         let mut in_decision = false;
         let mut in_steelman = false;
         let mut fence_state: Option<(u8, usize)> = None;
@@ -504,12 +322,8 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 line_ultra_rare.clear();
             }
 
-            for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                if tok.chars().count() < 3 {
-                    continue;
-                }
-                lower_token_into(tok, &mut tok_buf);
-                if let Some(&qt) = query_token_set.get(tok_buf.as_str()) {
+            for_each_fts_token(line, false, &mut tok_buf, |tok, _, _, _| {
+                if let Some(&qt) = query_token_set.get(tok) {
                     *body_matched.entry(qt).or_insert(0) += 1;
                     if is_decision_h3 {
                         h3_matched.insert(qt);
@@ -521,7 +335,8 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                         }
                     }
                 }
-            }
+                true
+            });
         }
 
         let mut disc_matches = 0usize;
@@ -530,8 +345,8 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         let mut dominant_heading_disc_matches = 0usize;
         let mut long_title_disc_matches = 0usize;
         let mut rare_code_matches = 0usize;
-        let mut raw_idf_sum = 0.0f64;
-        let mut hit_max_idf = 0.0f64;
+        let mut has_rare_disc_match = false;
+        let mut has_ultra_rare_disc_match = false;
         let mut weighted_idf_score = 0.0f64;
         for qt_owned in &query_tokens {
             let qt = qt_owned.as_str();
@@ -546,14 +361,24 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 let tok_len = qt.chars().count();
                 let is_code_tok = code_query_tokens.contains(qt);
                 let is_acronym_tok = acronym_query_tokens.contains(qt);
+                let is_pure_num_tok = pure_num_query_tokens.contains(qt);
+                let is_short_pure_num = is_pure_num_tok && tok_len < 4;
                 let is_specific = tok_len >= 5 || is_code_tok || is_acronym_tok;
                 let tok_norm_idf = normalized_corpus_idf(tok_df, total_docs);
                 let is_rare_code = is_code_tok
                     && (total_docs < 4
                         || (total_docs < 6 && tok_df <= 1)
-                        || (total_docs >= 6 && tok_norm_idf >= RARE_CODE_MIN_NORM_IDF));
+                        || (total_docs >= 6 && is_rare_df(tok_df, total_docs)));
                 disc_matches += 1;
-                if in_primary_title {
+                if !is_short_pure_num {
+                    if is_rare_df(tok_df, total_docs) {
+                        has_rare_disc_match = true;
+                    }
+                    if is_ultra_rare_df(tok_df, total_docs) {
+                        has_ultra_rare_disc_match = true;
+                    }
+                }
+                if in_primary_title && !is_short_pure_num {
                     disc_title_matches += 1;
                     if is_specific {
                         specific_title_disc_matches += 1;
@@ -569,18 +394,17 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 if is_rare_code {
                     rare_code_matches += 1;
                 }
-                raw_idf_sum += tok_norm_idf;
-                if tok_norm_idf > hit_max_idf {
-                    hit_max_idf = tok_norm_idf;
-                }
-                let role_mult = if in_primary_title {
+                let base_mult = if in_primary_title {
                     1.50
-                } else if is_rare_code {
-                    1.35
                 } else if is_dominant_heading {
                     1.25
                 } else {
                     1.0
+                };
+                let role_mult = if is_rare_code {
+                    base_mult * 1.35
+                } else {
+                    base_mult
                 };
                 let tf_factor = 1.0 + 0.20 * (body_tf.clamp(1, 16) as f64).ln();
                 weighted_idf_score += tok_norm_idf * role_mult * tf_factor;
@@ -629,7 +453,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         } else if long_prose_query {
             rare_code_matches >= 1
                 || (disc_matches >= 3
-                    && (total_docs < 6 || hit_max_idf >= 0.45 || raw_idf_sum >= 1.35))
+                    && (total_docs < 6 || has_rare_disc_match || disc_matches >= 4))
                 || (specific_title_disc_matches >= 1 && disc_matches >= 2)
                 || dominant_heading_disc_matches >= 1
                 || long_title_disc_matches >= 1
@@ -648,7 +472,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             rare_code_matches >= 1
                 || disc_title_matches >= 1
                 || disc_matches >= 2
-                || (disc_matches >= 1 && hit_max_idf >= RARE_CODE_MIN_NORM_IDF)
+                || (disc_matches >= 1 && has_rare_disc_match)
         } else {
             disc_matches >= 1
         };
@@ -662,17 +486,15 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 disc_title_matches,
                 dominant_heading_disc_matches,
                 disc_matches,
-                hit_max_idf,
+                has_ultra_rare_disc_match,
                 weighted_idf_score,
             });
         }
     }
 
-    // Relative-to-top-hit corpus-IDF tail pruning + IDF-prioritized re-ranking: drops
-    // generic-collision tail ADRs (stopping later-turn session-dedup bleed & keeping them out of
-    // `fts_uid_set` / 2-hop graph seeds) while capping the floor at `1.60` and preserving
-    // `ultra_rare_same_line_pair` / strong multi-token body hits so secondary multi-ADR targets are
-    // never evicted by an unusually high-scoring ADR #1.
+    // Relative-to-top-hit corpus-IDF tail pruning + blended IDF/BM25 re-ranking: drops
+    // generic-collision tail ADRs while capping the floor at `1.60` and preserving explicit UIDs,
+    // title/dominant-heading matches, rare code tokens, and ultra-rare multi-token hits.
     if total_docs >= 6 && scored.len() >= 2 {
         let best_idf_score = scored
             .iter()
@@ -687,14 +509,35 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                     || s.rare_code_matches > 0
                     || s.disc_title_matches > 0
                     || s.dominant_heading_disc_matches > 0
-                    || (s.hit_max_idf >= 0.70 && s.disc_matches >= 2)
+                    || (s.has_ultra_rare_disc_match && s.disc_matches >= 2)
                     || s.weighted_idf_score >= floor
             });
         }
+        let best_idf = scored
+            .iter()
+            .map(|s| s.weighted_idf_score)
+            .fold(0.0f64, f64::max);
+        let best_neg_bm25 = scored
+            .iter()
+            .map(|s| (-s.hit.bm25_score).max(0.0))
+            .fold(0.0f64, f64::max);
+        let blended = |s: &ScoredFtsHit| -> f64 {
+            let idf_rel = if best_idf > 1e-9 {
+                s.weighted_idf_score / best_idf
+            } else {
+                0.0
+            };
+            let bm25_rel = if best_neg_bm25 > 1e-9 {
+                (-s.hit.bm25_score).max(0.0) / best_neg_bm25
+            } else {
+                0.0
+            };
+            0.75 * idf_rel + 0.25 * bm25_rel
+        };
         scored.sort_by(|a, b| {
             b.explicit_uid
                 .cmp(&a.explicit_uid)
-                .then_with(|| b.weighted_idf_score.total_cmp(&a.weighted_idf_score))
+                .then_with(|| blended(b).total_cmp(&blended(a)))
                 .then_with(|| a.hit.bm25_score.total_cmp(&b.hit.bm25_score))
                 .then_with(|| a.hit.node.uid.cmp(&b.hit.node.uid))
         });
@@ -1584,5 +1427,309 @@ mod tests {
             vec!["ADR-0006"],
             "explicit UID hit must still anchor tail-pruning against weak collateral body noise"
         );
+    }
+
+    #[test]
+    fn fts_dotfile_numeric_df_ratio_blend_and_acronym_bypass_invariants() {
+        // 1. Scale-invariant DF ratio helpers hold consistently across small and large corpora.
+        assert!(is_rare_df(1, 6));
+        assert!(!is_rare_df(2, 6));
+        assert!(is_rare_df(5, 20));
+        assert!(!is_rare_df(6, 20));
+        assert!(is_rare_df(250, 1000));
+        assert!(!is_rare_df(251, 1000));
+        assert!(is_ultra_rare_df(1, 6));
+        assert!(is_ultra_rare_df(1, 9));
+        assert!(!is_ultra_rare_df(2, 9));
+        assert!(is_ultra_rare_df(100, 1000));
+        assert!(!is_ultra_rare_df(101, 1000));
+
+        // 2. Shared FTS tokenizer preserves dotfiles (`.env`, `.ssh`, `.gemini`) and 2..=4-digit
+        //    numeric codes (`78`, `404`), while keeping plain digits non-code.
+        let mut q_toks: Vec<(String, bool, bool)> = Vec::new();
+        let mut lbuf = String::new();
+        for_each_fts_token(
+            "Block .env ~/.ssh ~/.gemini **/.env.* exit 78 status 404",
+            true,
+            &mut lbuf,
+            |t, c, _a, n| {
+                q_toks.push((t.to_string(), c, n));
+                true
+            },
+        );
+        for dot in [".env", ".ssh", ".gemini"] {
+            assert!(
+                q_toks.iter().any(|(t, c, n)| t == dot && *c && !*n),
+                "dotfile `{dot}` must tokenize as code: {q_toks:?}"
+            );
+        }
+        for num in ["78", "404"] {
+            assert!(
+                q_toks.iter().any(|(t, c, n)| t == num && !*c && *n),
+                "numeric `{num}` must tokenize as non-code numeric: {q_toks:?}"
+            );
+        }
+
+        // 3. `is_revoked_title_bypass_code_word` accepts acronyms + acronym-CamelCase, rejects prose.
+        for accepted in [
+            "JWT", "TLS", "SQL", "KMS", "ZPD", "RCU", "SCIP",
+            "HTTPServer", "SQLite", "SCIPRunner", "OAuth", "TLSConfig", "JWTToken",
+            ".env", "run_migration",
+        ] {
+            assert!(
+                is_revoked_title_bypass_code_word(accepted),
+                "expected `{accepted}` accepted by revoked code-word gate"
+            );
+        }
+        for rejected in ["ADRs", "Multi-Developer", "e.g.", "read/write", "policy", "Exit", "78"] {
+            assert!(
+                !is_revoked_title_bypass_code_word(rejected),
+                "expected `{rejected}` rejected by revoked code-word gate"
+            );
+        }
+
+        // 4. Shouting all-caps queries suppress bare-acronym revoked bypass while normal queries pass.
+        let embedder = StubNeuralEmbedder;
+        let qv = embedder.embed_query("query");
+        let mut jwt_revoked = mk_revoked(
+            "DEC-JWT-01",
+            "Legacy JWT Cookie Signing",
+            "Replaced by rotating Ed25519 tokens.",
+        );
+        assert_eq!(
+            filter_revoked_rows_by_semantics(
+                "Can we issue JWT tokens for sessions?",
+                &embedder,
+                &qv,
+                vec![jwt_revoked.clone()],
+                None,
+            )
+            .len(),
+            1,
+            "normal mixed-case prompt with JWT must pass revoked title bypass"
+        );
+        assert!(
+            filter_revoked_rows_by_semantics(
+                "WHY DOES JWT FAIL HERE NOW",
+                &embedder,
+                &qv,
+                vec![jwt_revoked.clone()],
+                None,
+            )
+            .is_empty(),
+            "all-caps shouting query must suppress pure-ALL-CAPS acronym bypass"
+        );
+        // Acronym-CamelCase (`JWTToken`) still passes even when query has uppercase emphasis.
+        jwt_revoked.title = "Legacy JWTToken Validator".to_string();
+        assert_eq!(
+            filter_revoked_rows_by_semantics(
+                "Check JWTToken behavior",
+                &embedder,
+                &qv,
+                vec![jwt_revoked],
+                None,
+            )
+            .len(),
+            1
+        );
+
+        // 5. Numeric-only match (`78`) never solo-admits an FTS hit or bypasses neural 0.835 floor,
+        //    while IDF+BM25 blend ranks stronger BM25 above tied IDF and title+rare-code stacks.
+        let ns = "ns-blend";
+        let rcu = crate::rcu::RcuIndex::new("neural-e5");
+        let low_cos = unit_vec_with_cos(0.70);
+        let high_cos = unit_vec_with_cos(0.92);
+        let query_vec = unit_vec_with_cos(1.0);
+        let seed = [
+            (
+                "ADR-EXIT",
+                "Exit Status 78 Contract",
+                "Return code 78 when workspace tamper checks trigger.",
+                &low_cos,
+            ),
+            (
+                "ADR-BM25-A",
+                "Cache Invalidation Policy",
+                "General overview mentioning quarantine once in passing.",
+                &high_cos,
+            ),
+            (
+                "ADR-BM25-B",
+                "Quarantine Recovery Guide",
+                "Quarantine isolation and quarantine replay rules for shard recovery.",
+                &high_cos,
+            ),
+            (
+                "ADR-TITLE-CODE",
+                "Enforce run_seatbelt_guard checks",
+                "Require run_seatbelt_guard before invoking child indexers.",
+                &high_cos,
+            ),
+            (
+                "ADR-BODY-CODE",
+                "General Indexer Notes",
+                "Mentions run_seatbelt_guard inside appendix details.",
+                &high_cos,
+            ),
+        ];
+        let mut indexed = Vec::new();
+        for (i, (uid, title, body, vec_ref)) in seed.iter().enumerate() {
+            let n = mk_indexed_node((i + 1) as i64, uid, ns, title, body);
+            rcu.upsert_node(None, n.clone(), (*vec_ref).clone(), "2026-01-01T00:00:00Z")
+                .expect("upsert");
+            indexed.push(n);
+        }
+        for i in 0..10usize {
+            let n = mk_indexed_node(
+                (i + 20) as i64,
+                &format!("ADR-PAD-{i:02}"),
+                ns,
+                &format!("Workspace Standard {i}"),
+                "Routine governance compliance across active repositories.",
+            );
+            rcu.upsert_node(None, n, low_cos.clone(), "2026-01-01T00:00:00Z")
+                .expect("upsert pad");
+        }
+        rcu.compact(None).expect("compact");
+        let snap = rcu.load_snapshot();
+
+        // Numeric-only (`78`) must not solo-admit or bypass neural cosine floor.
+        let num_only = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "random question about 78",
+            true,
+            &query_vec,
+            &HashSet::new(),
+            vec![FtsSearchHit {
+                node: indexed[0].clone(),
+                bm25_score: -3.0,
+            }],
+        );
+        assert!(num_only.is_empty(), "pure numeric token must not solo-admit OOD hit");
+
+        // Blended IDF+BM25 ranks stronger BM25 (`ADR-BM25-B`) ahead of weaker (`ADR-BM25-A`).
+        let blended = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "quarantine recovery",
+            true,
+            &query_vec,
+            &HashSet::new(),
+            vec![
+                FtsSearchHit {
+                    node: indexed[1].clone(),
+                    bm25_score: -1.0,
+                },
+                FtsSearchHit {
+                    node: indexed[2].clone(),
+                    bm25_score: -6.0,
+                },
+            ],
+        );
+        assert_eq!(blended.first().map(|h| h.node.uid.as_str()), Some("ADR-BM25-B"));
+
+        // Primary title + rare code stacks above body-only rare code even at equal BM25.
+        let stacked = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "check run_seatbelt_guard",
+            true,
+            &query_vec,
+            &HashSet::new(),
+            vec![
+                FtsSearchHit {
+                    node: indexed[4].clone(),
+                    bm25_score: -2.0,
+                },
+                FtsSearchHit {
+                    node: indexed[3].clone(),
+                    bm25_score: -2.0,
+                },
+            ],
+        );
+        assert_eq!(stacked.first().map(|h| h.node.uid.as_str()), Some("ADR-TITLE-CODE"));
+
+        // 6. Chained method/index calls (`pool.acquire().expect()`, `items[0].clone()`) are NOT
+        //    misclassified as dotfiles; plain tokens survive query tokenization.
+        let mut chain_toks: Vec<(String, bool)> = Vec::new();
+        for_each_fts_token(
+            "pool.acquire().expect() items[0].clone() read .env",
+            true,
+            &mut lbuf,
+            |t, c, _a, _n| {
+                chain_toks.push((t.to_string(), c));
+                true
+            },
+        );
+        assert!(chain_toks.iter().any(|(t, c)| t == "expect" && !*c), "chain_toks={chain_toks:?}");
+        assert!(chain_toks.iter().any(|(t, c)| t == "clone" && !*c), "chain_toks={chain_toks:?}");
+        assert!(chain_toks.iter().any(|(t, c)| t == ".env" && *c), "chain_toks={chain_toks:?}");
+
+        // 7. Emphasized RFC-2119 uppercase words (`MUST`, `NEVER`) and 2-word all-caps prompts
+        //    (`STOP NOW`) must NOT bypass the 0.84 semantic floor against lowercase/Title-Case
+        //    revoked titles.
+        let rfc_revoked = vec![
+            mk_revoked("DEC-RFC-1", "Never allow shared sessions", "Old session note."),
+            mk_revoked("DEC-RFC-2", "All handlers must validate headers", "Old header note."),
+        ];
+        assert!(
+            filter_revoked_rows_by_semantics(
+                "Handlers MUST reject tokens and NEVER skip checks",
+                &embedder,
+                &qv,
+                rfc_revoked.clone(),
+                None,
+            )
+            .is_empty(),
+            "uppercase prose emphasis must not case-insensitively bypass semantic floor"
+        );
+        let stop_revoked = vec![mk_revoked("DEC-STOP", "STOP command deprecation", "Old note.")];
+        assert!(
+            filter_revoked_rows_by_semantics("STOP NOW", &embedder, &qv, stop_revoked, None)
+                .is_empty(),
+            "2-word all-caps prompt must suppress bare-acronym bypass"
+        );
+
+        // 8. Small corpus (`total_docs < 6`): `"exit 78"` preserves body-only recall.
+        let rcu_small = crate::rcu::RcuIndex::new("det");
+        let n_exit = mk_indexed_node(
+            1,
+            "ADR-SMALL-EXIT",
+            "ns-small",
+            "Tamper Guard Contract",
+            "Returns exit status 78 whenever policy tamper checks fire.",
+        );
+        rcu_small
+            .upsert_node(None, n_exit.clone(), vec![0.0; 384], "2026-01-01T00:00:00Z")
+            .expect("upsert");
+        for i in 2..=3i64 {
+            rcu_small
+                .upsert_node(
+                    None,
+                    mk_indexed_node(i, &format!("ADR-S-{i}"), "ns-small", "Other Rule", "Unrelated body."),
+                    vec![0.0; 384],
+                    "2026-01-01T00:00:00Z",
+                )
+                .expect("upsert");
+        }
+        rcu_small.compact(None).expect("compact");
+        let small_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &rcu_small.load_snapshot(),
+            "ns-small",
+            "cloud_llm",
+            "exit 78",
+            false,
+            &[0.0; 384],
+            &HashSet::new(),
+            vec![FtsSearchHit {
+                node: n_exit,
+                bm25_score: -2.0,
+            }],
+        );
+        assert_eq!(small_kept.len(), 1, "2-digit numeric must not regress body-only recall when N < 6");
     }
 }

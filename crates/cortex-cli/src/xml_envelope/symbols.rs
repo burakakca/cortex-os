@@ -51,7 +51,10 @@ pub(super) fn split_whole_relations(rel_body: &str) -> Vec<&str> {
 /// (which keeps a mid-word cut when no whitespace sits in the budget's second half), this snaps
 /// back past ANY partial trailing token, and returns empty when no clean prefix exists so the
 /// caller can drop the summary instead of emitting `overview_for_namespac...`.
-pub(super) fn truncate_symbol_summary_clean(raw: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_symbol_summary_clean(raw: &str, max_bytes: usize) -> String {
+    if !raw.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
     if raw.len() <= max_bytes {
         return raw.to_string();
     }
@@ -74,7 +77,7 @@ pub(super) fn truncate_symbol_summary_clean(raw: &str, max_bytes: usize) -> Stri
         }
     };
     let trimmed = raw[..ws_idx].trim_end();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
         return String::new();
     }
     format!("{trimmed}...")
@@ -103,7 +106,10 @@ fn flat_fit_escaped_summary(raw: &str, max_esc_bytes: usize) -> String {
 /// from the tail within `max_esc_bytes`; returns empty (header-only entry) when not even the first
 /// whole relation fits — never a flat `relations: CALLS...` / `relations:...` cut.
 fn fit_relations_only_escaped(rel_body: &str, max_esc_bytes: usize) -> String {
-    let mut rels = split_whole_relations(rel_body);
+    let mut rels: Vec<&str> = split_whole_relations(rel_body)
+        .into_iter()
+        .filter(|r| r.chars().any(char::is_alphanumeric))
+        .collect();
     while !rels.is_empty() {
         let rel_str = rels.join(", ");
         if RELATIONS_PREFIX.len() + escaped_xml_len(&rel_str) <= max_esc_bytes {
@@ -117,15 +123,19 @@ fn fit_relations_only_escaped(rel_body: &str, max_esc_bytes: usize) -> String {
 /// Fit an escaped `<symbol>` doc summary within `max_esc_bytes`:
 /// collapse raw rustdoc newlines, never slice the relations tail mid-identifier (relations drop
 /// whole from the tail, in both the `"{doc} | relations: ..."` and the doc-less
-/// `"relations: ..."` shapes), and never return a summary without word characters.
+/// `"relations: ..."` shapes), and never return a summary without word characters (checked
+/// before XML escaping so `&quot;` / `&lt;` entities cannot spoof alphanumeric content).
 pub(super) fn fit_escaped_code_doc_summary(raw_doc: &str, max_esc_bytes: usize) -> String {
     if max_esc_bytes == 0 || raw_doc.is_empty() {
         return String::new();
     }
     // Collapse raw `\n` / `\n\n` rustdoc breaks so tag-stripped hosts never see blank-line gaps.
     let normalized = raw_doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !normalized.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
     let max_esc_bytes = max_esc_bytes.min(MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES);
-    let out = if let Some(rel_body) = normalized
+    if let Some(rel_body) = normalized
         .strip_prefix(RELATIONS_PREFIX)
         .or_else(|| normalized.strip_prefix(RELATIONS_SEP.trim_start()))
     {
@@ -133,11 +143,14 @@ pub(super) fn fit_escaped_code_doc_summary(raw_doc: &str, max_esc_bytes: usize) 
         // whose leading space was collapsed by whitespace normalization).
         fit_relations_only_escaped(rel_body, max_esc_bytes)
     } else if let Some((doc_part, rel_body)) = normalized.split_once(RELATIONS_SEP) {
-        if doc_part.trim().is_empty() {
+        if doc_part.trim().is_empty() || !doc_part.chars().any(char::is_alphanumeric) {
             return fit_relations_only_escaped(rel_body, max_esc_bytes);
         }
         // Pack relations whole from the tail, giving the doc as much room as possible.
-        let mut rels = split_whole_relations(rel_body);
+        let mut rels: Vec<&str> = split_whole_relations(rel_body)
+            .into_iter()
+            .filter(|r| r.chars().any(char::is_alphanumeric))
+            .collect();
         let mut fitted = None;
         loop {
             let rel_str = rels.join(", ");
@@ -171,12 +184,6 @@ pub(super) fn fit_escaped_code_doc_summary(raw_doc: &str, max_esc_bytes: usize) 
         fitted.unwrap_or_else(|| flat_fit_escaped_summary(doc_part, max_esc_bytes))
     } else {
         flat_fit_escaped_summary(&normalized, max_esc_bytes)
-    };
-    // Never leave a word-less fragment (e.g. a lone `` `... ``) behind truncation.
-    if out.chars().any(|c| c.is_alphanumeric()) {
-        out
-    } else {
-        String::new()
     }
 }
 
@@ -361,8 +368,12 @@ pub(super) fn render_code_symbols_section(
             .doc_summary
             .as_deref()
             .map(|raw| {
+                if entry_token_ceiling <= empty_tok {
+                    return String::new();
+                }
+                let allowed_toks = entry_token_ceiling.saturating_sub(empty_tok);
                 let mut cap = max_esc_summary;
-                for _ in 0..4 {
+                for _ in 0..6 {
                     if cap == 0 {
                         break;
                     }
@@ -376,8 +387,9 @@ pub(super) fn render_code_symbols_section(
                     if est <= entry_token_ceiling {
                         return cand;
                     }
-                    let over = est.saturating_sub(entry_token_ceiling);
-                    cap = cand.len().saturating_sub(over.saturating_mul(4).max(8));
+                    let cand_toks = est.saturating_sub(empty_tok).max(1);
+                    let prop_cap = cand.len().saturating_mul(allowed_toks) / cand_toks;
+                    cap = prop_cap.min(cand.len().saturating_sub(1));
                 }
                 String::new()
             })

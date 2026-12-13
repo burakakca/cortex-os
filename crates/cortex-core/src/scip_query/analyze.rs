@@ -32,6 +32,7 @@ pub(crate) fn analyze_code_search_query(
     let mut explicit_code_idents = Vec::new();
     let mut camel_code_idents = Vec::new();
     let mut path_cores = Vec::new();
+    let mut camel_dotted_members = HashSet::new();
     let mut slash_path_token_groups = Vec::new();
     let mut has_multidot_path = false;
     let mut non_slash_path_tokens = HashSet::new();
@@ -73,6 +74,17 @@ pub(crate) fn analyze_code_search_query(
             } else if is_path_like {
                 push_unique_str(&mut path_cores, core_lower.clone());
                 has_multidot_path |= is_multi_dot_path;
+                if !is_slash_path
+                    && let Some((_, last_raw)) = core.rsplit_once('.')
+                    && last_raw.chars().count() >= 6
+                    && last_raw
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_lowercase())
+                    && last_raw.chars().any(|c| c.is_ascii_uppercase())
+                {
+                    camel_dotted_members.insert(core_lower.clone());
+                }
             } else if is_hyphen_only {
                 let parts: Vec<String> = core_lower
                     .split('-')
@@ -197,6 +209,7 @@ pub(crate) fn analyze_code_search_query(
         explicit_code_idents,
         camel_code_idents,
         path_cores,
+        camel_dotted_members,
         slash_path_token_groups,
         has_multidot_path,
         non_slash_path_tokens,

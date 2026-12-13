@@ -414,8 +414,8 @@ pub use scip_ingest::{
     ScipProtoRelationship, decode_scip_index_protobuf, parse_scip_json_index,
     query_one_hop_neighbors_for_files,
 };
-pub use db::code_search::search_code_symbols_for_paths;
-pub use db::code_search_paths::resolve_unambiguous_scip_paths_for_query;
+pub use db::code_search::{search_code_symbols_for_paths, search_code_symbols_for_paths_pooled};
+pub use db::code_search_paths::{resolve_unambiguous_scip_paths_for_pool, resolve_unambiguous_scip_paths_for_query};
 pub type CodeSymbolHit = CodeContextSymbolHit;
 pub use scip_prune::{
     effective_repo_scip_ceiling, format_compact_scip_relations, format_socratic_code_anchor,

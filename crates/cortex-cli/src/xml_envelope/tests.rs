@@ -2610,3 +2610,49 @@ fn fix1_symbol_header_collapses_untrusted_whitespace_to_one_line() {
     );
     assert!(!stripped.lines().any(|l| l.trim_start().starts_with("[ADR-0099]")));
 }
+
+#[test]
+fn symbol_doc_sanitization_blocks_entity_spoofing_and_shrinks_smoothly() {
+    let nonce = generate_csprng_nonce_128().expect("nonce");
+
+    // 1. Punctuation-only doc summaries (`""`, `<>`, `&`) must NOT survive via XML entity letters.
+    for punct in ["\"\"", "<>", "&", "&&\"\"<>"] {
+        let data = RecallEnvelopeData {
+            code_symbols: vec![CodeSymbolItem {
+                file_path: "src/a.rs".to_string(),
+                symbol: "app a/run().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "run".to_string(),
+                doc_summary: Some(punct.to_string()),
+            }],
+            ..RecallEnvelopeData::default()
+        };
+        let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200).expect("render");
+        assert!(
+            !rep.xml.contains("&quot;") && !rep.xml.contains("&lt;") && !rep.xml.contains("&amp;"),
+            "punctuation-only doc `{punct}` must be dropped before XML escaping: {}",
+            rep.xml
+        );
+    }
+
+    // 2. Syntax-dense doc summary slightly exceeding the per-symbol token ceiling shrinks smoothly
+    //    rather than dropping to empty.
+    let dense_doc = "Handles a/b::c(x,y)->z, d/e::f(u,v)->w, g/h::i(p,q)->r, j/k::l(m,n)->o, s/t::u(a,b)->c and extra details.";
+    let data = RecallEnvelopeData {
+        code_symbols: vec![CodeSymbolItem {
+            file_path: "src/dense.rs".to_string(),
+            symbol: "app dense/parse_expr().".to_string(),
+            kind: "Function".to_string(),
+            display_name: "parse_expr".to_string(),
+            doc_summary: Some(dense_doc.to_string()),
+        }],
+        ..RecallEnvelopeData::default()
+    };
+    let rep = render_cortex_context_xml_with_report(&nonce, &data, 200).expect("render dense");
+    assert!(
+        rep.xml.contains("Handles"),
+        "syntax-dense doc summary should shrink smoothly instead of dropping to empty: {}",
+        rep.xml
+    );
+    assert!(cortex_core::estimate_bpe_tokens(&rep.xml) <= 200);
+}

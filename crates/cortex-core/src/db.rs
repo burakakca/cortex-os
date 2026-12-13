@@ -161,6 +161,7 @@ pub struct SqlitePool {
     state: Arc<(Mutex<PoolInner>, Condvar)>,
     write_epoch: Arc<AtomicU64>,
     track_write_epoch: bool,
+    path_stats_cache: Arc<code_search_store::PathStatsLruCache>,
     /// Keeps shared-memory databases alive for the lifetime of the pool even if idle connections drain.
     _anchor: Option<Arc<Mutex<Connection>>>,
 }
@@ -198,6 +199,7 @@ pub struct PooledConnection {
     checkout_schema_version: i64,
     track_write_epoch: bool,
     write_epoch: Arc<AtomicU64>,
+    path_stats_cache: Arc<code_search_store::PathStatsLruCache>,
     conn: Option<Connection>,
     state: Arc<(Mutex<PoolInner>, Condvar)>,
 }
@@ -218,6 +220,26 @@ impl PooledConnection {
     #[inline]
     pub fn pool_write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn checkout_total_changes(&self) -> i64 {
+        self.checkout_total_changes
+    }
+
+    #[inline]
+    pub(crate) fn checkout_schema_version(&self) -> i64 {
+        self.checkout_schema_version
+    }
+
+    #[inline]
+    pub(crate) fn tracks_write_epoch(&self) -> bool {
+        self.track_write_epoch
+    }
+
+    #[inline]
+    pub(crate) fn path_stats_cache(&self) -> &code_search_store::PathStatsLruCache {
+        &self.path_stats_cache
     }
 }
 
@@ -405,6 +427,7 @@ impl SqlitePool {
             )),
             write_epoch: Arc::new(AtomicU64::new(1)),
             track_write_epoch: false,
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: None,
         })
     }
@@ -429,6 +452,7 @@ impl SqlitePool {
             )),
             write_epoch: Arc::new(AtomicU64::new(1)),
             track_write_epoch: false,
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: None,
         })
     }
@@ -454,6 +478,7 @@ impl SqlitePool {
             )),
             write_epoch: Arc::new(AtomicU64::new(1)),
             track_write_epoch: false,
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: Some(Arc::new(Mutex::new(anchor_conn))),
         })
     }
@@ -484,6 +509,7 @@ impl SqlitePool {
             )),
             write_epoch: Arc::new(AtomicU64::new(1)),
             track_write_epoch: true,
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: None,
         })
     }
@@ -509,6 +535,7 @@ impl SqlitePool {
             )),
             write_epoch: Arc::new(AtomicU64::new(1)),
             track_write_epoch: true,
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: Some(Arc::new(Mutex::new(anchor_conn))),
         })
     }
@@ -540,6 +567,7 @@ impl SqlitePool {
                     checkout_schema_version: sv,
                     track_write_epoch: self.track_write_epoch,
                     write_epoch: Arc::clone(&self.write_epoch),
+                    path_stats_cache: Arc::clone(&self.path_stats_cache),
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
                 });
@@ -563,6 +591,7 @@ impl SqlitePool {
                     checkout_schema_version: sv,
                     track_write_epoch: self.track_write_epoch,
                     write_epoch: Arc::clone(&self.write_epoch),
+                    path_stats_cache: Arc::clone(&self.path_stats_cache),
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
                 });
@@ -621,6 +650,7 @@ mod tests {
             )),
             write_epoch: Arc::new(AtomicU64::new(1)),
             track_write_epoch: false,
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::default()),
             _anchor: None,
         };
 

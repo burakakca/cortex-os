@@ -252,8 +252,9 @@ fn candidate_sort_key(
 const MAX_NON_EXPLICIT_PER_FILE: usize = 2;
 
 /// Extract the owning type descriptor prefix before a non-trailing `#` outside backticks
-/// (e.g. `db/impl#[SqlitePool]` or `src/\`client.ts\`/LedgerClient`), returning `None` for
-/// standalone functions and type declarations (`Type#`).
+/// (e.g. `db/impl#[SqlitePool]`, `db/impl#[MyStruct][Display]`, or
+/// `src/\`client.ts\`/LedgerClient`), returning `None` for standalone functions and type
+/// declarations (`Type#`).
 fn scip_member_owner_prefix(stripped_sym: &str) -> Option<&str> {
     let mut in_ticks = false;
     let bytes = stripped_sym.as_bytes();
@@ -261,18 +262,76 @@ fn scip_member_owner_prefix(stripped_sym: &str) -> Option<&str> {
         if b == b'`' {
             in_ticks = !in_ticks;
         } else if !in_ticks && b == b'#' && idx + 1 < bytes.len() {
-            // For Rust `impl#[Type]method().`, include `[Type]` in the owner so two `impl` blocks
-            // on different structs in the same file (`FileStore` vs `MemoryStore`) stay distinct.
-            let after_hash = &stripped_sym[idx + 1..];
-            if after_hash.starts_with('[')
-                && let Some(close_rel) = after_hash.find(']')
-            {
-                return Some(&stripped_sym[..idx + 1 + close_rel + 1]);
+            // For Rust `impl#[Type]method().` and trait impls `impl#[Type][Trait]method().`,
+            // include every consecutive balanced `[...]` group so distinct structs and distinct
+            // trait impls in the same file (`Display` vs `Debug`) keep distinct owners.
+            let mut cursor = idx + 1;
+            while cursor < bytes.len() && bytes[cursor] == b'[' {
+                let mut depth = 0usize;
+                let mut closed_end = None;
+                for (j, &c) in bytes[cursor..].iter().enumerate() {
+                    if c == b'[' {
+                        depth += 1;
+                    } else if c == b']' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            closed_end = Some(cursor + j + 1);
+                            break;
+                        }
+                    }
+                }
+                match closed_end {
+                    Some(end) => cursor = end,
+                    None => break,
+                }
+            }
+            if cursor > idx + 1 {
+                return Some(&stripped_sym[..cursor]);
             }
             return Some(&stripped_sym[..idx]);
         }
     }
     None
+}
+
+/// Returns `true` when two workspace-relative file paths belong to the same directory, a
+/// parent-module / submodule pair (`db.rs` + `db/revoked.rs`), or the same crate/package root
+/// (`>= 2` shared leading directory components).
+fn files_share_package_or_dir_prefix(fp_a: &str, fp_b: &str) -> bool {
+    fn dir_of(p: &str) -> &str {
+        p.rsplit_once('/').map_or("", |(d, _)| d)
+    }
+    fn stem_of(p: &str) -> &str {
+        match p.rsplit_once('.') {
+            Some((prefix, ext)) if !ext.contains('/') => prefix,
+            _ => p,
+        }
+    }
+    let dir_a = dir_of(fp_a);
+    let dir_b = dir_of(fp_b);
+    if dir_a == dir_b {
+        return true;
+    }
+    let stem_a = stem_of(fp_a);
+    let stem_b = stem_of(fp_b);
+    if dir_b == stem_a
+        || dir_b
+            .strip_prefix(stem_a)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || dir_a == stem_b
+        || dir_a
+            .strip_prefix(stem_b)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return true;
+    }
+    let shared_dirs = dir_a
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .zip(dir_b.split('/').filter(|s| !s.is_empty()))
+        .take_while(|(a, b)| a == b)
+        .count();
+    shared_dirs >= 2
 }
 
 /// Strip any derived `[Type]` impl prefix (`scip_ingest::derive_display_name`) for dedup keying.
@@ -408,14 +467,16 @@ fn should_collapse_same_name_pair(
             && a.kind.trim().eq_ignore_ascii_case(b.kind.trim());
     }
 
-    // Rule D2 (cross-file): collapse ONLY genuine standalone-vs-wrapper pairs with a specific
-    // compound identifier (`>= 12` chars with `_` or CamelCase), preserving short generic free
-    // functions (`open`, `parse`) and distinct cross-file implementations of the same method name.
+    // Rule D2 (cross-file): collapse ONLY genuine standalone-vs-wrapper pairs within the same
+    // package/module hierarchy carrying a specific compound identifier (`>= 12` chars with `_` or
+    // CamelCase), preserving short generic free functions (`open`, `parse`) and distinct
+    // cross-crate/cross-service implementations of the same method name.
     disp_a == disp_b
         && (tier_a == 0) != (tier_b == 0)
         && is_callable_kind(&a.kind)
         && is_callable_kind(&b.kind)
         && is_specific_compound_ident(disp_a)
+        && files_share_package_or_dir_prefix(&fp_a, &fp_b)
 }
 
 fn dedup_winner_key(
@@ -960,5 +1021,86 @@ mod tests {
         let ns_out = rank_and_interleave_candidates(ns_items, &[], &ns_spec, 4);
         assert_eq!(ns_out.len(), 1);
         assert_eq!(ns_out[0].kind, "Function", "real Function must beat qualified Namespace container");
+    }
+
+    #[test]
+    fn trait_impl_owners_and_cross_package_dedup_stay_distinct() {
+        let mk_sym = |fp: &str, sym: &str, kind: &str, disp: &str, doc: Option<&str>, ord: usize| {
+            RankedCodeCandidate {
+                file_path: fp.to_string(),
+                symbol: sym.to_string(),
+                kind: kind.to_string(),
+                display_name: disp.to_string(),
+                doc_summary: doc.map(ToOwned::to_owned),
+                group: TargetGroup::PrimaryIdent(0),
+                ord,
+            }
+        };
+
+        // Distinct trait impls on the same struct carry distinct owner prefixes and stay separate.
+        let fmt_spec = analyze_code_search_query("fmt", &[]);
+        let trait_impls = vec![
+            mk_sym("src/model.rs", "app model/impl#[MyStruct][Display]fmt().", "Method", "fmt", None, 0),
+            mk_sym("src/model.rs", "app model/impl#[MyStruct][Debug]fmt().", "Method", "fmt", None, 1),
+        ];
+        let trait_out = rank_and_interleave_candidates(trait_impls, &[], &fmt_spec, 6);
+        assert_eq!(
+            trait_out.len(),
+            2,
+            "Display::fmt and Debug::fmt on same struct must not collapse: {trait_out:?}"
+        );
+
+        // Cross-file dedup collapses same-package submodule+parent wrapper pairs, while keeping
+        // distinct crates/services separate.
+        let fn_spec = analyze_code_search_query("search_revoked_decisions", &[]);
+        let same_pkg = vec![
+            mk_sym(
+                "crates/cortex-core/src/db/revoked.rs",
+                "rust-analyzer cargo cortex-core 3.19.0 db/revoked/search_revoked_decisions().",
+                "Function",
+                "search_revoked_decisions",
+                Some("Core helper."),
+                0,
+            ),
+            mk_sym(
+                "crates/cortex-core/src/db.rs",
+                "rust-analyzer cargo cortex-core 3.19.0 db/impl#[SqlitePool]search_revoked_decisions().",
+                "Method",
+                "search_revoked_decisions",
+                None,
+                1,
+            ),
+        ];
+        let same_pkg_out = rank_and_interleave_candidates(same_pkg, &[], &fn_spec, 6);
+        assert_eq!(
+            same_pkg_out.len(),
+            1,
+            "parent/submodule standalone+wrapper pair in same crate must collapse: {same_pkg_out:?}"
+        );
+
+        let cross_crate = vec![
+            mk_sym(
+                "crates/cortex-core/src/a.rs",
+                "rust-analyzer cargo cortex-core 3.19.0 a/search_revoked_decisions().",
+                "Function",
+                "search_revoked_decisions",
+                Some("Core implementation."),
+                0,
+            ),
+            mk_sym(
+                "crates/cortex-cli/src/b.rs",
+                "rust-analyzer cargo cortex-cli 3.19.0 b/impl#[CliClient]search_revoked_decisions().",
+                "Method",
+                "search_revoked_decisions",
+                Some("CLI client implementation."),
+                1,
+            ),
+        ];
+        let cross_crate_out = rank_and_interleave_candidates(cross_crate, &[], &fn_spec, 6);
+        assert_eq!(
+            cross_crate_out.len(),
+            2,
+            "distinct crate implementations must not collapse across crate boundaries: {cross_crate_out:?}"
+        );
     }
 }

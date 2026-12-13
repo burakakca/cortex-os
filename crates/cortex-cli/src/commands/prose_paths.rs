@@ -301,15 +301,66 @@ fn lexically_normalize_prose_candidate(
 }
 
 /// Fast lexical precheck before acquiring `cortex_code.sqlite`: returns `false` on pure prose,
-/// chatter, and `::`-only symbol queries (even with sentence-ending `.`), avoiding all SQLite work.
+/// chatter, decimals (`0.84`), version numbers (`v3.19.1`), URLs (`https://...`), prose slash
+/// pairs (`read/write`, `and/or`), secrets (`.env`), and `::`-only symbol queries, avoiding all
+/// SQLite work when no plausible indexed file basename or path suffix appears in the prompt.
 pub(crate) fn query_may_contain_scip_path_token(raw_query: &str) -> bool {
     let scan_end = floor_char_boundary(raw_query, MAX_PROSE_SCAN_BYTES);
-    raw_query[..scan_end].split_whitespace().any(|tok| {
-        let trimmed = trim_prose_path_wrappers(tok);
-        !trimmed.is_empty()
-            && !trimmed.contains("::")
-            && (trimmed.contains('.') || trimmed.contains('/') || trimmed.contains('\\'))
-    })
+    let token_is_plausible_scip_path = |raw_tok: &str| -> bool {
+        let trimmed = strip_line_col_suffix(trim_prose_path_wrappers(raw_tok));
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_CANDIDATE_PATH_BYTES
+            || trimmed.contains("::")
+            || trimmed.contains("://")
+            || (trimmed.contains('@') && trimmed.contains(':'))
+            || trimmed.starts_with('~')
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.contains('*')
+            || trimmed.contains('?')
+            || contains_forbidden_prose_path_chars(trimmed)
+        {
+            return false;
+        }
+        if trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+        {
+            return false;
+        }
+        let norm = trimmed.replace('\\', "/");
+        let mut clean = norm.as_str();
+        while let Some(rest) = clean.strip_prefix("./") {
+            clean = rest;
+        }
+        clean = clean.trim_matches('/');
+        if clean.is_empty()
+            || clean == "."
+            || clean.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+            || is_prose_secret_rel_path(clean)
+        {
+            return false;
+        }
+        let slash_count = clean.bytes().filter(|&b| b == b'/').count();
+        let leaf = clean.rsplit('/').next().unwrap_or("");
+        if leaf.is_empty() || !leaf.chars().any(char::is_alphanumeric) {
+            return false;
+        }
+        has_path_like_shape(leaf) || slash_count >= 2
+    };
+
+    for raw_ws in raw_query[..scan_end].split_whitespace() {
+        if let Some((before_md, after_md)) = raw_ws.split_once("](") {
+            let link_target = after_md.split(')').next().unwrap_or(after_md);
+            let label = before_md.trim_start_matches('[');
+            if token_is_plausible_scip_path(link_target) || token_is_plausible_scip_path(label) {
+                return true;
+            }
+        } else if token_is_plausible_scip_path(raw_ws) {
+            return true;
+        }
+    }
+    false
 }
 
 fn verified_canonical_workspace_root(effective_ws: &Path) -> Option<PathBuf> {
@@ -606,10 +657,14 @@ mod tests {
         );
         assert_eq!(md_label, vec!["crates/cortex-cli/src/serve.rs"]);
 
-        // Pure prose / chatter / `::`-only queries skip SCIP precheck cleanly.
+        // Pure prose / chatter / decimals / versions / URLs / prose slashes / secrets / `::` skip SCIP precheck cleanly.
         assert!(!query_may_contain_scip_path_token("thanks a lot."));
         assert!(!query_may_contain_scip_path_token("explain how caching works"));
         assert!(!query_may_contain_scip_path_token("inspect SqlitePool::acquire"));
+        assert!(!query_may_contain_scip_path_token("threshold 0.84 vs v3.19.1"));
+        assert!(!query_may_contain_scip_path_token("see https://example.com/a/b.rs for details"));
+        assert!(!query_may_contain_scip_path_token("toggle read/write and/or flags"));
+        assert!(!query_may_contain_scip_path_token("never read .env or .env.local"));
         assert!(query_may_contain_scip_path_token("check rpc_admin/mod.rs."));
         assert!(query_may_contain_scip_path_token("check `serve.rs`."));
 

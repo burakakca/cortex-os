@@ -107,47 +107,98 @@ struct RevokedQueryToken {
 fn extract_revoked_query_tokens(query: &str) -> Vec<RevokedQueryToken> {
     let mut all_tokens: Vec<RevokedQueryToken> = Vec::new();
     let mut low_buf = String::with_capacity(64);
-    for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_') {
-        let char_len = raw.chars().count();
-        if char_len < 3 {
-            continue;
-        }
-        let upper = raw.to_ascii_uppercase();
-        if matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
-            continue;
-        }
-        let is_direct_code = raw.contains('_')
-            || (raw.chars().any(|c| c.is_ascii_digit())
-                && raw.chars().any(|c| c.is_ascii_alphabetic()))
-            || (raw.chars().any(char::is_lowercase)
-                && raw.chars().skip(1).any(char::is_uppercase));
-        let is_acronym = (3..=6).contains(&char_len)
-            && raw.chars().any(|c| c.is_ascii_uppercase())
-            && raw
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-        let is_3char_acronym = char_len == 3 && is_acronym;
-        crate::retrieval::fts_filter::lower_token_into(raw, &mut low_buf);
-        if let Some(existing) = all_tokens.iter_mut().find(|t| t.low == low_buf) {
-            existing.is_direct_code |= is_direct_code;
-            existing.is_acronym |= is_acronym;
-            existing.is_3char_acronym |= is_3char_acronym;
-        } else {
-            all_tokens.push(RevokedQueryToken {
-                low: low_buf.clone(),
-                is_direct_code,
-                is_acronym,
-                is_3char_acronym,
-            });
+    crate::retrieval::fts_tokens::for_each_fts_token(
+        query,
+        true,
+        &mut low_buf,
+        |low, is_direct_code, is_acronym, is_pure_num| {
+            if is_pure_num && low.chars().count() < 3 {
+                return true;
+            }
+            let is_3char_acronym = low.chars().count() == 3 && is_acronym;
+            if let Some(existing) = all_tokens.iter_mut().find(|t| t.low == low) {
+                existing.is_direct_code |= is_direct_code;
+                existing.is_acronym |= is_acronym;
+                existing.is_3char_acronym |= is_3char_acronym;
+            } else {
+                all_tokens.push(RevokedQueryToken {
+                    low: low.to_string(),
+                    is_direct_code,
+                    is_acronym,
+                    is_3char_acronym,
+                });
+            }
+            true
+        },
+    );
+    all_tokens
+}
+
+fn accumulate_doc_tokens_df<'a>(
+    title: &str,
+    body: &str,
+    want: &HashSet<&'a str>,
+    seen_in_doc: &mut HashSet<&'a str>,
+    lower_buf: &mut String,
+    df: &mut HashMap<&'a str, usize>,
+) {
+    seen_in_doc.clear();
+    for text in [title, body] {
+        crate::retrieval::fts_tokens::for_each_fts_token(
+            text,
+            false,
+            lower_buf,
+            |low, _, _, is_pure_num| {
+                if is_pure_num && low.chars().count() < 3 {
+                    return true;
+                }
+                if let Some(&qt) = want.get(low)
+                    && seen_in_doc.insert(qt)
+                    && seen_in_doc.len() == want.len()
+                {
+                    return false;
+                }
+                true
+            },
+        );
+        if seen_in_doc.len() == want.len() {
+            break;
         }
     }
-    all_tokens
+    for &qt in seen_in_doc.iter() {
+        *df.entry(qt).or_insert(0) += 1;
+    }
+}
+
+fn compute_active_corpus_df_from_snapshot<'a>(
+    snap: &crate::rcu::ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    eval_tokens: &[&'a RevokedQueryToken],
+) -> (usize, HashMap<&'a str, usize>) {
+    let live_nodes =
+        crate::retrieval::collect_live_namespace_nodes(snap, namespace, effective_egress);
+    let want: HashSet<&'a str> = eval_tokens.iter().map(|t| t.low.as_str()).collect();
+    let mut df: HashMap<&'a str, usize> = HashMap::with_capacity(want.len());
+    let mut seen_in_doc: HashSet<&'a str> = HashSet::with_capacity(want.len());
+    let mut lower_buf = String::with_capacity(64);
+    for node in &live_nodes {
+        accumulate_doc_tokens_df(
+            &node.title,
+            &node.body,
+            &want,
+            &mut seen_in_doc,
+            &mut lower_buf,
+            &mut df,
+        );
+    }
+    (live_nodes.len(), df)
 }
 
 fn load_active_corpus_df_for_tokens<'a>(
     conn: &Connection,
     namespace: &str,
-    egress_mode: &str,
+    effective_egress: &str,
     eval_tokens: &[&'a RevokedQueryToken],
 ) -> rusqlite::Result<(usize, HashMap<&'a str, usize>)> {
     let want: HashSet<&'a str> = eval_tokens.iter().map(|t| t.low.as_str()).collect();
@@ -160,35 +211,22 @@ fn load_active_corpus_df_for_tokens<'a>(
            AND epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
            AND (?2 = 'strictly_local' OR sensitivity != 'local_only')",
     )?;
-    let mut rows = stmt.query(params![namespace, egress_mode])?;
+    let mut rows = stmt.query(params![namespace, effective_egress])?;
     let mut total_docs = 0usize;
     let mut seen_in_doc: HashSet<&'a str> = HashSet::with_capacity(want.len());
     let mut lower_buf = String::with_capacity(64);
     while let Some(row) = rows.next()? {
         total_docs += 1;
-        seen_in_doc.clear();
         let title = row.get_ref(0)?.as_str().unwrap_or("");
         let body = row.get_ref(1)?.as_str().unwrap_or("");
-        for text in [title, body] {
-            for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                if tok.len() < 3 || tok.chars().count() < 3 {
-                    continue;
-                }
-                crate::retrieval::fts_filter::lower_token_into(tok, &mut lower_buf);
-                if let Some(&qt) = want.get(lower_buf.as_str())
-                    && seen_in_doc.insert(qt)
-                    && seen_in_doc.len() == want.len()
-                {
-                    break;
-                }
-            }
-            if seen_in_doc.len() == want.len() {
-                break;
-            }
-        }
-        for &qt in &seen_in_doc {
-            *df.entry(qt).or_insert(0) += 1;
-        }
+        accumulate_doc_tokens_df(
+            title,
+            body,
+            &want,
+            &mut seen_in_doc,
+            &mut lower_buf,
+            &mut df,
+        );
     }
     Ok((total_docs, df))
 }
@@ -206,23 +244,28 @@ fn collect_matched_revoked_tokens<'a>(
     if want.is_empty() {
         return;
     }
-    for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
-        if tok.len() < 3 || tok.chars().count() < 3 {
-            continue;
-        }
-        crate::retrieval::fts_filter::lower_token_into(tok, buf);
-        if let Some(&qt) = want.get(buf.as_str())
-            && out.insert(qt)
-            && out.len() == want.len()
-        {
-            break;
-        }
-    }
+    crate::retrieval::fts_tokens::for_each_fts_token(
+        text,
+        false,
+        buf,
+        |low, _, _, is_pure_num| {
+            if is_pure_num && low.chars().count() < 3 {
+                return true;
+            }
+            if let Some(&qt) = want.get(low)
+                && out.insert(qt)
+                && out.len() == want.len()
+            {
+                return false;
+            }
+            true
+        },
+    );
 }
 
 /// Strictly relevance-gated lookup of `DEPRECATED` verified decisions via `nodes_fts`.
 /// Never backfills unrelated decisions on non-empty queries; on workspaces with `>= 6` active
-/// verified nodes, applies language-agnostic (`ADR-0008`) corpus-IDF specificity gating.
+/// verified nodes, applies language-agnostic (`ADR-0008`) corpus-DF specificity gating.
 pub fn search_revoked_decisions_strict(
     conn: &Connection,
     namespace: &str,
@@ -230,11 +273,26 @@ pub fn search_revoked_decisions_strict(
     egress_mode: &str,
     limit: usize,
 ) -> rusqlite::Result<Vec<NodeRecord>> {
+    search_revoked_decisions_strict_with_snapshot(conn, namespace, query, egress_mode, limit, None)
+}
+
+/// Strictly relevance-gated lookup of `DEPRECATED` verified decisions via `nodes_fts`, reusing
+/// an already-loaded `ActiveSnapshot` for in-memory active-corpus DF when provided (avoiding a
+/// full `nodes` table scan on hot recall paths).
+pub fn search_revoked_decisions_strict_with_snapshot(
+    conn: &Connection,
+    namespace: &str,
+    query: &str,
+    egress_mode: &str,
+    limit: usize,
+    active_snapshot: Option<&crate::rcu::ActiveSnapshot>,
+) -> rusqlite::Result<Vec<NodeRecord>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let effective_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
     if query.trim().is_empty() {
-        return list_revoked_decisions(conn, namespace, egress_mode, limit);
+        return list_revoked_decisions(conn, namespace, effective_egress, limit);
     }
 
     let Some(sanitized_match) = crate::retrieval::sanitize_fts5_query(query) else {
@@ -262,7 +320,7 @@ pub fn search_revoked_decisions_strict(
         .max(limit)
         .min(i64::MAX as usize) as i64;
     let rows = stmt.query_map(
-        params![namespace, sanitized_match, egress_mode, fetch_cap],
+        params![namespace, sanitized_match, effective_egress, fetch_cap],
         map_node_row,
     )?;
 
@@ -296,12 +354,15 @@ pub fn search_revoked_decisions_strict(
         .iter()
         .any(|r| !crate::retrieval::fts_filter::query_explicitly_mentions_uid(query, &r.uid));
     let (total_docs, active_df) = if needs_non_uid_gate && !eval_tokens.is_empty() {
-        load_active_corpus_df_for_tokens(conn, namespace, egress_mode, &eval_tokens)?
+        if let Some(snap) = active_snapshot {
+            compute_active_corpus_df_from_snapshot(snap, namespace, effective_egress, &eval_tokens)
+        } else {
+            load_active_corpus_df_for_tokens(conn, namespace, effective_egress, &eval_tokens)?
+        }
     } else {
         (0, HashMap::new())
     };
 
-    const REVOKED_RARE_MIN_IDF: f64 = 0.48;
     let disc_eval: Vec<(&RevokedQueryToken, usize, f64)> = if total_docs >= 6 {
         eval_tokens
             .iter()
@@ -330,7 +391,6 @@ pub fn search_revoked_decisions_strict(
     } else {
         Vec::new()
     };
-    let total_disc_idf_sum: f64 = disc_eval.iter().map(|(_, _, idf)| *idf).sum();
     let has_active_or_code_disc = disc_eval.iter().any(|(qt, df, _)| *df > 0 || qt.is_direct_code);
     let eval_want: HashSet<&str> = eval_tokens.iter().map(|qt| qt.low.as_str()).collect();
     let mut tok_buf = String::with_capacity(64);
@@ -377,35 +437,58 @@ pub fn search_revoked_decisions_strict(
         let mut disc_title_matched = 0usize;
         let mut disc_rare_code_or_acronym = 0usize;
         let mut has_long_ultra_rare_title = false;
+        let mut has_ultra_rare_title_any = false;
+        let mut has_ultra_rare_body = false;
+        let mut has_rare_disc = false;
         let mut has_ultra_rare_direct_code = false;
         let mut matched_disc_idf_sum = 0.0f64;
-        let mut max_matched_disc_idf = 0.0f64;
+        let mut cand_denom_idf_sum = 0.0f64;
         for &(qt, doc_freq, idf) in &disc_eval {
             let in_title = title_matched_set.contains(qt.low.as_str());
             let in_body = body_matched_set.contains(qt.low.as_str());
-            if in_title || in_body {
+            let matched = in_title || in_body;
+            if matched
+                || doc_freq > 0
+                || qt.is_direct_code
+                || qt.is_acronym
+                || qt.low.chars().count() >= 7
+            {
+                cand_denom_idf_sum += idf;
+            } else {
+                cand_denom_idf_sum += 0.25 * idf;
+            }
+            if matched {
+                let char_len = qt.low.chars().count();
+                let is_rare = crate::retrieval::fts_tokens::is_rare_df(doc_freq, total_docs);
+                let is_ultra_rare =
+                    crate::retrieval::fts_tokens::is_ultra_rare_df(doc_freq, total_docs);
                 disc_matched += 1;
+                if is_rare {
+                    has_rare_disc = true;
+                }
                 if in_title {
                     disc_title_matched += 1;
-                    if qt.low.chars().count() >= 7 && doc_freq * 5 <= total_docs {
+                    if is_ultra_rare {
+                        has_ultra_rare_title_any = true;
+                    }
+                    if (char_len >= 7 && doc_freq * 5 <= total_docs)
+                        || (char_len >= 5 && is_ultra_rare)
+                    {
                         has_long_ultra_rare_title = true;
                     }
+                } else if char_len >= 5 && is_ultra_rare {
+                    has_ultra_rare_body = true;
                 }
-                if (qt.is_direct_code || qt.is_acronym) && idf >= REVOKED_RARE_MIN_IDF {
+                if (qt.is_direct_code || qt.is_acronym) && is_rare {
                     disc_rare_code_or_acronym += 1;
                 }
-                if qt.is_direct_code && doc_freq * 10 <= total_docs {
+                if qt.is_direct_code && is_ultra_rare {
                     has_ultra_rare_direct_code = true;
                 }
                 matched_disc_idf_sum += idf;
-                if idf > max_matched_disc_idf {
-                    max_matched_disc_idf = idf;
-                }
             }
         }
         if disc_matched == 0 {
-            // Homogeneous-corpus fallback: requires zero active-present discriminative query
-            // terms plus a long/code match, majority coverage, and strong title alignment.
             let has_long_or_code_match = eval_tokens.iter().any(|qt| {
                 (qt.low.chars().count() >= 7 || qt.is_direct_code)
                     && (title_matched_set.contains(qt.low.as_str())
@@ -423,28 +506,26 @@ pub fn search_revoked_decisions_strict(
             ranked.push((false, matched_all as f64 * 0.1, orig_idx, rec));
             continue;
         }
-        let matched_idf_ratio = if total_disc_idf_sum > 0.0 {
-            matched_disc_idf_sum / total_disc_idf_sum
+        let matched_idf_ratio = if cand_denom_idf_sum > 0.0 {
+            matched_disc_idf_sum / cand_denom_idf_sum
         } else {
             0.0
         };
         let pass = if eval_tokens.len() >= 4 {
             (disc_matched >= 2
-                && (matched_idf_ratio >= 0.25
+                && ((matched_idf_ratio >= 0.25 && has_rare_disc)
                     || disc_title_matched >= 1
                     || disc_rare_code_or_acronym >= 1))
                 || (disc_title_matched >= 1 && disc_rare_code_or_acronym >= 1)
                 || has_long_ultra_rare_title
                 || has_ultra_rare_direct_code
-                || (eval_tokens.len() <= 5
-                    && disc_title_matched >= 1
-                    && max_matched_disc_idf >= 0.65)
+                || (eval_tokens.len() <= 5 && has_ultra_rare_title_any)
         } else {
             disc_matched >= 2
                 || disc_title_matched >= 1
                 || disc_rare_code_or_acronym >= 1
-                || (max_matched_disc_idf >= REVOKED_RARE_MIN_IDF
-                    && (eval_tokens.len() <= 2 || matched_idf_ratio >= 0.25))
+                || has_ultra_rare_body
+                || (eval_tokens.len() <= 2 && has_rare_disc)
         };
         if !pass {
             continue;
@@ -824,6 +905,246 @@ mod tests {
         assert_eq!(
             http_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
             vec!["DEC-LEGACY-GW"]
+        );
+    }
+
+    #[test]
+    fn revoked_gating_handles_conversational_fillers_scale_invariance_and_snapshot_df() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("in-memory sqlite");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ns-revoked-scale";
+        let rcu = crate::rcu::RcuIndex::new("det");
+
+        // Seed 27 active docs: 5 mention `"wiring"` (18.5%), 0 mention `"redis"` or `"kafka"`.
+        for i in 1..=27usize {
+            let body = if i <= 5 {
+                format!("Workspace service wiring checklist {i} for component registration.")
+            } else {
+                format!("Standard workspace invariant {i} for durable storage verification.")
+            };
+            let uid = format!("ADR-{i:04}");
+            let title = format!("Workspace Standard {i}");
+            seed_node(&conn, ns, &uid, &title, &body, StageStatus::Active);
+            rcu.upsert_node(
+                None,
+                crate::rcu::IndexedNode {
+                    rowid_id: i as i64,
+                    uid,
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title,
+                    body,
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Sensitivity::Public,
+                    model_id: "det".to_string(),
+                    wal_seq: i as u64,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    review_horizon_days: 180,
+                },
+                vec![0.0; 384],
+                "2026-01-01T00:00:00Z",
+            )
+            .expect("rcu upsert");
+        }
+        rcu.compact(None).expect("compact");
+        let snap = rcu.load_snapshot();
+
+        seed_node(
+            &conn,
+            ns,
+            "DEC-REDIS",
+            "Use Redis for Session Caching",
+            "Replaced by in-process bounded LRU cache.",
+            StageStatus::Deprecated,
+        );
+        seed_node(
+            &conn,
+            ns,
+            "DEC-KAFKA",
+            "Use Kafka Event Bus",
+            "Replaced by local SQLite write-ahead queue.",
+            StageStatus::Deprecated,
+        );
+        seed_node(
+            &conn,
+            ns,
+            "DEC-WIRING",
+            "Legacy Wiring Harness",
+            "Old daemon wiring harness removed in favor of direct dispatch.",
+            StageStatus::Deprecated,
+        );
+
+        // Conversational English + Turkish filler words must not starve 5-char ultra-rare title hits.
+        let en_hits = search_revoked_decisions_strict_with_snapshot(
+            &conn,
+            ns,
+            "Can we please deploy a redis server in production today?",
+            "cloud_llm",
+            8,
+            Some(&snap),
+        )
+        .expect("redis snapshot");
+        assert_eq!(
+            en_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-REDIS"]
+        );
+
+        let tr_hits = search_revoked_decisions_strict_with_snapshot(
+            &conn,
+            ns,
+            "Acaba prod ortaminda kafka kullansak olur mu?",
+            "cloud_llm",
+            8,
+            Some(&snap),
+        )
+        .expect("kafka snapshot");
+        assert_eq!(
+            tr_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-KAFKA"]
+        );
+
+        // 6-char moderately frequent `"wiring"` (5/27 = 18.5% > 10%) must NOT leak on OOD prompt.
+        let wiring_leak = search_revoked_decisions_strict_with_snapshot(
+            &conn,
+            ns,
+            "Check component wiring across active workspace checks",
+            "cloud_llm",
+            8,
+            Some(&snap),
+        )
+        .expect("wiring ood");
+        assert!(
+            wiring_leak.is_empty(),
+            "non-ultra-rare 6-char title word must not leak on unrelated query: {wiring_leak:?}"
+        );
+
+        // Snapshot DF path matches direct SQLite DF path identically.
+        let sql_hits = search_revoked_decisions_strict(
+            &conn,
+            ns,
+            "Can we please deploy a redis server in production today?",
+            "cloud_llm",
+            8,
+        )
+        .expect("redis sql");
+        assert_eq!(
+            sql_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            en_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>()
+        );
+
+        // Small corpus (`N = 7`): `df == 1` direct-code passes while `df == 2` is rejected.
+        let ns_small = "ns-revoked-n7";
+        for i in 1..=7usize {
+            let body = if i == 1 {
+                "Uses unique_hook_v1 and shared_helper_v2 in startup."
+            } else if i == 2 {
+                "Also references shared_helper_v2 in diagnostics."
+            } else {
+                "Routine active rule without special helpers."
+            };
+            seed_node(
+                &conn,
+                ns_small,
+                &format!("ADR-S-{i:02}"),
+                &format!("Small Rule {i}"),
+                body,
+                StageStatus::Active,
+            );
+        }
+        seed_node(
+            &conn,
+            ns_small,
+            "DEC-S-CODE",
+            "Deprecated Hook Wiring",
+            "Legacy unique_hook_v1 and shared_helper_v2 migration note.",
+            StageStatus::Deprecated,
+        );
+        let df1_hits = search_revoked_decisions_strict(
+            &conn,
+            ns_small,
+            "Should we keep unique_hook_v1 in the new pipeline?",
+            "cloud_llm",
+            8,
+        )
+        .expect("df1");
+        assert_eq!(
+            df1_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-S-CODE"]
+        );
+        let df2_hits = search_revoked_decisions_strict(
+            &conn,
+            ns_small,
+            "Should we keep shared_helper_v2 in the new pipeline?",
+            "cloud_llm",
+            8,
+        )
+        .expect("df2");
+        assert!(
+            df2_hits.is_empty(),
+            "df=2 at N=7 (>25%) must not solo-admit via direct-code body match: {df2_hits:?}"
+        );
+
+        // Long OOD prompt with unseen domain nouns + two mediocre 30-40% DF words must NOT
+        // inflate matched_idf_ratio to 1.0 and leak an unrelated revoked decision body.
+        let ns_ood = "ns-revoked-ood-denom";
+        for i in 1..=27usize {
+            let body = if i <= 9 {
+                format!("Simple sessions configuration checklist {i} for workspace health.")
+            } else {
+                format!("Unrelated invariant {i} for durable audit verification.")
+            };
+            seed_node(
+                &conn,
+                ns_ood,
+                &format!("ADR-OOD-{i:02}"),
+                &format!("Rule {i}"),
+                &body,
+                StageStatus::Active,
+            );
+        }
+        seed_node(
+            &conn,
+            ns_ood,
+            "DEC-OOD-BODY",
+            "Legacy Transport Layer",
+            "Simple sessions were stored in temporary files.",
+            StageStatus::Deprecated,
+        );
+        seed_node(
+            &conn,
+            ns_ood,
+            "DEC-DOTENV",
+            "Block .env reads in sandbox",
+            "Never expose .env files to untrusted processes.",
+            StageStatus::Deprecated,
+        );
+        let ood_hits = search_revoked_decisions_strict(
+            &conn,
+            ns_ood,
+            "Deploy terraform ansible kubernetes docker containers with simple sessions",
+            "cloud_llm",
+            8,
+        )
+        .expect("ood denom");
+        assert!(
+            ood_hits.is_empty(),
+            "unseen long domain nouns must keep denominator grounded against mediocre body collisions: {ood_hits:?}"
+        );
+
+        // Dotfile `.env` in revoked decisions is preserved through strict FTS + DF gating.
+        let dotenv_hits = search_revoked_decisions_strict(
+            &conn,
+            ns_ood,
+            "Can agents read .env files?",
+            "cloud_llm",
+            8,
+        )
+        .expect("dotenv");
+        assert_eq!(
+            dotenv_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-DOTENV"]
         );
     }
 }

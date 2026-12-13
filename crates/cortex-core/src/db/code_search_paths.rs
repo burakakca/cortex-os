@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) type RawSymbolRow = (String, String, String, String, Option<String>);
 
+#[derive(Debug)]
 pub(crate) struct WorkspacePathStats {
     pub(crate) ubiquitous_path_tokens: HashSet<String>,
     pub(crate) indexed_paths_lower: Vec<String>,
@@ -63,6 +64,53 @@ pub(super) fn read_symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSy
     ))
 }
 
+/// Loose index skip-scan over PK `(namespace, file_path, symbol)` for `strictly_local` egress
+/// (`O(F log R)` covering index seek per distinct file, avoiding full 100k+ row scans).
+const SELECT_DISTINCT_PATHS_STRICTLY_LOCAL_SQL: &str = "WITH RECURSIVE distinct_files(fp) AS (
+     SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1
+     UNION ALL
+     SELECT (SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND file_path > fp)
+     FROM distinct_files WHERE fp IS NOT NULL
+ )
+ SELECT fp FROM distinct_files WHERE fp IS NOT NULL
+ ORDER BY fp ASC";
+
+/// Loose index skip-scan over `idx_scip_sym_ns_sens(namespace, sensitivity, file_path)` for
+/// non-`strictly_local` (`cloud_llm`) egress (`public` union `shareable`, excluding `local_only`
+/// strictly in covering-index order with zero main-table row lookups).
+const SELECT_DISTINCT_PATHS_CLOUD_LLM_SQL: &str = "WITH RECURSIVE
+ pub_files(fp) AS (
+     SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'public'
+     UNION ALL
+     SELECT (SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'public' AND file_path > fp)
+     FROM pub_files WHERE fp IS NOT NULL
+ ),
+ shr_files(fp) AS (
+     SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'shareable'
+     UNION ALL
+     SELECT (SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'shareable' AND file_path > fp)
+     FROM shr_files WHERE fp IS NOT NULL
+ )
+ SELECT fp FROM pub_files WHERE fp IS NOT NULL
+ UNION
+ SELECT fp FROM shr_files WHERE fp IS NOT NULL
+ ORDER BY fp ASC";
+
+fn load_distinct_indexed_file_paths(
+    conn: &Connection,
+    namespace: &str,
+    effective_egress: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let sql = if effective_egress == "strictly_local" {
+        SELECT_DISTINCT_PATHS_STRICTLY_LOCAL_SQL
+    } else {
+        SELECT_DISTINCT_PATHS_CLOUD_LLM_SQL
+    };
+    let mut stmt = conn.prepare(sql)?;
+    stmt.query_map(params![namespace], |row| row.get::<_, String>(0))?
+        .collect()
+}
+
 /// Deterministically scan all egress-allowed distinct indexed file paths in `namespace` and
 /// identify path segments appearing in `>= 50%` of files (when `>= 4` distinct files exist) so
 /// workspace/crate-prefix tokens never flood SCIP FTS (`ADR-0008`).
@@ -71,18 +119,8 @@ pub(crate) fn compute_workspace_path_stats(
     namespace: &str,
     effective_egress: &str,
 ) -> rusqlite::Result<WorkspacePathStats> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT file_path
-         FROM scip_symbols
-         WHERE namespace = ?1
-           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-         ORDER BY file_path ASC",
-    )?;
-    let paths: Vec<String> = stmt
-        .query_map(params![namespace, effective_egress], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let effective_egress = normalize_retrieval_egress(effective_egress);
+    let paths = load_distinct_indexed_file_paths(conn, namespace, effective_egress)?;
     let mut indexed_paths_lower = Vec::with_capacity(paths.len());
     let mut indexed_paths_raw_by_lower: HashMap<String, Vec<String>> =
         HashMap::with_capacity(paths.len());
@@ -118,6 +156,64 @@ pub(crate) fn compute_workspace_path_stats(
         indexed_paths_lower,
         indexed_paths_raw_by_lower,
     })
+}
+
+/// Pool-cached variant of [`compute_workspace_path_stats`] keyed by `(conn_id, namespace,
+/// effective_egress, PRAGMA data_version, PRAGMA schema_version, pool_write_epoch)`. Including
+/// `conn_id` ensures per-connection `PRAGMA data_version` counters can never alias across pooled
+/// connections; shared-memory pools and in-flight writes on the current checkout bypass the cache.
+pub(crate) fn compute_workspace_path_stats_for_pool(
+    conn: &crate::db::PooledConnection,
+    namespace: &str,
+    egress_mode: &str,
+) -> rusqlite::Result<std::sync::Arc<WorkspacePathStats>> {
+    let effective_egress = normalize_retrieval_egress(egress_mode);
+    if !conn.tracks_write_epoch() || conn.is_in_memory() {
+        return Ok(std::sync::Arc::new(compute_workspace_path_stats(
+            conn,
+            namespace,
+            effective_egress,
+        )?));
+    }
+    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
+    let schema_version: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
+    let cur_tc: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
+    let write_epoch = conn.pool_write_epoch();
+    if cur_tc != conn.checkout_total_changes() || schema_version != conn.checkout_schema_version() {
+        return Ok(std::sync::Arc::new(compute_workspace_path_stats(
+            conn,
+            namespace,
+            effective_egress,
+        )?));
+    }
+    let key = crate::db::code_search_store::PathStatsCacheKey {
+        conn_id: conn.conn_id(),
+        namespace: namespace.to_string(),
+        effective_egress,
+        data_version,
+        schema_version,
+        write_epoch,
+    };
+    if let Some(hit) = conn.path_stats_cache().get(&key) {
+        return Ok(hit);
+    }
+    let stats = std::sync::Arc::new(compute_workspace_path_stats(
+        conn,
+        namespace,
+        effective_egress,
+    )?);
+    let dv_after: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
+    let sv_after: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
+    let tc_after: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
+    if dv_after == data_version
+        && sv_after == schema_version
+        && tc_after == cur_tc
+        && conn.pool_write_epoch() == write_epoch
+    {
+        conn.path_stats_cache()
+            .insert(key, std::sync::Arc::clone(&stats));
+    }
+    Ok(stats)
 }
 
 pub(crate) fn normalize_rel_path(path: &str) -> String {
@@ -494,6 +590,35 @@ pub fn lookup_scip_symbol_exact_or_query(
     Ok(hits)
 }
 
+fn resolve_unambiguous_scip_paths_from_stats(
+    stats: &WorkspacePathStats,
+    spec: &crate::scip_prune::CodeSearchQuerySpec,
+    max_paths: usize,
+) -> Vec<String> {
+    if stats.indexed_paths_lower.is_empty() {
+        return Vec::new();
+    }
+    let targets = spec.unambiguous_indexed_file_leaf_targets(&stats.indexed_paths_lower);
+    let mut out = Vec::with_capacity(max_paths.min(16));
+    let mut seen = HashSet::new();
+    for (_, matched_lowers) in targets {
+        for lower in matched_lowers {
+            if let Some(raws) = stats.indexed_paths_raw_by_lower.get(&lower) {
+                for raw in raws {
+                    let norm = normalize_rel_path(raw);
+                    if !norm.is_empty() && seen.insert(norm.clone()) {
+                        out.push(norm);
+                        if out.len() >= max_paths {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Resolve unambiguous indexed workspace file paths referenced as basenames or suffixes in
 /// `raw_query` (e.g. `serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) strictly against egress-allowed
 /// `scip_symbols` rows in `namespace` (`strictly_local` vs `cloud_llm` `sensitivity != 'local_only'`).
@@ -513,45 +638,27 @@ pub fn resolve_unambiguous_scip_paths_for_query(
         return Ok(Vec::new());
     }
     let effective_egress = normalize_retrieval_egress(egress_mode);
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT file_path
-         FROM scip_symbols
-         WHERE namespace = ?1
-           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-         ORDER BY file_path ASC",
-    )?;
-    let paths: Vec<String> = stmt
-        .query_map(params![namespace, effective_egress], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if paths.is_empty() {
+    let stats = compute_workspace_path_stats(conn, namespace, effective_egress)?;
+    Ok(resolve_unambiguous_scip_paths_from_stats(&stats, &spec, max_paths))
+}
+
+/// Pool-cached variant of [`resolve_unambiguous_scip_paths_for_query`], sharing the pool's
+/// `Arc<WorkspacePathStats>` cache with SCIP symbol search so consecutive lookups perform zero
+/// duplicate `scip_symbols` path scans.
+pub fn resolve_unambiguous_scip_paths_for_pool(
+    conn: &crate::db::PooledConnection,
+    namespace: &str,
+    egress_mode: &str,
+    raw_query: &str,
+    max_paths: usize,
+) -> rusqlite::Result<Vec<String>> {
+    if max_paths == 0 || raw_query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let mut indexed_paths_lower = Vec::with_capacity(paths.len());
-    let mut raw_by_lower: HashMap<String, Vec<String>> = HashMap::with_capacity(paths.len());
-    for p in paths {
-        let lower = p.trim().replace('\\', "/").to_ascii_lowercase();
-        raw_by_lower.entry(lower.clone()).or_default().push(p);
-        indexed_paths_lower.push(lower);
+    let spec = crate::scip_prune::analyze_code_search_query(raw_query, &[]);
+    if spec.path_cores.is_empty() {
+        return Ok(Vec::new());
     }
-    let targets = spec.unambiguous_indexed_file_leaf_targets(&indexed_paths_lower);
-    let mut out = Vec::with_capacity(max_paths.min(16));
-    let mut seen = HashSet::new();
-    for (_, matched_lowers) in targets {
-        for lower in matched_lowers {
-            if let Some(raws) = raw_by_lower.get(&lower) {
-                for raw in raws {
-                    let norm = normalize_rel_path(raw);
-                    if !norm.is_empty() && seen.insert(norm.clone()) {
-                        out.push(norm);
-                        if out.len() >= max_paths {
-                            return Ok(out);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
+    let stats = compute_workspace_path_stats_for_pool(conn, namespace, egress_mode)?;
+    Ok(resolve_unambiguous_scip_paths_from_stats(&stats, &spec, max_paths))
 }

@@ -7,7 +7,64 @@ use crate::ipc_auth::validate_scip_relative_path;
 use crate::schema::{ScipRelationship, ScipSymbol, Sensitivity};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+const PATH_STATS_CACHE_CAPACITY: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PathStatsCacheKey {
+    pub(crate) conn_id: u64,
+    pub(crate) namespace: String,
+    pub(crate) effective_egress: &'static str,
+    pub(crate) data_version: i64,
+    pub(crate) schema_version: i64,
+    pub(crate) write_epoch: u64,
+}
+
+/// Bounded LRU cache of `Arc<WorkspacePathStats>` owned by a `SqlitePool` (`cortex_code.sqlite`).
+/// Keyed by `(conn_id, namespace, effective_egress, PRAGMA data_version, PRAGMA schema_version,
+/// write_epoch)` because SQLite `PRAGMA data_version` is per-connection; LIFO pool checkout reuses
+/// the hot connection across consecutive lookups while external SQL writes, same-pool writes, and
+/// egress transitions invalidate in `O(1)`.
+#[derive(Debug, Default)]
+pub(crate) struct PathStatsLruCache {
+    entries: Mutex<VecDeque<(PathStatsCacheKey, Arc<super::code_search_paths::WorkspacePathStats>)>>,
+}
+
+impl PathStatsLruCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(
+        &self,
+        key: &PathStatsCacheKey,
+    ) -> Option<Arc<super::code_search_paths::WorkspacePathStats>> {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let pos = guard.iter().position(|(k, _)| k == key)?;
+        let (k, v) = guard.remove(pos)?;
+        let out = Arc::clone(&v);
+        guard.push_front((k, v));
+        Some(out)
+    }
+
+    pub(crate) fn insert(
+        &self,
+        key: PathStatsCacheKey,
+        stats: Arc<super::code_search_paths::WorkspacePathStats>,
+    ) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            guard.remove(pos);
+        }
+        guard.push_front((key, stats));
+        while guard.len() > PATH_STATS_CACHE_CAPACITY {
+            guard.pop_back();
+        }
+    }
+}
 
 static CODE_DB_WRITE_EPOCH: AtomicU64 = AtomicU64::new(1);
 

@@ -20,6 +20,7 @@ pub use render::{
     render_cortex_context_xml, render_cortex_context_xml_with_report,
     render_cortex_context_xml_with_report_for_query,
 };
+pub(crate) use symbols::truncate_symbol_summary_clean;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

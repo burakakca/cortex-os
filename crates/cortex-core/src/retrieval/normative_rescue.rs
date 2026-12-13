@@ -160,6 +160,11 @@ fn insert_credited_token_and_parts(tok: &str, credited: &mut HashSet<String>) {
     {
         credited.insert(stripped_dot.to_string());
     }
+    if let Some(flag) = tok.strip_prefix("--")
+        && !flag.is_empty()
+    {
+        credited.insert(flag.replace('-', "_"));
+    }
     for seg in tok.split(['/', ':', '.']) {
         if seg.is_empty() {
             continue;
@@ -397,4 +402,19 @@ pub(super) fn scope_recall_candidates(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_flag_canonicalization_prevents_double_counting_with_snake_case_identifier() {
+        let mut credited = HashSet::new();
+        insert_credited_token_and_parts("--accept-local", &mut credited);
+        assert!(credited.contains("--accept-local"));
+        assert!(credited.contains("accept_local"));
+        assert!(credited.contains("accept"));
+        assert!(credited.contains("local"));
+    }
 }
