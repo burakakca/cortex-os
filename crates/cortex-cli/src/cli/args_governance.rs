@@ -248,6 +248,9 @@ pub enum AdrSubcommand {
         uid: String,
         #[arg(long)]
         reason: String,
+        /// Optional active `HUMAN_VERIFIED` or `CONSTITUTIONAL` replacement ADR/rule UID in the same namespace (`ADR-0009`).
+        #[arg(long = "superseded-by")]
+        superseded_by: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]

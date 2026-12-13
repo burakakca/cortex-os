@@ -11,7 +11,10 @@
 
 use clap::Parser;
 use cortex_admin::AdminReadStore;
-use cortex_cli::cli::{Cli, Commands};
+use cortex_cli::cli::{AdrSubcommand, Cli, Commands};
+use cortex_cli::commands::common::resolve_workspace_namespace;
+use cortex_cli::harnesses::patch_shell_scan::detect_forbidden_governance_shell_bypass;
+use cortex_cli::runtime_init::CommandInitPolicy;
 use cortex_cli::serve::rpc_admin::{
     handle_admin_pending_hitl, handle_promote_commit, ChallengeCallerBinding,
     PromoteChallengeStore, PromoteCommitRequest,
@@ -503,5 +506,186 @@ fn rpc_promote_commit_supersedes_and_refuses_constitutional_supersession() {
     assert_eq!(err_code, "POLICY_TAMPER_DETECTED", "{err_msg}");
     assert!(err_msg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN"), "{err_msg}");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_adr_revoke_parses_optional_superseded_by_flag_and_stays_agent_blocked() {
+    let parsed_with = Cli::try_parse_from([
+        "cortex",
+        "adr",
+        "revoke",
+        "ADR-OLD",
+        "--reason",
+        "replaced by newer contract",
+        "--superseded-by",
+        "ADR-NEW",
+        "--json",
+    ])
+    .expect("parse adr revoke with --superseded-by");
+    assert_eq!(
+        parsed_with
+            .command
+            .as_ref()
+            .expect("parsed adr command")
+            .init_policy(),
+        CommandInitPolicy::LazyStatefulAllowed
+    );
+    match parsed_with.command {
+        Some(Commands::Adr(adr)) => match adr.action {
+            AdrSubcommand::Revoke {
+                uid,
+                reason,
+                superseded_by,
+                json,
+                ..
+            } => {
+                assert_eq!(uid, "ADR-OLD");
+                assert_eq!(reason, "replaced by newer contract");
+                assert_eq!(superseded_by.as_deref(), Some("ADR-NEW"));
+                assert!(json);
+            }
+            other => panic!("expected AdrSubcommand::Revoke, got {other:?}"),
+        },
+        other => panic!("expected Commands::Adr, got {other:?}"),
+    }
+
+    let parsed_without = Cli::try_parse_from([
+        "cortex",
+        "adr",
+        "revoke",
+        "ADR-OLD",
+        "--reason",
+        "retired",
+    ])
+    .expect("parse adr revoke without --superseded-by");
+    match parsed_without.command {
+        Some(Commands::Adr(adr)) => match adr.action {
+            AdrSubcommand::Revoke {
+                uid,
+                superseded_by,
+                json,
+                ..
+            } => {
+                assert_eq!(uid, "ADR-OLD");
+                assert_eq!(superseded_by, None);
+                assert!(!json);
+            }
+            other => panic!("expected AdrSubcommand::Revoke, got {other:?}"),
+        },
+        other => panic!("expected Commands::Adr, got {other:?}"),
+    }
+
+    assert!(
+        detect_forbidden_governance_shell_bypass(
+            "cortex adr revoke ADR-0001 --reason retire --superseded-by ADR-0002"
+        )
+        .is_some(),
+        "agent shells must stay blocked from invoking `cortex adr revoke --superseded-by`"
+    );
+
+    // Binary invocation without a controlling `/dev/tty` must fail closed (`EXIT 78`) and leave
+    // the target node untouched.
+    let dir = std::env::temp_dir().join(format!("cx-v390-revoke-headless-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+    let db = dir.join("cortex.sqlite");
+    let ns = resolve_workspace_namespace(&dir, None);
+    {
+        let engine = CortexEngine::open(&db, None, None, None, 2).expect("open");
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "headless-test".to_string(),
+        };
+        for uid in ["ADR-OLD", "ADR-NEW"] {
+            engine
+                .insert_node_attested(
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.clone(),
+                        node_type: NodeType::Decision,
+                        title: format!("Title {uid}"),
+                        body: "Body.".to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Public),
+                        model_id: None,
+                        valid_from: "2026-01-01T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-01-01T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .expect("seed");
+        }
+    }
+    // 1. Subagent `CORTEX_ORIGIN_TRACE_ID` fails closed (`EXIT 78`) before any TTY/DB mutation.
+    let subagent_out = std::process::Command::new(env!("CARGO_BIN_EXE_cortex"))
+        .args([
+            "adr",
+            "revoke",
+            "ADR-OLD",
+            "--reason",
+            "subagent attempt",
+            "--superseded-by",
+            "ADR-NEW",
+            "--workspace",
+        ])
+        .arg(&dir)
+        .arg("--db")
+        .arg(&db)
+        .env("CORTEX_HOME", &dir)
+        .env("CORTEX_EMBEDDER", "deterministic")
+        .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
+        .env("CORTEX_ORIGIN_TRACE_ID", "subagent-trace-revoke-superseded")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn cortex subagent");
+    assert_eq!(
+        subagent_out.status.code(),
+        Some(78),
+        "subagent revoke --superseded-by must exit 78; stderr={}",
+        String::from_utf8_lossy(&subagent_out.stderr)
+    );
+
+    // 2. Detached no-TTY invocation (`os.setsid()` inside `os.fork()`) must fail closed (`EXIT 78`)
+    // even when the outer test runner owns a PTY, leaving `ADR-OLD` untouched.
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os, subprocess, sys\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    os._exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL))\n_, st = os.waitpid(pid, 0)\nsys.exit(os.waitstatus_to_exitcode(st))\n",
+            env!("CARGO_BIN_EXE_cortex"),
+            "adr",
+            "revoke",
+            "ADR-OLD",
+            "--reason",
+            "headless attempt",
+            "--superseded-by",
+            "ADR-NEW",
+            "--workspace",
+        ])
+        .arg(&dir)
+        .arg("--db")
+        .arg(&db)
+        .env("CORTEX_HOME", &dir)
+        .env("CORTEX_EMBEDDER", "deterministic")
+        .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .output()
+        .expect("spawn detached cortex");
+    assert_eq!(
+        out.status.code(),
+        Some(78),
+        "headless revoke --superseded-by must exit 78; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let engine = CortexEngine::open(&db, None, None, None, 2).expect("reopen");
+    let conn = engine.cortex_pool().acquire().expect("conn");
+    let old = get_node_by_namespace_and_uid(&conn, &ns, "ADR-OLD")
+        .expect("q")
+        .expect("present");
+    assert_eq!(old.stage_status, StageStatus::Active);
+    assert!(list_active_edges(&conn).expect("edges").is_empty());
     let _ = fs::remove_dir_all(&dir);
 }

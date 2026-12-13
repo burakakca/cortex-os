@@ -83,10 +83,18 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
         AdrSubcommand::Revoke {
             uid,
             reason,
+            superseded_by,
             workspace,
             db,
             json,
-        } => run_adr_revoke_cli(uid, reason, workspace, db, json),
+        } => super::adr_supersede_link::run_adr_revoke_cli(
+            uid,
+            reason,
+            superseded_by,
+            workspace,
+            db,
+            json,
+        ),
         AdrSubcommand::Add {
             source,
             dest_dir,
@@ -289,7 +297,7 @@ fn run_adr_stamp_cli(
     }
 }
 
-fn resolve_uid_or_md_path(
+pub(super) fn resolve_uid_or_md_path(
     engine: &CortexEngine,
     ws: &Path,
     ns: &str,
@@ -313,7 +321,7 @@ fn resolve_uid_or_md_path(
     Ok(raw_spec.trim().to_string())
 }
 
-fn lookup_ws_node_or_bola(
+pub(super) fn lookup_ws_node_or_bola(
     conn: &rusqlite::Connection,
     ws: &Path,
     ns: &str,
@@ -539,158 +547,6 @@ fn run_adr_adopt_cli(
             } else {
                 ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
             }
-        }
-    }
-}
-
-fn run_adr_revoke_cli(
-    uid_or_path: String,
-    reason: String,
-    workspace: Option<PathBuf>,
-    explicit_db: Option<PathBuf>,
-    emit_json: bool,
-) -> ExitCode {
-    let verified_channel = match verify_human_tty_presence_for_db(
-        "cortex adr revoke",
-        &uid_or_path,
-        explicit_db.as_deref(),
-        false,
-    ) {
-        Ok(ch) => ch,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
-    let ws = match resolve_workspace_or_cwd(workspace) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-    let policy_lock_opt = match verify_policy_lock_nofollow(&ws) {
-        Ok(l) => l,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
-    let reg_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
-    let engine = match open_local_cli_engine(explicit_db) {
-        Ok(eng) => eng,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-        }
-    };
-    let ns = resolve_workspace_namespace(&ws, None);
-    let now_iso = monotonic_iso8601_utc();
-    if let Err(msg) = ensure_registry_has_active_maintainers(reg_opt.as_ref(), &now_iso) {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-    let target_uid = match resolve_uid_or_md_path(&engine, &ws, &ns, &uid_or_path, &now_iso) {
-        Ok(u) => u,
-        Err(e) => {
-            eprintln!("cortex adr revoke failed: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-
-    let existing_res = engine
-        .cortex_pool()
-        .acquire()
-        .map_err(|e| e.to_string())
-        .and_then(|c| lookup_ws_node_or_bola(&c, &ws, &ns, &target_uid));
-    let existing = match existing_res {
-        Ok(Some(rec)) => rec,
-        Ok(None) => {
-            eprintln!("cortex adr revoke: target ADR '{target_uid}' not found in namespace '{ns}'");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
-
-    let rev_ts = monotonic_iso8601_after(&existing.valid_from);
-    let mut_id = format!("HITL-REV-{}", short_nonce_hex());
-    let scope = node_scope_for_adr_governance(&existing);
-    let lock_floor = policy_lock_opt
-        .as_ref()
-        .map(|l| effective_quorum_floor(&l.effective_controls, scope.is_high_risk))
-        .unwrap_or(1);
-    if let Some(reg) = reg_opt.as_ref() {
-        let eff = reg.evaluate_effective_policy(&scope.as_target(), lock_floor, &now_iso);
-        if let Some(unsat) = eff.unsatisfiable_reason {
-            eprintln!("POLICY_TAMPER_DETECTED: {unsat}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        return stage_pending_adr_revoke(
-            &engine, &existing, &mut_id, &reason, &rev_ts, eff.effective_min_quorum, emit_json,
-        );
-    }
-    if lock_floor > 1 {
-        eprintln!("POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {lock_floor} > 1 but `_genesis/maintainers.toml` is absent");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-    match engine.deprecate_node_with_approval_in_namespace(
-        &mut_id, &existing.namespace, &target_uid, "local_human_adr_revoke", &reason, &rev_ts,
-    ) {
-        Ok(updated) => {
-            let events_db = engine.cortex_pool().acquire().ok().and_then(|conn| {
-                let ev = resolve_events_db_path_for_conn(&conn);
-                let _ = record_hitl_approval(&conn, &mut_id, "local_human_cli", &verified_channel, None, &rev_ts);
-                ev
-            });
-            let _ = engine.persist_snapshot();
-            if let Err(e) = append_governance_audit_entry(
-                events_db.as_deref(),
-                "local_human_adr_revoke",
-                "ADR_REVOKE",
-                Some(&updated.uid),
-                &updated.namespace,
-                json!({
-                    "mutation_id": mut_id,
-                    "stage_status": updated.stage_status.as_str(),
-                    "reason": reason,
-                    "verification_channel": verified_channel,
-                }),
-                &rev_ts,
-            ) {
-                eprintln!("{e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "uid": updated.uid,
-                        "stage_status": updated.stage_status.as_str(),
-                        "mutation_id": mut_id
-                    })
-                );
-            } else {
-                println!(
-                    "cortex adr revoke: {} -> {} ({})",
-                    updated.uid,
-                    updated.stage_status.as_str(),
-                    mut_id
-                );
-            }
-            ExitCode::from(EXIT_OK)
-        }
-        Err(e) => {
-            eprintln!("cortex adr revoke failed: {e}");
-            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
     }
 }
@@ -1135,7 +991,7 @@ pub fn cmd_adr_veto_with_options(opts: AdrVetoOptions) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn node_scope_for_adr_governance(node: &NodeRecord) -> OwnedDecisionScopeTarget {
+pub(super) fn node_scope_for_adr_governance(node: &NodeRecord) -> OwnedDecisionScopeTarget {
     let mut scope = OwnedDecisionScopeTarget::from_node(node);
     if node.node_type == NodeType::Axiom {
         scope.is_constitutional = true;
@@ -1886,68 +1742,6 @@ fn cmd_adr_supersede_inner(
         println!(
             "cortex adr supersede: {} supersedes {} (file_updated={}, edges_inserted={})",
             by_trimmed, old_trimmed, file_updated, edges_inserted
-        );
-    }
-    ExitCode::from(EXIT_OK)
-}
-
-/// Stage (never apply) a `PENDING` `DEPRECATE` HITL mutation for `cortex adr revoke` in a
-/// workspace governed by `_genesis/maintainers.toml`; maintainers complete it via
-/// `cortex approve --sig` until the M-of-N quorum is met.
-fn stage_pending_adr_revoke(
-    engine: &CortexEngine,
-    existing: &cortex_core::NodeRecord,
-    mut_id: &str,
-    reason: &str,
-    rev_ts: &str,
-    required_quorum: usize,
-    emit_json: bool,
-) -> ExitCode {
-    let staged = engine
-        .cortex_pool()
-        .acquire()
-        .map_err(|e| e.to_string())
-        .and_then(|conn| {
-            cortex_core::db::nodes::request_hitl_mutation_for_namespace(
-                &conn, mut_id, &existing.namespace, &existing.uid, existing.rev_seq,
-                HitlAction::Deprecate, "local_human_adr_revoke", reason, rev_ts,
-            )
-            .map_err(|e| e.to_string())
-        });
-    if let Err(e) = staged {
-        eprintln!("cortex adr revoke failed staging HITL mutation: {e}");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-    }
-    if let Ok(conn) = engine.cortex_pool().acquire() {
-        let events_db = resolve_events_db_path_for_conn(&conn);
-        if let Err(e) = append_governance_audit_entry(
-            events_db.as_deref(),
-            "local_human_adr_revoke",
-            "ADR_REVOKE_STAGED",
-            Some(&existing.uid),
-            &existing.namespace,
-            json!({ "mutation_id": mut_id, "reason": reason, "required_quorum": required_quorum }),
-            rev_ts,
-        ) {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    }
-    if emit_json {
-        println!(
-            "{}",
-            json!({
-                "status": "quorum_pending",
-                "uid": existing.uid,
-                "stage_status": existing.stage_status.as_str(),
-                "mutation_id": mut_id,
-                "required_quorum": required_quorum,
-            })
-        );
-    } else {
-        println!(
-            "cortex adr revoke: staged {} for {} (quorum_pending, required_quorum={}); approve with `cortex approve {} --sig`",
-            mut_id, existing.uid, required_quorum, mut_id
         );
     }
     ExitCode::from(EXIT_OK)

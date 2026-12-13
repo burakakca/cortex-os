@@ -6,6 +6,7 @@ pub mod admin_cmd;
 pub mod adr_cmd;
 pub mod adr_registry_cmd;
 pub mod adr_site_cmd;
+pub mod adr_supersede_link;
 pub mod adr_sync;
 pub mod audit_pack_cmd;
 pub mod common;
