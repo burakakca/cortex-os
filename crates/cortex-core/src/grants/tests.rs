@@ -212,6 +212,30 @@ fn raw_target_validation_and_reason_sanitization_defeat_tm05_tm10_tm12_tm26() {
     // Unicode NFD -> NFC normalization (`TM-10`)
     assert_eq!(normalize_unicode_nfc_segment("cafe\u{0301}.sh"), "caf\u{00e9}.sh");
     assert!(eq_path_ci("/Users/alice/cafe\u{0301}", "/Users/alice/caf\u{00e9}"));
+
+    // Full Unicode NFC across APFS NFD Hangul Jamo, Japanese Dakuten, Vietnamese, Cyrillic, Greek.
+    assert!(eq_path_ci(
+        "/Users/alice/\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.md",
+        "/Users/alice/한글.md"
+    ));
+    assert!(eq_path_ci(
+        "/Users/alice/か\u{3099}っこう.txt",
+        "/Users/alice/がっこう.txt"
+    ));
+    assert!(eq_path_ci(
+        "/Users/alice/tie\u{0302}\u{0301}ng.md",
+        "/Users/alice/tiếng.md"
+    ));
+    assert!(eq_path_ci(
+        "/Users/alice/е\u{0308}лка.rs",
+        "/Users/alice/ёлка.rs"
+    ));
+
+    // NFC-to-ASCII singleton confusables (`U+212A` Kelvin `K`) fail closed against allowlist smuggling.
+    assert!(contains_confusable_path_homoglyph("/Users/alice/.gemini/config/s\u{212A}ills/foo"));
+    assert!(contains_confusable_path_homoglyph("snapshot.\u{212A}ey"));
+    assert!(contains_confusable_path_homoglyph("/System/Library/Framewor\u{212A}s/a"));
+    assert!(validate_raw_grant_target("snapshot.\u{212A}ey").is_err());
 }
 
 #[test]
@@ -1225,4 +1249,26 @@ fn adr0027_allow_subagents_invariants_accept_ephemeral_tier2a_fsread_and_fail_cl
             "path `{bad_path}` error must include POLICY_TAMPER_DETECTED: {err}"
         );
     }
+}
+
+#[test]
+fn confusable_homoglyph_rejects_greek_extended_and_nfc_singletons() {
+    for bad in [
+        "/Users/alice/.gemini/config/s\u{212A}ills/foo/SKILL.md",
+        "/Users/alice/work/\u{212B}ngstrom.txt",
+        "/Users/alice/work/secret\u{2126}",
+        "/Users/alice/work/.env\u{1FBE}",
+        "/Users/alice/work/a\u{1F71}.txt",
+        "/Users/alice/work/foo\u{037E}bar",
+        "/Users/alice/work/foo\u{1FEF}bar",
+    ] {
+        assert!(
+            contains_confusable_path_homoglyph(bad),
+            "expected confusable/NFC-singleton path to be rejected: {bad:?}"
+        );
+    }
+    assert!(
+        !contains_confusable_path_homoglyph("/Users/alice/work/αβγ/δ"),
+        "pure non-ASCII Greek path segments without ASCII/dot mixing must stay allowed"
+    );
 }

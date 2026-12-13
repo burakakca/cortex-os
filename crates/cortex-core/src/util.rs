@@ -7,17 +7,113 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-/// Normalize arbitrary Unicode text into a language-agnostic canonical lowercase form:
-/// 1. Pure-Rust Unicode NFC composition (`I + \u{0307} -> İ`, common Latin/diacritic NFD -> NFC),
-/// 2. Standard Unicode `.to_lowercase()` without Turkish `'I' -> 'ı'` corruption, normalizing
-///    `'İ'` (`U+0130`) and `'i' + '\u{0307}'` cleanly to `'i'`, and
-/// 3. Collapsing Unicode whitespace runs into single ASCII spaces (trimming leading/trailing space).
-pub fn normalize_unicode_lower(input: &str) -> String {
-    let nfc = if input.is_ascii() {
+/// Return `input` borrowed unchanged when purely ASCII, or Unicode NFC-normalized otherwise.
+#[inline]
+pub fn nfc_cow(input: &str) -> Cow<'_, str> {
+    if input.is_ascii() {
         Cow::Borrowed(input)
     } else {
-        Cow::Owned(crate::grants::normalize_unicode_nfc_segment(input))
+        use unicode_normalization::UnicodeNormalization;
+        Cow::Owned(input.nfc().collect())
+    }
+}
+
+/// Return `true` when `ch` is a Unicode combining mark (`Mn`/`Mc`/`Me`), so tokenizers keep
+/// non-precomposable NFC combining sequences (such as lowercase Turkish `i\u{0307}` or Indic
+/// vowel signs) attached to their base word instead of shattering mid-token.
+#[inline]
+pub(crate) fn is_combining_mark(ch: char) -> bool {
+    !ch.is_ascii() && unicode_normalization::char::is_combining_mark(ch)
+}
+
+#[inline]
+fn is_latin_diacritic_base(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || matches!(ch as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF)
+}
+
+fn fold_diacritics_inner(token: &str, fold_dotless_i: bool, out: &mut String) {
+    out.clear();
+    if token.is_ascii() {
+        out.reserve(token.len());
+        for b in token.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+        return;
+    }
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::canonical_combining_class;
+
+    let mut stripped = String::with_capacity(token.len());
+    let mut last_base_is_latin = false;
+    for ch in token.nfd() {
+        if canonical_combining_class(ch) == 0 {
+            last_base_is_latin = is_latin_diacritic_base(ch);
+            stripped.push(ch);
+            continue;
+        }
+        if last_base_is_latin && matches!(ch as u32, 0x0300..=0x036F) {
+            continue;
+        }
+        stripped.push(ch);
+    }
+    let recomposed: String = stripped.nfc().collect();
+    let lowered = if recomposed.contains('Σ') {
+        recomposed.replace('\u{0130}', "i").to_lowercase()
+    } else {
+        let mut tmp = String::with_capacity(recomposed.len());
+        for ch in recomposed.chars() {
+            if ch == '\u{0130}' {
+                tmp.push('i');
+                continue;
+            }
+            for lc in ch.to_lowercase() {
+                tmp.push(lc);
+            }
+        }
+        tmp
     };
+    let mut prev_was_i = false;
+    for ch in lowered.chars() {
+        if ch == '\u{0307}' && prev_was_i {
+            prev_was_i = false;
+            continue;
+        }
+        let mapped = if fold_dotless_i && ch == '\u{0131}' {
+            'i'
+        } else {
+            ch
+        };
+        out.push(mapped);
+        prev_was_i = mapped == 'i';
+    }
+}
+
+/// Fold a single token into a lowercase, Latin-diacritic-insensitive key aligned with SQLite FTS5
+/// `unicode61 remove_diacritics 2` plus Turkish dotless-`ı` (`U+0131` -> `'i'`).
+///
+/// Strips combining diacritical marks (`U+0300..=U+036F`) strictly after Latin base characters and
+/// recomposes to Unicode NFC so Japanese Dakuten/Handakuten (`U+3099`/`U+309A`), Korean Hangul
+/// syllables, Cyrillic, Greek, Indic, Arabic, and Hebrew scripts remain intact while preserving
+/// Greek `Final_Sigma` (`Σ -> ς`) and normalizing Turkish `'İ'` / `'i\u{0307}'`.
+pub fn fold_diacritics_for_fts_into(token: &str, out: &mut String) {
+    fold_diacritics_inner(token, true, out);
+}
+
+/// Fold a single token into a key matching SQLite FTS5 `unicode61 remove_diacritics 2`
+/// equivalence (strips Latin combining diacritics and normalizes `'İ'` / `'i\u{0307}'`, while
+/// keeping Turkish dotless-`ı` `U+0131` distinct from `'i'` so FTS5 deduplication never drops a
+/// distinct indexed token).
+pub(crate) fn fold_diacritics_sqlite_key_into(token: &str, out: &mut String) {
+    fold_diacritics_inner(token, false, out);
+}
+
+/// Normalize arbitrary Unicode text into a language-agnostic canonical lowercase form:
+/// 1. Full Unicode NFC composition,
+/// 2. Standard Unicode `.to_lowercase()` without Turkish `'I' -> 'ı'` corruption, normalizing
+///    `'İ'` (`U+0130`) and `'i' + '\u{0307}'` cleanly to `'i'` while preserving diacritics, and
+/// 3. Collapsing Unicode whitespace runs into single ASCII spaces (trimming leading/trailing space).
+pub fn normalize_unicode_lower(input: &str) -> String {
+    let nfc = nfc_cow(input);
     let mut out = String::with_capacity(nfc.len());
     let mut pending_space = false;
     let mut prev_was_i = false;
@@ -328,5 +424,64 @@ mod tests {
         );
         assert_eq!(normalize_unicode_lower("   \t\n  "), "");
         assert_eq!(normalize_unicode_lower("日本語 と 한국어"), "日本語 と 한국어");
+    }
+
+    #[test]
+    fn full_unicode_nfc_and_fts_diacritic_folding_preserve_scripts_and_match_ascii() {
+        // Full Unicode NFC parity across macOS APFS NFD scripts.
+        assert_eq!(
+            normalize_unicode_lower("か\u{3099}っこう"),
+            normalize_unicode_lower("がっこう")
+        );
+        assert_eq!(
+            normalize_unicode_lower("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"),
+            "한글"
+        );
+        assert_eq!(
+            normalize_unicode_lower("tie\u{0302}\u{0301}ng"),
+            normalize_unicode_lower("tiếng")
+        );
+        assert_eq!(
+            normalize_unicode_lower("и\u{0306} е\u{0308}"),
+            normalize_unicode_lower("й ё")
+        );
+        assert_eq!(
+            normalize_unicode_lower("λο\u{0301}γος"),
+            normalize_unicode_lower("λόγος")
+        );
+
+        let fold = |s: &str| {
+            let mut buf = String::new();
+            fold_diacritics_for_fts_into(s, &mut buf);
+            buf
+        };
+
+        // Turkish, German, French, Spanish, Vietnamese Latin diacritics + dotless `ı`.
+        assert_eq!(fold("güvensiz"), "guvensiz");
+        assert_eq!(fold("içinde"), "icinde");
+        assert_eq!(fold("şifre"), "sifre");
+        assert_eq!(fold("düğüm"), "dugum");
+        assert_eq!(fold("yazılım"), "yazilim");
+        assert_eq!(fold("İstanbul"), "istanbul");
+        assert_eq!(fold("I\u{0307}stanbul"), "istanbul");
+        assert_eq!(fold("i\u{0307}ptal"), "iptal");
+        assert_eq!(fold("Önbellek"), "onbellek");
+        assert_eq!(fold("O\u{0308}nbellek"), "onbellek");
+        assert_eq!(fold("über"), "uber");
+        assert_eq!(fold("résumé"), "resume");
+        assert_eq!(fold("configuración"), "configuracion");
+        assert_eq!(fold("tiếng"), "tieng");
+        assert_eq!(fold("tie\u{0302}\u{0301}ng"), "tieng");
+
+        // Non-Latin scripts stay intact: Japanese Dakuten is never stripped and Hangul stays NFC.
+        assert_eq!(fold("がっこう"), "がっこう");
+        assert_eq!(fold("か\u{3099}っこう"), "がっこう");
+        assert_ne!(fold("がっこう"), fold("かっこう"));
+        assert_eq!(fold("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"), "한글");
+        assert_eq!(fold("한글").chars().count(), 2);
+        assert_eq!(fold("мой"), "мой");
+        assert_ne!(fold("мой"), fold("мои"));
+        assert_eq!(fold("ΛΟΓΟΣ"), "λογος");
+        assert_eq!(fold("ΛΟΓΟΣ_İPTAL"), "λογος_iptal");
     }
 }

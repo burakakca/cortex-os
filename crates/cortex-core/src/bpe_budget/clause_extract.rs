@@ -1,10 +1,14 @@
 //! Structured normative ADR clause extraction (`## Decision` + `###` section tracking,
-//! nested colon labels, delimiter-aware prose splitting) split from `bpe_budget.rs`.
+//! nested colon labels, plain-paragraph colon lead-ins, and delimiter-aware prose splitting).
 
 #![forbid(unsafe_code)]
 
+use super::colon_prefix::{
+    compact_intro_prefix, extract_short_colon_prefix, finalize_colon_clause,
+    is_substantive_orphan_colon_label,
+};
 use super::sentence::{
-    clean_clause_markdown, is_boilerplate_adr_bullet, is_bare_bullet_marker, is_decision_heading,
+    clean_clause_markdown, is_bare_bullet_marker, is_boilerplate_adr_bullet, is_decision_heading,
     is_markdown_table_or_rule, split_complete_sentences, strip_list_markers_deep,
 };
 
@@ -16,16 +20,23 @@ pub(super) struct StructuredClause {
     pub(super) text: String,
 }
 
-/// Medium-length (101..=260 B) colon-ending introducer awaiting its indented children. Unlike a
-/// short `LabelEntry`, the intro is prepended to EVERY direct child sibling (`child_indent`
-/// records the first child's indent so deeper descendants fall through to the label stack),
-/// preventing parent-label loss on 2- and 3-level nested colon lists. When no child ever claims
-/// the intro (`child_indent: None`), it is finalized as a standalone clause on flush.
+/// Byte ceiling for combining a long plain-paragraph colon intro (`> 100 B`) onto a self-labeled
+/// first list item before flushing the intro standalone to avoid single-sentence budget bloat.
+const PLAIN_PARA_COMBINED_FIRST_SENT_MAX_BYTES: usize = 340;
+
+/// Medium-length colon-ending introducer (list item `101..=260 B` or plain paragraph `<= 260 B`)
+/// awaiting its following child list items.
+///
+/// Tracks `min_child_indent` (`indent + 1` for list intros, `indent` for plain-paragraph intros)
+/// and `orphan_min_bytes` (`48` for list intros, `60` for plain-paragraph intros) so unclaimed
+/// intros finalize cleanly on tables, code fences, headings, or EOF while short fragments drop.
 #[derive(Debug, Clone)]
 struct PendingLongIntro {
-    indent: usize,
+    min_child_indent: usize,
     text: String,
     child_indent: Option<usize>,
+    orphan_min_bytes: usize,
+    from_plain_para: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,158 +60,14 @@ fn leading_indent_width(raw_line: &str) -> usize {
     width
 }
 
-fn has_balanced_backticks(s: &str) -> bool {
-    s.bytes().filter(|&b| b == b'`').count() % 2 == 0
-}
-
-fn has_balanced_delimiters(s: &str) -> bool {
-    if !has_balanced_backticks(s) {
-        return false;
-    }
-    let mut paren_depth = 0i32;
-    let mut bracket_depth = 0i32;
-    let mut brace_depth = 0i32;
-    let mut in_bt = false;
-    for ch in s.chars() {
-        if ch == '`' {
-            in_bt = !in_bt;
-            continue;
-        }
-        if in_bt {
-            continue;
-        }
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => {
-                paren_depth -= 1;
-                if paren_depth < 0 {
-                    return false;
-                }
-            }
-            '[' => bracket_depth += 1,
-            ']' => {
-                bracket_depth -= 1;
-                if bracket_depth < 0 {
-                    return false;
-                }
-            }
-            '{' => brace_depth += 1,
-            '}' => {
-                brace_depth -= 1;
-                if brace_depth < 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    paren_depth == 0 && bracket_depth == 0 && brace_depth == 0
-}
-
-pub(super) fn extract_short_colon_prefix_bounded(clean: &str, max_len: usize) -> Option<String> {
-    let (prefix, _) = clean.split_once(": ")?;
-    let trimmed = prefix.trim();
-    if !trimmed.is_empty() && trimmed.len() <= max_len && has_balanced_delimiters(trimmed) {
-        Some(format!("{trimmed}:"))
+#[inline]
+fn fence_marker_char(trimmed: &str) -> Option<u8> {
+    if trimmed.starts_with("```") {
+        Some(b'`')
+    } else if trimmed.starts_with("~~~") {
+        Some(b'~')
     } else {
         None
-    }
-}
-
-fn extract_short_colon_prefix(clean: &str) -> Option<String> {
-    extract_short_colon_prefix_bounded(clean, 96)
-}
-
-/// Nearest short `Label:` heading a clause's first sentence, skipping leading intro segments
-/// (a full 101..=260 B nested intro, or a compact `"...:"` intro prefix) so a nested child keeps
-/// its OWN label (`Zero Conflicting / Duplicate Aliases (...):`) when a later sentence is chosen.
-/// Separators are `": "` outside backticks and parentheses.
-pub(super) fn nearest_colon_label_bounded(s0: &str, max_len: usize) -> Option<String> {
-    let bytes = s0.as_bytes();
-    let (mut in_bt, mut depth, mut start) = (false, 0usize, 0usize);
-    for (idx, ch) in s0.char_indices() {
-        match ch {
-            '`' => in_bt = !in_bt,
-            '(' | '[' if !in_bt => depth += 1,
-            ')' | ']' if !in_bt => depth = depth.saturating_sub(1),
-            ':' if !in_bt && depth == 0 && bytes.get(idx + 1) == Some(&b' ') => {
-                let seg = s0[start..idx].trim();
-                let is_intro = seg.ends_with("...") || (seg.len() > 100 && seg.len() <= 260);
-                if !is_intro {
-                    return (!seg.is_empty() && seg.len() <= max_len && has_balanced_delimiters(seg))
-                        .then(|| format!("{seg}:"));
-                }
-                start = idx + 2;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Byte cap for the compact intro prefix carried by 2nd+ children of a medium-length intro.
-const COMPACT_INTRO_MAX_BYTES: usize = 68;
-
-/// Compact a medium-length colon intro (`"Permit ... hold simultaneously:"`) to a word-boundary
-/// prefix of at most [`COMPACT_INTRO_MAX_BYTES`] ending in `"...:"`, cutting ONLY at whitespace
-/// outside backticks and balanced delimiters (`(...)`, `[...]`, `{...}`) so an unclosed opener
-/// never disables sentence splitting or child-label recovery downstream. Returns the intro
-/// unchanged when it is already short or has no safe cut point.
-fn compact_intro_prefix(intro: &str) -> String {
-    let body = intro.trim_end_matches(':').trim_end();
-    if body.len() <= COMPACT_INTRO_MAX_BYTES {
-        return intro.to_string();
-    }
-    let mut in_bt = false;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut cut = None;
-    for (idx, ch) in body.char_indices() {
-        if idx > COMPACT_INTRO_MAX_BYTES {
-            break;
-        }
-        match ch {
-            '`' => in_bt = !in_bt,
-            '(' if !in_bt => paren_depth += 1,
-            ')' if !in_bt => paren_depth = paren_depth.saturating_sub(1),
-            '[' if !in_bt => bracket_depth += 1,
-            ']' if !in_bt => bracket_depth = bracket_depth.saturating_sub(1),
-            '{' if !in_bt => brace_depth += 1,
-            '}' if !in_bt => brace_depth = brace_depth.saturating_sub(1),
-            _ if ch.is_whitespace()
-                && !in_bt
-                && paren_depth == 0
-                && bracket_depth == 0
-                && brace_depth == 0 =>
-            {
-                cut = Some(idx);
-            }
-            _ => {}
-        }
-    }
-    match cut.map(|idx| body[..idx].trim_end_matches([',', ';', ' '])) {
-        Some(prefix) if !prefix.is_empty() => format!("{prefix}...:"),
-        _ => intro.to_string(),
-    }
-}
-
-fn is_substantive_orphan_colon_label(label: &str) -> bool {
-    let stripped = label.trim().trim_end_matches(':').trim_end();
-    stripped.len() >= 40 && stripped.split_whitespace().count() >= 6
-}
-
-/// Finalize a dangling colon-ending prose or introducer clause without ever emitting a trailing `:`.
-/// Returns `None` for short header-like fragments (`< min_bytes`) that lack standalone meaning.
-fn finalize_colon_clause(raw: &str, min_bytes: usize) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches(':').trim_end();
-    if trimmed.len() < min_bytes {
-        return None;
-    }
-    if trimmed.ends_with(['.', '!', '?', '。', '！', '？']) {
-        Some(trimmed.to_string())
-    } else {
-        Some(format!("{trimmed}."))
     }
 }
 
@@ -231,87 +98,325 @@ fn push_structured_clause(
     });
 }
 
-/// Extract ordered, indentation-aware, table-free normative decision clauses from a Markdown ADR
-/// or rule body, tracking `###`/`####` subsections and preventing dangling-colon cutoffs.
-/// Prioritizes `## Decision` / `## Invariants` / `## Contract` / `## Karar` clauses FIRST so
-/// verbose `Scope boundary:` headers never starve actionable rules (`P0.1` / `DF-Q13`).
-pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause> {
-    let mut decision_clauses: Vec<StructuredClause> = Vec::new();
-    let mut scope_line: Option<String> = None;
-    let mut in_decision_section = false;
-    let mut in_code_fence = false;
-    let mut section_idx = 0usize;
-    let mut section_heading = String::new();
-    let mut label_stack: Vec<LabelEntry> = Vec::new();
-    // Medium-length (`101..=260` B) colon-ending introducer awaiting its indented children.
-    let mut pending_long_intro: Option<PendingLongIntro> = None;
+struct DecisionClauseBuilder {
+    decision_clauses: Vec<StructuredClause>,
+    section_idx: usize,
+    section_heading: String,
+    label_stack: Vec<LabelEntry>,
+    pending_long_intro: Option<PendingLongIntro>,
+}
 
-    let flush_pending_long = |pending: &mut Option<PendingLongIntro>,
-                              out: &mut Vec<StructuredClause>,
-                              sec_idx: usize,
-                              sec_head: &str| {
-        if let Some(intro) = pending.take()
-            && intro.child_indent.is_none()
-            && let Some(finalized) = finalize_colon_clause(&intro.text, 48)
-        {
-            push_structured_clause(out, sec_idx, sec_head, finalized);
+impl DecisionClauseBuilder {
+    fn new() -> Self {
+        Self {
+            decision_clauses: Vec::new(),
+            section_idx: 0,
+            section_heading: String::new(),
+            label_stack: Vec::new(),
+            pending_long_intro: None,
         }
-    };
+    }
 
-    let maybe_emit_orphan_label = |entry: LabelEntry,
-                                   out: &mut Vec<StructuredClause>,
-                                   sec_idx: usize,
-                                   sec_head: &str| {
+    fn push_clause(&mut self, raw_text: String) {
+        push_structured_clause(
+            &mut self.decision_clauses,
+            self.section_idx,
+            &self.section_heading,
+            raw_text,
+        );
+    }
+
+    fn flush_pending_long(&mut self) {
+        if let Some(intro) = self.pending_long_intro.take()
+            && intro.child_indent.is_none()
+            && let Some(finalized) = finalize_colon_clause(&intro.text, intro.orphan_min_bytes)
+        {
+            self.push_clause(finalized);
+        }
+    }
+
+    fn maybe_emit_orphan_label(&mut self, entry: LabelEntry) {
         if !entry.has_children
             && entry.flush_if_orphan
             && is_substantive_orphan_colon_label(&entry.label)
             && let Some(finalized) = finalize_colon_clause(&entry.label, 40)
         {
-            push_structured_clause(out, sec_idx, sec_head, finalized);
+            self.push_clause(finalized);
         }
-    };
+    }
 
-    let flush_childless_top_labels = |stack: &mut Vec<LabelEntry>,
-                                      out: &mut Vec<StructuredClause>,
-                                      sec_idx: usize,
-                                      sec_head: &str| {
-        while stack.last().is_some_and(|e| !e.has_children) {
-            if let Some(entry) = stack.pop() {
-                maybe_emit_orphan_label(entry, out, sec_idx, sec_head);
+    fn flush_childless_top_labels(&mut self) {
+        while self.label_stack.last().is_some_and(|e| !e.has_children) {
+            if let Some(entry) = self.label_stack.pop() {
+                self.maybe_emit_orphan_label(entry);
             }
         }
-    };
+    }
 
-    let clear_labels_flushing_orphans = |stack: &mut Vec<LabelEntry>,
-                                         out: &mut Vec<StructuredClause>,
-                                         sec_idx: usize,
-                                         sec_head: &str| {
-        for entry in stack.drain(..) {
-            maybe_emit_orphan_label(entry, out, sec_idx, sec_head);
+    fn clear_labels_flushing_orphans(&mut self) {
+        for entry in std::mem::take(&mut self.label_stack) {
+            self.maybe_emit_orphan_label(entry);
         }
-    };
+    }
+
+    fn emit_with_label_stack(&mut self, indent: usize, clean: String) {
+        let one_shot_label = if self
+            .label_stack
+            .last()
+            .is_some_and(|e| e.indent == indent && !e.has_children)
+        {
+            self.label_stack.pop().map(|e| e.label)
+        } else {
+            None
+        };
+        let text = if let Some(lbl) = one_shot_label {
+            if clean.starts_with(lbl.as_str()) {
+                clean
+            } else {
+                format!("{lbl} {clean}")
+            }
+        } else if let Some(entry) = self.label_stack.last() {
+            if clean.starts_with(entry.label.as_str()) {
+                clean
+            } else {
+                format!("{} {clean}", entry.label)
+            }
+        } else {
+            clean
+        };
+        self.push_clause(text);
+    }
+
+    fn handle_list_item(&mut self, indent: usize, clean: String) {
+        if let Some(intro) = self.pending_long_intro.as_ref()
+            && indent < intro.min_child_indent
+        {
+            self.flush_pending_long();
+        }
+        while self.label_stack.last().is_some_and(|e| {
+            e.indent > indent
+                || (e.indent == indent
+                    && (e.has_children || !e.flush_if_orphan || clean.ends_with(':')))
+        }) {
+            if let Some(popped) = self.label_stack.pop() {
+                self.maybe_emit_orphan_label(popped);
+            }
+        }
+        // Mark every enclosing ancestor label (`e.indent < indent`) as having children so
+        // multi-level nested colon lists never leak outer labels onto later dedented siblings.
+        for entry in &mut self.label_stack {
+            if entry.indent < indent {
+                entry.has_children = true;
+            }
+        }
+
+        if clean.ends_with(':') {
+            if clean.len() <= 100 {
+                self.flush_pending_long();
+                self.label_stack.push(LabelEntry {
+                    indent,
+                    label: clean,
+                    has_children: false,
+                    flush_if_orphan: true,
+                });
+                return;
+            }
+            let short_prefix = extract_short_colon_prefix(&clean);
+            if clean.len() <= 260 {
+                self.flush_pending_long();
+                if let Some(sp) = short_prefix {
+                    self.label_stack.push(LabelEntry {
+                        indent,
+                        label: sp,
+                        has_children: false,
+                        flush_if_orphan: false,
+                    });
+                }
+                self.pending_long_intro = Some(PendingLongIntro {
+                    min_child_indent: indent + 1,
+                    text: clean,
+                    child_indent: None,
+                    orphan_min_bytes: 48,
+                    from_plain_para: false,
+                });
+                return;
+            }
+            self.flush_pending_long();
+            if let Some(finalized) = finalize_colon_clause(&clean, 48) {
+                let with_parent = match self.label_stack.last() {
+                    Some(entry)
+                        if short_prefix.is_none()
+                            && entry.indent < indent
+                            && !finalized.starts_with(entry.label.as_str()) =>
+                    {
+                        format!("{} {finalized}", entry.label)
+                    }
+                    _ => finalized,
+                };
+                self.push_clause(with_parent);
+            }
+            if let Some(sp) = short_prefix {
+                self.label_stack.push(LabelEntry {
+                    indent,
+                    label: sp,
+                    has_children: false,
+                    flush_if_orphan: false,
+                });
+            }
+            return;
+        }
+
+        let matches_pending = self.pending_long_intro.as_ref().is_some_and(|pending| {
+            indent >= pending.min_child_indent
+                && pending.child_indent.is_none_or(|ci| indent == ci)
+        });
+        if matches_pending {
+            let child_has_short_label = extract_short_colon_prefix(&clean).is_some();
+            // Avoid single-sentence budget blowup when a long (`> 100 B`) plain-paragraph intro
+            // precedes a self-labeled long first item: flush the intro standalone instead.
+            let should_flush_long_plain = self.pending_long_intro.as_ref().is_some_and(|pending| {
+                if !(pending.from_plain_para
+                    && pending.child_indent.is_none()
+                    && pending.text.len() > 100
+                    && child_has_short_label)
+                {
+                    return false;
+                }
+                let first_sent_len = split_complete_sentences(&clean)
+                    .first()
+                    .map_or(clean.len(), String::len);
+                pending.text.len() + 1 + first_sent_len > PLAIN_PARA_COMBINED_FIRST_SENT_MAX_BYTES
+            });
+            if should_flush_long_plain {
+                self.flush_pending_long();
+                self.emit_with_label_stack(indent, clean);
+                return;
+            }
+
+            // Avoid repeating a plain-paragraph intro onto subsequent siblings that already carry
+            // their own short `Label:`, preventing intra-ADR DF inflation across list items while
+            // still giving compact prefixes to unlabeled siblings.
+            let skip_repeat_on_self_labeled =
+                self.pending_long_intro.as_ref().is_some_and(|pending| {
+                    pending.from_plain_para
+                        && pending.child_indent.is_some()
+                        && child_has_short_label
+                });
+            if skip_repeat_on_self_labeled {
+                self.emit_with_label_stack(indent, clean);
+                return;
+            }
+
+            let pending = self
+                .pending_long_intro
+                .as_mut()
+                .expect("checked pending intro");
+            let intro_text = if pending.child_indent.is_none() {
+                pending.text.clone()
+            } else {
+                compact_intro_prefix(&pending.text)
+            };
+            let full_intro = pending.text.clone();
+            pending.child_indent = Some(indent);
+            let text = match self.label_stack.last() {
+                Some(entry)
+                    if !full_intro.starts_with(entry.label.as_str())
+                        && !clean.starts_with(entry.label.as_str()) =>
+                {
+                    format!("{} {intro_text} {clean}", entry.label)
+                }
+                _ => format!("{intro_text} {clean}"),
+            };
+            self.push_clause(text);
+            return;
+        }
+
+        self.emit_with_label_stack(indent, clean);
+    }
+
+    fn handle_plain_prose(&mut self, indent: usize, trimmed: &str) {
+        self.flush_pending_long();
+        if indent == 0 {
+            self.clear_labels_flushing_orphans();
+        } else {
+            while self.label_stack.last().is_some_and(|e| e.indent >= indent) {
+                if let Some(popped) = self.label_stack.pop() {
+                    self.maybe_emit_orphan_label(popped);
+                }
+            }
+            for entry in &mut self.label_stack {
+                if entry.indent < indent {
+                    entry.has_children = true;
+                }
+            }
+        }
+        let clean = clean_clause_markdown(trimmed);
+        if clean.is_empty() {
+            return;
+        }
+        let is_blockquote = trimmed.starts_with('>');
+        let mut sents = split_complete_sentences(&clean);
+        let last_sent = sents.pop();
+        for sent in sents {
+            if sent.ends_with(':') {
+                if let Some(finalized) = finalize_colon_clause(&sent, 60) {
+                    self.push_clause(finalized);
+                }
+            } else if sent.len() >= 16 {
+                self.push_clause(sent);
+            }
+        }
+        if let Some(last) = last_sent {
+            if !is_blockquote
+                && last.ends_with(':')
+                && last.len() <= 260
+                && !last.trim_end_matches(':').trim().is_empty()
+            {
+                self.pending_long_intro = Some(PendingLongIntro {
+                    min_child_indent: indent,
+                    text: last,
+                    child_indent: None,
+                    orphan_min_bytes: 60,
+                    from_plain_para: true,
+                });
+            } else if last.ends_with(':') {
+                if let Some(finalized) = finalize_colon_clause(&last, 60) {
+                    self.push_clause(finalized);
+                }
+            } else if last.len() >= 16 {
+                self.push_clause(last);
+            }
+        }
+    }
+}
+
+/// Extract ordered, indentation-aware, table-free normative decision clauses from a Markdown ADR
+/// or rule body, tracking `###`/`####` subsections and preventing dangling-colon cutoffs.
+/// Prioritizes `## Decision` / `## Invariants` / `## Contract` / `## Karar` clauses first so
+/// verbose `Scope boundary:` headers never starve actionable rules.
+pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause> {
+    let mut builder = DecisionClauseBuilder::new();
+    let mut scope_line: Option<String> = None;
+    let mut in_decision_section = false;
+    let mut open_fence: Option<u8> = None;
 
     for raw_line in cleaned.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            if !in_code_fence && in_decision_section {
-                flush_pending_long(
-                    &mut pending_long_intro,
-                    &mut decision_clauses,
-                    section_idx,
-                    &section_heading,
-                );
-                flush_childless_top_labels(
-                    &mut label_stack,
-                    &mut decision_clauses,
-                    section_idx,
-                    &section_heading,
-                );
+        if let Some(marker) = fence_marker_char(trimmed) {
+            match open_fence {
+                None => {
+                    if in_decision_section {
+                        builder.flush_pending_long();
+                        builder.flush_childless_top_labels();
+                    }
+                    open_fence = Some(marker);
+                }
+                Some(open) if open == marker => open_fence = None,
+                Some(_) => {}
             }
-            in_code_fence = !in_code_fence;
             continue;
         }
-        if in_code_fence {
+        if open_fence.is_some() {
             continue;
         }
         if scope_line.is_none() {
@@ -325,313 +430,56 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
         }
         if trimmed.starts_with("## ") {
             if in_decision_section {
-                flush_pending_long(
-                    &mut pending_long_intro,
-                    &mut decision_clauses,
-                    section_idx,
-                    &section_heading,
-                );
-                clear_labels_flushing_orphans(
-                    &mut label_stack,
-                    &mut decision_clauses,
-                    section_idx,
-                    &section_heading,
-                );
+                builder.flush_pending_long();
+                builder.clear_labels_flushing_orphans();
             } else {
-                label_stack.clear();
+                builder.label_stack.clear();
             }
             in_decision_section = is_decision_heading(trimmed);
-            if in_decision_section && (!decision_clauses.is_empty() || !section_heading.is_empty())
+            if in_decision_section
+                && (!builder.decision_clauses.is_empty() || !builder.section_heading.is_empty())
             {
-                section_idx += 1;
-                section_heading.clear();
+                builder.section_idx += 1;
+                builder.section_heading.clear();
             }
             continue;
         }
-        if !in_decision_section {
-            continue;
-        }
-        if trimmed.is_empty() {
+        if !in_decision_section || trimmed.is_empty() {
             continue;
         }
         if is_markdown_table_or_rule(trimmed) {
-            flush_pending_long(
-                &mut pending_long_intro,
-                &mut decision_clauses,
-                section_idx,
-                &section_heading,
-            );
-            flush_childless_top_labels(
-                &mut label_stack,
-                &mut decision_clauses,
-                section_idx,
-                &section_heading,
-            );
+            builder.flush_pending_long();
+            builder.flush_childless_top_labels();
             continue;
         }
         if is_bare_bullet_marker(trimmed) {
             continue;
         }
         if trimmed.starts_with("### ") || trimmed.starts_with("#### ") {
-            flush_pending_long(
-                &mut pending_long_intro,
-                &mut decision_clauses,
-                section_idx,
-                &section_heading,
-            );
-            clear_labels_flushing_orphans(
-                &mut label_stack,
-                &mut decision_clauses,
-                section_idx,
-                &section_heading,
-            );
-            if !decision_clauses.is_empty() || !section_heading.is_empty() {
-                section_idx += 1;
+            builder.flush_pending_long();
+            builder.clear_labels_flushing_orphans();
+            if !builder.decision_clauses.is_empty() || !builder.section_heading.is_empty() {
+                builder.section_idx += 1;
             }
-            section_heading = clean_clause_markdown(trimmed.trim_start_matches('#').trim());
+            builder.section_heading = clean_clause_markdown(trimmed.trim_start_matches('#').trim());
             continue;
         }
 
         let indent = leading_indent_width(raw_line);
         if let Some(item) = strip_list_markers_deep(trimmed) {
             let clean = clean_clause_markdown(item);
-            if clean.is_empty() {
-                continue;
-            }
-            if let Some(intro) = pending_long_intro.as_ref()
-                && indent <= intro.indent
-            {
-                flush_pending_long(
-                    &mut pending_long_intro,
-                    &mut decision_clauses,
-                    section_idx,
-                    &section_heading,
-                );
-            }
-            while label_stack.last().is_some_and(|e| {
-                e.indent > indent
-                    || (e.indent == indent
-                        && (e.has_children || !e.flush_if_orphan || clean.ends_with(':')))
-            }) {
-                if let Some(popped) = label_stack.pop() {
-                    maybe_emit_orphan_label(
-                        popped,
-                        &mut decision_clauses,
-                        section_idx,
-                        &section_heading,
-                    );
-                }
-            }
-            // Mark EVERY enclosing ancestor label (`e.indent < indent`) as having children so
-            // multi-level nested colon lists never leak outer labels onto later dedented siblings.
-            for entry in &mut label_stack {
-                if entry.indent < indent {
-                    entry.has_children = true;
-                }
-            }
-
-            if clean.ends_with(':') {
-                if clean.len() <= 100 {
-                    flush_pending_long(
-                        &mut pending_long_intro,
-                        &mut decision_clauses,
-                        section_idx,
-                        &section_heading,
-                    );
-                    label_stack.push(LabelEntry {
-                        indent,
-                        label: clean,
-                        has_children: false,
-                        flush_if_orphan: true,
-                    });
-                } else {
-                    let short_prefix = extract_short_colon_prefix(&clean);
-                    if clean.len() <= 260 {
-                        flush_pending_long(
-                            &mut pending_long_intro,
-                            &mut decision_clauses,
-                            section_idx,
-                            &section_heading,
-                        );
-                        if let Some(sp) = short_prefix {
-                            label_stack.push(LabelEntry {
-                                indent,
-                                label: sp,
-                                has_children: false,
-                                flush_if_orphan: false,
-                            });
-                        }
-                        pending_long_intro = Some(PendingLongIntro {
-                            indent,
-                            text: clean,
-                            child_indent: None,
-                        });
-                    } else {
-                        flush_pending_long(
-                            &mut pending_long_intro,
-                            &mut decision_clauses,
-                            section_idx,
-                            &section_heading,
-                        );
-                        if let Some(finalized) = finalize_colon_clause(&clean, 48) {
-                            let with_parent = match label_stack.last() {
-                                Some(entry)
-                                    if short_prefix.is_none()
-                                        && entry.indent < indent
-                                        && !finalized.starts_with(entry.label.as_str()) =>
-                                {
-                                    format!("{} {finalized}", entry.label)
-                                }
-                                _ => finalized,
-                            };
-                            push_structured_clause(
-                                &mut decision_clauses,
-                                section_idx,
-                                &section_heading,
-                                with_parent,
-                            );
-                        }
-                        if let Some(sp) = short_prefix {
-                            label_stack.push(LabelEntry {
-                                indent,
-                                label: sp,
-                                has_children: false,
-                                flush_if_orphan: false,
-                            });
-                        }
-                    }
-                }
-            } else if let Some(pending) = pending_long_intro.as_mut()
-                && indent > pending.indent
-                && match pending.child_indent {
-                    None => true,
-                    Some(child_indent) => indent == child_indent,
-                }
-            {
-                // Apply the intro to EVERY direct child sibling (not just the first) and keep
-                // the enclosing ancestor label so 2-/3-level nests never lose parent context.
-                // Only the FIRST child carries the full 101..=260 B intro; later siblings carry a
-                // compact backtick-safe prefix (`...:`) so a 7-item list never repeats ~165 B of
-                // identical intro per clause and starves distinct conditions out of the budget.
-                let intro_text = if pending.child_indent.is_none() {
-                    pending.text.clone()
-                } else {
-                    compact_intro_prefix(&pending.text)
-                };
-                pending.child_indent = Some(indent);
-                let text = match label_stack.last() {
-                    Some(entry)
-                        if !pending.text.starts_with(entry.label.as_str())
-                            && !clean.starts_with(entry.label.as_str()) =>
-                    {
-                        format!("{} {intro_text} {clean}", entry.label)
-                    }
-                    _ => format!("{intro_text} {clean}"),
-                };
-                push_structured_clause(
-                    &mut decision_clauses,
-                    section_idx,
-                    &section_heading,
-                    text,
-                );
-            } else {
-                let one_shot_label = if label_stack
-                    .last()
-                    .is_some_and(|e| e.indent == indent && !e.has_children)
-                {
-                    label_stack.pop().map(|e| e.label)
-                } else {
-                    None
-                };
-                let text = if let Some(lbl) = one_shot_label {
-                    if clean.starts_with(lbl.as_str()) {
-                        clean
-                    } else {
-                        format!("{lbl} {clean}")
-                    }
-                } else if let Some(entry) = label_stack.last() {
-                    if clean.starts_with(entry.label.as_str()) {
-                        clean
-                    } else {
-                        format!("{} {clean}", entry.label)
-                    }
-                } else {
-                    clean
-                };
-                push_structured_clause(&mut decision_clauses, section_idx, &section_heading, text);
+            if !clean.is_empty() {
+                builder.handle_list_item(indent, clean);
             }
         } else {
-            flush_pending_long(
-                &mut pending_long_intro,
-                &mut decision_clauses,
-                section_idx,
-                &section_heading,
-            );
-            if indent == 0 {
-                clear_labels_flushing_orphans(
-                    &mut label_stack,
-                    &mut decision_clauses,
-                    section_idx,
-                    &section_heading,
-                );
-            } else {
-                while label_stack.last().is_some_and(|e| e.indent >= indent) {
-                    if let Some(popped) = label_stack.pop() {
-                        maybe_emit_orphan_label(
-                            popped,
-                            &mut decision_clauses,
-                            section_idx,
-                            &section_heading,
-                        );
-                    }
-                }
-                for entry in &mut label_stack {
-                    if entry.indent < indent {
-                        entry.has_children = true;
-                    }
-                }
-            }
-            let clean = clean_clause_markdown(trimmed);
-            if clean.is_empty() {
-                continue;
-            }
-            let sents = split_complete_sentences(&clean);
-            for sent in sents {
-                if sent.ends_with(':') {
-                    if let Some(finalized) = finalize_colon_clause(&sent, 60) {
-                        push_structured_clause(
-                            &mut decision_clauses,
-                            section_idx,
-                            &section_heading,
-                            finalized,
-                        );
-                    }
-                } else if sent.len() >= 16 {
-                    push_structured_clause(
-                        &mut decision_clauses,
-                        section_idx,
-                        &section_heading,
-                        sent,
-                    );
-                }
-            }
+            builder.handle_plain_prose(indent, trimmed);
         }
     }
-    flush_pending_long(
-        &mut pending_long_intro,
-        &mut decision_clauses,
-        section_idx,
-        &section_heading,
-    );
-    clear_labels_flushing_orphans(
-        &mut label_stack,
-        &mut decision_clauses,
-        section_idx,
-        &section_heading,
-    );
+    builder.flush_pending_long();
+    builder.clear_labels_flushing_orphans();
 
-    if !decision_clauses.is_empty() {
-        return decision_clauses;
+    if !builder.decision_clauses.is_empty() {
+        return builder.decision_clauses;
     }
 
     // Fallback 1: `Scope boundary:` split into clean sentences when no `## Decision` exists.
@@ -653,14 +501,18 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
     // Fallback 2: non-ADR / already-distilled bullet or plain-prose body.
     let mut fallback: Vec<StructuredClause> = Vec::new();
     let mut skipped_top_h1 = false;
-    in_code_fence = false;
+    open_fence = None;
     for raw_line in cleaned.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
+        if let Some(marker) = fence_marker_char(trimmed) {
+            match open_fence {
+                None => open_fence = Some(marker),
+                Some(open) if open == marker => open_fence = None,
+                Some(_) => {}
+            }
             continue;
         }
-        if in_code_fence || trimmed.is_empty() || is_markdown_table_or_rule(trimmed) {
+        if open_fence.is_some() || trimmed.is_empty() || is_markdown_table_or_rule(trimmed) {
             continue;
         }
         if !skipped_top_h1 && trimmed.starts_with("# ") {
@@ -671,10 +523,8 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
             || trimmed.starts_with("## ")
             || trimmed.starts_with("### ")
             || trimmed.starts_with("#### ")
+            || is_bare_bullet_marker(trimmed)
         {
-            continue;
-        }
-        if is_bare_bullet_marker(trimmed) {
             continue;
         }
         if let Some(item) = strip_list_markers_deep(trimmed) {
@@ -710,8 +560,6 @@ mod tests {
 
     #[test]
     fn pending_long_intro_applies_to_every_direct_child_sibling() {
-        // A 101..=260 B colon introducer followed by THREE same-indent children: every child
-        // must retain the intro (previously only the first did, orphaning the rest).
         let intro = "Permit `invoke_subagent` to bypass governance scanning strictly when ALL of the following conditions hold simultaneously:";
         assert!(intro.len() > 100 && intro.len() <= 260, "intro len={}", intro.len());
         let body = format!(
@@ -726,8 +574,6 @@ mod tests {
                 "child lost the parent intro: {text}"
             );
         }
-        // The FIRST child carries the full intro; later siblings carry the compact `...:` prefix
-        // (no ~120 B intro repetition per clause), never the full intro tail.
         assert!(out[0].starts_with(intro), "first child must keep the full intro: {}", out[0]);
         for text in &out[1..] {
             assert!(text.contains("...:"), "sibling must carry the compact intro: {text}");
@@ -736,60 +582,15 @@ mod tests {
                 "sibling must not repeat the full intro: {text}"
             );
         }
-        // Each child carries its own distinct numbered content.
         assert!(out[0].contains("Harness & Tool Identity"));
         assert!(out[1].contains("Explicit Nested Arguments Object"));
         assert!(out[2].contains("Scalar-Only Remaining Fields"));
     }
 
     #[test]
-    fn compact_intro_prefix_is_bounded_and_backtick_safe() {
-        let intro = "Permit `invoke_subagent` to bypass prompt-text governance-CLI and inline-suppression string scanning strictly when ALL of the following conditions hold simultaneously:";
-        let c = compact_intro_prefix(intro);
-        assert!(c.ends_with("...:") && c.len() <= COMPACT_INTRO_MAX_BYTES + 4, "{c}");
-        assert_eq!(c.matches('`').count() % 2, 0, "unbalanced backticks: {c}");
-        // A long backticked span straddling the cap is never split.
-        let ticked = format!("Run `{}` before every release when ALL gates hold:", "a b ".repeat(30));
-        let c = compact_intro_prefix(&ticked);
-        assert_eq!(c.matches('`').count() % 2, 0, "unbalanced backticks: {c}");
-        // Short intros stay unchanged.
-        assert_eq!(compact_intro_prefix("Short intro:"), "Short intro:");
-    }
-
-    #[test]
-    fn nearest_colon_label_skips_intro_segments_and_keeps_child_label() {
-        let full = "Permit `invoke_subagent` to bypass prompt-text governance-CLI and inline-suppression string scanning strictly when ALL of the following conditions hold simultaneously: Zero Conflicting / Duplicate Aliases (Global `invoke_subagent` Invariant): Normalize every key.";
-        assert_eq!(
-            nearest_colon_label_bounded(full, 80).as_deref(),
-            Some("Zero Conflicting / Duplicate Aliases (Global `invoke_subagent` Invariant):")
-        );
-        let compact = "Permit `invoke_subagent` to bypass prompt-text...: Exact Untrimmed `TypeName`: `typename` is present.";
-        assert_eq!(
-            nearest_colon_label_bounded(compact, 80).as_deref(),
-            Some("Exact Untrimmed `TypeName`:")
-        );
-        // Legacy behavior preserved: a short first label wins; colons inside backticks/parens
-        // never count as separators; no label at all yields None.
-        assert_eq!(nearest_colon_label_bounded("Label: body: more.", 80).as_deref(), Some("Label:"));
-        assert_eq!(nearest_colon_label_bounded("Run `a: b` now (e.g.: x).", 80), None);
-        assert_eq!(nearest_colon_label_bounded("No label here.", 80), None);
-        // An unmatched `)` inside a skipped intro must not poison `depth == 0` for the child label;
-        // an unmatched `)` inside a non-intro label is still rejected by `has_balanced_delimiters`.
-        assert_eq!(
-            nearest_colon_label_bounded("Step 1) Permit invoke_subagent...: Child Label: Body.", 80)
-                .as_deref(),
-            Some("Child Label:")
-        );
-        assert_eq!(nearest_colon_label_bounded("Broken): Body.", 80), None);
-    }
-
-    #[test]
     fn orphan_intro_with_no_children_still_finalizes_standalone() {
-        // When a long colon introducer never gets an indented child, it must still be emitted
-        // as a finalized standalone clause (regression guard for the `child_indent` change).
         let intro = "This is a medium-length colon-ending introducer line that clearly exceeds one hundred bytes in total length but never receives any indented child clause beneath it, ending with a colon here:";
         assert!(intro.len() > 100 && intro.len() <= 260, "intro len={}", intro.len());
-        assert!(intro.ends_with(':'));
         let body = format!("## Decision\n\n- {intro}\n\n## Context\n\nSomething else entirely.\n");
         let clauses = extract_structured_clauses(&body);
         let out = texts(&clauses);
@@ -805,15 +606,10 @@ mod tests {
 
     #[test]
     fn three_level_nest_keeps_outer_label_and_intro_on_deepest_children() {
-        // Mirrors ADR-0013:68-72: outer bold label -> medium intro -> deepest bullets.
         let body = "## Decision\n\n- **Monotonic Ceiling Enforcement (Never Relax Above Ceiling):**\n  - When `--sensitivity` is omitted, ingestion uses `effective = repo_ceiling`.\n  - When `--sensitivity` is provided, compare against `repo_ceiling` under `Public < Shareable < LocalOnly`:\n    - If `requested < repo_ceiling`, **fail closed** with `EXIT 78` (`POLICY_TAMPER_DETECTED`).\n    - If `requested >= repo_ceiling`, proceed with `effective = requested.inherit_max(repo_ceiling)`.\n";
         let clauses = extract_structured_clauses(body);
         let out = texts(&clauses);
-        // The two deepest `If requested ...` children must BOTH carry the medium intro.
-        let deep: Vec<&String> = out
-            .iter()
-            .filter(|t| t.contains("If `requested"))
-            .collect();
+        let deep: Vec<&String> = out.iter().filter(|t| t.contains("If `requested")).collect();
         assert_eq!(deep.len(), 2, "expected both deep children: {out:?}");
         for text in deep {
             assert!(
@@ -825,49 +621,205 @@ mod tests {
 
     #[test]
     fn bare_bullet_markers_never_emit_dash_dash_clauses() {
-        // Non-ADR Fallback-2 body carrying empty bullets and a nested `- - item`.
         let body = "- \n-   \n- Keep this real clause.\n- - nested marker item.\n*\n";
         let clauses = extract_structured_clauses(body);
         let out = texts(&clauses);
+        assert!(!out.iter().any(|t| t == "-" || t.starts_with("- -") || t.is_empty()));
+        assert!(out.iter().any(|t| t.contains("Keep this real clause")));
+        assert!(out.iter().any(|t| t.contains("nested marker item")));
+        assert!(!out.iter().any(|t| t.contains("**") || t.starts_with("- ")));
+    }
+
+    #[test]
+    fn plain_paragraph_colon_leadins_attach_cleanly_and_flush_on_non_list_followers() {
+        // 1. Plain colon lead-in above unlabeled list attaches full intro to #1 and compact to #2+.
+        let unlabeled = "## Decision\n\nAdd `fn is_neural_e5(&self) -> bool { false }` to `cortex_core::Embedder` (`crates/cortex-core/src/tensor.rs`):\n\n- Return `true` exclusively for genuine 12-layer E5 backends.\n- Return `false` explicitly for deterministic and pread fallbacks.\n";
+        let out = texts(&extract_structured_clauses(unlabeled));
+        assert_eq!(out.len(), 2, "expected 2 attached items: {out:?}");
+        assert!(out[0].contains("is_neural_e5") && out[0].contains("Return `true`"));
+        assert!(out[1].contains("...:") && out[1].contains("Return `false`"));
+
+        // 2. Non-list followers (table, code fence, tilde fence, blockquote, EOF) still finalize
+        //    substantive (`>= 60 B`) intros standalone without attaching across boundaries.
+        let table_and_fence = "## Decision\n\nEnforce verbatim canonical equivalence without static stop-word tables across every supported backend:\n\n| Mode | Outcome |\n| :--- | :--- |\n| Match | DropDuplicate |\n\nVerify every execution path in strict fail-closed evaluation precedence order:\n\n~~~text\nTier-1 > Tier-2A > Tier-3\n~~~\n\n> Quoted advisory ending with a colon should never become a list introducer:\n\n- Standalone list rule after blockquote.\n";
+        let tf_out = texts(&extract_structured_clauses(table_and_fence));
         assert!(
-            !out.iter().any(|t| t == "-" || t.starts_with("- -") || t.is_empty()),
-            "no bare/dash-dash/empty clauses allowed: {out:?}"
+            tf_out.iter().any(|t| t.contains("stop-word") && t.ends_with('.')),
+            "table lead-in must finalize standalone: {tf_out:?}"
         );
         assert!(
-            out.iter().any(|t| t.contains("Keep this real clause")),
-            "real clause must survive: {out:?}"
+            tf_out
+                .iter()
+                .any(|t| t.contains("strict fail-closed evaluation precedence order.")),
+            "tilde-fence lead-in must finalize standalone: {tf_out:?}"
         );
         assert!(
-            out.iter().any(|t| t.contains("nested marker item")),
-            "nested marker content must survive minus the markers: {out:?}"
-        );
-        assert!(
-            !out.iter().any(|t| t.contains("**") || t.starts_with("- ")),
-            "markers must be fully stripped: {out:?}"
+            tf_out
+                .iter()
+                .any(|t| t == "Standalone list rule after blockquote."),
+            "blockquote must never attach as list introducer: {tf_out:?}"
         );
     }
 
     #[test]
-    fn compact_intro_prefix_preserves_balanced_delimiters() {
-        let intros = [
-            "Human '/dev/tty' Merge Resolution Contract ('--resolve <REL_PATH>' + '--accept-local' or '--accept-upstream' flags for verified offline merges):",
-            "Enforce tiered validation across workspace paths [Tier-1 protected, Tier-2A grant-gated, Tier-3 open] before running mutations:",
-            "Validate strict envelope fields {nonce, active_decisions, revoked_decisions, code_symbols} under every token budget ceiling:",
-            "Permit `invoke_subagent` with nested metadata (group [alpha {beta, gamma}] and extra context) when all conditions hold:",
-        ];
-        for intro in intros {
-            let c = compact_intro_prefix(intro);
-            assert!(c.ends_with("...:"), "long intro should compact cleanly: {c}");
-            assert_eq!(c.matches('`').count() % 2, 0, "unbalanced backticks: {c}");
-            assert_eq!(c.matches('(').count(), c.matches(')').count(), "unbalanced parens: {c}");
-            assert_eq!(c.matches('[').count(), c.matches(']').count(), "unbalanced brackets: {c}");
-            assert_eq!(c.matches('{').count(), c.matches('}').count(), "unbalanced braces: {c}");
+    fn all_27_sealed_adrs_distill_cleanly_without_dangling_colons_hollow_leads_or_truncation() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let adr_dir = repo_root.join("docs/adr");
+        let mut adr_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&adr_dir)
+            .expect("read docs/adr")
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("ADR-") && n.ends_with(".md"))
+            })
+            .collect();
+        adr_paths.sort();
+        assert!(adr_paths.len() >= 27, "expected >= 27 ADRs, found {}", adr_paths.len());
+
+        for path in &adr_paths {
+            let raw = std::fs::read_to_string(path).expect("read adr");
+            let fname = path.file_name().unwrap().to_string_lossy();
+            let clauses = extract_structured_clauses(&raw);
+            assert!(!clauses.is_empty(), "{fname} produced 0 clauses");
+            for c in &clauses {
+                assert!(
+                    !c.text.ends_with(':'),
+                    "{fname} emitted trailing colon clause: {}",
+                    c.text
+                );
+            }
+            let distilled =
+                crate::bpe_budget::distill_decision_body_to_token_budget_detailed_for_query(
+                    &raw, 400, "",
+                );
+            assert!(
+                !distilled.truncated,
+                "{fname} truncated at 400-token budget:\n{}",
+                distilled.text
+            );
+            let distilled_wide =
+                crate::bpe_budget::distill_decision_body_to_token_budget_detailed_for_query(
+                    &raw, 1200, "",
+                );
+            assert!(
+                !distilled_wide.truncated,
+                "{fname} truncated at 1200-token budget:\n{}",
+                distilled_wide.text
+            );
         }
-        // When an opening delimiter starts at byte 0 and spans past the cap, fallback returns the
-        // original balanced intro unchanged rather than emitting an empty or unbalanced prefix.
-        let unclosed_at_zero = format!("({} still open before colon):", "word ".repeat(30));
-        let fallback = compact_intro_prefix(&unclosed_at_zero);
-        assert_eq!(fallback, unclosed_at_zero);
-        assert_eq!(fallback.matches('(').count(), fallback.matches(')').count());
+
+        // ADR-0022: no standalone fragment Clause #0 and Item #4 ("Read-Only Path Operand
+        // Confinement") surfaces cleanly for error-oracle secret leak queries.
+        let adr22 = std::fs::read_to_string(
+            adr_dir.join("ADR-0022-clap-derived-shell-cli-governance-boundary.md"),
+        )
+        .expect("read ADR-0022");
+        let c22 = extract_structured_clauses(&adr22);
+        assert!(
+            !c22.iter().any(|c| c.text
+                == "To prevent flag smuggling, error-oracle secret leaks, and shell-vs-script classifier drift."),
+            "ADR-0022 must not emit standalone colon fragment"
+        );
+        let d22 = crate::bpe_budget::distill_decision_body_to_token_budget_detailed_for_query(
+            &adr22,
+            320,
+            "prevent secret error-oracle leaks in shell CLI",
+        );
+        assert!(
+            d22.text.contains("Read-Only Path Operand Confinement"),
+            "ADR-0022 query distillation must surface Item #4 Read-Only Path Operand Confinement:\n{}",
+            d22.text
+        );
+
+        // ADR-0008: multi-sentence plain paragraph ending in a colon attaches to its bullets.
+        let adr08 = std::fs::read_to_string(
+            adr_dir.join("ADR-0008-language-agnostic-ugate-e5-decision-head.md"),
+        )
+        .expect("read ADR-0008");
+        let c08 = extract_structured_clauses(&adr08);
+        assert!(
+            !c08.iter().any(|c| c.text.ends_with(':')),
+            "ADR-0008 must not emit trailing-colon clauses"
+        );
+
+        // Synthetic edge cases: bare `:`, >340B Item #1 flush, ``` fence after colon, EOF after colon.
+        let edge_md = "## Decision\n\n**:**\n\n- Keep clean bullet item without leading colon prefix.\n\n\
+            Enforce strict cryptographic verification across every workspace boundary, daemon socket, and managed template before allowing execution:\n\n\
+            - **Item One Label:** Validate every signed manifest entry against the canonical lockfile, rejecting symlinks, path traversal, unverified digests, or tampered policy headers across all supported platforms and agent harnesses.\n\
+            - **Item Two Label:** Reject unverified override flags.\n\n\
+            Run this verification command before stamping any release artifact in your repository:\n\n\
+            ```bash\n\
+            cortex adr audit\n\
+            ```\n\n\
+            Always audit every managed lockfile invariant across all workspace branches before releasing:";
+        let c_edge = extract_structured_clauses(edge_md);
+        assert!(
+            c_edge.iter().all(|c| !c.text.starts_with(": ") && !c.text.ends_with(':')),
+            "bare colon, fence, and EOF must never emit dangling colons: {c_edge:?}"
+        );
+        assert!(
+            c_edge
+                .iter()
+                .any(|c| c.text.starts_with("Item One Label:") && c.text.len() <= 260),
+            "oversized >340B combined plain-intro + labeled Item #1 must flush intro separately: {c_edge:?}"
+        );
+        assert!(
+            c_edge
+                .iter()
+                .any(|c| c.text.contains("Run this verification command")),
+            "colon paragraph before fenced code block must flush cleanly: {c_edge:?}"
+        );
+        assert!(
+            c_edge
+                .iter()
+                .any(|c| c.text.contains("Always audit every managed lockfile")),
+            "substantive colon paragraph at EOF must flush cleanly: {c_edge:?}"
+        );
+
+        // ADR-0024: 60 B colon intro before colon list item must not emit hollow stub Clause #0.
+        let adr24 = std::fs::read_to_string(
+            adr_dir.join("ADR-0024-multi-preset-constitutions-and-personal-calibration.md"),
+        )
+        .expect("read ADR-0024");
+        let c24 = extract_structured_clauses(&adr24);
+        assert!(
+            !c24.iter()
+                .any(|c| c.text == "Separate repository initialization into two orthogonal axes."),
+            "ADR-0024 must not emit hollow 59 B stub"
+        );
+
+        // ADR-0026: query hitting sentence #2 ("Both files are Tier-1 write-denied...") must retain
+        // its parent subject label instead of starting with a bare dangling pronoun.
+        let adr26 = std::fs::read_to_string(
+            adr_dir.join("ADR-0026-curated-per-runner-srt-egress-allowlist.md"),
+        )
+        .expect("read ADR-0026");
+        let d26 = crate::bpe_budget::distill_decision_body_to_token_budget_detailed_for_query(
+            &adr26,
+            320,
+            "historical_template_hashes.json Tier-1 write-denied Category A managed",
+        );
+        assert!(
+            !d26.text.contains("- Both files are Tier-1 write-denied"),
+            "ADR-0026 must not emit dangling pronoun without parent subject:\n{}",
+            d26.text
+        );
+        assert!(
+            d26.text.contains("Zero-Egress Static Template"),
+            "ADR-0026 must preserve parent intro subject on sentence #2:\n{}",
+            d26.text
+        );
+
+        // ADR-0015: table lead-in retains literal `"stop-word"`.
+        let adr15 = std::fs::read_to_string(
+            adr_dir.join("ADR-0015-ugate-negation-safe-drop-duplicate.md"),
+        )
+        .expect("read ADR-0015");
+        let c15 = extract_structured_clauses(&adr15);
+        assert!(c15.iter().any(|c| c.text.contains("stop-word")));
     }
 }

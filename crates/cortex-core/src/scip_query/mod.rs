@@ -16,8 +16,8 @@ pub(crate) use analyze::analyze_code_search_query;
 #[cfg(test)]
 pub(crate) use analyze::extract_code_search_tokens;
 pub(crate) use classify::{
-    extract_path_segments_for_df, is_code_shaped_raw_word, is_test_scip_symbol,
-    query_has_code_shaped_token, trim_code_word_core,
+    extract_display_name_tokens_for_df, extract_path_segments_for_df, is_code_shaped_raw_word,
+    is_test_scip_symbol, query_has_code_shaped_token, trim_code_word_core,
 };
 #[cfg(test)]
 pub(crate) use coherence::count_distinct_matched_query_tokens_with_ubiquitous;

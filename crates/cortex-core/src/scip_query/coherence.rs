@@ -4,24 +4,12 @@
 #![forbid(unsafe_code)]
 
 use super::classify::{
-    ends_with_path_segment, normalized_path_core_matches, path_core_matches_file_path,
-    push_alnum_and_camel_segments,
+    ends_with_path_segment, extract_atomic_identifier_segments, normalized_path_core_matches,
+    path_core_matches_file_path, push_alnum_and_camel_segments, strip_impl_type_prefix,
 };
 use super::{CodeSearchQuerySpec, LONG_PROSE_ESSAY_MIN_WORDS, is_test_scip_symbol};
 use crate::scip_prune::strip_scip_symbol_prefix;
 use std::collections::HashSet;
-
-/// Strip any leading derived `[Type]` / `[Type][Trait]` prefix from a SCIP display name or leaf.
-pub(super) fn strip_impl_type_prefix(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('[')
-        && let Some(rest) = trimmed.rsplit(']').next()
-        && !rest.trim().is_empty()
-    {
-        return rest.trim();
-    }
-    trimmed
-}
 
 /// Extract alphanumeric / CamelCase segments strictly from the symbol's own leaf identity
 /// (`display_name` and `sym_leaf`, excluding module/directory path segments).
@@ -33,52 +21,15 @@ pub(super) fn symbol_leaf_segments(display_name: &str, sym_leaf: &str) -> Vec<St
 }
 
 /// Extract deduplicated atomic identifier segments from `display_name` (excluding ubiquitous
-/// tokens and excluding the concatenated CamelCase whole word when split into sub-parts).
+/// path tokens and omitting concatenated CamelCase whole words when split into sub-parts).
 fn own_identifier_segments(
     display_name: &str,
     ubiquitous_path_tokens: &HashSet<String>,
 ) -> Vec<String> {
-    let stripped = strip_impl_type_prefix(display_name);
-    let mut out: Vec<String> = Vec::new();
-    let mut push_unique = |val: String| {
-        if val.chars().count() >= 2
-            && !ubiquitous_path_tokens.contains(&val)
-            && !out.iter().any(|existing| existing == &val)
-        {
-            out.push(val);
-        }
-    };
-    for raw_seg in stripped.split(|ch: char| !ch.is_alphanumeric()) {
-        if raw_seg.chars().count() < 2 {
-            continue;
-        }
-        if raw_seg.chars().any(char::is_lowercase) && raw_seg.chars().any(char::is_uppercase) {
-            let chars: Vec<char> = raw_seg.chars().collect();
-            let mut start = 0usize;
-            let mut split_any = false;
-            for idx in 1..chars.len() {
-                let prev = chars[idx - 1];
-                let cur = chars[idx];
-                let next_lower = chars.get(idx + 1).is_some_and(|ch| ch.is_lowercase());
-                let boundary = (prev.is_lowercase() && cur.is_uppercase())
-                    || (prev.is_uppercase() && cur.is_uppercase() && next_lower)
-                    || (prev.is_ascii_digit() != cur.is_ascii_digit());
-                if boundary {
-                    split_any = true;
-                    push_unique(chars[start..idx].iter().collect::<String>().to_lowercase());
-                    start = idx;
-                }
-            }
-            if split_any {
-                push_unique(chars[start..].iter().collect::<String>().to_lowercase());
-            } else {
-                push_unique(raw_seg.to_lowercase());
-            }
-        } else {
-            push_unique(raw_seg.to_lowercase());
-        }
-    }
-    out
+    extract_atomic_identifier_segments(display_name, 2)
+        .into_iter()
+        .filter(|seg| !ubiquitous_path_tokens.contains(seg))
+        .collect()
 }
 
 #[inline]
@@ -206,18 +157,22 @@ fn dotted_parts_meet_coherence(
 }
 
 /// Count distinct query tokens matching alphanumeric / CamelCase segments of
-/// `(display_name, file_path, stripped_symbol)`, excluding corpus-DF-derived ubiquitous
-/// workspace/brand tokens on both `path_segments` and `symbol_segments` (`Wave 1 / DF-B`,
-/// `DF-317-03`). When a query already contains `>= 2` tokens of length `>= 4`, ignores 3-char
-/// filler words (e.g. `"for"`, `"and"`, `"bir"`, `"und"`) language-agnostically (`DF-Q12`).
-pub(crate) fn count_distinct_matched_query_tokens_with_ubiquitous(
+/// `(display_name, file_path, stripped_symbol)`, returning `(matched_total, matched_symbol,
+/// matched_specific_symbol)`.
+///
+/// `matched_specific_symbol` counts symbol-segment matches where neither the candidate segment nor
+/// the query token belongs to `ubiquitous_symbol_tokens`, preventing generic cross-cutting verbs
+/// or inflection variants (`handlers` -> `handle`) from passing prose coherence without a specific
+/// domain anchor.
+pub(crate) fn count_distinct_matched_query_tokens_with_symbol_df(
     file_path: &str,
     symbol: &str,
     display_name: &str,
     tokens: &[String],
     allow_prefix: bool,
     ubiquitous_path_tokens: &HashSet<String>,
-) -> (usize, usize) {
+    ubiquitous_symbol_tokens: &HashSet<String>,
+) -> (usize, usize, usize) {
     let (symbol_segments, path_segments) = candidate_segments(
         file_path,
         strip_scip_symbol_prefix(symbol),
@@ -226,19 +181,34 @@ pub(crate) fn count_distinct_matched_query_tokens_with_ubiquitous(
     );
     let long_tok_count = tokens.iter().filter(|tok| tok.chars().count() >= 4).count();
     let min_tok_len = if long_tok_count >= 2 { 4usize } else { 3usize };
-    let (mut matched_total, mut matched_symbol) = (0usize, 0usize);
+    let (mut matched_total, mut matched_symbol, mut matched_specific_symbol) = (0usize, 0usize, 0usize);
     for tok in tokens {
         let char_len = tok.chars().count();
         if char_len < min_tok_len || ubiquitous_path_tokens.contains(tok) {
             continue;
         }
         let use_prefix = allow_prefix && char_len >= 4;
-        if symbol_segments.iter().any(|seg| {
-            !ubiquitous_path_tokens.contains(seg.as_str())
-                && seg_matches_query_token(seg.as_str(), tok.as_str(), use_prefix)
-        }) {
+        let mut hit_sym = false;
+        let mut hit_specific_sym = false;
+        let tok_is_ubiq_sym = ubiquitous_symbol_tokens.contains(tok.as_str());
+        for seg in &symbol_segments {
+            if ubiquitous_path_tokens.contains(seg.as_str()) {
+                continue;
+            }
+            if seg_matches_query_token(seg.as_str(), tok.as_str(), use_prefix) {
+                hit_sym = true;
+                if !tok_is_ubiq_sym && !ubiquitous_symbol_tokens.contains(seg.as_str()) {
+                    hit_specific_sym = true;
+                    break;
+                }
+            }
+        }
+        if hit_sym {
             matched_symbol += 1;
             matched_total += 1;
+            if hit_specific_sym {
+                matched_specific_symbol += 1;
+            }
         } else if path_segments
             .iter()
             .any(|seg| seg_matches_query_token(seg.as_str(), tok.as_str(), use_prefix))
@@ -246,7 +216,29 @@ pub(crate) fn count_distinct_matched_query_tokens_with_ubiquitous(
             matched_total += 1;
         }
     }
-    (matched_total, matched_symbol)
+    (matched_total, matched_symbol, matched_specific_symbol)
+}
+
+#[cfg(test)]
+pub(crate) fn count_distinct_matched_query_tokens_with_ubiquitous(
+    file_path: &str,
+    symbol: &str,
+    display_name: &str,
+    tokens: &[String],
+    allow_prefix: bool,
+    ubiquitous_path_tokens: &HashSet<String>,
+) -> (usize, usize) {
+    let empty = HashSet::new();
+    let (total, sym, _) = count_distinct_matched_query_tokens_with_symbol_df(
+        file_path,
+        symbol,
+        display_name,
+        tokens,
+        allow_prefix,
+        ubiquitous_path_tokens,
+        &empty,
+    );
+    (total, sym)
 }
 
 impl CodeSearchQuerySpec {
@@ -298,26 +290,35 @@ impl CodeSearchQuerySpec {
         drop_set
     }
 
-    pub(crate) fn passes_prose_coherence(
+    pub(crate) fn passes_prose_coherence_with_symbol_df(
         &self,
         file_path: &str,
         symbol: &str,
         display_name: &str,
         ubiquitous_path_tokens: &HashSet<String>,
+        ubiquitous_symbol_tokens: &HashSet<String>,
     ) -> bool {
         let prose_prefix = self.ws_word_count < 4 && self.allow_prefix;
-        let (matched_total, matched_symbol) = count_distinct_matched_query_tokens_with_ubiquitous(
-            file_path,
-            symbol,
-            display_name,
-            &self.prose_coherence_tokens,
-            prose_prefix,
-            ubiquitous_path_tokens,
-        );
+        let (matched_total, matched_symbol, matched_specific_symbol) =
+            count_distinct_matched_query_tokens_with_symbol_df(
+                file_path,
+                symbol,
+                display_name,
+                &self.prose_coherence_tokens,
+                prose_prefix,
+                ubiquitous_path_tokens,
+                ubiquitous_symbol_tokens,
+            );
+        let enforce_specific = !ubiquitous_symbol_tokens.is_empty();
         if self.ws_word_count >= LONG_PROSE_ESSAY_MIN_WORDS {
-            matched_total >= 3 && matched_symbol >= 2
+            matched_total >= 3
+                && matched_symbol >= 2
+                && (!enforce_specific || matched_specific_symbol >= 2)
         } else if self.ws_word_count >= 8 {
-            if matched_total >= 3 && matched_symbol >= 1 {
+            if matched_total >= 3
+                && matched_symbol >= 1
+                && (!enforce_specific || matched_specific_symbol >= 1)
+            {
                 return true;
             }
             if matched_total >= 2 && matched_symbol >= 1 {
@@ -333,22 +334,73 @@ impl CodeSearchQuerySpec {
                     .filter(|seg| seg.chars().count() >= min_tok_len)
                     .collect();
                 if !matchable_segs.is_empty() {
-                    let own_matched = matchable_segs
-                        .iter()
-                        .filter(|seg| {
-                            self.non_slash_path_tokens.iter().any(|tok| {
-                                tok.chars().count() >= min_tok_len
-                                    && !ubiquitous_path_tokens.contains(tok)
-                                    && seg_matches_query_token(seg.as_str(), tok.as_str(), false)
-                            })
-                        })
-                        .count();
-                    return own_matched >= 2 && own_matched * 2 > matchable_segs.len();
+                    let mut own_matched = 0usize;
+                    let mut own_specific_matched = 0usize;
+                    for seg in &matchable_segs {
+                        let seg_is_ubiq_sym = ubiquitous_symbol_tokens.contains(seg.as_str());
+                        let mut seg_hit = false;
+                        let mut seg_specific_hit = false;
+                        for tok in &self.non_slash_path_tokens {
+                            if tok.chars().count() < min_tok_len
+                                || ubiquitous_path_tokens.contains(tok)
+                            {
+                                continue;
+                            }
+                            if seg_matches_query_token(seg.as_str(), tok.as_str(), false) {
+                                seg_hit = true;
+                                if !seg_is_ubiq_sym && !ubiquitous_symbol_tokens.contains(tok) {
+                                    seg_specific_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if seg_hit {
+                            own_matched += 1;
+                            if seg_specific_hit {
+                                own_specific_matched += 1;
+                            }
+                        }
+                    }
+                    return own_matched >= 2
+                        && own_matched * 2 > matchable_segs.len()
+                        && (!enforce_specific || own_specific_matched >= 1);
                 }
             }
             false
+        } else if self.ws_word_count >= 4 {
+            matched_total >= 2
+                && matched_symbol >= 1
+                && (!enforce_specific || matched_specific_symbol >= 1)
         } else {
-            matched_total >= 2 && matched_symbol >= 1
+            if matched_total < 2 || matched_symbol < 1 {
+                return false;
+            }
+            if !enforce_specific || matched_specific_symbol >= 1 {
+                return true;
+            }
+            // Short (< 4 words) targeted prose (e.g. "parse path"): allow exact full-own-identifier
+            // coverage so `parse_path` still matches while unrelated longer symbols abstain.
+            let own_segs = own_identifier_segments(display_name, ubiquitous_path_tokens);
+            let long_tok_count = self
+                .prose_coherence_tokens
+                .iter()
+                .filter(|tok| tok.chars().count() >= 4)
+                .count();
+            let min_tok_len = if long_tok_count >= 2 { 4usize } else { 3usize };
+            let matchable_segs: Vec<&String> = own_segs
+                .iter()
+                .filter(|seg| seg.chars().count() >= min_tok_len)
+                .collect();
+            if matchable_segs.len() < 2 {
+                return false;
+            }
+            matchable_segs.iter().all(|seg| {
+                self.prose_coherence_tokens.iter().any(|tok| {
+                    tok.chars().count() >= min_tok_len
+                        && !ubiquitous_path_tokens.contains(tok)
+                        && seg_matches_query_token(seg.as_str(), tok.as_str(), prose_prefix)
+                })
+            })
         }
     }
 
@@ -462,6 +514,7 @@ impl CodeSearchQuerySpec {
                 return true;
             }
             if !core.contains('/')
+                && !core.contains('\\')
                 && core.contains('.')
                 && dotted_parts_meet_coherence(
                     core,
@@ -505,19 +558,20 @@ impl CodeSearchQuerySpec {
     }
 
     /// Evaluate whether a candidate SCIP symbol passes language-agnostic test-exclusion,
-    /// mixed-prompt code-token/path coherence (`DF-314-03a`), and multi-word prose coherence.
-    pub(crate) fn candidate_passes_with_ubiquitous(
+    /// mixed-prompt code-token/path coherence, and multi-word prose coherence using both
+    /// workspace path-segment DF and symbol-token DF.
+    pub(crate) fn candidate_passes_with_stats(
         &self,
         file_path: &str,
         symbol: &str,
         display_name: &str,
         ubiquitous_path_tokens: &HashSet<String>,
+        ubiquitous_symbol_tokens: &HashSet<String>,
     ) -> bool {
         if is_test_scip_symbol(file_path, symbol) && !self.allow_test_symbols {
             if self.code_shaped_cores.is_empty() {
                 return false;
             }
-            // `DF-Q4`: require exact match against display_name, file path/name, or stripped symbol.
             let disp_lower = display_name.to_ascii_lowercase();
             let fp_lower = file_path.trim().replace('\\', "/").to_ascii_lowercase();
             let fp_fname = fp_lower.rsplit('/').next().unwrap_or(fp_lower.as_str());
@@ -546,11 +600,12 @@ impl CodeSearchQuerySpec {
                         display_name,
                         ubiquitous_path_tokens,
                     ))
-                || self.passes_prose_coherence(
+                || self.passes_prose_coherence_with_symbol_df(
                     file_path,
                     symbol,
                     display_name,
                     ubiquitous_path_tokens,
+                    ubiquitous_symbol_tokens,
                 );
         }
         if !self.slash_path_token_groups.is_empty()
@@ -563,10 +618,6 @@ impl CodeSearchQuerySpec {
                 .iter()
                 .any(|core| path_core_matches_file_path(core, &fp_lower));
         }
-        // Short (`< 4` words) multi-dot filename queries (`policy.lock.json`,
-        // `check policy.lock.json`, `policy.lock.json MissingGate`): enforce code-shaped/leading-stem
-        // or prose coherence so FTS5 `OR` cannot leak unrelated constants via tail matches, without
-        // regressing 1-dot config/member queries (`constitution.yaml`, `req.query`).
         if self.has_multidot_path {
             return display_name.eq_ignore_ascii_case(&self.raw_trimmed)
                 || self.matches_code_shaped_candidate(
@@ -575,14 +626,33 @@ impl CodeSearchQuerySpec {
                     display_name,
                     ubiquitous_path_tokens,
                 )
-                || self.passes_prose_coherence(
+                || self.passes_prose_coherence_with_symbol_df(
                     file_path,
                     symbol,
                     display_name,
                     ubiquitous_path_tokens,
+                    ubiquitous_symbol_tokens,
                 );
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidate_passes_with_ubiquitous(
+        &self,
+        file_path: &str,
+        symbol: &str,
+        display_name: &str,
+        ubiquitous_path_tokens: &HashSet<String>,
+    ) -> bool {
+        let empty = HashSet::new();
+        self.candidate_passes_with_stats(
+            file_path,
+            symbol,
+            display_name,
+            ubiquitous_path_tokens,
+            &empty,
+        )
     }
 
     #[cfg(test)]
@@ -593,6 +663,6 @@ impl CodeSearchQuerySpec {
         display_name: &str,
     ) -> bool {
         let empty = HashSet::new();
-        self.candidate_passes_with_ubiquitous(file_path, symbol, display_name, &empty)
+        self.candidate_passes_with_stats(file_path, symbol, display_name, &empty, &empty)
     }
 }

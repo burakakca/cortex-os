@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::nodes::{NODE_SELECT_COLS, map_node_row};
+use crate::retrieval::fts_match::{FtsQueryMatcher, collect_query_raw_tokens};
 use crate::schema::NodeRecord;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
@@ -97,112 +98,85 @@ pub fn search_revoked_decisions_relevant(
     Ok(hits)
 }
 
-struct RevokedQueryToken {
-    low: String,
-    is_direct_code: bool,
-    is_acronym: bool,
-    is_3char_acronym: bool,
+struct RevokedDfAccumulator {
+    df: Vec<usize>,
+    seen_gen: Vec<u32>,
+    cur_gen: u32,
+    lower_buf: String,
+    fold_buf: String,
 }
 
-fn extract_revoked_query_tokens(query: &str) -> Vec<RevokedQueryToken> {
-    let mut all_tokens: Vec<RevokedQueryToken> = Vec::new();
-    let mut low_buf = String::with_capacity(64);
-    crate::retrieval::fts_tokens::for_each_fts_token(
-        query,
-        true,
-        &mut low_buf,
-        |low, is_direct_code, is_acronym, is_pure_num| {
-            if is_pure_num && low.chars().count() < 3 {
-                return true;
-            }
-            let is_3char_acronym = low.chars().count() == 3 && is_acronym;
-            if let Some(existing) = all_tokens.iter_mut().find(|t| t.low == low) {
-                existing.is_direct_code |= is_direct_code;
-                existing.is_acronym |= is_acronym;
-                existing.is_3char_acronym |= is_3char_acronym;
-            } else {
-                all_tokens.push(RevokedQueryToken {
-                    low: low.to_string(),
-                    is_direct_code,
-                    is_acronym,
-                    is_3char_acronym,
-                });
-            }
-            true
-        },
-    );
-    all_tokens
-}
-
-fn accumulate_doc_tokens_df<'a>(
-    title: &str,
-    body: &str,
-    want: &HashSet<&'a str>,
-    seen_in_doc: &mut HashSet<&'a str>,
-    lower_buf: &mut String,
-    df: &mut HashMap<&'a str, usize>,
-) {
-    seen_in_doc.clear();
-    for text in [title, body] {
-        crate::retrieval::fts_tokens::for_each_fts_token(
-            text,
-            false,
-            lower_buf,
-            |low, _, _, is_pure_num| {
-                if is_pure_num && low.chars().count() < 3 {
-                    return true;
-                }
-                if let Some(&qt) = want.get(low)
-                    && seen_in_doc.insert(qt)
-                    && seen_in_doc.len() == want.len()
-                {
-                    return false;
-                }
-                true
-            },
-        );
-        if seen_in_doc.len() == want.len() {
-            break;
+impl RevokedDfAccumulator {
+    fn new(token_count: usize) -> Self {
+        Self {
+            df: vec![0; token_count],
+            seen_gen: vec![0; token_count],
+            cur_gen: 0,
+            lower_buf: String::with_capacity(64),
+            fold_buf: String::with_capacity(64),
         }
     }
-    for &qt in seen_in_doc.iter() {
-        *df.entry(qt).or_insert(0) += 1;
+
+    fn observe_doc(&mut self, title: &str, body: &str, matcher: &FtsQueryMatcher) {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.seen_gen.fill(0);
+            self.cur_gen = 1;
+        }
+        let cur_gen = self.cur_gen;
+        let total_want = matcher.len();
+        let mut matched = 0usize;
+        for text in [title, body] {
+            crate::retrieval::fts_tokens::for_each_fts_token(
+                text,
+                false,
+                &mut self.lower_buf,
+                |low, _, _, is_pure_num| {
+                    if is_pure_num && low.chars().count() < 3 {
+                        return true;
+                    }
+                    matcher.for_each_match(low, &mut self.fold_buf, |idx, _| {
+                        if self.seen_gen[idx] != cur_gen {
+                            self.seen_gen[idx] = cur_gen;
+                            self.df[idx] += 1;
+                            matched += 1;
+                            if matched == total_want {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                },
+            );
+            if matched == total_want {
+                break;
+            }
+        }
     }
 }
 
-fn compute_active_corpus_df_from_snapshot<'a>(
+fn compute_active_corpus_df_from_snapshot(
     snap: &crate::rcu::ActiveSnapshot,
     namespace: &str,
     effective_egress: &str,
-    eval_tokens: &[&'a RevokedQueryToken],
-) -> (usize, HashMap<&'a str, usize>) {
+    matcher: &FtsQueryMatcher,
+) -> (usize, Vec<usize>) {
     let live_nodes =
         crate::retrieval::collect_live_namespace_nodes(snap, namespace, effective_egress);
-    let want: HashSet<&'a str> = eval_tokens.iter().map(|t| t.low.as_str()).collect();
-    let mut df: HashMap<&'a str, usize> = HashMap::with_capacity(want.len());
-    let mut seen_in_doc: HashSet<&'a str> = HashSet::with_capacity(want.len());
-    let mut lower_buf = String::with_capacity(64);
+    let mut acc = RevokedDfAccumulator::new(matcher.len());
     for node in &live_nodes {
-        accumulate_doc_tokens_df(
-            &node.title,
-            &node.body,
-            &want,
-            &mut seen_in_doc,
-            &mut lower_buf,
-            &mut df,
-        );
+        acc.observe_doc(&node.title, &node.body, matcher);
     }
-    (live_nodes.len(), df)
+    (live_nodes.len(), acc.df)
 }
 
-fn load_active_corpus_df_for_tokens<'a>(
+fn load_active_corpus_df_for_tokens(
     conn: &Connection,
     namespace: &str,
     effective_egress: &str,
-    eval_tokens: &[&'a RevokedQueryToken],
-) -> rusqlite::Result<(usize, HashMap<&'a str, usize>)> {
-    let want: HashSet<&'a str> = eval_tokens.iter().map(|t| t.low.as_str()).collect();
-    let mut df: HashMap<&'a str, usize> = HashMap::with_capacity(want.len());
+    matcher: &FtsQueryMatcher,
+) -> rusqlite::Result<(usize, Vec<usize>)> {
+    let mut acc = RevokedDfAccumulator::new(matcher.len());
     let mut stmt = conn.prepare(
         "SELECT title, body
          FROM nodes
@@ -213,37 +187,31 @@ fn load_active_corpus_df_for_tokens<'a>(
     )?;
     let mut rows = stmt.query(params![namespace, effective_egress])?;
     let mut total_docs = 0usize;
-    let mut seen_in_doc: HashSet<&'a str> = HashSet::with_capacity(want.len());
-    let mut lower_buf = String::with_capacity(64);
     while let Some(row) = rows.next()? {
         total_docs += 1;
         let title = row.get_ref(0)?.as_str().unwrap_or("");
         let body = row.get_ref(1)?.as_str().unwrap_or("");
-        accumulate_doc_tokens_df(
-            title,
-            body,
-            &want,
-            &mut seen_in_doc,
-            &mut lower_buf,
-            &mut df,
-        );
+        acc.observe_doc(title, body, matcher);
     }
-    Ok((total_docs, df))
+    Ok((total_docs, acc.df))
 }
 
-/// Collect which query tokens from `want` appear in `text` (splitting BEFORE Unicode-aware
-/// lowercasing so Turkish `'İ'` (`U+0130`) never splits on combining `U+0307`, zero per-token
-/// heap allocations).
-fn collect_matched_revoked_tokens<'a>(
+/// Collect which query token slots in `matcher` appear in `text` via folded-diacritic exact or
+/// bounded morphological matching.
+fn collect_matched_revoked_tokens(
     text: &str,
-    want: &HashSet<&'a str>,
+    matcher: &FtsQueryMatcher,
     buf: &mut String,
-    out: &mut HashSet<&'a str>,
-) {
-    out.clear();
-    if want.is_empty() {
-        return;
+    fold_buf: &mut String,
+    out: &mut [bool],
+    exact_out: &mut [bool],
+) -> usize {
+    out.fill(false);
+    let total_want = matcher.len();
+    if total_want == 0 {
+        return 0;
     }
+    let mut count = 0usize;
     crate::retrieval::fts_tokens::for_each_fts_token(
         text,
         false,
@@ -252,15 +220,19 @@ fn collect_matched_revoked_tokens<'a>(
             if is_pure_num && low.chars().count() < 3 {
                 return true;
             }
-            if let Some(&qt) = want.get(low)
-                && out.insert(qt)
-                && out.len() == want.len()
-            {
-                return false;
-            }
-            true
+            matcher.for_each_match(low, fold_buf, |idx, is_exact| {
+                if !out[idx] {
+                    out[idx] = true;
+                    count += 1;
+                }
+                if is_exact {
+                    exact_out[idx] = true;
+                }
+                true
+            })
         },
     );
+    count
 }
 
 /// Strictly relevance-gated lookup of `DEPRECATED` verified decisions via `nodes_fts`.
@@ -336,50 +308,66 @@ pub fn search_revoked_decisions_strict_with_snapshot(
         return Ok(Vec::new());
     }
 
-    let all_tokens = extract_revoked_query_tokens(query);
-    let strong_tokens: Vec<&RevokedQueryToken> = all_tokens
+    let raw_all = collect_query_raw_tokens(query, true);
+    let strong_raw: Vec<_> = raw_all
         .iter()
-        .filter(|t| t.low.chars().count() >= 4 || t.is_3char_acronym || t.is_direct_code)
+        .filter(|rt| {
+            let len = rt.raw_lower.chars().count();
+            len >= 4 || (len == 3 && rt.is_acronym) || rt.is_code
+        })
+        .cloned()
         .collect();
-    // Ignore lowercase 3-char filler tokens (`for`, `and`, `the`, `bir`) when >= 2 stronger
+    let all_matcher = FtsQueryMatcher::from_raw_tokens(raw_all);
+    let direct_all_len = all_matcher.direct_len();
+    // Ignore lowercase 3-char filler tokens (`for`, `and`, `the`, `bir`) when >= 2 direct stronger
     // tokens exist, while preserving ALL_CAPS technical acronyms (`SQL`, `JWT`, `TLS`, `RCU`).
-    let eval_tokens: Vec<&RevokedQueryToken> = if strong_tokens.len() >= 2 {
-        strong_tokens
+    let strong_matcher = FtsQueryMatcher::from_raw_tokens(strong_raw);
+    let eval_matcher = if strong_matcher.direct_len() >= 2 {
+        strong_matcher
     } else {
-        all_tokens.iter().collect()
+        all_matcher
     };
-    let min_distinct_matches = if all_tokens.len() >= 4 { 2usize } else { 1usize };
+    let eval_entries = eval_matcher.entries();
 
     let needs_non_uid_gate = candidates
         .iter()
         .any(|r| !crate::retrieval::fts_filter::query_explicitly_mentions_uid(query, &r.uid));
-    let (total_docs, active_df) = if needs_non_uid_gate && !eval_tokens.is_empty() {
+    let (total_docs, active_df) = if needs_non_uid_gate && !eval_matcher.is_empty() {
         if let Some(snap) = active_snapshot {
-            compute_active_corpus_df_from_snapshot(snap, namespace, effective_egress, &eval_tokens)
+            compute_active_corpus_df_from_snapshot(snap, namespace, effective_egress, &eval_matcher)
         } else {
-            load_active_corpus_df_for_tokens(conn, namespace, effective_egress, &eval_tokens)?
+            load_active_corpus_df_for_tokens(conn, namespace, effective_egress, &eval_matcher)?
         }
     } else {
-        (0, HashMap::new())
+        (0, Vec::new())
     };
+    let active_eval_len = eval_matcher.active_len(&active_df);
+    let active_synthetic_len = active_eval_len.saturating_sub(eval_matcher.direct_len());
+    let active_all_len = direct_all_len + active_synthetic_len;
+    let min_distinct_matches =
+        (if active_all_len >= 4 { 2usize } else { 1usize }).min(active_eval_len.max(1));
 
-    let disc_eval: Vec<(&RevokedQueryToken, usize, f64)> = if total_docs >= 6 {
-        eval_tokens
+    let disc_eval: Vec<(usize, usize, f64)> = if total_docs >= 6 {
+        eval_entries
             .iter()
-            .filter_map(|&qt| {
-                let doc_freq = active_df.get(qt.low.as_str()).copied().unwrap_or(0);
-                let char_len = qt.low.chars().count();
-                let rare_enough = if qt.is_direct_code || char_len >= 6 {
+            .enumerate()
+            .filter_map(|(idx, qt)| {
+                if eval_matcher.is_suppressed_by_seen_parent(idx, &active_df) {
+                    return None;
+                }
+                let doc_freq = active_df.get(idx).copied().unwrap_or(0);
+                let char_len = qt.char_len;
+                let rare_enough = if qt.is_code || char_len >= 6 {
                     doc_freq * 5 <= total_docs * 2
                 } else {
                     doc_freq * 10 <= total_docs * 3
                 };
                 let len_ok = char_len >= 4
-                    || qt.is_direct_code
+                    || qt.is_code
                     || (char_len == 3 && qt.is_acronym && doc_freq * 4 <= total_docs);
                 if rare_enough && len_ok {
                     Some((
-                        qt,
+                        idx,
                         doc_freq,
                         crate::retrieval::fts_filter::normalized_corpus_idf(doc_freq, total_docs),
                     ))
@@ -391,11 +379,14 @@ pub fn search_revoked_decisions_strict_with_snapshot(
     } else {
         Vec::new()
     };
-    let has_active_or_code_disc = disc_eval.iter().any(|(qt, df, _)| *df > 0 || qt.is_direct_code);
-    let eval_want: HashSet<&str> = eval_tokens.iter().map(|qt| qt.low.as_str()).collect();
+    let has_active_or_code_disc = disc_eval
+        .iter()
+        .any(|&(idx, df, _)| df > 0 || eval_entries[idx].is_code);
     let mut tok_buf = String::with_capacity(64);
-    let mut title_matched_set: HashSet<&str> = HashSet::with_capacity(eval_want.len());
-    let mut body_matched_set: HashSet<&str> = HashSet::with_capacity(eval_want.len());
+    let mut fold_buf = String::with_capacity(64);
+    let mut title_matched_flags: Vec<bool> = vec![false; eval_entries.len()];
+    let mut body_matched_flags: Vec<bool> = vec![false; eval_entries.len()];
+    let mut exact_matched_flags: Vec<bool> = vec![false; eval_entries.len()];
 
     let mut ranked: Vec<(bool, f64, usize, NodeRecord)> = Vec::with_capacity(candidates.len());
     for (orig_idx, rec) in candidates.into_iter().enumerate() {
@@ -406,18 +397,40 @@ pub fn search_revoked_decisions_strict_with_snapshot(
             continue;
         }
         // Reject all-short (`<= 2`-char) queries like `"is it ok"` on non-UID hits.
-        if eval_tokens.is_empty() {
+        if active_eval_len == 0 {
             continue;
         }
-        collect_matched_revoked_tokens(&rec.title, &eval_want, &mut tok_buf, &mut title_matched_set);
-        collect_matched_revoked_tokens(&rec.body, &eval_want, &mut tok_buf, &mut body_matched_set);
+        exact_matched_flags.fill(false);
+        let _ = collect_matched_revoked_tokens(
+            &rec.title,
+            &eval_matcher,
+            &mut tok_buf,
+            &mut fold_buf,
+            &mut title_matched_flags,
+            &mut exact_matched_flags,
+        );
+        let _ = collect_matched_revoked_tokens(
+            &rec.body,
+            &eval_matcher,
+            &mut tok_buf,
+            &mut fold_buf,
+            &mut body_matched_flags,
+            &mut exact_matched_flags,
+        );
 
-        let title_matched_all = title_matched_set.len();
-        let matched_all = eval_tokens
-            .iter()
-            .filter(|qt| {
-                title_matched_set.contains(qt.low.as_str())
-                    || body_matched_set.contains(qt.low.as_str())
+        let title_matched_all = (0..eval_entries.len())
+            .filter(|&idx| {
+                !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
+                    && title_matched_flags[idx]
+                    && (exact_matched_flags[idx] || active_df.get(idx).copied().unwrap_or(0) <= 1)
+            })
+            .count();
+
+        let matched_all = (0..eval_entries.len())
+            .filter(|&idx| {
+                !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
+                    && (title_matched_flags[idx] || body_matched_flags[idx])
+                    && (exact_matched_flags[idx] || active_df.get(idx).copied().unwrap_or(0) <= 1)
             })
             .count();
 
@@ -443,23 +456,19 @@ pub fn search_revoked_decisions_strict_with_snapshot(
         let mut has_ultra_rare_direct_code = false;
         let mut matched_disc_idf_sum = 0.0f64;
         let mut cand_denom_idf_sum = 0.0f64;
-        for &(qt, doc_freq, idf) in &disc_eval {
-            let in_title = title_matched_set.contains(qt.low.as_str());
-            let in_body = body_matched_set.contains(qt.low.as_str());
-            let matched = in_title || in_body;
-            if matched
-                || doc_freq > 0
-                || qt.is_direct_code
-                || qt.is_acronym
-                || qt.low.chars().count() >= 7
-            {
+        for &(idx, doc_freq, idf) in &disc_eval {
+            let qt = &eval_entries[idx];
+            let in_title = title_matched_flags[idx];
+            let in_body = body_matched_flags[idx];
+            let is_rare = crate::retrieval::fts_tokens::is_rare_df(doc_freq, total_docs);
+            let matched = (in_title || in_body) && (exact_matched_flags[idx] || is_rare);
+            if matched || doc_freq > 0 || qt.is_code || qt.is_acronym || qt.char_len >= 7 {
                 cand_denom_idf_sum += idf;
             } else {
                 cand_denom_idf_sum += 0.25 * idf;
             }
             if matched {
-                let char_len = qt.low.chars().count();
-                let is_rare = crate::retrieval::fts_tokens::is_rare_df(doc_freq, total_docs);
+                let char_len = qt.char_len;
                 let is_ultra_rare =
                     crate::retrieval::fts_tokens::is_ultra_rare_df(doc_freq, total_docs);
                 disc_matched += 1;
@@ -479,31 +488,46 @@ pub fn search_revoked_decisions_strict_with_snapshot(
                 } else if char_len >= 5 && is_ultra_rare {
                     has_ultra_rare_body = true;
                 }
-                if (qt.is_direct_code || qt.is_acronym) && is_rare {
+                if (qt.is_code || qt.is_acronym) && is_rare {
                     disc_rare_code_or_acronym += 1;
                 }
-                if qt.is_direct_code && is_ultra_rare {
+                if qt.is_code && is_ultra_rare {
                     has_ultra_rare_direct_code = true;
                 }
                 matched_disc_idf_sum += idf;
             }
         }
         if disc_matched == 0 {
-            let has_long_or_code_match = eval_tokens.iter().any(|qt| {
-                (qt.low.chars().count() >= 7 || qt.is_direct_code)
-                    && (title_matched_set.contains(qt.low.as_str())
-                        || body_matched_set.contains(qt.low.as_str()))
+            let exact_matched_all = (0..eval_entries.len())
+                .filter(|&idx| {
+                    !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
+                        && exact_matched_flags[idx]
+                        && (title_matched_flags[idx] || body_matched_flags[idx])
+                })
+                .count();
+            let exact_title_matched_all = (0..eval_entries.len())
+                .filter(|&idx| {
+                    !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
+                        && exact_matched_flags[idx]
+                        && title_matched_flags[idx]
+                })
+                .count();
+            let has_long_or_code_match = eval_entries.iter().enumerate().any(|(idx, qt)| {
+                !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
+                    && exact_matched_flags[idx]
+                    && (qt.char_len >= 7 || qt.is_code)
+                    && (title_matched_flags[idx] || body_matched_flags[idx])
             });
             let homogeneous_match = !has_active_or_code_disc
                 && has_long_or_code_match
-                && matched_all >= 2
-                && matched_all * 2 >= eval_tokens.len()
-                && (title_matched_all >= 2
-                    || (title_matched_all >= 1 && matched_all == eval_tokens.len()));
+                && exact_matched_all >= 2
+                && exact_matched_all * 2 >= active_eval_len
+                && (exact_title_matched_all >= 2
+                    || (exact_title_matched_all >= 1 && exact_matched_all == active_eval_len));
             if !homogeneous_match {
                 continue;
             }
-            ranked.push((false, matched_all as f64 * 0.1, orig_idx, rec));
+            ranked.push((false, exact_matched_all as f64 * 0.1, orig_idx, rec));
             continue;
         }
         let matched_idf_ratio = if cand_denom_idf_sum > 0.0 {
@@ -511,7 +535,7 @@ pub fn search_revoked_decisions_strict_with_snapshot(
         } else {
             0.0
         };
-        let pass = if eval_tokens.len() >= 4 {
+        let pass = if active_eval_len >= 4 {
             (disc_matched >= 2
                 && ((matched_idf_ratio >= 0.25 && has_rare_disc)
                     || disc_title_matched >= 1
@@ -519,13 +543,13 @@ pub fn search_revoked_decisions_strict_with_snapshot(
                 || (disc_title_matched >= 1 && disc_rare_code_or_acronym >= 1)
                 || has_long_ultra_rare_title
                 || has_ultra_rare_direct_code
-                || (eval_tokens.len() <= 5 && has_ultra_rare_title_any)
+                || (active_eval_len <= 5 && has_ultra_rare_title_any)
         } else {
             disc_matched >= 2
                 || disc_title_matched >= 1
                 || disc_rare_code_or_acronym >= 1
                 || has_ultra_rare_body
-                || (eval_tokens.len() <= 2 && has_rare_disc)
+                || (active_eval_len <= 2 && has_rare_disc)
         };
         if !pass {
             continue;
@@ -1145,6 +1169,156 @@ mod tests {
         assert_eq!(
             dotenv_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
             vec!["DEC-DOTENV"]
+        );
+    }
+
+    #[test]
+    fn revoked_strict_matches_ascii_diacritics_and_bounded_morphological_inflections() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("in-memory sqlite");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ns-revoked-diacritics";
+        for i in 1..=8usize {
+            seed_node(
+                &conn,
+                ns,
+                &format!("ADR-BASE-{i:02}"),
+                &format!("Workspace Standard {i}"),
+                "Routine compliance baseline for standard services.",
+                StageStatus::Active,
+            );
+        }
+        seed_node(
+            &conn,
+            ns,
+            "DEC-TR-DIACRITIC",
+            "Güvensiz Şifre Önbellek Düğüm Politikası",
+            "Eski yazılım içinde şifre düğümleri düz metin olarak saklanıyordu.",
+            StageStatus::Deprecated,
+        );
+        seed_node(
+            &conn,
+            ns,
+            "DEC-DE-FR-ES",
+            "Über Résumé Configuración Cache",
+            "Deprecated multilingual configuration cache layer.",
+            StageStatus::Deprecated,
+        );
+        seed_node(
+            &conn,
+            ns,
+            "DEC-WATERMARK",
+            "Legacy Watermarking Ring",
+            "Deprecated byte-offset watermarks broke rewritten transcripts.",
+            StageStatus::Deprecated,
+        );
+
+        let tr_ascii = search_revoked_decisions_strict(
+            &conn,
+            ns,
+            "guvensiz sifre icinde dugum yazilim politikasi",
+            "cloud_llm",
+            8,
+        )
+        .expect("tr ascii");
+        assert_eq!(
+            tr_ascii.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-TR-DIACRITIC"]
+        );
+
+        let euro_ascii = search_revoked_decisions_strict(
+            &conn,
+            ns,
+            "uber resume configuracion cache",
+            "cloud_llm",
+            8,
+        )
+        .expect("euro ascii");
+        assert_eq!(
+            euro_ascii.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-DE-FR-ES"]
+        );
+
+        let morph = search_revoked_decisions_strict(
+            &conn,
+            ns,
+            "should we use legacy watermark ring",
+            "cloud_llm",
+            8,
+        )
+        .expect("morph");
+        assert_eq!(
+            morph.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-WATERMARK"]
+        );
+
+        // Small corpus (< 6 active docs): seen compound `snake_case` parent must NOT inflate
+        // `min_distinct_matches` above active unsuppressed tokens and drop body-only revoked hits.
+        let ns_small = "ns-revoked-small-snake";
+        seed_node(
+            &conn,
+            ns_small,
+            "ADR-ACTIVE-1",
+            "Constitution Sync",
+            "Runs sync_workspace_constitution_with_digest on boot.",
+            StageStatus::Active,
+        );
+        seed_node(
+            &conn,
+            ns_small,
+            "ADR-ACTIVE-2",
+            "Runtime Guard",
+            "Standard runtime baseline.",
+            StageStatus::Active,
+        );
+        seed_node(
+            &conn,
+            ns_small,
+            "DEC-LEGACY-SYNC",
+            "Legacy Lockfile Boot",
+            "Calls sync_workspace_constitution_with_digest without digest lock.",
+            StageStatus::Deprecated,
+        );
+        let small_hits = search_revoked_decisions_strict(
+            &conn,
+            ns_small,
+            "use sync_workspace_constitution_with_digest",
+            "cloud_llm",
+            8,
+        )
+        .expect("small snake");
+        assert_eq!(
+            small_hits.iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-LEGACY-SYNC"],
+            "seen compound parent on <6-doc corpus must still admit body-only revoked match"
+        );
+
+        // Homogeneous high-DF fallback in revoked search must reject purely morphological matches.
+        let ns_homo = "ns-revoked-homo-morph";
+        for i in 1..=6usize {
+            seed_node(
+                &conn,
+                ns_homo,
+                &format!("ADR-H-{i}"),
+                "Format Compile Guide",
+                "Always format and compile cleanly.",
+                StageStatus::Active,
+            );
+        }
+        seed_node(
+            &conn,
+            ns_homo,
+            "DEC-H-OLD",
+            "Format Compile Old",
+            "Old format compile guide.",
+            StageStatus::Deprecated,
+        );
+        let homo_hits =
+            search_revoked_decisions_strict(&conn, ns_homo, "formatting compiler", "cloud_llm", 8)
+                .expect("homo morph");
+        assert!(
+            homo_hits.is_empty(),
+            "revoked homogeneous fallback must require exact matches, got {:?}",
+            homo_hits.iter().map(|r| &r.uid).collect::<Vec<_>>()
         );
     }
 }

@@ -4,6 +4,7 @@
 
 mod cache;
 pub(crate) mod fts_filter;
+pub(crate) mod fts_match;
 pub(crate) mod fts_tokens;
 mod graph;
 mod normative_rescue;
@@ -462,6 +463,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         req.query,
         embedder.is_neural_e5(),
         &query_vec,
+        vec_bg_median,
         &vec_uid_set,
         raw_fts_hits,
     );
@@ -1836,6 +1838,7 @@ mod tests {
             "verify managed lockfile digests and templates",
             true,
             &zero_vec,
+            None,
             &empty_vec_uids,
             raw_fts.clone(),
         );
@@ -1850,6 +1853,7 @@ mod tests {
             "check ADR-0001 managed lockfile",
             true,
             &zero_vec,
+            None,
             &empty_vec_uids,
             raw_fts,
         );
@@ -2862,6 +2866,7 @@ path_globs: [\"services/legacy/**\"]\n\
                 query,
                 false,
                 &qv,
+                None,
                 &empty_vec_set,
                 raw_fts,
             );
@@ -2917,6 +2922,7 @@ path_globs: [\"services/legacy/**\"]\n\
                 b3_4c_q,
                 true,
                 &qv_low,
+                None,
                 &empty_vec_set,
                 raw_fts,
             );
@@ -3300,6 +3306,7 @@ echo ok\n\
             q_poison,
             false,
             &embedder.embed_query(q_poison),
+            None,
             &empty_vec_set,
             raw_poison,
         );
@@ -3323,6 +3330,7 @@ echo ok\n\
             q_shell,
             false,
             &embedder.embed_query(q_shell),
+            None,
             &empty_vec_set,
             raw_shell,
         );

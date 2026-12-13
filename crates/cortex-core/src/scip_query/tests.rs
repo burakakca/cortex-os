@@ -997,6 +997,27 @@ fn scip_coherence_blocks_cross_field_stitching_and_allows_compound_member_calls(
         "single-segment own identifier collision must not pass 9-word prose coherence"
     );
 
+    // 4. Unindexed Windows backslash paths must not fall through into dotted member-call
+    //    coherence, and backslash trailing test dirs must set `allow_test_symbols`.
+    let win_dotted = analyze_code_search_query(
+        "check dir\\foo.verify_policy_lock across crates",
+        &[],
+    );
+    assert!(
+        !win_dotted.candidate_passes_with_ubiquitous(
+            "crates/cortex-cli/src/policy_lock.rs",
+            "rust-analyzer cargo cortex-cli 3.19.0 policy_lock/verify_policy_lock().",
+            "verify_policy_lock",
+            &cortex_ubiq,
+        ),
+        "unindexed Windows backslash path must not trigger dotted member coherence"
+    );
+    let win_tests = analyze_code_search_query("inspect peer_process\\tests", &[]);
+    assert!(
+        win_tests.allow_test_symbols,
+        "trailing backslash `\\tests` segment must enable test-symbol intent"
+    );
+
     let inflection_spec = analyze_code_search_query(
         "how does xml envelope rendering handle budget truncation",
         &[],

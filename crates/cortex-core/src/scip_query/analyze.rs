@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use super::classify::{
-    is_dotted_code_core, is_hyphen_code_core, normalize_path_core, query_mentions_test_intent,
+    is_backslash_path_core, is_dotted_code_core, is_hyphen_code_core, normalize_path_core,
+    query_mentions_test_intent,
 };
 use super::{
     CodeSearchQuerySpec, LONG_PROSE_ESSAY_MIN_WORDS, MAX_SCIP_QUERY_TOKENS,
@@ -47,7 +48,8 @@ pub(crate) fn analyze_code_search_query(
         let core_lower = core.to_ascii_lowercase();
         let is_code_core = word_is_code && !core.is_empty();
         let is_double_colon = is_code_core && core.contains("::");
-        let is_slash_path = is_code_core && !is_double_colon && core.contains('/');
+        let is_slash_path =
+            is_code_core && !is_double_colon && (core.contains('/') || is_backslash_path_core(core));
         let is_path_like =
             is_slash_path || (is_code_core && !is_double_colon && is_dotted_code_core(core));
         // Multi-dot non-slash tokens with an alphabetic final segment (`policy.lock.json`,

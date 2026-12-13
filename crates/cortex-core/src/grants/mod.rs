@@ -144,103 +144,16 @@ pub fn sanitize_grant_reason(raw: &str) -> String {
     out
 }
 
-/// Pure-Rust Unicode NFC composer for trailing path segments (`TM-10`, zero external crate deps).
-/// Composes common Latin/Turkish NFD base + combining mark pairs (e.g., `e\u{0301}` -> `é`,
-/// `c\u{0327}` -> `ç`, `g\u{0306}` -> `ğ`, `o\u{0308}` -> `ö`, `s\u{0327}` -> `ş`, `u\u{0308}` -> `ü`)
-/// into their canonical NFC precomposed codepoints.
+/// Pure-Rust Unicode NFC composer for trailing path segments (`TM-10`).
+/// Composes arbitrary NFD sequences (Latin/Turkish diacritics, Japanese Dakuten/Handakuten,
+/// Korean Hangul Jamo, Vietnamese multi-mark, Cyrillic, Greek) into canonical NFC codepoints
+/// with a zero-allocation ASCII fast path.
 pub fn normalize_unicode_nfc_segment(seg: &str) -> String {
     if seg.is_ascii() {
         return seg.to_string();
     }
-    let chars: Vec<char> = seg.chars().collect();
-    let mut out = String::with_capacity(seg.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        let base = chars[i];
-        if i + 1 < chars.len()
-            && let Some(composed) = compose_latin_nfc_pair(base, chars[i + 1])
-        {
-            out.push(composed);
-            i += 2;
-            continue;
-        }
-        out.push(base);
-        i += 1;
-    }
-    out
-}
-
-fn compose_latin_nfc_pair(base: char, mark: char) -> Option<char> {
-    match (base, mark) {
-        // Acute U+0301
-        ('A', '\u{0301}') => Some('\u{00C1}'),
-        ('E', '\u{0301}') => Some('\u{00C9}'),
-        ('I', '\u{0301}') => Some('\u{00CD}'),
-        ('O', '\u{0301}') => Some('\u{00D3}'),
-        ('U', '\u{0301}') => Some('\u{00DA}'),
-        ('Y', '\u{0301}') => Some('\u{00DD}'),
-        ('a', '\u{0301}') => Some('\u{00E1}'),
-        ('e', '\u{0301}') => Some('\u{00E9}'),
-        ('i', '\u{0301}') => Some('\u{00ED}'),
-        ('o', '\u{0301}') => Some('\u{00F3}'),
-        ('u', '\u{0301}') => Some('\u{00FA}'),
-        ('y', '\u{0301}') => Some('\u{00FD}'),
-        // Grave U+0300
-        ('A', '\u{0300}') => Some('\u{00C0}'),
-        ('E', '\u{0300}') => Some('\u{00C8}'),
-        ('I', '\u{0300}') => Some('\u{00CC}'),
-        ('O', '\u{0300}') => Some('\u{00D2}'),
-        ('U', '\u{0300}') => Some('\u{00D9}'),
-        ('a', '\u{0300}') => Some('\u{00E0}'),
-        ('e', '\u{0300}') => Some('\u{00E8}'),
-        ('i', '\u{0300}') => Some('\u{00EC}'),
-        ('o', '\u{0300}') => Some('\u{00F2}'),
-        ('u', '\u{0300}') => Some('\u{00F9}'),
-        // Circumflex U+0302
-        ('A', '\u{0302}') => Some('\u{00C2}'),
-        ('E', '\u{0302}') => Some('\u{00CA}'),
-        ('I', '\u{0302}') => Some('\u{00CE}'),
-        ('O', '\u{0302}') => Some('\u{00D4}'),
-        ('U', '\u{0302}') => Some('\u{00DB}'),
-        ('a', '\u{0302}') => Some('\u{00E2}'),
-        ('e', '\u{0302}') => Some('\u{00EA}'),
-        ('i', '\u{0302}') => Some('\u{00EE}'),
-        ('o', '\u{0302}') => Some('\u{00F4}'),
-        ('u', '\u{0302}') => Some('\u{00FB}'),
-        // Tilde U+0303
-        ('A', '\u{0303}') => Some('\u{00C3}'),
-        ('N', '\u{0303}') => Some('\u{00D1}'),
-        ('O', '\u{0303}') => Some('\u{00D5}'),
-        ('a', '\u{0303}') => Some('\u{00E3}'),
-        ('n', '\u{0303}') => Some('\u{00F1}'),
-        ('o', '\u{0303}') => Some('\u{00F5}'),
-        // Breve U+0306 (Turkish Ğ/ğ)
-        ('G', '\u{0306}') => Some('\u{011E}'),
-        ('g', '\u{0306}') => Some('\u{011F}'),
-        // Dot above U+0307 (Turkish İ)
-        ('I', '\u{0307}') => Some('\u{0130}'),
-        // Diaeresis U+0308 (Ö/ö, Ü/ü, Ä/ä, Ë/ë, Ï/ï)
-        ('A', '\u{0308}') => Some('\u{00C4}'),
-        ('E', '\u{0308}') => Some('\u{00CB}'),
-        ('I', '\u{0308}') => Some('\u{00CF}'),
-        ('O', '\u{0308}') => Some('\u{00D6}'),
-        ('U', '\u{0308}') => Some('\u{00DC}'),
-        ('a', '\u{0308}') => Some('\u{00E4}'),
-        ('e', '\u{0308}') => Some('\u{00EB}'),
-        ('i', '\u{0308}') => Some('\u{00EF}'),
-        ('o', '\u{0308}') => Some('\u{00F6}'),
-        ('u', '\u{0308}') => Some('\u{00FC}'),
-        ('y', '\u{0308}') => Some('\u{00FF}'),
-        // Ring above U+030A
-        ('A', '\u{030A}') => Some('\u{00C5}'),
-        ('a', '\u{030A}') => Some('\u{00E5}'),
-        // Cedilla U+0327 (Turkish Ç/ç, Ş/ş)
-        ('C', '\u{0327}') => Some('\u{00C7}'),
-        ('c', '\u{0327}') => Some('\u{00E7}'),
-        ('S', '\u{0327}') => Some('\u{015E}'),
-        ('s', '\u{0327}') => Some('\u{015F}'),
-        _ => None,
-    }
+    use unicode_normalization::UnicodeNormalization;
+    seg.nfc().collect()
 }
 
 /// Normalize every path segment of a POSIX slash-separated path using Unicode NFC.
@@ -308,6 +221,12 @@ pub fn contains_confusable_path_homoglyph(s: &str) -> bool {
                 | 0xFE52    // Small full stop `﹒`
                 | 0x3002    // Ideographic full stop `。`
                 | 0xFF61    // Halfwidth ideographic full stop `｡`
+                | 0x212A    // Kelvin sign `K` (NFC singleton -> ASCII `K`)
+                | 0x212B    // Angstrom sign `Å` (NFC singleton -> `Å`)
+                | 0x2126    // Ohm sign `Ω` (NFC singleton -> Greek `Ω`)
+                | 0x037E    // Greek question mark `;` (NFC singleton -> ASCII `;`)
+                | 0x1FBE    // Greek prosgegrammeni `ι` (NFC singleton -> Greek `ι`)
+                | 0x1FEF    // Greek varia ``` (NFC singleton -> ASCII `` ` ``)
         ) {
             return true;
         }
@@ -320,7 +239,7 @@ pub fn contains_confusable_path_homoglyph(s: &str) -> bool {
         let mut has_ascii_alnum = false;
         for ch in seg.chars() {
             let cp = ch as u32;
-            if matches!(cp, 0x0370..=0x052F) {
+            if matches!(cp, 0x0370..=0x052F | 0x1F00..=0x1FFF) {
                 has_cyrillic_or_greek = true;
             } else if ch.is_ascii_alphanumeric() {
                 has_ascii_alnum = true;

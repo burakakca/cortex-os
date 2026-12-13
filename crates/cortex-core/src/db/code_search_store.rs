@@ -294,12 +294,12 @@ pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
             return Err(err);
         }
         conn.execute_batch("RELEASE SAVEPOINT sp_scip_fts_migrate;")?;
-        conn.execute_batch(crate::db::code_migrations::SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
+        crate::db::code_migrations::ensure_scip_symbol_indexes(conn)?;
         return Ok(());
     }
 
     conn.execute_batch(SCIP_SYMBOLS_FTS_DDL)?;
-    conn.execute_batch(crate::db::code_migrations::SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
+    crate::db::code_migrations::ensure_scip_symbol_indexes(conn)?;
     let has_indexable: bool =
         conn.query_row(SCIP_SYMBOLS_HAS_INDEXABLE_SQL, [], |r| r.get(0))?;
     if has_indexable {

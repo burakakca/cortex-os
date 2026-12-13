@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod clause_extract;
+mod colon_prefix;
 mod query_rank;
 mod sentence;
 

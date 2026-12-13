@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 pub(crate) fn trim_code_word_core(raw_word: &str) -> &str {
     let mut s = raw_word.trim_matches(|ch: char| {
-        !ch.is_alphanumeric() && ch != '_' && ch != ':' && ch != '.' && ch != '/'
+        !ch.is_alphanumeric() && ch != '_' && ch != ':' && ch != '.' && ch != '/' && ch != '\\'
     });
     // Strip single trailing/leading prose colons (e.g. `policy.lock.json:` or `(policy.lock.json):`)
     // without disturbing `::` qualifiers, then re-trim outer punctuation and trailing `.`.
@@ -22,7 +22,12 @@ pub(crate) fn trim_code_word_core(raw_word: &str) -> &str {
         }
         s = s
             .trim_matches(|ch: char| {
-                !ch.is_alphanumeric() && ch != '_' && ch != ':' && ch != '.' && ch != '/'
+                !ch.is_alphanumeric()
+                    && ch != '_'
+                    && ch != ':'
+                    && ch != '.'
+                    && ch != '/'
+                    && ch != '\\'
             })
             .trim_end_matches('.');
         if s == prev {
@@ -30,6 +35,28 @@ pub(crate) fn trim_code_word_core(raw_word: &str) -> &str {
         }
     }
     s
+}
+
+/// Returns `true` when `core` is a Windows-style backslash-separated relative path containing at
+/// least two non-empty path segments (excluding leading escape sequences like `\n`).
+pub(super) fn is_backslash_path_core(core: &str) -> bool {
+    if !core.contains('\\') || core.starts_with('\\') {
+        return false;
+    }
+    let mut non_empty = 0usize;
+    for seg in core.split('\\') {
+        if seg.is_empty() {
+            continue;
+        }
+        if !seg
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        {
+            return false;
+        }
+        non_empty += 1;
+    }
+    non_empty >= 2
 }
 
 pub(super) fn is_hyphen_code_core(core: &str) -> bool {
@@ -77,6 +104,7 @@ pub(crate) fn is_code_shaped_raw_word(raw_word: &str) -> bool {
     if core.contains('_')
         || core.contains("::")
         || core.contains('/')
+        || is_backslash_path_core(core)
         || (core.chars().any(|ch| ch.is_ascii_digit())
             && core.chars().any(|ch| ch.is_ascii_alphabetic()))
         || is_hyphen_code_core(core)
@@ -162,9 +190,9 @@ pub(super) fn query_mentions_test_intent(raw_query: &str) -> bool {
         // Also recognize bare trailing test module paths (`peer_process::tests`,
         // `adr_site_cmd::h11_tests`, `foo::__tests__`), while keeping `*_test` excluded so
         // production helpers like `antigravity::run_hook_agy_self_test` stay false (`Step 5` Nit #1).
-        if core.contains("::") || core.contains('/') {
+        if core.contains("::") || core.contains('/') || core.contains('\\') {
             let last = core
-                .rsplit([':', '/'])
+                .rsplit([':', '/', '\\'])
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
@@ -206,8 +234,73 @@ pub(super) fn push_alnum_and_camel_segments(text: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Strip any leading derived `[Type]` / `[Type][Trait]` prefix from a SCIP display name or leaf.
+pub(super) fn strip_impl_type_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[')
+        && let Some(rest) = trimmed.rsplit(']').next()
+        && !rest.trim().is_empty()
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+/// Extract deduplicated lowercase atomic identifier segments from `display_name` (splitting on
+/// non-alphanumeric separators, `CamelCase`, acronyms, and alpha/digit boundaries while omitting
+/// concatenated whole `CamelCase` words when split into sub-parts).
+pub(super) fn extract_atomic_identifier_segments(
+    display_name: &str,
+    min_chars: usize,
+) -> Vec<String> {
+    let stripped = strip_impl_type_prefix(display_name);
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |val: String| {
+        if val.chars().count() >= min_chars && !out.iter().any(|existing| existing == &val) {
+            out.push(val);
+        }
+    };
+    for raw_seg in stripped.split(|ch: char| !ch.is_alphanumeric()) {
+        if raw_seg.chars().count() < min_chars {
+            continue;
+        }
+        if raw_seg.chars().any(char::is_lowercase) && raw_seg.chars().any(char::is_uppercase) {
+            let chars: Vec<char> = raw_seg.chars().collect();
+            let mut start = 0usize;
+            let mut split_any = false;
+            for idx in 1..chars.len() {
+                let prev = chars[idx - 1];
+                let cur = chars[idx];
+                let next_lower = chars.get(idx + 1).is_some_and(|ch| ch.is_lowercase());
+                let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                    || (prev.is_uppercase() && cur.is_uppercase() && next_lower)
+                    || (prev.is_ascii_digit() != cur.is_ascii_digit());
+                if boundary {
+                    split_any = true;
+                    push_unique(chars[start..idx].iter().collect::<String>().to_lowercase());
+                    start = idx;
+                }
+            }
+            if split_any {
+                push_unique(chars[start..].iter().collect::<String>().to_lowercase());
+            } else {
+                push_unique(raw_seg.to_lowercase());
+            }
+        } else {
+            push_unique(raw_seg.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Extract deduplicated `>= 3`-char atomic identifier tokens from a SCIP `display_name` for
+/// workspace symbol-token DF estimation (stripping any derived `[Type]` impl prefix first).
+pub(crate) fn extract_display_name_tokens_for_df(display_name: &str) -> Vec<String> {
+    extract_atomic_identifier_segments(display_name, 3)
+}
+
 /// Extract normalized lowercase alphanumeric/CamelCase segments from a file path for workspace-wide
-/// ubiquitous path-prefix estimation (`Wave 1 / DF-B`).
+/// ubiquitous path-prefix estimation.
 pub(crate) fn extract_path_segments_for_df(file_path: &str) -> HashSet<String> {
     let mut segs = Vec::new();
     push_alnum_and_camel_segments(file_path, &mut segs);
@@ -215,13 +308,15 @@ pub(crate) fn extract_path_segments_for_df(file_path: &str) -> HashSet<String> {
 }
 
 pub(super) fn normalize_path_core(path_core: &str) -> String {
-    path_core
-        .trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+    let mut norm = path_core.trim().replace('\\', "/");
+    loop {
+        let stripped = norm.trim_start_matches('/').trim_start_matches("./");
+        if stripped.len() == norm.len() {
+            break;
+        }
+        norm = stripped.to_string();
+    }
+    norm.trim_end_matches('/').to_ascii_lowercase()
 }
 
 pub(super) fn ends_with_path_segment(haystack: &str, needle: &str) -> bool {

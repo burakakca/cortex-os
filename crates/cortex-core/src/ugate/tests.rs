@@ -156,6 +156,20 @@ fn prefilter_stage5_exact_blake3_dedup_hash_unicode_nfc_and_namespace_isolation(
         exact_dedup_hash("ws:tr", "I\u{0307}stemci tokenı loglanmaz."),
         exact_dedup_hash("ws:tr", "İstemci tokenı loglanmaz.")
     );
+    // Full Unicode NFC parity across macOS APFS NFD scripts (Japanese Dakuten, Hangul, Cyrillic, Greek, Vietnamese).
+    for (nfd, nfc) in [
+        ("か\u{3099}っこうのルール", "がっこうのルール"),
+        ("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} 규칙", "한글 규칙"),
+        ("и\u{0306} и е\u{0308} правила", "й и ё правила"),
+        ("λο\u{0301}γος κανόνας", "λόγος κανόνας"),
+        ("tie\u{0302}\u{0301}ng vie\u{0323}\u{0302}t", "tiếng việt"),
+    ] {
+        assert_eq!(
+            exact_dedup_hash("ws:ml", nfd),
+            exact_dedup_hash("ws:ml", nfc),
+            "exact_dedup_hash NFD/NFC mismatch for `{nfc}`"
+        );
+    }
 }
 
 #[test]

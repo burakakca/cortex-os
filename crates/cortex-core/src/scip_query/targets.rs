@@ -7,10 +7,10 @@
 use super::analyze::analyze_code_search_query;
 use super::classify::{
     normalize_path_core, normalized_path_core_matches, path_core_matches_file_path,
-    push_alnum_and_camel_segments, trim_code_word_core,
+    push_alnum_and_camel_segments, strip_impl_type_prefix, trim_code_word_core,
 };
 use super::coherence::{
-    candidate_segments, count_distinct_matched_query_tokens_with_ubiquitous, symbol_leaf_segments,
+    candidate_segments, count_distinct_matched_query_tokens_with_symbol_df, symbol_leaf_segments,
 };
 use super::{
     CodeSearchQuerySpec, LONG_PROSE_ESSAY_MIN_WORDS, MAX_SCIP_QUERY_TOKENS, is_test_scip_symbol,
@@ -19,6 +19,7 @@ use crate::scip_prune::strip_scip_symbol_prefix;
 use std::collections::HashSet;
 
 const MAX_FILES_PER_PATH_TARGET: usize = 3;
+const MAX_FILES_PER_BARE_BASENAME_TARGET: usize = 1;
 
 struct NormalizedTargetSymbol<'a> {
     file_path: &'a str,
@@ -65,8 +66,8 @@ impl<'a> NormalizedTargetSymbol<'a> {
         }
 
         if ident.contains('_') {
-            let disp_leaf_lower = super::coherence::strip_impl_type_prefix(&self.disp_lower);
-            let sym_leaf_clean = super::coherence::strip_impl_type_prefix(&self.sym_leaf);
+            let disp_leaf_lower = strip_impl_type_prefix(&self.disp_lower);
+            let sym_leaf_clean = strip_impl_type_prefix(&self.sym_leaf);
             if self.disp_lower == ident
                 || disp_leaf_lower == ident
                 || self.sym_leaf == ident
@@ -205,8 +206,8 @@ impl CodeSearchQuerySpec {
     }
 
     /// Resolve explicit `path_cores` from the query against the corpus's `indexed_paths_lower`
-    /// (`ADR-0008` 100% corpus-derived): ignores unindexed paths, caps slash paths to `<= 3`
-    /// files, and keeps bare filenames only when matching `1..=3` indexed files.
+    /// (`ADR-0008` corpus-derived): ignores unindexed paths, caps slash-qualified paths to `<= 3`
+    /// files, and requires bare single-segment basenames to match strictly `1` indexed file.
     pub(crate) fn unambiguous_indexed_path_targets(
         &self,
         indexed_paths_lower: &[String],
@@ -220,10 +221,15 @@ impl CodeSearchQuerySpec {
             if norm_core.is_empty() {
                 continue;
             }
+            let max_matches = if norm_core.contains('/') {
+                MAX_FILES_PER_PATH_TARGET
+            } else {
+                MAX_FILES_PER_BARE_BASENAME_TARGET
+            };
             let mut matched: Vec<String> = indexed_paths_lower
                 .iter()
                 .filter(|path| normalized_path_core_matches(&norm_core, path))
-                .take(MAX_FILES_PER_PATH_TARGET + 1)
+                .take(max_matches + 1)
                 .cloned()
                 .collect();
             if matched.is_empty() {
@@ -231,7 +237,7 @@ impl CodeSearchQuerySpec {
             }
             if norm_core.contains('/') {
                 matched.truncate(MAX_FILES_PER_PATH_TARGET);
-            } else if matched.len() > MAX_FILES_PER_PATH_TARGET {
+            } else if matched.len() > MAX_FILES_PER_BARE_BASENAME_TARGET {
                 continue;
             }
             if !out.iter().any(|(_, existing)| existing == &matched) {
@@ -241,10 +247,10 @@ impl CodeSearchQuerySpec {
         out
     }
 
-    /// Resolve strictly unambiguous file-leaf matches (`1..=3` indexed files matching by exact
-    /// path or `/`-bounded suffix) for prose-path `BoostOnly` augmentation. Rejects directory
-    /// prefixes (`crates/cortex-cli`, `src/serve`) and ambiguous multi-file patterns even when
-    /// they contain `/`, so prose mentions never materialize arbitrary alphabetical files.
+    /// Resolve strictly unambiguous file-leaf matches for prose-path `BoostOnly` augmentation:
+    /// bare single-segment basenames (`lib.rs`, `mod.rs`) must match strictly `1` indexed file,
+    /// while slash-qualified suffixes (`serve/rpc_handlers.rs`) allow `1..=3` indexed files.
+    /// Rejects trailing-slash directory cores, directory prefixes, and ambiguous matches.
     pub(crate) fn unambiguous_indexed_file_leaf_targets(
         &self,
         indexed_paths_lower: &[String],
@@ -254,17 +260,26 @@ impl CodeSearchQuerySpec {
         }
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
         for core in self.path_cores.iter().take(MAX_SCIP_QUERY_TOKENS) {
-            let norm_core = normalize_path_core(core);
+            let raw_trimmed = core.trim();
+            if raw_trimmed.ends_with('/') || raw_trimmed.ends_with('\\') {
+                continue;
+            }
+            let norm_core = normalize_path_core(raw_trimmed);
             if norm_core.is_empty() {
                 continue;
             }
+            let max_matches = if norm_core.contains('/') {
+                MAX_FILES_PER_PATH_TARGET
+            } else {
+                MAX_FILES_PER_BARE_BASENAME_TARGET
+            };
             let matched: Vec<String> = indexed_paths_lower
                 .iter()
                 .filter(|path| super::classify::ends_with_path_segment(path, &norm_core))
-                .take(MAX_FILES_PER_PATH_TARGET + 1)
+                .take(max_matches + 1)
                 .cloned()
                 .collect();
-            if matched.is_empty() || matched.len() > MAX_FILES_PER_PATH_TARGET {
+            if matched.is_empty() || matched.len() > max_matches {
                 continue;
             }
             if !out.iter().any(|(_, existing)| existing == &matched) {
@@ -420,35 +435,41 @@ impl CodeSearchQuerySpec {
             .any(|core| path_core_matches_file_path(core, &fp_lower))
     }
 
-    /// Strict non-prefix secondary-topic prose coherence check reusing
-    /// [`count_distinct_matched_query_tokens_with_ubiquitous`] so corpus-DF ubiquitous brand
-    /// tokens remain guarded on both `symbol_segments` and `path_segments` (`DF-317-03`,
-    /// `DF-317-04`).
-    pub(crate) fn passes_secondary_prose_coherence(
+    /// Strict non-prefix secondary-topic prose coherence check enforcing both workspace path-DF
+    /// and symbol-token DF specific-anchor gating.
+    pub(crate) fn passes_secondary_prose_coherence_with_symbol_df(
         &self,
         file_path: &str,
         symbol: &str,
         display_name: &str,
         secondary_tokens: &[String],
         ubiquitous_path_tokens: &HashSet<String>,
+        ubiquitous_symbol_tokens: &HashSet<String>,
     ) -> bool {
         if secondary_tokens.len() < 2
             || (is_test_scip_symbol(file_path, symbol) && !self.allow_test_symbols)
         {
             return false;
         }
-        let (matched_total, matched_symbol) = count_distinct_matched_query_tokens_with_ubiquitous(
-            file_path,
-            symbol,
-            display_name,
-            secondary_tokens,
-            false,
-            ubiquitous_path_tokens,
-        );
+        let (matched_total, matched_symbol, matched_specific_symbol) =
+            count_distinct_matched_query_tokens_with_symbol_df(
+                file_path,
+                symbol,
+                display_name,
+                secondary_tokens,
+                false,
+                ubiquitous_path_tokens,
+                ubiquitous_symbol_tokens,
+            );
+        let enforce_specific = !ubiquitous_symbol_tokens.is_empty();
         if self.ws_word_count >= LONG_PROSE_ESSAY_MIN_WORDS {
-            matched_total >= 3 && matched_symbol >= 2
+            matched_total >= 3
+                && matched_symbol >= 2
+                && (!enforce_specific || matched_specific_symbol >= 2)
         } else {
-            matched_total >= 2 && matched_symbol >= 1
+            matched_total >= 2
+                && matched_symbol >= 1
+                && (!enforce_specific || matched_specific_symbol >= 1)
         }
     }
 }
@@ -646,6 +667,55 @@ mod tests {
                 &three_syms,
             ),
             1
+        );
+    }
+
+    #[test]
+    fn bare_basename_requires_single_match_while_slash_suffix_allows_up_to_three_and_edge_paths_normalize() {
+        let indexed: Vec<String> = [
+            "crates/cortex-core/src/lib.rs",
+            "crates/cortex-cli/src/lib.rs",
+            "crates/cortex-core/src/serve/mod.rs",
+            "crates/cortex-cli/src/serve/mod.rs",
+            "crates/cortex-core/src/retrieval.rs",
+            "bin/serve",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+
+        // Bare `lib.rs` matching 2 crates MUST be skipped in BOTH leaf and path target resolvers.
+        let bare_two = analyze_code_search_query("inspect lib.rs in the workspace", &[]);
+        assert!(
+            bare_two.unambiguous_indexed_file_leaf_targets(&indexed).is_empty(),
+            "bare basename matching 2 files must be skipped"
+        );
+        assert!(
+            bare_two.unambiguous_indexed_path_targets(&indexed).is_empty(),
+            "bare basename matching 2 files must be skipped in path targets"
+        );
+
+        // Unique bare basename (`retrieval.rs`) matches strictly 1 file.
+        let bare_one = analyze_code_search_query("inspect retrieval.rs and /./retrieval.rs", &[]);
+        let leaf_one = bare_one.unambiguous_indexed_file_leaf_targets(&indexed);
+        assert_eq!(leaf_one.len(), 1);
+        assert_eq!(leaf_one[0].1, vec!["crates/cortex-core/src/retrieval.rs"]);
+
+        // Slash-qualified suffix (`serve/mod.rs` and Windows `serve\mod.rs`) still allows 1..=3.
+        for q in ["inspect serve/mod.rs", "inspect serve\\mod.rs"] {
+            let spec = analyze_code_search_query(q, &[]);
+            let leaf = spec.unambiguous_indexed_file_leaf_targets(&indexed);
+            assert_eq!(leaf.len(), 1, "expected slash/backslash suffix match for `{q}`: {leaf:?}");
+            assert_eq!(leaf[0].1.len(), 2);
+        }
+
+        // Trailing-slash directory syntax (`src/serve/`) must not match extensionless file `bin/serve`.
+        let trailing_dir = analyze_code_search_query("inspect src/serve/ directory", &[]);
+        assert!(
+            trailing_dir
+                .unambiguous_indexed_file_leaf_targets(&indexed)
+                .is_empty(),
+            "trailing-slash directory core must be skipped by leaf resolver"
         );
     }
 }

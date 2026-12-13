@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::clause_extract::nearest_colon_label_bounded;
+use super::colon_prefix::{compact_leading_intro_clause, nearest_colon_label_bounded};
 use super::query_rank::score_text_with_term_weights;
 use std::collections::HashMap;
 
@@ -375,6 +375,11 @@ pub(super) fn condense_clause_on_sentence_boundary_for_query(
     }
     let sentences = split_complete_sentences(clause);
     if sentences.len() <= 1 {
+        if let Some(compacted) = compact_leading_intro_clause(clause)
+            && compacted.len() <= preferred_max_bytes
+        {
+            return compacted;
+        }
         return clause.to_string();
     }
     if let Some((_, chosen)) = select_best_query_sentence(&sentences, query_terms) {
@@ -430,7 +435,13 @@ pub(super) fn best_single_sentence_for_query(
         // Never silently replace an oversized query-matched sentence with an unrelated `sentences[0]`.
         return None;
     }
-    sentences.into_iter().next()
+    let first = sentences.into_iter().next()?;
+    if first.len() > max_text_bytes
+        && let Some(compacted) = compact_leading_intro_clause(&first)
+    {
+        return Some(compacted);
+    }
+    Some(first)
 }
 
 pub(super) fn best_fallback_clause_text_for_query(
@@ -446,11 +457,13 @@ pub(super) fn best_fallback_clause_text_for_query(
 }
 
 pub(super) fn is_markdown_table_or_rule(trimmed: &str) -> bool {
-    trimmed.starts_with('|')
-        || trimmed == "---"
-        || trimmed == "***"
-        || trimmed == "___"
-        || trimmed.starts_with("```")
+    if trimmed.starts_with('|') || trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        return true;
+    }
+    let first = trimmed.chars().next().unwrap_or(' ');
+    trimmed.chars().count() >= 3
+        && matches!(first, '-' | '*' | '_')
+        && trimmed.chars().all(|c| c == first)
 }
 
 #[cfg(test)]

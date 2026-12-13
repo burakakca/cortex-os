@@ -13,11 +13,37 @@ use crate::schema::CORTEX_CODE_SQLITE_DDL;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
 
-/// Additive lookup indexes accelerating `(namespace, symbol)` and Reference `lower(display_name)`
-/// queries without a schema bump.
+/// Additive lookup indexes accelerating `(namespace, symbol)`, Reference `lower(display_name)`,
+/// and covering searchable-definition `display_name` DF scans without a schema version bump.
 pub const SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL: &str =
     "CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_symbol ON scip_symbols(namespace, symbol);
-     CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_kind_lower_dn ON scip_symbols(namespace, kind, lower(display_name));";
+     CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_kind_lower_dn ON scip_symbols(namespace, kind, lower(display_name));
+     CREATE INDEX IF NOT EXISTS idx_scip_sym_def_df
+         ON scip_symbols(namespace, sensitivity, kind, file_path, display_name, symbol)
+         WHERE kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
+           AND substr(symbol, 1, 6) != 'local '
+           AND instr(symbol, '/tests/') = 0
+           AND NOT (instr(symbol, '/impl#[') > 0 AND substr(symbol, length(symbol), 1) = ']');";
+
+/// Ensure additive `scip_symbols` lookup and partial covering DF indexes exist and match the
+/// current predicate definition, replacing any older `idx_scip_sym_def_df` predicate in place.
+pub fn ensure_scip_symbol_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    let existing_def_df_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_scip_sym_def_df'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(Option::flatten)?;
+    if existing_def_df_sql
+        .as_deref()
+        .is_some_and(|sql| !sql.contains("'/tests/'") || !sql.contains(", symbol)"))
+    {
+        conn.execute_batch("DROP INDEX IF EXISTS idx_scip_sym_def_df;")?;
+    }
+    conn.execute_batch(SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)
+}
 
 fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
     let sql = format!("PRAGMA table_info({table});");
@@ -72,7 +98,7 @@ pub fn migrate_code_db_namespace_isolation(conn: &Connection) -> rusqlite::Resul
 
     if meta_ok && sym_ok && rel_cols_ok && rel_type_ref_ok && occ_ok {
         if !sym_cols.is_empty() && sym_cols.contains("namespace") {
-            conn.execute_batch(SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
+            ensure_scip_symbol_indexes(conn)?;
         }
         return Ok(false);
     }
@@ -167,7 +193,7 @@ pub fn migrate_code_db_namespace_isolation(conn: &Connection) -> rusqlite::Resul
         }
 
         conn.execute_batch(CORTEX_CODE_SQLITE_DDL)?;
-        conn.execute_batch(SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
+        ensure_scip_symbol_indexes(conn)?;
 
         if !meta_ok {
             conn.execute_batch(

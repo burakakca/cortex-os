@@ -52,7 +52,11 @@ fn tokenize_unit_stream(sentence: &str) -> Vec<UnitToken> {
             saw_ws = false;
         } else if chars[i].1.is_alphabetic() {
             let s = i;
-            while i < chars.len() && chars[i].1.is_alphabetic() { i += 1; }
+            while i < chars.len()
+                && (chars[i].1.is_alphabetic() || crate::util::is_combining_mark(chars[i].1))
+            {
+                i += 1;
+            }
             let (start, end) = (chars[s].0, end_byte(i));
             let raw = sentence[start..end].to_string();
             tokens.push(UnitToken { lower: normalize_unicode_lower(&raw), raw, is_numeric: false, preceded_by_ws: saw_ws, start, end });
@@ -103,7 +107,13 @@ fn find_canonical_unit_spans(sentence: &str) -> Vec<(usize, usize, CanonicalUnit
 
 /// Extract language-neutral canonical `(base_unit, base_value)` duration (`ms`) & byte-size (`B`) params.
 pub fn extract_canonical_unit_params(sentence: &str) -> Vec<CanonicalUnitParam> {
-    find_canonical_unit_spans(sentence).into_iter().map(|(_, _, p)| p).collect::<BTreeSet<_>>().into_iter().collect()
+    let nfc = crate::util::nfc_cow(sentence);
+    find_canonical_unit_spans(&nfc)
+        .into_iter()
+        .map(|(_, _, p)| p)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Trim strictly a single benign trailing sentence-terminal period (`.` or CJK `。`) while
@@ -123,17 +133,18 @@ fn trim_benign_trailing_period(normalized: String) -> String {
 /// Canonicalize recognized duration/byte spans into uniform markers for zero-negation-risk verbatim
 /// dedup (`ADR-0015` §1), trimming strictly benign single trailing sentence-terminal periods.
 pub fn canonicalize_units_for_verbatim_eq(text: &str) -> String {
-    let spans = find_canonical_unit_spans(text);
+    let nfc = crate::util::nfc_cow(text);
+    let spans = find_canonical_unit_spans(&nfc);
     if spans.is_empty() {
-        return trim_benign_trailing_period(normalize_unicode_lower(text));
+        return trim_benign_trailing_period(normalize_unicode_lower(&nfc));
     }
-    let (mut out, mut cursor) = (String::with_capacity(text.len() + 16), 0usize);
+    let (mut out, mut cursor) = (String::with_capacity(nfc.len() + 16), 0usize);
     for (start, end, p) in spans {
-        out.push_str(&text[cursor..start]);
+        out.push_str(&nfc[cursor..start]);
         out.push_str(&format!(" __u{}{}__ ", p.base_value, p.base_unit));
         cursor = end;
     }
-    out.push_str(&text[cursor..]);
+    out.push_str(&nfc[cursor..]);
     trim_benign_trailing_period(normalize_unicode_lower(&out))
 }
 
@@ -162,5 +173,34 @@ mod tests {
         assert!(unit_params_conflict(&one, &two), "dropping 5MB must conflict");
         assert!(unit_params_conflict(&two, &one), "adding 5MB must conflict");
         assert!(!unit_params_conflict(&two, &two), "identical sets must not conflict");
+    }
+
+    #[test]
+    fn nfd_multilingual_units_and_verbatim_eq_match_nfc_equivalents() {
+        let nfd_tr = "Saklama su\u{0308}resi 7 gu\u{0308}n olmal\u{0131}";
+        let nfc_tr = "Saklama süresi 7 gün olmalı";
+        assert_eq!(
+            extract_canonical_unit_params(nfd_tr),
+            extract_canonical_unit_params(nfc_tr)
+        );
+        assert_eq!(
+            canonicalize_units_for_verbatim_eq(nfd_tr),
+            canonicalize_units_for_verbatim_eq(nfc_tr)
+        );
+        assert_eq!(
+            canonicalize_units_for_verbatim_eq("か\u{3099}っこう 30秒"),
+            canonicalize_units_for_verbatim_eq("がっこう 30s")
+        );
+        assert_eq!(
+            canonicalize_units_for_verbatim_eq("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} 5MB"),
+            canonicalize_units_for_verbatim_eq("한글 5000KB")
+        );
+        // Rust `.to_lowercase()` on Turkish `İ` emits non-precomposable `i\u{0307}`; tokenizer
+        // must keep combining marks attached instead of shattering `milisaniye` mid-word.
+        let lowered_tr = "500 MİLİSANIYE".to_lowercase();
+        assert_eq!(
+            extract_canonical_unit_params(&lowered_tr),
+            extract_canonical_unit_params("500 ms")
+        );
     }
 }

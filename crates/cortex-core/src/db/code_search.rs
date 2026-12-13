@@ -6,7 +6,6 @@
 use crate::retrieval::normalize_retrieval_egress;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 pub use crate::db::code_search_store::{
     CodeDbCacheStamp, SCIP_SYMBOLS_FTS_DDL, ScipMetaRecord, bump_code_db_write_epoch,
@@ -34,7 +33,7 @@ struct CodeSearchCtx<'a> {
     sql_candidate_cap: usize,
     norm_active: &'a [String],
     spec: &'a crate::scip_prune::CodeSearchQuerySpec,
-    ubiquitous_path_tokens: &'a HashSet<String>,
+    path_stats: &'a super::code_search_paths::WorkspacePathStats,
 }
 
 /// Returns `true` when `(symbol, display_name)` is a synthetic Rust root-`crate` placeholder
@@ -78,11 +77,12 @@ fn append_candidate_rows(
         if !is_valid_scip_candidate_row(&symbol, &kind, &display_name, allow_reference) {
             continue;
         }
-        if !ctx.spec.candidate_passes_with_ubiquitous(
+        if !ctx.spec.candidate_passes_with_stats(
             &file_path,
             &symbol,
             &display_name,
-            ctx.ubiquitous_path_tokens,
+            &ctx.path_stats.ubiquitous_path_tokens,
+            &ctx.path_stats.ubiquitous_symbol_tokens,
         ) {
             continue;
         }
@@ -92,11 +92,12 @@ fn append_candidate_rows(
             && !ctx.spec.is_mixed_long_prompt
             && !ctx.spec.is_multiword_non_code_prose
             && active_path_boost_rank(&file_path, ctx.norm_active) > 0
-            && !ctx.spec.passes_prose_coherence(
+            && !ctx.spec.passes_prose_coherence_with_symbol_df(
                 &file_path,
                 &symbol,
                 &display_name,
-                ctx.ubiquitous_path_tokens,
+                &ctx.path_stats.ubiquitous_path_tokens,
+                &ctx.path_stats.ubiquitous_symbol_tokens,
             )
         {
             continue;
@@ -194,12 +195,13 @@ fn run_secondary_prose_fts(
         if !is_valid_scip_candidate_row(&symbol, &kind, &display_name, false) {
             continue;
         }
-        if !ctx.spec.passes_secondary_prose_coherence(
+        if !ctx.spec.passes_secondary_prose_coherence_with_symbol_df(
             &file_path,
             &symbol,
             &display_name,
             secondary_tokens,
-            ctx.ubiquitous_path_tokens,
+            &ctx.path_stats.ubiquitous_path_tokens,
+            &ctx.path_stats.ubiquitous_symbol_tokens,
         ) {
             continue;
         }
@@ -440,7 +442,7 @@ fn search_code_symbols_for_paths_with_stats(
         sql_candidate_cap,
         norm_active: &norm_active,
         spec: &spec,
-        ubiquitous_path_tokens,
+        path_stats,
     };
     let mut collector = CandidateCollector::with_capacity(collect_cap);
 
@@ -773,6 +775,7 @@ mod tests {
     use super::*;
     use crate::db::SqlitePool;
     use crate::schema::{ScipRelationship, ScipSymbol, Sensitivity};
+    use std::collections::HashSet;
 
     #[test]
     fn scip_symbols_fts_syncs_upserts_updates_and_searches_cleanly() {

@@ -645,6 +645,11 @@ pub fn run_recall_real_adr_e2e_eval(
                 .position(|uid| exp_set.contains(uid.as_str()))
             {
                 mrr_sum += 1.0 / ((pos + 1) as f64);
+            } else {
+                diagnostics.push(format!(
+                    "{}: missed expected_uids {:?} in top-5 (got {:?}, top_cos={top_cos:.4})",
+                    q.id, q.expected_uids, rep.rendered_active_uids
+                ));
             }
             ndcg_sum += compute_ndcg_at_3(&rep.rendered_active_uids, &q.expected_uids);
 

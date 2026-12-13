@@ -9,18 +9,14 @@ use super::code_search::{
 use super::code_search_rank::{
     CandidateCollector, SELECT_OUTGOING_RELS_SQL, TargetGroup, collect_outgoing_rels,
 };
+pub(crate) use super::code_search_stats::{
+    WorkspacePathStats, compute_workspace_path_stats, compute_workspace_path_stats_for_pool,
+};
 use crate::retrieval::normalize_retrieval_egress;
 use rusqlite::{Connection, params};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 pub(super) type RawSymbolRow = (String, String, String, String, Option<String>);
-
-#[derive(Debug)]
-pub(crate) struct WorkspacePathStats {
-    pub(crate) ubiquitous_path_tokens: HashSet<String>,
-    pub(crate) indexed_paths_lower: Vec<String>,
-    pub(crate) indexed_paths_raw_by_lower: HashMap<String, Vec<String>>,
-}
 
 const SELECT_EXPLICIT_FILE_SYMBOLS_SQL: &str =
     "SELECT file_path, symbol, kind, display_name, doc_summary
@@ -62,158 +58,6 @@ pub(super) fn read_symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSy
         row.get::<_, String>(3)?,
         row.get::<_, Option<String>>(4)?,
     ))
-}
-
-/// Loose index skip-scan over PK `(namespace, file_path, symbol)` for `strictly_local` egress
-/// (`O(F log R)` covering index seek per distinct file, avoiding full 100k+ row scans).
-const SELECT_DISTINCT_PATHS_STRICTLY_LOCAL_SQL: &str = "WITH RECURSIVE distinct_files(fp) AS (
-     SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1
-     UNION ALL
-     SELECT (SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND file_path > fp)
-     FROM distinct_files WHERE fp IS NOT NULL
- )
- SELECT fp FROM distinct_files WHERE fp IS NOT NULL
- ORDER BY fp ASC";
-
-/// Loose index skip-scan over `idx_scip_sym_ns_sens(namespace, sensitivity, file_path)` for
-/// non-`strictly_local` (`cloud_llm`) egress (`public` union `shareable`, excluding `local_only`
-/// strictly in covering-index order with zero main-table row lookups).
-const SELECT_DISTINCT_PATHS_CLOUD_LLM_SQL: &str = "WITH RECURSIVE
- pub_files(fp) AS (
-     SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'public'
-     UNION ALL
-     SELECT (SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'public' AND file_path > fp)
-     FROM pub_files WHERE fp IS NOT NULL
- ),
- shr_files(fp) AS (
-     SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'shareable'
-     UNION ALL
-     SELECT (SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'shareable' AND file_path > fp)
-     FROM shr_files WHERE fp IS NOT NULL
- )
- SELECT fp FROM pub_files WHERE fp IS NOT NULL
- UNION
- SELECT fp FROM shr_files WHERE fp IS NOT NULL
- ORDER BY fp ASC";
-
-fn load_distinct_indexed_file_paths(
-    conn: &Connection,
-    namespace: &str,
-    effective_egress: &str,
-) -> rusqlite::Result<Vec<String>> {
-    let sql = if effective_egress == "strictly_local" {
-        SELECT_DISTINCT_PATHS_STRICTLY_LOCAL_SQL
-    } else {
-        SELECT_DISTINCT_PATHS_CLOUD_LLM_SQL
-    };
-    let mut stmt = conn.prepare(sql)?;
-    stmt.query_map(params![namespace], |row| row.get::<_, String>(0))?
-        .collect()
-}
-
-/// Deterministically scan all egress-allowed distinct indexed file paths in `namespace` and
-/// identify path segments appearing in `>= 50%` of files (when `>= 4` distinct files exist) so
-/// workspace/crate-prefix tokens never flood SCIP FTS (`ADR-0008`).
-pub(crate) fn compute_workspace_path_stats(
-    conn: &Connection,
-    namespace: &str,
-    effective_egress: &str,
-) -> rusqlite::Result<WorkspacePathStats> {
-    let effective_egress = normalize_retrieval_egress(effective_egress);
-    let paths = load_distinct_indexed_file_paths(conn, namespace, effective_egress)?;
-    let mut indexed_paths_lower = Vec::with_capacity(paths.len());
-    let mut indexed_paths_raw_by_lower: HashMap<String, Vec<String>> =
-        HashMap::with_capacity(paths.len());
-    for path in &paths {
-        let lower = path.trim().replace('\\', "/").to_ascii_lowercase();
-        indexed_paths_raw_by_lower
-            .entry(lower.clone())
-            .or_default()
-            .push(path.clone());
-        indexed_paths_lower.push(lower);
-    }
-    let total = paths.len();
-    if total < 4 {
-        return Ok(WorkspacePathStats {
-            ubiquitous_path_tokens: HashSet::new(),
-            indexed_paths_lower,
-            indexed_paths_raw_by_lower,
-        });
-    }
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for path in &paths {
-        for seg in crate::scip_prune::extract_path_segments_for_df(path) {
-            *counts.entry(seg).or_insert(0) += 1;
-        }
-    }
-    let ubiquitous_path_tokens = counts
-        .into_iter()
-        .filter(|(_, count)| count * 2 >= total)
-        .map(|(seg, _)| seg)
-        .collect();
-    Ok(WorkspacePathStats {
-        ubiquitous_path_tokens,
-        indexed_paths_lower,
-        indexed_paths_raw_by_lower,
-    })
-}
-
-/// Pool-cached variant of [`compute_workspace_path_stats`] keyed by `(conn_id, namespace,
-/// effective_egress, PRAGMA data_version, PRAGMA schema_version, pool_write_epoch)`. Including
-/// `conn_id` ensures per-connection `PRAGMA data_version` counters can never alias across pooled
-/// connections; shared-memory pools and in-flight writes on the current checkout bypass the cache.
-pub(crate) fn compute_workspace_path_stats_for_pool(
-    conn: &crate::db::PooledConnection,
-    namespace: &str,
-    egress_mode: &str,
-) -> rusqlite::Result<std::sync::Arc<WorkspacePathStats>> {
-    let effective_egress = normalize_retrieval_egress(egress_mode);
-    if !conn.tracks_write_epoch() || conn.is_in_memory() {
-        return Ok(std::sync::Arc::new(compute_workspace_path_stats(
-            conn,
-            namespace,
-            effective_egress,
-        )?));
-    }
-    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
-    let schema_version: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
-    let cur_tc: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
-    let write_epoch = conn.pool_write_epoch();
-    if cur_tc != conn.checkout_total_changes() || schema_version != conn.checkout_schema_version() {
-        return Ok(std::sync::Arc::new(compute_workspace_path_stats(
-            conn,
-            namespace,
-            effective_egress,
-        )?));
-    }
-    let key = crate::db::code_search_store::PathStatsCacheKey {
-        conn_id: conn.conn_id(),
-        namespace: namespace.to_string(),
-        effective_egress,
-        data_version,
-        schema_version,
-        write_epoch,
-    };
-    if let Some(hit) = conn.path_stats_cache().get(&key) {
-        return Ok(hit);
-    }
-    let stats = std::sync::Arc::new(compute_workspace_path_stats(
-        conn,
-        namespace,
-        effective_egress,
-    )?);
-    let dv_after: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
-    let sv_after: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
-    let tc_after: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
-    if dv_after == data_version
-        && sv_after == schema_version
-        && tc_after == cur_tc
-        && conn.pool_write_epoch() == write_epoch
-    {
-        conn.path_stats_cache()
-            .insert(key, std::sync::Arc::clone(&stats));
-    }
-    Ok(stats)
 }
 
 pub(crate) fn normalize_rel_path(path: &str) -> String {
@@ -622,7 +466,8 @@ fn resolve_unambiguous_scip_paths_from_stats(
 /// Resolve unambiguous indexed workspace file paths referenced as basenames or suffixes in
 /// `raw_query` (e.g. `serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) strictly against egress-allowed
 /// `scip_symbols` rows in `namespace` (`strictly_local` vs `cloud_llm` `sensitivity != 'local_only'`).
-/// Ambiguous basenames matching `> 3` indexed files (e.g. bare `mod.rs`) are skipped automatically.
+/// Bare single-segment basenames require strictly `1` indexed file; slash-qualified suffixes allow
+/// `1..=3` indexed files.
 pub fn resolve_unambiguous_scip_paths_for_query(
     conn: &Connection,
     namespace: &str,

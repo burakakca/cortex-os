@@ -4,39 +4,228 @@
 
 #![forbid(unsafe_code)]
 
-/// Sanitize raw user/agent search input into a safe FTS5 query string (§3.4).
-/// Strips FTS5 syntax/operator hazards (`AND`, `OR`, `NOT`, `NEAR`, `()`, `:`, `-`, `+`, `*`, `^`),
-/// quotes remaining alphanumeric/`_` tokens, and joins them with `" OR "`.
+const MAX_COMPOUND_SNAKE_SUBTOKENS: usize = 12;
+const MAX_COMPOUND_SNAKE_SEGMENTS: usize = 128;
+const MAX_FTS5_QUERY_TERMS: usize = 64;
+const PRIMARY_FTS5_TERM_RESERVE: usize = 48;
+const MAX_SANITIZE_RAW_TOKENS: usize = 512;
+
+#[inline]
+fn is_fts5_boolean_operator(tok: &str) -> bool {
+    tok.len() <= 4
+        && (tok.eq_ignore_ascii_case("and")
+            || tok.eq_ignore_ascii_case("or")
+            || tok.eq_ignore_ascii_case("not")
+            || tok.eq_ignore_ascii_case("near"))
+}
+
+/// Strip redundant combining dot above (`U+0307`) immediately after lowercase `'i'` (produced by
+/// `.to_lowercase()` on Turkish `'İ'`) so non-precomposable `i\u{0307}` stays pure alphabetic.
+fn clean_dotted_i_into(raw: &str, out: &mut String) {
+    out.clear();
+    if raw.is_ascii() {
+        out.push_str(raw);
+        return;
+    }
+    out.reserve(raw.len());
+    let mut prev_was_i = false;
+    for ch in raw.chars() {
+        if ch == '\u{0307}' && prev_was_i {
+            prev_was_i = false;
+            continue;
+        }
+        out.push(ch);
+        prev_was_i = ch == 'i';
+    }
+}
+
+/// Extract bounded, specificity-ordered alphabetic sub-tokens (`>= 4` chars) from compound
+/// `snake_case` identifiers containing at least `3` non-empty `_`-delimited segments.
+///
+/// Sorts surviving sub-segments by descending character length (tie-breaking by first occurrence)
+/// before applying [`MAX_COMPOUND_SNAKE_SUBTOKENS`] so long domain stems are never truncated out
+/// of deeply prefixed test or symbol names.
+pub(crate) fn extract_compound_snake_subtokens(raw_tok: &str) -> Vec<String> {
+    if !raw_tok.contains('_') {
+        return Vec::new();
+    }
+    let mut non_empty_segments = 0usize;
+    let mut candidates: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen_folded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut fold_buf = String::with_capacity(32);
+    for (pos, seg) in raw_tok.split('_').enumerate() {
+        if seg.is_empty() {
+            continue;
+        }
+        non_empty_segments += 1;
+        if non_empty_segments > MAX_COMPOUND_SNAKE_SEGMENTS {
+            break;
+        }
+        let char_len = seg.chars().count();
+        if char_len < 4 || is_fts5_boolean_operator(seg) || !seg.chars().all(char::is_alphabetic) {
+            continue;
+        }
+        crate::util::fold_diacritics_for_fts_into(seg, &mut fold_buf);
+        if fold_buf.is_empty() || !seen_folded.insert(fold_buf.clone()) {
+            continue;
+        }
+        candidates.push((pos, char_len, seg.to_string()));
+    }
+    if non_empty_segments < 3 || candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    candidates.truncate(MAX_COMPOUND_SNAKE_SUBTOKENS);
+    candidates.into_iter().map(|(_, _, seg)| seg).collect()
+}
+
+fn format_fts5_term(tok: &str, allow_prefix: bool) -> String {
+    let escaped = tok.replace('"', "\"\"");
+    if allow_prefix
+        && !tok.contains('_')
+        && tok.chars().count() >= 6
+        && tok.chars().all(char::is_alphabetic)
+    {
+        format!("\"{escaped}\"*")
+    } else {
+        format!("\"{escaped}\"")
+    }
+}
+
+/// Sanitize raw user/agent search input into a safe FTS5 query string.
+/// Normalizes non-ASCII input to Unicode NFC before tokenizing, keeps non-precomposable combining
+/// marks attached to their base word, strips FTS5 syntax/operator hazards (`AND`, `OR`, `NOT`,
+/// `NEAR`, `()`, `:`, `-`, `+`, `*`, `^`), emits bounded `>= 4`-char alphabetic sub-tokens for
+/// `>= 3`-segment `snake_case` identifiers, applies safe quoted prefix matching (`"tok"*`)
+/// strictly on `>= 6`-char purely alphabetic terms, preserves SQLite `unicode61`-distinct Turkish
+/// dotless-`ı` (`U+0131`) alongside its `'i'`-folded companion, enforces a global term cap, and
+/// joins terms with `" OR "`.
 /// Returns `None` when no valid search tokens remain so the caller skips SQL `MATCH` completely.
 pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
-    let mut quoted_tokens: Vec<String> = Vec::new();
+    let nfc = crate::util::nfc_cow(raw);
+    let mut primary_terms: Vec<(String, String)> = Vec::new();
+    let mut sub_terms: Vec<(usize, usize, String, String)> = Vec::new();
+    let mut seen_primary: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_sub: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut key_buf = String::with_capacity(64);
+    let mut fold_buf = String::with_capacity(64);
+    let mut clean_buf = String::with_capacity(64);
     let mut current = String::new();
+    let mut raw_tokens_scanned = 0usize;
 
-    for ch in raw.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
+    let enqueue_sub = |sub: &str,
+                           allow_prefix: bool,
+                           sub_terms: &mut Vec<(usize, usize, String, String)>,
+                           seen_sub: &mut std::collections::HashSet<String>,
+                           key_buf: &mut String| {
+        crate::util::fold_diacritics_sqlite_key_into(sub, key_buf);
+        if !key_buf.is_empty() && seen_sub.insert(key_buf.clone()) {
+            let order_idx = sub_terms.len();
+            let char_len = sub.chars().count();
+            let formatted = format_fts5_term(sub, allow_prefix);
+            sub_terms.push((char_len, order_idx, key_buf.clone(), formatted));
+        }
+    };
+
+    let mut push_raw_token = |raw_tok: &str| {
+        clean_dotted_i_into(raw_tok, &mut clean_buf);
+        let tok = clean_buf.as_str();
+        if tok.is_empty() || is_fts5_boolean_operator(tok) {
+            return;
+        }
+        crate::util::fold_diacritics_sqlite_key_into(tok, &mut key_buf);
+        if !key_buf.is_empty() && seen_primary.insert(key_buf.clone()) {
+            let formatted = format_fts5_term(tok, !tok.contains('_'));
+            primary_terms.push((key_buf.clone(), formatted));
+        }
+        // SQLite `unicode61 remove_diacritics 2` keeps Turkish dotless `ı` (`U+0131`) distinct
+        // from `'i'`; enqueue its `'i'`-folded companion so Turkish queries also match ASCII docs.
+        if tok.contains('\u{0131}') {
+            crate::util::fold_diacritics_for_fts_into(tok, &mut fold_buf);
+            if !fold_buf.is_empty() && !is_fts5_boolean_operator(&fold_buf) {
+                enqueue_sub(
+                    &fold_buf,
+                    !fold_buf.contains('_'),
+                    &mut sub_terms,
+                    &mut seen_sub,
+                    &mut key_buf,
+                );
+            }
+        }
+        if tok.contains('_') {
+            for sub in extract_compound_snake_subtokens(tok) {
+                enqueue_sub(&sub, true, &mut sub_terms, &mut seen_sub, &mut key_buf);
+                if sub.contains('\u{0131}') {
+                    crate::util::fold_diacritics_for_fts_into(&sub, &mut fold_buf);
+                    if !fold_buf.is_empty() && !is_fts5_boolean_operator(&fold_buf) {
+                        enqueue_sub(
+                            &fold_buf,
+                            true,
+                            &mut sub_terms,
+                            &mut seen_sub,
+                            &mut key_buf,
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    for ch in nfc.chars() {
+        if ch.is_alphanumeric()
+            || ch == '_'
+            || (!current.is_empty() && crate::util::is_combining_mark(ch))
+        {
             current.push(ch);
         } else if !current.is_empty() {
-            let upper = current.to_ascii_uppercase();
-            if !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
-                let escaped = current.replace('"', "\"\"");
-                quoted_tokens.push(format!("\"{escaped}\""));
-            }
+            raw_tokens_scanned += 1;
+            push_raw_token(&current);
             current.clear();
+            if raw_tokens_scanned >= MAX_SANITIZE_RAW_TOKENS {
+                break;
+            }
+        }
+    }
+    if !current.is_empty() && raw_tokens_scanned < MAX_SANITIZE_RAW_TOKENS {
+        push_raw_token(&current);
+    }
+
+    if primary_terms.is_empty() && sub_terms.is_empty() {
+        return None;
+    }
+
+    sub_terms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut final_terms: Vec<String> = Vec::with_capacity(MAX_FTS5_QUERY_TERMS);
+    let mut emitted_keys: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(MAX_FTS5_QUERY_TERMS);
+
+    let primary_head = primary_terms.len().min(PRIMARY_FTS5_TERM_RESERVE);
+    for (key, term) in &primary_terms[..primary_head] {
+        if emitted_keys.insert(key.clone()) {
+            final_terms.push(term.clone());
+        }
+    }
+    for (_, _, key, term) in &sub_terms {
+        if final_terms.len() >= MAX_FTS5_QUERY_TERMS {
+            break;
+        }
+        if emitted_keys.insert(key.clone()) {
+            final_terms.push(term.clone());
+        }
+    }
+    for (key, term) in &primary_terms[primary_head..] {
+        if final_terms.len() >= MAX_FTS5_QUERY_TERMS {
+            break;
+        }
+        if emitted_keys.insert(key.clone()) {
+            final_terms.push(term.clone());
         }
     }
 
-    if !current.is_empty() {
-        let upper = current.to_ascii_uppercase();
-        if !matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
-            let escaped = current.replace('"', "\"\"");
-            quoted_tokens.push(format!("\"{escaped}\""));
-        }
-    }
-
-    if quoted_tokens.is_empty() {
+    if final_terms.is_empty() {
         None
     } else {
-        Some(quoted_tokens.join(" OR "))
+        Some(final_terms.join(" OR "))
     }
 }
 
@@ -226,20 +415,49 @@ pub(super) fn title_contains_code_token_on_boundaries(title: &str, code_word_nor
 #[inline]
 pub(crate) fn lower_token_into(tok: &str, buf: &mut String) {
     buf.clear();
+    if tok.is_ascii() {
+        buf.reserve(tok.len());
+        for b in tok.bytes() {
+            buf.push(b.to_ascii_lowercase() as char);
+        }
+        return;
+    }
     if !tok.contains('Σ') {
+        let mut prev_was_i = false;
         for ch in tok.chars() {
+            if ch == '\u{0307}' && prev_was_i {
+                prev_was_i = false;
+                continue;
+            }
             if ch == '\u{0130}' {
                 buf.push('i');
+                prev_was_i = true;
                 continue;
             }
             for lc in ch.to_lowercase() {
+                if lc == '\u{0307}' && prev_was_i {
+                    prev_was_i = false;
+                    continue;
+                }
                 buf.push(lc);
+                prev_was_i = lc == 'i';
             }
         }
-    } else if !tok.contains('\u{0130}') {
-        buf.push_str(&tok.to_lowercase());
     } else {
-        buf.push_str(&tok.replace('\u{0130}', "i").to_lowercase());
+        let lowered = if !tok.contains('\u{0130}') {
+            tok.to_lowercase()
+        } else {
+            tok.replace('\u{0130}', "i").to_lowercase()
+        };
+        let mut prev_was_i = false;
+        for ch in lowered.chars() {
+            if ch == '\u{0307}' && prev_was_i {
+                prev_was_i = false;
+                continue;
+            }
+            buf.push(ch);
+            prev_was_i = ch == 'i';
+        }
     }
 }
 
@@ -287,6 +505,8 @@ pub(crate) fn for_each_fts_token(
     buf: &mut String,
     mut emit: impl FnMut(&str, bool, bool, bool) -> bool,
 ) {
+    let nfc = crate::util::nfc_cow(text);
+    let text = nfc.as_ref();
     let bytes = text.as_bytes();
     let mut start: Option<usize> = None;
     let flush = |start_idx: usize,
@@ -295,7 +515,8 @@ pub(crate) fn for_each_fts_token(
                  emit: &mut dyn FnMut(&str, bool, bool, bool) -> bool|
      -> bool {
         let tok = &text[start_idx..end_idx];
-        let char_len = tok.chars().count();
+        lower_token_into(tok, buf);
+        let char_len = buf.chars().count();
         let is_dotfile = start_idx > 0
             && bytes[start_idx - 1] == b'.'
             && char_len >= 3
@@ -309,7 +530,6 @@ pub(crate) fn for_each_fts_token(
                     )
             });
         if is_dotfile {
-            lower_token_into(tok, buf);
             buf.insert(0, '.');
             if !emit(buf.as_str(), true, false, false) {
                 return false;
@@ -327,12 +547,7 @@ pub(crate) fn for_each_fts_token(
         if char_len < 3 && !is_pure_num {
             return true;
         }
-        if tok.len() <= 4
-            && (tok.eq_ignore_ascii_case("and")
-                || tok.eq_ignore_ascii_case("or")
-                || tok.eq_ignore_ascii_case("not")
-                || tok.eq_ignore_ascii_case("near"))
-        {
+        if is_fts5_boolean_operator(buf.as_str()) {
             return true;
         }
         let is_direct_code = if is_query {
@@ -354,12 +569,13 @@ pub(crate) fn for_each_fts_token(
         } else {
             false
         };
-        lower_token_into(tok, buf);
         emit(buf.as_str(), is_direct_code, is_acronym, is_pure_num)
     };
 
     for (idx, ch) in text.char_indices() {
-        let is_tok = ch.is_alphanumeric() || ch == '_';
+        let is_tok = ch.is_alphanumeric()
+            || ch == '_'
+            || (start.is_some() && crate::util::is_combining_mark(ch));
         match (start, is_tok) {
             (None, true) => start = Some(idx),
             (Some(s), false) => {

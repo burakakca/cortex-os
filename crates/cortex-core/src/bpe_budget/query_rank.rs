@@ -115,6 +115,7 @@ fn for_each_chunk_with_backtick_state(text: &str, mut f: impl FnMut(&str, bool))
 /// camelCase tokens (`StatelessZeroDb`), and Unicode words while keeping bare hyphenated prose
 /// (`read-only`, `fail-closed`) non-code.
 fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
+    let nfc = crate::util::nfc_cow(text);
     let mut out: Vec<(String, bool)> = Vec::new();
     let push_tok = |out_vec: &mut Vec<(String, bool)>, tok: String, code: bool| {
         let min_chars = if code { 2 } else { 3 };
@@ -123,7 +124,7 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
         }
     };
 
-    for_each_chunk_with_backtick_state(text, |raw_chunk, in_bt| {
+    for_each_chunk_with_backtick_state(&nfc, |raw_chunk, in_bt| {
         let trimmed = raw_chunk.trim_matches(|c: char| {
             matches!(
                 c,
@@ -238,7 +239,12 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
                 && chars
                     .get(idx + 1)
                     .is_some_and(|next| next.is_alphanumeric());
-            if ch.is_alphanumeric() || ch == '_' || ch == '-' || is_leading_dot {
+            if ch.is_alphanumeric()
+                || ch == '_'
+                || ch == '-'
+                || is_leading_dot
+                || (!span_raw.is_empty() && crate::util::is_combining_mark(ch))
+            {
                 span_raw.push(ch);
             } else if !span_raw.is_empty() {
                 flush_span(&span_raw, &mut out);
@@ -264,13 +270,14 @@ fn is_all_caps_acronym_raw(raw: &str) -> bool {
 /// [`collect_present_query_tokens`]) by only annotating acronym flags onto tokens already
 /// emitted by `extract_distill_tokens`.
 pub(crate) fn extract_distill_tokens_with_flags(text: &str) -> HashMap<String, (bool, bool)> {
+    let nfc = crate::util::nfc_cow(text);
     let mut map: HashMap<String, (bool, bool)> = HashMap::new();
-    for (tok, is_code) in extract_distill_tokens(text) {
+    for (tok, is_code) in extract_distill_tokens(&nfc) {
         map.entry(tok)
             .and_modify(|(prev_code, _)| *prev_code |= is_code)
             .or_insert((is_code, false));
     }
-    for raw_word in text.split_whitespace() {
+    for raw_word in nfc.split_whitespace() {
         for raw_seg in raw_word.split(|c: char| !c.is_alphanumeric()) {
             if is_all_caps_acronym_raw(raw_seg) {
                 let norm = crate::util::normalize_unicode_lower(raw_seg);
@@ -412,8 +419,10 @@ pub(crate) fn extract_normative_decision_headings_and_body(raw_body: &str) -> (S
 
 fn unique_token_map(text: &str) -> HashMap<String, bool> {
     let mut map: HashMap<String, bool> = HashMap::new();
+    let mut folded = String::with_capacity(32);
     for (tok, is_code) in extract_distill_tokens(text) {
-        map.entry(tok)
+        crate::util::fold_diacritics_for_fts_into(&tok, &mut folded);
+        map.entry(folded.clone())
             .and_modify(|prev| *prev |= is_code)
             .or_insert(is_code);
     }
@@ -804,5 +813,26 @@ mod tests {
                 .any(|(t, c, _)| t == "ast_grep" && *c),
             "backticked repeat word must merge is_code=true into existing group: {groups:?}"
         );
+    }
+
+    #[test]
+    fn nfd_tokens_compose_before_splitting_and_ascii_queries_rank_diacritic_clauses() {
+        let nfd_map = extract_distill_tokens_with_flags("O\u{0308}nbellek S\u{0327}ema");
+        assert!(nfd_map.contains_key("önbellek"), "NFD önbellek shattered: {nfd_map:?}");
+        assert!(nfd_map.contains_key("şema"), "NFD şema shattered: {nfd_map:?}");
+
+        let clauses = vec![
+            mk_clause(0, "Genel çalışma alanı kuralları."),
+            mk_clause(1, "Önbellek düğüm şifre izolasyonu zorunludur."),
+            mk_clause(2, "Standart sürüm yükseltme notları."),
+        ];
+        let (ranked, _) = rank_clauses_for_query(&clauses, "onbellek dugum sifre");
+        assert_eq!(ranked[0].orig_idx, 1, "ASCII query must rank Turkish diacritic clause #1");
+
+        // Non-precomposable lowercase Turkish `i\u{0307}` must not shatter tokens mid-word.
+        let lowered_tr = "İSTANBUL İZOLASYON".to_lowercase();
+        let tr_map = extract_distill_tokens_with_flags(&lowered_tr);
+        assert!(tr_map.contains_key("istanbul"), "i\\u{{0307}} shattered istanbul: {tr_map:?}");
+        assert!(tr_map.contains_key("izolasyon"), "i\\u{{0307}} shattered izolasyon: {tr_map:?}");
     }
 }
