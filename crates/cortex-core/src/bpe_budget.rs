@@ -545,7 +545,7 @@ pub fn distill_stage2_body_bytes_detailed(
     }
     if cleaned.len() <= max_bytes {
         // Non-ADR verbatim pass-through: drop bare `- ` / `* ` bullet lines so empty bullets
-        // stored in a node body can never reach the envelope (Issue 4 hypothesis 2).
+        // stored in a node body can never reach the envelope.
         return DistilledBody {
             text: strip_bare_bullet_lines(&cleaned),
             truncated: false,

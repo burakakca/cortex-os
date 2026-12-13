@@ -1,4 +1,4 @@
-//! `<code_symbols>` section rendering (`DF-314` Fixes #1/#2, `DF-317-04` multi-target floor):
+//! `<code_symbols>` section rendering:
 //! self-identifying `[Kind] name (file_path)` inner headers, whole-relation packing that never
 //! slices mid-identifier, clean-boundary doc truncation, and header-aware protected-slot reserves.
 
@@ -7,7 +7,7 @@
 use super::render::escaped_xml_len;
 use super::{CodeSymbolItem, RecallEnvelopeData, escape_xml};
 
-/// Legacy per-sibling floor reserved for each later protected multi-target slot (`DF-317-04`).
+/// Minimum per-sibling byte floor reserved for each later protected multi-target slot.
 const PROTECTED_SIBLING_RESERVE_BYTES: usize = 220;
 /// Minimum doc-summary room reserved on top of each later protected sibling's header-inclusive
 /// empty entry, so protected siblings keep a short summary rather than rendering header-only.
@@ -22,7 +22,7 @@ const RELATIONS_PREFIX: &str = "relations: ";
 
 /// Split the compact relations tail into whole relation labels, splitting on `", "` only
 /// OUTSIDE backticks so backticked generics containing spaces (`` [`Vec<T, A>`]len() ``) stay
-/// intact (`DF-314` Fix #2).
+/// intact.
 pub(super) fn split_whole_relations(rel_body: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut in_backticks = false;
@@ -47,7 +47,7 @@ pub(super) fn split_whole_relations(rel_body: &str) -> Vec<&str> {
 }
 
 /// Truncate a `<symbol>` doc summary to at most `max_bytes` bytes, always ending at a clean
-/// word boundary with `"..."` (`DF-314` Fix #2): unlike the shared `truncate_doc_summary_utf8`
+/// word boundary with `"..."`: unlike `truncate_doc_summary_utf8`
 /// (which keeps a mid-word cut when no whitespace sits in the budget's second half), this snaps
 /// back past ANY partial trailing token, and returns empty when no clean prefix exists so the
 /// caller can drop the summary instead of emitting `overview_for_namespac...`.
@@ -80,7 +80,7 @@ pub(super) fn truncate_symbol_summary_clean(raw: &str, max_bytes: usize) -> Stri
     format!("{trimmed}...")
 }
 
-/// Flat word-boundary shrink loop (legacy `DF-03` behavior): truncate unescaped, escape, and
+/// Word-boundary shrink loop: truncate unescaped, escape, and
 /// shrink the cap proportionally until the escaped form fits `max_esc_bytes`.
 fn flat_fit_escaped_summary(raw: &str, max_esc_bytes: usize) -> String {
     let mut cap = MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES.min(max_esc_bytes);
@@ -101,7 +101,7 @@ fn flat_fit_escaped_summary(raw: &str, max_esc_bytes: usize) -> String {
 
 /// Pack a doc-less relations-only summary (`"relations: CALLS a, CALLS b"`) whole-label-at-a-time
 /// from the tail within `max_esc_bytes`; returns empty (header-only entry) when not even the first
-/// whole relation fits — never a flat `relations: CALLS...` / `relations:...` cut (`DF-314` Fix #2).
+/// whole relation fits — never a flat `relations: CALLS...` / `relations:...` cut.
 fn fit_relations_only_escaped(rel_body: &str, max_esc_bytes: usize) -> String {
     let mut rels = split_whole_relations(rel_body);
     while !rels.is_empty() {
@@ -114,7 +114,7 @@ fn fit_relations_only_escaped(rel_body: &str, max_esc_bytes: usize) -> String {
     String::new()
 }
 
-/// Fit an escaped `<symbol>` doc summary within `max_esc_bytes` (`DF-314` Fixes #1/#2):
+/// Fit an escaped `<symbol>` doc summary within `max_esc_bytes`:
 /// collapse raw rustdoc newlines, never slice the relations tail mid-identifier (relations drop
 /// whole from the tail, in both the `"{doc} | relations: ..."` and the doc-less
 /// `"relations: ..."` shapes), and never return a summary without word characters.
@@ -187,7 +187,7 @@ fn one_line(raw: &str) -> String {
 }
 
 /// Build the escaped `<symbol ...>` open tag and the escaped self-identifying inner header
-/// `[Kind] display_name (file_path)` (`DF-314` Fix #1) so tag-stripping hosts never lose symbol
+/// `[Kind] display_name (file_path)` so tag-stripping hosts never lose symbol
 /// identity and empty-doc symbols still render a non-empty line.
 fn symbol_frame(sym: &CodeSymbolItem) -> (String, String) {
     let compact_sym = {
@@ -230,7 +230,7 @@ fn empty_entry_len(tag_prefix: &str, esc_header: &str) -> usize {
 }
 
 /// Minimum `<code_symbols>` section bytes needed to fit the first `slots` symbols as
-/// self-identifying header-only entries (`DF-314` Fix #1 / `DF-317-04`). Used by
+/// self-identifying header-only entries. Used by
 /// `compute_tail_reserve_bytes` (clamped by the `>= 65%` active floor) so adding the inner header
 /// does not starve protected symbols at tight budgets (e.g. 600–800 tokens).
 pub(super) fn header_aware_symbol_floor_bytes(
@@ -298,9 +298,9 @@ pub(super) fn render_code_symbols_section(
         .multi_target_slots
         .max(if budget.distinct_symbol_files >= 2 { 2 } else { 0 })
         .min(data.code_symbols.len());
-    // `DF-317-04` floor: each later protected sibling reserves room for ITS OWN header-inclusive
-    // empty entry plus a short summary (never less than the legacy 220 B) in bytes AND its own
-    // header-only token cost, so the inner header (Fix #1) can never starve a protected sibling
+    // Multi-target floor: each later protected sibling reserves room for ITS OWN header-inclusive
+    // empty entry plus a short summary (never less than 220 B) in bytes AND its own
+    // header-only token cost, so the inner header can never starve a protected sibling
     // nor push syntax-dense symbol blocks past the hard BPE token ceiling.
     let mut protected_byte_reserves = Vec::with_capacity(protected_slots);
     let mut protected_token_reserves = Vec::with_capacity(protected_slots);

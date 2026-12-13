@@ -1,4 +1,4 @@
-//! XML context envelope section rendering, multi-target SCIP token floor (`DF-317-04`), and
+//! XML context envelope section rendering, multi-target SCIP token floor, and
 //! strict section quota enforcement (`<= 20%` revoked, `>= 65%` active, adaptive `15%..=25%` tail).
 
 #![forbid(unsafe_code)]
@@ -13,18 +13,18 @@ use super::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// Clause-omission marker for revoked `Detail:` snippets: visually distinct from the `DF-03`
-/// word-boundary `"..."` so a complete final sentence never reads as a mid-sentence cut.
+/// Clause-omission marker for revoked `Detail:` snippets: visually distinct from the
+/// word-boundary `"..."` fallback so a complete final sentence never reads as a mid-sentence cut.
 const REVOKED_OMISSION_MARKER: &str = " [...]";
 
-/// Condense a revoked body to a complete-sentence snippet within `max_bytes` (`DF-314` Fix #3):
-/// prefer whole sentences via the shared Stage-2 distiller (query-guided, `## Decision`-aware)
-/// over the legacy flat word clip so `Detail:` lines never cut mid-sentence. Keep the `DF-03`
+/// Condense a revoked body to a complete-sentence snippet within `max_bytes`:
+/// prefer whole sentences via the shared distiller (query-guided, `## Decision`-aware)
+/// over flat word clipping so `Detail:` lines never cut mid-sentence. Keep the
 /// word-boundary `"..."` fallback when a single sentence exceeds the cap, and append the
 /// distinct `" [...]"` omission marker when whole clauses were dropped (always within `max_bytes`).
 fn condense_revoked_detail(cleaned: &str, max_bytes: usize, query: &str) -> String {
     // Drop bare `- ` / `* ` bullet lines first: whitespace normalization would otherwise
-    // collapse them into `"- -"` tokens in the flat snippet (DF-314 Fix #5 / Issue 4).
+    // collapse them into `"- -"` tokens in the flat snippet.
     let cleaned = cortex_core::strip_bare_bullet_lines(cleaned);
     if cleaned.trim().is_empty() {
         return String::new();
@@ -60,7 +60,7 @@ fn condense_revoked_detail(cleaned: &str, max_bytes: usize, query: &str) -> Stri
         .collect::<Vec<_>>()
         .join(" ");
     if distilled.truncated {
-        // Mid-clause word-boundary cut (`DF-03`): the distiller already ends with `"..."`.
+        // Mid-clause word-boundary cut: the distiller already ends with `"..."`.
         if !out.ends_with("...") {
             out = format!("{}...", out.trim_end_matches('.'));
         }

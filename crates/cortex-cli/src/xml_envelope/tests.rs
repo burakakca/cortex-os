@@ -1940,7 +1940,7 @@ fn bpe_recalibration_prevents_turkish_2adr_and_code_punctuation_overshoot_at_120
 }
 
 // ---------------------------------------------------------------------------
-// DF-314 Wave 1 acceptance tests (Fixes #1, #2, #3, #5 + §5.5 regression sweep)
+// Symbol header, whole-relation packing, revoked condensation & bullet hygiene tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2304,7 +2304,7 @@ Superseded by the sealed governance ADR series with human TTY attestation. \
 Residual draft text that must never appear mid-sentence truncated."
         .to_string();
     assert!(multi_sentence.len() > MAX_REVOKED_BODY_SNIPPET_BYTES);
-    // Single oversized sentence > 240 B: DF-03 word-boundary "..." fallback must survive.
+    // Single oversized sentence > 240 B: word-boundary "..." fallback must survive.
     let single_oversized = format!(
         "Never bypass {} verification gates in production builds.",
         "ci-check-pipeline ".repeat(15)
@@ -2347,7 +2347,7 @@ Residual draft text that must never appear mid-sentence truncated."
                 && !detail.contains("ci-check-pip..."),
             "{uid}: mid-sentence/mid-word cut in Detail: {detail:?}"
         );
-        // Every rendered line ends at a sentence boundary, the DF-03 word-cut ellipsis, or the
+        // Every rendered line ends at a sentence boundary, the word-cut ellipsis, or the
         // distinct whole-clause omission marker ` [...]` (never a bare mid-sentence `...`).
         for line in detail.lines() {
             let t = line.trim_end();
@@ -2470,7 +2470,7 @@ fn fix5_full_pipeline_never_emits_empty_bullets_or_vs_fragments() {
 }
 
 // ---------------------------------------------------------------------------
-// DF-314 Wave 1 adversarial-review follow-ups (doc-less relations, protected floor, header)
+// Doc-less relations packing, header-aware protected floor & budget ceiling tests
 // ---------------------------------------------------------------------------
 
 fn review_verbose_adr(uid: &str, rule: &str) -> RecallNodeItem {
@@ -2494,7 +2494,7 @@ const REVIEW_DOCLESS_RELATIONS: &str = "relations: CALLS queries/impl::[AdminRea
 #[test]
 fn fix2_docless_relations_only_summary_packs_whole_relations() {
     // `format_code_symbol_doc_summary(None, rels)` emits `"relations: ..."` with NO ` | `
-    // separator — the real shape of the undocumented P1 handlers. It must never flat-cut into
+    // separator (undocumented handlers). It must never flat-cut into
     // `relations: CALLS...` / `relations:...`; whole relations drop from the tail instead.
     let first = "CALLS queries/impl::[AdminReadStore]overview_for_namespace()";
     for max in (0..=200).step_by(3) {
@@ -2518,7 +2518,7 @@ fn fix2_docless_relations_only_summary_packs_whole_relations() {
 
 #[test]
 fn fix2_docless_symbols_never_render_dangling_relations_in_envelope() {
-    // End-to-end replay of the review probe (P-A): undocumented handlers at 300..=1400 tokens.
+    // Undocumented handlers rendered across 300..=1400 token budgets must never emit dangling relations.
     let nonce = generate_csprng_nonce_128().expect("nonce");
     let mk = |fp: &str, name: &str| CodeSymbolItem {
         file_path: fp.to_string(),
@@ -2550,9 +2550,9 @@ fn fix2_docless_symbols_never_render_dangling_relations_in_envelope() {
 
 #[test]
 fn df317_04_header_aware_reserve_keeps_all_protected_targets_at_tight_budgets() {
-    // Review regression: the Fix #1 inner header (~70-110 B) pushed realistic empty entries to
-    // 260-342 B, past the legacy 220 B per-sibling reserve, so 3 explicitly named targets
-    // rendered only 2 at 600..1100 tokens. The reserve is now header-aware per sibling.
+    // Regression: the inner header (~70-110 B) pushed realistic empty entries to
+    // 260-342 B, past the fixed 220 B per-sibling reserve, so 3 explicitly named targets
+    // rendered only 2 at 600..1100 tokens. The reserve is header-aware per sibling.
     let nonce = generate_csprng_nonce_128().expect("nonce");
     let long_doc = "Searches revoked decision records with strict namespace scoping and relevance gating across every workspace boundary, returning ordered matches. ".repeat(3);
     let mk = |fp: &str, sym: &str, name: &str| CodeSymbolItem {

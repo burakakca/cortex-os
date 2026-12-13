@@ -113,8 +113,8 @@ fn extract_short_colon_prefix(clean: &str) -> Option<String> {
 
 /// Nearest short `Label:` heading a clause's first sentence, skipping leading intro segments
 /// (a full 101..=260 B nested intro, or a compact `"...:"` intro prefix) so a nested child keeps
-/// its OWN label (`Zero Conflicting / Duplicate Aliases (...):`) when a later sentence is chosen
-/// (`DF-314` Fix #5, live probe P4). Separators are `": "` outside backticks and parentheses.
+/// its OWN label (`Zero Conflicting / Duplicate Aliases (...):`) when a later sentence is chosen.
+/// Separators are `": "` outside backticks and parentheses.
 pub(super) fn nearest_colon_label_bounded(s0: &str, max_len: usize) -> Option<String> {
     let bytes = s0.as_bytes();
     let (mut in_bt, mut depth, mut start) = (false, 0usize, 0usize);

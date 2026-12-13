@@ -570,7 +570,7 @@ mod tests {
             StageStatus::Deprecated,
         );
 
-        // Probe P2: unrelated SRT egress query must NOT admit DEC-49AF277CBD37 via ubiquitous `enforcement`+`lock`.
+        // Unrelated SRT egress query must NOT admit DEC-49AF277CBD37 via ubiquitous `enforcement`+`lock`.
         let p2 = search_revoked_decisions_strict(
             &conn,
             ns,
@@ -578,10 +578,10 @@ mod tests {
             "cloud_llm",
             8,
         )
-        .expect("probe p2");
+        .expect("egress revoked search");
         assert!(
             p2.is_empty(),
-            "Probe P2 must not surface unrelated revoked draft on ubiquitous enforcement+lock: {p2:?}"
+            "unrelated SRT egress query must not surface revoked draft on ubiquitous enforcement+lock: {p2:?}"
         );
 
         // Genuine ZPD / PolicyControls query MUST still surface DEC-49AF277CBD37.

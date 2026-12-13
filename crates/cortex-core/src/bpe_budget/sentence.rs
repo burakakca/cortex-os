@@ -136,8 +136,8 @@ pub(super) fn is_bare_bullet_marker(trimmed: &str) -> bool {
 }
 
 /// Drop bare bullet-marker lines (keeping ordinary blank paragraph breaks AND fenced code blocks)
-/// so a non-ADR verbatim pass-through can never emit empty `- ` bullets (`DF-314` Issue 4
-/// hypotheses 2-3) without eating `-` content lines inside ```` ``` ```` / `~~~` fences (e.g.
+/// so a non-ADR verbatim pass-through can never emit empty `- ` bullets
+/// without eating `-` content lines inside ```` ``` ```` / `~~~` fences (e.g.
 /// diffs, which commonly use `-`/`+` lines).
 pub fn strip_bare_bullet_lines(text: &str) -> String {
     // Track the OPENING fence marker char: a `~~~` line inside a ```` ``` ```` block (or vice
@@ -200,13 +200,11 @@ pub(super) fn clean_clause_markdown(raw: &str) -> String {
 
 /// Latin/technical abbreviations whose trailing period must NOT be treated as a sentence
 /// boundary (punctuation disambiguation per `ADR-0008` §1 item 3, "preserving decimals and
-/// abbreviations"). Deliberately MINIMAL: only the technical-prose tokens observed to cause live
-/// false splits (`vs.`) or that are near-universal in engineering text (`etc.`, `cf.`, `approx.`);
-/// personal titles and high-false-positive tokens (`ms`, `st`, `al`, `sr`, `jr`) are excluded.
-/// Whether ANY static list is acceptable under sealed `ADR-0008` is a pending human ruling
-/// (`DF-319-14`); the structural dotted pattern (`e.g`, `U.S`) below is language-agnostic.
-/// Accepted trade-off: a TERMINAL `etc.`/`vs.` merges with the following clause (pinned by
-/// `abbreviation_guard_*` tests); `docs/adr` has zero lines ending in these tokens.
+/// abbreviations"). Deliberately MINIMAL: only technical-prose abbreviations (`vs.`, `etc.`,
+/// `cf.`, `approx.`); personal titles and high-false-positive tokens (`ms`, `st`, `al`, `sr`,
+/// `jr`) are excluded, while the structural dotted pattern (`e.g`, `U.S`) below is
+/// language-agnostic. Accepted trade-off: a terminal `etc.`/`vs.` merges with the following
+/// clause (pinned by `abbreviation_guard_*` tests).
 const SENTENCE_ABBREVIATIONS: &[&str] = &["vs", "etc", "cf", "approx"];
 
 /// `true` when the `.` at `chars[i]` terminates an abbreviation (`vs.`, `etc.`, `e.g.`, `U.S.`)
@@ -383,7 +381,7 @@ pub(super) fn condense_clause_on_sentence_boundary_for_query(
         // Always keep the clause's own short label in front of a later chosen sentence: the
         // preference here is soft (an oversized `chosen` is returned anyway), and the packer's
         // hard `max_bytes` check + `best_single_sentence_for_query` retry (label first, then
-        // bare) still enforce the budget (`DF-314` Fix #5, P4 label loss).
+        // bare) still enforce the budget.
         if let Some(prefix_colon) = nearest_colon_label_bounded(&sentences[0], 80)
             && !chosen.starts_with(prefix_colon.as_str())
         {

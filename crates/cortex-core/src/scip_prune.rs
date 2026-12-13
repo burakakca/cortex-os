@@ -224,8 +224,8 @@ pub fn format_compact_scip_relations(
     }
     // Pack relations whole-entry-at-a-time: keep whole labels while the joined string fits
     // `max_bytes`; the first label that does not fit as a whole terminates packing (and an
-    // empty result when not even the first fits). Never slice mid-identifier (`DF-314` Fix #2:
-    // no `overview_for_namespac...` / dangling `CALLS...` from a flat byte cut). Deliberate
+    // empty result when not even the first fits). Never slice mid-identifier (no
+    // `overview_for_namespac...` / dangling `CALLS...` from a flat byte cut). Deliberate
     // trade-off: packing BREAKS at the first non-fitting label rather than skipping it to try a
     // shorter later label — this preserves the workspace-first ranking order (a high-priority
     // relation is never reordered behind a low-priority one just to squeeze in an extra label).

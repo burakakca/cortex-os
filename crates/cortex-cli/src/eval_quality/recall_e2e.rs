@@ -195,8 +195,8 @@ fn strip_xml_tags(xml: &str) -> String {
 }
 
 /// Verify that stripping every XML tag leaves clean blank-line separation between rendered
-/// entries, never mashes a title directly into its body (`DF-Q13`), and keeps every rendered
-/// `<symbol>` self-identifying via its inner `[Kind] name (file_path)` header (`DF-314` Fix #1).
+/// entries, never mashes a title directly into its body, and keeps every rendered
+/// `<symbol>` self-identifying via its inner `[Kind] name (file_path)` header.
 fn envelope_passes_tag_stripped_readability(
     xml: &str,
     rendered_active_uids: &[String],
