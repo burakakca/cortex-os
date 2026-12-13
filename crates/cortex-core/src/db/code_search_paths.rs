@@ -21,38 +21,6 @@ pub(crate) struct WorkspacePathStats {
     pub(crate) indexed_paths_raw_by_lower: HashMap<String, Vec<String>>,
 }
 
-const SELECT_ACTIVE_PATH_SYMBOLS_SQL: &str =
-    "SELECT file_path, symbol, kind, display_name, doc_summary
-     FROM scip_symbols
-     WHERE namespace = ?1
-       AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-       AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
-       AND symbol NOT LIKE 'local %'
-       AND symbol NOT LIKE '%/impl#[%]'
-       AND NOT (lower(display_name) = 'crate'
-         AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
-       AND (file_path = ?3 OR file_path LIKE ?4)
-     ORDER BY
-       CASE kind
-         WHEN 'Function' THEN 0
-         WHEN 'Struct' THEN 1
-         WHEN 'Class' THEN 1
-         WHEN 'Trait' THEN 2
-         WHEN 'Interface' THEN 2
-         WHEN 'Enum' THEN 3
-         WHEN 'Method' THEN 4
-         WHEN 'Constructor' THEN 4
-         WHEN 'Type' THEN 5
-         WHEN 'TypeAlias' THEN 5
-         WHEN 'Macro' THEN 5
-         WHEN 'EnumMember' THEN 6
-         WHEN 'Property' THEN 6
-         WHEN 'Symbol' THEN 6
-         ELSE 7
-       END ASC,
-       rowid ASC
-     LIMIT ?5";
-
 const SELECT_EXPLICIT_FILE_SYMBOLS_SQL: &str =
     "SELECT file_path, symbol, kind, display_name, doc_summary
      FROM scip_symbols
@@ -95,18 +63,25 @@ pub(super) fn read_symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSy
     ))
 }
 
-/// Deterministically scan all distinct indexed file paths in `namespace` (`ORDER BY file_path ASC`,
-/// `DF-314-23`) and identify path segments appearing in `>= 50%` of files (when `>= 4` distinct
-/// files exist) so workspace/crate-prefix tokens never flood SCIP FTS (`Wave 1 / DF-B`, `ADR-0008`).
+/// Deterministically scan all egress-allowed distinct indexed file paths in `namespace` and
+/// identify path segments appearing in `>= 50%` of files (when `>= 4` distinct files exist) so
+/// workspace/crate-prefix tokens never flood SCIP FTS (`ADR-0008`).
 pub(crate) fn compute_workspace_path_stats(
     conn: &Connection,
     namespace: &str,
+    effective_egress: &str,
 ) -> rusqlite::Result<WorkspacePathStats> {
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT file_path FROM scip_symbols WHERE namespace = ?1 ORDER BY file_path ASC",
+        "SELECT DISTINCT file_path
+         FROM scip_symbols
+         WHERE namespace = ?1
+           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+         ORDER BY file_path ASC",
     )?;
     let paths: Vec<String> = stmt
-        .query_map(params![namespace], |row| row.get::<_, String>(0))?
+        .query_map(params![namespace, effective_egress], |row| {
+            row.get::<_, String>(0)
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut indexed_paths_lower = Vec::with_capacity(paths.len());
     let mut indexed_paths_raw_by_lower: HashMap<String, Vec<String>> =
@@ -153,29 +128,51 @@ pub(crate) fn normalize_rel_path(path: &str) -> String {
     normalized.trim_start_matches('/').to_string()
 }
 
+#[inline]
+fn exact_or_suffix_path_matches_lower(a_lower: &str, b_lower: &str) -> bool {
+    let mut a = a_lower;
+    while let Some(rest) = a.strip_prefix("./") {
+        a = rest;
+    }
+    let a = a.trim_start_matches('/');
+    let mut b = b_lower;
+    while let Some(rest) = b.strip_prefix("./") {
+        b = rest;
+    }
+    let b = b.trim_start_matches('/');
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b
+        || a.strip_suffix(b).is_some_and(|prefix| prefix.ends_with('/'))
+        || b.strip_suffix(a).is_some_and(|prefix| prefix.ends_with('/'))
+}
+
 pub(crate) fn active_path_boost_rank(hit_path: &str, active_paths: &[String]) -> u8 {
-    let norm_hit = normalize_rel_path(hit_path);
+    let norm_hit = normalize_rel_path(hit_path).to_ascii_lowercase();
     let hit_dir = norm_hit.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
     let mut best = 2u8;
     for active_path in active_paths {
-        if active_path.is_empty() {
+        let norm_active = normalize_rel_path(active_path).to_ascii_lowercase();
+        if norm_active.is_empty() {
             continue;
         }
-        if norm_hit == *active_path
-            || norm_hit.ends_with(&format!("/{active_path}"))
-            || active_path.ends_with(&format!("/{norm_hit}"))
-        {
+        if exact_or_suffix_path_matches_lower(&norm_hit, &norm_active) {
             return 0;
         }
-        let active_dir = active_path
+        let active_dir = norm_active
             .rsplit_once('/')
             .map(|(dir, _)| dir)
             .unwrap_or("");
         if !hit_dir.is_empty()
             && !active_dir.is_empty()
             && (hit_dir == active_dir
-                || hit_dir.starts_with(&format!("{active_dir}/"))
-                || active_dir.starts_with(&format!("{hit_dir}/")))
+                || hit_dir
+                    .strip_prefix(active_dir)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || active_dir
+                    .strip_prefix(hit_dir)
+                    .is_some_and(|rest| rest.starts_with('/')))
         {
             best = best.min(1);
         }
@@ -203,20 +200,26 @@ fn filter_file_scoped_rows(
     filtered
 }
 
-fn distribute_file_buckets(
+fn distribute_file_buckets_capped(
     mut buckets: Vec<(TargetGroup, VecDeque<RawSymbolRow>)>,
     max_total: usize,
+    max_per_bucket: Option<usize>,
     collector: &mut CandidateCollector,
 ) -> usize {
     let mut added = 0usize;
+    let mut per_bucket_added = vec![0usize; buckets.len()];
     while added < max_total {
         let mut progressed = false;
-        for (group, queue) in &mut buckets {
+        for (b_idx, (group, queue)) in buckets.iter_mut().enumerate() {
+            if max_per_bucket.is_some_and(|cap| per_bucket_added[b_idx] >= cap) {
+                continue;
+            }
             while let Some((file_path, symbol, kind, display_name, doc_summary)) = queue.pop_front()
             {
                 if collector.push_unique(file_path, symbol, kind, display_name, doc_summary, *group)
                 {
                     added += 1;
+                    per_bucket_added[b_idx] += 1;
                     progressed = true;
                     break;
                 }
@@ -232,50 +235,84 @@ fn distribute_file_buckets(
     added
 }
 
-/// Directly query primary polyglot definitions inside `norm_active` files (enforcing namespace,
-/// egress isolation, synthetic-symbol rejection, test-symbol overfetch, and fair multi-path
-/// distribution; `DF-Q5b`, `DF-317-04`).
+fn distribute_file_buckets(
+    buckets: Vec<(TargetGroup, VecDeque<RawSymbolRow>)>,
+    max_total: usize,
+    collector: &mut CandidateCollector,
+) -> usize {
+    distribute_file_buckets_capped(buckets, max_total, None, collector)
+}
+
+/// Directly query primary polyglot definitions inside uncovered `(path_idx, active_path)` files
+/// by resolving exact/suffix matches against `path_stats` (case-insensitive, absolute-path-safe,
+/// zero unescaped SQLite `LIKE` `_` wildcards) and querying `SELECT_EXPLICIT_FILE_SYMBOLS_SQL`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn query_symbols_for_active_paths(
+pub(crate) fn query_symbols_for_indexed_active_paths(
     conn: &Connection,
     namespace: &str,
     effective_egress: &str,
-    norm_active: &[String],
+    indexed_active: &[(usize, &str)],
+    path_stats: &WorkspacePathStats,
     allow_test_symbols: bool,
     collector: &mut CandidateCollector,
     max_total: usize,
+    max_per_file: Option<usize>,
 ) -> rusqlite::Result<usize> {
-    if norm_active.is_empty() || max_total == 0 {
+    if indexed_active.is_empty() || max_total == 0 {
         return Ok(0);
     }
-    let mut stmt = conn.prepare(SELECT_ACTIVE_PATH_SYMBOLS_SQL)?;
+    let mut stmt = conn.prepare(SELECT_EXPLICIT_FILE_SYMBOLS_SQL)?;
     let sql_limit = if allow_test_symbols {
         max_total.clamp(2, 8) as i64
     } else {
         max_total.saturating_mul(4).clamp(8, 24) as i64
     };
     let mut buckets: Vec<(TargetGroup, VecDeque<RawSymbolRow>)> =
-        Vec::with_capacity(norm_active.len().min(6));
-    for (path_idx, active_path) in norm_active.iter().take(6).enumerate() {
-        let suffix_like = format!("%/{active_path}");
-        let rows = stmt
-            .query_map(
-                params![
-                    namespace,
-                    effective_egress,
-                    active_path,
-                    suffix_like,
-                    sql_limit
-                ],
-                read_symbol_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let filtered = filter_file_scoped_rows(rows, allow_test_symbols, collector);
-        if !filtered.is_empty() {
-            buckets.push((TargetGroup::ActivePath(path_idx), filtered));
+        Vec::with_capacity(indexed_active.len().min(6));
+    let mut queried_raw_paths: HashSet<&str> = HashSet::new();
+    for &(path_idx, active_path) in indexed_active.iter().take(6) {
+        let active_lower = normalize_rel_path(active_path).to_ascii_lowercase();
+        if active_lower.is_empty() {
+            continue;
+        }
+        let mut matched_raws: Vec<&str> = Vec::new();
+        for lower_path in &path_stats.indexed_paths_lower {
+            if exact_or_suffix_path_matches_lower(lower_path, &active_lower)
+                && let Some(raws) = path_stats.indexed_paths_raw_by_lower.get(lower_path)
+            {
+                for raw in raws {
+                    if queried_raw_paths.insert(raw.as_str()) {
+                        matched_raws.push(raw.as_str());
+                        if matched_raws.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if matched_raws.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        let mut combined = VecDeque::new();
+        for exact_path in matched_raws {
+            let rows = stmt
+                .query_map(
+                    params![namespace, effective_egress, exact_path, sql_limit],
+                    read_symbol_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            combined.extend(filter_file_scoped_rows(rows, allow_test_symbols, collector));
+        }
+        if !combined.is_empty() {
+            buckets.push((TargetGroup::ActivePath(path_idx), combined));
         }
     }
-    Ok(distribute_file_buckets(buckets, max_total, collector))
+    Ok(distribute_file_buckets_capped(
+        buckets,
+        max_total,
+        max_per_file,
+        collector,
+    ))
 }
 
 /// Directly query primary polyglot definitions for an unambiguous indexed file target named in
@@ -455,4 +492,66 @@ pub fn lookup_scip_symbol_exact_or_query(
     }
 
     Ok(hits)
+}
+
+/// Resolve unambiguous indexed workspace file paths referenced as basenames or suffixes in
+/// `raw_query` (e.g. `serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) strictly against egress-allowed
+/// `scip_symbols` rows in `namespace` (`strictly_local` vs `cloud_llm` `sensitivity != 'local_only'`).
+/// Ambiguous basenames matching `> 3` indexed files (e.g. bare `mod.rs`) are skipped automatically.
+pub fn resolve_unambiguous_scip_paths_for_query(
+    conn: &Connection,
+    namespace: &str,
+    egress_mode: &str,
+    raw_query: &str,
+    max_paths: usize,
+) -> rusqlite::Result<Vec<String>> {
+    if max_paths == 0 || raw_query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let spec = crate::scip_prune::analyze_code_search_query(raw_query, &[]);
+    if spec.path_cores.is_empty() {
+        return Ok(Vec::new());
+    }
+    let effective_egress = normalize_retrieval_egress(egress_mode);
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT file_path
+         FROM scip_symbols
+         WHERE namespace = ?1
+           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+         ORDER BY file_path ASC",
+    )?;
+    let paths: Vec<String> = stmt
+        .query_map(params![namespace, effective_egress], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut indexed_paths_lower = Vec::with_capacity(paths.len());
+    let mut raw_by_lower: HashMap<String, Vec<String>> = HashMap::with_capacity(paths.len());
+    for p in paths {
+        let lower = p.trim().replace('\\', "/").to_ascii_lowercase();
+        raw_by_lower.entry(lower.clone()).or_default().push(p);
+        indexed_paths_lower.push(lower);
+    }
+    let targets = spec.unambiguous_indexed_file_leaf_targets(&indexed_paths_lower);
+    let mut out = Vec::with_capacity(max_paths.min(16));
+    let mut seen = HashSet::new();
+    for (_, matched_lowers) in targets {
+        for lower in matched_lowers {
+            if let Some(raws) = raw_by_lower.get(&lower) {
+                for raw in raws {
+                    let norm = normalize_rel_path(raw);
+                    if !norm.is_empty() && seen.insert(norm.clone()) {
+                        out.push(norm);
+                        if out.len() >= max_paths {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }

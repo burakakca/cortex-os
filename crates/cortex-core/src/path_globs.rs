@@ -18,6 +18,20 @@ pub const PATH_GLOB_EXCLUDED_RESCUE_PENALTY: f64 = 0.65;
 /// Maximum number of `PathGlobMatch::Excluded` hits that may be rescued per recall query.
 pub const MAX_RESCUED_EXCLUDED_HITS: usize = 2;
 
+/// Scoping mode controlling how active workspace paths influence `path_globs` recall ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PathGlobScopeMode {
+    /// Strict filtering for explicit structured editor/CLI/MCP `active_paths`: applies the `1.25x`
+    /// match boost and excludes non-matching scoped nodes (subject to explicit-UID / normative
+    /// piercing rescue).
+    #[default]
+    StrictFilter,
+    /// Non-destructive boost-only mode for prose-inferred fallback paths: applies the `1.25x`
+    /// match boost to matching nodes while never excluding or demoting non-matching scoped nodes
+    /// (preventing over-exclusion when a prompt casually mentions a file path).
+    BoostOnly,
+}
+
 /// Disposition for a `PathGlobMatch::Excluded` recall candidate during query-aware path scoping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExcludedRescueDecision {
@@ -368,6 +382,30 @@ where
     out
 }
 
+/// Apply the `1.25x` [`PATH_GLOB_MATCH_BOOST`] to recall hits matching `boost_paths` without
+/// excluding or penalizing non-matching scoped hits, and re-sort deterministically by
+/// `(rrf_score DESC, uid ASC)`. Used for prose-extracted fallback paths so casually mentioned
+/// workspace files activate relevant `path_globs` boosts with zero over-exclusion risk.
+pub fn apply_path_globs_boost_only(
+    mut hits: Vec<RecallNodeHit>,
+    boost_paths: &[String],
+) -> Vec<RecallNodeHit> {
+    if !has_meaningful_active_paths(boost_paths) {
+        return hits;
+    }
+    for hit in &mut hits {
+        if node_matches_active_paths(&hit.body, boost_paths) == PathGlobMatch::Matched {
+            hit.rrf_score *= PATH_GLOB_MATCH_BOOST;
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.rrf_score
+            .total_cmp(&a.rrf_score)
+            .then_with(|| a.uid.cmp(&b.uid))
+    });
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +574,45 @@ mod tests {
         assert!(has_meaningful_active_paths(&["src/lib.rs".to_string()]));
         assert!(has_meaningful_active_paths(&["./src/lib.rs".to_string()]));
         assert!(has_meaningful_active_paths(&[".env".to_string()]));
+    }
+
+    #[test]
+    fn boost_only_mode_lifts_matching_adrs_without_excluding_non_matching_scoped_adrs() {
+        let mk = |uid: &str, glob: Option<&str>, score: f64| RecallNodeHit {
+            uid: uid.to_string(),
+            namespace: "ns".to_string(),
+            node_type: NodeType::Decision,
+            title: uid.to_string(),
+            body: match glob {
+                Some(g) => format!("path_globs: [\"{g}\"]\n## Decision\n- Enforce {uid}."),
+                None => format!("## Decision\n- Enforce {uid}."),
+            },
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            sensitivity: Sensitivity::Public,
+            rrf_score: score,
+            review_horizon_days: 180,
+            review_due: false,
+            omitted_clauses: 0,
+        };
+        let hits = vec![
+            mk("ADR-OTHER-SCOPED", Some("crates/other/**"), 0.030),
+            mk("ADR-UNSCOPED", None, 0.028),
+            mk("ADR-MATCHED", Some("crates/cortex-core/src/db/**"), 0.026),
+        ];
+        // `0.026 * 1.25 = 0.0325 > 0.030`, lifting ADR-MATCHED to #1 while keeping BOTH
+        // ADR-OTHER-SCOPED (unpenalized 0.030) and ADR-UNSCOPED (0.028) intact.
+        let boosted = apply_path_globs_boost_only(
+            hits.clone(),
+            &["crates/cortex-core/src/db/revoked.rs".to_string()],
+        );
+        let uids: Vec<&str> = boosted.iter().map(|h| h.uid.as_str()).collect();
+        assert_eq!(uids, vec!["ADR-MATCHED", "ADR-OTHER-SCOPED", "ADR-UNSCOPED"]);
+        assert!((boosted[0].rrf_score - 0.0325).abs() < 1e-9);
+        assert!((boosted[1].rrf_score - 0.030).abs() < 1e-9);
+
+        // Non-meaningful paths leave input order and scores untouched.
+        let unchanged = apply_path_globs_boost_only(hits, &[".".to_string(), "".to_string()]);
+        assert_eq!(unchanged[0].uid, "ADR-OTHER-SCOPED");
     }
 }

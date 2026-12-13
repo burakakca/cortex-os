@@ -65,8 +65,12 @@ fn append_candidate_rows(
     enforce_active_prose_guard: bool,
     collector: &mut CandidateCollector,
 ) -> usize {
+    const PER_FILE_COLLECT_SOFT_CAP: usize = 4;
     let mut added = 0usize;
     let allow_reference = !ctx.spec.primary_code_tokens.is_empty();
+    let mut per_file_added: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut overflow: Vec<RawSymbolRow> = Vec::new();
     for (file_path, symbol, kind, display_name, doc_summary) in rows {
         if added >= max_add {
             break;
@@ -96,6 +100,23 @@ fn append_candidate_rows(
             )
         {
             continue;
+        }
+        let norm_fp = normalize_rel_path(&file_path).to_ascii_lowercase();
+        let is_explicit = ctx.spec.explicitly_names_symbol(&symbol, &display_name);
+        if !is_explicit
+            && per_file_added.get(&norm_fp).copied().unwrap_or(0) >= PER_FILE_COLLECT_SOFT_CAP
+        {
+            overflow.push((file_path, symbol, kind, display_name, doc_summary));
+            continue;
+        }
+        if collector.push_unique(file_path, symbol, kind, display_name, doc_summary, group) {
+            *per_file_added.entry(norm_fp).or_insert(0) += 1;
+            added += 1;
+        }
+    }
+    for (file_path, symbol, kind, display_name, doc_summary) in overflow {
+        if added >= max_add {
+            break;
         }
         if collector.push_unique(file_path, symbol, kind, display_name, doc_summary, group) {
             added += 1;
@@ -161,7 +182,11 @@ fn run_secondary_prose_fts(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    const PER_FILE_SECONDARY_SOFT_CAP: usize = 4;
     let mut added = 0usize;
+    let mut per_file_added: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut overflow: Vec<RawSymbolRow> = Vec::new();
     for (file_path, symbol, kind, display_name, doc_summary) in rows {
         if added >= max_add {
             break;
@@ -177,6 +202,27 @@ fn run_secondary_prose_fts(
             ctx.ubiquitous_path_tokens,
         ) {
             continue;
+        }
+        let norm_fp = normalize_rel_path(&file_path).to_ascii_lowercase();
+        if per_file_added.get(&norm_fp).copied().unwrap_or(0) >= PER_FILE_SECONDARY_SOFT_CAP {
+            overflow.push((file_path, symbol, kind, display_name, doc_summary));
+            continue;
+        }
+        if collector.push_unique(
+            file_path,
+            symbol,
+            kind,
+            display_name,
+            doc_summary,
+            TargetGroup::SecondaryProse,
+        ) {
+            *per_file_added.entry(norm_fp).or_insert(0) += 1;
+            added += 1;
+        }
+    }
+    for (file_path, symbol, kind, display_name, doc_summary) in overflow {
+        if added >= max_add {
+            break;
         }
         if collector.push_unique(
             file_path,
@@ -222,7 +268,7 @@ fn run_like_candidates(
 pub use super::code_search_paths::lookup_scip_symbol_exact_or_query;
 use super::code_search_paths::{
     RawSymbolRow, active_path_boost_rank, collect_explicit_path_candidates,
-    compute_workspace_path_stats, normalize_rel_path, query_symbols_for_active_paths,
+    compute_workspace_path_stats, normalize_rel_path, query_symbols_for_indexed_active_paths,
     read_symbol_row,
 };
 use super::code_search_rank::{
@@ -261,7 +307,7 @@ pub fn search_code_symbols_for_paths(
         limit.saturating_mul(2).max(limit)
     };
     let collect_cap = fetch_limit.saturating_mul(3).clamp(16, 32);
-    let path_stats = compute_workspace_path_stats(conn, namespace)?;
+    let path_stats = compute_workspace_path_stats(conn, namespace, effective_egress)?;
     let ubiquitous_path_tokens = &path_stats.ubiquitous_path_tokens;
     let unindexed_slash_tokens = spec.unindexed_slash_only_tokens(&path_stats.indexed_paths_lower);
     let filter_search_tokens = |raw_toks: &[String]| -> Vec<String> {
@@ -311,21 +357,6 @@ pub fn search_code_symbols_for_paths(
         |row| row.get(0),
     )?;
 
-    // Phase 0 (`ActivePath`): directly surface primary definitions from `active_paths` first.
-    if !norm_active.is_empty() {
-        let active_cap = (limit / 2).clamp(1, 3).min(limit);
-        query_symbols_for_active_paths(
-            conn,
-            namespace,
-            effective_egress,
-            &norm_active,
-            spec.allow_test_symbols,
-            &mut collector,
-            active_cap,
-        )?;
-    }
-
-    let pre_query_hits = collector.len();
     let mut matched_explicit_target = false;
     let mut fts_primary_stmt = if has_fts && !spec.tokens.is_empty() {
         Some(conn.prepare(
@@ -393,7 +424,7 @@ pub fn search_code_symbols_for_paths(
                 &mut collector,
             )?;
         }
-        if collector.len() > pre_query_hits {
+        if collector.len() > 0 {
             matched_explicit_target = true;
         }
     }
@@ -450,7 +481,7 @@ pub fn search_code_symbols_for_paths(
             )?;
 
             // Secondary definition fallback keeps `Reference` excluded (`DF-Q5a`).
-            if collector.len() == pre_query_hits {
+            if collector.len() == 0 {
                 let mut fts_defs_stmt = conn.prepare(
                     "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
                      FROM scip_symbols_fts f
@@ -478,7 +509,7 @@ pub fn search_code_symbols_for_paths(
             }
 
             // Explicit-identifier-only `Reference` fallback (never on prose; `DF-Q5a`).
-            if collector.len() == pre_query_hits && !spec.primary_code_tokens.is_empty() {
+            if collector.len() == 0 && !spec.primary_code_tokens.is_empty() {
                 let mut fts_refs_stmt = conn.prepare(
                     "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
                      FROM scip_symbols_fts f
@@ -554,7 +585,7 @@ pub fn search_code_symbols_for_paths(
                     &mut collector,
                 )?;
 
-                if collector.len() == pre_query_hits {
+                if collector.len() == 0 {
                     let mut sym_defs_stmt = conn.prepare(
                         "SELECT file_path, symbol, kind, display_name, doc_summary
                          FROM scip_symbols
@@ -579,6 +610,33 @@ pub fn search_code_symbols_for_paths(
                 }
             }
         }
+    }
+
+    // Fallback active-path lookup: inject primary definitions from uncovered `active_paths` AFTER
+    // explicit and query-matched hits. Skipping any active file already covered by a strong
+    // candidate guarantees an unrelated active-file symbol never outranks a query-matching symbol
+    // from the exact same active file.
+    if !norm_active.is_empty() {
+        let active_cap = (limit / 2).clamp(1, 3).min(limit);
+        let target_active: Vec<(usize, &str)> = norm_active
+            .iter()
+            .take(6)
+            .enumerate()
+            .filter(|(_, ap)| !collector.has_strong_active_path_match(ap, &spec))
+            .map(|(idx, ap)| (idx, ap.as_str()))
+            .collect();
+        let per_file_cap = matched_explicit_target.then_some(1);
+        query_symbols_for_indexed_active_paths(
+            conn,
+            namespace,
+            effective_egress,
+            &target_active,
+            &path_stats,
+            spec.allow_test_symbols,
+            &mut collector,
+            active_cap,
+            per_file_cap,
+        )?;
     }
 
     // Phase 4: polyglot kind-priority ranking + multi-target round-robin interleaving, then
@@ -1243,7 +1301,7 @@ mod tests {
             .expect("upsert alpha");
         }
 
-        let stats = compute_workspace_path_stats(&conn, ns).expect("path stats");
+        let stats = compute_workspace_path_stats(&conn, ns, "cloud_llm").expect("path stats");
         assert_eq!(stats.indexed_paths_lower.len(), 160);
         assert!(
             stats.indexed_paths_lower.windows(2).all(|w| w[0] < w[1]),
@@ -1341,7 +1399,7 @@ mod tests {
         }
 
         // 1. Dynamic ubiquitous path-token suppression works on non-Rust `apps/acme-api/src/...`.
-        let stats = compute_workspace_path_stats(&conn, ns).expect("path stats");
+        let stats = compute_workspace_path_stats(&conn, ns, "cloud_llm").expect("path stats");
         for tok in ["apps", "acme", "api", "src"] {
             assert!(
                 stats.ubiquitous_path_tokens.contains(tok),
@@ -1557,7 +1615,7 @@ mod tests {
             .expect("upsert rust seed");
         }
 
-        let rust_stats = compute_workspace_path_stats(&conn, rust_ns).expect("rust path stats");
+        let rust_stats = compute_workspace_path_stats(&conn, rust_ns, "cloud_llm").expect("rust path stats");
         assert!(
             rust_stats.ubiquitous_path_tokens.contains("cortex"),
             "expected 'cortex' in ubiquitous_path_tokens: {:?}",
@@ -1716,7 +1774,7 @@ mod tests {
             .expect("upsert polyglot seed");
         }
 
-        let poly_stats = compute_workspace_path_stats(&conn, poly_ns).expect("poly path stats");
+        let poly_stats = compute_workspace_path_stats(&conn, poly_ns, "cloud_llm").expect("poly path stats");
         for brand_tok in ["apps", "acme", "app", "src"] {
             assert!(
                 poly_stats.ubiquitous_path_tokens.contains(brand_tok),
@@ -2188,5 +2246,413 @@ mod tests {
             .collect();
         assert!(both_names.contains("execute_macos_seatbelt_scip"));
         assert!(both_names.contains("execute_hybrid_recall_for_paths"));
+    }
+
+    #[test]
+    fn fix4c_probe_b_explicit_targets_beat_unasked_active_path_symbols_dedup_wrapper_and_block_lock_json() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ns-probe-b";
+
+        let seed = [
+            (
+                "crates/cortex-cli/src/serve.rs",
+                "rust-analyzer cargo cortex-cli 3.19.0 serve/monotonic_iso8601_utc().",
+                "Function",
+                "monotonic_iso8601_utc",
+                Some("Generate a strictly monotonic UTC ISO-8601 timestamp."),
+            ),
+            (
+                "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/backend_from_state().",
+                "Function",
+                "backend_from_state",
+                Some("Extract backend handle from daemon state."),
+            ),
+            (
+                "crates/cortex-core/src/db/revoked.rs",
+                "rust-analyzer cargo cortex-core 3.19.0 db/revoked/list_revoked_decisions().",
+                "Function",
+                "list_revoked_decisions",
+                Some("List revoked decisions in namespace."),
+            ),
+            (
+                "crates/cortex-cli/src/serve.rs",
+                "rust-analyzer cargo cortex-cli 3.19.0 serve/impl#[CortexCoreBackend]sync_workspace_constitution_with_digest().",
+                "Method",
+                "sync_workspace_constitution_with_digest",
+                Some("Hot-sync workspace constitution with digest verification."),
+            ),
+            (
+                "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/handle_admin_overview().",
+                "Function",
+                "handle_admin_overview",
+                None,
+            ),
+            (
+                "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/handle_admin_nodes().",
+                "Function",
+                "handle_admin_nodes",
+                None,
+            ),
+            (
+                "crates/cortex-core/src/db.rs",
+                "rust-analyzer cargo cortex-core 3.19.0 db/impl#[SqlitePool]search_revoked_decisions_strict().",
+                "Method",
+                "search_revoked_decisions_strict",
+                Some("Wrapper forwarding to db::revoked."),
+            ),
+            (
+                "crates/cortex-core/src/db/revoked.rs",
+                "rust-analyzer cargo cortex-core 3.19.0 db/revoked/search_revoked_decisions_strict().",
+                "Function",
+                "search_revoked_decisions_strict",
+                Some("Strictly relevance-gated lookup of DEPRECATED verified decisions via nodes_fts."),
+            ),
+            (
+                "crates/cortex-cli/src/model_install.rs",
+                "rust-analyzer cargo cortex-cli 3.19.0 model_install/EMBEDDED_TOOLCHAINS_LOCK_JSON.",
+                "Constant",
+                "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+                Some("Embedded toolchains.lock.json bytes."),
+            ),
+            (
+                "crates/cortex-cli/src/ci_check/policy_lock.rs",
+                "rust-analyzer cargo cortex-cli 3.19.0 ci_check/policy_lock/verify_policy_lock_nofollow().",
+                "Function",
+                "verify_policy_lock_nofollow",
+                Some("Verify policy.lock.json fail-closed."),
+            ),
+        ];
+        for (fp, sym, kind, disp, doc) in seed {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: fp.to_string(),
+                    symbol: sym.to_string(),
+                    kind: kind.to_string(),
+                    display_name: disp.to_string(),
+                    doc_summary: doc.map(ToOwned::to_owned),
+                },
+            )
+            .expect("seed");
+        }
+
+        let probe_b = "_genesis/constitution.yaml hot-sync edge cases: policy.lock.json gate, \
+            serve.rs sync_workspace_constitution_with_digest, rpc_admin/mod.rs handle_admin_overview \
+            and handle_admin_nodes, revoked.rs search_revoked_decisions_strict, read-only";
+        let active_paths = vec![
+            "_genesis/constitution.yaml".to_string(),
+            "crates/cortex-cli/src/serve.rs".to_string(),
+            "crates/cortex-cli/src/serve/rpc_admin/mod.rs".to_string(),
+            "crates/cortex-core/src/db/revoked.rs".to_string(),
+        ];
+        let hits = search_code_symbols_for_paths(&conn, ns, "cloud_llm", probe_b, &active_paths, 6)
+            .expect("probe b");
+        let names: Vec<&str> = hits.iter().map(|h| h.display_name.as_str()).collect();
+        let top4: HashSet<&str> = names.iter().take(4).copied().collect();
+        for expected in [
+            "sync_workspace_constitution_with_digest",
+            "handle_admin_overview",
+            "handle_admin_nodes",
+            "search_revoked_decisions_strict",
+        ] {
+            assert!(
+                top4.contains(expected),
+                "Probe B top-4 missing explicit target `{expected}`: {names:?}"
+            );
+        }
+        for forbidden in [
+            "monotonic_iso8601_utc",
+            "backend_from_state",
+            "list_revoked_decisions",
+            "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "Probe B leaked forbidden `{forbidden}`: {names:?}"
+            );
+        }
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.display_name == "search_revoked_decisions_strict")
+                .count(),
+            1,
+            "wrapper/impl duplicate must collapse to single revoked.rs symbol: {hits:?}"
+        );
+        assert_eq!(
+            hits.iter()
+                .find(|h| h.display_name == "search_revoked_decisions_strict")
+                .unwrap()
+                .file_path,
+            "crates/cortex-core/src/db/revoked.rs"
+        );
+
+        let lock_hits = search_code_symbols(&conn, ns, "cloud_llm", "policy.lock.json", 4)
+            .expect("policy lock");
+        let lock_names: Vec<&str> = lock_hits.iter().map(|h| h.display_name.as_str()).collect();
+        assert!(lock_names.contains(&"verify_policy_lock_nofollow"), "{lock_names:?}");
+        assert!(!lock_names.contains(&"EMBEDDED_TOOLCHAINS_LOCK_JSON"), "{lock_names:?}");
+
+        let tc_hits = search_code_symbols(&conn, ns, "cloud_llm", "toolchains.lock.json", 4)
+            .expect("toolchains lock");
+        assert!(
+            tc_hits
+                .iter()
+                .any(|h| h.display_name == "EMBEDDED_TOOLCHAINS_LOCK_JSON"),
+            "toolchains.lock.json must recall EMBEDDED_TOOLCHAINS_LOCK_JSON: {tc_hits:?}"
+        );
+
+        // Prose query matching a symbol in an active file MUST rank the query-matching symbol at
+        // Slot 0 ahead of both unrelated rowid-earlier functions in the same file AND unmatched
+        // symbols from other open active tabs; mixed-case / absolute active_paths must resolve.
+        let xml_pool = SqlitePool::open_code_in_memory(2).expect("xml pool");
+        let xml_conn = xml_pool.acquire().expect("xml conn");
+        for (fp, sym, disp, doc) in [
+            (
+                "crates/cortex-cli/src/xml_envelope.rs",
+                "xml_envelope/escape_xml_attr().",
+                "escape_xml_attr",
+                "Escape XML attribute.",
+            ),
+            (
+                "crates/cortex-cli/src/xml_envelope.rs",
+                "xml_envelope/render_cortex_context_xml_with_report().",
+                "render_cortex_context_xml_with_report",
+                "Render bounded XML envelope budget formatting.",
+            ),
+            (
+                "crates/cortex-cli/src/serve.rs",
+                "serve/monotonic_iso8601_utc().",
+                "monotonic_iso8601_utc",
+                "Monotonic UTC timestamp.",
+            ),
+        ] {
+            upsert_scip_symbol_for_namespace(
+                &xml_conn,
+                "ns-xml",
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: fp.to_string(),
+                    symbol: format!("rust-analyzer cargo cortex-cli 3.19.0 {sym}"),
+                    kind: "Function".to_string(),
+                    display_name: disp.to_string(),
+                    doc_summary: Some(doc.to_string()),
+                },
+            )
+            .expect("seed xml");
+        }
+        let prose_active = search_code_symbols_for_paths(
+            &xml_conn,
+            "ns-xml",
+            "cloud_llm",
+            "refactor render report formatting",
+            &[
+                "/Users/dev/repo/Crates/cortex-cli/src/xml_envelope.rs".to_string(),
+                "crates/cortex-cli/src/serve.rs".to_string(),
+            ],
+            1,
+        )
+        .expect("prose active");
+        assert_eq!(
+            prose_active.iter().map(|h| h.display_name.as_str()).collect::<Vec<_>>(),
+            vec!["render_cortex_context_xml_with_report"],
+            "query-matching symbol in active file must beat unrelated same-file & open-tab symbols"
+        );
+        // When query matches nothing in FTS, mixed-case absolute active_path still resolves fallback.
+        let fallback_active = search_code_symbols_for_paths(
+            &xml_conn,
+            "ns-xml",
+            "cloud_llm",
+            "completely unrelated prose words",
+            &["/Users/dev/repo/Crates/cortex-cli/src/xml_envelope.rs".to_string()],
+            1,
+        )
+        .expect("fallback active");
+        assert_eq!(
+            fallback_active.iter().map(|h| h.display_name.as_str()).collect::<Vec<_>>(),
+            vec!["escape_xml_attr"],
+            "mixed-case absolute active_path must still resolve active-path fallback"
+        );
+    }
+
+    #[test]
+    fn chained_short_methods_uppercase_multidot_egress_active_paths_and_leaf_resolution() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ns-scip-hardening";
+
+        for (fp, sens, sym, kind, disp, doc) in [
+            (
+                "crates/cortex-core/src/db.rs",
+                Sensitivity::Shareable,
+                "rust-analyzer cargo cortex-core 3.19.0 db/impl#[SqlitePool]exec().",
+                "Method",
+                "exec",
+                "Execute SQL on the pool.",
+            ),
+            (
+                "crates/cortex-core/src/db.rs",
+                Sensitivity::Shareable,
+                "rust-analyzer cargo cortex-core 3.19.0 db/Db#open().",
+                "Method",
+                "open",
+                "Open SQLite database.",
+            ),
+            (
+                "crates/cortex-cli/src/http.rs",
+                Sensitivity::Shareable,
+                "rust-analyzer cargo cortex-cli 3.19.0 http/Body#text().",
+                "Method",
+                "text",
+                "Decode HTTP body as UTF-8 text.",
+            ),
+            (
+                "crates/cortex-cli/src/http.rs",
+                Sensitivity::Shareable,
+                "rust-analyzer cargo cortex-cli 3.19.0 http/Body#json().",
+                "Method",
+                "json",
+                "Deserialize HTTP body as JSON.",
+            ),
+            (
+                "crates/cortex-cli/src/ci_check/policy_lock.rs",
+                Sensitivity::Shareable,
+                "rust-analyzer cargo cortex-cli 3.19.0 ci_check/policy_lock/verify_policy_lock_nofollow().",
+                "Function",
+                "verify_policy_lock_nofollow",
+                "Verify policy.lock.json without following symlinks.",
+            ),
+            (
+                "crates/cortex-cli/src/model_install.rs",
+                Sensitivity::Shareable,
+                "rust-analyzer cargo cortex-cli 3.19.0 model_install/EMBEDDED_TOOLCHAINS_LOCK_JSON.",
+                "Constant",
+                "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+                "Embedded toolchains.lock.json manifest.",
+            ),
+            (
+                ".agents/mod.rs",
+                Sensitivity::LocalOnly,
+                "app agents/secret_a().",
+                "Function",
+                "secret_a",
+                "Local only A.",
+            ),
+            (
+                ".claude/mod.rs",
+                Sensitivity::LocalOnly,
+                "app claude/secret_b().",
+                "Function",
+                "secret_b",
+                "Local only B.",
+            ),
+            (
+                ".cortex/mod.rs",
+                Sensitivity::LocalOnly,
+                "app cortex/secret_c().",
+                "Function",
+                "secret_c",
+                "Local only C.",
+            ),
+            (
+                "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+                Sensitivity::Shareable,
+                "app serve/rpc_admin/handle_admin_overview().",
+                "Function",
+                "handle_admin_overview",
+                "Admin overview handler.",
+            ),
+        ] {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                sens,
+                &ScipSymbol {
+                    file_path: fp.to_string(),
+                    symbol: sym.to_string(),
+                    kind: kind.to_string(),
+                    display_name: disp.to_string(),
+                    doc_summary: Some(doc.to_string()),
+                },
+            )
+            .expect("seed");
+        }
+
+        // Chained calls with 4-char lowercase methods remain searchable via FTS5.
+        for (q, expected) in [
+            ("self.pool.exec", "exec"),
+            ("debug self.db.open failure", "open"),
+            ("req.body.text", "text"),
+            ("req.body.json", "json"),
+        ] {
+            let hits = search_code_symbols(&conn, ns, "cloud_llm", q, 4).expect("chained");
+            assert!(
+                hits.iter().any(|h| h.display_name == expected),
+                "chained query `{q}` must recall `{expected}`: {hits:?}"
+            );
+        }
+
+        // Uppercase multi-dot filename still blocks unrelated lock+json constant.
+        let upper_hits =
+            search_code_symbols(&conn, ns, "cloud_llm", "check POLICY.LOCK.JSON gate", 4)
+                .expect("upper multidot");
+        assert!(upper_hits.iter().any(|h| h.display_name == "verify_policy_lock_nofollow"));
+        assert!(!upper_hits.iter().any(|h| h.display_name == "EMBEDDED_TOOLCHAINS_LOCK_JSON"));
+
+        // Under cloud_llm, 3 alphabetical local_only `mod.rs` files must not starve shareable `mod.rs`.
+        let active_hits = search_code_symbols_for_paths(
+            &conn,
+            ns,
+            "cloud_llm",
+            "completely unrelated prose words",
+            &["mod.rs".to_string()],
+            4,
+        )
+        .expect("egress active fallback");
+        assert_eq!(
+            active_hits.iter().map(|h| h.display_name.as_str()).collect::<Vec<_>>(),
+            vec!["handle_admin_overview"],
+            "local_only files must not consume active-path cap under cloud_llm"
+        );
+
+        // Prose SCIP path resolution skips plain prose and directory prefixes, keeping unique leaves.
+        assert!(
+            crate::db::code_search_paths::resolve_unambiguous_scip_paths_for_query(
+                &conn,
+                ns,
+                "cloud_llm",
+                "explain how caching works",
+                16,
+            )
+            .expect("plain prose")
+            .is_empty()
+        );
+        assert!(
+            crate::db::code_search_paths::resolve_unambiguous_scip_paths_for_query(
+                &conn,
+                ns,
+                "cloud_llm",
+                "review error handling in crates/cortex-cli and src/serve",
+                16,
+            )
+            .expect("dir prefix")
+            .is_empty()
+        );
+        assert_eq!(
+            crate::db::code_search_paths::resolve_unambiguous_scip_paths_for_query(
+                &conn,
+                ns,
+                "cloud_llm",
+                "inspect rpc_admin/mod.rs",
+                16,
+            )
+            .expect("unique suffix"),
+            vec!["crates/cortex-cli/src/serve/rpc_admin/mod.rs".to_string()]
+        );
     }
 }

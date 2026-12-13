@@ -7,11 +7,29 @@ use crate::scip_prune::strip_scip_symbol_prefix;
 use std::collections::HashSet;
 
 pub(crate) fn trim_code_word_core(raw_word: &str) -> &str {
-    raw_word
-        .trim_matches(|ch: char| {
-            !ch.is_alphanumeric() && ch != '_' && ch != ':' && ch != '.' && ch != '/'
-        })
-        .trim_end_matches('.')
+    let mut s = raw_word.trim_matches(|ch: char| {
+        !ch.is_alphanumeric() && ch != '_' && ch != ':' && ch != '.' && ch != '/'
+    });
+    // Strip single trailing/leading prose colons (e.g. `policy.lock.json:` or `(policy.lock.json):`)
+    // without disturbing `::` qualifiers, then re-trim outer punctuation and trailing `.`.
+    loop {
+        let prev = s;
+        if s.ends_with(':') && !s.ends_with("::") {
+            s = &s[..s.len() - 1];
+        }
+        if s.starts_with(':') && !s.starts_with("::") {
+            s = &s[1..];
+        }
+        s = s
+            .trim_matches(|ch: char| {
+                !ch.is_alphanumeric() && ch != '_' && ch != ':' && ch != '.' && ch != '/'
+            })
+            .trim_end_matches('.');
+        if s == prev {
+            break;
+        }
+    }
+    s
 }
 
 pub(super) fn is_hyphen_code_core(core: &str) -> bool {

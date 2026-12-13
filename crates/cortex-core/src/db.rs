@@ -137,8 +137,18 @@ enum DbTarget {
     SharedMemoryUri(String),
 }
 
+fn query_conn_mutation_counters(conn: &Connection) -> (i64, i64) {
+    let total_changes = conn
+        .query_row("SELECT total_changes();", [], |r| r.get(0))
+        .unwrap_or(0);
+    let schema_version = conn
+        .query_row("PRAGMA schema_version;", [], |r| r.get(0))
+        .unwrap_or(0);
+    (total_changes, schema_version)
+}
+
 struct PoolInner {
-    idle: Vec<(u64, Connection)>,
+    idle: Vec<(u64, i64, i64, Connection)>,
     total_created: usize,
     max_size: usize,
 }
@@ -149,6 +159,8 @@ struct PoolInner {
 pub struct SqlitePool {
     target: DbTarget,
     state: Arc<(Mutex<PoolInner>, Condvar)>,
+    write_epoch: Arc<AtomicU64>,
+    track_write_epoch: bool,
     /// Keeps shared-memory databases alive for the lifetime of the pool even if idle connections drain.
     _anchor: Option<Arc<Mutex<Connection>>>,
 }
@@ -182,6 +194,10 @@ impl Drop for PoolSlotGuard {
 pub struct PooledConnection {
     conn_id: u64,
     is_in_memory: bool,
+    checkout_total_changes: i64,
+    checkout_schema_version: i64,
+    track_write_epoch: bool,
+    write_epoch: Arc<AtomicU64>,
     conn: Option<Connection>,
     state: Arc<(Mutex<PoolInner>, Condvar)>,
 }
@@ -195,6 +211,13 @@ impl PooledConnection {
     #[inline]
     pub fn is_in_memory(&self) -> bool {
         self.is_in_memory
+    }
+
+    /// Pool-local monotonic write epoch incremented whenever a connection checked out from this
+    /// pool returns with altered `total_changes()` or `PRAGMA schema_version`.
+    #[inline]
+    pub fn pool_write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
     }
 }
 
@@ -215,9 +238,18 @@ impl DerefMut for PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
+            let (tc, sv) = if self.track_write_epoch {
+                let (cur_tc, cur_sv) = query_conn_mutation_counters(&conn);
+                if cur_tc != self.checkout_total_changes || cur_sv != self.checkout_schema_version {
+                    self.write_epoch.fetch_add(1, Ordering::Release);
+                }
+                (cur_tc, cur_sv)
+            } else {
+                (self.checkout_total_changes, self.checkout_schema_version)
+            };
             let (lock, cvar) = &*self.state;
             if let Ok(mut guard) = lock.lock() {
-                guard.idle.push((self.conn_id, conn));
+                guard.idle.push((self.conn_id, tc, sv, conn));
                 cvar.notify_one();
             }
         }
@@ -365,12 +397,14 @@ impl SqlitePool {
             target,
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), init_conn)],
+                    idle: vec![(next_pool_conn_id(), 0, 0, init_conn)],
                     total_created: 1,
                     max_size,
                 }),
                 Condvar::new(),
             )),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: false,
             _anchor: None,
         })
     }
@@ -387,12 +421,14 @@ impl SqlitePool {
             target,
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), init_conn)],
+                    idle: vec![(next_pool_conn_id(), 0, 0, init_conn)],
                     total_created: 1,
                     max_size,
                 }),
                 Condvar::new(),
             )),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: false,
             _anchor: None,
         })
     }
@@ -416,6 +452,8 @@ impl SqlitePool {
                 }),
                 Condvar::new(),
             )),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: false,
             _anchor: Some(Arc::new(Mutex::new(anchor_conn))),
         })
     }
@@ -432,17 +470,20 @@ impl SqlitePool {
         let target = DbTarget::File(path.to_path_buf());
         let init_conn = Self::open_raw_connection(&target)?;
         Self::init_code_schema(&init_conn, true)?;
+        let (init_tc, init_sv) = query_conn_mutation_counters(&init_conn);
 
         Ok(Self {
             target,
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), init_conn)],
+                    idle: vec![(next_pool_conn_id(), init_tc, init_sv, init_conn)],
                     total_created: 1,
                     max_size,
                 }),
                 Condvar::new(),
             )),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: true,
             _anchor: None,
         })
     }
@@ -466,6 +507,8 @@ impl SqlitePool {
                 }),
                 Condvar::new(),
             )),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: true,
             _anchor: Some(Arc::new(Mutex::new(anchor_conn))),
         })
     }
@@ -478,7 +521,7 @@ impl SqlitePool {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some((conn_id, conn)) = guard.idle.pop() {
+            if let Some((conn_id, tc, sv, conn)) = guard.idle.pop() {
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
                 match &self.target {
@@ -493,6 +536,10 @@ impl SqlitePool {
                 return Ok(PooledConnection {
                     conn_id,
                     is_in_memory,
+                    checkout_total_changes: tc,
+                    checkout_schema_version: sv,
+                    track_write_epoch: self.track_write_epoch,
+                    write_epoch: Arc::clone(&self.write_epoch),
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
                 });
@@ -502,11 +549,20 @@ impl SqlitePool {
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
                 let conn = Self::open_raw_connection(&self.target)?;
+                let (tc, sv) = if self.track_write_epoch {
+                    query_conn_mutation_counters(&conn)
+                } else {
+                    (0, 0)
+                };
                 let conn_id = next_pool_conn_id();
                 slot_guard.disarm();
                 return Ok(PooledConnection {
                     conn_id,
                     is_in_memory,
+                    checkout_total_changes: tc,
+                    checkout_schema_version: sv,
+                    track_write_epoch: self.track_write_epoch,
+                    write_epoch: Arc::clone(&self.write_epoch),
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
                 });
@@ -563,6 +619,8 @@ mod tests {
                 }),
                 Condvar::new(),
             )),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: false,
             _anchor: None,
         };
 
@@ -574,5 +632,68 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_pool_write_epoch_is_isolated_per_pool_and_tracks_dml_and_ddl() {
+        let pool_a = SqlitePool::open_code_in_memory(2).expect("pool a");
+        let pool_b = SqlitePool::open_code_in_memory(2).expect("pool b");
+
+        let epoch_a0 = pool_a.acquire().expect("a0").pool_write_epoch();
+        // Read-only checkout on pool_a must NOT bump epoch_a.
+        assert_eq!(pool_a.acquire().expect("a1").pool_write_epoch(), epoch_a0);
+
+        // Mutating pool_b must NOT bump pool_a's write epoch.
+        {
+            let conn_b = pool_b.acquire().expect("b");
+            upsert_scip_symbol_for_namespace(
+                &conn_b,
+                "ns-b",
+                crate::schema::Sensitivity::Shareable,
+                &crate::schema::ScipSymbol {
+                    file_path: "src/b.rs".to_string(),
+                    symbol: "app b/fn_b().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "fn_b".to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert b");
+        }
+        assert_eq!(
+            pool_a.acquire().expect("a2").pool_write_epoch(),
+            epoch_a0,
+            "writes on pool_b must never invalidate pool_a"
+        );
+
+        // DML on pool_a bumps pool_a's write epoch on connection return.
+        {
+            let conn_a = pool_a.acquire().expect("a dml");
+            upsert_scip_symbol_for_namespace(
+                &conn_a,
+                "ns-a",
+                crate::schema::Sensitivity::Shareable,
+                &crate::schema::ScipSymbol {
+                    file_path: "src/a.rs".to_string(),
+                    symbol: "app a/fn_a().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "fn_a".to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert a");
+        }
+        let epoch_a1 = pool_a.acquire().expect("a3").pool_write_epoch();
+        assert!(epoch_a1 > epoch_a0, "DML on pool_a must bump pool_a write epoch");
+
+        // DDL on pool_a also bumps pool_a's write epoch on connection return.
+        {
+            let conn_a = pool_a.acquire().expect("a ddl");
+            conn_a
+                .execute_batch("CREATE TABLE IF NOT EXISTS _epoch_probe (id INTEGER PRIMARY KEY);")
+                .expect("ddl");
+        }
+        let epoch_a2 = pool_a.acquire().expect("a4").pool_write_epoch();
+        assert!(epoch_a2 > epoch_a1, "DDL on pool_a must bump pool_a write epoch");
     }
 }

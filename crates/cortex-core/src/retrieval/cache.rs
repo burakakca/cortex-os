@@ -25,6 +25,7 @@ pub(super) struct CacheKey {
     pub(super) now_iso_opt: Option<String>,
     pub(super) code_db_stamp: Option<CodeDbCacheStamp>,
     pub(super) active_paths: Vec<String>,
+    pub(super) path_scope_mode: crate::path_globs::PathGlobScopeMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

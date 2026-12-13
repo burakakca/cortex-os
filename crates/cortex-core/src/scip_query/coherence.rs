@@ -50,6 +50,62 @@ fn parts_meet_coherence<'a>(
     total_matched >= 2 && sym_matched >= 1
 }
 
+fn dotted_parts_meet_coherence(
+    core: &str,
+    disp_lower: &str,
+    sym_leaf: &str,
+    symbol_segments: &[String],
+    path_segments: &[String],
+    ubiquitous_path_tokens: &HashSet<String>,
+) -> bool {
+    let raw_parts: Vec<&str> = core
+        .trim_start_matches('.')
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some(&leading_stem) = raw_parts.first() else {
+        return false;
+    };
+    // Chained member call recovery (`req.body.parse` -> `Body#parse()`, `self.pool.acquire` ->
+    // `SqlitePool#acquire()`): allow when the final segment exact-matches `display_name`/`sym_leaf`
+    // AND the penultimate segment matches a symbol or non-ubiquitous path segment (never fires for
+    // `policy.lock.json` -> `EMBEDDED_TOOLCHAINS_LOCK_JSON` because `disp_lower != "json"`).
+    if raw_parts.len() >= 2 {
+        let last = raw_parts[raw_parts.len() - 1];
+        let prev = raw_parts[raw_parts.len() - 2];
+        if last.chars().count() >= 3
+            && prev.chars().count() >= 2
+            && (disp_lower == last || sym_leaf == last)
+            && (symbol_segments.iter().any(|seg| seg == prev)
+                || path_segments.iter().any(|seg| seg == prev))
+        {
+            return true;
+        }
+    }
+    // Fail closed on 1-char leading stems (`a.lock.json`): never promote `"lock"` to leading stem.
+    if leading_stem.chars().count() < 2 {
+        return false;
+    }
+    // Require leading stem (`policy` in `policy.lock.json`, `cortex` in `cortex.lock.json`) to
+    // match the candidate (for ubiquitous stems, require an explicit symbol-segment match so
+    // `cortex.lock.json` cannot leak `EMBEDDED_TOOLCHAINS_LOCK_JSON` via `lock`+`json` alone).
+    let stem_matches = if ubiquitous_path_tokens.contains(leading_stem) {
+        symbol_segments.iter().any(|seg| seg == leading_stem)
+    } else {
+        symbol_segments.iter().any(|seg| seg == leading_stem)
+            || path_segments.iter().any(|seg| seg == leading_stem)
+    };
+    if !stem_matches {
+        return false;
+    }
+    parts_meet_coherence(
+        raw_parts.into_iter(),
+        symbol_segments,
+        path_segments,
+        ubiquitous_path_tokens,
+    )
+}
+
 /// Count distinct query tokens matching alphanumeric / CamelCase segments of
 /// `(display_name, file_path, stripped_symbol)`, excluding corpus-DF-derived ubiquitous
 /// workspace/brand tokens on both `path_segments` and `symbol_segments` (`Wave 1 / DF-B`,
@@ -104,6 +160,7 @@ impl CodeSearchQuerySpec {
             || self.is_multiword_non_code_prose
             || self.is_mixed_long_prompt
             || !self.slash_path_token_groups.is_empty()
+            || self.has_multidot_path
     }
 
     /// Returns `true` when `tok` may use FTS5 prefix wildcard / `LIKE` expansion (`DF-314-03a`).
@@ -271,8 +328,10 @@ impl CodeSearchQuerySpec {
             }
             if !core.contains('/')
                 && core.contains('.')
-                && parts_meet_coherence(
-                    core.split('.'),
+                && dotted_parts_meet_coherence(
+                    core,
+                    &disp_lower,
+                    sym_leaf,
                     &symbol_segments,
                     &path_segments,
                     ubiquitous_path_tokens,
@@ -367,6 +426,25 @@ impl CodeSearchQuerySpec {
                 .path_cores
                 .iter()
                 .any(|core| path_core_matches_file_path(core, &fp_lower));
+        }
+        // Short (`< 4` words) multi-dot filename queries (`policy.lock.json`,
+        // `check policy.lock.json`, `policy.lock.json MissingGate`): enforce code-shaped/leading-stem
+        // or prose coherence so FTS5 `OR` cannot leak unrelated constants via tail matches, without
+        // regressing 1-dot config/member queries (`constitution.yaml`, `req.query`).
+        if self.has_multidot_path {
+            return display_name.eq_ignore_ascii_case(&self.raw_trimmed)
+                || self.matches_code_shaped_candidate(
+                    file_path,
+                    symbol,
+                    display_name,
+                    ubiquitous_path_tokens,
+                )
+                || self.passes_prose_coherence(
+                    file_path,
+                    symbol,
+                    display_name,
+                    ubiquitous_path_tokens,
+                );
         }
         true
     }

@@ -109,6 +109,7 @@ pub struct BackendRecallParams {
     pub token_budget: usize,
     pub code_db_budget: Duration,
     pub active_paths: Vec<String>,
+    pub path_scope_mode: cortex_core::PathGlobScopeMode,
 }
 
 #[derive(Debug, Clone, Default)]

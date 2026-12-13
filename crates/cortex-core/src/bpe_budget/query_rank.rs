@@ -130,10 +130,15 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
                 return;
             }
 
-            let has_sep = s.contains('_') || s.contains('-');
-            let has_digit = s.chars().any(|c| c.is_ascii_digit());
+            // Align direct-code detection with `retrieval/fts_filter.rs`: hyphenated prose
+            // (`read-only`, `fail-closed`, `salt-okunur`) and pure numbers are NOT code tokens,
+            // while `-` -> `_` canonicalization stays intact for cross-matching.
+            let has_underscore = s.contains('_');
+            let has_sep = has_underscore || s.contains('-');
+            let has_alnum_digit = s.chars().any(|c| c.is_ascii_digit())
+                && s.chars().any(|c| c.is_ascii_alphabetic());
             let has_camel = has_camel_case_boundary(s);
-            let is_code = has_sep || has_digit || has_camel;
+            let is_code = has_underscore || has_alnum_digit || has_camel;
             let canonical = if s.contains('-') {
                 norm.replace('-', "_")
             } else {
@@ -145,10 +150,11 @@ fn extract_distill_tokens(text: &str) -> Vec<(String, bool)> {
             }
             if has_sep {
                 for part in norm.split(['_', '-']) {
-                    let part_has_digit = part.chars().any(|c| c.is_ascii_digit());
-                    let p_min = if part_has_digit { 2 } else { 3 };
+                    let part_is_code = part.chars().any(|c| c.is_ascii_digit())
+                        && part.chars().any(|c| c.is_ascii_alphabetic());
+                    let p_min = if part_is_code { 2 } else { 3 };
                     if part.chars().count() >= p_min {
-                        out_vec.push((part.to_string(), part_has_digit));
+                        out_vec.push((part.to_string(), part_is_code));
                     }
                 }
             }
@@ -239,6 +245,26 @@ pub(crate) fn extract_query_word_token_groups(query: &str) -> Vec<Vec<(String, b
             groups.push(items);
         }
     }
+    // Deterministic specificity order: code-bearing words first, then longer compound words
+    // before shorter subwords (`cortex-core` before `core`), then lexical tie-break.
+    groups.sort_by(|a, b| {
+        let a_code = a.iter().any(|(_, c, _)| *c);
+        let b_code = b.iter().any(|(_, c, _)| *c);
+        let a_max = a
+            .iter()
+            .map(|(t, _, _)| t.chars().count())
+            .max()
+            .unwrap_or(0);
+        let b_max = b
+            .iter()
+            .map(|(t, _, _)| t.chars().count())
+            .max()
+            .unwrap_or(0);
+        b_code
+            .cmp(&a_code)
+            .then_with(|| b_max.cmp(&a_max))
+            .then_with(|| a.cmp(b))
+    });
     groups
 }
 
@@ -526,4 +552,105 @@ pub(super) fn rank_clauses_for_query<'a>(
     }
 
     (ordered, weights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_clause(idx: usize, text: &str) -> StructuredClause {
+        StructuredClause {
+            orig_idx: idx,
+            section_idx: 0,
+            section_heading: String::new(),
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn fix4a_hyphenated_prose_is_not_code_while_real_code_identifiers_stay_code() {
+        let map = extract_distill_tokens_with_flags(
+            "Enforce read-only fail-closed human-readable salt-okunur 2026 rules for \
+             unsafe_code ADR-0006 DOC-07 Tier-2A StatelessZeroDb .env libc::getuid \
+             crates/cortex-sys policy.lock.json",
+        );
+
+        // Plain hyphenated prose and pure numbers must NOT receive `is_code = true` (2.0x).
+        for prose in ["read_only", "fail_closed", "human_readable", "salt_okunur", "2026"] {
+            let entry = map.get(prose).unwrap_or_else(|| panic!("missing token {prose}"));
+            assert!(!entry.0, "hyphenated prose/number `{prose}` must have is_code = false");
+        }
+
+        // Genuine code tokens retain `is_code = true` (2.0x).
+        for code in [
+            "unsafe_code",
+            "adr_0006",
+            "doc_07",
+            "tier_2a",
+            "2a",
+            "statelesszerodb",
+            ".env",
+            "libc::getuid",
+            "crates/cortex-sys",
+            "policy.lock.json",
+        ] {
+            let entry = map.get(code).unwrap_or_else(|| panic!("missing code token {code}"));
+            assert!(entry.0, "genuine code token `{code}` must stay is_code = true");
+        }
+    }
+
+    #[test]
+    fn fix4a_ubiquitous_hyphenated_prose_is_df_pruned_and_outranked_by_rare_domain_terms() {
+        // 5 clauses: 4 of 5 mention `read-only` (80% > 50% intra-ADR DF ceiling); only clause #3
+        // mentions the rare domain noun `quorum` / code identifier `O_NOFOLLOW`.
+        let clauses = vec![
+            mk_clause(0, "Allow read-only shell inspection of standard source files."),
+            mk_clause(1, "Preserve read-only access for non-secret workspace probes."),
+            mk_clause(2, "Keep read-only diagnostics available under tamper lock."),
+            mk_clause(3, "Require O_NOFOLLOW verification and quorum attestation on writes."),
+            mk_clause(4, "Maintain read-only parity across all supported harnesses."),
+        ];
+        let (ranked, weights) = rank_clauses_for_query(&clauses, "read-only quorum O_NOFOLLOW");
+        assert!(
+            !weights.contains_key("read_only"),
+            "read_only at 80% intra-ADR DF must be pruned when is_code = false: {weights:?}"
+        );
+        assert!(
+            weights.get("o_nofollow").copied().unwrap_or(0.0)
+                > weights.get("quorum").copied().unwrap_or(0.0),
+            "rare code token must still outrank non-code noun: {weights:?}"
+        );
+        assert_eq!(
+            ranked[0].orig_idx, 3,
+            "rare domain/code clause must rank #1 ahead of ubiquitous read-only clauses"
+        );
+
+        // Direct query weights also cap hyphenated prose at `<= 1.0x` (never `2.0x`).
+        let direct = build_direct_query_term_weights("read-only O_NOFOLLOW");
+        assert!(
+            direct.get("read_only").copied().unwrap_or(0.0) <= 1.0,
+            "read_only must not get 2.0x in direct query weights: {direct:?}"
+        );
+        assert!(
+            (direct.get("o_nofollow").copied().unwrap_or(0.0) - 2.0).abs() < 1e-9,
+            "O_NOFOLLOW must keep 2.0x in direct query weights: {direct:?}"
+        );
+    }
+
+    #[test]
+    fn fix4a_query_word_token_groups_orders_compound_before_subword() {
+        let groups = extract_query_word_token_groups("refactor core cortex-core");
+        let pos_compound = groups
+            .iter()
+            .position(|g| g.iter().any(|(t, _, _)| t == "cortex_core"))
+            .expect("compound group");
+        let pos_sub = groups
+            .iter()
+            .position(|g| g.len() == 1 && g[0].0 == "core")
+            .expect("subword group");
+        assert!(
+            pos_compound < pos_sub,
+            "longer compound `cortex-core` must precede subword `core`: {groups:?}"
+        );
+    }
 }

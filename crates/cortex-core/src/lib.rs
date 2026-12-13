@@ -289,9 +289,9 @@ pub use suppression_scan::{
 };
 pub use path_globs::{
     ExcludedRescueDecision, MAX_RESCUED_EXCLUDED_HITS, PATH_GLOB_EXCLUDED_RESCUE_PENALTY,
-    PATH_GLOB_MATCH_BOOST, PathGlobMatch, apply_path_globs_filter_and_boost,
-    apply_path_globs_filter_and_boost_with_rescue, extract_path_globs_from_text,
-    node_matches_active_paths,
+    PATH_GLOB_MATCH_BOOST, PathGlobMatch, PathGlobScopeMode, apply_path_globs_boost_only,
+    apply_path_globs_filter_and_boost, apply_path_globs_filter_and_boost_with_rescue,
+    extract_path_globs_from_text, node_matches_active_paths,
 };
 pub use path_policy_glob::{
     MAX_PATH_POLICY_PATTERN_BYTES, MAX_PATH_POLICY_PATTERNS, RepoPathPolicy,
@@ -348,6 +348,7 @@ pub use relay_sync::{
 pub use retrieval::{
     MAX_GRAPH_DEGREE, QUERY_LRU_CAPACITY, QueryLruCache, RRF_K, RecallNodeHit, RecallRequest,
     RecallResponse, RevokedDecisionHit, execute_hybrid_recall, execute_hybrid_recall_for_paths,
+    execute_hybrid_recall_with_path_scope,
     fts5_joined_search, rrf_fuse_ranked_lists, sanitize_fts5_query,
 };
 pub use rule_packs::{
@@ -414,6 +415,7 @@ pub use scip_ingest::{
     query_one_hop_neighbors_for_files,
 };
 pub use db::code_search::search_code_symbols_for_paths;
+pub use db::code_search_paths::resolve_unambiguous_scip_paths_for_query;
 pub type CodeSymbolHit = CodeContextSymbolHit;
 pub use scip_prune::{
     effective_repo_scip_ceiling, format_compact_scip_relations, format_socratic_code_anchor,

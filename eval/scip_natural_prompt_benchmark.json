@@ -427,6 +427,86 @@
       "display_name": "PaymentAdapter",
       "doc_summary": "Adapter interface for external payment settlement rails.",
       "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/serve.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.19.0 serve/monotonic_iso8601_utc().",
+      "kind": "Function",
+      "display_name": "monotonic_iso8601_utc",
+      "doc_summary": "Generate a strictly monotonic UTC ISO-8601 timestamp.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/serve.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.19.0 serve/impl#[CortexCoreBackend]sync_workspace_constitution_with_digest().",
+      "kind": "Method",
+      "display_name": "sync_workspace_constitution_with_digest",
+      "doc_summary": "Hot-syncs workspace constitution with BLAKE3 digest verification.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/backend_from_state().",
+      "kind": "Function",
+      "display_name": "backend_from_state",
+      "doc_summary": "Extracts CortexCoreBackend from DaemonState.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/handle_admin_overview().",
+      "kind": "Function",
+      "display_name": "handle_admin_overview",
+      "doc_summary": "Handles admin overview RPC requests.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.19.0 serve/rpc_admin/handle_admin_nodes().",
+      "kind": "Function",
+      "display_name": "handle_admin_nodes",
+      "doc_summary": "Handles admin node listing RPC requests.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/db/revoked.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.19.0 db/revoked/list_revoked_decisions().",
+      "kind": "Function",
+      "display_name": "list_revoked_decisions",
+      "doc_summary": "Lists revoked decisions within a namespace.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/db.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.19.0 db/impl#[SqlitePool]search_revoked_decisions_strict().",
+      "kind": "Method",
+      "display_name": "search_revoked_decisions_strict",
+      "doc_summary": "Forwarding SqlitePool wrapper for strict revoked lookup.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/db/revoked.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.19.0 db/revoked/search_revoked_decisions_strict().",
+      "kind": "Function",
+      "display_name": "search_revoked_decisions_strict",
+      "doc_summary": "Strictly relevance-gated lookup of DEPRECATED verified decisions via nodes_fts.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/ci_check/policy_lock.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.19.0 ci_check/policy_lock/verify_policy_lock_nofollow().",
+      "kind": "Function",
+      "display_name": "verify_policy_lock_nofollow",
+      "doc_summary": "Verifies policy.lock.json fail-closed without following symlinks.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/model_install.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.19.0 model_install/EMBEDDED_TOOLCHAINS_LOCK_JSON.",
+      "kind": "Constant",
+      "display_name": "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+      "doc_summary": "Embedded toolchains.lock.json integrity manifest.",
+      "is_test": false
     }
   ],
   "queries": [
@@ -773,6 +853,48 @@
       "expected_display_names": ["execute_hybrid_recall_for_paths", "maybe_sync_transcript_turn", "route_ugate_v2"],
       "forbidden_display_names": ["ALLOWED_ANTIGRAVITY_SURFACES", "hooks_stop", "crate"],
       "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF319-07-PROBE-B-ACTIVE-01",
+      "bucket": "compound_multi_topic",
+      "query": "constitution hot-sync policy.lock.json serve.rs sync_workspace_constitution_with_digest rpc_admin/mod.rs handle_admin_overview handle_admin_nodes revoked.rs search_revoked_decisions_strict",
+      "active_paths": [
+        "_genesis/constitution.yaml",
+        "crates/cortex-cli/src/serve.rs",
+        "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+        "crates/cortex-core/src/db/revoked.rs"
+      ],
+      "expected_display_names": [
+        "sync_workspace_constitution_with_digest",
+        "handle_admin_overview",
+        "handle_admin_nodes",
+        "search_revoked_decisions_strict"
+      ],
+      "forbidden_display_names": [
+        "monotonic_iso8601_utc",
+        "backend_from_state",
+        "list_revoked_decisions",
+        "EMBEDDED_TOOLCHAINS_LOCK_JSON"
+      ],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF319-07-POLICY-LOCK-01",
+      "bucket": "code_identifier",
+      "query": "check policy.lock.json verification gate",
+      "active_paths": [],
+      "expected_display_names": ["verify_policy_lock_nofollow"],
+      "forbidden_display_names": ["EMBEDDED_TOOLCHAINS_LOCK_JSON", "TRACKED_LOCKFILES"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-DF319-07-LOCK-OOD-01",
+      "bucket": "meta_ood",
+      "query": "why did my unrelated custom.lock.json file break formatting in editor",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["EMBEDDED_TOOLCHAINS_LOCK_JSON", "verify_policy_lock_nofollow"],
+      "expect_empty": true
     }
   ]
 }

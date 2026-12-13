@@ -62,7 +62,7 @@ pub fn query_code_db_cache_stamp_for_pool(
 ) -> rusqlite::Result<CodeDbCacheStamp> {
     let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
     let schema_version: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
-    let write_epoch = CODE_DB_WRITE_EPOCH.load(Ordering::Acquire);
+    let write_epoch = conn.pool_write_epoch();
     let conn_total_changes: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
     let mem_counts = if conn.is_in_memory() {
         Some(query_code_db_counts(conn, namespace)?)

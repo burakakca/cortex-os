@@ -4,10 +4,11 @@
 #![forbid(unsafe_code)]
 
 use super::code_search::CodeContextSymbolHit;
-use super::code_search_paths::active_path_boost_rank;
-use crate::scip_prune::CodeSearchQuerySpec;
+use super::code_search_paths::{active_path_boost_rank, normalize_rel_path};
+use crate::scip_prune::{CodeSearchQuerySpec, strip_scip_symbol_prefix};
 use rusqlite::{Connection, params};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub(super) const SELECT_OUTGOING_RELS_SQL: &str = "SELECT r.rel_kind, r.dst_file_path, r.dst_symbol
      FROM scip_relationships r
@@ -53,16 +54,18 @@ pub(super) fn collect_outgoing_rels(
         .collect()
 }
 
-/// Retrieval source group for deterministic multi-target round-robin interleaving (`DF-317-04`).
-/// Ordering prioritizes `ActivePath` first so active-file boost invariants keep slot `0`, followed
-/// by explicit code identifiers, explicit indexed file paths, secondary prose topics, and general
-/// fallback hits.
+/// Retrieval source group for deterministic multi-target round-robin interleaving.
+/// Explicit query targets (`PrimaryIdent`, `ExplicitPath`, `SecondaryProse`) outrank passive
+/// active-path hits; query-matched symbols inside an active file (`ActivePathMatched`) outrank
+/// unasked fallback injections from other open tabs (`ActivePath`), which in turn outrank
+/// unrelated `General` fallback hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum TargetGroup {
-    ActivePath(usize),
     PrimaryIdent(usize),
     ExplicitPath(usize),
     SecondaryProse,
+    ActivePathMatched,
+    ActivePath(usize),
     General,
 }
 
@@ -144,6 +147,21 @@ impl CandidateCollector {
                     .to_ascii_lowercase()
             })
             .collect()
+    }
+
+    /// Returns `true` when `collector` already holds a strong candidate (`kind` tier `<= 1` or
+    /// explicitly named symbol) matching `active_path` at exact/suffix rank `0`.
+    pub(crate) fn has_strong_active_path_match(
+        &self,
+        active_path: &str,
+        spec: &CodeSearchQuerySpec,
+    ) -> bool {
+        let single = [active_path.to_string()];
+        self.candidates.iter().any(|cand| {
+            active_path_boost_rank(&cand.file_path, &single) == 0
+                && (scip_kind_priority_tier(&cand.kind) <= 1
+                    || spec.explicitly_names_symbol(&cand.symbol, &cand.display_name))
+        })
     }
 
     pub(crate) fn into_candidates(self) -> Vec<RankedCodeCandidate> {
@@ -228,9 +246,297 @@ fn candidate_sort_key(
     )
 }
 
-/// Sort candidates within each [`TargetGroup`] by `(active_rank, !explicit_sym, effective_kind_tier, ord)`
-/// and round-robin interleave across `>= 2` non-empty groups before truncating to `limit`
-/// (`DF-317-04`).
+/// Maximum non-explicit symbols emitted per file in the initial diversity round; incrementally
+/// relaxed (`3, 4, ...`) only when fewer than `limit` total candidates survive so single-file
+/// queries still backfill cleanly.
+const MAX_NON_EXPLICIT_PER_FILE: usize = 2;
+
+/// Extract the owning type descriptor prefix before a non-trailing `#` outside backticks
+/// (e.g. `db/impl#[SqlitePool]` or `src/\`client.ts\`/LedgerClient`), returning `None` for
+/// standalone functions and type declarations (`Type#`).
+fn scip_member_owner_prefix(stripped_sym: &str) -> Option<&str> {
+    let mut in_ticks = false;
+    let bytes = stripped_sym.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'`' {
+            in_ticks = !in_ticks;
+        } else if !in_ticks && b == b'#' && idx + 1 < bytes.len() {
+            // For Rust `impl#[Type]method().`, include `[Type]` in the owner so two `impl` blocks
+            // on different structs in the same file (`FileStore` vs `MemoryStore`) stay distinct.
+            let after_hash = &stripped_sym[idx + 1..];
+            if after_hash.starts_with('[')
+                && let Some(close_rel) = after_hash.find(']')
+            {
+                return Some(&stripped_sym[..idx + 1 + close_rel + 1]);
+            }
+            return Some(&stripped_sym[..idx]);
+        }
+    }
+    None
+}
+
+/// Strip any derived `[Type]` impl prefix (`scip_ingest::derive_display_name`) for dedup keying.
+fn canonical_dedup_display_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[')
+        && let Some(rest) = trimmed.rsplit(']').next()
+        && !rest.trim().is_empty()
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+fn is_container_kind(kind: &str) -> bool {
+    let k = kind.trim();
+    k.eq_ignore_ascii_case("Module")
+        || k.eq_ignore_ascii_case("Namespace")
+        || k.eq_ignore_ascii_case("Package")
+        || k.eq_ignore_ascii_case("File")
+}
+
+/// Polyglot wrapper/impl preference tier (lower is preferred on same-name near-duplicate collapse):
+/// - `0`: standalone definition (free `Function`, `Struct`, `Class`, `Interface`, etc.)
+/// - `1`: type-owned member/method (`Type#method().`, `kind == "Method"`)
+/// - `2`: Rust inherent `impl#[Type]method().` wrapper
+/// - `3`: structural container (`Module`, `Namespace`, `Package`, `File`) — never beats real code
+fn wrapper_impl_tier(symbol: &str, kind: &str) -> u8 {
+    if is_container_kind(kind) {
+        return 3;
+    }
+    let stripped = strip_scip_symbol_prefix(symbol);
+    if stripped.contains("impl#[") {
+        2
+    } else if kind.trim().eq_ignore_ascii_case("Method")
+        || scip_member_owner_prefix(stripped).is_some()
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_callable_kind(kind: &str) -> bool {
+    matches!(kind.trim(), "Function" | "Method")
+}
+
+fn is_specific_compound_ident(disp: &str) -> bool {
+    if disp.chars().count() < 12 {
+        return false;
+    }
+    if disp.contains('_') {
+        return true;
+    }
+    let mut prev_lower = false;
+    for ch in disp.chars() {
+        if prev_lower && ch.is_ascii_uppercase() {
+            return true;
+        }
+        prev_lower = ch.is_ascii_lowercase();
+    }
+    false
+}
+
+fn is_explicit_target_group(group: TargetGroup) -> bool {
+    matches!(
+        group,
+        TargetGroup::PrimaryIdent(_) | TargetGroup::ExplicitPath(_)
+    )
+}
+
+fn is_explicit_band_group(group: TargetGroup) -> bool {
+    matches!(
+        group,
+        TargetGroup::PrimaryIdent(_) | TargetGroup::ExplicitPath(_) | TargetGroup::SecondaryProse
+    )
+}
+
+fn should_collapse_same_name_pair(
+    a: &RankedCodeCandidate,
+    b: &RankedCodeCandidate,
+    spec: &CodeSearchQuerySpec,
+) -> bool {
+    // Never collapse two candidates matched by two distinct explicit query targets, or by two
+    // distinct explicit `Type::method` qualifiers (`compare A::open_in_memory and B::open_in_memory`),
+    // or by two distinct explicitly named file paths.
+    if is_explicit_target_group(a.group) && is_explicit_target_group(b.group) && a.group != b.group
+    {
+        return false;
+    }
+    let owner_a = scip_member_owner_prefix(strip_scip_symbol_prefix(&a.symbol));
+    let owner_b = scip_member_owner_prefix(strip_scip_symbol_prefix(&b.symbol));
+    if spec.matches_explicit_qualified_parent(&a.symbol, &a.display_name)
+        && spec.matches_explicit_qualified_parent(&b.symbol, &b.display_name)
+        && owner_a != owner_b
+    {
+        return false;
+    }
+    let fp_a = normalize_rel_path(&a.file_path).to_ascii_lowercase();
+    let fp_b = normalize_rel_path(&b.file_path).to_ascii_lowercase();
+    if fp_a != fp_b
+        && spec.matches_explicit_path(&a.file_path)
+        && spec.matches_explicit_path(&b.file_path)
+    {
+        return false;
+    }
+
+    let disp_a = canonical_dedup_display_name(&a.display_name);
+    let disp_b = canonical_dedup_display_name(&b.display_name);
+    let tier_a = wrapper_impl_tier(&a.symbol, &a.kind);
+    let tier_b = wrapper_impl_tier(&b.symbol, &b.kind);
+
+    if fp_a == fp_b {
+        // Same-file collapse: collapse structural containers (`Module`, `Namespace`, `Package`,
+        // `File`) with same-name definitions, exact-case callables sharing the same owner,
+        // specific compound standalone+wrapper pairs, or same-owner duplicate non-callables.
+        // Never collapse `struct Config` + `fn config()`, short generic `fn open()` with
+        // type-owned `FileStore#open()`, or distinct-owner non-callables (`StatusA::Active` vs
+        // `StatusB::Active`).
+        if tier_a == 3 || tier_b == 3 {
+            return true;
+        }
+        if disp_a != disp_b {
+            return false;
+        }
+        if is_callable_kind(&a.kind) && is_callable_kind(&b.kind) {
+            return owner_a == owner_b
+                || ((tier_a == 0) != (tier_b == 0) && is_specific_compound_ident(disp_a));
+        }
+        return !is_callable_kind(&a.kind)
+            && !is_callable_kind(&b.kind)
+            && owner_a == owner_b
+            && a.kind.trim().eq_ignore_ascii_case(b.kind.trim());
+    }
+
+    // Rule D2 (cross-file): collapse ONLY genuine standalone-vs-wrapper pairs with a specific
+    // compound identifier (`>= 12` chars with `_` or CamelCase), preserving short generic free
+    // functions (`open`, `parse`) and distinct cross-file implementations of the same method name.
+    disp_a == disp_b
+        && (tier_a == 0) != (tier_b == 0)
+        && is_callable_kind(&a.kind)
+        && is_callable_kind(&b.kind)
+        && is_specific_compound_ident(disp_a)
+}
+
+fn dedup_winner_key(
+    c: &RankedCodeCandidate,
+    norm_active: &[String],
+    spec: &CodeSearchQuerySpec,
+) -> (bool, bool, bool, bool, u8, u8, bool, Reverse<usize>, usize) {
+    let qual = spec.matches_explicit_qualified_parent(&c.symbol, &c.display_name);
+    let exp_path = spec.matches_explicit_path(&c.file_path);
+    let active_exact =
+        !norm_active.is_empty() && active_path_boost_rank(&c.file_path, norm_active) == 0;
+    // Always demote structural containers (`Module`, `Namespace`, `Package`, `File`) behind real
+    // code definitions regardless of parent qualification or path match.
+    let kind_tier = scip_kind_priority_tier(&c.kind);
+    let wrap_tier = wrapper_impl_tier(&c.symbol, &c.kind);
+    let doc_len = c.doc_summary.as_deref().map_or(0, |d| d.trim().len());
+    (
+        wrap_tier == 3,
+        !qual,
+        !exp_path,
+        !active_exact,
+        kind_tier,
+        wrap_tier,
+        doc_len == 0,
+        Reverse(doc_len),
+        c.ord,
+    )
+}
+
+/// Collapse polyglot same-name wrapper/impl near-duplicates (e.g. `db/revoked/search_*` +
+/// `db/impl#[SqlitePool]search_*`) deterministically (`BTreeMap`) while keeping distinct generic
+/// methods, distinct cross-file implementations, and explicit `Type::method` / file-path overrides.
+fn dedup_wrapper_impl_near_duplicates(
+    candidates: Vec<RankedCodeCandidate>,
+    norm_active: &[String],
+    spec: &CodeSearchQuerySpec,
+) -> Vec<RankedCodeCandidate> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let mut by_name: BTreeMap<String, Vec<RankedCodeCandidate>> = BTreeMap::new();
+    let mut out = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let key = canonical_dedup_display_name(&cand.display_name).to_ascii_lowercase();
+        if key.is_empty() {
+            out.push(cand);
+        } else {
+            by_name.entry(key).or_default().push(cand);
+        }
+    }
+    for (_, mut group) in by_name {
+        if group.len() == 1 {
+            out.push(group.pop().unwrap());
+            continue;
+        }
+        group.sort_by_key(|c| dedup_winner_key(c, norm_active, spec));
+        let mut survivors: Vec<RankedCodeCandidate> = Vec::with_capacity(group.len());
+        for cand in group {
+            if let Some(existing) = survivors
+                .iter_mut()
+                .find(|surv| should_collapse_same_name_pair(surv, &cand, spec))
+            {
+                existing.group = existing.group.min(cand.group);
+                existing.ord = existing.ord.min(cand.ord);
+            } else {
+                survivors.push(cand);
+            }
+        }
+        out.extend(survivors);
+    }
+    out
+}
+
+fn drain_band_file_diverse(
+    mut ordered_queues: Vec<VecDeque<RankedCodeCandidate>>,
+    spec: &CodeSearchQuerySpec,
+    limit: usize,
+    per_file_counts: &mut HashMap<String, usize>,
+    out: &mut Vec<RankedCodeCandidate>,
+) {
+    let mut file_cap = MAX_NON_EXPLICIT_PER_FILE;
+    while out.len() < limit && !ordered_queues.is_empty() {
+        let mut deferred: Vec<VecDeque<RankedCodeCandidate>> =
+            ordered_queues.iter().map(|_| VecDeque::new()).collect();
+        loop {
+            let mut progressed = false;
+            for (q_idx, queue) in ordered_queues.iter_mut().enumerate() {
+                while let Some(cand) = queue.pop_front() {
+                    let norm_fp = normalize_rel_path(&cand.file_path).to_ascii_lowercase();
+                    let is_explicit =
+                        spec.explicitly_names_symbol(&cand.symbol, &cand.display_name);
+                    let count = per_file_counts.get(&norm_fp).copied().unwrap_or(0);
+                    if is_explicit || count < file_cap {
+                        *per_file_counts.entry(norm_fp).or_insert(0) += 1;
+                        out.push(cand);
+                        progressed = true;
+                        break;
+                    }
+                    deferred[q_idx].push_back(cand);
+                }
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            if out.len() >= limit || !progressed {
+                break;
+            }
+        }
+        if out.len() >= limit || deferred.iter().all(VecDeque::is_empty) {
+            break;
+        }
+        ordered_queues = deferred;
+        file_cap += 1;
+    }
+}
+
+/// Deduplicate wrapper/impl near-duplicates, sort within each [`TargetGroup`], and run two-band
+/// incremental-cap file-diverse round-robin interleaving: explicit query targets (`PrimaryIdent`,
+/// `ExplicitPath`, `SecondaryProse`) drain completely before passive `ActivePathMatched` /
+/// `ActivePath` / `General` queues so unrelated open IDE tabs never displace explicit query
+/// symbols, and query-matched symbols in active files outrank unmatched open tabs.
 pub(crate) fn rank_and_interleave_candidates(
     candidates: Vec<RankedCodeCandidate>,
     norm_active: &[String],
@@ -240,43 +546,34 @@ pub(crate) fn rank_and_interleave_candidates(
     if candidates.is_empty() || limit == 0 {
         return Vec::new();
     }
+    let deduped = dedup_wrapper_impl_near_duplicates(candidates, norm_active, spec);
     let mut grouped: BTreeMap<TargetGroup, Vec<RankedCodeCandidate>> = BTreeMap::new();
-    for candidate in candidates {
+    for mut candidate in deduped {
+        if candidate.group == TargetGroup::General
+            && !norm_active.is_empty()
+            && active_path_boost_rank(&candidate.file_path, norm_active) == 0
+        {
+            candidate.group = TargetGroup::ActivePathMatched;
+        }
         grouped.entry(candidate.group).or_default().push(candidate);
     }
 
-    let mut ordered_queues: Vec<VecDeque<RankedCodeCandidate>> = Vec::with_capacity(grouped.len());
-    for (_, mut items) in grouped {
+    let mut explicit_queues: Vec<VecDeque<RankedCodeCandidate>> = Vec::new();
+    let mut passive_queues: Vec<VecDeque<RankedCodeCandidate>> = Vec::new();
+    for (group, mut items) in grouped {
         items.sort_by_key(|cand| candidate_sort_key(cand, norm_active, spec));
-        ordered_queues.push(VecDeque::from(items));
-    }
-
-    if ordered_queues.len() == 1 {
-        return ordered_queues
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .into_iter()
-            .take(limit)
-            .collect();
+        let queue = VecDeque::from(items);
+        if is_explicit_band_group(group) {
+            explicit_queues.push(queue);
+        } else {
+            passive_queues.push(queue);
+        }
     }
 
     let mut out = Vec::with_capacity(limit);
-    while out.len() < limit {
-        let mut progressed = false;
-        for queue in &mut ordered_queues {
-            if let Some(cand) = queue.pop_front() {
-                out.push(cand);
-                progressed = true;
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
+    let mut per_file_counts: HashMap<String, usize> = HashMap::new();
+    drain_band_file_diverse(explicit_queues, spec, limit, &mut per_file_counts, &mut out);
+    drain_band_file_diverse(passive_queues, spec, limit, &mut per_file_counts, &mut out);
     out
 }
 
@@ -406,5 +703,262 @@ mod tests {
                 "distill_stage2_body_bytes_detailed"
             ]
         );
+    }
+
+    #[test]
+    fn fix4c_explicit_targets_outrank_active_path_and_single_queue_enforces_per_file_diversity() {
+        assert!(TargetGroup::PrimaryIdent(0) < TargetGroup::ExplicitPath(0));
+        assert!(TargetGroup::ExplicitPath(0) < TargetGroup::SecondaryProse);
+        assert!(TargetGroup::SecondaryProse < TargetGroup::ActivePath(0));
+        assert!(TargetGroup::ActivePath(0) < TargetGroup::General);
+
+        // Single-queue diversity: 3 files with 3+3+2 symbols, limit = 6 -> 2 per file (not 3+3+0).
+        let spec = analyze_code_search_query("review database transaction handlers", &[]);
+        let mk = |fp: &str, name: &str, ord: usize| RankedCodeCandidate {
+            file_path: fp.to_string(),
+            symbol: format!("app {fp}/{name}()."),
+            kind: "Function".to_string(),
+            display_name: name.to_string(),
+            doc_summary: Some("Handler doc.".to_string()),
+            group: TargetGroup::General,
+            ord,
+        };
+        let single_q = vec![
+            mk("src/a.rs", "a1", 0),
+            mk("src/a.rs", "a2", 1),
+            mk("src/a.rs", "a3", 2),
+            mk("src/b.rs", "b1", 3),
+            mk("src/b.rs", "b2", 4),
+            mk("src/b.rs", "b3", 5),
+            mk("src/c.rs", "c1", 6),
+            mk("src/c.rs", "c2", 7),
+        ];
+        let ranked = rank_and_interleave_candidates(single_q, &[], &spec, 6);
+        let names: Vec<&str> = ranked.iter().map(|c| c.display_name.as_str()).collect();
+        assert_eq!(names, vec!["a1", "a2", "b1", "b2", "c1", "c2"]);
+
+        // Single-file explicit query still backfills cleanly beyond cap=2.
+        let single_file_spec = analyze_code_search_query("check src/a.rs", &[]);
+        let single_file = vec![
+            mk("src/a.rs", "a1", 0),
+            mk("src/a.rs", "a2", 1),
+            mk("src/a.rs", "a3", 2),
+        ];
+        let backfilled = rank_and_interleave_candidates(single_file, &[], &single_file_spec, 3);
+        assert_eq!(
+            backfilled.iter().map(|c| c.display_name.as_str()).collect::<Vec<_>>(),
+            vec!["a1", "a2", "a3"]
+        );
+    }
+
+    #[test]
+    fn fix4c_wrapper_impl_dedup_collapses_polyglot_wrappers_and_keeps_distinct_generic_methods() {
+        let mk_sym = |fp: &str, sym: &str, kind: &str, disp: &str, doc: Option<&str>, ord: usize| {
+            RankedCodeCandidate {
+                file_path: fp.to_string(),
+                symbol: sym.to_string(),
+                kind: kind.to_string(),
+                display_name: disp.to_string(),
+                doc_summary: doc.map(ToOwned::to_owned),
+                group: TargetGroup::PrimaryIdent(0),
+                ord,
+            }
+        };
+
+        // 1. Rust standalone `db/revoked/search_revoked_decisions_strict` wins over `db/impl#[SqlitePool]`.
+        let spec = analyze_code_search_query("inspect search_revoked_decisions_strict", &[]);
+        let rust_pair = vec![
+            mk_sym(
+                "crates/cortex-core/src/db.rs",
+                "rust-analyzer cargo cortex-core 3.19.0 db/impl#[SqlitePool]search_revoked_decisions_strict().",
+                "Method",
+                "search_revoked_decisions_strict",
+                Some("Short forwarding wrapper."),
+                0,
+            ),
+            mk_sym(
+                "crates/cortex-core/src/db/revoked.rs",
+                "rust-analyzer cargo cortex-core 3.19.0 db/revoked/search_revoked_decisions_strict().",
+                "Function",
+                "search_revoked_decisions_strict",
+                Some("Full strict relevance-gated revoked decision lookup implementation."),
+                1,
+            ),
+        ];
+        let deduped = rank_and_interleave_candidates(rust_pair.clone(), &[], &spec, 4);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].file_path, "crates/cortex-core/src/db/revoked.rs");
+
+        // 2. Explicit `SqlitePool::search_revoked_decisions_strict` flips winner to `db.rs`!
+        let qual_spec =
+            analyze_code_search_query("inspect SqlitePool::search_revoked_decisions_strict", &[]);
+        let qual_deduped = rank_and_interleave_candidates(rust_pair, &[], &qual_spec, 4);
+        assert_eq!(qual_deduped.len(), 1);
+        assert_eq!(qual_deduped[0].file_path, "crates/cortex-core/src/db.rs");
+
+        // 3. Polyglot TypeScript standalone vs class method collapses cleanly, while unrelated
+        //    short generic methods (`FileStore#open` vs `MemoryStore#open`) stay separate!
+        let ts_spec = analyze_code_search_query("check settleInvoice and open", &[]);
+        let poly = vec![
+            mk_sym(
+                "services/payments/client.ts",
+                "scip-typescript npm pay 1.0 src/`client.ts`/LedgerClient#settleInvoice().",
+                "Method",
+                "settleInvoice",
+                None,
+                0,
+            ),
+            mk_sym(
+                "services/payments/ledger.ts",
+                "scip-typescript npm pay 1.0 src/`ledger.ts`/settleInvoice().",
+                "Function",
+                "settleInvoice",
+                Some("Core ledger settlement."),
+                1,
+            ),
+            mk_sym(
+                "src/file_store.rs",
+                "rust-analyzer cargo app 1.0 file_store/FileStore#open().",
+                "Method",
+                "open",
+                Some("Open file store."),
+                2,
+            ),
+            mk_sym(
+                "src/mem_store.rs",
+                "rust-analyzer cargo app 1.0 mem_store/MemoryStore#open().",
+                "Method",
+                "open",
+                Some("Open memory store."),
+                3,
+            ),
+        ];
+        let poly_out = rank_and_interleave_candidates(poly, &[], &ts_spec, 6);
+        assert_eq!(poly_out.len(), 3, "settleInvoice collapses to 1, open keeps both stores: {poly_out:?}");
+        assert!(poly_out.iter().any(|c| c.file_path == "services/payments/ledger.ts"));
+        assert!(!poly_out.iter().any(|c| c.file_path == "services/payments/client.ts"));
+        assert_eq!(poly_out.iter().filter(|c| c.display_name == "open").count(), 2);
+
+        // 4. Same-file and cross-file dedup preservation:
+        //    - Short generic free `open()` must NOT collapse `FileStore#open()` / `MemoryStore#open()`.
+        //    - Distinct cross-file `Method`s with long names (`StripeClient#process_payment_webhook`
+        //      vs `PaypalClient#process_payment_webhook`) must stay separate.
+        //    - Same-file `struct Config` + `fn config()` + `Module config`, AND same-file
+        //      `FileStore#open` + `MemoryStore#open`, must preserve real code definitions and drop
+        //      only the `Module` container.
+        //    - Same-file `Module rate_limit` must never beat and delete `Limiter::rate_limit()`.
+        //    - Explicit band (`ExplicitPath`) must drain completely ahead of unrelated `ActivePath` tabs.
+        let adv_items = vec![
+            mk_sym("src/fs.ts", "ts npm app 1.0 src/`fs.ts`/open().", "Function", "open", None, 0),
+            mk_sym("src/stores.rs", "app stores/impl#[FileStore]open().", "Method", "open", None, 1),
+            mk_sym("src/stores.rs", "app stores/impl#[MemoryStore]open().", "Method", "open", None, 2),
+            mk_sym("src/config.rs", "app config/", "Module", "config", Some("Config module doc."), 3),
+            mk_sym("src/config.rs", "app config/Config#", "Struct", "Config", None, 4),
+            mk_sym("src/config.rs", "app config/config().", "Function", "config", None, 5),
+            mk_sym(
+                "services/stripe.rs",
+                "app stripe/StripeClient#process_payment_webhook().",
+                "Method",
+                "process_payment_webhook",
+                None,
+                6,
+            ),
+            mk_sym(
+                "services/paypal.rs",
+                "app paypal/PaypalClient#process_payment_webhook().",
+                "Method",
+                "process_payment_webhook",
+                None,
+                7,
+            ),
+        ];
+        let adv_spec = analyze_code_search_query("open config process_payment_webhook", &[]);
+        let adv_out = rank_and_interleave_candidates(adv_items, &[], &adv_spec, 10);
+        assert_eq!(
+            adv_out.len(),
+            7,
+            "Module config must collapse while all 7 real code definitions stay separate: {adv_out:?}"
+        );
+        assert!(!adv_out.iter().any(|c| c.kind == "Module"));
+
+        let rl_spec = analyze_code_search_query("how does rate_limit work", &[]);
+        let rl_items = vec![
+            mk_sym("src/rate_limit.rs", "app rate_limit/", "Module", "rate_limit", Some("Rate limit module."), 0),
+            mk_sym(
+                "src/rate_limit.rs",
+                "app rate_limit/impl#[Limiter]rate_limit().",
+                "Method",
+                "rate_limit",
+                Some("Enforce token bucket rate limiting."),
+                1,
+            ),
+        ];
+        let rl_out = rank_and_interleave_candidates(rl_items, &[], &rl_spec, 4);
+        assert_eq!(rl_out.len(), 1);
+        assert_eq!(rl_out[0].kind, "Method", "Method must beat same-file Module container");
+
+        let exp_file_spec = analyze_code_search_query("check src/scip_query.rs", &[]);
+        let mut band_items = vec![
+            mk_sym("src/scip_query.rs", "app scip_query/fn1().", "Function", "fn1", None, 0),
+            mk_sym("src/scip_query.rs", "app scip_query/fn2().", "Function", "fn2", None, 1),
+            mk_sym("src/scip_query.rs", "app scip_query/fn3().", "Function", "fn3", None, 2),
+            mk_sym("src/tab1.rs", "app tab1/t1().", "Function", "t1", None, 3),
+            mk_sym("src/tab2.rs", "app tab2/t2().", "Function", "t2", None, 4),
+        ];
+        band_items[0].group = TargetGroup::ExplicitPath(0);
+        band_items[1].group = TargetGroup::ExplicitPath(0);
+        band_items[2].group = TargetGroup::ExplicitPath(0);
+        band_items[3].group = TargetGroup::ActivePath(0);
+        band_items[4].group = TargetGroup::ActivePath(1);
+        let band_out = rank_and_interleave_candidates(band_items, &[], &exp_file_spec, 3);
+        assert_eq!(
+            band_out.iter().map(|c| c.display_name.as_str()).collect::<Vec<_>>(),
+            vec!["fn1", "fn2", "fn3"],
+            "explicit file query must keep 3/3 top-3 ahead of unrelated ActivePath tabs"
+        );
+    }
+
+    #[test]
+    fn same_file_dedup_preserves_distinct_owners_and_short_methods_while_demoting_containers() {
+        let mk_sym = |fp: &str, sym: &str, kind: &str, disp: &str, doc: Option<&str>, ord: usize| {
+            RankedCodeCandidate {
+                file_path: fp.to_string(),
+                symbol: sym.to_string(),
+                kind: kind.to_string(),
+                display_name: disp.to_string(),
+                doc_summary: doc.map(ToOwned::to_owned),
+                group: TargetGroup::PrimaryIdent(0),
+                ord,
+            }
+        };
+
+        // Same-file short free `fn open()` must NOT collapse same-file `FileStore#open()` / `MemoryStore#open()`.
+        let open_spec = analyze_code_search_query("open", &[]);
+        let same_file_open = vec![
+            mk_sym("src/stores.rs", "app stores/open().", "Function", "open", Some("Free open."), 0),
+            mk_sym("src/stores.rs", "app stores/impl#[FileStore]open().", "Method", "open", None, 1),
+            mk_sym("src/stores.rs", "app stores/impl#[MemoryStore]open().", "Method", "open", None, 2),
+        ];
+        let open_out = rank_and_interleave_candidates(same_file_open, &[], &open_spec, 6);
+        assert_eq!(open_out.len(), 3, "same-file short free fn and type methods stay distinct: {open_out:?}");
+
+        // Same-file distinct-owner non-callables (`StatusA::Active` vs `StatusB::Active`) stay separate.
+        let enum_spec = analyze_code_search_query("Active", &[]);
+        let same_file_enums = vec![
+            mk_sym("src/status.rs", "app status/StatusA#Active.", "EnumMember", "Active", None, 0),
+            mk_sym("src/status.rs", "app status/StatusB#Active.", "EnumMember", "Active", None, 1),
+        ];
+        let enum_out = rank_and_interleave_candidates(same_file_enums, &[], &enum_spec, 6);
+        assert_eq!(enum_out.len(), 2, "distinct-owner EnumMembers must not collapse: {enum_out:?}");
+
+        // Polyglot `Namespace`/`Package` containers collapse in favor of real definitions even when qualified.
+        let ns_spec = analyze_code_search_query("inspect auth::verify", &[]);
+        let ns_items = vec![
+            mk_sym("src/auth.ts", "ts app auth/verify/", "Namespace", "verify", Some("Verify namespace."), 0),
+            mk_sym("src/auth.ts", "ts app other/verify().", "Function", "verify", Some("Verify function."), 1),
+        ];
+        let ns_out = rank_and_interleave_candidates(ns_items, &[], &ns_spec, 4);
+        assert_eq!(ns_out.len(), 1);
+        assert_eq!(ns_out[0].kind, "Function", "real Function must beat qualified Namespace container");
     }
 }

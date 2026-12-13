@@ -26,6 +26,7 @@ pub(crate) mod pack_cmd_lifecycle;
 pub(crate) mod pack_cmd_ops;
 pub mod policy_cmd;
 pub mod policy_cmd_ops;
+pub(crate) mod prose_paths;
 pub mod relay_cmd;
 pub mod rules_cmd;
 pub mod scip_critic_cmd;

@@ -332,7 +332,11 @@ fn collect_active_paths_from_scope(scope: &Value, push_raw: &mut impl FnMut(&str
 /// Extract bounded workspace-relative active/open/edited file paths from harness `PreInvocation`
 /// payloads (top-level keys, `tool_input`/`toolCall` args, and 1-level nested
 /// `metadata`/`context`/`workspace`/`editor`/`ide` containers) for `path_globs` scoping and
-/// `1.25x` RRF boosting (`ADR-0003`, `DF-314-44`).
+/// `1.25x` RRF boosting (`ADR-0003`).
+///
+/// Prose-mentioned paths are intentionally NOT probed on the client side; when structured keys
+/// yield zero paths, the daemon authoritatively extracts verified repo-root prose paths under
+/// non-destructive `BoostOnly` mode.
 pub fn extract_hook_active_paths(payload: &Value, effective_ws: &Path) -> Vec<String> {
     const MAX_HOOK_ACTIVE_PATHS: usize = 16;
     let mut out: Vec<String> = Vec::new();
@@ -538,5 +542,35 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn hook_active_paths_remain_structured_only_so_daemon_owns_prose_fallback() {
+        let ws = std::env::temp_dir().join(format!("cortex-hook-structured-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("_genesis")).expect("mkdir _genesis");
+        fs::create_dir_all(ws.join("crates/cortex-cli/src")).expect("mkdir src");
+        fs::write(ws.join("_genesis/constitution.yaml"), "version: 1\n").expect("write const");
+        fs::write(ws.join("crates/cortex-cli/src/serve.rs"), "fn main() {}\n").expect("write rs");
+
+        let structured = extract_hook_active_paths(
+            &json!({
+                "activeFile": "crates/cortex-cli/src/serve.rs",
+                "prompt": "Also check _genesis/constitution.yaml"
+            }),
+            &ws,
+        );
+        assert_eq!(structured, vec!["crates/cortex-cli/src/serve.rs"]);
+
+        let prose_only = extract_hook_active_paths(
+            &json!({ "prompt": "Check _genesis/constitution.yaml and crates/cortex-cli/src/serve.rs" }),
+            &ws,
+        );
+        assert!(
+            prose_only.is_empty(),
+            "hook payload extractor must not probe filesystem for prose paths: {prose_only:?}"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

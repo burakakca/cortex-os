@@ -240,6 +240,39 @@ impl CodeSearchQuerySpec {
         out
     }
 
+    /// Resolve strictly unambiguous file-leaf matches (`1..=3` indexed files matching by exact
+    /// path or `/`-bounded suffix) for prose-path `BoostOnly` augmentation. Rejects directory
+    /// prefixes (`crates/cortex-cli`, `src/serve`) and ambiguous multi-file patterns even when
+    /// they contain `/`, so prose mentions never materialize arbitrary alphabetical files.
+    pub(crate) fn unambiguous_indexed_file_leaf_targets(
+        &self,
+        indexed_paths_lower: &[String],
+    ) -> Vec<(String, Vec<String>)> {
+        if indexed_paths_lower.is_empty() || self.path_cores.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for core in self.path_cores.iter().take(MAX_SCIP_QUERY_TOKENS) {
+            let norm_core = normalize_path_core(core);
+            if norm_core.is_empty() {
+                continue;
+            }
+            let matched: Vec<String> = indexed_paths_lower
+                .iter()
+                .filter(|path| super::classify::ends_with_path_segment(path, &norm_core))
+                .take(MAX_FILES_PER_PATH_TARGET + 1)
+                .cloned()
+                .collect();
+            if matched.is_empty() || matched.len() > MAX_FILES_PER_PATH_TARGET {
+                continue;
+            }
+            if !out.iter().any(|(_, existing)| existing == &matched) {
+                out.push((norm_core, matched));
+            }
+        }
+        out
+    }
+
     /// Extract secondary prose tokens (`char_len >= 4`) remaining in `fts_tokens` after excluding
     /// `primary_fts_tokens` (and their snake/camel sub-parts), tokens exclusive to already-covered
     /// `path_cores`, and parts of `hyphen_compounds` matching a covered file path (`DF-317-04`).
@@ -321,12 +354,69 @@ impl CodeSearchQuerySpec {
             .iter()
             .filter(|tok| {
                 tok.chars().count() >= 4
+                    && self.non_slash_path_tokens.contains(tok.as_str())
                     && !primary_excluded.contains(tok.as_str())
                     && !(covered_only_tokens.contains(tok.as_str())
                         && !non_covered_tokens.contains(tok.as_str()))
             })
             .cloned()
             .collect()
+    }
+
+    /// Returns `true` when `raw_query` explicitly qualifies `display_name` with a `::` parent
+    /// segment (`SqlitePool::search_revoked_decisions_strict`) that matches a delimiter-bounded
+    /// parent segment of `symbol` (excluding the trailing leaf segment itself).
+    pub(crate) fn matches_explicit_qualified_parent(
+        &self,
+        symbol: &str,
+        display_name: &str,
+    ) -> bool {
+        let disp_trimmed = display_name.trim();
+        let disp_leaf = disp_trimmed
+            .rsplit(']')
+            .next()
+            .unwrap_or(disp_trimmed)
+            .to_ascii_lowercase();
+        let sym_colon = strip_scip_symbol_prefix(symbol)
+            .trim_end_matches(['.', '#', '(', ')'])
+            .replace(['/', '#'], "::")
+            .to_ascii_lowercase();
+        self.explicit_code_idents.iter().any(|ident| {
+            let Some((prefix, last)) = ident.rsplit_once("::") else {
+                return false;
+            };
+            if last.chars().count() < 3 {
+                return false;
+            }
+            let sym_parent_part = if let Some(p) = sym_colon.strip_suffix(&format!("::{last}")) {
+                Some(p)
+            } else if let Some(p) = sym_colon.strip_suffix(&format!("]{last}")) {
+                Some(p)
+            } else if disp_leaf == last {
+                sym_colon
+                    .rsplit_once([':', ']'])
+                    .map(|(p, _)| p)
+            } else {
+                None
+            };
+            let Some(sym_parent_part) = sym_parent_part else {
+                return false;
+            };
+            prefix.rsplit("::").next().is_some_and(|parent| {
+                parent.len() >= 2
+                    && sym_parent_part
+                        .split([':', '[', ']', '`', '<', '>', ',', ' '])
+                        .any(|seg| seg == parent)
+            })
+        })
+    }
+
+    /// Returns `true` when `file_path` matches any explicit `path_core` cited in `raw_query`.
+    pub(crate) fn matches_explicit_path(&self, file_path: &str) -> bool {
+        let fp_lower = file_path.trim().replace('\\', "/").to_ascii_lowercase();
+        self.path_cores
+            .iter()
+            .any(|core| path_core_matches_file_path(core, &fp_lower))
     }
 
     /// Strict non-prefix secondary-topic prose coherence check reusing

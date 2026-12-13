@@ -639,3 +639,204 @@ fn df317_03_ubiquitous_brand_token_blocked_on_symbol_segments_while_preserving_c
         &cortex_ubiq,
     ));
 }
+
+#[test]
+fn fix4c_multidot_filename_leading_stem_rejects_unrelated_tail_constants_and_keeps_real_matches() {
+    let empty_ubiq: HashSet<String> = HashSet::new();
+    let embedded_path = "crates/cortex-cli/src/model_install.rs";
+    let embedded_sym =
+        "rust-analyzer cargo cortex-cli 3.19.0 model_install/EMBEDDED_TOOLCHAINS_LOCK_JSON.";
+    let policy_path = "crates/cortex-cli/src/ci_check/policy_lock.rs";
+    let policy_sym =
+        "rust-analyzer cargo cortex-cli 3.19.0 ci_check/policy_lock/verify_policy_lock_nofollow().";
+
+    // 1. Short (1–3 word) AND long mixed (>= 4 word) queries mentioning `policy.lock.json`
+    //    must reject `EMBEDDED_TOOLCHAINS_LOCK_JSON` while keeping `verify_policy_lock_nofollow`.
+    for q in [
+        "policy.lock.json",
+        "check policy.lock.json",
+        "inspect _genesis/constitution.yaml hot-sync edge cases for policy.lock.json gate",
+    ] {
+        let spec = analyze_code_search_query(q, &[]);
+        assert!(
+            !spec.candidate_passes_with_ubiquitous(
+                embedded_path,
+                embedded_sym,
+                "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+                &empty_ubiq,
+            ),
+            "query `{q}` must NOT leak EMBEDDED_TOOLCHAINS_LOCK_JSON via lock+json tails"
+        );
+        assert!(
+            spec.candidate_passes_with_ubiquitous(
+                policy_path,
+                policy_sym,
+                "verify_policy_lock_nofollow",
+                &empty_ubiq,
+            ),
+            "query `{q}` must still match verify_policy_lock_nofollow via leading stem `policy`+`lock`"
+        );
+        // Multi-dot filename flags overfetch/coherence without stripping tokens from FTS.
+        assert!(spec.has_multidot_path, "expected multi-dot flag for `{q}`");
+        // `SecondaryProse` must NOT inherit `lock`/`json` tails from `policy.lock.json`.
+        let sec = spec.secondary_prose_tokens(&[], &HashSet::new(), &spec.tokens);
+        assert!(
+            !sec.contains(&"lock".to_string()) && !sec.contains(&"json".to_string()),
+            "secondary_prose_tokens leaked multi-dot tails for `{q}`: {sec:?}"
+        );
+    }
+
+    // 2. Positive check: `toolchains.lock.json` DOES match `EMBEDDED_TOOLCHAINS_LOCK_JSON` because
+    //    leading stem `toolchains` + `lock` match!
+    let tc_spec = analyze_code_search_query("check toolchains.lock.json pinning", &[]);
+    assert!(tc_spec.candidate_passes_with_ubiquitous(
+        embedded_path,
+        embedded_sym,
+        "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+        &empty_ubiq,
+    ));
+
+    // 3. Qualified parent & explicit path helpers for wrapper/impl dedup tie-breaking.
+    let qual_spec =
+        analyze_code_search_query("inspect SqlitePool::search_revoked_decisions_strict in revoked.rs", &[]);
+    assert!(qual_spec.matches_explicit_qualified_parent(
+        "rust-analyzer cargo cortex-core 3.19.0 db/impl#[SqlitePool]search_revoked_decisions_strict().",
+        "search_revoked_decisions_strict",
+    ));
+    assert!(!qual_spec.matches_explicit_qualified_parent(
+        "rust-analyzer cargo cortex-core 3.19.0 db/revoked/search_revoked_decisions_strict().",
+        "search_revoked_decisions_strict",
+    ));
+    assert!(qual_spec.matches_explicit_path("crates/cortex-core/src/db/revoked.rs"));
+    assert!(!qual_spec.matches_explicit_path("crates/cortex-core/src/db.rs"));
+
+    // 4. Multi-dot, chained-member, and qualified-parent boundary regressions:
+    //    - Chained member calls (`req.body.parse`, `self.pool.acquire`, `ctx.db.search_revoked_decisions_strict`)
+    //      and numeric patch versions (`v3.19.10`, `1.20.30`) must NOT trigger multi-dot filename dropping.
+    //    - Short 1-dot config/member queries (`constitution.yaml`) must remain recallable.
+    //    - `a.lock.json`, `policy.lock.json:`, ubiquitous `cortex.lock.json`, and short multi-dot +
+    //      missing-identifier queries (`policy.lock.json NonExistentGate`) must NOT leak
+    //      `EMBEDDED_TOOLCHAINS_LOCK_JSON`.
+    //    - `matches_explicit_qualified_parent` must reject substring (`io` in `session`) and leaf-only
+    //      (`Config::config` vs `other/config`) collisions while accepting `[Type]method` display names.
+    for chained in [
+        ("req.body.parse", "src/http.rs", "app http/Body#parse().", "parse"),
+        ("self.pool.acquire", "src/db.rs", "app db/SqlitePool#acquire().", "acquire"),
+        ("self.pool.exec", "src/db.rs", "app db/SqlitePool#exec().", "exec"),
+        ("self.db.open", "src/db.rs", "app db/Db#open().", "open"),
+        ("req.body.text", "src/http.rs", "app http/Body#text().", "text"),
+        ("req.body.json", "src/http.rs", "app http/Body#json().", "json"),
+        (
+            "ctx.db.search_revoked_decisions_strict",
+            "src/db/revoked.rs",
+            "app db/revoked/search_revoked_decisions_strict().",
+            "search_revoked_decisions_strict",
+        ),
+    ] {
+        let s = analyze_code_search_query(chained.0, &[]);
+        assert!(
+            s.tokens.iter().any(|t| t == chained.3),
+            "chained call `{}` must retain final method `{}` in FTS tokens: {:?}",
+            chained.0,
+            chained.3,
+            s.tokens
+        );
+        assert!(
+            s.candidate_passes_with_ubiquitous(chained.1, chained.2, chained.3, &empty_ubiq),
+            "chained call `{}` must pass candidate coherence",
+            chained.0
+        );
+    }
+    for version in ["v3.19.10", "1.20.30"] {
+        let s = analyze_code_search_query(version, &[]);
+        assert!(
+            !s.has_multidot_path,
+            "numeric version `{version}` must NOT set has_multidot_path"
+        );
+    }
+    let upper_md = analyze_code_search_query("check POLICY.LOCK.JSON verification gate", &[]);
+    assert!(upper_md.has_multidot_path);
+    assert!(!upper_md.candidate_passes_with_ubiquitous(
+        embedded_path,
+        embedded_sym,
+        "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+        &empty_ubiq,
+    ));
+    assert!(upper_md.candidate_passes_with_ubiquitous(
+        policy_path,
+        policy_sym,
+        "verify_policy_lock_nofollow",
+        &empty_ubiq,
+    ));
+    let one_dot = analyze_code_search_query("constitution.yaml", &[]);
+    assert!(one_dot.candidate_passes_with_ubiquitous(
+        "crates/cortex-cli/src/serve.rs",
+        "serve/sync_workspace_constitution_with_digest().",
+        "sync_workspace_constitution_with_digest",
+        &empty_ubiq,
+    ));
+    let cortex_ubiq: HashSet<String> = ["cortex".to_string()].into_iter().collect();
+    for leak_q in [
+        "a.lock.json",
+        "policy.lock.json: check gate",
+        "(policy.lock.json): verify",
+        "cortex.lock.json",
+        "policy.lock.json NonExistentGate",
+        "check policy.lock.json missing_gate",
+    ] {
+        let s = analyze_code_search_query(leak_q, &[]);
+        assert!(
+            !s.candidate_passes_with_ubiquitous(
+                embedded_path,
+                embedded_sym,
+                "EMBEDDED_TOOLCHAINS_LOCK_JSON",
+                &cortex_ubiq,
+            ),
+            "multi-dot query `{leak_q}` must NOT leak EMBEDDED_TOOLCHAINS_LOCK_JSON"
+        );
+    }
+    let io_spec = analyze_code_search_query("inspect io::read_exact", &[]);
+    assert!(!io_spec.matches_explicit_qualified_parent(
+        "rust-analyzer cargo app 1.0 session/impl#[Session]read_exact().",
+        "read_exact",
+    ));
+    let self_leaf_spec = analyze_code_search_query("inspect Config::config", &[]);
+    assert!(!self_leaf_spec.matches_explicit_qualified_parent(
+        "rust-analyzer cargo app 1.0 other/config().",
+        "config",
+    ));
+    assert!(qual_spec.matches_explicit_qualified_parent(
+        "rust-analyzer cargo cortex-core 3.19.0 db/impl#[SqlitePool]search_revoked_decisions_strict().",
+        "[SqlitePool]search_revoked_decisions_strict",
+    ));
+
+    // Strict file-leaf resolution rejects directory prefixes and >3 ambiguous matches.
+    let indexed_files: Vec<String> = [
+        "crates/cortex-cli/src/serve.rs",
+        "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+        "crates/cortex-cli/src/a/mod.rs",
+        "crates/cortex-cli/src/b/mod.rs",
+        "crates/cortex-cli/src/c/mod.rs",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    let dir_spec = analyze_code_search_query("review crates/cortex-cli and src/serve and mod.rs", &[]);
+    assert!(
+        dir_spec.unambiguous_indexed_file_leaf_targets(&indexed_files).is_empty(),
+        "directory prefixes and >3 ambiguous basenames must not resolve as file leaves"
+    );
+    let leaf_spec = analyze_code_search_query("check serve.rs and rpc_admin/mod.rs", &[]);
+    let leaves: Vec<String> = leaf_spec
+        .unambiguous_indexed_file_leaf_targets(&indexed_files)
+        .into_iter()
+        .flat_map(|(_, m)| m)
+        .collect();
+    assert_eq!(
+        leaves,
+        vec![
+            "crates/cortex-cli/src/serve.rs".to_string(),
+            "crates/cortex-cli/src/serve/rpc_admin/mod.rs".to_string(),
+        ]
+    );
+}

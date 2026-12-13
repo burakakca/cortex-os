@@ -90,7 +90,7 @@ pub(super) fn build_normative_rescue_corpus_df(
     effective_egress: &str,
     raw_query: &str,
 ) -> NormativeRescueCorpusCtx {
-    let mut word_groups = crate::bpe_budget::extract_query_word_token_groups(raw_query);
+    let word_groups = crate::bpe_budget::extract_query_word_token_groups(raw_query);
     if word_groups.is_empty() {
         return NormativeRescueCorpusCtx {
             word_groups,
@@ -99,21 +99,6 @@ pub(super) fn build_normative_rescue_corpus_df(
             total_docs: 0,
         };
     }
-    // Evaluate code-bearing and longer compound word groups first so subtokens of an already
-    // matched compound word (`core` vs `cortex-core`, `env` vs `.env`) cannot double-count
-    // regardless of word order in the query (`Step 4` Round-2 Blocking #1).
-    word_groups.sort_by(|a, b| {
-        let a_code = a.iter().any(|(_, c, _)| *c);
-        let b_code = b.iter().any(|(_, c, _)| *c);
-        let a_max = a.iter().map(|(t, _, _)| t.len()).max().unwrap_or(0);
-        let b_max = b.iter().map(|(t, _, _)| t.len()).max().unwrap_or(0);
-        let a_first = a.first().map(|(t, _, _)| t.as_str()).unwrap_or("");
-        let b_first = b.first().map(|(t, _, _)| t.as_str()).unwrap_or("");
-        b_code
-            .cmp(&a_code)
-            .then_with(|| b_max.cmp(&a_max))
-            .then_with(|| a_first.cmp(b_first))
-    });
     let query_tok_set: HashSet<&str> = word_groups
         .iter()
         .flat_map(|g| g.iter().map(|(t, _, _)| t.as_str()))
@@ -309,9 +294,10 @@ pub(super) fn count_normative_piercing_matches(
                 && doc_freq < total_docs
                 && doc_freq * 100 <= total_docs * 85
             {
-                // Workspace-common code identifier (e.g. `cortex-core` across ~75% of monorepo ADRs):
-                // never sufficient on its own; only pairs with an independent `is_rare_heading` topic
-                // token from a distinct word group (`Nit #1`).
+                // Workspace-common code identifier (e.g. `cortex_core`, `O_NOFOLLOW` across ~75%
+                // of monorepo ADRs; hyphenated-only prose stays non-code): never sufficient on its
+                // own; only pairs with an independent `is_rare_heading` topic token from a distinct
+                // word group.
                 let cand_key = (in_heading, tok.len(), std::cmp::Reverse(tok.as_str()));
                 let replace = best_moderate_code.is_none_or(|(b_tok, b_heading)| {
                     cand_key > (b_heading, b_tok.len(), std::cmp::Reverse(b_tok))
@@ -339,4 +325,76 @@ pub(super) fn count_normative_piercing_matches(
         }
     }
     out
+}
+
+/// Apply either strict `path_globs` filtering + normative piercing rescue (`StrictFilter`) or
+/// non-destructive `1.25x` boosting (`BoostOnly`) to fused recall candidates.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scope_recall_candidates(
+    candidates: Vec<RecallNodeHit>,
+    active_paths: &[String],
+    path_scope_mode: crate::path_globs::PathGlobScopeMode,
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    raw_query: &str,
+    query_vec: &[f32],
+    is_neural: bool,
+    vec_ranked_set: &HashSet<&str>,
+    fts_ranked_set: &HashSet<&str>,
+) -> Vec<RecallNodeHit> {
+    if path_scope_mode == crate::path_globs::PathGlobScopeMode::BoostOnly {
+        return crate::path_globs::apply_path_globs_boost_only(candidates, active_paths);
+    }
+    const RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE: f32 = 0.825;
+    let mut rescue_corpus_ctx: Option<NormativeRescueCorpusCtx> = None;
+    crate::path_globs::apply_path_globs_filter_and_boost_with_rescue(
+        candidates,
+        active_paths,
+        crate::path_globs::MAX_RESCUED_EXCLUDED_HITS,
+        |hit| {
+            if super::fts_filter::query_explicitly_mentions_uid(raw_query, &hit.uid) {
+                return crate::path_globs::ExcludedRescueDecision::RescueExplicitUid;
+            }
+            if !fts_ranked_set.contains(hit.uid.as_str()) {
+                return crate::path_globs::ExcludedRescueDecision::Exclude;
+            }
+            let in_vec = vec_ranked_set.contains(hit.uid.as_str());
+            if !in_vec
+                && is_neural
+                && crate::rcu::topk::snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.uid)
+                    .is_none_or(|sim| sim < RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE)
+            {
+                return crate::path_globs::ExcludedRescueDecision::Exclude;
+            }
+            let ctx = rescue_corpus_ctx.get_or_insert_with(|| {
+                build_normative_rescue_corpus_df(snap, namespace, effective_egress, raw_query)
+            });
+            if ctx.word_groups.len() < 2 {
+                return crate::path_globs::ExcludedRescueDecision::Exclude;
+            }
+            let m = count_normative_piercing_matches(
+                hit,
+                &ctx.word_groups,
+                &ctx.corpus_df,
+                &ctx.heading_df,
+                ctx.total_docs,
+            );
+            let pierced = if ctx.total_docs < 4 {
+                (m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2
+            } else if in_vec {
+                m.matched_words >= 2
+                    || (m.matched_rare_heading >= 1 && m.matched_moderate_code >= 1)
+            } else {
+                ((m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2)
+                    || m.matched_words >= 3
+                    || (m.matched_rare_heading >= 1 && m.matched_moderate_code >= 1)
+            };
+            if pierced {
+                crate::path_globs::ExcludedRescueDecision::RescuePierced
+            } else {
+                crate::path_globs::ExcludedRescueDecision::Exclude
+            }
+        },
+    )
 }

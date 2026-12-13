@@ -20,7 +20,10 @@ use crate::xml_envelope::{
     is_grant_item_visible_to_subagent, load_recall_grants_for_workspace_with_visibility,
     render_cortex_context_xml_with_report_for_query,
 };
-use cortex_core::{execute_hybrid_recall_for_paths, RecallRequest, Sensitivity};
+use cortex_core::{
+    PathGlobScopeMode, RecallRequest, Sensitivity, execute_hybrid_recall_with_path_scope,
+    resolve_unambiguous_scip_paths_for_query,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -91,7 +94,7 @@ impl CortexCoreBackend {
         } else {
             self.engine.code_pool()
         };
-        let resp = execute_hybrid_recall_for_paths(
+        let resp = execute_hybrid_recall_with_path_scope(
             self.engine.cortex_pool(),
             code_pool_opt,
             self.engine.rcu(),
@@ -99,6 +102,7 @@ impl CortexCoreBackend {
             self.engine.cache(),
             &core_req,
             &params.active_paths,
+            params.path_scope_mode,
         )
         .map_err(|e| format!("cortex_core hybrid recall failed: {e}"))?;
         let snap = self.engine.rcu().load_snapshot();
@@ -420,6 +424,44 @@ pub(crate) fn enforce_epistemic_and_egress_wall_with_visibility(
     envelope
 }
 
+/// Supplement prose-fallback `BoostOnly` active paths with unambiguous file-leaf mentions
+/// (`serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) resolved strictly against egress-authorized
+/// `scip_symbols` rows, returning elapsed microseconds (`0` on fast-path skip).
+fn augment_prose_paths_from_scip(
+    cb: &CortexCoreBackend,
+    ws_canon: &Path,
+    params: &mut BackendRecallParams,
+    suppress_code_db: bool,
+) -> u64 {
+    use crate::commands::prose_paths::{
+        MAX_PROSE_ACTIVE_PATHS, merge_verified_scip_prose_paths, query_may_contain_scip_path_token,
+    };
+    if suppress_code_db
+        || params.path_scope_mode != PathGlobScopeMode::BoostOnly
+        || params.active_paths.len() >= MAX_PROSE_ACTIVE_PATHS
+        || !query_may_contain_scip_path_token(&params.query)
+    {
+        return 0;
+    }
+    let started = Instant::now();
+    let Some(code_pool) = cb.engine.code_pool() else {
+        return 0;
+    };
+    let Ok(code_conn) = code_pool.acquire() else {
+        return started.elapsed().as_micros() as u64;
+    };
+    if let Ok(scip_paths) = resolve_unambiguous_scip_paths_for_query(
+        &code_conn,
+        &params.namespace,
+        params.egress_mode,
+        &params.query,
+        MAX_PROSE_ACTIVE_PATHS,
+    ) {
+        merge_verified_scip_prose_paths(ws_canon, &mut params.active_paths, scip_paths);
+    }
+    started.elapsed().as_micros() as u64
+}
+
 pub(crate) fn execute_recall_context(
     req: &RecallContextRequest,
     session: &AuthenticatedSession,
@@ -430,13 +472,19 @@ pub(crate) fn execute_recall_context(
         resolve_authorized_namespace(&session.bound_namespace, req.namespace.as_deref())
             .map_err(|msg| ("NAMESPACE_BOLA_DENIED".to_string(), msg.to_string()))?;
 
-    let params = BackendRecallParams {
+    let (initial_paths, path_scope_mode) = crate::commands::prose_paths::resolve_initial_recall_paths(
+        &req.active_paths,
+        &req.query,
+        &session.canonical_workspace_root,
+    );
+    let mut params = BackendRecallParams {
         query: req.query.clone(),
         namespace: authorized_ns,
         egress_mode: session.effective_egress_mode,
         token_budget: req.token_budget.max(64),
         code_db_budget: state.config.code_db_sub_budget,
-        active_paths: req.active_paths.clone(),
+        active_paths: initial_paths,
+        path_scope_mode,
     };
 
     let grants_visibility = resolve_session_recall_grants_visibility(session);
@@ -495,12 +543,21 @@ pub(crate) fn execute_recall_context(
                 return Err(("RECALL_BACKEND_ERROR".to_string(), msg));
             }
         };
-        cb.recall_with_code_db_policy_and_standing_rules(
-            &params,
+        let scip_aug_us = augment_prose_paths_from_scip(
+            cb,
+            &session.canonical_workspace_root,
+            &mut params,
             suppress_code_db,
-            is_fresh_scoped_session,
-        )
-        .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
+        );
+        let mut out = cb
+            .recall_with_code_db_policy_and_standing_rules(
+                &params,
+                suppress_code_db,
+                is_fresh_scoped_session,
+            )
+            .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
+        out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
+        out
     } else {
         state
             .backend
@@ -889,6 +946,7 @@ mod tests {
                 token_budget: 1200,
                 code_db_budget: std::time::Duration::from_millis(15),
                 active_paths: Vec::new(),
+                path_scope_mode: PathGlobScopeMode::StrictFilter,
             })
             .expect("recall repo-a");
         assert_eq!(
@@ -905,6 +963,7 @@ mod tests {
                 token_budget: 1200,
                 code_db_budget: std::time::Duration::from_millis(15),
                 active_paths: Vec::new(),
+                path_scope_mode: PathGlobScopeMode::StrictFilter,
             })
             .expect("recall repo-b");
         assert_eq!(
@@ -2123,6 +2182,273 @@ mod tests {
         assert!(none_filtered.active_grants.is_empty());
         let all_filtered = enforce_epistemic_and_egress_wall(sample_env, "cloud_llm", false);
         assert_eq!(all_filtered.active_grants.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prose_fallback_paths_boost_without_excluding_and_respect_scip_egress_ceiling() {
+        use crate::serve::{DaemonConfig, DaemonState};
+        use cortex_core::db::upsert_scip_symbol_for_namespace;
+        use cortex_core::policy_ratchet::PolicyTemplateKind;
+        use cortex_core::schema::{
+            EpistemicStatus, NewNode, NodeType, Reversibility, ScipSymbol, StageStatus,
+        };
+        use cortex_core::{
+            ApprovalAttestation, CortexEngine, build_constitution_from_template,
+        };
+        use std::sync::Arc;
+
+        let base = std::env::temp_dir().join(format!("cx-rpc-prose-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ch = base.join("cortex-home");
+        fs::create_dir_all(ws.join("crates/cortex-cli/src/serve/rpc_admin")).unwrap();
+        fs::create_dir_all(ws.join("crates/cortex-cli/src/a")).unwrap();
+        fs::create_dir_all(ws.join("crates/cortex-cli/src/b")).unwrap();
+        fs::create_dir_all(ws.join("crates/cortex-cli/src/c")).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        fs::write(ws.join("crates/cortex-cli/src/serve.rs"), "pub fn serve() {}\n").unwrap();
+        fs::write(
+            ws.join("crates/cortex-cli/src/serve/rpc_admin/mod.rs"),
+            "pub fn admin() {}\n",
+        )
+        .unwrap();
+        for d in ["a", "b", "c"] {
+            fs::write(ws.join(format!("crates/cortex-cli/src/{d}/mod.rs")), "pub fn x() {}\n")
+                .unwrap();
+        }
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = "ws:prosepathse2e0000000000000000";
+
+        let mut c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("prose-e2e"));
+        c.scip_sensitivity = Some(Sensitivity::Shareable);
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "prose-rpc-test".to_string(),
+        };
+        for (uid, title, body) in [
+            (
+                "ADR-ADMIN",
+                "Admin RPC Handler Invariants",
+                "path_globs: [\"crates/cortex-cli/src/serve/rpc_admin/**\"]\n## Decision\n- Enforce zephyrine quota validation on admin handlers.",
+            ),
+            (
+                "ADR-SIBLING",
+                "Sibling Quota Subsystem",
+                "path_globs: [\"crates/other/**\"]\n## Decision\n- Maintain zephyrine quota validation across sibling modules.",
+            ),
+        ] {
+            engine
+                .insert_node_attested(
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ws_ns.to_string(),
+                        node_type: NodeType::Decision,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Public),
+                        model_id: None,
+                        valid_from: "2026-01-01T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-01-01T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .unwrap();
+        }
+        engine.compact().unwrap();
+
+        {
+            let code_conn = engine.code_pool().unwrap().acquire().unwrap();
+            for fp in [
+                "crates/cortex-cli/src/serve.rs",
+                "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+                "crates/cortex-cli/src/a/mod.rs",
+                "crates/cortex-cli/src/b/mod.rs",
+                "crates/cortex-cli/src/c/mod.rs",
+            ] {
+                upsert_scip_symbol_for_namespace(
+                    &code_conn,
+                    ws_ns,
+                    Sensitivity::Shareable,
+                    &ScipSymbol {
+                        file_path: fp.to_string(),
+                        symbol: format!("rust-analyzer cargo demo 0.1.0 {fp}/entry()."),
+                        kind: "Function".to_string(),
+                        display_name: "entry".to_string(),
+                        doc_summary: Some("Handler entry.".to_string()),
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        let backend = Arc::new(CortexCoreBackend::new(engine).with_cortex_home(&ch));
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let cloud_sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+
+        // 1. Prose mention of `rpc_admin/mod.rs` (unambiguous SCIP suffix) with empty active_paths
+        //    boosts ADR-ADMIN to #1 WITHOUT excluding sibling ADR-SIBLING (`BoostOnly`), while
+        //    directory-only mention (`crates/cortex-cli`) does NOT materialize arbitrary files.
+        let prose_resp = execute_recall_context(
+            &RecallContextRequest {
+                query: "check zephyrine quota validation in rpc_admin/mod.rs and mod.rs".to_string(),
+                namespace: Some(ws_ns.to_string()),
+                token_budget: 2048,
+                session_id: None,
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &cloud_sess,
+            &state,
+        )
+        .expect("prose rpc");
+        let pos_admin = prose_resp
+            .xml_context
+            .find("ADR-ADMIN")
+            .expect("ADR-ADMIN present");
+        let pos_sibling = prose_resp
+            .xml_context
+            .find("ADR-SIBLING")
+            .expect("BoostOnly must keep ADR-SIBLING");
+        assert!(
+            pos_admin < pos_sibling,
+            "SCIP-resolved rpc_admin/mod.rs prose boost must lift ADR-ADMIN ahead of ADR-SIBLING"
+        );
+
+        let cb_ref = state.backend.as_cortex_backend().unwrap();
+        let mut dir_params = BackendRecallParams {
+            query: "check zephyrine quota validation in crates/cortex-cli and src/serve".to_string(),
+            namespace: ws_ns.to_string(),
+            egress_mode: "cloud_llm",
+            token_budget: 2048,
+            code_db_budget: state.config.code_db_sub_budget,
+            active_paths: Vec::new(),
+            path_scope_mode: PathGlobScopeMode::BoostOnly,
+        };
+        let _ = augment_prose_paths_from_scip(cb_ref, &ws_canon, &mut dir_params, false);
+        assert!(
+            dir_params.active_paths.is_empty(),
+            "directory-prefix prose must not populate BoostOnly active_paths: {:?}",
+            dir_params.active_paths
+        );
+
+        let mut plain_params = BackendRecallParams {
+            query: "thanks a lot.".to_string(),
+            namespace: ws_ns.to_string(),
+            egress_mode: "cloud_llm",
+            token_budget: 2048,
+            code_db_budget: state.config.code_db_sub_budget,
+            active_paths: Vec::new(),
+            path_scope_mode: PathGlobScopeMode::BoostOnly,
+        };
+        assert_eq!(
+            augment_prose_paths_from_scip(cb_ref, &ws_canon, &mut plain_params, false),
+            0,
+            "chatter/plain-prose queries must skip SCIP path augmentation before DB acquire"
+        );
+        assert!(plain_params.active_paths.is_empty());
+
+        // 2. Explicit structured `active_paths` keeps StrictFilter exclusion of ADR-SIBLING.
+        let strict_resp = execute_recall_context(
+            &RecallContextRequest {
+                query: "check zephyrine quota validation".to_string(),
+                namespace: Some(ws_ns.to_string()),
+                token_budget: 2048,
+                session_id: None,
+                active_paths: vec!["crates/cortex-cli/src/serve/rpc_admin/mod.rs".to_string()],
+                compaction_epoch: None,
+            },
+            &cloud_sess,
+            &state,
+        )
+        .expect("strict rpc");
+        assert!(strict_resp.xml_context.contains("ADR-ADMIN"));
+        assert!(!strict_resp.xml_context.contains("ADR-SIBLING"));
+
+        // 3. Per-file LocalOnly SCIP row is excluded from SCIP suffix resolution under `cloud_llm`
+        //    even while workspace `scip_sensitivity` is `shareable`.
+        fs::write(ws.join("crates/cortex-cli/src/secret_only.rs"), "pub fn s() {}\n").unwrap();
+        {
+            let code_conn = state
+                .backend
+                .as_cortex_backend()
+                .unwrap()
+                .engine
+                .code_pool()
+                .unwrap()
+                .acquire()
+                .unwrap();
+            upsert_scip_symbol_for_namespace(
+                &code_conn,
+                ws_ns,
+                Sensitivity::LocalOnly,
+                &ScipSymbol {
+                    file_path: "crates/cortex-cli/src/secret_only.rs".to_string(),
+                    symbol: "rust-analyzer cargo demo 0.1.0 secret_only/s().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "s".to_string(),
+                    doc_summary: None,
+                },
+            )
+            .unwrap();
+            let resolved = resolve_unambiguous_scip_paths_for_query(
+                &code_conn,
+                ws_ns,
+                "cloud_llm",
+                "inspect secret_only.rs",
+                16,
+            )
+            .unwrap();
+            assert!(
+                resolved.is_empty(),
+                "per-file LocalOnly SCIP row must never resolve under cloud_llm: {resolved:?}"
+            );
+        }
+
+        // 4. When constitution tightens `scip_sensitivity` to `local_only`, SCIP suffix resolution
+        //    and SCIP symbol lookup are both suppressed under `cloud_llm`.
+        c.scip_sensitivity = Some(Sensitivity::LocalOnly);
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let suppressed_resp = execute_recall_context(
+            &RecallContextRequest {
+                query: "check zephyrine quota validation in rpc_admin/mod.rs".to_string(),
+                namespace: Some(ws_ns.to_string()),
+                token_budget: 2048,
+                session_id: None,
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &cloud_sess,
+            &state,
+        )
+        .expect("suppressed rpc");
+        assert_eq!(
+            suppressed_resp.code_symbols_count, 0,
+            "local_only SCIP ceiling must suppress SCIP lookup under cloud_llm"
+        );
+        assert_eq!(
+            suppressed_resp.code_db_latency_us, 0,
+            "suppressed code DB must skip SCIP suffix augmentation completely"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

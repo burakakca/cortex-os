@@ -20,6 +20,139 @@ pub(super) const RECALL_NEURAL_FTS_SECONDARY_COSINE: f32 = 0.835;
 /// explicit UID citations and code-shaped title matches bypass cleanly.
 pub(super) const RECALL_NEURAL_REVOKED_MIN_COSINE: f32 = 0.84;
 
+/// Minimum normalized corpus IDF (`0.0..=1.0`) for a directly code-shaped token to qualify for
+/// single-token bypasses of the neural secondary cosine floor (`0.835`) and `long_prose_query`
+/// gating when `total_docs >= 6` (language-agnostic per `ADR-0008`). Prevents semi-ubiquitous
+/// repo identifiers (`POLICY_TAMPER_DETECTED`, `_genesis`, `O_NOFOLLOW`, `20–40%` DF) from
+/// admitting unrelated ADRs while keeping genuinely specific identifiers (`<= ~15%` DF) eligible.
+const RARE_CODE_MIN_NORM_IDF: f64 = 0.48;
+
+/// Scale-invariant normalized corpus IDF in `[0.0, 1.0]`: `ln((N + 1) / (df + 0.5)) / ln(N + 1)`.
+#[inline]
+pub(crate) fn normalized_corpus_idf(doc_freq: usize, total_docs: usize) -> f64 {
+    if total_docs == 0 {
+        return 1.0;
+    }
+    let denom = ((total_docs as f64) + 1.0).ln().max(1e-6);
+    let raw = (((total_docs as f64) + 1.0) / ((doc_freq as f64) + 0.5)).ln();
+    (raw / denom).clamp(0.0, 1.0)
+}
+
+/// Returns `true` when `raw` (`>= 4` chars) is a genuine code/technical identifier eligible for
+/// revoked-title semantic bypass (`_`, `::`, path-like `/`, multi-char dotted code/filename,
+/// alnum+digit, adjacent `CamelCase`, or ALL-CAPS hyphenated identifier like `CORTEX-OS`),
+/// excluding lowercase or Title-Case hyphenated prose (`multi-developer`, `Multi-Developer`,
+/// `Read-Only`, `drift-lock`), dotted abbreviations (`e.g.`, `i.e.`, `U.S.`), and prose slash
+/// pairs (`read/write`, `and/or`).
+fn is_revoked_title_bypass_code_word(raw: &str) -> bool {
+    if raw.chars().count() < 4 || raw.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        return false;
+    }
+    if let Some(after_dot) = raw.strip_prefix('.')
+        && after_dot.chars().next().is_some_and(char::is_alphabetic)
+        && after_dot
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && after_dot
+            .split('.')
+            .any(|seg| seg.chars().count() >= 2 && seg.chars().any(char::is_alphanumeric))
+    {
+        return true;
+    }
+    if raw.contains('_') || raw.contains("::") {
+        return true;
+    }
+    if raw.contains('/') {
+        let slash_count = raw.bytes().filter(|&b| b == b'/').count();
+        let has_path_signal =
+            slash_count >= 2 || raw.contains('.') || raw.chars().any(|c| c.is_ascii_digit());
+        if has_path_signal {
+            return true;
+        }
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.iter().any(|c| c.is_alphabetic())
+        && chars
+            .windows(3)
+            .any(|w| w[1] == '.' && w[0].is_alphanumeric() && w[2].is_alphanumeric())
+    {
+        // Require at least one alphabetic char (blocks pure decimals `0.84`, `2026.12`) AND at
+        // least one `.`-segment of `>= 2` identifier/hyphen chars (blocks `e.g.`, `i.e.`, `U.S.`
+        // while keeping `policy.lock.json`, `serve.rs`, `my-app.c`, `v1.1`).
+        let has_long_dot_seg = raw.split('.').any(|seg| {
+            seg.chars().count() >= 2
+                && seg.chars().any(char::is_alphanumeric)
+                && seg
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        });
+        if has_long_dot_seg {
+            return true;
+        }
+    }
+    let has_digit = chars.iter().any(|c| c.is_ascii_digit());
+    let has_alpha = chars.iter().any(|c| c.is_ascii_alphabetic());
+    if has_digit && has_alpha {
+        return true;
+    }
+    // Adjacent lowercase->uppercase transition only: `-` must never bridge Title-Case hyphenated
+    // prose like `Multi-Developer` or `Read-Only` into CamelCase.
+    if chars
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+    {
+        return true;
+    }
+    raw.contains('-')
+        && chars.iter().any(|c| c.is_ascii_uppercase())
+        && chars
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '-')
+}
+
+/// Case-insensitive Unicode-normalized boundary match of a code/path token inside a revoked
+/// decision's title, excluding identifier AND path/qualifier continuations (`.`, `/`, `:`) so
+/// `"lock.json"` cannot match inside `"policy.lock.json"` and `"libc"` cannot match `"libc::getuid"`,
+/// while allowing heading colons (`"PolicyControls: ..."`) and trailing sentence periods
+/// (`"Legacy policy.lock.json."`).
+fn title_contains_code_token_on_boundaries(title: &str, code_word_norm: &str) -> bool {
+    if code_word_norm.chars().count() < 3 {
+        return false;
+    }
+    let title_norm = crate::util::normalize_unicode_lower(title);
+    let tbytes = title_norm.as_bytes();
+    let mut search_start = 0usize;
+    let is_left_cont = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':');
+    while let Some(rel) = title_norm[search_start..].find(code_word_norm) {
+        let start = search_start + rel;
+        let end = start + code_word_norm.len();
+        let left_ok = start == 0
+            || !title_norm[..start]
+                .chars()
+                .next_back()
+                .is_some_and(is_left_cont);
+        let mut right_chars = title_norm[end..].chars();
+        let right_ok = match right_chars.next() {
+            None => true,
+            Some(':') => !right_chars
+                .next()
+                .is_some_and(|n| n == ':' || n.is_alphanumeric() || n == '_'),
+            Some('.') => !right_chars
+                .next()
+                .is_some_and(|n| n == '.' || n.is_alphanumeric() || n == '_'),
+            Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/')),
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        search_start = start + 1;
+        while search_start < tbytes.len() && !title_norm.is_char_boundary(search_start) {
+            search_start += 1;
+        }
+    }
+    false
+}
+
 pub(super) fn filter_revoked_rows_by_semantics(
     raw_query: &str,
     embedder: &dyn crate::tensor::Embedder,
@@ -33,10 +166,25 @@ pub(super) fn filter_revoked_rows_by_semantics(
     let code_words: Vec<String> = raw_query
         .split_whitespace()
         .map(|w| {
-            w.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ':' | ';' | '"' | '\'' | '`'))
+            // Preserve leading `.` for dotfiles (`.env`) while trimming sentence-ending `.` and
+            // surrounding wrappers (`PolicyControls`., `(PolicyControls).`, `[CORTEX-OS]`).
+            w.trim_start_matches(|c: char| {
+                matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '{' | '}' | '*' | ',' | ':' | ';' | '"' | '\'' | '`'
+                        | '!' | '?'
+                )
+            })
+            .trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '{' | '}' | '*' | ',' | ':' | ';' | '"' | '\'' | '`'
+                        | '!' | '?' | '.'
+                )
+            })
         })
-        .filter(|w| w.chars().count() >= 4 && crate::scip_prune::query_has_code_shaped_token(w))
-        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| is_revoked_title_bypass_code_word(w))
+        .map(crate::util::normalize_unicode_lower)
         .collect();
 
     revoked_rows
@@ -45,11 +193,12 @@ pub(super) fn filter_revoked_rows_by_semantics(
             if query_explicitly_mentions_uid(raw_query, &r.uid) {
                 return true;
             }
-            if !code_words.is_empty() {
-                let title_low = r.title.to_ascii_lowercase();
-                if code_words.iter().any(|cw| title_low.contains(cw.as_str())) {
-                    return true;
-                }
+            if !code_words.is_empty()
+                && code_words
+                    .iter()
+                    .any(|cw| title_contains_code_token_on_boundaries(&r.title, cw))
+            {
+                return true;
             }
             let sim = if let Some(lru) = cache {
                 let doc_vec = lru.get_or_embed_revoked_passage(r, embedder, query_vec.len());
@@ -63,20 +212,26 @@ pub(super) fn filter_revoked_rows_by_semantics(
         .collect()
 }
 
-/// Lowercase `tok` into `buf` with exact `str::to_lowercase()` Unicode semantics (preserving
-/// context-dependent Greek `Final_Sigma` `Σ -> ς` while avoiding per-token heap allocations on
-/// all non-`Σ` tokens).
+/// Lowercase `tok` into `buf` with Unicode-aware semantics (preserving context-dependent Greek
+/// `Final_Sigma` `Σ -> ς` and normalizing Turkish `'İ'` (`U+0130`) cleanly to `'i'` without
+/// stray combining dot `U+0307` while avoiding per-token heap allocations).
 #[inline]
-fn lower_token_into(tok: &str, buf: &mut String) {
+pub(crate) fn lower_token_into(tok: &str, buf: &mut String) {
     buf.clear();
     if !tok.contains('Σ') {
         for ch in tok.chars() {
+            if ch == '\u{0130}' {
+                buf.push('i');
+                continue;
+            }
             for lc in ch.to_lowercase() {
                 buf.push(lc);
             }
         }
-    } else {
+    } else if !tok.contains('\u{0130}') {
         buf.push_str(&tok.to_lowercase());
+    } else {
+        buf.push_str(&tok.replace('\u{0130}', "i").to_lowercase());
     }
 }
 
@@ -156,7 +311,9 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 && tok
                     .chars()
                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-            let low = tok.to_lowercase();
+            let mut low_buf = String::with_capacity(tok.len());
+            lower_token_into(tok, &mut low_buf);
+            let low = low_buf;
             if tok_is_direct_code {
                 code_query_tokens.insert(low.clone());
             }
@@ -261,224 +418,289 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     let mut body_matched: HashMap<&str, usize> = HashMap::with_capacity(query_tokens.len());
     let mut line_ultra_rare: HashSet<&str> = HashSet::with_capacity(ultra_rare_long_set.len());
     let mut tok_buf = String::with_capacity(64);
-    fts_hits
-        .into_iter()
-        .filter(|hit| {
-            let explicit_uid = query_explicitly_mentions_uid(raw_query, &hit.node.uid);
-            if explicit_uid {
-                return true;
+    struct ScoredFtsHit {
+        hit: FtsSearchHit,
+        explicit_uid: bool,
+        homogeneous_majority: bool,
+        ultra_rare_same_line_pair: bool,
+        rare_code_matches: usize,
+        disc_title_matches: usize,
+        dominant_heading_disc_matches: usize,
+        disc_matches: usize,
+        hit_max_idf: f64,
+        weighted_idf_score: f64,
+    }
+
+    let mut scored: Vec<ScoredFtsHit> = Vec::with_capacity(fts_hits.len());
+    for hit in fts_hits {
+        let explicit_uid = query_explicitly_mentions_uid(raw_query, &hit.node.uid);
+
+        title_matched.clear();
+        h3_matched.clear();
+        body_matched.clear();
+        for tok in hit
+            .node
+            .title
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+        {
+            if tok.chars().count() < 3 {
+                continue;
+            }
+            lower_token_into(tok, &mut tok_buf);
+            if let Some(&qt) = query_token_set.get(tok_buf.as_str())
+                && title_matched.insert(qt)
+                && title_matched.len() == query_token_set.len()
+            {
+                break;
+            }
+        }
+
+        // Single fenced-code-block-aware pass over `hit.node.body`:
+        // 1. Collects `### ` headings inside `## Decision` into `h3_matched` (ignoring fenced
+        //    code blocks, `## Context`, `## Alternatives Considered`, and `## Steelman Coverage`).
+        // 2. Counts per-token occurrences in `body_matched` (for `dominant_heading_disc_matches`).
+        // 3. Detects co-occurrence of >= 2 distinct ultra-rare (`<= 20%` DF, len >= 7) query
+        //    tokens on the same non-table, non-fenced, non-metadata prose line.
+        let mut in_decision = false;
+        let mut in_steelman = false;
+        let mut fence_state: Option<(u8, usize)> = None;
+        let mut ultra_rare_same_line_pair = false;
+        for line in hit.node.body.lines() {
+            let trimmed = line.trim();
+            let first_b = trimmed.as_bytes().first().copied();
+            if let Some((f_char, f_len)) = fence_state {
+                if first_b == Some(f_char) {
+                    let run = trimmed.bytes().take_while(|&b| b == f_char).count();
+                    if run >= f_len && trimmed[run..].trim().is_empty() {
+                        fence_state = None;
+                    }
+                }
+            } else if matches!(first_b, Some(b'`') | Some(b'~')) {
+                let f_char = first_b.unwrap();
+                let run = trimmed.bytes().take_while(|&b| b == f_char).count();
+                if run >= 3 && (f_char == b'~' || !trimmed[run..].contains('`')) {
+                    fence_state = Some((f_char, run));
+                }
             }
 
-            title_matched.clear();
-            h3_matched.clear();
-            body_matched.clear();
-            for tok in hit
-                .node
-                .title
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-            {
+            let in_fence = fence_state.is_some();
+            if !in_fence && let Some(h2) = trimmed.strip_prefix("## ") {
+                let h2_t = h2.trim();
+                in_decision = h2_t.eq_ignore_ascii_case("decision");
+                in_steelman = h2_t.eq_ignore_ascii_case("steelman coverage");
+            }
+            if in_steelman {
+                continue;
+            }
+            let is_decision_h3 = !in_fence && in_decision && trimmed.starts_with("### ");
+            let check_same_line_ultra_rare = !ultra_rare_same_line_pair
+                && ultra_rare_long_set.len() >= 2
+                && !in_fence
+                && !trimmed.starts_with('|')
+                && !trimmed.starts_with("path_globs:")
+                && !trimmed.starts_with("risk_tags:")
+                && !trimmed.contains("Scope boundary:");
+            if check_same_line_ultra_rare {
+                line_ultra_rare.clear();
+            }
+
+            for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
                 if tok.chars().count() < 3 {
                     continue;
                 }
                 lower_token_into(tok, &mut tok_buf);
-                if let Some(&qt) = query_token_set.get(tok_buf.as_str())
-                    && title_matched.insert(qt)
-                    && title_matched.len() == query_token_set.len()
-                {
-                    break;
-                }
-            }
-
-            // Single fenced-code-block-aware pass over `hit.node.body` (`Step 5` Round-2 B2 & B3):
-            // 1. Collects `### ` headings inside `## Decision` into `title_matched` (ignoring fenced
-            //    code blocks, `## Context`, `## Alternatives Considered`, and `## Steelman Coverage`).
-            // 2. Counts per-token occurrences in `body_matched` (for `dominant_heading_disc_matches`).
-            // 3. Detects co-occurrence of >= 2 distinct ultra-rare (`<= 20%` DF, len >= 7) query
-            //    tokens on the same non-table, non-fenced, non-metadata prose line (prevents two
-            //    unrelated rare words 100 lines apart from leaking while preserving stealth `P3`
-            //    even when an unmatched code identifier is present).
-            let mut in_decision = false;
-            let mut in_steelman = false;
-            let mut fence_state: Option<(u8, usize)> = None;
-            let mut ultra_rare_same_line_pair = false;
-            for line in hit.node.body.lines() {
-                let trimmed = line.trim();
-                let first_b = trimmed.as_bytes().first().copied();
-                if let Some((f_char, f_len)) = fence_state {
-                    if first_b == Some(f_char) {
-                        let run = trimmed.bytes().take_while(|&b| b == f_char).count();
-                        if run >= f_len && trimmed[run..].trim().is_empty() {
-                            fence_state = None;
-                        }
+                if let Some(&qt) = query_token_set.get(tok_buf.as_str()) {
+                    *body_matched.entry(qt).or_insert(0) += 1;
+                    if is_decision_h3 {
+                        h3_matched.insert(qt);
                     }
-                } else if matches!(first_b, Some(b'`') | Some(b'~')) {
-                    let f_char = first_b.unwrap();
-                    let run = trimmed.bytes().take_while(|&b| b == f_char).count();
-                    if run >= 3 && (f_char == b'~' || !trimmed[run..].contains('`')) {
-                        fence_state = Some((f_char, run));
-                    }
-                }
-
-                let in_fence = fence_state.is_some();
-                if !in_fence && let Some(h2) = trimmed.strip_prefix("## ") {
-                    let h2_t = h2.trim();
-                    in_decision = h2_t.eq_ignore_ascii_case("decision");
-                    in_steelman = h2_t.eq_ignore_ascii_case("steelman coverage");
-                }
-                // Skip `## Steelman Coverage` checklist boilerplate tables so generic engineering
-                // words inside Steelman answers (`helper`, `function`, `headers`) never falsely
-                // inflate `disc_matches` (`Step 5` Round-2 B3-2a).
-                if in_steelman {
-                    continue;
-                }
-                let is_decision_h3 = !in_fence && in_decision && trimmed.starts_with("### ");
-                let check_same_line_ultra_rare = !ultra_rare_same_line_pair
-                    && ultra_rare_long_set.len() >= 2
-                    && !in_fence
-                    && !trimmed.starts_with('|')
-                    && !trimmed.starts_with("path_globs:")
-                    && !trimmed.starts_with("risk_tags:")
-                    && !trimmed.contains("Scope boundary:");
-                if check_same_line_ultra_rare {
-                    line_ultra_rare.clear();
-                }
-
-                for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                    if tok.chars().count() < 3 {
-                        continue;
-                    }
-                    lower_token_into(tok, &mut tok_buf);
-                    if let Some(&qt) = query_token_set.get(tok_buf.as_str()) {
-                        *body_matched.entry(qt).or_insert(0) += 1;
-                        if is_decision_h3 {
-                            h3_matched.insert(qt);
-                        }
-                        if check_same_line_ultra_rare && ultra_rare_long_set.contains(qt) {
-                            line_ultra_rare.insert(qt);
-                            if line_ultra_rare.len() >= 2 {
-                                ultra_rare_same_line_pair = true;
-                            }
+                    if check_same_line_ultra_rare && ultra_rare_long_set.contains(qt) {
+                        line_ultra_rare.insert(qt);
+                        if line_ultra_rare.len() >= 2 {
+                            ultra_rare_same_line_pair = true;
                         }
                     }
                 }
             }
+        }
 
-            let mut disc_matches = 0usize;
-            let mut disc_title_matches = 0usize;
-            let mut specific_title_disc_matches = 0usize;
-            let mut dominant_heading_disc_matches = 0usize;
-            let mut long_title_disc_matches = 0usize;
-            let mut code_matches = 0usize;
-            for &qt in &discriminative {
-                let in_primary_title = title_matched.contains(qt);
-                let in_any_heading = in_primary_title || h3_matched.contains(qt);
-                let body_tf = body_matched.get(qt).copied().unwrap_or(0);
-                if in_any_heading || body_tf > 0 {
-                    let tok_df = df.get(qt).copied().unwrap_or(0);
-                    let tok_len = qt.chars().count();
-                    let is_code_tok = code_query_tokens.contains(qt);
-                    let is_acronym_tok = acronym_query_tokens.contains(qt);
-                    let is_specific = tok_len >= 5 || is_code_tok || is_acronym_tok;
-                    disc_matches += 1;
-                    if in_primary_title {
-                        disc_title_matches += 1;
-                        if is_specific {
-                            specific_title_disc_matches += 1;
-                        }
-                        if tok_len >= 7 && tok_df * 4 <= total_docs {
-                            long_title_disc_matches += 1;
-                        }
+        let mut disc_matches = 0usize;
+        let mut disc_title_matches = 0usize;
+        let mut specific_title_disc_matches = 0usize;
+        let mut dominant_heading_disc_matches = 0usize;
+        let mut long_title_disc_matches = 0usize;
+        let mut rare_code_matches = 0usize;
+        let mut raw_idf_sum = 0.0f64;
+        let mut hit_max_idf = 0.0f64;
+        let mut weighted_idf_score = 0.0f64;
+        for qt_owned in &query_tokens {
+            let qt = qt_owned.as_str();
+            if !discriminative.contains(qt) {
+                continue;
+            }
+            let in_primary_title = title_matched.contains(qt);
+            let in_any_heading = in_primary_title || h3_matched.contains(qt);
+            let body_tf = body_matched.get(qt).copied().unwrap_or(0);
+            if in_any_heading || body_tf > 0 {
+                let tok_df = df.get(qt).copied().unwrap_or(0);
+                let tok_len = qt.chars().count();
+                let is_code_tok = code_query_tokens.contains(qt);
+                let is_acronym_tok = acronym_query_tokens.contains(qt);
+                let is_specific = tok_len >= 5 || is_code_tok || is_acronym_tok;
+                let tok_norm_idf = normalized_corpus_idf(tok_df, total_docs);
+                let is_rare_code = is_code_tok
+                    && (total_docs < 4
+                        || (total_docs < 6 && tok_df <= 1)
+                        || (total_docs >= 6 && tok_norm_idf >= RARE_CODE_MIN_NORM_IDF));
+                disc_matches += 1;
+                if in_primary_title {
+                    disc_title_matches += 1;
+                    if is_specific {
+                        specific_title_disc_matches += 1;
                     }
-                    // `### ` Decision sub-headings (`h3_matched`) count ONLY when the matched
-                    // heading word is a dominant subject of the ADR (`body_tf >= 10`, e.g. `unsafe`
-                    // in `ADR-0006`), preventing passing sub-heading words (`parsing` in `ADR-0016`)
-                    // from relaxing `long_prose_query` on unrelated dev prompts (`B3-2b`).
-                    if in_any_heading && is_specific && body_tf >= 10 {
-                        dominant_heading_disc_matches += 1;
-                    }
-                    if is_code_tok {
-                        code_matches += 1;
+                    if tok_len >= 7 && tok_df * 4 <= total_docs {
+                        long_title_disc_matches += 1;
                     }
                 }
+                let is_dominant_heading = in_any_heading && is_specific && body_tf >= 10;
+                if is_dominant_heading {
+                    dominant_heading_disc_matches += 1;
+                }
+                if is_rare_code {
+                    rare_code_matches += 1;
+                }
+                raw_idf_sum += tok_norm_idf;
+                if tok_norm_idf > hit_max_idf {
+                    hit_max_idf = tok_norm_idf;
+                }
+                let role_mult = if in_primary_title {
+                    1.50
+                } else if is_rare_code {
+                    1.35
+                } else if is_dominant_heading {
+                    1.25
+                } else {
+                    1.0
+                };
+                let tf_factor = 1.0 + 0.20 * (body_tf.clamp(1, 16) as f64).ln();
+                weighted_idf_score += tok_norm_idf * role_mult * tf_factor;
             }
+        }
 
-            // Neural secondary cosine floor on FTS-only hits (`DF-Q11`, `Step 5`): rejects unrelated
-            // dev/prose prompts while keeping directly code-shaped and UID hits intact.
-            if is_neural_e5
-                && code_matches == 0
-                && !vec_uid_set.contains(hit.node.uid.as_str())
-                && let Some(sim) =
-                    snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.node.uid)
-                && sim < RECALL_NEURAL_FTS_SECONDARY_COSINE
-            {
-                return false;
-            }
+        // Neural secondary cosine floor on FTS-only hits: only genuinely rare code tokens
+        // (`rare_code_matches > 0`) bypass `0.835`, so semi-ubiquitous workspace identifiers
+        // (`POLICY_TAMPER_DETECTED`, `_genesis`, `O_NOFOLLOW`) cannot flood unrelated ADRs past
+        // semantic gating.
+        if is_neural_e5
+            && !explicit_uid
+            && rare_code_matches == 0
+            && !vec_uid_set.contains(hit.node.uid.as_str())
+            && let Some(sim) = snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.node.uid)
+            && sim < RECALL_NEURAL_FTS_SECONDARY_COSINE
+        {
+            continue;
+        }
 
-            // Only invoke the homogeneous-corpus fallback when `discriminative` is genuinely empty
-            // AND the query carries a long (>= 7 char) or directly code-shaped term matching the
-            // title+body — preventing short ubiquitous dev prompts (`"read this local file"`,
-            // `"write safe rust code"`) from leaking on real heterogeneous ADR workspaces (`Step 5` B3-3).
-            let homogeneous_majority_match = if discriminative.is_empty() && total_len4_query >= 2 {
-                let len4_matches = len4_query_tokens
-                    .iter()
-                    .filter(|&&qt| title_matched.contains(qt) || body_matched.contains_key(qt))
-                    .count();
-                let len4_title_matches = len4_query_tokens
-                    .iter()
-                    .filter(|&&qt| title_matched.contains(qt))
-                    .count();
-                let has_long_or_code_match = len4_query_tokens.iter().any(|&qt| {
-                    (qt.chars().count() >= 7 || code_query_tokens.contains(qt))
-                        && (title_matched.contains(qt) || body_matched.contains_key(qt))
-                });
-                len4_matches >= 2
-                    && len4_matches * 2 >= total_len4_query
-                    && has_long_or_code_match
-                    && (len4_title_matches >= 2
-                        || (len4_title_matches >= 1 && len4_matches == total_len4_query))
-            } else {
-                false
-            };
-            if homogeneous_majority_match {
-                return true;
-            }
-            if query_tokens.len() == 2 {
-                disc_matches >= 2 || disc_title_matches >= 1 || code_matches >= 1
-            } else if long_prose_query {
-                // `DF-Q11` + `Step 5` Round 2: require either:
-                // - a matched discriminative directly code-shaped token, OR
-                // - `>= 3` rare discriminative matches, OR
-                // - a specific rare title/`###` heading token (`len >= 5`, code, or ALL-CAPS acronym
-                //   such as `FFI`/`SCIP`/`JWT`) paired with a 2nd rare match, OR
-                // - a dominant heading subject (`tf >= 10` in the ADR, e.g. `unsafe` in `ADR-0006`), OR
-                // - a long rare title/heading token (`len >= 7`, `df <= 25%`), OR
-                // - `>= 2` ultra-rare (`<= 20%` DF, `len >= 7`) domain tokens co-occurring on the
-                //   exact same non-table prose line (e.g. stealth `P3` `Turkish` + `English`).
-                code_matches >= 1
-                    || disc_matches >= 3
-                    || (specific_title_disc_matches >= 1 && disc_matches >= 2)
-                    || dominant_heading_disc_matches >= 1
-                    || long_title_disc_matches >= 1
-                    || ultra_rare_same_line_pair
-            } else if total_docs < 4 {
-                // `DF-314-23` cold-start (`1..=3` docs): corpus IDF cannot separate common prose,
-                // so reject single-word `OR` body collisions (`ADR-0008` zero static lexicons)
-                // unless matched via `explicit_uid` (handled above), directly code-shaped token,
-                // title match, or `>= 2` distinct `>= 4`-char tokens.
-                let matched_len4 = len4_query_tokens
-                    .iter()
-                    .filter(|&&qt| {
-                        title_matched.contains(qt)
-                            || h3_matched.contains(qt)
-                            || body_matched.contains_key(qt)
-                    })
-                    .count();
-                code_matches >= 1 || disc_title_matches >= 1 || matched_len4 >= 2
-            } else {
-                disc_matches >= 1
-            }
-        })
-        .collect()
+        let homogeneous_majority_match = if discriminative.is_empty() && total_len4_query >= 2 {
+            let len4_matches = len4_query_tokens
+                .iter()
+                .filter(|&&qt| title_matched.contains(qt) || body_matched.contains_key(qt))
+                .count();
+            let len4_title_matches = len4_query_tokens
+                .iter()
+                .filter(|&&qt| title_matched.contains(qt))
+                .count();
+            let has_long_or_code_match = len4_query_tokens.iter().any(|&qt| {
+                (qt.chars().count() >= 7 || code_query_tokens.contains(qt))
+                    && (title_matched.contains(qt) || body_matched.contains_key(qt))
+            });
+            len4_matches >= 2
+                && len4_matches * 2 >= total_len4_query
+                && has_long_or_code_match
+                && (len4_title_matches >= 2
+                    || (len4_title_matches >= 1 && len4_matches == total_len4_query))
+        } else {
+            false
+        };
+        let admitted = if explicit_uid || homogeneous_majority_match {
+            true
+        } else if query_tokens.len() == 2 {
+            disc_matches >= 2 || disc_title_matches >= 1 || rare_code_matches >= 1
+        } else if long_prose_query {
+            rare_code_matches >= 1
+                || (disc_matches >= 3
+                    && (total_docs < 6 || hit_max_idf >= 0.45 || raw_idf_sum >= 1.35))
+                || (specific_title_disc_matches >= 1 && disc_matches >= 2)
+                || dominant_heading_disc_matches >= 1
+                || long_title_disc_matches >= 1
+                || ultra_rare_same_line_pair
+        } else if total_docs < 4 {
+            let matched_len4 = len4_query_tokens
+                .iter()
+                .filter(|&&qt| {
+                    title_matched.contains(qt)
+                        || h3_matched.contains(qt)
+                        || body_matched.contains_key(qt)
+                })
+                .count();
+            rare_code_matches >= 1 || disc_title_matches >= 1 || matched_len4 >= 2
+        } else if total_docs >= 6 {
+            rare_code_matches >= 1
+                || disc_title_matches >= 1
+                || disc_matches >= 2
+                || (disc_matches >= 1 && hit_max_idf >= RARE_CODE_MIN_NORM_IDF)
+        } else {
+            disc_matches >= 1
+        };
+        if admitted {
+            scored.push(ScoredFtsHit {
+                hit,
+                explicit_uid,
+                homogeneous_majority: homogeneous_majority_match,
+                ultra_rare_same_line_pair,
+                rare_code_matches,
+                disc_title_matches,
+                dominant_heading_disc_matches,
+                disc_matches,
+                hit_max_idf,
+                weighted_idf_score,
+            });
+        }
+    }
+
+    // Relative-to-top-hit corpus-IDF tail pruning + IDF-prioritized re-ranking: drops
+    // generic-collision tail ADRs (stopping later-turn session-dedup bleed & keeping them out of
+    // `fts_uid_set` / 2-hop graph seeds) while capping the floor at `1.60` and preserving
+    // `ultra_rare_same_line_pair` / strong multi-token body hits so secondary multi-ADR targets are
+    // never evicted by an unusually high-scoring ADR #1.
+    if total_docs >= 6 && scored.len() >= 2 {
+        let best_idf_score = scored
+            .iter()
+            .map(|s| s.weighted_idf_score)
+            .fold(0.0f64, f64::max);
+        if best_idf_score >= 1.50 {
+            let floor = (best_idf_score * 0.35).min(1.60);
+            scored.retain(|s| {
+                s.explicit_uid
+                    || s.homogeneous_majority
+                    || s.ultra_rare_same_line_pair
+                    || s.rare_code_matches > 0
+                    || s.disc_title_matches > 0
+                    || s.dominant_heading_disc_matches > 0
+                    || (s.hit_max_idf >= 0.70 && s.disc_matches >= 2)
+                    || s.weighted_idf_score >= floor
+            });
+        }
+        scored.sort_by(|a, b| {
+            b.explicit_uid
+                .cmp(&a.explicit_uid)
+                .then_with(|| b.weighted_idf_score.total_cmp(&a.weighted_idf_score))
+                .then_with(|| a.hit.bm25_score.total_cmp(&b.hit.bm25_score))
+                .then_with(|| a.hit.node.uid.cmp(&b.hit.node.uid))
+        });
+    }
+
+    scored.into_iter().map(|s| s.hit).collect()
 }
 
 #[cfg(test)]
@@ -962,5 +1184,405 @@ mod tests {
         );
         assert_eq!(ctx.total_docs, 270);
         assert_eq!(ctx.corpus_df.get("workflow").copied(), Some(116));
+    }
+
+    #[test]
+    fn fix4b_semi_ubiquitous_code_token_cannot_bypass_long_prose_or_neural_floor_and_idf_reranks() {
+        let rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        let ns = "ns-fix4b";
+        let unit = unit_vec_with_cos(1.0);
+        let low_sim_vec = unit_vec_with_cos(0.0);
+        let high_sim_vec = unit_vec_with_cos(0.92);
+        let mut nodes = Vec::new();
+        // 20 live nodes:
+        // - NODE-000: primary target matching title (`Constitution Hot Sync Digest Rollout Gate`)
+        //   + rare code `sync_workspace_constitution_with_digest` -> high weighted_idf_score > 5.0
+        //   so uncapped `best * 0.35 > 1.75` and capped `floor = 1.60` are genuinely exercised!
+        // - NODE-001..005: 5 other nodes (total 6/20 = 30%, norm_idf = 0.385 < 0.48) with POLICY_TAMPER_DETECTED.
+        // - NODE-006: mediocre body-only tail hub matching `rollout` (df=4/20 -> 0.506 >= 0.45) +
+        //   `constitution` (df=6/20 -> 0.385) + `digests` (df=6/20 -> 0.385): `hit_max_idf = 0.506 >= 0.45`,
+        //   so it PASSES long_prose_query admission (`weighted_idf_score = 1.276`), enters `scored`,
+        //   and is genuinely pruned strictly by the relative tail-pruning block (`1.276 < floor = 1.60`)!
+        // - NODE-007: secondary legitimate ADR matching title `Rollout` + `digests` (survives via
+        //   title match, given better simulated BM25 `-4.5` to verify IDF re-ranking behind NODE-000).
+        // - NODE-008: stealth multi-ADR body match (`Turkish` + `English` on the exact same line,
+        //   df = 1/20 -> `ultra_rare_same_line_pair = true`, `weighted_idf_score = 1.734`) that MUST
+        //   survive even when NODE-000 scores `> 5.5` (where uncapped `best * 0.35 > 1.92 > 1.734`).
+        for i in 0..20usize {
+            let (title, body, emb) = match i {
+                0 => (
+                    "Constitution Hot Sync Digest Rollout Gate".to_string(),
+                    "Runs sync_workspace_constitution_with_digest and verifies POLICY_TAMPER_DETECTED on mismatch. Handles constitution digests rollout gate.".to_string(),
+                    unit.clone(),
+                ),
+                1..=5 => (
+                    format!("Unrelated Governance Control {i}"),
+                    format!("Mentions POLICY_TAMPER_DETECTED once alongside generic policy check {i}."),
+                    low_sim_vec.clone(),
+                ),
+                6 => (
+                    "Broad Workspace Hub".to_string(),
+                    "Mentions constitution digests rollout in passing without rare identifiers.".to_string(),
+                    high_sim_vec.clone(),
+                ),
+                7 => (
+                    "Rollout Digest Verification".to_string(),
+                    "Verifies constitution rollout digests deterministically.".to_string(),
+                    high_sim_vec.clone(),
+                ),
+                8 => (
+                    "Multilingual Extraction Architecture".to_string(),
+                    "Applies universal structural prefiltering across Turkish and English prose without lexicons.".to_string(),
+                    high_sim_vec.clone(),
+                ),
+                9 => (
+                    "Background Notes 9".to_string(),
+                    "Reference notes on constitution digests rollout 9.".to_string(),
+                    low_sim_vec.clone(),
+                ),
+                10..=11 => (
+                    format!("Background Notes {i}"),
+                    format!("Reference notes on constitution digests {i}."),
+                    low_sim_vec.clone(),
+                ),
+                _ => (
+                    format!("Storage Invariant {i}"),
+                    format!("Isolated persistence guarantee {i}."),
+                    low_sim_vec.clone(),
+                ),
+            };
+            let node = mk_indexed_node((i + 1) as i64, &format!("NODE-{i:03}"), ns, &title, &body);
+            nodes.push(node.clone());
+            rcu.upsert_node(None, node, emb, "2026-12-11T00:00:00Z")
+                .expect("upsert");
+        }
+        rcu.compact(None).expect("compact");
+        let snap = rcu.load_snapshot();
+
+        let query = "investigate constitution digests rollout gate sync_workspace_constitution_with_digest POLICY_TAMPER_DETECTED";
+        let empty_vec_uids: HashSet<&str> = HashSet::new();
+
+        // Sanity proof: NODE-006 passes admission on its own (enters `scored` at ~1.28), proving
+        // its removal below happens strictly inside the relative tail-pruning block!
+        let solo_tail = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            query,
+            true,
+            &unit,
+            &empty_vec_uids,
+            vec![FtsSearchHit {
+                node: nodes[6].clone(),
+                bm25_score: -4.0,
+            }],
+        );
+        assert_eq!(
+            solo_tail.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["NODE-006"],
+            "NODE-006 must pass admission on its own so the combined run truly exercises tail-pruning"
+        );
+
+        let fts_hits = vec![
+            FtsSearchHit {
+                node: nodes[1].clone(),
+                bm25_score: -5.0,
+            },
+            FtsSearchHit {
+                node: nodes[7].clone(),
+                bm25_score: -4.5,
+            },
+            FtsSearchHit {
+                node: nodes[6].clone(),
+                bm25_score: -4.0,
+            },
+            FtsSearchHit {
+                node: nodes[0].clone(),
+                bm25_score: -1.0,
+            },
+        ];
+        let kept_neural = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            query,
+            true,
+            &unit,
+            &empty_vec_uids,
+            fts_hits.clone(),
+        );
+        assert_eq!(
+            kept_neural.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["NODE-000", "NODE-007"],
+            "NODE-001 & tail-noise NODE-006 must be pruned and NODE-000 must IDF-outrank NODE-007 despite worse BM25"
+        );
+
+        let kept_det = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            query,
+            false,
+            &unit,
+            &empty_vec_uids,
+            fts_hits,
+        );
+        assert_eq!(
+            kept_det.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["NODE-000", "NODE-007"],
+            "deterministic mode must also prune NODE-001/NODE-006 and IDF-rerank NODE-000 ahead of NODE-007"
+        );
+
+        // 2. Multi-ADR stealth query: NODE-000 scores > 5.5 (uncapped `best * 0.35 > 1.92 > 1.734`),
+        //    proving the `1.60` floor cap + `ultra_rare_same_line_pair` guard genuinely save NODE-008!
+        let dual_query = "constitution hot sync digest digests rollout gate sync_workspace_constitution_with_digest Turkish English";
+        let dual_hits = vec![
+            FtsSearchHit {
+                node: nodes[0].clone(),
+                bm25_score: -6.0,
+            },
+            FtsSearchHit {
+                node: nodes[8].clone(),
+                bm25_score: -2.0,
+            },
+        ];
+        let kept_dual = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            dual_query,
+            true,
+            &unit,
+            &empty_vec_uids,
+            dual_hits,
+        );
+        assert_eq!(
+            kept_dual.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["NODE-000", "NODE-008"],
+            "secondary stealth ADR (ultra_rare_same_line_pair) must survive tail-pruning against >5.5 top hit"
+        );
+    }
+
+    #[test]
+    fn fix4d_revoked_title_bypass_rejects_hyphenated_prose_and_keeps_allcaps_code() {
+        for rejected in [
+            "multi-developer",
+            "Multi-Developer",
+            "Read-Only",
+            "Drift-Lock",
+            "Fail-Closed",
+            "e.g.",
+            "i.e.",
+            "U.S.",
+            "0.84",
+            "2026.12",
+            "read/write",
+            "and/or",
+        ] {
+            assert!(
+                !is_revoked_title_bypass_code_word(rejected),
+                "`{rejected}` must NOT qualify as revoked title-bypass code word"
+            );
+        }
+        for rejected in [
+            "____",
+            "::::",
+            "....",
+            ".123",
+            ".e.g",
+        ] {
+            assert!(
+                !is_revoked_title_bypass_code_word(rejected),
+                "`{rejected}` must NOT qualify as revoked title-bypass code word"
+            );
+        }
+        for accepted in [
+            "CORTEX-OS",
+            "DOC-07",
+            ".env",
+            ".gitignore",
+            ".env.local",
+            "my-app.c",
+            "policy.lock.json",
+            "serve.rs",
+            "v1.1",
+            "PolicyControls",
+            "guardian_watch",
+            "crates/cortex-cli/src/serve.rs",
+        ] {
+            assert!(
+                is_revoked_title_bypass_code_word(accepted),
+                "`{accepted}` MUST qualify as revoked title-bypass code word"
+            );
+        }
+        assert!(!title_contains_code_token_on_boundaries(
+            "Verify policy.lock.json controls",
+            "lock.json"
+        ));
+        assert!(!title_contains_code_token_on_boundaries(
+            "Verify libc::getuid guard",
+            "libc"
+        ));
+        assert!(title_contains_code_token_on_boundaries(
+            "Verify policy.lock.json controls",
+            "policy.lock.json"
+        ));
+        // Heading `:` and sentence-ending `.` must be valid right boundaries.
+        assert!(title_contains_code_token_on_boundaries(
+            "ADR-0003: Enforcement vs. Personal ZPD",
+            "adr-0003"
+        ));
+        assert!(title_contains_code_token_on_boundaries(
+            "PolicyControls: Governance Enforcement",
+            "policycontrols"
+        ));
+        assert!(title_contains_code_token_on_boundaries(
+            "Legacy policy.lock.json.",
+            "policy.lock.json"
+        ));
+
+        let embedder = StubNeuralEmbedder;
+        let qv = embedder.embed_query("query");
+        let revoked = vec![NodeRecord {
+            rowid_id: 1,
+            uid: "DEC-HYPHEN".to_string(),
+            namespace: "ns".to_string(),
+            node_type: NodeType::Decision,
+            title: "Multi-developer PolicyControls: governance enforcement".to_string(),
+            body: "Unrelated legacy draft.".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Deprecated,
+            sensitivity: Sensitivity::Public,
+            model_id: "stub-neural-e5".to_string(),
+            rev_seq: 1,
+            wal_seq: 1,
+            valid_from: "2026-01-01T00:00:00Z".to_string(),
+            valid_until: None,
+            origin_trace_id: None,
+            review_horizon_days: 90,
+            change_reason: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }];
+        for prose_q in [
+            "check multi-developer workflow",
+            "Check Multi-Developer workflow",
+        ] {
+            let kept = filter_revoked_rows_by_semantics(
+                prose_q,
+                &embedder,
+                &qv,
+                revoked.clone(),
+                None,
+            );
+            assert!(
+                kept.is_empty(),
+                "hyphenated prose `{prose_q}` must not bypass revoked neural cosine floor"
+            );
+        }
+        // Trailing `?`, sentence-ending `` `PolicyControls`. ``, and `(PolicyControls).` must match.
+        for code_q in [
+            "Did we deprecate PolicyControls?",
+            "Did we deprecate `PolicyControls`.",
+            "See (PolicyControls).",
+        ] {
+            let kept_code = filter_revoked_rows_by_semantics(
+                code_q,
+                &embedder,
+                &qv,
+                revoked.clone(),
+                None,
+            );
+            assert_eq!(kept_code.len(), 1, "code query `{code_q}` must match title");
+        }
+
+        // Mixed Greek Final_Sigma + Turkish dotted capital İ lowers cleanly without stray U+0307.
+        let mut lbuf = String::new();
+        lower_token_into("İstanbul", &mut lbuf);
+        assert_eq!(lbuf, "istanbul");
+        lower_token_into("ΛΟΓΟΣ_İPTAL", &mut lbuf);
+        assert_eq!(lbuf, "λογος_iptal");
+
+        // Dotfile `.env` triggers revoked-title bypass under neural E5.
+        let mut dotfile_revoked = revoked.clone();
+        dotfile_revoked[0].title = "Block .env reads in sandbox".to_string();
+        assert_eq!(
+            filter_revoked_rows_by_semantics(
+                "Can agents read .env files?",
+                &embedder,
+                &qv,
+                dotfile_revoked,
+                None,
+            )
+            .len(),
+            1
+        );
+
+        // Explicit UID citation still computes weighted_idf_score so weak collateral FTS noise is pruned.
+        let mut nodes = Vec::new();
+        for i in 0..8usize {
+            let (uid, title, body) = match i {
+                0 => (
+                    "ADR-0006",
+                    "StatelessZeroDb runtime isolation",
+                    "Enforce StatelessZeroDb neural isolation and quarantine policy checks.",
+                ),
+                1 => (
+                    "ADR-COLLATERAL",
+                    "Unrelated Billing Architecture",
+                    "General billing policy checks with one mention of quarantine.",
+                ),
+                _ => (
+                    "ADR-FILLER",
+                    "Workspace Policy Standard",
+                    "Routine workspace policy checks for governance compliance.",
+                ),
+            };
+            let uid_s = if i >= 2 { format!("ADR-FILLER-{i}") } else { uid.to_string() };
+            nodes.push(IndexedNode {
+                rowid_id: (i + 1) as i64,
+                uid: uid_s,
+                namespace: "ns".to_string(),
+                node_type: NodeType::Decision,
+                title: title.to_string(),
+                body: body.to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Sensitivity::Public,
+                model_id: "det".to_string(),
+                wal_seq: (i + 1) as u64,
+                valid_from: "2026-01-01T00:00:00Z".to_string(),
+                review_horizon_days: 180,
+            });
+        }
+        let rcu = crate::rcu::RcuIndex::new("det");
+        for n in &nodes {
+            rcu.upsert_node(None, n.clone(), vec![0.0; 384], "2026-01-01T00:00:00Z")
+                .expect("upsert");
+        }
+        rcu.compact(None).expect("compact");
+        let snap = rcu.load_snapshot();
+        let mk_fts = |n: &IndexedNode, bm25: f64| FtsSearchHit {
+            node: n.clone(),
+            bm25_score: bm25,
+        };
+        let raw_hits = vec![mk_fts(&nodes[0], -5.0), mk_fts(&nodes[1], -1.0)];
+        let pruned = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            "ns",
+            "cloud_llm",
+            "How does ADR-0006 enforce StatelessZeroDb neural isolation quarantine?",
+            false,
+            &[0.0; 384],
+            &HashSet::new(),
+            raw_hits,
+        );
+        assert_eq!(
+            pruned.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-0006"],
+            "explicit UID hit must still anchor tail-pruning against weak collateral body noise"
+        );
     }
 }

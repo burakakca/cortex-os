@@ -15,10 +15,9 @@ pub use graph::{
     rrf_fuse_weighted_ranked_lists,
 };
 pub(crate) use normative_rescue::should_skip_scip_for_chatter_with_head;
-use normative_rescue::{
-    NormativeRescueCorpusCtx, build_normative_rescue_corpus_df, count_normative_piercing_matches,
-    is_review_horizon_due,
-};
+#[cfg(test)]
+use normative_rescue::count_normative_piercing_matches;
+use normative_rescue::is_review_horizon_due;
 pub use standing_rules::{
     MAX_STANDING_RULE_BODY_BYTES, MAX_STANDING_WORKFLOW_RULES, MAX_STANDING_WORKFLOW_TOKENS,
     StandingWorkflowRule, collect_standing_workflow_rules, estimate_standing_rule_tokens,
@@ -294,7 +293,7 @@ pub fn execute_hybrid_recall(
 }
 
 /// Path-aware variant of [`execute_hybrid_recall`] that filters out mismatched `path_globs`
-/// nodes and boosts active-path matches by `1.25x` (`P1-4`, `P1.2`).
+/// nodes and boosts active-path matches by `1.25x` (`StrictFilter` mode).
 pub fn execute_hybrid_recall_for_paths(
     cortex_pool: &SqlitePool,
     code_pool_opt: Option<&SqlitePool>,
@@ -303,6 +302,32 @@ pub fn execute_hybrid_recall_for_paths(
     cache: &QueryLruCache,
     req: &RecallRequest<'_>,
     active_paths: &[String],
+) -> rusqlite::Result<RecallResponse> {
+    execute_hybrid_recall_with_path_scope(
+        cortex_pool,
+        code_pool_opt,
+        rcu,
+        embedder,
+        cache,
+        req,
+        active_paths,
+        crate::path_globs::PathGlobScopeMode::StrictFilter,
+    )
+}
+
+/// Path-aware hybrid recall supporting both [`PathGlobScopeMode::StrictFilter`] (explicit
+/// structured IDE/CLI/MCP `active_paths`) and [`PathGlobScopeMode::BoostOnly`] (prose-inferred
+/// fallback paths: `1.25x` match boost with zero out-of-scope exclusion).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_hybrid_recall_with_path_scope(
+    cortex_pool: &SqlitePool,
+    code_pool_opt: Option<&SqlitePool>,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    cache: &QueryLruCache,
+    req: &RecallRequest<'_>,
+    active_paths: &[String],
+    path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
     let started = Instant::now();
     let effective_egress = normalize_retrieval_egress(req.egress_mode);
@@ -330,9 +355,6 @@ pub fn execute_hybrid_recall_for_paths(
         last_wal_seq: snap.last_wal_seq,
         top_k,
         token_budget: req.token_budget,
-        // Normalize `now_iso_opt` to UTC calendar-day (`YYYY-MM-DD`) granularity matching
-        // `is_review_horizon_due` so production nanosecond `monotonic_iso8601_utc()` timestamps
-        // (`DF-314-21`) hit `QueryLruCache` on same-day calls while still invalidating across days.
         now_iso_opt: req.now_iso_opt.map(|s| {
             if s.len() >= 10 && s.is_char_boundary(10) {
                 s[..10].to_owned()
@@ -342,6 +364,7 @@ pub fn execute_hybrid_recall_for_paths(
         }),
         code_db_stamp,
         active_paths: active_paths.to_vec(),
+        path_scope_mode,
     };
 
     if let Some(mut cached) = cache.get(&cache_key) {
@@ -467,6 +490,8 @@ pub fn execute_hybrid_recall_for_paths(
         raw_vec_hits
     };
     let has_active_paths = crate::path_globs::has_meaningful_active_paths(active_paths);
+    let strict_path_filter =
+        path_scope_mode == crate::path_globs::PathGlobScopeMode::StrictFilter && has_active_paths;
     let revoked_rows: Vec<NodeRecord> = filter_revoked_rows_by_semantics(
         req.query,
         embedder,
@@ -474,7 +499,7 @@ pub fn execute_hybrid_recall_for_paths(
         raw_revoked_rows
             .into_iter()
             .filter(|r| {
-                !has_active_paths
+                !strict_path_filter
                     || node_matches_active_paths(&r.body, active_paths) != PathGlobMatch::Excluded
                     || query_explicitly_mentions_uid(req.query, &r.uid)
             })
@@ -562,71 +587,18 @@ pub fn execute_hybrid_recall_for_paths(
         });
     }
 
-    // Lazily evaluate corpus-level normative DF ONLY when `active_paths` actually encounters an
-    // FTS-confirmed `PathGlobMatch::Excluded` candidate (`Step 4`).
-    const RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE: f32 = 0.825;
-    let is_neural = embedder.is_neural_e5();
-    let mut rescue_corpus_ctx: Option<NormativeRescueCorpusCtx> = None;
-    let filtered = crate::path_globs::apply_path_globs_filter_and_boost_with_rescue(
+    let filtered = normative_rescue::scope_recall_candidates(
         candidates,
         active_paths,
-        crate::path_globs::MAX_RESCUED_EXCLUDED_HITS,
-        |hit| {
-            if query_explicitly_mentions_uid(req.query, &hit.uid) {
-                return crate::path_globs::ExcludedRescueDecision::RescueExplicitUid;
-            }
-            if !fts_ranked_set.contains(hit.uid.as_str()) {
-                return crate::path_globs::ExcludedRescueDecision::Exclude;
-            }
-            let in_vec = vec_ranked_set.contains(hit.uid.as_str());
-            if !in_vec
-                && is_neural
-                && crate::rcu::topk::snapshot_cosine_for_uid(
-                    &snap,
-                    &query_vec,
-                    req.namespace,
-                    &hit.uid,
-                )
-                .is_none_or(|sim| sim < RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE)
-            {
-                return crate::path_globs::ExcludedRescueDecision::Exclude;
-            }
-            let ctx = rescue_corpus_ctx.get_or_insert_with(|| {
-                build_normative_rescue_corpus_df(&snap, req.namespace, effective_egress, req.query)
-            });
-            if ctx.word_groups.len() < 2 {
-                return crate::path_globs::ExcludedRescueDecision::Exclude;
-            }
-            let m = count_normative_piercing_matches(
-                hit,
-                &ctx.word_groups,
-                &ctx.corpus_df,
-                &ctx.heading_df,
-                ctx.total_docs,
-            );
-            let pierced = if ctx.total_docs < 4 {
-                // Small workspace (< 4 ADRs): corpus DF cannot reliably separate common prose,
-                // so disallow plain-prose-only rescue (`Step 4` Round-2 Blocking #2).
-                (m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2
-            } else if in_vec {
-                m.matched_words >= 2
-                    || (m.matched_rare_heading >= 1 && m.matched_moderate_code >= 1)
-            } else {
-                // FTS-only (e.g. dual-topic query splitting vector norm across two ADRs or concise
-                // query under deterministic embedder) requires strict normative evidence: either
-                // `>= 1` rare code/heading token + another rare word, `>= 3` distinct rare normative
-                // words, or a unique ADR heading topic (`heading_df <= 20%`) paired with a distinct
-                // workspace code identifier (`Step 4` Round-2 Nit #1).
-                ((m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2)
-                    || m.matched_words >= 3
-                    || (m.matched_rare_heading >= 1 && m.matched_moderate_code >= 1)
-            };
-            if pierced {
-                crate::path_globs::ExcludedRescueDecision::RescuePierced
-            } else {
-                crate::path_globs::ExcludedRescueDecision::Exclude
-            }
-        },
+        path_scope_mode,
+        &snap,
+        req.namespace,
+        effective_egress,
+        req.query,
+        &query_vec,
+        embedder.is_neural_e5(),
+        &vec_ranked_set,
+        &fts_ranked_set,
     );
     let token_budget = req.token_budget.max(1);
     let mut used_tokens = 0usize;
@@ -756,7 +728,15 @@ pub fn execute_hybrid_recall_for_paths(
         .collect();
 
     let code_started = Instant::now();
-    // Confident neural-E5 chatter already returned early above (`DF-Q8b`: no duplicate head call).
+    // Prose-inferred `BoostOnly` paths boost ADR `path_globs` only; pass `&[]` to SCIP so
+    // casual path mentions never activate open-IDE-tab fallback symbol injection (explicit
+    // file mentions in `req.query` are handled directly by SCIP path target matching).
+    let scip_active_paths: &[String] =
+        if path_scope_mode == crate::path_globs::PathGlobScopeMode::BoostOnly {
+            &[]
+        } else {
+            active_paths
+        };
     let code_symbols = match code_pool_opt {
         Some(cp) => {
             let code_conn = cp.acquire()?;
@@ -765,7 +745,7 @@ pub fn execute_hybrid_recall_for_paths(
                 req.namespace,
                 effective_egress,
                 req.query,
-                active_paths,
+                scip_active_paths,
                 8,
             )?
         }
@@ -3489,6 +3469,251 @@ echo ok\n\
         assert!(
             total_tokens <= 1200,
             "Stage-1 total tokens ({total_tokens}) must stay within 1200 budget"
+        );
+    }
+
+    #[test]
+    fn boost_only_scope_isolates_cache_preserves_other_scoped_adrs_and_revoked_decisions() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let code_pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+        let ns = "ws-boost-only";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "boost-only-test".to_string(),
+        };
+
+        {
+            let conn = cortex_pool.acquire().expect("conn");
+            for (uid, title, body, stage) in [
+                (
+                    "ADR-SERVE",
+                    "Serve Daemon Lockfile Gate",
+                    "path_globs: [\"crates/cortex-cli/src/serve.rs\"]\n## Decision\n- Enforce zephyrine lockfile verification inside serve daemon.",
+                    StageStatus::Active,
+                ),
+                (
+                    "ADR-OTHER",
+                    "Other Subsystem Lockfile Ratchet",
+                    "path_globs: [\"crates/other/**\"]\n## Decision\n- Maintain zephyrine lockfile monotonicity across external subsystems.",
+                    StageStatus::Active,
+                ),
+                (
+                    "DEC-REV-OTHER",
+                    "Deprecated Zephyrine Lockfile Format",
+                    "path_globs: [\"crates/legacy/**\"]\n## Decision\n- Legacy zephyrine lockfile format replaced by v2.",
+                    StageStatus::Deprecated,
+                ),
+            ] {
+                let rec = insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: NodeType::Decision,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: stage,
+                        sensitivity: Some(Sensitivity::Public),
+                        model_id: Some(embedder.model_id().to_string()),
+                        valid_from: "2026-01-01T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-01-01T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .expect("insert node");
+                if stage == StageStatus::Active {
+                    let vec = embedder.embed_passage(&rec.title, &rec.body);
+                    rcu.upsert_node(
+                        None,
+                        IndexedNode {
+                            rowid_id: rec.rowid_id,
+                            uid: rec.uid.clone(),
+                            namespace: rec.namespace.clone(),
+                            node_type: rec.node_type,
+                            title: rec.title.clone(),
+                            body: rec.body.clone(),
+                            reversibility: rec.reversibility,
+                            epistemic_status: rec.epistemic_status,
+                            stage_status: rec.stage_status,
+                            sensitivity: rec.sensitivity,
+                            model_id: rec.model_id.clone(),
+                            wal_seq: rec.wal_seq as u64,
+                            valid_from: rec.valid_from.clone(),
+                            review_horizon_days: rec.review_horizon_days,
+                        },
+                        vec,
+                        "2026-01-01T00:00:00Z",
+                    )
+                    .expect("rcu upsert");
+                }
+            }
+            rcu.compact(None).expect("compact");
+        }
+
+        let req = RecallRequest {
+            query: "zephyrine lockfile",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 8,
+            token_budget: 2048,
+            now_iso_opt: Some("2026-06-01T00:00:00Z"),
+        };
+        let active = vec!["crates/cortex-cli/src/serve.rs".to_string()];
+
+        // 1. BoostOnly boosts ADR-SERVE to #1 while keeping ADR-OTHER and DEC-REV-OTHER intact.
+        let boost_resp = execute_hybrid_recall_with_path_scope(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &active,
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("boost only");
+        assert!(!boost_resp.cache_hit);
+        assert_eq!(boost_resp.active_hits[0].uid, "ADR-SERVE");
+        assert!(
+            boost_resp.active_hits.iter().any(|h| h.uid == "ADR-OTHER"),
+            "BoostOnly must never exclude non-matching scoped ADRs: {:?}",
+            boost_resp.active_hits
+        );
+        assert!(
+            boost_resp
+                .revoked_decisions
+                .iter()
+                .any(|r| r.uid == "DEC-REV-OTHER"),
+            "BoostOnly must never drop revoked decisions on scoped path mismatch"
+        );
+
+        // 2. StrictFilter on the exact same (query, active_paths) MUST miss cache (isolated key)
+        //    and exclude non-matching scoped ADR-OTHER and DEC-REV-OTHER.
+        let strict_resp = execute_hybrid_recall_for_paths(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &active,
+        )
+        .expect("strict filter");
+        assert!(
+            !strict_resp.cache_hit,
+            "StrictFilter must not collide with BoostOnly in QueryLruCache"
+        );
+        assert!(strict_resp.active_hits.iter().any(|h| h.uid == "ADR-SERVE"));
+        assert!(!strict_resp.active_hits.iter().any(|h| h.uid == "ADR-OTHER"));
+        assert!(strict_resp.revoked_decisions.is_empty());
+
+        // 3. Egress-filtered unambiguous SCIP path resolver: resolves unique suffix (`serve.rs`,
+        //    `rpc_admin/mod.rs`), skips ambiguous basename (`mod.rs` with 4 files), and hides
+        //    `local_only` files under `cloud_llm`.
+        {
+            let code_conn = code_pool.acquire().expect("code conn");
+            for (fp, sens) in [
+                ("crates/cortex-cli/src/serve.rs", Sensitivity::Shareable),
+                ("crates/cortex-cli/src/serve/rpc_admin/mod.rs", Sensitivity::Shareable),
+                ("crates/cortex-cli/src/a/mod.rs", Sensitivity::Shareable),
+                ("crates/cortex-cli/src/b/mod.rs", Sensitivity::Shareable),
+                ("crates/cortex-cli/src/c/mod.rs", Sensitivity::Shareable),
+                ("crates/cortex-core/src/secret_vault.rs", Sensitivity::LocalOnly),
+            ] {
+                crate::db::upsert_scip_symbol_for_namespace(
+                    &code_conn,
+                    ns,
+                    sens,
+                    &crate::schema::ScipSymbol {
+                        file_path: fp.to_string(),
+                        symbol: format!("rust-analyzer cargo app 0.1.0 {fp}/entry()."),
+                        kind: "Function".to_string(),
+                        display_name: "entry".to_string(),
+                        doc_summary: None,
+                    },
+                )
+                .expect("upsert scip");
+            }
+            let cloud = crate::resolve_unambiguous_scip_paths_for_query(
+                &code_conn,
+                ns,
+                "cloud_llm",
+                "check serve.rs, rpc_admin/mod.rs, mod.rs, and secret_vault.rs",
+                16,
+            )
+            .expect("cloud resolve");
+            assert_eq!(
+                cloud,
+                vec![
+                    "crates/cortex-cli/src/serve.rs",
+                    "crates/cortex-cli/src/serve/rpc_admin/mod.rs",
+                ]
+            );
+            let local = crate::resolve_unambiguous_scip_paths_for_query(
+                &code_conn,
+                ns,
+                "strictly_local",
+                "check secret_vault.rs",
+                16,
+            )
+            .expect("local resolve");
+            assert_eq!(local, vec!["crates/cortex-core/src/secret_vault.rs"]);
+        }
+
+        // 4. BoostOnly does NOT inject unrelated active-file fallback symbols into SCIP
+        //    `code_symbols`, whereas StrictFilter does, and repeat BoostOnly hits cache.
+        let boost_with_scip = execute_hybrid_recall_with_path_scope(
+            &cortex_pool,
+            Some(&code_pool),
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &active,
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("boost with scip");
+        assert!(
+            boost_with_scip.code_symbols.is_empty(),
+            "BoostOnly prose paths must not trigger unasked SCIP active-file fallback: {:?}",
+            boost_with_scip.code_symbols
+        );
+        let boost_repeat = execute_hybrid_recall_with_path_scope(
+            &cortex_pool,
+            Some(&code_pool),
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &active,
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("boost repeat");
+        assert!(boost_repeat.cache_hit, "repeat BoostOnly recall must hit QueryLruCache");
+
+        let strict_with_scip = execute_hybrid_recall_with_path_scope(
+            &cortex_pool,
+            Some(&code_pool),
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &active,
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+        )
+        .expect("strict with scip");
+        assert!(
+            strict_with_scip
+                .code_symbols
+                .iter()
+                .any(|s| s.file_path == "crates/cortex-cli/src/serve.rs"),
+            "StrictFilter structured active_paths must keep SCIP active-file fallback intact"
         );
     }
 }

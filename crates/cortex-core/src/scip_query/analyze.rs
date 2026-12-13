@@ -33,6 +33,7 @@ pub(crate) fn analyze_code_search_query(
     let mut camel_code_idents = Vec::new();
     let mut path_cores = Vec::new();
     let mut slash_path_token_groups = Vec::new();
+    let mut has_multidot_path = false;
     let mut non_slash_path_tokens = HashSet::new();
     let mut hyphen_compounds = Vec::new();
     let mut ranked: Vec<(u8, usize, usize, String)> = Vec::new();
@@ -48,6 +49,16 @@ pub(crate) fn analyze_code_search_query(
         let is_slash_path = is_code_core && !is_double_colon && core.contains('/');
         let is_path_like =
             is_slash_path || (is_code_core && !is_double_colon && is_dotted_code_core(core));
+        // Multi-dot non-slash tokens with an alphabetic final segment (`policy.lock.json`,
+        // `POLICY.LOCK.JSON`, `self.pool.exec` — excluding pure numeric versions like `v3.19.10`):
+        // keep only the leading stem in `non_slash_path_tokens` so shared filename tails never
+        // leak into prose coherence or secondary-prose expansion while remaining searchable in FTS.
+        let is_multi_dot_path = is_path_like
+            && !is_slash_path
+            && core_lower.trim_start_matches('.').matches('.').count() >= 2
+            && core_lower
+                .rsplit_once('.')
+                .is_some_and(|(_, tail)| tail.bytes().any(|b| b.is_ascii_alphabetic()));
         let is_hyphen_only = is_code_core
             && !is_double_colon
             && !is_path_like
@@ -61,6 +72,7 @@ pub(crate) fn analyze_code_search_query(
                 push_unique_str(&mut explicit_code_idents, core_lower.clone());
             } else if is_path_like {
                 push_unique_str(&mut path_cores, core_lower.clone());
+                has_multidot_path |= is_multi_dot_path;
             } else if is_hyphen_only {
                 let parts: Vec<String> = core_lower
                     .split('-')
@@ -74,9 +86,10 @@ pub(crate) fn analyze_code_search_query(
         }
 
         let mut slash_word_tokens = Vec::new();
-        for raw in raw_word
+        for (cur_seg_pos, raw) in raw_word
             .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
             .filter(|seg| !seg.is_empty())
+            .enumerate()
         {
             let idx = tok_idx;
             tok_idx += 1;
@@ -86,7 +99,7 @@ pub(crate) fn analyze_code_search_query(
             let lower = raw.to_lowercase();
             if is_slash_path {
                 slash_word_tokens.push(lower.clone());
-            } else {
+            } else if !is_multi_dot_path || cur_seg_pos == 0 {
                 non_slash_path_tokens.insert(lower.clone());
             }
             let has_underscore = raw.contains('_');
@@ -185,6 +198,7 @@ pub(crate) fn analyze_code_search_query(
         camel_code_idents,
         path_cores,
         slash_path_token_groups,
+        has_multidot_path,
         non_slash_path_tokens,
         hyphen_compounds,
     }
