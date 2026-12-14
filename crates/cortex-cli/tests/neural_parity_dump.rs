@@ -1,25 +1,36 @@
-//! Opt-in triple-target neural embedding parity dump harness (`DF-314-18`, `ADR-0006`).
+//! Opt-in triple-target neural embedding and `DecisionHead` parity dump harness
+//! (`ADR-0006` §1.4, `ADR-0029` §3).
 //!
-//! Runs the real compiled `multilingual-e5-small` neural backend (`CandleXlmrEmbedder` on macOS,
+//! Runs the compiled `multilingual-e5-small` neural backend (`CandleXlmrEmbedder` on macOS,
 //! `OrtXlmrEmbedder` on Linux GNU, `TractXlmrEmbedder` on Linux musl) strictly in
-//! `EmbedderSelectionMode::Neural` over a deterministic 73-probe bilingual EN+TR corpus slice
-//! (`24` EN queries, `24` TR queries, `12` EN passages, `12` TR passages, and `1` >300-token
-//! mixed EN+TR query truncation probe exercising `E5_QUERY_MAX_SEQ_LEN = 256`).
+//! `EmbedderSelectionMode::Neural` over:
+//! 1. The 73-item bilingual EN+TR recall cosine slice (including the `> 300`-token truncation
+//!    check exercising `E5_QUERY_MAX_SEQ_LEN = 256`), and
+//! 2. A deterministic 112-item multilingual U-Gate classification slice spanning all 4 intent
+//!    categories across 6 seen (`en`, `tr`, `de`, `fr`, `ja`, `zh`) and 4 unseen (`es`, `ko`,
+//!    `ru`, `ar`) languages scored with `DecisionHead::v2_calibrated_mlp()`.
 
 #![forbid(unsafe_code)]
 
+use cortex_cli::eval_ugate_v2::{
+    DEFAULT_UGATE_V2_BENCHMARK_FILENAME, UGateV2BenchmarkFile, load_ugate_v2_benchmark,
+};
 use cortex_cli::neural_embed::{
     E5_QUERY_MAX_SEQ_LEN, EmbedderResolveOptions, EmbedderSelectionMode, is_neural_e5_model_id,
     resolve_workspace_embedder_detailed,
 };
 use cortex_cli::toolchain::sha256_hex;
-use cortex_core::{E5_HIDDEN_SIZE, format_e5_passage, format_e5_query};
+use cortex_core::ugate::decision_head::DECISION_HEAD_MLP_F16_BLAKE3;
+use cortex_core::{
+    DECISION_HEAD_NUM_CLASSES, DecisionHead, E5_HIDDEN_SIZE, IntentClass, PrefilterOutcome,
+    format_e5_passage, format_e5_query, prefilter_sentence,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const PARITY_SCHEMA_VERSION: u32 = 1;
+const PARITY_SCHEMA_VERSION: u32 = 2;
 const EN_QUERY_COUNT: usize = 24;
 const TR_QUERY_COUNT: usize = 24;
 const EN_PASSAGE_COUNT: usize = 12;
@@ -28,6 +39,15 @@ const TRUNC_PROBE_ID: &str = "probe-trunc-256";
 const TRUNC_MIN_WORDS: usize = 350;
 const TOTAL_PROBE_COUNT: usize =
     EN_QUERY_COUNT + TR_QUERY_COUNT + EN_PASSAGE_COUNT + TR_PASSAGE_COUNT + 1;
+const UGATE_PARITY_MIN_COUNT: usize = 96;
+const UGATE_SEEN_LANGS: [&str; 6] = ["en", "tr", "de", "fr", "ja", "zh"];
+const UGATE_UNSEEN_LANGS: [&str; 4] = ["es", "ko", "ru", "ar"];
+const UGATE_CATEGORIES: [&str; 4] = [
+    "standing_rule",
+    "unpunctuated_question",
+    "ephemeral_debug",
+    "chatter_ack",
+];
 
 #[derive(Debug, Deserialize)]
 struct CorpusFile {
@@ -66,6 +86,16 @@ struct ParityProbeSpec {
     input: ProbeInput,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParityUgateSpec {
+    id: String,
+    lang: String,
+    split: &'static str,
+    category: String,
+    text_sha256: String,
+    cleaned_text: String,
+}
+
 #[derive(Debug, Serialize)]
 struct ParityDumpFile {
     schema_version: u32,
@@ -76,6 +106,10 @@ struct ParityDumpFile {
     target_env: &'static str,
     probe_count: usize,
     probes: Vec<ParityProbeVector>,
+    ugate_head_version: String,
+    ugate_head_blake3: &'static str,
+    ugate_count: usize,
+    ugate_probes: Vec<ParityUgateScore>,
 }
 
 #[derive(Debug, Serialize)]
@@ -85,6 +119,103 @@ struct ParityProbeVector {
     lang: &'static str,
     text_sha256: String,
     vector: Vec<f32>,
+}
+
+#[derive(Debug, Serialize)]
+struct ParityUgateScore {
+    id: String,
+    lang: String,
+    split: &'static str,
+    category: String,
+    text_sha256: String,
+    best_class: &'static str,
+    admitted_standing_rule: bool,
+    rule_prob: f32,
+    margin: f32,
+    probs: [f32; DECISION_HEAD_NUM_CLASSES],
+}
+
+const fn intent_class_name(cls: IntentClass) -> &'static str {
+    match cls {
+        IntentClass::StandingRule => "StandingRule",
+        IntentClass::QuestionExplain => "QuestionExplain",
+        IntentClass::EphemeralTaskDebug => "EphemeralTaskDebug",
+        IntentClass::ChatterAck => "ChatterAck",
+    }
+}
+
+fn default_ugate_benchmark_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root from CARGO_MANIFEST_DIR")
+        .join("eval")
+        .join(DEFAULT_UGATE_V2_BENCHMARK_FILENAME)
+}
+
+fn select_ugate_parity_specs(bench: &UGateV2BenchmarkFile) -> Vec<ParityUgateSpec> {
+    let mut out = Vec::new();
+    // 48 seen-language samples: 2 per (6 seen langs x 4 intent categories) from blind_holdout.
+    for lang in UGATE_SEEN_LANGS {
+        for cat in UGATE_CATEGORIES {
+            let mut picked = 0usize;
+            for c in &bench.blind_holdout.passive_cases {
+                if c.lang == lang && c.category == cat && c.role.eq_ignore_ascii_case("user")
+                    && let PrefilterOutcome::Pass { cleaned } = prefilter_sentence(&c.text)
+                {
+                    let canonical = format_e5_query(&cleaned);
+                    out.push(ParityUgateSpec {
+                        id: format!("ugate-seen-{}", c.id),
+                        lang: c.lang.clone(),
+                        split: "blind_holdout",
+                        category: c.category.clone(),
+                        text_sha256: sha256_hex(canonical.as_bytes()),
+                        cleaned_text: cleaned,
+                    });
+                    picked += 1;
+                    if picked == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                picked, 2,
+                "expected 2 prefilter-passing blind_holdout samples for ({lang}, {cat})"
+            );
+        }
+    }
+    // 64 unseen-language samples: all 16 per (es, ko, ru, ar) from unseen_language_holdout.
+    let unseen = bench
+        .unseen_language_holdout
+        .as_ref()
+        .expect("unseen_language_holdout must be present for parity dump");
+    for lang in UGATE_UNSEEN_LANGS {
+        for cat in UGATE_CATEGORIES {
+            let mut picked = 0usize;
+            for c in &unseen.passive_cases {
+                if c.lang == lang && c.category == cat && c.role.eq_ignore_ascii_case("user")
+                    && let PrefilterOutcome::Pass { cleaned } = prefilter_sentence(&c.text)
+                {
+                    let canonical = format_e5_query(&cleaned);
+                    out.push(ParityUgateSpec {
+                        id: format!("ugate-unseen-{}", c.id),
+                        lang: c.lang.clone(),
+                        split: "unseen_language_holdout",
+                        category: c.category.clone(),
+                        text_sha256: sha256_hex(canonical.as_bytes()),
+                        cleaned_text: cleaned,
+                    });
+                    picked += 1;
+                }
+            }
+            assert_eq!(
+                picked, 4,
+                "expected 4 prefilter-passing unseen_language_holdout samples for ({lang}, {cat})"
+            );
+        }
+    }
+    assert!(out.len() >= UGATE_PARITY_MIN_COUNT);
+    out
 }
 
 const fn current_target_env() -> &'static str {
@@ -446,6 +577,41 @@ fn neural_parity_probe_selection_is_deterministic_and_bilingual() {
 }
 
 #[test]
+fn neural_parity_ugate_slice_is_deterministic_and_covers_all_classes_and_unseen_languages() {
+    let (bench, _) = load_ugate_v2_benchmark(&default_ugate_benchmark_path())
+        .expect("load U-Gate v2 benchmark");
+    let first = select_ugate_parity_specs(&bench);
+    let second = select_ugate_parity_specs(&bench);
+    assert_eq!(first, second, "U-Gate parity slice selection must be deterministic");
+    assert_eq!(first.len(), 112);
+    assert!(first.len() >= UGATE_PARITY_MIN_COUNT);
+
+    let mut ids = BTreeSet::new();
+    let mut hashes = BTreeSet::new();
+    let mut by_lang: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut by_cat: BTreeMap<&str, usize> = BTreeMap::new();
+    for item in &first {
+        assert!(ids.insert(item.id.as_str()), "duplicate ugate parity id {}", item.id);
+        assert!(
+            hashes.insert(item.text_sha256.as_str()),
+            "duplicate ugate parity text hash for {}",
+            item.id
+        );
+        *by_lang.entry(item.lang.as_str()).or_insert(0) += 1;
+        *by_cat.entry(item.category.as_str()).or_insert(0) += 1;
+    }
+    for lang in UGATE_SEEN_LANGS {
+        assert_eq!(by_lang.get(lang), Some(&8));
+    }
+    for lang in UGATE_UNSEEN_LANGS {
+        assert_eq!(by_lang.get(lang), Some(&16));
+    }
+    for cat in UGATE_CATEGORIES {
+        assert_eq!(by_cat.get(cat), Some(&28));
+    }
+}
+
+#[test]
 #[ignore = "opt-in triple-target neural embedding parity dump (DF-314-18)"]
 fn dump_neural_parity_embeddings() {
     let cortex_home = required_env_path("CORTEX_HOME");
@@ -518,6 +684,33 @@ fn dump_neural_parity_embeddings() {
         });
     }
 
+    let (ugate_bench, _) = load_ugate_v2_benchmark(&default_ugate_benchmark_path())
+        .expect("load U-Gate v2 benchmark for parity dump");
+    let ugate_specs = select_ugate_parity_specs(&ugate_bench);
+    let head = DecisionHead::v2_calibrated_mlp();
+    let mut ugate_probes = Vec::with_capacity(ugate_specs.len());
+    for spec in ugate_specs {
+        let vec = resolved
+            .embedder
+            .try_embed_query(&spec.cleaned_text)
+            .unwrap_or_else(|err| {
+                panic!("try_embed_query failed on U-Gate parity item `{}`: {err}", spec.id)
+            });
+        let sc = head.score(&vec);
+        ugate_probes.push(ParityUgateScore {
+            id: spec.id,
+            lang: spec.lang,
+            split: spec.split,
+            category: spec.category,
+            text_sha256: spec.text_sha256,
+            best_class: intent_class_name(sc.best_class),
+            admitted_standing_rule: head.admits_standing_rule(&sc),
+            rule_prob: sc.rule_prob,
+            margin: sc.margin,
+            probs: sc.probs,
+        });
+    }
+
     let dump = ParityDumpFile {
         schema_version: PARITY_SCHEMA_VERSION,
         model_id: resolved.model_id,
@@ -527,8 +720,13 @@ fn dump_neural_parity_embeddings() {
         target_env: current_target_env(),
         probe_count: rendered_probes.len(),
         probes: rendered_probes,
+        ugate_head_version: head.version().to_string(),
+        ugate_head_blake3: DECISION_HEAD_MLP_F16_BLAKE3,
+        ugate_count: ugate_probes.len(),
+        ugate_probes,
     };
     assert_eq!(dump.probe_count, TOTAL_PROBE_COUNT);
+    assert!(dump.ugate_count >= UGATE_PARITY_MIN_COUNT);
 
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()

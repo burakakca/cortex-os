@@ -36,7 +36,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **`policy.lock.json` v1.3 (`15` Controls), `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
 | **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Acceptance Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-0027`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-0030`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 ---
 
@@ -73,3 +73,5 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` are strictly append-only and byte-im
 | [ADR-0025](./adr/ADR-0025-rule-pack-manifest-v1-1-and-pack-lifecycle.md) | `v3.18.0` *(target)* | `RulePackManifest` v1.1 (`cortex-rule-pack-v1.1` SSHSIG, v1.0 N-1 byte-identical), atomic multi-pack receipts & `_cortex/adr.lock` sync, curated offline `--builtin` bundles, `list\|uninstall\|sign` (`StatelessZeroDb`) & `.cortex-pack` hardening |
 | [ADR-0026](./adr/ADR-0026-curated-per-runner-srt-egress-allowlist.md) | `v3.18.0` *(target)* | Closed 5-runner curated SRT `network.allowedDomains` allowlists, real-`srt` `deniedDomains: []`, `_cortex/**` sandbox parity, zero-egress `--test-cmd` & pre-`--worktree` `strictly_local` union |
 | [ADR-0027](./adr/ADR-0027-subagent-readonly-grants-and-orphan-parent-reauth.md) | `v3.20.0` *(target)* | Opt-in read-only Tier-2A subagent grants (`allow_subagents`, `<= 2h`, `b"allow_subagents:1\0"` N-1 MAC), `ProcInfo::start_time_token` (0 new `unsafe`), `/dev/tty` `cortex grant reauth-session` anti-rollback orphan parent attestations, 4-state `GrantCallerIdentity` & 3-state `<active_grants>` filtering |
+| [ADR-0029](./adr/ADR-0029-decision-head-active-recall-boundary-and-parity.md) | `v3.20.0` *(target)* | `DecisionHead` active-recall fail-safe boundary (SCIP skip only, never silencing active/revoked decisions), embedded BLAKE3 weight pin & provenance sidecar, repo-local `policy.lock.json` Tier-1 protection & two-tier `libm`-free / triple-target numeric parity *(narrows `ADR-0008` §2 & extends `ADR-0006` §1.4)* |
+| [ADR-0030](./adr/ADR-0030-ugate-similarity-calibration-dual-text-and-unit-boundary.md) | `v3.20.0` *(target)* | Normative `s_hat` anisotropy calibration (`0.72` floor) & uniform `256`-token query cap, `cleaned` vs. `raw_display` dual-text passive contract (zero-arg callables, exact `O(N)` span memoization, UAX #29 graphemes on `cleaned`, expanded Unicode terminators) & bounded physical unit-alias boundary *(narrows `ADR-0008` §1/§4 & `ADR-0015` §1)* |

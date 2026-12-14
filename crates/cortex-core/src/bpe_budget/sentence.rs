@@ -198,42 +198,14 @@ pub(super) fn clean_clause_markdown(raw: &str) -> String {
     no_bold.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Latin/technical abbreviations whose trailing period must NOT be treated as a sentence
-/// boundary (punctuation disambiguation per `ADR-0008` §1 item 3, "preserving decimals and
-/// abbreviations"). Deliberately MINIMAL: only technical-prose abbreviations (`vs.`, `etc.`,
-/// `cf.`, `approx.`); personal titles and high-false-positive tokens (`ms`, `st`, `al`, `sr`,
-/// `jr`) are excluded, while the structural dotted pattern (`e.g`, `U.S`) below is
-/// language-agnostic. Accepted trade-off: a terminal `etc.`/`vs.` merges with the following
-/// clause (pinned by `abbreviation_guard_*` tests).
-const SENTENCE_ABBREVIATIONS: &[&str] = &["vs", "etc", "cf", "approx"];
-
-/// `true` when the `.` at `chars[i]` terminates an abbreviation (`vs.`, `etc.`, `e.g.`, `U.S.`)
-/// rather than ending a sentence, preventing truncated fragments like `- Split Static vs.`.
+/// `true` when the `.` at `chars[i]` terminates a technical abbreviation (`vs.`, `etc.`, `e.g.`,
+/// `U.S.`) rather than ending a sentence, preventing truncated fragments like `- Split Static vs.`.
 fn dot_is_abbreviation(text: &str, chars: &[(usize, char)], i: usize) -> bool {
     let mut j = i;
     while j > 0 && (chars[j - 1].1.is_ascii_alphanumeric() || chars[j - 1].1 == '.') {
         j -= 1;
     }
-    let token = &text[chars[j].0..chars[i].0];
-    let lower = token.to_ascii_lowercase();
-    if SENTENCE_ABBREVIATIONS.contains(&lower.as_str()) {
-        return true;
-    }
-    // Dotted single-letter patterns (`e.g`, `i.e`, `u.s`, `a.m`) are abbreviation-shaped.
-    // This also matches any other `x.y` shape (e.g. `a.b`), which is harmless: such tokens only
-    // reach here when a `.` is already a sentence-boundary candidate (followed by whitespace).
-    let mut letters = 0usize;
-    let mut dots = 0usize;
-    for ch in lower.chars() {
-        if ch == '.' {
-            dots += 1;
-        } else if ch.is_ascii_alphabetic() {
-            letters += 1;
-        } else {
-            return false;
-        }
-    }
-    dots == 1 && letters == 2
+    crate::util::is_technical_sentence_abbreviation(&text[chars[j].0..chars[i].0])
 }
 
 pub(super) fn split_complete_sentences(text: &str) -> Vec<String> {

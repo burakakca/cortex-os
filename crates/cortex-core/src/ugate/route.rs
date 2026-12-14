@@ -51,7 +51,7 @@ fn deserialize_static_reason<'de, D: serde::Deserializer<'de>>(d: D) -> Result<S
 pub enum UGateV2Decision {
     /// Dropped by prefilter, `!is_neural_e5()`, or `DecisionHead` (`0` writes).
     DropNoise { #[serde(deserialize_with = "deserialize_static_reason")] reason: StaticReason, rule_score: f32 },
-    /// Exact BLAKE3 hash match or near-verbatim (`s_hat >= 0.96` & compatible units; `0` writes).
+    /// Exact BLAKE3 hash match or canonical unit-normalized verbatim equivalence (`s_hat >= 0.65` & compatible units; `0` writes; `ADR-0015` §1, `ADR-0030` §1).
     DropDuplicate { matched_uid: String, s_hat: f32 },
     /// Novel candidate (`max(s_hat) < 0.65`): staged in Tier-2 `shadow_rule_candidates`.
     ShadowStage { rule_score: f32 },

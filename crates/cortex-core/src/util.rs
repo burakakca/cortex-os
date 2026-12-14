@@ -338,6 +338,19 @@ pub fn write_canonical_json_bytes(val: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// Return `true` when `token` (without its trailing `.`) is a technical prose abbreviation
+/// (`vs.`, `etc.`, `cf.`, `approx.`, or a structural dotted pair such as `e.g.`, `i.e.`, `u.s.`)
+/// whose trailing period should not terminate a sentence. Deliberately omits unit symbols (`ms`)
+/// and honorifics (`mr`, `ms`, `dr`, `st`) so sentences ending in `500 ms.` split cleanly.
+pub(crate) fn is_technical_sentence_abbreviation(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(lower.as_str(), "vs" | "etc" | "cf" | "approx") {
+        return true;
+    }
+    let b = lower.as_bytes();
+    b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b'.' && b[2].is_ascii_alphabetic()
+}
+
 /// Return `true` iff `b` is a valid HTTP/1.1 token character (`tchar`, RFC 9110 §5.6.2).
 #[inline]
 pub fn is_http_tchar(b: u8) -> bool {

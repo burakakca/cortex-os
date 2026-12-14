@@ -183,8 +183,10 @@ pub use exocortex::{
     TeachRuleError, TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
     calibrate_constitution_from_answers, execute_approve_teach_rule,
     execute_approve_teach_rule_with_options, execute_human_decide, execute_human_decide_attested,
-    execute_socratic_explain, execute_socratic_explain_grounded, execute_steelman_challenge,
-    execute_steelman_challenge_for_paths, execute_teach_rule, execute_teach_rule_with_context,
+    execute_socratic_explain, execute_socratic_explain_grounded,
+    execute_socratic_explain_grounded_with_head, execute_steelman_challenge,
+    execute_steelman_challenge_for_paths, execute_steelman_challenge_for_paths_with_head,
+    execute_teach_rule, execute_teach_rule_with_context,
     execute_teach_rule_with_options, sync_constitution_axioms_into_store, validate_polarity_hint,
 };
 pub use fs_safe::{
@@ -357,7 +359,8 @@ pub use retrieval::{
     MAX_GRAPH_DEGREE, QUERY_LRU_CAPACITY, QueryLruCache, RRF_K, RecallNodeHit, RecallRequest,
     RecallResponse, RevokedDecisionHit, execute_hybrid_recall, execute_hybrid_recall_for_paths,
     execute_hybrid_recall_with_path_scope, execute_hybrid_recall_with_path_scope_budgeted,
-    fts5_joined_search, rrf_fuse_ranked_lists, sanitize_fts5_query,
+    execute_hybrid_recall_with_path_scope_budgeted_and_head, fts5_joined_search,
+    rrf_fuse_ranked_lists, sanitize_fts5_query,
 };
 pub use rule_packs::{
     BuiltinRulePackSummary, InstalledPackArtifact, MAX_PACK_RECEIPT_BYTES, MAX_RULE_PACK_ADRS,
@@ -657,6 +660,7 @@ impl CortexEngine {
 
     pub fn set_decision_head(&self, head: DecisionHead) {
         self.decision_head.store(Arc::new(head));
+        self.cache.clear_recall_responses();
     }
 
     pub fn cache(&self) -> &QueryLruCache {
@@ -823,14 +827,19 @@ impl CortexEngine {
         req: &RecallRequest<'_>,
         active_paths: &[String],
     ) -> rusqlite::Result<RecallResponse> {
-        execute_hybrid_recall_for_paths(
+        let head = self.decision_head.load_full();
+        execute_hybrid_recall_with_path_scope_budgeted_and_head(
             &self.cortex_pool,
             self.code_pool.as_ref(),
+            None,
+            None,
             &self.rcu,
             self.embedder.as_ref(),
+            Some(head.as_ref()),
             &self.cache,
             req,
             active_paths,
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
         )
     }
 
@@ -914,14 +923,10 @@ impl CortexEngine {
         req: &SteelmanRequest<'_>,
     ) -> rusqlite::Result<SteelmanChallengeResponse> {
         let c = self.constitution.load_full();
-        execute_steelman_challenge(
-            &self.cortex_pool,
-            self.code_pool.as_ref(),
-            &self.rcu,
-            self.embedder.as_ref(),
-            &self.cache,
-            &c,
-            req,
+        let head = self.decision_head.load_full();
+        exocortex_cognitive::execute_steelman_challenge_for_paths_with_head(
+            &self.cortex_pool, self.code_pool.as_ref(), &self.rcu, self.embedder.as_ref(),
+            Some(head.as_ref()), &self.cache, &c, req, &[],
         )
     }
 
@@ -1005,14 +1010,10 @@ impl CortexEngine {
         req: &SocraticExplainRequest<'_>,
     ) -> rusqlite::Result<SocraticExplainResponse> {
         let c = self.constitution.load_full();
-        execute_socratic_explain_grounded(
-            Some(&self.cortex_pool),
-            self.code_pool.as_ref(),
-            Some(&self.rcu),
-            Some(self.embedder.as_ref()),
-            Some(&self.cache),
-            &c,
-            req,
+        let head = self.decision_head.load_full();
+        exocortex_socratic::execute_socratic_explain_grounded_with_head(
+            Some(&self.cortex_pool), self.code_pool.as_ref(), Some(&self.rcu),
+            Some(self.embedder.as_ref()), Some(head.as_ref()), Some(&self.cache), &c, req,
         )
     }
 
@@ -1024,15 +1025,10 @@ impl CortexEngine {
         changed_files: &[String],
     ) -> rusqlite::Result<SteelmanChallengeResponse> {
         let c = self.constitution.load_full();
-        let mut resp = execute_steelman_challenge_for_paths(
-            &self.cortex_pool,
-            None,
-            &self.rcu,
-            self.embedder.as_ref(),
-            &self.cache,
-            &c,
-            req,
-            changed_files,
+        let head = self.decision_head.load_full();
+        let mut resp = exocortex_cognitive::execute_steelman_challenge_for_paths_with_head(
+            &self.cortex_pool, None, &self.rcu, self.embedder.as_ref(),
+            Some(head.as_ref()), &self.cache, &c, req, changed_files,
         )?;
         enrich_steelman_with_packs_scoped(
             &mut resp,

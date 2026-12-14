@@ -455,7 +455,8 @@ pub use crate::exocortex_calibrate::{
 pub use crate::exocortex_cognitive::{
     BlindSpotDimension, SocraticExplainRequest, SocraticExplainResponse, SteelmanChallengeResponse,
     SteelmanRequest, execute_socratic_explain, execute_socratic_explain_grounded,
-    execute_steelman_challenge, execute_steelman_challenge_for_paths,
+    execute_socratic_explain_grounded_with_head, execute_steelman_challenge,
+    execute_steelman_challenge_for_paths, execute_steelman_challenge_for_paths_with_head,
 };
 #[cfg(test)]
 use crate::exocortex_cognitive::{

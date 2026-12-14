@@ -376,7 +376,7 @@ impl CortexEngine {
         split_raw_sentences_for_ingest(raw_block)
             .into_iter()
             .map(|(raw_display, cleaned)| {
-                let outcome = prefilter_prepared_sentence(&raw_display, cleaned);
+                let outcome = prefilter_prepared_sentence(cleaned);
                 self.ingest_prepared_ugate_sentence(
                     namespace,
                     raw_display,
@@ -655,7 +655,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             pairs[0].0,
             "Never use `unwrap()` or set `egress_mode = \"cloud_llm\"`."
         );
-        assert_eq!(pairs[0].1, "Never use or set .");
+        assert_eq!(pairs[0].1, "Never use unwrap() or set .");
         assert!(matches!(
             prefilter_sentence(&pairs[0].0),
             PrefilterOutcome::Pass { .. }

@@ -13,8 +13,8 @@ use crate::ipc::{
 };
 use cortex_core::{
     check_egress_allowed, check_required_axioms, effective_repo_scip_ceiling,
-    enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain_grounded,
-    execute_steelman_challenge_for_paths, load_packs_from_dir_nofollow,
+    enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain_grounded_with_head,
+    execute_steelman_challenge_for_paths_with_head, load_packs_from_dir_nofollow,
     merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
     PersonalProfile, Reversibility, Sensitivity, SocraticExplainRequest,
     SteelmanRequest as CoreSteelmanRequest, TeachRuleContext, TeachRuleError, TeachRuleOptions,
@@ -287,11 +287,13 @@ impl CortexCoreBackend {
             // avoids a redundant full `cortex_code.sqlite` FTS5 + COUNT scan prior to bounded SCIP
             // pack enrichment below (`DF-02a`), while forwarding `&req.changed_files` boosts touched
             // ADRs and retains pierced cross-domain ADRs (`Step 5`).
-            let mut out = execute_steelman_challenge_for_paths(
+            let head = self.engine.decision_head();
+            let mut out = execute_steelman_challenge_for_paths_with_head(
                 self.engine.cortex_pool(),
                 None,
                 self.engine.rcu(),
                 self.engine.embedder().as_ref(),
+                Some(head.as_ref()),
                 self.engine.cache(),
                 &constitution,
                 &core_req,
@@ -491,11 +493,13 @@ impl CortexCoreBackend {
                 namespace: authorized_namespace,
                 egress_mode,
             };
-            let out = execute_socratic_explain_grounded(
+            let head = self.engine.decision_head();
+            let out = execute_socratic_explain_grounded_with_head(
                 Some(self.engine.cortex_pool()),
                 code_pool_opt,
                 Some(self.engine.rcu()),
                 Some(self.engine.embedder().as_ref()),
+                Some(head.as_ref()),
                 Some(self.engine.cache()),
                 &constitution,
                 &core_req,

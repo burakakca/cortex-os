@@ -7,7 +7,7 @@ use crate::db::SqlitePool;
 use crate::exocortex::{Constitution, ConstitutionAxiom, GuardianWatchEntry};
 pub use crate::exocortex_socratic::{
     SocraticExplainRequest, SocraticExplainResponse, execute_socratic_explain,
-    execute_socratic_explain_grounded,
+    execute_socratic_explain_grounded, execute_socratic_explain_grounded_with_head,
 };
 use crate::rcu::RcuIndex;
 use crate::retrieval::{RecallNodeHit, RecallRequest, RevokedDecisionHit};
@@ -489,21 +489,29 @@ pub fn execute_steelman_challenge(
 /// while keeping strongly pierced out-of-scope ADRs anchored alongside them (`P12`).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_steelman_challenge_for_paths(
-    cortex_pool: &SqlitePool,
-    code_pool_opt: Option<&SqlitePool>,
-    rcu: &RcuIndex,
-    embedder: &dyn Embedder,
-    cache: &crate::retrieval::QueryLruCache,
-    constitution: &Constitution,
-    req: &SteelmanRequest<'_>,
-    changed_files: &[String],
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>, rcu: &RcuIndex,
+    embedder: &dyn Embedder, cache: &crate::retrieval::QueryLruCache, constitution: &Constitution,
+    req: &SteelmanRequest<'_>, changed_files: &[String],
+) -> rusqlite::Result<SteelmanChallengeResponse> {
+    execute_steelman_challenge_for_paths_with_head(
+        cortex_pool, code_pool_opt, rcu, embedder, None, cache, constitution, req, changed_files,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_steelman_challenge_for_paths_with_head(
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>, rcu: &RcuIndex,
+    embedder: &dyn Embedder, decision_head: Option<&crate::ugate::DecisionHead>,
+    cache: &crate::retrieval::QueryLruCache, constitution: &Constitution,
+    req: &SteelmanRequest<'_>, changed_files: &[String],
 ) -> rusqlite::Result<SteelmanChallengeResponse> {
     let (recall, mut shared_query_vec) =
-        crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec(
+        crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec_with_head(
             cortex_pool,
             code_pool_opt,
             rcu,
             embedder,
+            decision_head,
             cache,
             &RecallRequest {
                 query: req.decision_summary,

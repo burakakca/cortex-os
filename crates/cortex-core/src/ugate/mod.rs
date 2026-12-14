@@ -1,10 +1,12 @@
-//! Language-agnostic U-Gate v2 (`ADR-0008`, `0` static language files, `<= 650` non-test LOC).
+//! Language-agnostic U-Gate v2 (`ADR-0008`, `ADR-0029`, `ADR-0030`; `0` static language lexicons).
 
 #![forbid(unsafe_code)]
 
 pub mod decision_head;
+mod decision_head_codec;
 mod ingest;
 pub mod prefilter;
+mod prefilter_spans;
 pub mod route;
 pub mod units;
 
@@ -12,9 +14,11 @@ pub mod units;
 mod tests;
 
 pub use decision_head::{
-    DECISION_HEAD_INPUT_DIM, DECISION_HEAD_MLP_HIDDEN, DECISION_HEAD_NUM_CLASSES, DecisionHead,
+    DECISION_HEAD_INPUT_DIM, DECISION_HEAD_MLP_F16_BLAKE3, DECISION_HEAD_MLP_F16_BYTES,
+    DECISION_HEAD_MLP_HIDDEN, DECISION_HEAD_NUM_CLASSES, DecisionHead, DecisionHeadHeader,
     DecisionHeadModel, DecisionHeadScore, IntentClass, PROTOTYPE_LOGIT_SCALE_DEFAULT,
-    T_MARGIN_DEFAULT, T_RULE_DEFAULT, V2_ALPHA_BOOTSTRAP_PROTOTYPES,
+    T_MARGIN_DEFAULT, T_RULE_DEFAULT, V2_ALPHA_BOOTSTRAP_PROTOTYPES, encode_f16_linear,
+    encode_f16_mlp, expected_f16_byte_len, inspect_f16_header,
 };
 pub use prefilter::{
     PrefilterOutcome, count_prefilter_surviving_sentences, exact_dedup_hash,

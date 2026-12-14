@@ -823,7 +823,7 @@ jobs:
           retention-days: 7
 
   neural-cross-target-parity:
-    name: "Triple-Target Neural Cosine Parity (>= 0.992)"
+    name: "Triple-Target Neural & DecisionHead Parity (>= 0.992 / >= 95%)"
     needs: [changes, rust-linux-gnu, rust-linux-musl, rust-macos]
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.neural_parity == 'true'
     runs-on: ubuntu-slim
@@ -850,14 +850,19 @@ jobs:
           name: vectors-neural-linux-musl-tract
           path: vectors
 
-      - name: Verify pairwise cosine similarity >= 0.992 across Candle, ORT, and tract
+      - name: Verify pairwise cosine (>= 0.992) and DecisionHead parity across Candle, ORT, and tract
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import itertools, json, math, pathlib, sys
 
-          threshold = 0.992
+          cos_threshold = 0.992
+          ugate_min_count = 96
+          min_admission_agreement = 0.95
+          max_mean_prob_delta = 0.05
+          max_p95_prob_delta = 0.15
+
           targets = [
               ("candle", json.loads(pathlib.Path("vectors/vectors-neural-macos-candle.json").read_text(encoding="utf-8"))),
               ("ort", json.loads(pathlib.Path("vectors/vectors-neural-linux-gnu-ort.json").read_text(encoding="utf-8"))),
@@ -871,7 +876,21 @@ jobs:
               nb = math.sqrt(sum(float(y) * float(y) for y in b))
               return dot / (na * nb)
 
-          report = {"threshold": threshold, "pairs": {}, "passed": True}
+          def percentile(sorted_vals, pct):
+              idx = max(0, min(len(sorted_vals) - 1, math.ceil(len(sorted_vals) * pct) - 1))
+              return sorted_vals[idx]
+
+          report = {
+              "threshold": cos_threshold,
+              "ugate_thresholds": {
+                  "min_count": ugate_min_count,
+                  "min_admission_agreement": min_admission_agreement,
+                  "max_mean_prob_delta": max_mean_prob_delta,
+                  "max_p95_prob_delta": max_p95_prob_delta,
+              },
+              "pairs": {},
+              "passed": True,
+          }
           for (la, da), (lb, db) in itertools.combinations(targets, 2):
               pa, pb = da["probes"], db["probes"]
               assert len(pa) == len(pb) and len(pa) > 0, f"probe count mismatch {la}/{lb}"
@@ -883,20 +902,71 @@ jobs:
                   scores.append((ia["id"], cos_f64(ia["vector"], ib["vector"])))
               worst_id, min_cos = min(scores, key=lambda x: x[1])
               mean_cos = sum(s for _, s in scores) / len(scores)
-              passed = min_cos >= threshold
-              report["passed"] = report["passed"] and passed
+              cos_passed = min_cos >= cos_threshold
+
+              assert da.get("ugate_head_blake3") == db.get("ugate_head_blake3") and da.get("ugate_head_blake3"), (
+                  f"DecisionHead BLAKE3 mismatch {la}/{lb}: {da.get('ugate_head_blake3')} vs {db.get('ugate_head_blake3')}"
+              )
+              ua, ub = da["ugate_probes"], db["ugate_probes"]
+              assert len(ua) == len(ub) and len(ua) >= ugate_min_count, (
+                  f"ugate slice count mismatch {la}/{lb}: {len(ua)} vs {len(ub)} (min {ugate_min_count})"
+              )
+              agree = 0
+              disagreements = []
+              deltas = []
+              worst_delta = -1.0
+              worst_ugate_id = ""
+              for xa, xb in zip(ua, ub):
+                  assert xa["id"] == xb["id"] and xa["text_sha256"] == xb["text_sha256"], (
+                      f"ugate probe mismatch {la}/{lb}: {xa['id']} vs {xb['id']}"
+                  )
+                  if xa["admitted_standing_rule"] == xb["admitted_standing_rule"]:
+                      agree += 1
+                  else:
+                      disagreements.append(xa["id"])
+                  for pa_c, pb_c in zip(xa["probs"], xb["probs"]):
+                      d = abs(float(pa_c) - float(pb_c))
+                      deltas.append(d)
+                      if d > worst_delta:
+                          worst_delta = d
+                          worst_ugate_id = xa["id"]
+              deltas.sort()
+              admission_agreement = agree / len(ua)
+              mean_prob_delta = sum(deltas) / len(deltas)
+              p95_prob_delta = percentile(deltas, 0.95)
+              ugate_passed = (
+                  admission_agreement >= min_admission_agreement
+                  and mean_prob_delta <= max_mean_prob_delta
+                  and p95_prob_delta <= max_p95_prob_delta
+              )
+              pair_passed = cos_passed and ugate_passed
+              report["passed"] = report["passed"] and pair_passed
               report["pairs"][f"{la}_vs_{lb}"] = {
                   "probe_count": len(scores),
                   "min_cosine": round(min_cos, 6),
                   "mean_cosine": round(mean_cos, 6),
                   "worst_probe_id": worst_id,
-                  "passed": passed,
+                  "cosine_passed": cos_passed,
+                  "ugate_count": len(ua),
+                  "ugate_head_blake3": da["ugate_head_blake3"],
+                  "ugate_admission_agreement": round(admission_agreement, 6),
+                  "ugate_mean_prob_delta": round(mean_prob_delta, 6),
+                  "ugate_p95_prob_delta": round(p95_prob_delta, 6),
+                  "ugate_max_prob_delta": round(worst_delta, 6),
+                  "ugate_worst_id": worst_ugate_id,
+                  "ugate_disagreement_ids": disagreements,
+                  "ugate_passed": ugate_passed,
+                  "passed": pair_passed,
               }
-              print(f"{la}_vs_{lb}: min={min_cos:.6f} (worst={worst_id}) mean={mean_cos:.6f} passed={passed}")
+              print(
+                  f"{la}_vs_{lb}: cos_min={min_cos:.6f} (worst={worst_id}) cos_mean={mean_cos:.6f} | "
+                  f"ugate_agree={admission_agreement:.4f} mean_d={mean_prob_delta:.4f} "
+                  f"p95_d={p95_prob_delta:.4f} max_d={worst_delta:.4f} ({worst_ugate_id}) passed={pair_passed}"
+              )
 
           pathlib.Path("parity-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
           if not report["passed"]:
-              sys.exit("ERROR: cross-target neural cosine parity failed (< 0.992)")
+              sys.exit("ERROR: cross-target neural cosine or DecisionHead parity failed")
           PY
 
       - name: Upload triple-target neural parity report

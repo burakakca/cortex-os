@@ -22,7 +22,8 @@ use crate::xml_envelope::{
 };
 use cortex_core::{
     PathGlobScopeMode, RecallRequest, Sensitivity, SqliteDeadlineGuard,
-    execute_hybrid_recall_with_path_scope_budgeted, resolve_unambiguous_scip_paths_for_pool,
+    execute_hybrid_recall_with_path_scope_budgeted_and_head,
+    resolve_unambiguous_scip_paths_for_pool,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -119,13 +120,15 @@ impl CortexCoreBackend {
         } else {
             self.engine.code_pool()
         };
-        let resp = execute_hybrid_recall_with_path_scope_budgeted(
+        let decision_head = self.engine.decision_head();
+        let resp = execute_hybrid_recall_with_path_scope_budgeted_and_head(
             self.engine.cortex_pool(),
             code_pool_opt,
             preacquired_code_conn,
             code_db_deadline,
             self.engine.rcu(),
             self.engine.embedder().as_ref(),
+            Some(decision_head.as_ref()),
             self.engine.cache(),
             &core_req,
             &params.active_paths,

@@ -1,8 +1,11 @@
-//! Language-agnostic 5-stage structural prefilter for U-Gate v2 (`ADR-0008` §1, `< 1 ms`, `0` BERT).
+//! Language-agnostic 5-stage structural prefilter for U-Gate v2 (`ADR-0008` §1, `ADR-0030` §2,
+//! `< 1 ms`, `0` neural passes, `0` static natural-language lexicons).
 
 #![forbid(unsafe_code)]
 
+use super::prefilter_spans::{LineSpanIndex, strip_inline_backticks_and_quotes};
 use crate::gemini_transcript::GeminiMessageRole;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrefilterOutcome {
@@ -49,10 +52,16 @@ fn is_cjk_kana_hangul(c: char) -> bool {
     )
 }
 
-fn is_combining_mark(c: char) -> bool {
+/// Non-space-delimited abugida scripts (Thai, Lao, Tibetan, Myanmar, Khmer) exempt from the
+/// whitespace word-count check while still enforcing `>= 20` graphemes and `>= 12` alnum chars.
+fn is_non_space_abugida(c: char) -> bool {
     matches!(
         c as u32,
-        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+        0x0E00..=0x0E7F
+            | 0x0E80..=0x0EFF
+            | 0x0F00..=0x0FFF
+            | 0x1000..=0x109F
+            | 0x1780..=0x17FF
     )
 }
 
@@ -84,126 +93,40 @@ fn is_diff_json_or_stack_line(t: &str) -> bool {
             }))
 }
 
-fn is_shell_or_sql_head(h: &str) -> bool {
-    matches!(h, "select" | "insert" | "update" | "delete" | "drop")
-        || matches!(h, "alter" | "create" | "grant" | "revoke" | "truncate")
-        || matches!(h, "exec" | "run" | "eval" | "export" | "rm" | "cp" | "mv")
-        || matches!(h, "chmod" | "chown" | "sudo" | "curl" | "wget" | "ssh")
-        || matches!(h, "bash" | "sh" | "zsh" | "python" | "python3" | "node")
-        || matches!(h, "npm" | "npx" | "cargo" | "git" | "docker" | "kubectl")
-        || matches!(h, "psql" | "mysql" | "sqlite3" | "redis-cli" | "cat")
-        || matches!(h, "grep" | "sed" | "awk" | "find" | "xargs" | "kill")
-        || matches!(h, "tar" | "openssl" | "cortex")
+fn is_hidden_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}')
+        || matches!(c, '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
-fn is_code_or_command_backtick_span(inner: &str, ticks: usize) -> bool {
-    const CODE_CHARS: [char; 19] = [
-        '|', ';', '&', '>', '<', '$', '(', ')', '{', '}', '[', ']', '=', '*', '\\', '"', '\'', '~',
-        '\n',
-    ];
-    let trimmed = inner.trim();
-    if ticks >= 2 || trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains(CODE_CHARS) {
-        return true;
-    }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.len() > 3 {
-        return true;
-    }
-    if tokens.len() < 2 {
-        return false;
-    }
-    let is_kw = |t: &str| {
-        t.starts_with('-')
-            || matches!(t, "FLUSHALL" | "FLUSHDB" | "DROP" | "DELETE" | "TRUNCATE")
-            || matches!(t, "SELECT" | "FROM" | "WHERE" | "SET")
-    };
-    is_shell_or_sql_head(&tokens[0].to_ascii_lowercase()) || tokens[1..].iter().any(|&t| is_kw(t))
-}
-
-fn find_backtick_span(chars: &[char], i: usize) -> (usize, Option<usize>) {
-    let ticks = chars[i..].iter().take_while(|&&c| c == '`').count();
-    let end = (i + ticks..=chars.len().saturating_sub(ticks))
-        .take_while(|&j| chars[j] != '\n')
-        .find(|&j| {
-            chars[j..j + ticks].iter().all(|&c| c == '`') && chars.get(j + ticks) != Some(&'`')
-        });
-    (ticks, end)
-}
-
-fn find_quote_span_end(chars: &[char], i: usize) -> Option<usize> {
-    let close_ch = match chars[i] {
-        '"' => '"',
-        '“' => '”',
-        '«' => '»',
-        _ => return None,
-    };
-    chars[i + 1..]
-        .iter()
-        .take_while(|&&c| c != '\n')
-        .position(|&c| c == close_ch)
-        .map(|rel| i + 1 + rel)
-}
-
-fn strip_inline_backticks_and_quotes(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '`' {
-            let (ticks, close) = find_backtick_span(&chars, i);
-            if let Some(end) = close {
-                let inner: String = chars[i + ticks..end].iter().collect();
-                if is_code_or_command_backtick_span(&inner, ticks) {
-                    out.push(' ');
-                } else {
-                    out.push_str(inner.trim());
-                }
-                i = end + ticks;
-            } else {
-                i += ticks;
-            }
-        } else if let Some(end) = find_quote_span_end(&chars, i) {
-            out.push(' ');
-            i = end + 1;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Sanitize a raw U-Gate display sentence for persistence (`DF-314-22`): strips ASCII/Unicode
-/// control characters and Trojan-Source bidi/zero-width controls, collapses whitespace runs to
-/// single ASCII spaces, and preserves inline backticks and double-quoted literals verbatim.
-pub fn sanitize_ugate_display_text(raw: &str) -> String {
-    let is_hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}')
-            || matches!(c, '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-    };
-    let filtered: String = raw
-        .chars()
+fn strip_hidden_control_and_bidi_line(line: &str) -> String {
+    line.chars()
         .filter_map(|c| {
             c.is_whitespace()
                 .then_some(' ')
-                .or_else(|| (!is_hidden(c)).then_some(c))
+                .or_else(|| (!is_hidden_control_or_bidi(c)).then_some(c))
         })
-        .collect();
-    collapse_whitespace(&filtered)
+        .collect()
 }
 
-/// Stage 2 shared line stripper: removes fenced code blocks, diff hunks, JSON payloads, and stack
-/// traces; when `strip_inline` is `true`, also removes inline quotes and code/command backticks.
+/// Sanitize a raw U-Gate display sentence for persistence (`ADR-0030` §2): strips ASCII/Unicode
+/// control characters and Trojan-Source bidi/zero-width controls, collapses whitespace runs to
+/// single ASCII spaces, and preserves inline backticks and double-quoted literals verbatim.
+pub fn sanitize_ugate_display_text(raw: &str) -> String {
+    collapse_whitespace(&strip_hidden_control_and_bidi_line(raw))
+}
+
+/// Stage 2 shared line stripper: removes fenced code blocks (including multiple inline fences per
+/// line prior to quote scanning so inline fences never split surrounding quotes), diff hunks, JSON
+/// payloads, and stack traces; when `strip_inline` is `true`, also strips hidden control/bidi
+/// characters, inline quotes, and code/command backticks.
 pub(crate) fn strip_structural_lines(raw_block: &str, strip_inline: bool) -> String {
     let mut out = String::with_capacity(raw_block.len());
     let mut in_fence: Option<&str> = None;
-    let push_seg = |dst: &mut String, seg: &str, space: bool| {
-        if space {
-            dst.push(' ');
-        }
+    let push_line = |dst: &mut String, seg: &str| {
         if strip_inline {
-            dst.push_str(&strip_inline_backticks_and_quotes(seg));
+            let clean = strip_hidden_control_and_bidi_line(seg);
+            dst.push_str(&strip_inline_backticks_and_quotes(&clean));
         } else {
             dst.push_str(seg);
         }
@@ -218,26 +141,42 @@ pub(crate) fn strip_structural_lines(raw_block: &str, strip_inline: bool) -> Str
             out.push('\n');
             continue;
         }
-        if let Some((idx, fence)) = ["```", "~~~"]
-            .into_iter()
-            .filter_map(|f| line.find(f).map(|i| (i, f)))
-            .min_by_key(|&(i, _)| i)
-        {
-            let before = line[..idx].trim();
-            if !before.is_empty() && !is_diff_json_or_stack_line(before) {
-                push_seg(&mut out, before, false);
-            }
-            let after = &line[idx + fence.len()..];
-            if let Some(close_rel) = after.find(fence) {
-                let tail = after[close_rel + fence.len()..].trim();
-                if !tail.is_empty() && !is_diff_json_or_stack_line(tail) {
-                    push_seg(&mut out, tail, true);
+        if ["```", "~~~"].into_iter().any(|f| line.contains(f)) {
+            let mut assembled = String::with_capacity(line.len());
+            let mut rest = line;
+            while let Some((idx, fence)) = ["```", "~~~"]
+                .into_iter()
+                .filter_map(|f| rest.find(f).map(|i| (i, f)))
+                .min_by_key(|&(i, _)| i)
+            {
+                let before = rest[..idx].trim();
+                if !before.is_empty() && !is_diff_json_or_stack_line(before) {
+                    if !assembled.is_empty() {
+                        assembled.push(' ');
+                    }
+                    assembled.push_str(before);
                 }
-            } else {
-                in_fence = Some(fence);
+                let after = &rest[idx + fence.len()..];
+                if let Some(close_rel) = after.find(fence) {
+                    rest = &after[close_rel + fence.len()..];
+                } else {
+                    in_fence = Some(fence);
+                    rest = "";
+                    break;
+                }
+            }
+            let tail = rest.trim();
+            if !tail.is_empty() && !is_diff_json_or_stack_line(tail) {
+                if !assembled.is_empty() {
+                    assembled.push(' ');
+                }
+                assembled.push_str(tail);
+            }
+            if !assembled.is_empty() {
+                push_line(&mut out, &assembled);
             }
         } else if !is_diff_json_or_stack_line(trimmed) {
-            push_seg(&mut out, line, false);
+            push_line(&mut out, line);
         }
         out.push('\n');
     }
@@ -255,17 +194,17 @@ fn is_abbreviation_dot(cur: &str) -> bool {
         .unwrap_or(cur)
         .split(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | ',' | ';'))
         .next_back()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        last_tok.as_str(),
-        "e.g" | "i.e" | "vs" | "etc" | "dr" | "mr" | "ms" | "mrs" | "prof" | "inc" | "ltd" | "st"
-    )
+        .unwrap_or("");
+    crate::util::is_technical_sentence_abbreviation(last_tok)
 }
 
+/// Return `true` when `chars[i]` terminates a sentence across Latin, CJK, Arabic, Devanagari,
+/// Armenian, Ethiopic, Myanmar, Tibetan, Khmer, and raw pre-NFC Greek (`;` `U+037E`).
+/// Mid-word Armenian question mark `՞` (`U+055E`) is never a split boundary (`ADR-0030` §2).
 fn is_sentence_boundary(chars: &[char], i: usize, cur: &str) -> bool {
     match chars[i] {
-        '\n' | '?' | '!' | '。' | '？' | '！' | '؟' => true,
+        '\n' | '?' | '!' | '。' | '？' | '！' | '؟' | '।' | '॥' | '։' | '።' | '፧' | '။'
+        | '།' | '។' | '\u{037E}' => true,
         '.' => {
             let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
             let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
@@ -279,37 +218,42 @@ fn is_sentence_boundary(chars: &[char], i: usize, cur: &str) -> bool {
 }
 
 fn split_sentence_chunks(text: &str, preserve_inline_spans: bool) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
     let mut chunks = Vec::new();
-    let mut cur = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if preserve_inline_spans && ch == '`' {
-            let (ticks, close) = find_backtick_span(&chars, i);
-            let next_i = close.map_or(i + ticks, |end| end + ticks);
-            cur.extend(&chars[i..next_i]);
-            i = next_i;
-            continue;
+    for line in text.split_inclusive('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        let mut span_idx = preserve_inline_spans.then(|| LineSpanIndex::new(&chars));
+        let mut cur = String::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(ref mut idx) = span_idx {
+                if ch == '`' {
+                    let (ticks, close) = idx.find_backtick_span(&chars, i);
+                    let next_i = close.map_or(i + ticks, |end| end + ticks);
+                    cur.extend(&chars[i..next_i]);
+                    i = next_i;
+                    continue;
+                }
+                if let Some(end) = idx.find_quote_span_end(&chars, i) {
+                    cur.extend(&chars[i..=end]);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            cur.push(ch);
+            if is_sentence_boundary(&chars, i, &cur) {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            i += 1;
         }
-        if preserve_inline_spans && let Some(end) = find_quote_span_end(&chars, i) {
-            cur.extend(&chars[i..=end]);
-            i = end + 1;
-            continue;
+        if !cur.is_empty() {
+            chunks.push(cur);
         }
-        cur.push(ch);
-        if is_sentence_boundary(&chars, i, &cur) {
-            chunks.push(std::mem::take(&mut cur));
-        }
-        i += 1;
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
     }
     chunks
 }
 
-/// Stage 2 + 3: sanitize and split on Unicode terminators (`\n`, `.`, `!`, `?`, `。`, `？`, `！`, `؟`).
+/// Stage 2 + 3: sanitize and split on Unicode sentence terminators (`ADR-0030` §2).
 pub fn split_sentences_for_ingest(raw_block: &str) -> Vec<String> {
     let sanitized = strip_structural_non_prose(raw_block);
     split_sentence_chunks(&sanitized, false)
@@ -319,9 +263,9 @@ pub fn split_sentences_for_ingest(raw_block: &str) -> Vec<String> {
         .collect()
 }
 
-/// Stage 2 + 3 (raw-preserving, `DF-314-22`): strip fenced code blocks, diff hunks, JSON payloads,
-/// and stack traces while preserving inline backticks and double-quoted literals, returning
-/// `(raw_display, cleaned)` pairs for each prose sentence.
+/// Stage 2 + 3 (raw-preserving, `ADR-0030` §2): strip fenced code blocks, diff hunks, JSON
+/// payloads, and stack traces while preserving inline backticks and double-quoted literals,
+/// returning `(raw_display, cleaned)` pairs for each prose sentence.
 pub fn split_raw_sentences_for_ingest(raw_block: &str) -> Vec<(String, String)> {
     let block_cleaned = strip_structural_lines(raw_block, false);
     split_sentence_chunks(&block_cleaned, true)
@@ -340,11 +284,11 @@ pub fn split_raw_sentences_for_ingest(raw_block: &str) -> Vec<(String, String)> 
         .collect()
 }
 
-/// Stage 4 core evaluator over already block-stripped `(raw_no_blocks, cleaned)` text.
-pub(crate) fn prefilter_prepared_sentence(
-    raw_no_blocks: &str,
-    cleaned: String,
-) -> PrefilterOutcome {
+/// Stage 4 core evaluator strictly over `cleaned` prose (`ADR-0030` §2):
+/// evaluates question punctuation prior to NFC (preserving raw Greek `;` `U+037E` distinct from
+/// ASCII `;` and mid-word Armenian `՞`), enforces UAX #29 grapheme length on `cleaned`, and
+/// excludes full Unicode combining marks and Tibetan tsheg separators from symbol density.
+pub(crate) fn prefilter_prepared_sentence(cleaned: String) -> PrefilterOutcome {
     let drop_with = |reason| PrefilterOutcome::Drop { reason };
     if !cleaned.chars().any(char::is_alphanumeric) {
         return drop_with("empty_or_non_prose");
@@ -352,37 +296,30 @@ pub(crate) fn prefilter_prepared_sentence(
     let trimmed_q = cleaned.trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '”' | '’' | ')' | ']' | '»')
     });
-    if trimmed_q.ends_with(['?', '？', '؟']) {
+    if trimmed_q.ends_with(['?', '？', '؟', '\u{037E}', '፧']) || cleaned.contains('՞') {
         return drop_with("question_punctuation");
     }
-    let (mut graphemes, mut non_ws, mut alnum, mut cjk, mut symbols) = (0usize, 0, 0, 0, 0);
+    let (mut non_ws, mut alnum, mut cjk, mut abugida, mut symbols) = (0usize, 0, 0, 0, 0);
     for ch in cleaned.chars() {
-        if !is_combining_mark(ch) {
-            graphemes += 1;
-        }
-        if ch.is_whitespace() {
+        if ch.is_whitespace()
+            || crate::util::is_combining_mark(ch)
+            || matches!(ch, '་' | '༌')
+        {
             continue;
         }
         non_ws += 1;
         if is_cjk_kana_hangul(ch) {
             cjk += 1;
+        } else if is_non_space_abugida(ch) {
+            abugida += 1;
         }
         if ch.is_alphanumeric() {
             alnum += 1;
-        } else if !is_combining_mark(ch) {
+        } else {
             symbols += 1;
         }
     }
-    let effective_graphemes = if raw_no_blocks != cleaned {
-        graphemes.max(
-            raw_no_blocks
-                .chars()
-                .filter(|&c| !is_combining_mark(c))
-                .count(),
-        )
-    } else {
-        graphemes
-    };
+    let cleaned_graphemes = cleaned.graphemes(true).take(20).count();
     let cleaned_alnum_words = cleaned
         .split_whitespace()
         .filter(|tok| tok.chars().any(char::is_alphanumeric))
@@ -391,7 +328,11 @@ pub(crate) fn prefilter_prepared_sentence(
         if alnum < 8 {
             return drop_with("short_ack_cjk");
         }
-    } else if effective_graphemes < 20 || cleaned_alnum_words < 4 {
+    } else if abugida >= 8 || (abugida > 0 && abugida * 2 >= non_ws) {
+        if cleaned_graphemes < 20 || alnum < 12 {
+            return drop_with("short_ack");
+        }
+    } else if cleaned_graphemes < 20 || cleaned_alnum_words < 4 {
         return drop_with("short_ack");
     }
     if non_ws > 0 && symbols * 100 > non_ws * 35 {
@@ -404,17 +345,17 @@ pub(crate) fn prefilter_prepared_sentence(
 pub(crate) fn prefilter_sentence_with_display(raw_sentence: &str) -> (String, PrefilterOutcome) {
     let block_stripped = strip_structural_lines(raw_sentence, false);
     let raw_display = sanitize_ugate_display_text(&block_stripped);
-    let raw_no_blocks = collapse_whitespace(&block_stripped);
     let mut cleaned = String::with_capacity(block_stripped.len());
     for line in block_stripped.split('\n').filter(|l| !l.is_empty()) {
-        cleaned.push_str(&strip_inline_backticks_and_quotes(line));
+        let sanitized_line = strip_hidden_control_and_bidi_line(line);
+        cleaned.push_str(&strip_inline_backticks_and_quotes(&sanitized_line));
         cleaned.push(' ');
     }
-    let outcome = prefilter_prepared_sentence(&raw_no_blocks, collapse_whitespace(&cleaned));
+    let outcome = prefilter_prepared_sentence(collapse_whitespace(&cleaned));
     (raw_display, outcome)
 }
 
-/// Stage 4: language-agnostic structural noise filter (`< 1 ms`, `0` BERT).
+/// Stage 4: language-agnostic structural noise filter (`< 1 ms`, `0` neural passes).
 pub fn prefilter_sentence(raw_sentence: &str) -> PrefilterOutcome {
     prefilter_sentence_with_display(raw_sentence).1
 }
@@ -426,9 +367,9 @@ pub fn count_prefilter_surviving_sentences(utterances: &[String]) -> (usize, usi
     let mut surviving_sentences = 0usize;
     let mut prefilter_dropped = 0usize;
     for utt in utterances {
-        for (raw_display, cleaned) in split_raw_sentences_for_ingest(utt) {
+        for (_raw_display, cleaned) in split_raw_sentences_for_ingest(utt) {
             parsed_sentences += 1;
-            match prefilter_prepared_sentence(&raw_display, cleaned) {
+            match prefilter_prepared_sentence(cleaned) {
                 PrefilterOutcome::Pass { .. } => surviving_sentences += 1,
                 PrefilterOutcome::Drop { .. } => prefilter_dropped += 1,
             }

@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0",
+  "weights_file": "crates/cortex-core/src/ugate/decision_head_mlp.f16",
+  "weights_blake3": "8780a3d0cfb8cd719193930ab8c847e1a8ded34096ab0e580f10f24e5d2b1406",
+  "weights_len": 49824,
+  "input_dim": 384,
+  "hidden_dim": 64,
+  "num_classes": 4,
+  "architecture": "mlp-384-64-4",
+  "t_rule": 0.5,
+  "t_margin": 0.1,
+  "train_val_splits_blake3": "07dfd58a2b3e6ab93b17a6fa2969661c3c6e7eacc8890a64f26d9161e0a15d82",
+  "benchmark_file_blake3": "46ca8992ef0819f88602f2f0a78e44bd8d785831f92dea8233d05014eb0f6a4b",
+  "benchmark_id": "ugate-v2-multilingual-8domain-v2",
+  "train_count": 864,
+  "val_count": 144,
+  "rng_seeds": [
+    "0xC07E03905EED0001",
+    "0x5A173900CAFEBABE",
+    "0xD0170130A1B2C3D4"
+  ],
+  "embedder_model_id": "multilingual-e5-small-v1-candle-f16",
+  "metrics": {
+    "val_recall": 1.0,
+    "val_fp_rate": 0.0,
+    "blind_passive_fp_rate": 0.0,
+    "blind_standing_rule_recall": 1.0,
+    "unseen_passive_fp_rate": 0.0,
+    "unseen_standing_rule_recall": 0.875,
+    "perturbation_agreement_at_013": 0.9921875
+  }
+}

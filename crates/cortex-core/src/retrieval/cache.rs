@@ -8,6 +8,7 @@ use crate::db::CodeDbCacheStamp;
 use crate::schema::NodeRecord;
 use crate::tensor::Embedder;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const QUERY_LRU_CAPACITY: usize = 4096;
@@ -27,6 +28,7 @@ pub(super) struct CacheKey {
     pub(super) code_db_stamp: Option<CodeDbCacheStamp>,
     pub(super) active_paths: Vec<String>,
     pub(super) path_scope_mode: crate::path_globs::PathGlobScopeMode,
+    pub(super) decision_head_fingerprint: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -69,6 +71,7 @@ type RevokedEmbedLruState = (
 /// + bounded `LRU-256` cognitive passage vector cache (axioms & `guardian_watch` domains).
 pub struct QueryLruCache {
     capacity: usize,
+    recall_generation: AtomicU64,
     inner: Mutex<(VecDeque<CacheKey>, HashMap<CacheKey, RecallResponse>)>,
     revoked_embeds: Mutex<RevokedEmbedLruState>,
     cognitive_embeds: Mutex<CognitiveEmbedLruState>,
@@ -85,6 +88,7 @@ impl QueryLruCache {
         let cap = capacity.max(1);
         Self {
             capacity: cap,
+            recall_generation: AtomicU64::new(0),
             inner: Mutex::new((VecDeque::with_capacity(cap), HashMap::with_capacity(cap))),
             revoked_embeds: Mutex::new((
                 VecDeque::with_capacity(REVOKED_EMBED_LRU_CAPACITY),
@@ -95,6 +99,10 @@ impl QueryLruCache {
                 HashMap::with_capacity(COGNITIVE_EMBED_LRU_CAPACITY),
             )),
         }
+    }
+
+    pub(super) fn recall_generation(&self) -> u64 {
+        self.recall_generation.load(Ordering::Acquire)
     }
 
     pub(super) fn get(&self, key: &CacheKey) -> Option<RecallResponse> {
@@ -108,8 +116,16 @@ impl QueryLruCache {
         Some(resp)
     }
 
-    pub(super) fn insert(&self, key: CacheKey, value: RecallResponse) {
+    pub(super) fn insert_if_generation(
+        &self,
+        key: CacheKey,
+        value: RecallResponse,
+        expected_generation: u64,
+    ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.recall_generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
         let (order, map) = &mut *guard;
         if map.contains_key(&key) {
             if let Some(pos) = order.iter().position(|k| k == &key) {
@@ -122,6 +138,17 @@ impl QueryLruCache {
         }
         order.push_back(key.clone());
         map.insert(key, value);
+    }
+
+    /// Clear cached recall responses and advance the monotonic generation (e.g. when
+    /// `CortexEngine::set_decision_head` swaps the active classifier) so concurrent in-flight
+    /// recalls started under a previous head cannot repopulate stale entries, while preserving
+    /// expensive passage embedding caches.
+    pub(crate) fn clear_recall_responses(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.recall_generation.fetch_add(1, Ordering::AcqRel);
+        guard.0.clear();
+        guard.1.clear();
     }
 
     /// Return the cached passage embedding for a `DEPRECATED` [`NodeRecord`], or compute & cache

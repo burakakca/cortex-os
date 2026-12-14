@@ -17,10 +17,11 @@ pub use graph::{
     GRAPH_RRF_WEIGHT, MAX_GRAPH_DEGREE, RRF_K, expand_2hop_neighbors, rrf_fuse_ranked_lists,
     rrf_fuse_weighted_ranked_lists,
 };
+#[cfg(test)]
 pub(crate) use normative_rescue::should_skip_scip_for_chatter_with_head;
 #[cfg(test)]
 use normative_rescue::count_normative_piercing_matches;
-use normative_rescue::is_review_horizon_due;
+use normative_rescue::{is_review_horizon_due, should_skip_scip_for_chatter_opt};
 pub use standing_rules::{
     MAX_STANDING_RULE_BODY_BYTES, MAX_STANDING_WORKFLOW_RULES, MAX_STANDING_WORKFLOW_TOKENS,
     StandingWorkflowRule, collect_standing_workflow_rules, estimate_standing_rule_tokens,
@@ -289,7 +290,7 @@ pub fn execute_hybrid_recall_with_path_scope(
     active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, None, None, rcu, embedder, cache, req, active_paths, path_scope_mode,
+        cortex_pool, code_pool_opt, None, None, rcu, embedder, None, cache, req, active_paths, path_scope_mode,
     )
     .map(|(resp, _)| resp)
 }
@@ -302,20 +303,39 @@ pub fn execute_hybrid_recall_with_path_scope_budgeted(
     active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_deadline, rcu, embedder, cache,
+        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_deadline, rcu, embedder, None, cache,
         req, active_paths, path_scope_mode,
     )
     .map(|(resp, _)| resp)
 }
 
+/// Path-aware hybrid recall with an explicit [`crate::ugate::DecisionHead`] for SCIP-only
+/// chatter skipping (`ADR-0029` §1).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_hybrid_recall_with_path_scope_and_qvec(
+pub fn execute_hybrid_recall_with_path_scope_budgeted_and_head(
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
+    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_deadline: Option<Instant>,
+    rcu: &RcuIndex, embedder: &dyn Embedder, decision_head: Option<&crate::ugate::DecisionHead>,
+    cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
+    path_scope_mode: crate::path_globs::PathGlobScopeMode,
+) -> rusqlite::Result<RecallResponse> {
+    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_deadline, rcu, embedder,
+        decision_head, cache, req, active_paths, path_scope_mode,
+    )
+    .map(|(resp, _)| resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_hybrid_recall_with_path_scope_and_qvec_with_head(
     cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>, rcu: &RcuIndex,
-    embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
-    active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
+    embedder: &dyn Embedder, decision_head: Option<&crate::ugate::DecisionHead>,
+    cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
+    path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, None, None, rcu, embedder, cache, req, active_paths, path_scope_mode,
+        cortex_pool, code_pool_opt, None, None, rcu, embedder, decision_head, cache, req,
+        active_paths, path_scope_mode,
     )
 }
 
@@ -323,8 +343,9 @@ pub(crate) fn execute_hybrid_recall_with_path_scope_and_qvec(
 fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
     preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_deadline: Option<Instant>,
-    rcu: &RcuIndex, embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
-    active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
+    rcu: &RcuIndex, embedder: &dyn Embedder, decision_head_opt: Option<&crate::ugate::DecisionHead>,
+    cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
+    path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
     let started = Instant::now();
     let effective_egress = normalize_retrieval_egress(req.egress_mode);
@@ -342,6 +363,15 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         .transpose()?;
 
     let snap = rcu.load_snapshot();
+    let cache_gen = cache.recall_generation();
+    let decision_head_fingerprint = if embedder.is_neural_e5() {
+        Some(match decision_head_opt {
+            Some(head) => head.fingerprint(),
+            None => crate::ugate::DecisionHead::v2_calibrated_mlp().fingerprint(),
+        })
+    } else {
+        None
+    };
     let cache_key = CacheKey {
         normalized_query: normalized_query.clone(),
         namespace: req.namespace.to_string(),
@@ -360,6 +390,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         code_db_stamp,
         active_paths: active_paths.to_vec(),
         path_scope_mode,
+        decision_head_fingerprint,
     };
 
     if let Some(mut cached) = cache.get(&cache_key) {
@@ -369,32 +400,15 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     }
 
     let query_vec = embedder.embed_query(req.query);
-    // Confident neural-E5 pure conversational chatter (`ChatterAck` with no `active_paths` and
-    // zero code tokens) abstains across active decisions, revoked decisions, and SCIP (`DF-I`).
-    let is_confident_chatter = embedder.is_neural_e5()
-        && should_skip_scip_for_chatter_with_head(
-            embedder,
-            &crate::ugate::DecisionHead::v2_calibrated_mlp(),
-            req.query,
-            &query_vec,
-            active_paths,
-        );
-    if is_confident_chatter {
-        let response = RecallResponse {
-            namespace: req.namespace.to_string(),
-            effective_egress_mode: effective_egress.to_string(),
-            snapshot_epoch: snap.snapshot_epoch,
-            cache_hit: false,
-            chatter_abstained: true,
-            total_latency_micros: started.elapsed().as_micros() as u64,
-            code_db_latency_micros: 0,
-            active_hits: Vec::new(),
-            revoked_decisions: Vec::new(),
-            code_symbols: Vec::new(),
-        };
-        cache.insert(cache_key, response.clone());
-        return Ok((response, Some(query_vec)));
-    }
+    // Confident neural-E5 pure conversational chatter skips SCIP symbol lookup only (`ADR-0029`);
+    // active and revoked governance records remain governed solely by calibrated cosine/FTS floors.
+    let is_confident_chatter = should_skip_scip_for_chatter_opt(
+        embedder,
+        decision_head_opt,
+        req.query,
+        &query_vec,
+        active_paths,
+    );
 
     // Apply embedder-aware cosine similarity floor so out-of-domain prompts abstain cleanly
     // instead of injecting arbitrary low-similarity ADRs (`Wave 1 / DF-A`, calibrated `DF-I`/`DF-L`).
@@ -739,26 +753,32 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         } else {
             active_paths
         };
-    let (code_symbols, code_db_timed_out) = match active_code_conn {
-        Some(code_conn) => search_code_symbols_for_paths_pooled_budgeted(
-            code_conn,
-            req.namespace,
-            effective_egress,
-            req.query,
-            scip_active_paths,
-            8,
-            code_db_deadline,
-        )?,
-        None => (Vec::new(), false),
+    let (code_symbols, code_db_timed_out) = if is_confident_chatter {
+        (Vec::new(), false)
+    } else {
+        match active_code_conn {
+            Some(code_conn) => search_code_symbols_for_paths_pooled_budgeted(
+                code_conn,
+                req.namespace,
+                effective_egress,
+                req.query,
+                scip_active_paths,
+                8,
+                code_db_deadline,
+            )?,
+            None => (Vec::new(), false),
+        }
     };
     let code_db_latency_micros = code_started.elapsed().as_micros() as u64;
+    let chatter_abstained =
+        is_confident_chatter && active_hits.is_empty() && revoked_decisions.is_empty();
 
     let response = RecallResponse {
         namespace: req.namespace.to_string(),
         effective_egress_mode: effective_egress.to_string(),
         snapshot_epoch: snap.snapshot_epoch,
         cache_hit: false,
-        chatter_abstained: false,
+        chatter_abstained,
         total_latency_micros: started.elapsed().as_micros() as u64,
         code_db_latency_micros,
         active_hits,
@@ -767,7 +787,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     };
 
     if !code_db_timed_out {
-        cache.insert(cache_key, response.clone());
+        cache.insert_if_generation(cache_key, response.clone(), cache_gen);
     }
     Ok((response, Some(query_vec)))
 }
@@ -3723,5 +3743,365 @@ echo ok\n\
                 .any(|s| s.file_path == "crates/cortex-cli/src/serve.rs"),
             "StrictFilter structured active_paths must keep SCIP active-file fallback intact"
         );
+    }
+
+    #[derive(Debug)]
+    struct MockNeuralE5Embedder;
+
+    impl Embedder for MockNeuralE5Embedder {
+        fn model_id(&self) -> &'static str {
+            "mock-neural-e5-small-test"
+        }
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            let mut v = vec![0.0f32; crate::ugate::DECISION_HEAD_INPUT_DIM];
+            let lower = format!("{title} {body}").to_ascii_lowercase();
+            if lower.contains("memcached") || lower.contains("split-brain") {
+                v[1] = 1.0;
+            } else if lower.contains("tenant") || lower.contains("isolation") {
+                v[0] = 1.0;
+            } else {
+                v[2] = 1.0;
+            }
+            v
+        }
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            let mut v = vec![0.0f32; crate::ugate::DECISION_HEAD_INPUT_DIM];
+            let lower = query.to_ascii_lowercase();
+            if lower.contains("memcached") || lower.contains("split-brain") {
+                v[1] = 1.0;
+            } else if lower.contains("tenant") || lower.contains("isolation") {
+                v[0] = 1.0;
+            } else {
+                v[3] = 1.0;
+            }
+            v
+        }
+    }
+
+    fn constant_bias_head(target_class: crate::ugate::IntentClass) -> crate::ugate::DecisionHead {
+        let w1 = vec![[0.0f32; crate::ugate::DECISION_HEAD_INPUT_DIM]; crate::ugate::DECISION_HEAD_MLP_HIDDEN];
+        let b1 = [0.0f32; crate::ugate::DECISION_HEAD_MLP_HIDDEN];
+        let w2 = [[0.0f32; crate::ugate::DECISION_HEAD_MLP_HIDDEN]; crate::ugate::DECISION_HEAD_NUM_CLASSES];
+        let mut b2 = [-4.0f32; crate::ugate::DECISION_HEAD_NUM_CLASSES];
+        b2[target_class as usize] = 4.0;
+        crate::ugate::DecisionHead::from_mlp("test-constant-bias", w1, b1, w2, b2, 0.50, 0.20)
+    }
+
+    #[test]
+    fn chatter_head_skips_scip_only_without_silencing_active_or_revoked_decisions() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let code_pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let embedder = MockNeuralE5Embedder;
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+        let chatter_head = constant_bias_head(crate::ugate::IntentClass::ChatterAck);
+        let ns = "ns-adr0029";
+
+        {
+            let conn = cortex_pool.acquire().expect("conn");
+            let att = ApprovalAttestation::TestSynthetic {
+                reviewer_id: "adr0029-test".to_string(),
+            };
+            let active_rec = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-ACTIVE-TENANT".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Tenant Isolation Policy".to_string(),
+                    body: "## Decision\n\nEnforce strict tenant isolation boundaries on every request.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2026-12-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert active");
+            rcu.upsert_node(
+                Some(&conn),
+                IndexedNode::from_record(&active_rec),
+                embedder.embed_passage(&active_rec.title, &active_rec.body),
+                &active_rec.updated_at,
+            )
+            .expect("upsert active");
+
+            let revoked_rec = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-REVOKED-MEMCACHED".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Deprecated Memcached Session Ring".to_string(),
+                    body: "## Decision\n\nAvoid deploying a memcached session ring due to split-brain eviction.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Deprecated,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2026-11-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert revoked");
+            rcu.upsert_node(
+                Some(&conn),
+                IndexedNode::from_record(&revoked_rec),
+                embedder.embed_passage(&revoked_rec.title, &revoked_rec.body),
+                &revoked_rec.updated_at,
+            )
+            .expect("upsert revoked");
+        }
+        {
+            let code_conn = code_pool.acquire().expect("code conn");
+            upsert_scip_symbol_for_namespace(
+                &code_conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: "src/tenant.rs".to_string(),
+                    symbol: "rust cargo app 1.0 tenant/tenant().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "tenant".to_string(),
+                    doc_summary: Some("tenant isolation guard".to_string()),
+                },
+            )
+            .expect("upsert scip");
+        }
+
+        // 1. Chatter-classified active match: active decision returns, SCIP skips, chatter_abstained=false.
+        let active_req = RecallRequest {
+            query: "please enforce tenant isolation",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 5,
+            token_budget: 1200,
+            now_iso_opt: None,
+        };
+        let active_resp = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            None,
+            None,
+            &rcu,
+            &embedder,
+            Some(&chatter_head),
+            &cache,
+            &active_req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+        )
+        .expect("active recall");
+        assert!(
+            active_resp.active_hits.iter().any(|h| h.uid == "ADR-ACTIVE-TENANT"),
+            "DecisionHead ChatterAck must never silence active governance records"
+        );
+        assert!(
+            active_resp.code_symbols.is_empty(),
+            "confident ChatterAck without active_paths or code tokens must skip SCIP lookup"
+        );
+        assert!(
+            !active_resp.chatter_abstained,
+            "chatter_abstained must be false when active decisions matched"
+        );
+
+        // 2. Chatter-classified revoked match: revoked decision returns, SCIP skips, chatter_abstained=false.
+        let revoked_req = RecallRequest {
+            query: "deploy a memcached session ring",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 5,
+            token_budget: 1200,
+            now_iso_opt: None,
+        };
+        let revoked_resp = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            None,
+            None,
+            &rcu,
+            &embedder,
+            Some(&chatter_head),
+            &cache,
+            &revoked_req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+        )
+        .expect("revoked recall");
+        assert!(
+            revoked_resp
+                .revoked_decisions
+                .iter()
+                .any(|r| r.uid == "ADR-REVOKED-MEMCACHED"),
+            "DecisionHead ChatterAck must never silence revoked decisions"
+        );
+        assert!(revoked_resp.code_symbols.is_empty());
+        assert!(
+            !revoked_resp.chatter_abstained,
+            "chatter_abstained must be false when revoked decisions matched"
+        );
+
+        // 3. Genuine empty OOD chatter: empty hits + SCIP skipped + chatter_abstained=true.
+        let ood_req = RecallRequest {
+            query: "okay thanks looks good",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 5,
+            token_budget: 1200,
+            now_iso_opt: None,
+        };
+        let ood_resp = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            None,
+            None,
+            &rcu,
+            &embedder,
+            Some(&chatter_head),
+            &cache,
+            &ood_req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+        )
+        .expect("ood recall");
+        assert!(ood_resp.active_hits.is_empty());
+        assert!(ood_resp.revoked_decisions.is_empty());
+        assert!(ood_resp.code_symbols.is_empty());
+        assert!(
+            ood_resp.chatter_abstained,
+            "chatter_abstained must be true when chatter skipped SCIP and zero governance records matched"
+        );
+
+        // 4. Explicit active_paths fails open and still runs SCIP even under a ChatterAck head.
+        let scoped_resp = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            None,
+            None,
+            &rcu,
+            &embedder,
+            Some(&chatter_head),
+            &cache,
+            &ood_req,
+            &["src/tenant.rs".to_string()],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+        )
+        .expect("scoped recall");
+        assert!(
+            scoped_resp.code_symbols.iter().any(|s| s.file_path == "src/tenant.rs"),
+            "explicit active_paths must fail open and preserve SCIP lookup"
+        );
+        assert!(!scoped_resp.chatter_abstained);
+
+        // 5. Direct-API cross-head cache isolation: distinct DecisionHeads sharing the same
+        //    QueryLruCache must never alias cached responses (`ADR-0029` §1).
+        let standing_head = constant_bias_head(crate::ugate::IntentClass::StandingRule);
+        let non_chatter_ood = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            None,
+            None,
+            &rcu,
+            &embedder,
+            Some(&standing_head),
+            &cache,
+            &ood_req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+        )
+        .expect("standing head ood recall");
+        assert!(
+            !non_chatter_ood.cache_hit,
+            "distinct DecisionHead must not alias cached ChatterAck response"
+        );
+        assert!(!non_chatter_ood.chatter_abstained);
+    }
+
+    #[test]
+    fn engine_set_decision_head_wires_recall_and_invalidates_cached_responses() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx-head-swap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cortex_db = dir.join("cortex.sqlite");
+        let code_db = dir.join("cortex_code.sqlite");
+        let embedder: std::sync::Arc<dyn Embedder> = std::sync::Arc::new(MockNeuralE5Embedder);
+        let engine = crate::CortexEngine::open_with_embedder(
+            &cortex_db,
+            Some(&code_db),
+            None,
+            None,
+            2,
+            embedder,
+        )
+        .expect("open engine");
+        let ns = "ws:head-swap";
+        {
+            let code_conn = engine
+                .code_pool()
+                .expect("code pool")
+                .acquire()
+                .expect("code conn");
+            upsert_scip_symbol_for_namespace(
+                &code_conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: "src/greeting/banner.rs".to_string(),
+                    symbol: "rust cargo app 1.0 greeting/greeting_banner().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "greeting_banner".to_string(),
+                    doc_summary: Some("greeting banner helper".to_string()),
+                },
+            )
+            .expect("upsert scip");
+        }
+
+        let req = RecallRequest {
+            query: "explain greeting banner",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 5,
+            token_budget: 1200,
+            now_iso_opt: None,
+        };
+
+        // Non-chatter head allows SCIP lookup and caches the response.
+        engine.set_decision_head(constant_bias_head(crate::ugate::IntentClass::StandingRule));
+        let r1 = engine.recall_context_for_paths(&req, &[]).expect("r1");
+        assert!(!r1.cache_hit);
+        assert!(!r1.chatter_abstained);
+        assert!(r1.code_symbols.iter().any(|s| s.display_name == "greeting_banner"));
+
+        let r2 = engine.recall_context_for_paths(&req, &[]).expect("r2");
+        assert!(r2.cache_hit, "repeat recall with same head must hit cache");
+
+        // Swapping to a ChatterAck head must invalidate cached recall responses immediately.
+        engine.set_decision_head(constant_bias_head(crate::ugate::IntentClass::ChatterAck));
+        let r3 = engine.recall_context_for_paths(&req, &[]).expect("r3");
+        assert!(
+            !r3.cache_hit,
+            "set_decision_head must clear cached recall responses so the new head takes effect"
+        );
+        assert!(r3.code_symbols.is_empty());
+        assert!(r3.chatter_abstained);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

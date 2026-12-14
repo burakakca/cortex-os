@@ -74,6 +74,30 @@ pub(crate) fn should_skip_scip_for_chatter_with_head(
         && (chatter_prob - best_non_chatter) >= SCIP_CHATTER_MARGIN_FLOOR
 }
 
+/// Evaluate [`should_skip_scip_for_chatter_with_head`] against an explicit [`DecisionHead`] when
+/// provided, falling back to [`crate::ugate::DecisionHead::v2_calibrated_mlp`] for free-function
+/// retrieval callers.
+pub(super) fn should_skip_scip_for_chatter_opt(
+    embedder: &dyn Embedder,
+    head_opt: Option<&crate::ugate::DecisionHead>,
+    raw_query: &str,
+    query_vec: &[f32],
+    active_paths: &[String],
+) -> bool {
+    if !embedder.is_neural_e5() {
+        return false;
+    }
+    match head_opt {
+        Some(head) => {
+            should_skip_scip_for_chatter_with_head(embedder, head, raw_query, query_vec, active_paths)
+        }
+        None => {
+            let head = crate::ugate::DecisionHead::v2_calibrated_mlp();
+            should_skip_scip_for_chatter_with_head(embedder, &head, raw_query, query_vec, active_paths)
+        }
+    }
+}
+
 pub(super) struct NormativeRescueCorpusCtx {
     pub(super) word_groups: Vec<Vec<(String, bool, bool)>>,
     pub(super) corpus_df: HashMap<String, usize>,

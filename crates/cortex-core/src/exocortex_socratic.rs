@@ -165,13 +165,21 @@ pub fn execute_socratic_explain(
 /// derives dynamic Turkish Q1 headings, and honors `preserve_english_terms` + profile metadata.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_socratic_explain_grounded(
-    cortex_pool_opt: Option<&SqlitePool>,
-    code_pool_opt: Option<&SqlitePool>,
-    rcu_opt: Option<&RcuIndex>,
-    embedder_opt: Option<&dyn Embedder>,
-    cache_opt: Option<&QueryLruCache>,
-    constitution: &Constitution,
-    req: &SocraticExplainRequest<'_>,
+    cortex_pool_opt: Option<&SqlitePool>, code_pool_opt: Option<&SqlitePool>,
+    rcu_opt: Option<&RcuIndex>, embedder_opt: Option<&dyn Embedder>,
+    cache_opt: Option<&QueryLruCache>, constitution: &Constitution, req: &SocraticExplainRequest<'_>,
+) -> rusqlite::Result<SocraticExplainResponse> {
+    execute_socratic_explain_grounded_with_head(
+        cortex_pool_opt, code_pool_opt, rcu_opt, embedder_opt, None, cache_opt, constitution, req,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_socratic_explain_grounded_with_head(
+    cortex_pool_opt: Option<&SqlitePool>, code_pool_opt: Option<&SqlitePool>,
+    rcu_opt: Option<&RcuIndex>, embedder_opt: Option<&dyn Embedder>,
+    decision_head_opt: Option<&crate::ugate::DecisionHead>, cache_opt: Option<&QueryLruCache>,
+    constitution: &Constitution, req: &SocraticExplainRequest<'_>,
 ) -> rusqlite::Result<SocraticExplainResponse> {
     let mut scored_mastery: Vec<(usize, usize, MasteryEntry)> = constitution
         .expertise_map
@@ -236,11 +244,12 @@ pub fn execute_socratic_explain_grounded(
             (cortex_pool_opt, rcu_opt, embedder_opt, cache_opt)
         {
             let (recall, qvec_opt) =
-                crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec(
+                crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec_with_head(
                     cortex_pool,
                     None,
                     rcu,
                     embedder,
+                    decision_head_opt,
                     cache,
                     &RecallRequest {
                         query: req.concept,

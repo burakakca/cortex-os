@@ -34,6 +34,7 @@
       "AX-005"
     ],
     "protected_paths_tier1": [
+      "crates/cortex-core/src/ugate/decision_head*.f16",
       "crates/cortex-sys/**"
     ],
     "external_host_policy": "hands_off",
@@ -50,5 +51,5 @@
   "packs_blake3": {
     "rust-governance-kernel.pack": "f4373f47e19e85b95c6b38140e77d9db7e54a2ce0413e1c8052b7c76b071cc50"
   },
-  "lock_blake3": "b686596c953ddd37e34f3497d9f45d9f4eee834b647c8e5582d8de924d4ade2d"
+  "lock_blake3": "5e35f56830e69f13782ef4d8dd42c1ab1ca47564726d4bd7a9030301e093aa73"
 }
