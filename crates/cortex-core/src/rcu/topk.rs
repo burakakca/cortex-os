@@ -114,10 +114,18 @@ pub fn search_snapshot_cosine_top_k_with_floor(
     .0
 }
 
-/// Same as [`search_snapshot_cosine_top_k_with_floor`], also returning the exact lower-median
-/// (`(n - 1) / 2`) cosine similarity across all live recallable egress-allowed nodes in
-/// `namespace` whenever `snap.ivf` is `None` and at least `6` nodes are scored (`Step 5`
-/// language-agnostic hubness calibration).
+/// Robust background similarity distribution statistics computed over all live recallable
+/// egress-allowed nodes in a workspace (`count >= 6`, non-IVF) for language-agnostic hubness
+/// and cross-lingual standout calibration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VectorBgStats {
+    pub count: usize,
+    pub median: f32,
+    pub mad: f32,
+    pub q75: f32,
+}
+
+/// Same as [`search_snapshot_cosine_top_k_with_floor_and_stats`], returning only the lower-median.
 pub fn search_snapshot_cosine_top_k_with_floor_and_median(
     snap: &ActiveSnapshot,
     query_vec: &[f32],
@@ -126,6 +134,28 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_median(
     top_k: usize,
     min_score: f32,
 ) -> (Vec<(IndexedNode, f32)>, Option<f32>) {
+    let (hits, stats) = search_snapshot_cosine_top_k_with_floor_and_stats(
+        snap,
+        query_vec,
+        namespace,
+        egress_mode,
+        top_k,
+        min_score,
+    );
+    (hits, stats.map(|s| s.median))
+}
+
+/// Same as [`search_snapshot_cosine_top_k_with_floor`], also returning robust background
+/// distribution statistics (`median`, `mad`, `q75`) across all live recallable egress-allowed
+/// nodes in `namespace` whenever `snap.ivf` is `None` and at least `6` nodes are scored.
+pub fn search_snapshot_cosine_top_k_with_floor_and_stats(
+    snap: &ActiveSnapshot,
+    query_vec: &[f32],
+    namespace: &str,
+    egress_mode: &str,
+    top_k: usize,
+    min_score: f32,
+) -> (Vec<(IndexedNode, f32)>, Option<VectorBgStats>) {
     if top_k == 0 || query_vec.len() != snap.dim {
         return (Vec::new(), None);
     }
@@ -227,10 +257,30 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_median(
         }
     }
 
-    let bg_median = if scored_sims.len() >= 6 {
-        let mid = (scored_sims.len() - 1) / 2;
-        let (_, med_ref, _) = scored_sims.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-        Some(*med_ref)
+    let bg_stats = if scored_sims.len() >= 6 {
+        let n = scored_sims.len();
+        let mid = (n - 1) / 2;
+        let median = {
+            let (_, med_ref, _) = scored_sims.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            *med_ref
+        };
+        let q75_idx = ((n - 1) * 3) / 4;
+        let q75 = {
+            let (_, q75_ref, _) =
+                scored_sims.select_nth_unstable_by(q75_idx, |a, b| a.total_cmp(b));
+            *q75_ref
+        };
+        let mut abs_devs: Vec<f32> = scored_sims.iter().map(|&s| (s - median).abs()).collect();
+        let mad = {
+            let (_, mad_ref, _) = abs_devs.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            *mad_ref
+        };
+        Some(VectorBgStats {
+            count: n,
+            median,
+            mad,
+            q75,
+        })
     } else {
         None
     };
@@ -242,7 +292,7 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_median(
         .into_iter()
         .map(|w| (w.node_ref.resolve(snap).clone(), w.score))
         .collect();
-    (hits, bg_median)
+    (hits, bg_stats)
 }
 
 /// Compute exact cosine similarity between `query_vec` and a specific live node `(namespace, uid)`

@@ -15,7 +15,7 @@ pub use crate::db::code_search_store::{
 };
 
 /// Threshold above which `search_code_symbols` strictly avoids `LIKE '%tok%'` fallback scans.
-const SMALL_REPO_LIKE_FALLBACK_MAX_ROWS: i64 = 5_000;
+pub(super) const SMALL_REPO_LIKE_FALLBACK_MAX_ROWS: i64 = 5_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeContextSymbolHit {
@@ -404,6 +404,10 @@ fn search_code_symbols_for_paths_with_stats(
         return Ok(Vec::new());
     }
 
+    if path_stats.indexed_paths_lower.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let fetch_limit = if norm_active.is_empty() {
         limit
     } else {
@@ -441,7 +445,22 @@ fn search_code_symbols_for_paths_with_stats(
     } else {
         Vec::new()
     };
-    let fts_tokens = filter_search_tokens(&spec.tokens);
+    let base_fts_tokens = filter_search_tokens(&spec.tokens);
+    let (fts_tokens, pruned_ubiquitous_tokens) = if spec.is_multiword_non_code_prose
+        && spec.ws_word_count >= 4
+        && path_stats.symbol_df_ready
+        && !path_stats.ubiquitous_symbol_tokens.is_empty()
+    {
+        let pruned: Vec<String> = base_fts_tokens
+            .iter()
+            .filter(|tok| !path_stats.ubiquitous_symbol_tokens.contains(tok.as_str()))
+            .cloned()
+            .collect();
+        let did_prune = pruned.len() < base_fts_tokens.len();
+        (pruned, did_prune)
+    } else {
+        (base_fts_tokens.clone(), false)
+    };
     let sql_candidate_cap = collect_cap.saturating_mul(2).clamp(24, 64);
     let ctx = CodeSearchCtx {
         namespace,
@@ -453,15 +472,11 @@ fn search_code_symbols_for_paths_with_stats(
     };
     let mut collector = CandidateCollector::with_capacity(collect_cap);
 
-    let has_fts: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'scip_symbols_fts')",
-        [],
-        |row| row.get(0),
-    )?;
+    let has_fts = path_stats.has_fts;
 
     let mut matched_explicit_target = false;
     let mut fts_primary_stmt = if has_fts && !spec.tokens.is_empty() {
-        Some(conn.prepare(
+        Some(conn.prepare_cached(
             "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
              FROM scip_symbols_fts f
              JOIN scip_symbols s ON s.rowid = f.rowid
@@ -482,7 +497,7 @@ fn search_code_symbols_for_paths_with_stats(
 
     // Phase 1 (`PrimaryIdent`): per-token FTS5 when `>= 2` explicit primary code identifiers exist,
     // excluding `::`-only module/crate prefixes so qualified leaves stay Rank #1 (`DF-317-04`).
-    if let Some(stmt) = fts_primary_stmt.as_mut()
+    if let Some(stmt) = fts_primary_stmt.as_deref_mut()
         && !primary_fts_tokens.is_empty()
     {
         let filtered_primary: Vec<String> = primary_fts_tokens
@@ -547,7 +562,7 @@ fn search_code_symbols_for_paths_with_stats(
 
     // Phase 3 (`SecondaryProse` when Phase 1/2 matched explicit targets, else general fallback).
     if matched_explicit_target {
-        if let Some(stmt) = fts_primary_stmt.as_mut()
+        if let Some(stmt) = fts_primary_stmt.as_deref_mut()
             && spec.ws_word_count >= 4
         {
             let covered_files_lower = collector.covered_files_lower();
@@ -568,7 +583,7 @@ fn search_code_symbols_for_paths_with_stats(
             }
         }
     } else {
-        if let Some(stmt) = fts_primary_stmt.as_mut()
+        if let Some(stmt) = fts_primary_stmt.as_deref_mut()
             && let Some(fts_expr) =
                 build_combined_fts5_query(&fts_tokens, |tok| spec.token_allows_prefix(tok))
         {
@@ -582,23 +597,31 @@ fn search_code_symbols_for_paths_with_stats(
                 &mut collector,
             )?;
 
-            // Secondary definition fallback keeps `Reference` excluded (`DF-Q5a`).
-            if collector.len() == 0 {
-                let mut fts_defs_stmt = conn.prepare(
-                    "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
-                     FROM scip_symbols_fts f
-                     JOIN scip_symbols s ON s.rowid = f.rowid
-                     WHERE f.scip_symbols_fts MATCH ?1
-                       AND s.namespace = ?2
-                       AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
-                       AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
-                       AND s.symbol NOT LIKE 'local %'
-                       AND s.symbol NOT LIKE '%/impl#[%]'
-                       AND NOT (lower(s.display_name) = 'crate'
-                         AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
-                     ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
-                     LIMIT ?4",
+            if collector.len() == 0
+                && pruned_ubiquitous_tokens
+                && let Some(fallback_expr) =
+                    build_combined_fts5_query(&base_fts_tokens, |tok| spec.token_allows_prefix(tok))
+            {
+                run_fts_candidates(
+                    stmt,
+                    &fallback_expr,
+                    &ctx,
+                    TargetGroup::General,
+                    collect_cap.saturating_sub(collector.len()),
+                    true,
+                    &mut collector,
                 )?;
+            }
+
+            // Secondary Field/Variable definition fallback runs only for explicit code/path
+            // queries or short lookups, preventing multi-word natural prose from scanning FTS5
+            // twice or surfacing unrelated struct fields.
+            let allow_field_var_fallback = !spec.primary_code_tokens.is_empty()
+                || !spec.path_cores.is_empty()
+                || spec.ws_word_count < 4;
+            if collector.len() == 0 && allow_field_var_fallback {
+                let mut fts_defs_stmt =
+                    conn.prepare_cached(super::code_search_rank::FTS_DEFS_FALLBACK_SQL)?;
                 run_fts_candidates(
                     &mut fts_defs_stmt,
                     &fts_expr,
@@ -613,7 +636,7 @@ fn search_code_symbols_for_paths_with_stats(
             // Explicit-identifier-only `Reference` fallback directly against `scip_symbols`
             // (since `Reference` stubs are excluded from `scip_symbols_fts` to avoid index bloat).
             if collector.len() == 0 && !spec.primary_code_tokens.is_empty() {
-                let mut ref_lookup_stmt = conn.prepare(
+                let mut ref_lookup_stmt = conn.prepare_cached(
                     "SELECT file_path, symbol, kind, display_name, doc_summary
                      FROM scip_symbols
                      WHERE namespace = ?1
@@ -669,33 +692,17 @@ fn search_code_symbols_for_paths_with_stats(
             } else {
                 fts_tokens.clone()
             };
-            let exceeds_small_cap: bool = if like_tokens.is_empty() {
+            let exceeds_small_cap = if like_tokens.is_empty() {
                 true
             } else if has_fts {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM scip_symbols WHERE namespace = ?1 LIMIT 1 OFFSET ?2)",
-                    params![namespace, SMALL_REPO_LIKE_FALLBACK_MAX_ROWS],
-                    |row| row.get(0),
-                )?
+                path_stats.exceeds_small_cap
             } else {
                 false
             };
 
             if !exceeds_small_cap {
-                let mut sym_primary_stmt = conn.prepare(
-                    "SELECT file_path, symbol, kind, display_name, doc_summary
-                     FROM scip_symbols
-                     WHERE namespace = ?1
-                       AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-                       AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
-                       AND symbol NOT LIKE 'local %'
-                       AND symbol NOT LIKE '%/impl#[%]'
-                       AND NOT (lower(display_name) = 'crate'
-                         AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
-                       AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
-                     ORDER BY rowid ASC
-                     LIMIT ?4",
-                )?;
+                let mut sym_primary_stmt =
+                    conn.prepare_cached(super::code_search_rank::SYM_PRIMARY_LIKE_SQL)?;
                 run_like_candidates(
                     &mut sym_primary_stmt,
                     &like_tokens,
@@ -705,20 +712,8 @@ fn search_code_symbols_for_paths_with_stats(
                 )?;
 
                 if collector.len() == 0 {
-                    let mut sym_defs_stmt = conn.prepare(
-                        "SELECT file_path, symbol, kind, display_name, doc_summary
-                         FROM scip_symbols
-                         WHERE namespace = ?1
-                           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-                           AND kind NOT IN ('Reference', 'Local', 'Parameter')
-                           AND symbol NOT LIKE 'local %'
-                           AND symbol NOT LIKE '%/impl#[%]'
-                           AND NOT (lower(display_name) = 'crate'
-                             AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
-                           AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
-                         ORDER BY rowid ASC
-                         LIMIT ?4",
-                    )?;
+                    let mut sym_defs_stmt =
+                        conn.prepare_cached(super::code_search_rank::SYM_DEFS_LIKE_SQL)?;
                     run_like_candidates(
                         &mut sym_defs_stmt,
                         &like_tokens,
@@ -3316,5 +3311,44 @@ mod tests {
         drop(conn_a);
         drop(pool);
         std::fs::remove_dir_all(&dir).expect("clean dir removal after pool drop");
+    }
+
+    #[test]
+    fn multiword_natural_prose_skips_field_fallback_while_direct_field_identifier_recalls() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            "ns-field",
+            Sensitivity::Public,
+            &ScipSymbol {
+                file_path: "crates/cortex-cli/src/ipc/protocol.rs".to_string(),
+                symbol: "rust-analyzer cargo cli 1.0 ipc/protocol/IngestResp#duplicate_dropped."
+                    .to_string(),
+                kind: "Field".to_string(),
+                display_name: "duplicate_dropped".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("upsert field");
+
+        let prose_hits = search_code_symbols(
+            &conn,
+            "ns-field",
+            "cloud_llm",
+            "What is the canonical unit equivalence policy that prevents rules from being silently dropped as duplicates?",
+            8,
+        )
+        .expect("prose search");
+        assert!(
+            prose_hits.is_empty(),
+            "multi-word natural prose must not fall back to Field rows: {prose_hits:?}"
+        );
+
+        let direct_hits =
+            search_code_symbols(&conn, "ns-field", "cloud_llm", "duplicate_dropped", 8)
+                .expect("direct field search");
+        assert_eq!(direct_hits.len(), 1);
+        assert_eq!(direct_hits[0].display_name, "duplicate_dropped");
     }
 }

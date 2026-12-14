@@ -463,7 +463,7 @@ pub(crate) fn lower_token_into(tok: &str, buf: &mut String) {
 
 /// Returns `true` when `raw_query` explicitly cites `uid` on non-identifier token boundaries
 /// (case-insensitive, preventing `"ADR-10"` from falsely matching `"ADR-1"`).
-pub(crate) fn query_explicitly_mentions_uid(raw_query: &str, uid: &str) -> bool {
+pub fn query_explicitly_mentions_uid(raw_query: &str, uid: &str) -> bool {
     let uid_low = uid.trim().to_ascii_lowercase();
     if uid_low.len() < 3 {
         return false;

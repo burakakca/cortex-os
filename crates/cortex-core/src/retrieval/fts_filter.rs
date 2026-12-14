@@ -11,7 +11,7 @@ use super::fts_conjunction::{
 use super::fts_match::{FtsQueryMatcher, collect_query_raw_tokens, is_informative_sibling_df};
 use crate::rcu::ActiveSnapshot;
 use crate::rcu::topk::snapshot_cosine_for_uid;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Secondary semantic cosine floor applied to FTS-only hits under neural E5, bypassed when the
 /// query explicitly cites a node UID or matches a rare directly code-shaped token.
@@ -140,6 +140,7 @@ pub(super) struct ScoredFtsHit {
     pub(super) compound_sibling_matches: Vec<usize>,
     pub(super) dominated_single_sub: bool,
     pub(super) rare_code_matches: usize,
+    pub(super) normative_rare_code_count: usize,
     pub(super) disc_title_matches: usize,
     pub(super) dominant_heading_disc_matches: usize,
     pub(super) disc_matches: usize,
@@ -148,6 +149,23 @@ pub(super) struct ScoredFtsHit {
     pub(super) weighted_idf_score: f64,
 }
 
+pub(super) struct FtsFilterOutput {
+    pub(super) hits: Vec<FtsSearchHit>,
+    pub(super) normative_rare_code_counts: HashMap<String, usize>,
+}
+
+#[inline]
+fn is_ultra_rare_code_exact_df(exact_df: usize, total_docs: usize) -> bool {
+    total_docs >= 4
+        && exact_df >= 1
+        && if total_docs >= 6 {
+            is_ultra_rare_df(exact_df, total_docs)
+        } else {
+            exact_df == 1
+        }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     snap: &ActiveSnapshot,
@@ -160,13 +178,45 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     vec_uid_set: &HashSet<&str>,
     fts_hits: Vec<FtsSearchHit>,
 ) -> Vec<FtsSearchHit> {
+    filter_fts_hits_with_rare_code_metadata(
+        snap,
+        namespace,
+        effective_egress,
+        raw_query,
+        is_neural_e5,
+        query_vec,
+        vec_bg_median,
+        vec_uid_set,
+        fts_hits,
+    )
+    .hits
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_fts_hits_with_rare_code_metadata(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    raw_query: &str,
+    is_neural_e5: bool,
+    query_vec: &[f32],
+    vec_bg_median: Option<f32>,
+    vec_uid_set: &HashSet<&str>,
+    fts_hits: Vec<FtsSearchHit>,
+) -> FtsFilterOutput {
     if fts_hits.is_empty() {
-        return fts_hits;
+        return FtsFilterOutput {
+            hits: fts_hits,
+            normative_rare_code_counts: HashMap::new(),
+        };
     }
 
     let mut raw_tokens = collect_query_raw_tokens(raw_query, false);
     if raw_tokens.is_empty() {
-        return fts_hits;
+        return FtsFilterOutput {
+            hits: fts_hits,
+            normative_rare_code_counts: HashMap::new(),
+        };
     }
 
     let live_nodes = super::collect_live_namespace_nodes(snap, namespace, effective_egress);
@@ -176,16 +226,74 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     }
     let matcher = FtsQueryMatcher::from_raw_tokens(raw_tokens);
     let num_tokens = matcher.len();
-    if num_tokens < 2 {
-        return fts_hits;
+    if num_tokens == 0 {
+        return FtsFilterOutput {
+            hits: fts_hits,
+            normative_rare_code_counts: HashMap::new(),
+        };
     }
 
     let conj_state = build_corpus_conjunction_state(&live_nodes, &matcher);
     let df = &conj_state.df;
+    let parent_df = &conj_state.non_steelman_df;
 
-    let active_num_tokens = matcher.active_len(df);
-    if active_num_tokens < 2 {
-        return fts_hits;
+    if num_tokens < 2 {
+        let mut normative_rare_code_counts = HashMap::new();
+        let entry = &matcher.entries()[0];
+        if entry.is_code && is_ultra_rare_code_exact_df(conj_state.exact_df[0], total_docs) {
+            let mut tok_buf = String::with_capacity(64);
+            let mut fold_buf = String::with_capacity(64);
+            for hit in &fts_hits {
+                let mut in_title = false;
+                let mut in_decision_exact = false;
+                let mut in_body_exact = false;
+                let mut has_decision_section = false;
+                for_each_fts_token(&hit.node.title, false, &mut tok_buf, |tok, _, _, _| {
+                    matcher.for_each_match(tok, &mut fold_buf, |_, is_exact| {
+                        if is_exact {
+                            in_title = true;
+                        }
+                        true
+                    })
+                });
+                for_each_non_steelman_line(&hit.node.body, |line, _, _, in_decision| {
+                    has_decision_section |= in_decision;
+                    for_each_fts_token(line, false, &mut tok_buf, |tok, _, _, _| {
+                        matcher.for_each_match(tok, &mut fold_buf, |_, is_exact| {
+                            if is_exact {
+                                in_body_exact = true;
+                                if in_decision {
+                                    in_decision_exact = true;
+                                }
+                            }
+                            true
+                        })
+                    });
+                });
+                if in_title || if has_decision_section { in_decision_exact } else { in_body_exact } {
+                    normative_rare_code_counts.insert(hit.node.uid.clone(), 1);
+                }
+            }
+        }
+        return FtsFilterOutput {
+            hits: fts_hits,
+            normative_rare_code_counts,
+        };
+    }
+
+    let active_num_tokens = matcher.active_len(parent_df);
+    if active_num_tokens == 0 {
+        return FtsFilterOutput {
+            hits: fts_hits,
+            normative_rare_code_counts: HashMap::new(),
+        };
+    }
+    let single_active_parent_mode = active_num_tokens == 1 && num_tokens > active_num_tokens;
+    if active_num_tokens < 2 && !single_active_parent_mode {
+        return FtsFilterOutput {
+            hits: fts_hits,
+            normative_rare_code_counts: HashMap::new(),
+        };
     }
 
     let entries = matcher.entries();
@@ -195,7 +303,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     let mut ultra_rare_long: Vec<bool> = vec![false; num_tokens];
     let mut ultra_rare_long_count = 0usize;
     for (idx, entry) in entries.iter().enumerate() {
-        if matcher.is_suppressed_by_seen_parent(idx, df) {
+        if matcher.is_suppressed_by_seen_parent(idx, parent_df) {
             continue;
         }
         let doc_freq = df[idx];
@@ -234,20 +342,25 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     }
     let total_len4_query = len4_indices.len();
 
-    if !has_any_disc
+    if !single_active_parent_mode
+        && !has_any_disc
         && total_len4_query < 2
         && !conj_state.can_form_conjunction
         && !fts_hits
             .iter()
             .any(|h| query_explicitly_mentions_uid(raw_query, &h.node.uid))
     {
-        return Vec::new();
+        return FtsFilterOutput {
+            hits: Vec::new(),
+            normative_rare_code_counts: HashMap::new(),
+        };
     }
 
     let long_prose_query = active_num_tokens >= 6;
-    let track_compound_dominance = total_docs >= 6 && matcher.has_unseen_compound_parent(df);
+    let track_compound_dominance = total_docs >= 6 && matcher.has_unseen_compound_parent(parent_df);
     let mut title_matched: Vec<bool> = vec![false; num_tokens];
     let mut h3_matched: Vec<bool> = vec![false; num_tokens];
+    let mut decision_exact_matched: Vec<bool> = vec![false; num_tokens];
     let mut body_matched: Vec<usize> = vec![0; num_tokens];
     let mut exact_matched: Vec<bool> = vec![false; num_tokens];
     let mut line_ultra_rare: HashSet<usize> = HashSet::with_capacity(ultra_rare_long_count);
@@ -260,6 +373,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
 
         title_matched.fill(false);
         h3_matched.fill(false);
+        decision_exact_matched.fill(false);
         body_matched.fill(0);
         exact_matched.fill(false);
         for_each_fts_token(&hit.node.title, false, &mut tok_buf, |tok, _, _, _| {
@@ -272,8 +386,10 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             })
         });
 
+        let mut has_decision_section = false;
         let mut ultra_rare_same_line_pair = false;
-        for_each_non_steelman_line(&hit.node.body, |line, in_fence, is_decision_h3| {
+        for_each_non_steelman_line(&hit.node.body, |line, in_fence, is_decision_h3, in_decision| {
+            has_decision_section |= in_decision;
             let trimmed = line.trim();
             let check_same_line_ultra_rare = !ultra_rare_same_line_pair
                 && ultra_rare_long_count >= 2
@@ -291,6 +407,9 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                     body_matched[idx] += 1;
                     if is_exact {
                         exact_matched[idx] = true;
+                        if in_decision {
+                            decision_exact_matched[idx] = true;
+                        }
                     }
                     if is_decision_h3 {
                         h3_matched[idx] = true;
@@ -318,6 +437,8 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         let mut has_ultra_rare_dominant_heading = false;
         let mut long_title_disc_matches = 0usize;
         let mut rare_code_matches = 0usize;
+        let mut normative_rare_code_count = 0usize;
+        let mut matched_active_non_steelman = false;
         let mut has_rare_disc_match = false;
         let mut has_ultra_rare_disc_match = false;
         let mut weighted_idf_score = 0.0f64;
@@ -327,12 +448,29 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             let in_primary_title = title_matched[idx];
             let in_any_heading = in_primary_title || h3_matched[idx];
             let body_tf = body_matched[idx];
+            let suppressed_sub = matcher.is_suppressed_by_seen_parent(idx, parent_df);
+            if !suppressed_sub && (in_any_heading || body_tf > 0) {
+                matched_active_non_steelman = true;
+                if entry.is_code
+                    && !matcher.is_synthetic_subtoken(idx)
+                    && exact_matched[idx]
+                    && is_ultra_rare_code_exact_df(conj_state.exact_df[idx], total_docs)
+                    && (in_primary_title
+                        || if has_decision_section {
+                            decision_exact_matched[idx]
+                        } else {
+                            body_tf > 0
+                        })
+                {
+                    normative_rare_code_count += 1;
+                }
+            }
             if track_compound_dominance
                 && (in_any_heading || body_tf > 0)
-                && !matcher.is_suppressed_by_seen_parent(idx, df)
+                && !suppressed_sub
                 && (exact_matched[idx] || is_rare_df(df[idx], total_docs))
             {
-                let has_unseen_origin = matcher.has_unseen_compound_origin(idx, df);
+                let has_unseen_origin = matcher.has_unseen_compound_origin(idx, parent_df);
                 if !matcher.is_synthetic_subtoken(idx)
                     && !has_unseen_origin
                     && (discriminative[idx]
@@ -509,6 +647,8 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             };
         let admitted = if explicit_uid || homogeneous_majority_match || selective_code_conjunction {
             true
+        } else if single_active_parent_mode {
+            matched_active_non_steelman
         } else if active_num_tokens == 2 {
             disc_matches >= 2 || disc_title_matches >= 1 || rare_code_matches >= 1
         } else if long_prose_query {
@@ -547,6 +687,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 compound_sibling_matches,
                 dominated_single_sub: false,
                 rare_code_matches,
+                normative_rare_code_count,
                 disc_title_matches,
                 dominant_heading_disc_matches,
                 disc_matches,
@@ -560,14 +701,19 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     // Post-admission per-parent sub-token dominance, relative-to-top-hit corpus-IDF tail pruning,
     // and blended IDF/BM25 re-ranking.
     if total_docs >= 6 && scored.len() >= 2 {
-        apply_multi_subtoken_competition(&mut scored, &matcher, df);
+        apply_multi_subtoken_competition(&mut scored, &matcher, parent_df);
     }
     if total_docs >= 6 && scored.len() >= 2 {
         let best_idf_score = scored
             .iter()
             .map(|s| s.disc_idf_score)
             .fold(0.0f64, f64::max);
-        if best_idf_score >= 1.50 {
+        let best_rare_code = scored
+            .iter()
+            .map(|s| s.rare_code_matches)
+            .max()
+            .unwrap_or(0);
+        if best_idf_score >= 1.50 || best_rare_code > 0 {
             let floor = (best_idf_score * 0.35).min(1.60);
             scored.retain(|s| {
                 s.explicit_uid
@@ -612,7 +758,18 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         });
     }
 
-    scored.into_iter().map(|s| s.hit).collect()
+    let mut normative_rare_code_counts = HashMap::new();
+    let mut hits = Vec::with_capacity(scored.len());
+    for s in scored {
+        if s.normative_rare_code_count > 0 {
+            normative_rare_code_counts.insert(s.hit.node.uid.clone(), s.normative_rare_code_count);
+        }
+        hits.push(s.hit);
+    }
+    FtsFilterOutput {
+        hits,
+        normative_rare_code_counts,
+    }
 }
 
 #[cfg(test)]

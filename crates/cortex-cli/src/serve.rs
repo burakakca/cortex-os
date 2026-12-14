@@ -16,7 +16,9 @@ pub use lifecycle::{
     acquire_daemon_listener, acquire_daemon_listener_guarded, serve_with_listener,
     validate_hello_frame,
 };
-pub use session_dedup::{derive_session_nonce_hex, SessionDedupCache, MAX_SESSION_DEDUP_ENTRIES};
+pub use session_dedup::{
+    ActiveNodeClauseMeta, SessionDedupCache, derive_session_nonce_hex, MAX_SESSION_DEDUP_ENTRIES,
+};
 
 use crate::ipc::{
     compute_binary_build_hash, IngestTranscriptRequest, IngestTranscriptResponse, RunScipRequest,
@@ -121,7 +123,10 @@ pub struct BackendRecallOutput {
     pub envelope: RecallEnvelopeData,
     pub code_db_latency_us: u64,
     pub code_db_timed_out: bool,
+    pub cache_hit: bool,
+    pub chatter_abstained: bool,
     pub node_wal_seqs: HashMap<String, u64>,
+    pub node_clause_meta: HashMap<String, ActiveNodeClauseMeta>,
 }
 
 pub trait RecallBackend: Send + Sync + 'static {
@@ -248,7 +253,9 @@ pub struct CortexCoreBackend {
     pub(crate) cortex_home_override: Option<PathBuf>,
     pub(crate) scip_cache_watermarks: (u64, u64),
     pub(crate) scip_coordinator: Arc<WorkspaceScipCoordinator<RunScipResponse>>,
+    pub(crate) foreground_activity: Arc<ingest_worker::ForegroundActivityTracker>,
     pub(crate) ingest_worker: ingest_worker::TranscriptIngestWorker,
+    pub(crate) startup_warmup: backend_ops_scip::StartupNeuralWarmup,
     pub(crate) embedder_mode: crate::neural_embed::EmbedderSelectionMode,
     pub(crate) local_endpoint_verified: AtomicBool,
 }
@@ -256,7 +263,11 @@ pub struct CortexCoreBackend {
 impl CortexCoreBackend {
     pub fn new(engine: Arc<CortexEngine>) -> Self {
         let initial_wal = engine.rcu().load_snapshot().last_wal_seq;
-        let ingest_worker = ingest_worker::TranscriptIngestWorker::new(Arc::clone(&engine));
+        let foreground_activity = Arc::new(ingest_worker::ForegroundActivityTracker::default());
+        let ingest_worker = ingest_worker::TranscriptIngestWorker::with_foreground_tracker(
+            Arc::clone(&engine),
+            Arc::clone(&foreground_activity),
+        );
         Self {
             engine,
             synced_wal_seq: Mutex::new(initial_wal),
@@ -268,7 +279,9 @@ impl CortexCoreBackend {
             cortex_home_override: None,
             scip_cache_watermarks: (SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES),
             scip_coordinator: Arc::new(WorkspaceScipCoordinator::new(DEFAULT_DEBOUNCE_WINDOW)),
+            foreground_activity,
             ingest_worker,
+            startup_warmup: backend_ops_scip::StartupNeuralWarmup::default(),
             embedder_mode: crate::neural_embed::EmbedderSelectionMode::Auto,
             local_endpoint_verified: AtomicBool::new(false),
         }

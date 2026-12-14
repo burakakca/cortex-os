@@ -726,6 +726,8 @@ mod tests {
                 indexed_paths_lower: vec![path.to_string()],
                 indexed_paths_raw_by_lower: HashMap::new(),
                 symbol_df_ready: ready,
+                has_fts: true,
+                exceeds_small_cap: false,
             })
         };
         let key_v1 = PathStatsCacheKey {

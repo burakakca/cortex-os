@@ -150,6 +150,74 @@ impl InferencePermitPool {
     }
 }
 
+/// Leaf lock tracker allowing background neural work (`TranscriptIngestWorker` and startup
+/// warmup) to yield cleanly between units of work whenever foreground RPCs are active.
+#[derive(Default)]
+pub struct ForegroundActivityTracker {
+    active_count: Mutex<usize>,
+    cvar: Condvar,
+}
+
+pub struct ForegroundActivityGuard<'a> {
+    tracker: &'a ForegroundActivityTracker,
+}
+
+impl Drop for ForegroundActivityGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self
+            .tracker
+            .active_count
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.tracker.cvar.notify_all();
+        }
+    }
+}
+
+impl ForegroundActivityTracker {
+    pub fn enter(&self) -> ForegroundActivityGuard<'_> {
+        let mut count = self.active_count.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_add(1);
+        ForegroundActivityGuard { tracker: self }
+    }
+
+    pub fn notify_all(&self) {
+        let _guard = self.active_count.lock().unwrap_or_else(|e| e.into_inner());
+        self.cvar.notify_all();
+    }
+
+    pub fn wait_while_busy(
+        &self,
+        max_wait: std::time::Duration,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) {
+        if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + max_wait;
+        let mut count = self.active_count.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next_count, wait_res) = self
+                .cvar
+                .wait_timeout(count, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            count = next_count;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
 /// Spawn a dedicated OS worker thread (e.g. SQLite writer or file watcher) with a `2 MiB` stack.
 pub fn spawn_cortex_worker<F, T>(name: &str, f: F) -> std::io::Result<thread::JoinHandle<T>>
 where

@@ -319,57 +319,15 @@ fn fetch_hook_recall_classified(
             );
             HookRecallOutcome::new(xml, outcome_kind, true)
         }
-        Ok(Err(HookConnectError::AuthOrProtocol(ref err))) => {
-            let msg = err.to_string();
-            if msg.contains("POLICY_EGRESS_DENIED") {
-                HookRecallOutcome::new(
-                    Some(build_strictly_local_suppressed_notice_xml()),
-                    "strictly_local_suppressed",
-                    true,
-                )
-            } else if msg.contains("POLICY_TAMPER_DETECTED") {
-                HookRecallOutcome::new(
-                    Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
-                        &msg,
-                    )),
-                    "policy_tamper",
-                    true,
-                )
-            } else if let Some(code) = extract_anchored_hello_mismatch_code(&msg) {
-                let first_notice_for_session = should_emit_mismatch_notice_once_for_workspace(
-                    effective_ws,
-                    session_id.as_deref(),
-                    &code,
-                );
-                if first_notice_for_session
-                    && let Some(notice) = format_hook_mismatch_stderr_notice(&msg)
-                {
-                    eprintln!("{notice}");
-                }
-                let xml = match build_stateless_offline_xml_fallback_deduped_with_epoch(
-                    effective_ws,
-                    query,
-                    session_id.as_deref(),
-                    compaction_epoch.as_deref(),
-                ) {
-                    StatelessFallbackOutcome::Emit(raw_xml) => {
-                        Some(attach_daemon_mismatch_notice_xml(&code, Some(raw_xml)))
-                    }
-                    StatelessFallbackOutcome::AlreadyEmittedForSession => None,
-                    StatelessFallbackOutcome::NoLocalSnapshot => {
-                        first_notice_for_session
-                            .then(|| attach_daemon_mismatch_notice_xml(&code, None))
-                    }
-                };
-                // Keep `outcome_kind = "ipc_error_or_timeout"` so telemetry still alerts on stale
-                // daemon mismatches, while setting `allow_step_commit = true` so subsequent steps
-                // of the same turn skip cleanly instead of looping on deterministic mismatches.
-                HookRecallOutcome::new(xml, "ipc_error_or_timeout", true)
-            } else {
-                HookRecallOutcome::new(None, "ipc_error_or_timeout", false)
-            }
-        }
-        Ok(Ok(Err(_))) | Err(_) => {
+        Ok(Err(HookConnectError::AuthOrProtocol(ref err)))
+        | Ok(Ok(Err(ref err))) => classify_auth_or_protocol_error(
+            err,
+            effective_ws,
+            query,
+            session_id.as_deref(),
+            compaction_epoch.as_deref(),
+        ),
+        Err(_) => {
             if record_timeout_and_should_fallback(effective_ws, session_id.as_deref(), query) {
                 let (xml, _fallback_kind) = resolve_stateless_offline_fallback_classified(
                     effective_ws,
@@ -381,6 +339,66 @@ fn fetch_hook_recall_classified(
             }
             HookRecallOutcome::new(None, "ipc_error_or_timeout", false)
         }
+    }
+}
+
+fn classify_auth_or_protocol_error(
+    err: &std::io::Error,
+    effective_ws: &Path,
+    query: &str,
+    session_id: Option<&str>,
+    compaction_epoch: Option<&str>,
+) -> HookRecallOutcome {
+    let msg = err.to_string();
+    if msg.contains("POLICY_TAMPER_DETECTED") {
+        HookRecallOutcome::new(
+            Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(&msg)),
+            "policy_tamper",
+            true,
+        )
+    } else if msg.contains("POLICY_EGRESS_DENIED") {
+        HookRecallOutcome::new(
+            Some(build_strictly_local_suppressed_notice_xml()),
+            "strictly_local_suppressed",
+            true,
+        )
+    } else if let Some(code) = extract_anchored_hello_mismatch_code(&msg) {
+        let first_notice_for_session =
+            should_emit_mismatch_notice_once_for_workspace(effective_ws, session_id, &code);
+        if first_notice_for_session
+            && let Some(notice) = format_hook_mismatch_stderr_notice(&msg)
+        {
+            eprintln!("{notice}");
+        }
+        let xml = match build_stateless_offline_xml_fallback_deduped_with_epoch(
+            effective_ws,
+            query,
+            session_id,
+            compaction_epoch,
+        ) {
+            StatelessFallbackOutcome::Emit(raw_xml) => {
+                Some(attach_daemon_mismatch_notice_xml(&code, Some(raw_xml)))
+            }
+            StatelessFallbackOutcome::AlreadyEmittedForSession => None,
+            StatelessFallbackOutcome::NoLocalSnapshot => {
+                first_notice_for_session.then(|| attach_daemon_mismatch_notice_xml(&code, None))
+            }
+        };
+        HookRecallOutcome::new(xml, "ipc_error_or_timeout", true)
+    } else if err.kind() == std::io::ErrorKind::TimedOut {
+        if record_timeout_and_should_fallback(effective_ws, session_id, query) {
+            let (xml, _fallback_kind) = resolve_stateless_offline_fallback_classified(
+                effective_ws,
+                query,
+                session_id,
+                compaction_epoch,
+            );
+            HookRecallOutcome::new(xml, "ipc_error_or_timeout", true)
+        } else {
+            HookRecallOutcome::new(None, "ipc_error_or_timeout", false)
+        }
+    } else {
+        HookRecallOutcome::new(None, "ipc_error_or_timeout", false)
     }
 }
 
@@ -655,6 +673,8 @@ mod tests {
             total_latency_us: 50,
             code_db_latency_us: 0,
             code_db_timed_out: false,
+            cache_hit: false,
+            chatter_abstained: false,
         };
         assert!(extract_non_empty_recall_xml(with_grant).is_some());
 
@@ -671,6 +691,8 @@ mod tests {
             total_latency_us: 50,
             code_db_latency_us: 0,
             code_db_timed_out: false,
+            cache_hit: false,
+            chatter_abstained: false,
         };
         assert!(extract_non_empty_recall_xml(empty).is_none());
     }
@@ -785,5 +807,69 @@ mod tests {
         assert!(merged.ends_with("</cortex_context_0123456789abcdef0123456789abcdef>"));
         assert!(merged.contains("ADR-1"));
         assert!(merged.contains("code=\"BUILD_HASH_MISMATCH\""));
+    }
+
+    #[test]
+    fn connect_hello_timeout_feeds_circuit_breaker_while_auth_denial_stays_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx-hooks-cb-timeout-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let c = cortex_core::build_constitution_from_template(
+            cortex_core::PolicyTemplateKind::Balanced,
+            Some("cb-test"),
+        );
+        c.write_to_workspace_nofollow(&dir).unwrap();
+
+        let query = "parameterized SQL queries";
+        let sid = Some("sess-cb-timeout");
+        // 1. Genuine auth error never trips the timeout circuit breaker even after repeated hits.
+        let auth_err = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "HELLO rejected (PEER_CRED_DENIED): uid mismatch",
+        );
+        for _ in 0..3 {
+            let out = classify_auth_or_protocol_error(&auth_err, &dir, query, sid, None);
+            assert!(out.xml.is_none());
+            assert!(!out.allow_step_commit);
+        }
+        assert!(
+            !is_timeout_circuit_open(&dir, sid, query),
+            "auth failures must never trip the timeout circuit breaker"
+        );
+
+        // 2. Connect/HELLO `TimedOut` increments the circuit breaker and trips offline fallback
+        //    once consecutive timeouts reach the threshold.
+        let timeout_err =
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "UDS handshake timed out");
+        let mut tripped_fallback = false;
+        for _ in 0..4 {
+            let out = classify_auth_or_protocol_error(&timeout_err, &dir, query, sid, None);
+            if out.allow_step_commit && out.xml.is_some() {
+                tripped_fallback = true;
+                break;
+            }
+        }
+        assert!(
+            tripped_fallback && is_timeout_circuit_open(&dir, sid, query),
+            "repeated connect/HELLO timeouts must trip circuit breaker into stateless offline fallback"
+        );
+
+        // 3. Compound error containing both POLICY_EGRESS_DENIED wrapper and POLICY_TAMPER_DETECTED
+        //    must classify as policy_tamper (never downgraded to strictly_local_suppressed).
+        let tamper_wrapped = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "HELLO rejected (POLICY_EGRESS_DENIED): POLICY_TAMPER_DETECTED: invalid locked egress_mode",
+        );
+        let tamper_out = classify_auth_or_protocol_error(&tamper_wrapped, &dir, query, sid, None);
+        assert_eq!(tamper_out.outcome_kind, "policy_tamper");
+
+        reset_timeout_circuit_breaker(&dir, sid, query);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

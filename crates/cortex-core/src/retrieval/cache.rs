@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 pub const QUERY_LRU_CAPACITY: usize = 4096;
 pub const REVOKED_EMBED_LRU_CAPACITY: usize = 512;
 pub const COGNITIVE_EMBED_LRU_CAPACITY: usize = 256;
+pub const QUERY_EMBED_LRU_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct CacheKey {
@@ -29,6 +30,7 @@ pub(super) struct CacheKey {
     pub(super) active_paths: Vec<String>,
     pub(super) path_scope_mode: crate::path_globs::PathGlobScopeMode,
     pub(super) decision_head_fingerprint: Option<u64>,
+    pub(super) include_revoked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -57,9 +59,29 @@ struct CognitiveEmbedKey {
     content_hash: [u8; 32],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct QueryEmbedKey {
+    namespace: String,
+    model_id: String,
+    query_hash: [u8; 32],
+}
+
+fn compute_query_embed_hash(query: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"cortex-query-embed-v1\0");
+    h.update(&(query.len() as u64).to_le_bytes());
+    h.update(query.as_bytes());
+    *h.finalize().as_bytes()
+}
+
 type CognitiveEmbedLruState = (
     VecDeque<CognitiveEmbedKey>,
     HashMap<CognitiveEmbedKey, Arc<[f32]>>,
+);
+
+type QueryEmbedLruState = (
+    VecDeque<QueryEmbedKey>,
+    HashMap<QueryEmbedKey, Arc<[f32]>>,
 );
 
 type RevokedEmbedLruState = (
@@ -68,13 +90,14 @@ type RevokedEmbedLruState = (
 );
 
 /// Bounded `LRU-4096` query response cache + bounded `LRU-512` revoked-passage vector cache
-/// + bounded `LRU-256` cognitive passage vector cache (axioms & `guardian_watch` domains).
+/// + bounded `LRU-256` cognitive passage vector cache + bounded `LRU-128` query vector cache.
 pub struct QueryLruCache {
     capacity: usize,
     recall_generation: AtomicU64,
     inner: Mutex<(VecDeque<CacheKey>, HashMap<CacheKey, RecallResponse>)>,
     revoked_embeds: Mutex<RevokedEmbedLruState>,
     cognitive_embeds: Mutex<CognitiveEmbedLruState>,
+    query_embeds: Mutex<QueryEmbedLruState>,
 }
 
 impl Default for QueryLruCache {
@@ -97,6 +120,10 @@ impl QueryLruCache {
             cognitive_embeds: Mutex::new((
                 VecDeque::with_capacity(COGNITIVE_EMBED_LRU_CAPACITY),
                 HashMap::with_capacity(COGNITIVE_EMBED_LRU_CAPACITY),
+            )),
+            query_embeds: Mutex::new((
+                VecDeque::with_capacity(QUERY_EMBED_LRU_CAPACITY),
+                HashMap::with_capacity(QUERY_EMBED_LRU_CAPACITY),
             )),
         }
     }
@@ -270,5 +297,102 @@ impl QueryLruCache {
             map.insert(key, Arc::clone(&computed));
         }
         computed
+    }
+
+    /// Look up a cached query embedding vector without running inference on miss.
+    pub(crate) fn get_cached_query_vec(
+        &self,
+        namespace: &str,
+        query: &str,
+        embedder: &dyn Embedder,
+    ) -> Option<Vec<f32>> {
+        let expected_dim = embedder.dim();
+        if !embedder.is_neural_e5() || expected_dim == 0 {
+            return None;
+        }
+        let key = QueryEmbedKey {
+            namespace: namespace.to_string(),
+            model_id: embedder.model_id().to_string(),
+            query_hash: compute_query_embed_hash(query),
+        };
+        let mut guard = self.query_embeds.lock().unwrap_or_else(|e| e.into_inner());
+        let (order, map) = &mut *guard;
+        let vec = map.get(&key).cloned()?;
+        if vec.len() != expected_dim || !vec.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if let Some(pos) = order.iter().position(|k| k == &key) {
+            order.remove(pos);
+        }
+        order.push_back(key);
+        Some(vec.to_vec())
+    }
+
+    /// Return the cached query embedding for `(namespace, model_id, query)`, or compute and
+    /// cache it outside the mutex lock so warm `steelman`/`socratic` calls avoid re-embedding.
+    pub(crate) fn get_or_embed_query(
+        &self,
+        namespace: &str,
+        query: &str,
+        embedder: &dyn Embedder,
+    ) -> Vec<f32> {
+        let expected_dim = embedder.dim();
+        if !embedder.is_neural_e5() || expected_dim == 0 {
+            return embedder.embed_query(query);
+        }
+        if let Some(cached) = self.get_cached_query_vec(namespace, query, embedder) {
+            return cached;
+        }
+        let computed = embedder.embed_query(query);
+        if computed.len() == expected_dim && computed.iter().all(|v| v.is_finite()) {
+            let key = QueryEmbedKey {
+                namespace: namespace.to_string(),
+                model_id: embedder.model_id().to_string(),
+                query_hash: compute_query_embed_hash(query),
+            };
+            let stored: Arc<[f32]> = Arc::from(computed.as_slice());
+            let mut guard = self.query_embeds.lock().unwrap_or_else(|e| e.into_inner());
+            let (order, map) = &mut *guard;
+            if map.contains_key(&key) {
+                if let Some(pos) = order.iter().position(|k| k == &key) {
+                    order.remove(pos);
+                }
+            } else if map.len() >= QUERY_EMBED_LRU_CAPACITY
+                && let Some(oldest) = order.pop_front()
+            {
+                map.remove(&oldest);
+            }
+            order.push_back(key.clone());
+            map.insert(key, stored);
+        }
+        computed
+    }
+
+    /// Pre-warm bounded `cognitive_embeds` for every axiom and `guardian_watch` entry in
+    /// `constitution`. Calls `before_each()` before every neural forward pass and aborts
+    /// immediately if it returns `false`.
+    pub fn prewarm_cognitive_passages(
+        &self,
+        namespace: &str,
+        constitution: &crate::exocortex::Constitution,
+        embedder: &dyn Embedder,
+        mut before_each: impl FnMut() -> bool,
+    ) {
+        if !embedder.is_neural_e5() || embedder.dim() == 0 {
+            return;
+        }
+        for ax in &constitution.axioms {
+            if !before_each() {
+                return;
+            }
+            let _ =
+                self.get_or_embed_cognitive_passage(namespace, &ax.id, &ax.statement, embedder);
+        }
+        for g in &constitution.expertise_map.guardian_watch {
+            if !before_each() {
+                return;
+            }
+            let _ = self.get_or_embed_cognitive_passage(namespace, "", &g.domain, embedder);
+        }
     }
 }

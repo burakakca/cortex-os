@@ -508,3 +508,104 @@ pub fn resolve_unambiguous_scip_paths_for_pool(
     let stats = compute_workspace_path_index_for_pool(conn, namespace, egress_mode)?;
     Ok(resolve_unambiguous_scip_paths_from_stats(&stats, &spec, max_paths))
 }
+
+/// Read the `O(1)` `cortex_code.sqlite` cache stamp with an optional deadline without holding
+/// a pooled connection past this call. Fails soft (`Ok((None, true))`) if the budget is already
+/// expired or SQLite returns `SQLITE_INTERRUPT` / `SQLITE_BUSY`.
+pub(crate) fn query_code_db_cache_stamp_opt(
+    preacquired: Option<&crate::db::PooledConnection>,
+    code_pool_opt: Option<&crate::db::SqlitePool>,
+    namespace: &str,
+    code_db_budget: Option<std::time::Duration>,
+) -> rusqlite::Result<(Option<super::code_search_store::CodeDbCacheStamp>, bool)> {
+    if preacquired.is_none() && code_pool_opt.is_none() {
+        return Ok((None, false));
+    }
+    if code_db_budget.is_some_and(|b| b.is_zero()) {
+        return Ok((None, true));
+    }
+    let deadline_opt = code_db_budget.and_then(|b| std::time::Instant::now().checked_add(b));
+    let res = if let Some(conn) = preacquired {
+        let _guard = crate::SqliteDeadlineGuard::install(conn, deadline_opt);
+        super::code_search_store::query_code_db_cache_stamp_for_pool(conn, namespace)
+    } else if let Some(pool) = code_pool_opt {
+        let conn = pool.acquire()?;
+        let _guard = crate::SqliteDeadlineGuard::install(&conn, deadline_opt);
+        super::code_search_store::query_code_db_cache_stamp_for_pool(&conn, namespace)
+    } else {
+        return Ok((None, false));
+    };
+    match res {
+        Ok(stamp) => Ok((Some(stamp), false)),
+        Err(err) if crate::is_sqlite_interrupted(&err) || is_sqlite_busy_or_locked(&err) => {
+            Ok((None, true))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(
+                f.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+/// Execute post-embed SCIP symbol search, acquiring a pooled connection only for the SQLite
+/// query and returning the live post-embed cache stamp so `QueryLruCache` stays exact even if
+/// concurrent SCIP writes occurred while query embedding ran.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_post_embed_scip_lookup(
+    preacquired: Option<&crate::db::PooledConnection>,
+    code_pool_opt: Option<&crate::db::SqlitePool>,
+    namespace: &str,
+    effective_egress: &str,
+    query: &str,
+    active_paths: &[String],
+    limit: usize,
+    deadline_opt: Option<std::time::Instant>,
+) -> rusqlite::Result<(
+    Vec<super::code_search::CodeContextSymbolHit>,
+    bool,
+    bool,
+    Option<super::code_search_store::CodeDbCacheStamp>,
+)> {
+    if preacquired.is_none() && code_pool_opt.is_none() {
+        return Ok((Vec::new(), false, true, None));
+    }
+    if deadline_opt.is_some_and(|dl| std::time::Instant::now() >= dl) {
+        return Ok((Vec::new(), true, false, None));
+    }
+    if let Some(conn) = preacquired {
+        let (hits, timed_out, complete) =
+            super::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed(
+                conn, namespace, effective_egress, query, active_paths, limit, deadline_opt,
+            )?;
+        Ok((hits, timed_out, complete, None))
+    } else if let Some(pool) = code_pool_opt {
+        let conn = pool.acquire()?;
+        let post_stamp = {
+            let _guard = crate::SqliteDeadlineGuard::install(&conn, deadline_opt);
+            match super::code_search_store::query_code_db_cache_stamp_for_pool(&conn, namespace) {
+                Ok(stamp) => stamp,
+                Err(err)
+                    if crate::is_sqlite_interrupted(&err) || is_sqlite_busy_or_locked(&err) =>
+                {
+                    return Ok((Vec::new(), true, false, None));
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        let (hits, timed_out, complete) =
+            super::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed(
+                &conn, namespace, effective_egress, query, active_paths, limit, deadline_opt,
+            )?;
+        Ok((hits, timed_out, complete, Some(post_stamp)))
+    } else {
+        Ok((Vec::new(), false, true, None))
+    }
+}

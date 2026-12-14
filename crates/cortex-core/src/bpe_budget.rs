@@ -17,13 +17,15 @@ pub(crate) use query_rank::{
     collect_present_query_tokens, extract_distill_tokens_with_flags,
     extract_normative_decision_headings_and_body, extract_query_word_token_groups,
 };
+pub use query_rank::strip_self_uid_from_clause_query;
 pub use sentence::{strip_bare_bullet_lines, strip_node_metadata_headers};
 
 use clause_extract::{StructuredClause, extract_structured_clauses};
-use query_rank::{build_direct_query_term_weights, rank_clauses_for_query};
+use query_rank::build_direct_query_term_weights;
 use sentence::{
     best_fallback_clause_text_for_query, best_single_sentence_for_query,
     condense_clause_on_sentence_boundary_for_query, is_boilerplate_adr_bullet,
+    snap_prefix_to_word_boundary,
 };
 
 /// Default maximum token budget injected per lifecycle hook invocation (`PreInvocation` / `BeforeAgent`).
@@ -252,39 +254,6 @@ pub fn truncate_utf8_to_token_budget(text: &str, token_budget: usize) -> &str {
     &text[..end]
 }
 
-fn snap_prefix_to_word_boundary(normalized: &str, cut_byte: usize) -> &str {
-    let safe_cut = floor_utf8_char_boundary(normalized, cut_byte);
-    if safe_cut >= normalized.len() {
-        return normalized.trim_end();
-    }
-    let next_is_ws = normalized[safe_cut..]
-        .chars()
-        .next()
-        .is_some_and(char::is_whitespace);
-    let prefix = &normalized[..safe_cut];
-    let snapped = if next_is_ws {
-        prefix.trim_end()
-    } else if let Some(ws_idx) = prefix.rfind(char::is_whitespace) {
-        let before_ws = prefix[..ws_idx].trim_end();
-        if before_ws.is_empty() {
-            prefix.trim_end()
-        } else {
-            before_ws
-        }
-    } else {
-        // Single unbroken token longer than the cap: fall back safely to char boundary.
-        prefix.trim_end()
-    };
-    let clean = snapped.trim_end_matches(|c: char| {
-        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '/')
-    });
-    if clean.is_empty() {
-        snapped
-    } else {
-        clean
-    }
-}
-
 /// Normalize whitespace and truncate `raw` to at most `max_chars` Unicode scalar values on a
 /// UTF-8 word boundary with trailing `"..."`, avoiding mid-word cutoffs (`DF-02c`, `DF-03`).
 pub fn truncate_utf8_word_boundary_ellipsis(raw: &str, max_chars: usize) -> String {
@@ -351,11 +320,31 @@ pub fn truncate_utf8_word_boundary_bytes(raw: &str, max_bytes: usize) -> String 
 
 /// Structured result of ADR/decision distillation, reporting both mid-sentence truncation and
 /// how many extracted normative clauses were omitted due to budget limits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DistilledBody {
     pub text: String,
     pub truncated: bool,
     pub omitted_clauses: usize,
+    pub total_clauses: usize,
+    pub matched_bullet_flags: Vec<bool>,
+    pub bullet_source_indices: Vec<usize>,
+    pub bullet_uncondensed_flags: Vec<bool>,
+    pub stage1_incomplete: bool,
+}
+
+/// Extract and query-rank all normative clauses from `raw_body`, returning `(orig_idx, text)` pairs
+/// so explicit-UID follow-ups can paginate unseen clauses without retaining raw prose in cache.
+pub fn extract_ordered_clauses_for_query(raw_body: &str, query: &str) -> Vec<(usize, String)> {
+    let cleaned = strip_node_metadata_headers(raw_body);
+    let clauses = extract_structured_clauses(&cleaned);
+    if clauses.is_empty() {
+        return Vec::new();
+    }
+    let (ranked, _, _) = query_rank::rank_clauses_for_query_with_match_count(&clauses, query);
+    ranked
+        .into_iter()
+        .map(|c| (c.orig_idx, c.text.clone()))
+        .collect()
 }
 
 fn pack_clauses_within_bytes_for_query(
@@ -365,17 +354,24 @@ fn pack_clauses_within_bytes_for_query(
 ) -> DistilledBody {
     if max_bytes == 0 || clauses.is_empty() {
         return DistilledBody {
-            text: String::new(),
-            truncated: false,
             omitted_clauses: clauses.len(),
+            total_clauses: clauses.len(),
+            ..DistilledBody::default()
         };
     }
-    let (ranked, query_weights) = rank_clauses_for_query(clauses, query);
-    let per_clause_pref = (max_bytes / 2).clamp(160, 280);
+    let (ranked, query_weights, matched_len) =
+        query_rank::rank_clauses_for_query_with_match_count(clauses, query);
+    let per_clause_pref = (max_bytes / 2)
+        .clamp(160, 280)
+        .min(max_bytes.saturating_sub(2));
     let mut lines: Vec<String> = Vec::new();
+    let mut matched_bullet_flags: Vec<bool> = Vec::new();
+    let mut bullet_source_indices: Vec<usize> = Vec::new();
+    let mut bullet_uncondensed_flags: Vec<bool> = Vec::new();
     let mut used = 0usize;
 
-    for clause in &ranked {
+    for (rank_idx, clause) in ranked.iter().enumerate() {
+        let is_query_matched = rank_idx < matched_len;
         let raw_clause = clause.text.as_str();
         let condensed = condense_clause_on_sentence_boundary_for_query(
             raw_clause,
@@ -387,6 +383,9 @@ fn pack_clauses_within_bytes_for_query(
         if used + needed <= max_bytes {
             used += needed;
             lines.push(bullet);
+            matched_bullet_flags.push(is_query_matched);
+            bullet_source_indices.push(clause.orig_idx);
+            bullet_uncondensed_flags.push(condensed.len() >= raw_clause.len());
             continue;
         }
         // Try the best single sentence of this clause before skipping/stopping.
@@ -405,6 +404,9 @@ fn pack_clauses_within_bytes_for_query(
             if used + short_needed <= max_bytes {
                 used += short_needed;
                 lines.push(short_bullet);
+                matched_bullet_flags.push(is_query_matched);
+                bullet_source_indices.push(clause.orig_idx);
+                bullet_uncondensed_flags.push(best_sent.len() >= raw_clause.len());
                 continue;
             }
         }
@@ -421,10 +423,16 @@ fn pack_clauses_within_bytes_for_query(
 
     if !lines.is_empty() {
         let packed = lines.len();
+        let stage1_incomplete = bullet_uncondensed_flags.iter().any(|&u| !u);
         return DistilledBody {
             text: lines.join("\n"),
             truncated: false,
             omitted_clauses: clauses.len().saturating_sub(packed),
+            total_clauses: clauses.len(),
+            matched_bullet_flags,
+            bullet_source_indices,
+            bullet_uncondensed_flags,
+            stage1_incomplete,
         };
     }
 
@@ -437,6 +445,9 @@ fn pack_clauses_within_bytes_for_query(
         text: fallback_text,
         truncated,
         omitted_clauses: clauses.len().saturating_sub(1),
+        total_clauses: clauses.len(),
+        stage1_incomplete: truncated || fallback_src.len() < ranked[0].text.len(),
+        ..DistilledBody::default()
     }
 }
 
@@ -447,13 +458,15 @@ fn pack_ordered_clause_texts_within_bytes(
 ) -> DistilledBody {
     if max_bytes == 0 || clauses.is_empty() {
         return DistilledBody {
-            text: String::new(),
-            truncated: false,
             omitted_clauses: clauses.len(),
+            total_clauses: clauses.len(),
+            ..DistilledBody::default()
         };
     }
     let query_weights = build_direct_query_term_weights(query);
-    let per_clause_pref = (max_bytes / 2).clamp(160, 280);
+    let per_clause_pref = (max_bytes / 2)
+        .clamp(160, 280)
+        .min(max_bytes.saturating_sub(2));
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
 
@@ -502,6 +515,8 @@ fn pack_ordered_clause_texts_within_bytes(
             text: lines.join("\n"),
             truncated: false,
             omitted_clauses: clauses.len().saturating_sub(packed),
+            total_clauses: clauses.len(),
+            ..DistilledBody::default()
         };
     }
 
@@ -512,6 +527,9 @@ fn pack_ordered_clause_texts_within_bytes(
         text: fallback_text,
         truncated,
         omitted_clauses: clauses.len().saturating_sub(1),
+        total_clauses: clauses.len(),
+        stage1_incomplete: truncated,
+        ..DistilledBody::default()
     }
 }
 
@@ -529,11 +547,7 @@ pub fn distill_stage2_body_bytes_detailed(
     query: &str,
 ) -> DistilledBody {
     if max_bytes == 0 || raw_or_stage1_body.trim().is_empty() {
-        return DistilledBody {
-            text: String::new(),
-            truncated: false,
-            omitted_clauses: 0,
-        };
+        return DistilledBody::default();
     }
     let cleaned = strip_node_metadata_headers(raw_or_stage1_body);
     let has_adr_sections = cleaned.lines().any(|l| {
@@ -549,8 +563,7 @@ pub fn distill_stage2_body_bytes_detailed(
         // stored in a node body can never reach the envelope.
         return DistilledBody {
             text: strip_bare_bullet_lines(&cleaned),
-            truncated: false,
-            omitted_clauses: 0,
+            ..DistilledBody::default()
         };
     }
     let non_empty_lines: Vec<&str> = cleaned
@@ -559,11 +572,7 @@ pub fn distill_stage2_body_bytes_detailed(
         .filter(|l| !l.is_empty())
         .collect();
     if non_empty_lines.is_empty() {
-        return DistilledBody {
-            text: String::new(),
-            truncated: false,
-            omitted_clauses: 0,
-        };
+        return DistilledBody::default();
     }
     // Stage-1 already-ranked bullet list (`- ...`): preserve exact Stage-1 priority order!
     if non_empty_lines.iter().all(|l| l.starts_with("- ")) {
@@ -582,7 +591,8 @@ pub fn distill_stage2_body_bytes_detailed(
         return DistilledBody {
             text: truncated_text,
             truncated,
-            omitted_clauses: 0,
+            stage1_incomplete: truncated,
+            ..DistilledBody::default()
         };
     }
     // Plain non-ADR prose exceeding `max_bytes`: preserve document order with direct query weights.
@@ -603,18 +613,14 @@ pub fn distill_stage2_body_bytes(
 }
 
 /// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes, using
-/// language-agnostic query-guided clause ranking + section-breadth coverage (`Step 3` / `P0.1`).
+/// language-agnostic query-guided clause ranking and section-breadth coverage.
 pub fn distill_decision_body_bytes_detailed_for_query(
     raw_body: &str,
     max_bytes: usize,
     query: &str,
 ) -> DistilledBody {
     if max_bytes == 0 || raw_body.trim().is_empty() {
-        return DistilledBody {
-            text: String::new(),
-            truncated: false,
-            omitted_clauses: 0,
-        };
+        return DistilledBody::default();
     }
     let cleaned = strip_node_metadata_headers(raw_body);
     let has_adr_sections = cleaned.lines().any(|l| {
@@ -624,8 +630,7 @@ pub fn distill_decision_body_bytes_detailed_for_query(
     if !has_adr_sections && cleaned.len() <= max_bytes {
         return DistilledBody {
             text: strip_bare_bullet_lines(&cleaned),
-            truncated: false,
-            omitted_clauses: 0,
+            ..DistilledBody::default()
         };
     }
     let clauses = extract_structured_clauses(&cleaned);
@@ -633,25 +638,20 @@ pub fn distill_decision_body_bytes_detailed_for_query(
 }
 
 /// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes, prioritizing
-/// complete `## Decision` clauses (skipping tables and verbose `Scope boundary:` headers) and
-/// reporting whether a mid-sentence fallback cutoff occurred (`P0.1` / `DF-Q13`).
+/// complete `## Decision` clauses and reporting whether a mid-sentence fallback cutoff occurred.
 pub fn distill_decision_body_bytes_detailed(raw_body: &str, max_bytes: usize) -> DistilledBody {
     distill_decision_body_bytes_detailed_for_query(raw_body, max_bytes, "")
 }
 
 /// Distill a node/ADR body for recall within `token_budget` estimated BPE tokens using
-/// query-guided clause ranking and honest omission reporting (`Step 3` / `Wave 1`).
+/// query-guided clause ranking and honest omission reporting.
 pub fn distill_decision_body_to_token_budget_detailed_for_query(
     raw_body: &str,
     token_budget: usize,
     query: &str,
 ) -> DistilledBody {
     if token_budget == 0 || raw_body.trim().is_empty() {
-        return DistilledBody {
-            text: String::new(),
-            truncated: false,
-            omitted_clauses: 0,
-        };
+        return DistilledBody::default();
     }
     let cleaned = strip_node_metadata_headers(raw_body);
     let has_adr_sections = cleaned.lines().any(|l| {
@@ -661,17 +661,12 @@ pub fn distill_decision_body_to_token_budget_detailed_for_query(
     if !has_adr_sections && estimate_bpe_tokens(&cleaned) <= token_budget {
         return DistilledBody {
             text: strip_bare_bullet_lines(&cleaned),
-            truncated: false,
-            omitted_clauses: 0,
+            ..DistilledBody::default()
         };
     }
     let clauses = extract_structured_clauses(&cleaned);
     if clauses.is_empty() {
-        return DistilledBody {
-            text: String::new(),
-            truncated: false,
-            omitted_clauses: 0,
-        };
+        return DistilledBody::default();
     }
     let byte_cap = max_utf8_bytes_for_token_budget(&cleaned, token_budget);
     let mut distilled = pack_clauses_within_bytes_for_query(&clauses, byte_cap, query);
@@ -684,10 +679,18 @@ pub fn distill_decision_body_to_token_budget_detailed_for_query(
         }
         let dropped = initial_lines.saturating_sub(kept.len());
         distilled.omitted_clauses = distilled.omitted_clauses.saturating_add(dropped);
+        distilled.matched_bullet_flags.truncate(kept.len());
+        distilled.bullet_source_indices.truncate(kept.len());
+        distilled.bullet_uncondensed_flags.truncate(kept.len());
+        distilled.stage1_incomplete = distilled.bullet_uncondensed_flags.iter().any(|&u| !u);
         distilled.text = kept.join("\n");
         if estimate_bpe_tokens(&distilled.text) > token_budget {
             distilled.text = truncate_utf8_word_boundary_to_token_budget(&distilled.text, token_budget);
             distilled.truncated = distilled.text.ends_with("...");
+            distilled.stage1_incomplete = true;
+            distilled.matched_bullet_flags.clear();
+            distilled.bullet_source_indices.clear();
+            distilled.bullet_uncondensed_flags.clear();
         }
     }
     distilled
@@ -1258,5 +1261,44 @@ Never use unsafe in cortex-core. Rules:\n";
         assert_eq!(by_tokens.text, expected);
         assert!(!by_tokens.truncated);
         assert_eq!(by_tokens.omitted_clauses, 0);
+    }
+
+    #[test]
+    fn code_macro_bang_and_tight_socratic_budget_never_emit_detached_parenthetical() {
+        let adr_body = "\
+## Decision
+- Embed the compact DecisionHead MLP weights directly in pure Rust via `const`/`include_bytes!` (0 external weights, forbid unsafe), preserving zero network downloads across all build targets.
+- Keep passive U-Gate classification deterministic with calibrated cosine margins across languages.";
+
+        let tight = distill_stage2_body_bytes(adr_body, 180, "DecisionHead weights");
+        assert!(
+            !tight.starts_with("(0 external"),
+            "code macro bang must not split into a detached parenthetical fragment: {tight:?}"
+        );
+        assert!(
+            tight.contains("DecisionHead"),
+            "distilled snippet must retain clause subject: {tight:?}"
+        );
+
+        let roomy = distill_stage2_body_bytes(adr_body, 260, "DecisionHead weights");
+        assert!(
+            !roomy.starts_with("(0 external"),
+            "roomy snippet must not split on include_bytes!: {roomy:?}"
+        );
+        assert!(
+            roomy.contains("include_bytes!"),
+            "roomy 260-byte snippet should preserve complete macro token: {roomy:?}"
+        );
+
+        // Unmatched outer '(' with closed inner code-span calls must cut at outermost '(',
+        // never corrupting the inner closed span or leaving a dangling '('.
+        let nested_trunc = truncate_utf8_word_boundary_bytes(
+            "Verify embedded DecisionHead weights (using `include_bytes!()` and `blake3::hash()` during startup initialization)",
+            88,
+        );
+        assert!(
+            !nested_trunc.contains('(') && !nested_trunc.contains('`'),
+            "truncation inside outer paren with closed inner code calls must cut cleanly at outermost paren: {nested_trunc:?}"
+        );
     }
 }

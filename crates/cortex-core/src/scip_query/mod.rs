@@ -47,7 +47,7 @@ pub(crate) struct CodeSearchQuerySpec {
     pub(super) prose_coherence_tokens: Vec<String>,
     pub(super) explicit_code_idents: Vec<String>,
     pub(super) camel_code_idents: Vec<String>,
-    pub(super) path_cores: Vec<String>,
+    pub(crate) path_cores: Vec<String>,
     pub(super) camel_dotted_members: HashSet<String>,
     pub(super) slash_path_token_groups: Vec<(String, Vec<String>)>,
     pub(super) has_multidot_path: bool,

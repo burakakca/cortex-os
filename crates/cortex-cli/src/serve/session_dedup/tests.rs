@@ -878,3 +878,368 @@ fn df317_05_clause_level_dedup_delta_subset_permutation_condensation_and_caps() 
     assert!(full_saved > 0);
     assert_clause_counter_invariant(&cache);
 }
+
+#[test]
+fn relevance_gated_clause_dedup_suppresses_backfill_and_tracks_exact_omitted_clauses() {
+    use super::ActiveNodeClauseMeta;
+    use crate::xml_envelope::{
+        RecallGrantsVisibility, render_cortex_context_xml_with_report_for_query,
+    };
+
+    let cache = SessionDedupCache::with_boot_secret([0x71; 32]);
+    let key = compute_scoped_session_key_with_epoch(
+        "sess-rel-gate",
+        "ws:alpha",
+        "cloud_llm",
+        None,
+        None,
+    );
+    let seqs = HashMap::from([("ADR-0030".to_string(), 19u64)]);
+    let empty_grants = HashMap::new();
+
+    let c1 = "Section 1: Calibrate passive cosine s_hat scores against corpus median and MAD.";
+    let c2 = "Section 2: Canonicalize unit comparisons inside ugate/units.rs before dedup.";
+    let c3 = "Section 3: Preserve dual-text storage separating raw utterance from normalized key.";
+    let c4 = "Section 4: Enforce immutable provenance checksums for offline calibration artifacts.";
+
+    let make_env = |clauses: &[&str], omitted: usize| RecallEnvelopeData {
+        active_nodes: vec![crate::xml_envelope::RecallNodeItem {
+            uid: "ADR-0030".to_string(),
+            node_type: "decision".to_string(),
+            title: "Similarity Calibration".to_string(),
+            body: clauses
+                .iter()
+                .map(|c| format!("- {c}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "shareable".to_string(),
+            omitted_clauses: omitted,
+        }],
+        ..RecallEnvelopeData::default()
+    };
+
+    // Turn 1 (first sight): emit matched + round-robin backfill [c1, c2] out of 4 total clauses.
+    let meta_t1 = HashMap::from([(
+        "ADR-0030".to_string(),
+        ActiveNodeClauseMeta {
+            matched_bullet_flags: vec![true, false],
+            total_clauses: 4,
+            explicit_uid_mentioned: true,
+            ..ActiveNodeClauseMeta::default()
+        },
+    )]);
+    let (f1, n1, saved1) = cache.filter_envelope_scoped_with_clause_meta(
+        Some(&key),
+        make_env(&[c1, c2], 2),
+        &seqs,
+        &meta_t1,
+        &empty_grants,
+        RecallGrantsVisibility::None,
+    );
+    assert_eq!(saved1, 0);
+    assert_eq!(f1.active_nodes.len(), 1);
+    let rep1 = render_cortex_context_xml_with_report_for_query(
+        n1.as_deref().unwrap(),
+        &f1,
+        1200,
+        Some("ADR-0030 s_hat"),
+    )
+    .expect("render turn 1");
+    cache.record_rendered_scoped(Some(&key), &f1, &rep1, &seqs);
+
+    // Turn 2 (tangential repeat without explicit UID and zero matched unseen clauses):
+    // Stage-1 packs seen c1 + unmatched backfill c3, c4 -> MUST suppress completely!
+    let meta_t2 = HashMap::from([(
+        "ADR-0030".to_string(),
+        ActiveNodeClauseMeta {
+            matched_bullet_flags: vec![false, false, false],
+            total_clauses: 4,
+            explicit_uid_mentioned: false,
+            ..ActiveNodeClauseMeta::default()
+        },
+    )]);
+    let (f2, _, saved2) = cache.filter_envelope_scoped_with_clause_meta(
+        Some(&key),
+        make_env(&[c1, c3, c4], 1),
+        &seqs,
+        &meta_t2,
+        &empty_grants,
+        RecallGrantsVisibility::None,
+    );
+    assert!(
+        f2.active_nodes.is_empty(),
+        "tangential repeat with only unmatched backfill bullets must be suppressed"
+    );
+    assert!(saved2 > 0);
+
+    // Turn 3 (same-topic repeat naming UID where the only matched clause c1 was already seen):
+    // MUST suppress instead of dumping unrelated backfill c3/c4!
+    let meta_t3 = HashMap::from([(
+        "ADR-0030".to_string(),
+        ActiveNodeClauseMeta {
+            matched_bullet_flags: vec![true, false, false],
+            total_clauses: 4,
+            explicit_uid_mentioned: true,
+            ..ActiveNodeClauseMeta::default()
+        },
+    )]);
+    let (f3, _, saved3) = cache.filter_envelope_scoped_with_clause_meta(
+        Some(&key),
+        make_env(&[c1, c3, c4], 1),
+        &seqs,
+        &meta_t3,
+        &empty_grants,
+        RecallGrantsVisibility::None,
+    );
+    assert!(
+        f3.active_nodes.is_empty(),
+        "repeat mentioning UID whose only matched clause was already delivered must suppress backfill"
+    );
+    assert!(saved3 > 0);
+
+    // Turn 4 (genuine drill-down matching c3 while withholding unmatched c4):
+    // Even if Stage-1 packed all 4 bullets with omitted_clauses=0, withholding c4 MUST report
+    // omitted_clauses == 1 and NEVER prematurely promote is_full_delivery!
+    let meta_t4 = HashMap::from([(
+        "ADR-0030".to_string(),
+        ActiveNodeClauseMeta {
+            matched_bullet_flags: vec![false, false, true, false],
+            total_clauses: 4,
+            explicit_uid_mentioned: false,
+            ..ActiveNodeClauseMeta::default()
+        },
+    )]);
+    let (f4, n4, saved4) = cache.filter_envelope_scoped_with_clause_meta(
+        Some(&key),
+        make_env(&[c1, c2, c3, c4], 0),
+        &seqs,
+        &meta_t4,
+        &empty_grants,
+        RecallGrantsVisibility::None,
+    );
+    assert!(saved4 > 0);
+    assert_eq!(f4.active_nodes.len(), 1);
+    assert_eq!(f4.active_nodes[0].body, format!("- {c3}"));
+    assert_eq!(
+        f4.active_nodes[0].omitted_clauses, 1,
+        "withheld unseen backfill c4 must stay counted in omitted_clauses"
+    );
+    let rep4 = render_cortex_context_xml_with_report_for_query(
+        n4.as_deref().unwrap(),
+        &f4,
+        1200,
+        Some("dual-text storage"),
+    )
+    .expect("render turn 4");
+    cache.record_rendered_scoped(Some(&key), &f4, &rep4, &seqs);
+    {
+        let guard = cache.inner.lock().unwrap_or_else(|err| err.into_inner());
+        assert!(
+            !guard.sessions[&key].sent_nodes["ADR-0030"].is_full_delivery,
+            "withholding c4 must not prematurely mark node as is_full_delivery"
+        );
+    }
+
+    // Turn 5 (open-ended explicit-UID follow-up "tell me more about ADR-0030" with 0 topic matches):
+    // Emits the final unseen clause c4 (bounded <= 2), updates omitted_clauses == 0, and promotes
+    // to is_full_delivery == true after rendering!
+    let meta_t5 = HashMap::from([(
+        "ADR-0030".to_string(),
+        ActiveNodeClauseMeta {
+            matched_bullet_flags: vec![false, false],
+            total_clauses: 4,
+            explicit_uid_mentioned: true,
+            ..ActiveNodeClauseMeta::default()
+        },
+    )]);
+    let (f5, n5, _) = cache.filter_envelope_scoped_with_clause_meta(
+        Some(&key),
+        make_env(&[c1, c4], 2),
+        &seqs,
+        &meta_t5,
+        &empty_grants,
+        RecallGrantsVisibility::None,
+    );
+    assert_eq!(f5.active_nodes.len(), 1);
+    assert_eq!(f5.active_nodes[0].body, format!("- {c4}"));
+    assert_eq!(
+        f5.active_nodes[0].omitted_clauses, 0,
+        "delivering the 4th of 4 clauses must report 0 remaining omitted_clauses"
+    );
+    let rep5 = render_cortex_context_xml_with_report_for_query(
+        n5.as_deref().unwrap(),
+        &f5,
+        1200,
+        Some("tell me more about ADR-0030"),
+    )
+    .expect("render turn 5");
+    cache.record_rendered_scoped(Some(&key), &f5, &rep5, &seqs);
+    {
+        let guard = cache.inner.lock().unwrap_or_else(|err| err.into_inner());
+        assert!(
+            guard.sessions[&key].sent_nodes["ADR-0030"].is_full_delivery,
+            "delivering all 4 clauses across turns must promote to is_full_delivery"
+        );
+    }
+    assert_clause_counter_invariant(&cache);
+}
+
+
+#[test]
+fn stage1_condensation_and_explicit_uid_pagination_never_silence_unseen_clauses() {
+    use super::ActiveNodeClauseMeta;
+    use crate::xml_envelope::{
+        RecallGrantsVisibility, RecallNodeItem, render_cortex_context_xml_with_report_for_query,
+    };
+
+    let cache = SessionDedupCache::with_boot_secret([0x72; 32]);
+    let key = compute_scoped_session_key_with_epoch(
+        "sess-cond-page",
+        "ws:alpha",
+        "cloud_llm",
+        None,
+        None,
+    );
+    let seqs = HashMap::from([("ADR-0022".to_string(), 31u64)]);
+    let empty_grants = HashMap::new();
+
+    let s1a = "Clause 0 sentence A enforces clap-derived argv parsing.";
+    let s1b = "Clause 0 sentence B forbids dynamic shell interpolation.";
+    let c2 = "Clause 1 classifies read-only commands deterministically.";
+    let c3 = "Clause 2 blocks mutating governance CLI flags in agent turns.";
+    let c4 = "Clause 3 preserves zero-DB startup latency for guard hooks.";
+
+    let make_item = |body: &str, omitted: usize| RecallNodeItem {
+        uid: "ADR-0022".to_string(),
+        node_type: "decision".to_string(),
+        title: "Shell Governance".to_string(),
+        body: body.to_string(),
+        epistemic_status: "HUMAN_VERIFIED".to_string(),
+        reversibility: "one_way_door".to_string(),
+        sensitivity: "shareable".to_string(),
+        omitted_clauses: omitted,
+    };
+
+    // Turn 1: Stage-1 condenses Clause 0 (`s1a`, uncondensed=false) and packs uncondensed Clause 1 (`c2`).
+    let item1 = make_item(&format!("- {s1a}\n- {c2}"), 2);
+    let mut meta1 = ActiveNodeClauseMeta {
+        matched_bullet_flags: vec![true, false],
+        total_clauses: 4,
+        explicit_uid_mentioned: true,
+        bullet_source_indices: vec![0, 1],
+        bullet_uncondensed_flags: vec![false, true],
+        stage1_incomplete: true,
+        fallback_ordered_clauses: Vec::new(),
+        uncondensed_orig_idx_by_digest: HashMap::new(),
+    };
+    meta1.index_uncondensed_digests_for_node(&item1);
+    let map1 = HashMap::from([("ADR-0022".to_string(), meta1)]);
+    let env1 = RecallEnvelopeData {
+        active_nodes: vec![item1],
+        ..RecallEnvelopeData::default()
+    };
+    let (f1, n1, _) = cache.filter_envelope_scoped_with_clause_meta(
+        Some(&key),
+        env1,
+        &seqs,
+        &map1,
+        &empty_grants,
+        RecallGrantsVisibility::None,
+    );
+    let rep1 = render_cortex_context_xml_with_report_for_query(
+        n1.as_deref().unwrap(),
+        &f1,
+        1200,
+        Some("clap"),
+    )
+    .expect("render t1");
+    cache.record_rendered_scoped_with_clause_meta(Some(&key), &f1, &rep1, &seqs, &map1);
+
+    // Turn 2: Stage-1 condenses Clause 0 differently (`s1b`) and packs `c3` (omitting `c4`).
+    let item2 = make_item(&format!("- {s1b}\n- {c3}"), 2);
+    let mut meta2 = ActiveNodeClauseMeta {
+        matched_bullet_flags: vec![true, true],
+        total_clauses: 4,
+        explicit_uid_mentioned: false,
+        bullet_source_indices: vec![0, 2],
+        bullet_uncondensed_flags: vec![false, true],
+        stage1_incomplete: true,
+        fallback_ordered_clauses: Vec::new(),
+        uncondensed_orig_idx_by_digest: HashMap::new(),
+    };
+    meta2.index_uncondensed_digests_for_node(&item2);
+    let map2 = HashMap::from([("ADR-0022".to_string(), meta2)]);
+    let env2 = RecallEnvelopeData {
+        active_nodes: vec![item2],
+        ..RecallEnvelopeData::default()
+    };
+    let (f2, n2, _) = cache.filter_envelope_scoped_with_clause_meta(
+        Some(&key),
+        env2,
+        &seqs,
+        &map2,
+        &empty_grants,
+        RecallGrantsVisibility::None,
+    );
+    assert_eq!(f2.active_nodes.len(), 1);
+    assert!(
+        f2.active_nodes[0].omitted_clauses > 0,
+        "cross-turn condensed Clause 0 must not falsely drive omitted_clauses to 0"
+    );
+    let rep2 = render_cortex_context_xml_with_report_for_query(
+        n2.as_deref().unwrap(),
+        &f2,
+        1200,
+        Some("interpolation"),
+    )
+    .expect("render t2");
+    cache.record_rendered_scoped_with_clause_meta(Some(&key), &f2, &rep2, &seqs, &map2);
+    {
+        let guard = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !guard.sessions[&key].sent_nodes["ADR-0022"].is_full_delivery,
+            "stage1_incomplete / unseen c4 must never promote is_full_delivery"
+        );
+    }
+
+    // Turn 3: Open-ended explicit-UID follow-up where Stage-1 packs the same leading seen window:
+    // `fallback_ordered_clauses` MUST paginate unseen `c4` cleanly instead of deadlocking.
+    let item3 = make_item(&format!("- {s1a}\n- {c2}"), 2);
+    let mut meta3 = ActiveNodeClauseMeta {
+        matched_bullet_flags: vec![false, false],
+        total_clauses: 4,
+        explicit_uid_mentioned: true,
+        bullet_source_indices: vec![0, 1],
+        bullet_uncondensed_flags: vec![false, true],
+        stage1_incomplete: false,
+        fallback_ordered_clauses: vec![
+            (0, format!("{s1a} {s1b}")),
+            (1, c2.to_string()),
+            (2, c3.to_string()),
+            (3, c4.to_string()),
+        ],
+        uncondensed_orig_idx_by_digest: HashMap::new(),
+    };
+    meta3.index_uncondensed_digests_for_node(&item3);
+    let map3 = HashMap::from([("ADR-0022".to_string(), meta3)]);
+    let env3 = RecallEnvelopeData {
+        active_nodes: vec![item3],
+        ..RecallEnvelopeData::default()
+    };
+    let (f3, _, _) = cache.filter_envelope_scoped_with_clause_meta(
+        Some(&key),
+        env3,
+        &seqs,
+        &map3,
+        &empty_grants,
+        RecallGrantsVisibility::None,
+    );
+    assert_eq!(f3.active_nodes.len(), 1);
+    assert!(
+        f3.active_nodes[0].body.contains(c4),
+        "explicit-UID follow-up must paginate unseen Clause 3 even when Stage-1 window was seen: {}",
+        f3.active_nodes[0].body
+    );
+}

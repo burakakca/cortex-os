@@ -10,6 +10,46 @@ use rusqlite::{Connection, params};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+pub(super) const FTS_DEFS_FALLBACK_SQL: &str = "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
+     FROM scip_symbols_fts f
+     JOIN scip_symbols s ON s.rowid = f.rowid
+     WHERE f.scip_symbols_fts MATCH ?1
+       AND s.namespace = ?2
+       AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
+       AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
+       AND s.symbol NOT LIKE 'local %'
+       AND s.symbol NOT LIKE '%/impl#[%]'
+       AND NOT (lower(s.display_name) = 'crate'
+         AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
+     ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
+     LIMIT ?4";
+
+pub(super) const SYM_PRIMARY_LIKE_SQL: &str = "SELECT file_path, symbol, kind, display_name, doc_summary
+     FROM scip_symbols
+     WHERE namespace = ?1
+       AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+       AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
+       AND symbol NOT LIKE 'local %'
+       AND symbol NOT LIKE '%/impl#[%]'
+       AND NOT (lower(display_name) = 'crate'
+         AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
+       AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
+     ORDER BY rowid ASC
+     LIMIT ?4";
+
+pub(super) const SYM_DEFS_LIKE_SQL: &str = "SELECT file_path, symbol, kind, display_name, doc_summary
+     FROM scip_symbols
+     WHERE namespace = ?1
+       AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+       AND kind NOT IN ('Reference', 'Local', 'Parameter')
+       AND symbol NOT LIKE 'local %'
+       AND symbol NOT LIKE '%/impl#[%]'
+       AND NOT (lower(display_name) = 'crate'
+         AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
+       AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
+     ORDER BY rowid ASC
+     LIMIT ?4";
+
 pub(super) const SELECT_OUTGOING_RELS_SQL: &str = "SELECT r.rel_kind, r.dst_file_path, r.dst_symbol
      FROM scip_relationships r
      LEFT JOIN scip_symbols dst
@@ -19,7 +59,9 @@ pub(super) const SELECT_OUTGOING_RELS_SQL: &str = "SELECT r.rel_kind, r.dst_file
      WHERE r.namespace = ?1
        AND r.src_file_path = ?2
        AND r.src_symbol = ?3
-       AND (?4 = 'strictly_local' OR dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+       AND (?4 = 'strictly_local'
+            OR (r.dst_file_path = '<external>' AND dst.sensitivity IS NULL)
+            OR dst.sensitivity IN ('public', 'shareable'))
      ORDER BY
        CASE WHEN r.dst_file_path != '<external>' THEN 0 ELSE 1 END ASC,
        CASE r.rel_kind

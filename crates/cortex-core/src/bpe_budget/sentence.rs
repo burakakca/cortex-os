@@ -285,8 +285,30 @@ pub(super) fn split_complete_sentences(text: &str) -> Vec<String> {
                 }
             };
         let is_abbreviation_dot = ch == '.' && dot_is_abbreviation(text, &chars, i);
+        // Do not split after code macro bangs (e.g. `include_bytes! (0 external weights)` or
+        // `panic! (reason)`): macro identifiers or bangs followed by `(`/`[`/`{`/`,`/`;`/lowercase
+        // are inline code tokens, not sentence terminators.
+        let is_code_macro_bang = ch == '!' && {
+            let mut next_non_ws = i + 1;
+            while next_non_ws < chars.len() && chars[next_non_ws].1.is_whitespace() {
+                next_non_ws += 1;
+            }
+            let followed_by_continuation = next_non_ws < chars.len()
+                && (matches!(chars[next_non_ws].1, '(' | '[' | '{' | ',' | ';')
+                    || chars[next_non_ws].1.is_ascii_lowercase());
+            let mut prev = i;
+            let mut has_code_sep = false;
+            while prev > 0 && !chars[prev - 1].1.is_whitespace() {
+                prev -= 1;
+                if matches!(chars[prev].1, '_' | ':' | '/') {
+                    has_code_sep = true;
+                }
+            }
+            followed_by_continuation || (has_code_sep && next_non_ws < chars.len())
+        };
         let real_boundary = is_cjk_end
             || (is_ascii_end
+                && !is_code_macro_bang
                 && !(ch == '.'
                     && ((prev_is_digit && next_is_digit)
                         || next_is_alnum
@@ -320,6 +342,9 @@ fn select_best_query_sentence<'a>(
     let mut best_idx = 0usize;
     let mut best_score = s0_score;
     for (idx, sent) in sentences.iter().enumerate().skip(1) {
+        if sent.starts_with('(') {
+            continue;
+        }
         let s = score_text_with_term_weights(sent, query_terms);
         if s > best_score + 1e-9 {
             best_score = s;
@@ -426,6 +451,70 @@ pub(super) fn best_fallback_clause_text_for_query(
     } else {
         clause.to_string()
     }
+}
+
+/// Snap `normalized[..cut_byte]` to a clean UTF-8 word boundary while avoiding unclosed
+/// inline code spans and unmatched outer parentheses.
+pub(super) fn snap_prefix_to_word_boundary(normalized: &str, cut_byte: usize) -> &str {
+    let safe_cut = super::floor_utf8_char_boundary(normalized, cut_byte);
+    if safe_cut >= normalized.len() {
+        return normalized.trim_end();
+    }
+    let next_is_ws = normalized[safe_cut..]
+        .chars()
+        .next()
+        .is_some_and(char::is_whitespace);
+    let prefix = &normalized[..safe_cut];
+    let snapped = if next_is_ws {
+        prefix.trim_end()
+    } else if let Some(ws_idx) = prefix.rfind(char::is_whitespace) {
+        let before_ws = prefix[..ws_idx].trim_end();
+        if before_ws.is_empty() {
+            prefix.trim_end()
+        } else {
+            before_ws
+        }
+    } else {
+        prefix.trim_end()
+    };
+    fn trim_punct(s: &str) -> &str {
+        s.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '/'))
+    }
+    let mut clean = trim_punct(snapped);
+    // Resolve odd (unclosed) inline backtick spans first so parentheses inside closed code spans
+    // are never mistaken for outer prose parentheses.
+    if clean.bytes().filter(|&b| b == b'`').count() % 2 == 1
+        && let Some(pos) = clean.rfind('`')
+    {
+        let before = trim_punct(&clean[..pos]);
+        if before.len() >= 32 {
+            clean = before;
+        }
+    }
+    // Track unmatched prose '(' positions outside backticks and cut at the outermost unclosed '('
+    // so closed inner calls like `include_bytes!()` or `(256-bit)` are never corrupted.
+    let mut in_backticks = false;
+    let mut open_stack: Vec<usize> = Vec::new();
+    for (idx, ch) in clean.char_indices() {
+        if ch == '`' {
+            in_backticks = !in_backticks;
+            continue;
+        }
+        if !in_backticks {
+            if ch == '(' {
+                open_stack.push(idx);
+            } else if ch == ')' {
+                open_stack.pop();
+            }
+        }
+    }
+    if let Some(&first_unclosed) = open_stack.first() {
+        let before = trim_punct(&clean[..first_unclosed]);
+        if before.len() >= 32 {
+            clean = before;
+        }
+    }
+    if clean.is_empty() { snapped } else { clean }
 }
 
 pub(super) fn is_markdown_table_or_rule(trimmed: &str) -> bool {

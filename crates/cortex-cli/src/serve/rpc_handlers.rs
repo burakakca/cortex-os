@@ -3,7 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::session_dedup::compute_scoped_session_key_with_epoch;
+use super::backend_ops_scip::augment_prose_paths_from_scip;
+use super::session_dedup::{ActiveNodeClauseMeta, compute_scoped_session_key_with_epoch};
 use super::{
     AuthenticatedSession, BackendRecallOutput, BackendRecallParams, CortexCoreBackend, DaemonState,
     RecallBackend,
@@ -21,9 +22,7 @@ use crate::xml_envelope::{
     render_cortex_context_xml_with_report_for_query,
 };
 use cortex_core::{
-    PathGlobScopeMode, RecallRequest, Sensitivity, SqliteDeadlineGuard,
-    execute_hybrid_recall_with_path_scope_budgeted_and_head,
-    resolve_unambiguous_scip_paths_for_pool,
+    RecallRequest, Sensitivity, execute_hybrid_recall_with_path_scope_budgeted_and_head,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -102,6 +101,7 @@ impl CortexCoreBackend {
         preacquired_code_conn: Option<&cortex_core::db::PooledConnection>,
         code_db_budget: Option<Duration>,
     ) -> Result<BackendRecallOutput, String> {
+        let _fg_guard = self.foreground_activity.enter();
         self.sync_external_sqlite_wal()?;
         let effective_now = self
             .now_iso_override
@@ -154,11 +154,13 @@ impl CortexCoreBackend {
 
         let mut review_reminders = Vec::new();
         let mut node_wal_seqs = HashMap::with_capacity(resp.active_hits.len());
+        let mut node_clause_meta = HashMap::with_capacity(resp.active_hits.len());
         let mut active_nodes: Vec<RecallNodeItem> = resp
             .active_hits
             .into_iter()
             .map(|h| {
-                if let Some(live) = snap.find_live_node_in_namespace(&params.namespace, &h.uid) {
+                let live_opt = snap.find_live_node_in_namespace(&params.namespace, &h.uid);
+                if let Some(live) = live_opt {
                     node_wal_seqs.insert(h.uid.clone(), live.wal_seq.max(1));
                 }
                 if h.review_due {
@@ -168,7 +170,7 @@ impl CortexCoreBackend {
                         review_horizon_days: h.review_horizon_days,
                     });
                 }
-                RecallNodeItem {
+                let item = RecallNodeItem {
                     uid: h.uid,
                     node_type: h.node_type.as_str().to_string(),
                     title: h.title,
@@ -177,7 +179,41 @@ impl CortexCoreBackend {
                     reversibility: h.reversibility.as_str().to_string(),
                     sensitivity: h.sensitivity.as_str().to_string(),
                     omitted_clauses: h.omitted_clauses,
+                };
+                if h.total_clauses > 0 || !h.matched_bullet_flags.is_empty() || h.stage1_incomplete {
+                    let explicit_uid_mentioned =
+                        cortex_core::retrieval::query_explicitly_mentions_uid(
+                            &params.query,
+                            &item.uid,
+                        );
+                    let fallback_ordered_clauses = if explicit_uid_mentioned && item.omitted_clauses > 0
+                        && let Some(live) = live_opt
+                    {
+                        let clause_q = cortex_core::bpe_budget::strip_self_uid_from_clause_query(
+                            &params.query,
+                            &item.uid,
+                        );
+                        cortex_core::bpe_budget::extract_ordered_clauses_for_query(
+                            &live.body,
+                            &clause_q,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let mut meta = ActiveNodeClauseMeta {
+                        matched_bullet_flags: h.matched_bullet_flags,
+                        total_clauses: h.total_clauses,
+                        explicit_uid_mentioned,
+                        bullet_source_indices: h.bullet_source_indices,
+                        bullet_uncondensed_flags: h.bullet_uncondensed_flags,
+                        stage1_incomplete: h.stage1_incomplete,
+                        fallback_ordered_clauses,
+                        uncondensed_orig_idx_by_digest: HashMap::new(),
+                    };
+                    meta.index_uncondensed_digests_for_node(&item);
+                    node_clause_meta.insert(item.uid.clone(), meta);
                 }
+                item
             })
             .collect();
 
@@ -289,7 +325,10 @@ impl CortexCoreBackend {
             },
             code_db_latency_us: resp.code_db_latency_micros,
             code_db_timed_out: resp.code_db_timed_out,
+            cache_hit: resp.cache_hit,
+            chatter_abstained: resp.chatter_abstained,
             node_wal_seqs,
+            node_clause_meta,
         })
     }
 }
@@ -462,51 +501,6 @@ pub(crate) fn enforce_epistemic_and_egress_wall_with_visibility(
     envelope
 }
 
-/// Supplement prose-fallback `BoostOnly` active paths with unambiguous file-leaf mentions
-/// (`serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) resolved strictly against egress-authorized
-/// `scip_symbols` rows, returning `(elapsed_micros, timed_out)` (`(0, false)` on fast-path skip).
-fn augment_prose_paths_from_scip(
-    code_conn_opt: Option<&cortex_core::db::PooledConnection>,
-    ws_canon: &Path,
-    params: &mut BackendRecallParams,
-    suppress_code_db: bool,
-    code_db_budget: Option<Duration>,
-) -> (u64, bool) {
-    use crate::commands::prose_paths::{
-        MAX_PROSE_ACTIVE_PATHS, merge_verified_scip_prose_paths, query_may_contain_scip_path_token,
-    };
-    let Some(code_conn) = code_conn_opt else {
-        return (0, false);
-    };
-    if suppress_code_db
-        || params.path_scope_mode != PathGlobScopeMode::BoostOnly
-        || params.active_paths.len() >= MAX_PROSE_ACTIVE_PATHS
-        || !query_may_contain_scip_path_token(&params.query)
-    {
-        return (0, false);
-    }
-    if code_db_budget.is_some_and(|b| b.is_zero()) {
-        return (0, true);
-    }
-    let started = Instant::now();
-    let deadline = code_db_budget.and_then(|b| Instant::now().checked_add(b));
-    let _deadline_guard = SqliteDeadlineGuard::install(code_conn, deadline);
-    let timed_out = match resolve_unambiguous_scip_paths_for_pool(
-        code_conn,
-        &params.namespace,
-        params.egress_mode,
-        &params.query,
-        MAX_PROSE_ACTIVE_PATHS,
-    ) {
-        Ok(scip_paths) => {
-            merge_verified_scip_prose_paths(ws_canon, &mut params.active_paths, scip_paths);
-            false
-        }
-        Err(err) => cortex_core::is_sqlite_interrupted(&err),
-    };
-    (started.elapsed().as_micros() as u64, timed_out)
-}
-
 pub(crate) fn execute_recall_context(
     req: &RecallContextRequest,
     session: &AuthenticatedSession,
@@ -593,13 +587,11 @@ pub(crate) fn execute_recall_context(
         } else {
             params.code_db_budget
         };
-        let shared_code_conn = if suppress_code_db {
-            None
-        } else {
-            cb.engine.code_pool().and_then(|cp| cp.acquire().ok())
-        };
+        let code_pool_opt = (!suppress_code_db)
+            .then(|| cb.engine.code_pool())
+            .flatten();
         let (scip_aug_us, scip_aug_timed_out) = augment_prose_paths_from_scip(
-            shared_code_conn.as_ref(),
+            code_pool_opt,
             &session.canonical_workspace_root,
             &mut params,
             suppress_code_db,
@@ -615,7 +607,7 @@ pub(crate) fn execute_recall_context(
                 &params,
                 suppress_code_db,
                 is_fresh_scoped_session,
-                shared_code_conn.as_ref(),
+                None,
                 Some(remaining_code_budget),
             )
             .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
@@ -686,10 +678,11 @@ pub(crate) fn execute_recall_context(
     );
     let (deduped, session_nonce_opt, saved_tokens) = state
         .session_dedup
-        .filter_envelope_scoped_with_grant_visibility(
+        .filter_envelope_scoped_with_clause_meta(
             scoped_key_opt.as_deref(),
             sanitized,
             &raw_out.node_wal_seqs,
+            &raw_out.node_clause_meta,
             &loaded_grants.inactive,
             grants_visibility,
         );
@@ -705,11 +698,12 @@ pub(crate) fn execute_recall_context(
         Some(&params.query),
     )
     .map_err(|e| ("XML_ENVELOPE_ERROR".to_string(), e.to_string()))?;
-    state.session_dedup.record_rendered_scoped(
+    state.session_dedup.record_rendered_scoped_with_clause_meta(
         scoped_key_opt.as_deref(),
         &deduped,
         &report,
         &raw_out.node_wal_seqs,
+        &raw_out.node_clause_meta,
     );
 
     let total_latency_us = started.elapsed().as_micros() as u64;
@@ -726,6 +720,8 @@ pub(crate) fn execute_recall_context(
         total_latency_us,
         code_db_latency_us: raw_out.code_db_latency_us,
         code_db_timed_out: raw_out.code_db_timed_out,
+        cache_hit: raw_out.cache_hit,
+        chatter_abstained: raw_out.chatter_abstained,
     })
 }
 
@@ -791,7 +787,9 @@ pub(crate) fn execute_request_access(
 mod tests {
     use super::*;
     use crate::serve::DaemonConfig;
-    use cortex_core::CortexEngine;
+    use cortex_core::{
+        CortexEngine, PathGlobScopeMode, resolve_unambiguous_scip_paths_for_pool,
+    };
     use cortex_core::grants::{
         GrantCapability, GrantDuration, GrantTarget, GrantTier, format_unix_to_rfc3339_utc,
     };
@@ -943,6 +941,12 @@ mod tests {
         let parsed: RecallContextResponse = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(parsed.active_grants_count, 0);
         assert!(!parsed.code_db_timed_out);
+        assert!(!parsed.cache_hit);
+        assert!(!parsed.chatter_abstained);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized.get("code_db_timed_out"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(serialized.get("cache_hit"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(serialized.get("chatter_abstained"), Some(&serde_json::Value::Bool(false)));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2410,8 +2414,8 @@ mod tests {
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
         };
-        let code_conn = cb_ref.engine.code_pool().and_then(|cp| cp.acquire().ok());
-        let _ = augment_prose_paths_from_scip(code_conn.as_ref(), &ws_canon, &mut dir_params, false, None);
+        let code_pool = cb_ref.engine.code_pool();
+        let _ = augment_prose_paths_from_scip(code_pool, &ws_canon, &mut dir_params, false, None);
         assert!(
             dir_params.active_paths.is_empty(),
             "directory-prefix prose must not populate BoostOnly active_paths: {:?}",
@@ -2428,7 +2432,7 @@ mod tests {
             path_scope_mode: PathGlobScopeMode::BoostOnly,
         };
         assert_eq!(
-            augment_prose_paths_from_scip(code_conn.as_ref(), &ws_canon, &mut plain_params, false, None),
+            augment_prose_paths_from_scip(code_pool, &ws_canon, &mut plain_params, false, None),
             (0, false),
             "chatter/plain-prose queries must skip SCIP path augmentation before DB acquire"
         );

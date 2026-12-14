@@ -35,6 +35,8 @@ pub(crate) struct WorkspacePathStats {
     pub(crate) indexed_paths_lower: Vec<String>,
     pub(crate) indexed_paths_raw_by_lower: HashMap<String, Vec<String>>,
     pub(crate) symbol_df_ready: bool,
+    pub(crate) has_fts: bool,
+    pub(crate) exceeds_small_cap: bool,
 }
 
 /// Loose index skip-scan over PK `(namespace, file_path, symbol)` for `strictly_local` egress
@@ -257,12 +259,34 @@ pub(crate) fn compute_workspace_path_index_only(
             .map(|(seg, _)| seg)
             .collect()
     };
+    let has_fts: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'scip_symbols_fts')",
+        [],
+        |row| row.get(0),
+    )?;
+    let exceeds_small_cap: bool = if total == 0 || !has_fts {
+        total == 0
+    } else if effective_egress == "strictly_local" {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scip_symbols WHERE namespace = ?1 LIMIT 1 OFFSET ?2)",
+            params![namespace, super::code_search::SMALL_REPO_LIKE_FALLBACK_MAX_ROWS],
+            |row| row.get(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scip_symbols WHERE namespace = ?1 AND sensitivity IN ('public', 'shareable') LIMIT 1 OFFSET ?2)",
+            params![namespace, super::code_search::SMALL_REPO_LIKE_FALLBACK_MAX_ROWS],
+            |row| row.get(0),
+        )?
+    };
     Ok(WorkspacePathStats {
         ubiquitous_path_tokens,
         ubiquitous_symbol_tokens: HashSet::new(),
         indexed_paths_lower,
         indexed_paths_raw_by_lower,
         symbol_df_ready: total < MIN_SYMBOL_DF_DEF_FILES,
+        has_fts,
+        exceeds_small_cap,
     })
 }
 
@@ -288,6 +312,7 @@ pub(crate) fn compute_workspace_path_stats(
 
 enum CacheLookupState {
     Bypass,
+    TransientWitnessBusy,
     Shared {
         key: PathStatsCacheKey,
         cur_tc: i64,
@@ -346,7 +371,7 @@ fn resolve_cache_lookup_state(
                 cur_tc,
                 conn_sv,
             }),
-            Err(_) => Ok(CacheLookupState::Bypass),
+            Err(_) => Ok(CacheLookupState::TransientWitnessBusy),
         };
     }
     let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
@@ -372,7 +397,7 @@ fn try_insert_validated(
     stats: &Arc<WorkspacePathStats>,
 ) {
     match lookup {
-        CacheLookupState::Bypass => {}
+        CacheLookupState::Bypass | CacheLookupState::TransientWitnessBusy => {}
         CacheLookupState::Shared {
             key,
             cur_tc,
@@ -452,7 +477,7 @@ pub(crate) fn compute_workspace_path_index_for_pool(
     let effective_egress = normalize_retrieval_egress(egress_mode);
     let lookup = resolve_cache_lookup_state(conn, namespace, effective_egress)?;
     match &lookup {
-        CacheLookupState::Bypass => {
+        CacheLookupState::Bypass | CacheLookupState::TransientWitnessBusy => {
             return Ok(Arc::new(compute_workspace_path_index_only(
                 conn,
                 namespace,
@@ -500,6 +525,8 @@ fn complete_stats_from_optional_partial(
             indexed_paths_lower: partial.indexed_paths_lower.clone(),
             indexed_paths_raw_by_lower: partial.indexed_paths_raw_by_lower.clone(),
             symbol_df_ready: true,
+            has_fts: partial.has_fts,
+            exceeds_small_cap: partial.exceeds_small_cap,
         }))
     } else {
         Ok(Arc::new(compute_workspace_path_stats(
@@ -521,7 +548,7 @@ pub(crate) fn compute_workspace_path_stats_for_pool(
     let effective_egress = normalize_retrieval_egress(egress_mode);
     let lookup = resolve_cache_lookup_state(conn, namespace, effective_egress)?;
     let partial_hit = match &lookup {
-        CacheLookupState::Bypass => {
+        CacheLookupState::Bypass | CacheLookupState::TransientWitnessBusy => {
             return Ok(Arc::new(compute_workspace_path_stats(
                 conn,
                 namespace,
@@ -574,6 +601,16 @@ pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
                 )?),
                 true,
             ));
+        }
+        CacheLookupState::TransientWitnessBusy => {
+            // Avoid an unbounded inline symbol-DF scan under transient witness lock contention;
+            // serve path-only stats uncached so callers stay within budget without poisoning cache.
+            let path_only = compute_workspace_path_index_only(conn, namespace, effective_egress)?;
+            let ready = path_only.symbol_df_ready;
+            if !ready {
+                conn.trigger_path_stats_warmup(namespace, effective_egress);
+            }
+            return Ok((Arc::new(path_only), false));
         }
         CacheLookupState::PerConn { key, .. } => {
             let partial_hit = match conn.path_stats_cache().get(key) {

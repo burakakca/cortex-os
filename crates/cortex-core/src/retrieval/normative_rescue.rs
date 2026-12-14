@@ -172,6 +172,7 @@ pub(super) fn build_normative_rescue_corpus_df(
 pub(super) struct NormativePiercingMatch {
     pub(super) matched_words: usize,
     pub(super) matched_code: usize,
+    pub(super) matched_ultra_rare_code: usize,
     pub(super) matched_heading: usize,
     pub(super) matched_rare_heading: usize,
     pub(super) matched_moderate_code: usize,
@@ -337,10 +338,22 @@ pub(super) fn count_normative_piercing_matches(
             }
         }
         if let Some((tok, is_code, in_heading, is_rare_heading)) = best_rare {
+            let tok_df = corpus_df.get(tok).copied().unwrap_or(0);
             insert_credited_token_and_parts(tok, &mut credited_tokens);
             out.matched_words += 1;
             if is_code {
                 out.matched_code += 1;
+                let is_ultra_rare = total_docs >= 4
+                    && tok.chars().count() >= 5
+                    && tok_df >= 1
+                    && if total_docs >= 6 {
+                        super::fts_tokens::is_ultra_rare_df(tok_df, total_docs)
+                    } else {
+                        tok_df == 1
+                    };
+                if is_ultra_rare {
+                    out.matched_ultra_rare_code += 1;
+                }
             }
             if in_heading {
                 out.matched_heading += 1;
@@ -389,19 +402,9 @@ pub(super) fn scope_recall_candidates(
                 return crate::path_globs::ExcludedRescueDecision::Exclude;
             }
             let in_vec = vec_ranked_set.contains(hit.uid.as_str());
-            if !in_vec
-                && is_neural
-                && crate::rcu::topk::snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.uid)
-                    .is_none_or(|sim| sim < RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE)
-            {
-                return crate::path_globs::ExcludedRescueDecision::Exclude;
-            }
             let ctx = rescue_corpus_ctx.get_or_insert_with(|| {
                 build_normative_rescue_corpus_df(snap, namespace, effective_egress, raw_query)
             });
-            if ctx.word_groups.len() < 2 {
-                return crate::path_globs::ExcludedRescueDecision::Exclude;
-            }
             let m = count_normative_piercing_matches(
                 hit,
                 &ctx.word_groups,
@@ -409,6 +412,22 @@ pub(super) fn scope_recall_candidates(
                 &ctx.heading_df,
                 ctx.total_docs,
             );
+            // Ultra-rare exact code identifiers in a document's normative decision body bypass the
+            // neural cosine floor and single-group guard because long ADR clauses past the 512-token
+            // passage encoder window are invisible to neural embeddings.
+            if m.matched_ultra_rare_code >= 1 {
+                return crate::path_globs::ExcludedRescueDecision::RescuePierced;
+            }
+            if !in_vec
+                && is_neural
+                && crate::rcu::topk::snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.uid)
+                    .is_none_or(|sim| sim < RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE)
+            {
+                return crate::path_globs::ExcludedRescueDecision::Exclude;
+            }
+            if ctx.word_groups.len() < 2 {
+                return crate::path_globs::ExcludedRescueDecision::Exclude;
+            }
             let pierced = if ctx.total_docs < 4 {
                 (m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2
             } else if in_vec {

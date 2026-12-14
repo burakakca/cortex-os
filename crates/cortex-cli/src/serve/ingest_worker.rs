@@ -19,8 +19,10 @@ use crate::harnesses::transcript_sync::{
 use crate::ipc::IngestTranscriptResponse;
 use cortex_core::db::ShadowUpsertOutcome;
 use cortex_core::{CortexEngine, IngestOrigin, UGateIngestOutcome, UGateV2Decision};
+pub(crate) use crate::runtime_init::ForegroundActivityTracker;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,6 +30,7 @@ use std::time::{Duration, Instant};
 pub(crate) const MAX_PENDING_INGEST_JOBS_TOTAL: usize = 64;
 pub(crate) const MAX_PENDING_INGEST_JOBS_PER_NS: usize = 8;
 pub(crate) const INGEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const BACKGROUND_YIELD_SLICE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingIngestJob {
@@ -239,10 +242,13 @@ fn extract_verified_server_turn(
 }
 
 /// Re-open a queued transcript via strict BOLA, run U-Gate v2 ingestion across all delta
-/// utterances, and commit the byte watermark strictly after ingestion finishes.
-pub(crate) fn run_queued_ingest_job(
+/// utterances (yielding between utterances when foreground RPCs are active), and commit the byte
+/// watermark strictly after ingestion finishes.
+fn run_queued_ingest_job_yielding(
     engine: &CortexEngine,
     job: &PendingIngestJob,
+    foreground: Option<&ForegroundActivityTracker>,
+    abort_flag: Option<&AtomicBool>,
 ) -> Result<IngestTranscriptResponse, String> {
     if !engine.embedder().is_neural_e5() {
         return Ok(IngestTranscriptResponse::default());
@@ -271,6 +277,15 @@ pub(crate) fn run_queued_ingest_job(
         ..IngestTranscriptResponse::default()
     };
     for utt in turn.utterances {
+        if abort_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err("transcript ingest aborted on daemon shutdown".to_string());
+        }
+        if let Some(fg) = foreground {
+            fg.wait_while_busy(BACKGROUND_YIELD_SLICE, abort_flag);
+        }
+        if abort_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err("transcript ingest aborted on daemon shutdown".to_string());
+        }
         let outcomes = engine
             .ingest_ugate_text_block(
                 &job.authorized_namespace,
@@ -542,32 +557,49 @@ impl IngestQueueState {
 /// Lazily-started single-thread coalescing worker for asynchronous passive transcript sync.
 pub(crate) struct TranscriptIngestWorker {
     engine: Arc<CortexEngine>,
+    foreground: Arc<ForegroundActivityTracker>,
+    abort_flag: Arc<AtomicBool>,
+    shutting_down_flag: AtomicBool,
     shared: Arc<(Mutex<IngestQueueState>, Condvar)>,
     thread_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl TranscriptIngestWorker {
-    pub(crate) fn new(engine: Arc<CortexEngine>) -> Self {
+    pub(crate) fn with_foreground_tracker(
+        engine: Arc<CortexEngine>,
+        foreground: Arc<ForegroundActivityTracker>,
+    ) -> Self {
         Self {
             engine,
+            foreground,
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            shutting_down_flag: AtomicBool::new(false),
             shared: Arc::new((Mutex::new(IngestQueueState::default()), Condvar::new())),
             thread_handle: Mutex::new(None),
         }
     }
 
     fn ensure_worker_started(&self) -> bool {
+        if self.shutting_down_flag.load(Ordering::Acquire) {
+            return false;
+        }
         let mut handle_guard = self
             .thread_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down_flag.load(Ordering::Acquire) {
+            return false;
+        }
         if handle_guard.is_some() {
             return true;
         }
         let engine = Arc::clone(&self.engine);
+        let foreground = Arc::clone(&self.foreground);
+        let abort_flag = Arc::clone(&self.abort_flag);
         let shared = Arc::clone(&self.shared);
         let Ok(handle) = crate::runtime_init::spawn_cortex_worker(
             "cortex-ingest-worker",
-            move || worker_loop(engine, shared),
+            move || worker_loop(engine, foreground, abort_flag, shared),
         ) else {
             return false;
         };
@@ -594,12 +626,19 @@ impl TranscriptIngestWorker {
     /// If `timeout` expires, clears unstarted pending jobs and detaches only if an in-flight
     /// forward pass has not yet exited so daemon shutdown never hangs unboundedly.
     pub(crate) fn drain_and_shutdown(&self, timeout: Duration) {
+        self.shutting_down_flag.store(true, Ordering::Release);
+        let handle_opt = self
+            .thread_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let (lock, cv) = &*self.shared;
         let deadline = Instant::now() + timeout;
         let finished_cleanly = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.shutting_down = true;
             cv.notify_all();
+            self.foreground.notify_all();
             while !st.pending.is_empty() || st.in_flight {
                 let now = Instant::now();
                 if now >= deadline {
@@ -615,17 +654,14 @@ impl TranscriptIngestWorker {
             }
             if !st.pending.is_empty() || st.in_flight {
                 st.abort_remaining = true;
+                self.abort_flag.store(true, Ordering::Release);
                 st.pending.clear();
                 st.order.clear();
                 cv.notify_all();
+                self.foreground.notify_all();
             }
             !st.in_flight && st.pending.is_empty()
         };
-        let handle_opt = self
-            .thread_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
         if finished_cleanly && let Some(handle) = handle_opt {
             let _ = handle.join();
         }
@@ -634,6 +670,14 @@ impl TranscriptIngestWorker {
 
 impl Drop for TranscriptIngestWorker {
     fn drop(&mut self) {
+        self.shutting_down_flag.store(true, Ordering::Release);
+        self.abort_flag.store(true, Ordering::Release);
+        self.foreground.notify_all();
+        let handle_opt = self
+            .thread_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let (lock, cv) = &*self.shared;
         let idle = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -644,25 +688,36 @@ impl Drop for TranscriptIngestWorker {
             cv.notify_all();
             !st.in_flight
         };
-        if idle
-            && let Some(handle) = self
-                .thread_handle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-        {
+        if idle && let Some(handle) = handle_opt {
             let _ = handle.join();
         }
     }
 }
 
-fn worker_loop(engine: Arc<CortexEngine>, shared: Arc<(Mutex<IngestQueueState>, Condvar)>) {
+struct InFlightGuard<'a> {
+    shared: &'a (Mutex<IngestQueueState>, Condvar),
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = false;
+        self.shared.1.notify_all();
+    }
+}
+
+fn worker_loop(
+    engine: Arc<CortexEngine>,
+    foreground: Arc<ForegroundActivityTracker>,
+    abort_flag: Arc<AtomicBool>,
+    shared: Arc<(Mutex<IngestQueueState>, Condvar)>,
+) {
     let (lock, cv) = &*shared;
     loop {
         let job = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if st.abort_remaining {
+                if st.abort_remaining || abort_flag.load(Ordering::Acquire) {
                     cv.notify_all();
                     return;
                 }
@@ -678,9 +733,11 @@ fn worker_loop(engine: Arc<CortexEngine>, shared: Arc<(Mutex<IngestQueueState>, 
             }
         };
 
+        let _in_flight_guard = InFlightGuard { shared: &shared };
+        foreground.wait_while_busy(BACKGROUND_YIELD_SLICE, Some(&abort_flag));
         let started = Instant::now();
         let harness_label = job.harness.as_deref().unwrap_or("antigravity");
-        match run_queued_ingest_job(&engine, &job) {
+        match run_queued_ingest_job_yielding(&engine, &job, Some(&foreground), Some(&abort_flag)) {
             Ok(resp) => {
                 crate::quality_metrics::record_transcript_sync_completed(
                     harness_label,
@@ -698,10 +755,6 @@ fn worker_loop(engine: Arc<CortexEngine>, shared: Arc<(Mutex<IngestQueueState>, 
                 );
             }
         }
-
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.in_flight = false;
-        cv.notify_all();
     }
 }
 
@@ -815,5 +868,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreground_activity_tracker_yields_background_until_foreground_guard_drops() {
+        let tracker = Arc::new(ForegroundActivityTracker::default());
+        let fg = tracker.enter();
+        let tracker_bg = Arc::clone(&tracker);
+        let started = Instant::now();
+        let bg_handle = std::thread::spawn(move || {
+            tracker_bg.wait_while_busy(Duration::from_millis(500), None);
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        drop(fg);
+        let waited = bg_handle.join().expect("bg join");
+        assert!(
+            waited >= Duration::from_millis(30) && waited < Duration::from_millis(450),
+            "background worker should wake promptly once foreground guard drops, waited={waited:?}"
+        );
     }
 }

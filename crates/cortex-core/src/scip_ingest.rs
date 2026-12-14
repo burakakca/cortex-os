@@ -7,6 +7,8 @@
 //! with composite `(file_path, symbol)` primary keys so file-scoped `'local 0'` symbols
 //! across `src/a.rs` and `src/b.rs` never collide.
 
+#![forbid(unsafe_code)]
+
 use crate::ipc_auth::validate_scip_relative_path;
 use crate::retrieval::normalize_retrieval_egress;
 use crate::schema::Sensitivity;
@@ -1377,9 +1379,12 @@ pub fn query_one_hop_neighbors_for_files_scoped(
          WHERE r.namespace = ?1
            AND r.src_file_path = ?2
            AND (?3 = 'strictly_local' OR (
-               src.sensitivity != 'local_only'
-               AND (dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+               src.sensitivity IN ('public', 'shareable')
+               AND ((r.dst_file_path = '<external>' AND dst.sensitivity IS NULL)
+                    OR dst.sensitivity IN ('public', 'shareable'))
            ))
+         ORDER BY CASE WHEN r.dst_file_path = '<external>' THEN 1 ELSE 0 END,
+                  r.dst_file_path, r.dst_symbol
          LIMIT ?4",
     )?;
 
@@ -1398,8 +1403,8 @@ pub fn query_one_hop_neighbors_for_files_scoped(
          WHERE r.namespace = ?1
            AND r.dst_file_path = ?2
            AND (?3 = 'strictly_local' OR (
-               src.sensitivity != 'local_only'
-               AND (dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+               src.sensitivity IN ('public', 'shareable')
+               AND dst.sensitivity IN ('public', 'shareable')
            ))
          LIMIT ?4",
     )?;
@@ -1422,8 +1427,10 @@ pub fn query_one_hop_neighbors_for_files_scoped(
         let Ok(_) = validate_scip_relative_path(raw_cf) else {
             continue;
         };
-        let rem = (limit - hits.len()) as i64;
+        let rem_usize = limit - hits.len();
+        let rem = rem_usize as i64;
 
+        let mut out_batch = Vec::new();
         for row in out_stmt.query_map(params![namespace, raw_cf, effective_egress, rem], |r| {
             Ok(ScipNeighborHit {
                 changed_file: r.get(0)?,
@@ -1435,26 +1442,11 @@ pub fn query_one_hop_neighbors_for_files_scoped(
                 direction: "outgoing".to_string(),
             })
         })? {
-            let hit = row?;
-            let key = (
-                hit.changed_file.clone(),
-                hit.neighbor_file.clone(),
-                hit.neighbor_symbol.clone(),
-                hit.direction.clone(),
-            );
-            if seen.insert(key) {
-                hits.push(hit);
-                if hits.len() >= limit {
-                    break;
-                }
-            }
+            out_batch.push(row?);
         }
 
-        if hits.len() >= limit {
-            break;
-        }
-        let rem_in = (limit - hits.len()) as i64;
-        for row in in_stmt.query_map(params![namespace, raw_cf, effective_egress, rem_in], |r| {
+        let mut in_batch = Vec::new();
+        for row in in_stmt.query_map(params![namespace, raw_cf, effective_egress, rem], |r| {
             Ok(ScipNeighborHit {
                 changed_file: r.get(0)?,
                 changed_symbol: r.get(1)?,
@@ -1465,7 +1457,19 @@ pub fn query_one_hop_neighbors_for_files_scoped(
                 direction: "incoming".to_string(),
             })
         })? {
-            let hit = row?;
+            in_batch.push(row?);
+        }
+
+        // Balance outgoing and incoming edges so abundant `<external>` or stdlib outgoing edges
+        // never starve workspace-internal incoming callers, while filling unused share seamlessly.
+        let in_reserved = in_batch.len().min(rem_usize / 2);
+        let out_quota = rem_usize.saturating_sub(in_reserved);
+        let mut out_iter = out_batch.into_iter();
+        let mut out_added = 0usize;
+        for hit in out_iter.by_ref() {
+            if hits.len() >= limit || out_added >= out_quota {
+                break;
+            }
             let key = (
                 hit.changed_file.clone(),
                 hit.neighbor_file.clone(),
@@ -1474,9 +1478,35 @@ pub fn query_one_hop_neighbors_for_files_scoped(
             );
             if seen.insert(key) {
                 hits.push(hit);
-                if hits.len() >= limit {
-                    break;
-                }
+                out_added += 1;
+            }
+        }
+        for hit in in_batch {
+            if hits.len() >= limit {
+                break;
+            }
+            let key = (
+                hit.changed_file.clone(),
+                hit.neighbor_file.clone(),
+                hit.neighbor_symbol.clone(),
+                hit.direction.clone(),
+            );
+            if seen.insert(key) {
+                hits.push(hit);
+            }
+        }
+        for hit in out_iter {
+            if hits.len() >= limit {
+                break;
+            }
+            let key = (
+                hit.changed_file.clone(),
+                hit.neighbor_file.clone(),
+                hit.neighbor_symbol.clone(),
+                hit.direction.clone(),
+            );
+            if seen.insert(key) {
+                hits.push(hit);
             }
         }
 

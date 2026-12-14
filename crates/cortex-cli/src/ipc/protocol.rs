@@ -71,8 +71,12 @@ pub struct RecallContextResponse {
     pub dedup_suppressed_tokens: u64,
     pub total_latency_us: u64,
     pub code_db_latency_us: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub code_db_timed_out: bool,
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default)]
+    pub chatter_abstained: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

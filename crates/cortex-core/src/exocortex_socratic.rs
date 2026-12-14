@@ -244,9 +244,8 @@ pub fn execute_socratic_explain_grounded_with_head(
             (cortex_pool_opt, rcu_opt, embedder_opt, cache_opt)
         {
             let (recall, qvec_opt) =
-                crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec_with_head(
+                crate::retrieval::execute_hybrid_recall_active_only_with_qvec_with_head(
                     cortex_pool,
-                    None,
                     rcu,
                     embedder,
                     decision_head_opt,
@@ -259,8 +258,6 @@ pub fn execute_socratic_explain_grounded_with_head(
                         token_budget: 1024,
                         now_iso_opt: None,
                     },
-                    &[],
-                    crate::path_globs::PathGlobScopeMode::StrictFilter,
                 )?;
             shared_query_vec = qvec_opt;
             recall
@@ -273,13 +270,15 @@ pub fn execute_socratic_explain_grounded_with_head(
             Vec::new()
         };
 
-    let ranked_axioms_overlap = crate::exocortex_cognitive::rank_axioms_with_overlap_cached(
-        constitution,
-        req.concept,
-        embedder_opt,
-        &mut shared_query_vec,
-        cache_opt.map(|c| (c, req.namespace)),
-    );
+    let ranked_axioms_overlap =
+        crate::exocortex_matching::rank_axioms_with_overlap_cached_in_corpus(
+            constitution,
+            req.concept,
+            embedder_opt,
+            &mut shared_query_vec,
+            cache_opt.map(|c| (c, req.namespace)),
+            rcu_opt.map(|r| (r, req.namespace, effective_egress)),
+        );
     let matched_axioms: Vec<(Vec<String>, ConstitutionAxiom)> = ranked_axioms_overlap
         .into_iter()
         .filter(|(hits, _, _)| *hits > 0)
@@ -384,7 +383,7 @@ pub fn execute_socratic_explain_grounded_with_head(
                 )
             } else if let Some(dec) = primary_dec {
                 let snippet =
-                    crate::bpe_budget::distill_stage2_body_bytes(&dec.body, 110, concept_trimmed);
+                    crate::bpe_budget::distill_stage2_body_bytes(&dec.body, 180, concept_trimmed);
                 format!(
                     "3. Mimari Karar Uyumu ([{}]): `{concept_trimmed}` yaklaşımı `{}` ({snippet}) kararındaki kısıtları nasıl korur?",
                     dec.uid, dec.title
@@ -462,7 +461,7 @@ pub fn execute_socratic_explain_grounded_with_head(
                 )
             } else if let Some(dec) = primary_dec {
                 let snippet =
-                    crate::bpe_budget::distill_stage2_body_bytes(&dec.body, 110, concept_trimmed);
+                    crate::bpe_budget::distill_stage2_body_bytes(&dec.body, 180, concept_trimmed);
                 format!(
                     "3. Precedent alignment ([{}]): how does `{concept_trimmed}` preserve `{}` ({snippet})?",
                     dec.uid, dec.title

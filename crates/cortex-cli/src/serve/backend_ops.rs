@@ -39,6 +39,37 @@ where
     }
 }
 
+fn check_lock_egress_allowed_typed(
+    lock: &cortex_core::PolicyLockfile,
+    egress_mode: &str,
+) -> Result<(), (String, String)> {
+    let map_err = |msg: String| {
+        if msg.starts_with("POLICY_TAMPER_DETECTED") {
+            ("POLICY_TAMPER_DETECTED".to_string(), msg)
+        } else {
+            ("POLICY_EGRESS_DENIED".to_string(), msg)
+        }
+    };
+    check_egress_allowed(&lock.effective_controls, egress_mode).map_err(map_err)?;
+    if let Some(ref floor) = lock.parent_controls_floor {
+        check_egress_allowed(floor, egress_mode).map_err(map_err)?;
+    }
+    Ok(())
+}
+
+fn check_lock_egress_allowed_str(
+    lock: &cortex_core::PolicyLockfile,
+    egress_mode: &str,
+) -> Result<(), String> {
+    check_lock_egress_allowed_typed(lock, egress_mode).map_err(|(code, msg)| {
+        if msg.starts_with(&code) {
+            msg
+        } else {
+            format!("{code}: {msg}")
+        }
+    })
+}
+
 impl CortexCoreBackend {
     pub(crate) fn resolve_effective_cortex_home(&self) -> PathBuf {
         if let Some(ref ch) = self.cortex_home_override {
@@ -79,13 +110,7 @@ impl CortexCoreBackend {
             };
             if let Some(cached) = cached_opt {
                 if let (Some(egress_mode), Some(lock)) = (egress_mode_opt, cached.policy_lock.as_ref()) {
-                    check_egress_allowed(&lock.effective_controls, egress_mode).map_err(|e| {
-                        if e.starts_with("POLICY_EGRESS_DENIED") {
-                            e
-                        } else {
-                            format!("POLICY_EGRESS_DENIED: {e}")
-                        }
-                    })?;
+                    check_lock_egress_allowed_str(lock, egress_mode)?;
                 }
                 let packs = match (&cached.packs, load_packs) {
                     (Some(loaded), _) => Arc::clone(loaded),
@@ -95,8 +120,19 @@ impl CortexCoreBackend {
                             load_packs_from_dir_nofollow(&workspace_root.join(".cortex-pack"))
                                 .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?,
                         );
-                        if let Some(fp_after) =
-                            compute_workspace_policy_fingerprint(workspace_root, &cortex_home)
+                        let fp_after =
+                            compute_workspace_policy_fingerprint(workspace_root, &cortex_home);
+                        if cached.policy_lock.is_some() && fp_after.as_ref() != Some(fp) {
+                            self.policy_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&cache_key);
+                            return Err(
+                                "POLICY_TAMPER_DETECTED: workspace policy or .cortex-pack changed during verified bundle upgrade"
+                                    .to_string(),
+                            );
+                        }
+                        if let Some(fp_after) = fp_after
                             && fp_after == *fp
                             && super::backend_ops_policy::is_fingerprint_cache_safe(&fp_after)
                         {
@@ -126,14 +162,14 @@ impl CortexCoreBackend {
             .map_err(|e| format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"))?;
         let repo_constitution_blake3 = constitution_on_disk.then(|| repo_constitution.canonical_blake3());
         if let Some(ref lock) = lock_opt {
+            if !constitution_on_disk && lock.constitution_blake3.is_some() {
+                return Err(
+                    "POLICY_TAMPER_DETECTED: sealed _genesis/constitution.yaml missing on disk"
+                        .to_string(),
+                );
+            }
             if let Some(egress_mode) = egress_mode_opt {
-                check_egress_allowed(&lock.effective_controls, egress_mode).map_err(|e| {
-                    if e.starts_with("POLICY_EGRESS_DENIED") {
-                        e
-                    } else {
-                        format!("POLICY_EGRESS_DENIED: {e}")
-                    }
-                })?;
+                check_lock_egress_allowed_str(lock, egress_mode)?;
             }
             let axiom_violations = check_required_axioms(&lock.effective_controls, &repo_constitution);
             if !axiom_violations.is_empty() {
@@ -159,8 +195,16 @@ impl CortexCoreBackend {
             Arc::new(Vec::new())
         };
 
+        let fp_after_opt = compute_workspace_policy_fingerprint(workspace_root, &cortex_home);
+        if load_packs && lock_opt.is_some() && (fp_opt.is_none() || fp_after_opt != fp_opt) {
+            return Err(
+                "POLICY_TAMPER_DETECTED: workspace policy or .cortex-pack changed during policy verification"
+                    .to_string(),
+            );
+        }
+
         if let Some(fp_before) = fp_opt
-            && let Some(fp_after) = compute_workspace_policy_fingerprint(workspace_root, &cortex_home)
+            && let Some(fp_after) = fp_after_opt
             && fp_after == fp_before
             && super::backend_ops_policy::is_fingerprint_cache_safe(&fp_after)
         {
@@ -191,47 +235,87 @@ impl CortexCoreBackend {
     }
 
     /// Fast cached policy-lock verification for UDS `HELLO` frames: checks `policy_cache` first
-    /// (zero tree re-walk on hit) and falls back to `verify_policy_lock_nofollow` + repo
-    /// `Constitution` ONLY when `policy.lock.json` exists, keeping `$CORTEX_HOME/profile.yaml`
-    /// outside the `HELLO` gate.
+    /// (zero tree re-walk on hit), falls back to `verify_policy_lock_nofollow` + repo
+    /// `Constitution` ONLY when `policy.lock.json` exists, and populates `policy_cache` on miss
+    /// when safe while keeping `$CORTEX_HOME/profile.yaml` outside the `HELLO` failure gate.
     pub(crate) fn verify_hello_policy_lock_cached(
         &self,
         workspace_root: &Path,
         effective_egress_mode: &str,
     ) -> Result<(), (String, String)> {
         let cortex_home = self.resolve_effective_cortex_home();
-        if let Some(fp) = compute_workspace_policy_fingerprint(workspace_root, &cortex_home) {
-            let cache_key = (workspace_root.to_path_buf(), cortex_home);
+        let fp_before = compute_workspace_policy_fingerprint(workspace_root, &cortex_home);
+        let cache_key = (workspace_root.to_path_buf(), cortex_home.clone());
+        if let Some(ref fp) = fp_before {
             let cached_lock_opt = {
                 let guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
                 guard
                     .get(&cache_key)
-                    .filter(|c| c.fingerprint == fp)
+                    .filter(|c| c.fingerprint == *fp)
                     .map(|c| c.policy_lock.clone())
             };
             if let Some(lock_opt) = cached_lock_opt {
                 if let Some(ref lock) = lock_opt {
-                    check_egress_allowed(&lock.effective_controls, effective_egress_mode)
-                        .map_err(|msg| ("POLICY_EGRESS_DENIED".to_string(), msg))?;
+                    check_lock_egress_allowed_typed(lock, effective_egress_mode)?;
                 }
                 return Ok(());
             }
         }
-        if let Some(lock) = verify_policy_lock_nofollow(workspace_root)
-            .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?
-        {
-            check_egress_allowed(&lock.effective_controls, effective_egress_mode)
-                .map_err(|msg| ("POLICY_EGRESS_DENIED".to_string(), msg))?;
-            let (constitution, _) = Constitution::load_from_workspace(workspace_root).map_err(|e| {
-                (
+        let lock_opt = verify_policy_lock_nofollow(workspace_root)
+            .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?;
+        let mut loaded_constitution: Option<(Constitution, bool)> = None;
+        if let Some(ref lock) = lock_opt {
+            check_lock_egress_allowed_typed(lock, effective_egress_mode)?;
+            let (constitution, on_disk) =
+                Constitution::load_from_workspace(workspace_root).map_err(|e| {
+                    (
+                        "POLICY_TAMPER_DETECTED".to_string(),
+                        format!("constitution load failed under policy.lock.json: {e}"),
+                    )
+                })?;
+            if !on_disk && lock.constitution_blake3.is_some() {
+                return Err((
                     "POLICY_TAMPER_DETECTED".to_string(),
-                    format!("constitution load failed under policy.lock.json: {e}"),
-                )
-            })?;
+                    "sealed _genesis/constitution.yaml missing on disk".to_string(),
+                ));
+            }
             let axiom_violations = check_required_axioms(&lock.effective_controls, &constitution);
             if !axiom_violations.is_empty() {
                 return Err(("POLICY_TAMPER_DETECTED".to_string(), axiom_violations.join("; ")));
             }
+            loaded_constitution = Some((constitution, on_disk));
+        }
+        if let Some(ref fp_b) = fp_before
+            && let Ok((repo_constitution, constitution_on_disk)) = loaded_constitution
+                .map(Ok)
+                .unwrap_or_else(|| Constitution::load_from_workspace(workspace_root))
+            && let Ok(personal_opt) = PersonalProfile::load_for_cortex_home_nofollow(&cortex_home)
+            && let Some(fp_after) =
+                compute_workspace_policy_fingerprint(workspace_root, &cortex_home)
+            && fp_after == *fp_b
+            && super::backend_ops_policy::is_fingerprint_cache_safe(&fp_after)
+        {
+            let repo_constitution_blake3 =
+                constitution_on_disk.then(|| repo_constitution.canonical_blake3());
+            let effective_constitution = match personal_opt {
+                Some(ref prof) => merge_personal_profile_into_constitution(&repo_constitution, prof),
+                None => repo_constitution,
+            };
+            let mut guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_POLICY_CACHE_WORKSPACES && !guard.contains_key(&cache_key) {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key,
+                CachedWorkspacePolicyBundle {
+                    fingerprint: fp_after,
+                    policy_lock: lock_opt,
+                    effective_constitution,
+                    constitution_on_disk,
+                    repo_constitution_blake3,
+                    packs: None,
+                },
+            );
         }
         Ok(())
     }
@@ -261,6 +345,7 @@ impl CortexCoreBackend {
         req: &SteelmanRequest,
     ) -> Result<SteelmanResponse, String> {
         run_blocking_safe(|| {
+            let _fg_guard = self.foreground_activity.enter();
             self.sync_external_sqlite_wal()?;
             let bundle =
                 self.load_verified_workspace_bundle_full(workspace_root, Some(egress_mode), true)?;
@@ -331,6 +416,7 @@ impl CortexCoreBackend {
                 })
                 .collect();
             blind_spots.extend(out.pack_blind_spots.iter().cloned());
+            blind_spots.extend(out.scip_impact_blind_spots.iter().cloned());
 
             let mut guardian_domains: Vec<String> = out
                 .guardian_alerts
@@ -373,6 +459,7 @@ impl CortexCoreBackend {
         req: &TeachRuleRequest,
     ) -> Result<TeachRuleResponse, String> {
         run_blocking_safe(|| {
+            let _fg_guard = self.foreground_activity.enter();
             self.sync_external_sqlite_wal()?;
             let review_horizon_days = if let Some(ws_root) = workspace_root_opt {
                 let bundle = self.load_verified_workspace_bundle_full(
@@ -464,6 +551,7 @@ impl CortexCoreBackend {
         req: &SocraticRequest,
     ) -> Result<SocraticResponse, String> {
         run_blocking_safe(|| {
+            let _fg_guard = self.foreground_activity.enter();
             let concept = req.concept.trim();
             if concept.is_empty() {
                 return Err(
@@ -527,7 +615,7 @@ impl CortexCoreBackend {
                 .related_decisions
                 .iter()
                 .map(|d| {
-                    let snippet = cortex_core::distill_stage2_body_bytes(&d.body, 160, concept);
+                    let snippet = cortex_core::distill_stage2_body_bytes(&d.body, 260, concept);
                     format!("[{}] {}: {snippet}", d.uid, d.title)
                 })
                 .collect();
@@ -1771,6 +1859,73 @@ mod l7_tests {
             Arc::as_ptr(cache.values().next().unwrap().packs.as_ref().expect("cached packs"))
         };
         assert_eq!(cached_packs_ptr, cached_packs_ptr_after, "upgraded pack Arc must be reused");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_hello_populates_policy_cache_and_keeps_invalid_profile_outside_hello_gate() {
+        use cortex_core::{
+            build_constitution_from_template, compute_policy_lock, write_policy_lock_nofollow,
+            PolicyControls, PolicyTemplateKind,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "cx-hello-cache-fill-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let ch = root.join("cortex_home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let constitution =
+            build_constitution_from_template(PolicyTemplateKind::Balanced, Some("hello-fill"));
+        constitution.write_to_workspace_nofollow(&ws).unwrap();
+        let lock = compute_policy_lock(
+            &ws,
+            &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+            &["org:hello-fill".into()],
+        )
+        .expect("compute lock");
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        let eng = Arc::new(CortexEngine::open_in_memory().expect("open engine"));
+        let backend = CortexCoreBackend::new(eng).with_cortex_home(&ch);
+        assert!(backend.policy_cache.lock().unwrap().is_empty());
+
+        // 1. Cold HELLO verification succeeds and populates policy_cache (packs: None).
+        backend
+            .verify_hello_policy_lock_cached(&ws, "cloud_llm")
+            .expect("cold hello must succeed");
+        {
+            let guard = backend.policy_cache.lock().unwrap();
+            assert_eq!(guard.len(), 1, "cold HELLO must populate policy_cache");
+            assert!(guard.values().next().unwrap().packs.is_none());
+        }
+
+        // 2. Malformed `$CORTEX_HOME/profile.yaml` stays outside HELLO failure gate, skips cache
+        //    population, and still fails closed in `load_verified_workspace_bundle_full`.
+        backend.policy_cache.lock().unwrap().clear();
+        fs::write(ch.join("profile.yaml"), ":\ninvalid: [yaml\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        backend
+            .verify_hello_policy_lock_cached(&ws, "cloud_llm")
+            .expect("malformed profile.yaml must not reject HELLO");
+        assert!(
+            backend.policy_cache.lock().unwrap().is_empty(),
+            "malformed profile.yaml must skip policy_cache population"
+        );
+        let bundle_err = backend
+            .load_verified_workspace_bundle_full(&ws, Some("cloud_llm"), false)
+            .err()
+            .expect("full bundle load must still reject malformed profile.yaml");
+        assert!(bundle_err.starts_with("POLICY_TAMPER_DETECTED:"), "{bundle_err}");
 
         let _ = fs::remove_dir_all(&root);
     }

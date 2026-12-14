@@ -115,6 +115,11 @@ mod tests {
                     review_horizon_days: 180,
                     review_due: true,
                     omitted_clauses: 4,
+                    total_clauses: 0,
+                    matched_bullet_flags: Vec::new(),
+                    bullet_source_indices: Vec::new(),
+                    bullet_uncondensed_flags: Vec::new(),
+                    stage1_incomplete: false,
                 },
                 RecallNodeHit {
                     uid: "RULE-COMPACT".to_string(),
@@ -129,6 +134,11 @@ mod tests {
                     review_horizon_days: 90,
                     review_due: false,
                     omitted_clauses: 0,
+                    total_clauses: 0,
+                    matched_bullet_flags: Vec::new(),
+                    bullet_source_indices: Vec::new(),
+                    bullet_uncondensed_flags: Vec::new(),
+                    stage1_incomplete: false,
                 },
             ],
             revoked_decisions: vec![

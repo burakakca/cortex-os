@@ -556,22 +556,74 @@ pub(super) fn build_direct_query_term_weights(query: &str) -> HashMap<String, f6
     weights
 }
 
+/// Strip exact case-insensitive mentions of `uid` (both `ADR-0022` and `ADR_0022` forms) from
+/// `query` before ranking clauses inside that node's own body so self-citing clauses do not
+/// falsely score as topic matches.
+pub fn strip_self_uid_from_clause_query(query: &str, uid: &str) -> String {
+    let uid_trim = uid.trim();
+    if uid_trim.is_empty() || query.is_empty() {
+        return query.to_string();
+    }
+    let norm_uid = uid_trim.to_ascii_lowercase();
+    let alt_uid = norm_uid.replace('-', "_");
+    let mut out = String::with_capacity(query.len());
+    for raw_word in query.split_whitespace() {
+        let stripped = raw_word
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+            .to_ascii_lowercase();
+        if stripped == norm_uid || stripped == alt_uid {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(raw_word);
+    }
+    out
+}
+
 /// Rank extracted clauses for `query`:
 /// 1. Query-matched clauses (`score >= CLAUSE_QUERY_MATCH_FLOOR`), sorted by `(score DESC, orig_idx ASC)`.
 /// 2. Remaining clauses ordered by **section-breadth round-robin** across `###` subsections
 ///    (visiting unrepresented subsections first, then round-robin across all sections), ensuring
 ///    cross-lingual queries with zero lexical overlap still receive multi-section coverage.
+#[cfg(test)]
 pub(super) fn rank_clauses_for_query<'a>(
     clauses: &'a [StructuredClause],
     query: &str,
 ) -> (Vec<&'a StructuredClause>, HashMap<String, f64>) {
+    let (ordered, weights, _) = rank_clauses_for_query_with_match_count(clauses, query);
+    (ordered, weights)
+}
+
+/// Same as [`rank_clauses_for_query`], also returning the exact count of leading clauses that
+/// scored at or above [`CLAUSE_QUERY_MATCH_FLOOR`] (separating query-matched clauses from
+/// section-breadth round-robin backfill).
+pub(super) fn rank_clauses_for_query_with_match_count<'a>(
+    clauses: &'a [StructuredClause],
+    query: &str,
+) -> (Vec<&'a StructuredClause>, HashMap<String, f64>, usize) {
     if clauses.is_empty() {
-        return (Vec::new(), HashMap::new());
+        return (Vec::new(), HashMap::new(), 0);
     }
 
     let (weights, per_clause_toks) = build_query_term_weights(clauses, query);
     if clauses.len() == 1 {
-        return (clauses.iter().collect(), weights);
+        let matched_one = if weights.is_empty() {
+            0
+        } else {
+            let (body_toks, head_toks) = &per_clause_toks[0];
+            let mut score = 0.0f64;
+            for (tok, &w) in &weights {
+                if body_toks.contains(tok) {
+                    score += w;
+                } else if head_toks.contains(tok) {
+                    score += w * 0.45;
+                }
+            }
+            usize::from(score >= CLAUSE_QUERY_MATCH_FLOOR)
+        };
+        return (clauses.iter().collect(), weights, matched_one);
     }
     let mut matched: Vec<(f64, usize, &'a StructuredClause)> = Vec::new();
     let mut unmatched: Vec<&'a StructuredClause> = Vec::new();
@@ -603,6 +655,7 @@ pub(super) fn rank_clauses_for_query<'a>(
             .then_with(|| a.1.cmp(&b.1))
     });
 
+    let matched_len = matched.len();
     let mut represented_sections: HashSet<usize> = HashSet::new();
     let mut ordered: Vec<&'a StructuredClause> = Vec::with_capacity(clauses.len());
     for (_, _, c) in matched {
@@ -651,7 +704,7 @@ pub(super) fn rank_clauses_for_query<'a>(
         depth += 1;
     }
 
-    (ordered, weights)
+    (ordered, weights, matched_len)
 }
 
 #[cfg(test)]

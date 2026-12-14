@@ -11,7 +11,8 @@ mod keys;
 mod tests;
 
 pub use clauses::{
-    MAX_SEEN_CLAUSES_PER_NODE, MAX_SEEN_CLAUSES_PER_SESSION, MAX_SEEN_PARTIAL_SLICES_PER_NODE,
+    ActiveNodeClauseMeta, MAX_SEEN_CLAUSES_PER_NODE, MAX_SEEN_CLAUSES_PER_SESSION,
+    MAX_SEEN_PARTIAL_SLICES_PER_NODE,
 };
 pub use keys::{
     compute_scoped_session_key, compute_scoped_session_key_with_epoch, derive_session_nonce_hex,
@@ -145,8 +146,30 @@ impl SessionDedupCache {
     pub fn filter_envelope_scoped_with_grant_visibility(
         &self,
         scoped_key_opt: Option<&str>,
+        envelope: RecallEnvelopeData,
+        node_wal_seqs: &HashMap<String, u64>,
+        inactive_grants: &HashMap<String, ActiveGrantItem>,
+        visibility: RecallGrantsVisibility,
+    ) -> (RecallEnvelopeData, Option<String>, u64) {
+        let empty_clause_meta = HashMap::new();
+        self.filter_envelope_scoped_with_clause_meta(
+            scoped_key_opt,
+            envelope,
+            node_wal_seqs,
+            &empty_clause_meta,
+            inactive_grants,
+            visibility,
+        )
+    }
+
+    /// Filter unchanged items with Stage-1 per-node clause relevance metadata and synthesize
+    /// grant-lifecycle deltas strictly within `visibility` (`ADR-0027`).
+    pub fn filter_envelope_scoped_with_clause_meta(
+        &self,
+        scoped_key_opt: Option<&str>,
         mut envelope: RecallEnvelopeData,
         node_wal_seqs: &HashMap<String, u64>,
+        node_clause_meta: &HashMap<String, ActiveNodeClauseMeta>,
         inactive_grants: &HashMap<String, ActiveGrantItem>,
         visibility: RecallGrantsVisibility,
     ) -> (RecallEnvelopeData, Option<String>, u64) {
@@ -166,7 +189,8 @@ impl SessionDedupCache {
         let mut kept_nodes = Vec::with_capacity(envelope.active_nodes.len());
         let mut surviving_uids = HashSet::with_capacity(envelope.active_nodes.len());
         for node in envelope.active_nodes {
-            match filter_active_node(node, &entry.sent_nodes, node_wal_seqs) {
+            let clause_meta_opt = node_clause_meta.get(&node.uid);
+            match filter_active_node(node, &entry.sent_nodes, node_wal_seqs, clause_meta_opt) {
                 ActiveNodeFilterOutcome::SuppressFull {
                     saved_tokens: delta,
                 } => {
@@ -293,6 +317,27 @@ impl SessionDedupCache {
         report: &RenderedEnvelopeReport,
         node_wal_seqs: &HashMap<String, u64>,
     ) {
+        let empty_clause_meta = HashMap::new();
+        self.record_rendered_scoped_with_clause_meta(
+            scoped_key_opt,
+            candidate_envelope,
+            report,
+            node_wal_seqs,
+            &empty_clause_meta,
+        );
+    }
+
+    /// Record ONLY items reported in `RenderedEnvelopeReport` with Stage-1 clause metadata so
+    /// Stage-1 condensed/truncated nodes never falsely promote to `is_full_delivery` and
+    /// canonical uncondensed source indices are tracked accurately across turns.
+    pub fn record_rendered_scoped_with_clause_meta(
+        &self,
+        scoped_key_opt: Option<&str>,
+        candidate_envelope: &RecallEnvelopeData,
+        report: &RenderedEnvelopeReport,
+        node_wal_seqs: &HashMap<String, u64>,
+        node_clause_meta: &HashMap<String, ActiveNodeClauseMeta>,
+    ) {
         let Some(key) = scoped_key_opt.map(str::trim).filter(|val| !val.is_empty()) else {
             return;
         };
@@ -346,6 +391,7 @@ impl SessionDedupCache {
                     node,
                     report,
                     node_wal_seqs,
+                    node_clause_meta.get(&node.uid),
                     &mut entry.sent_nodes,
                     &mut entry.total_seen_clauses,
                 );

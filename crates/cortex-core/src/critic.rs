@@ -458,8 +458,9 @@ pub fn query_three_hop_scip_neighbors_scoped(
            AND r.src_file_path = ?2
            AND r.src_symbol = ?3
            AND (?4 = 'strictly_local' OR (
-               src.sensitivity != 'local_only'
-               AND (dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+               src.sensitivity IN ('public', 'shareable')
+               AND ((r.dst_file_path = '<external>' AND dst.sensitivity IS NULL)
+                    OR dst.sensitivity IN ('public', 'shareable'))
            ))
          LIMIT ?5",
     )?;
@@ -480,8 +481,8 @@ pub fn query_three_hop_scip_neighbors_scoped(
            AND r.dst_file_path = ?2
            AND r.dst_symbol = ?3
            AND (?4 = 'strictly_local' OR (
-               src.sensitivity != 'local_only'
-               AND (dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+               src.sensitivity IN ('public', 'shareable')
+               AND dst.sensitivity IN ('public', 'shareable')
            ))
          LIMIT ?5",
     )?;

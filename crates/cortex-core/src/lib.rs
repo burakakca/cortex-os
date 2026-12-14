@@ -49,6 +49,7 @@ pub mod ears_spec;
 pub mod exocortex;
 pub mod exocortex_calibrate;
 pub(crate) mod exocortex_cognitive;
+pub(crate) mod exocortex_matching;
 pub(crate) mod exocortex_socratic;
 pub mod exocortex_teach;
 pub mod fs_safe;

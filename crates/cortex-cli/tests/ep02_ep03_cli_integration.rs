@@ -813,6 +813,32 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         "local_only node must STILL be filtered under fail-closed cloud_llm"
     );
 
+    // Repeat the same recall with `--json` to verify explicit observability fields on cache hit.
+    let live_recall_json_out = Command::new(cortex_bin())
+        .env_remove("CORTEX_EGRESS_MODE")
+        .args([
+            "recall",
+            "payment SQL bound parameters webhook idempotency",
+            "--workspace",
+            repo_dir.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("live recall --json");
+    assert!(
+        live_recall_json_out.status.success(),
+        "live recall --json failed: {}",
+        String::from_utf8_lossy(&live_recall_json_out.stderr)
+    );
+    let live_recall_json: serde_json::Value =
+        serde_json::from_slice(&live_recall_json_out.stdout).expect("parse recall --json");
+    assert_eq!(live_recall_json.get("code_db_timed_out"), Some(&json!(false)));
+    assert_eq!(live_recall_json.get("cache_hit"), Some(&json!(true)));
+    assert_eq!(live_recall_json.get("chatter_abstained"), Some(&json!(false)));
+    assert_eq!(live_recall_json.get("code_db_latency_us"), Some(&json!(0)));
+
     // Next-turn `cortex hook-agy pre-invocation` (`cloud_llm`) against the STILL-RUNNING daemon!
     let mut post_pre_inv = cortex_cmd()
         .current_dir(&agy_cwd)

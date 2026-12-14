@@ -349,7 +349,9 @@ where
                         "active_grants_count": resp.active_grants_count,
                         "total_latency_us": resp.total_latency_us,
                         "code_db_latency_us": resp.code_db_latency_us,
-                        "code_db_timed_out": resp.code_db_timed_out
+                        "code_db_timed_out": resp.code_db_timed_out,
+                        "cache_hit": resp.cache_hit,
+                        "chatter_abstained": resp.chatter_abstained
                     }),
                 ),
                 Ok(Err(e)) => jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, format!("recall_context failed: {e}"), None),

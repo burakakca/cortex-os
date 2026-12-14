@@ -63,7 +63,7 @@ fn mask_is_zero(mask: &ExactMask) -> bool {
 
 /// Walk every line of `body`, tracking fenced code blocks, `## Decision` `### ` headings, and
 /// `## Steelman Coverage` boundaries. Stops early if `visit` returns `false`.
-fn for_each_body_line(body: &str, mut visit: impl FnMut(&str, bool, bool, bool) -> bool) {
+fn for_each_body_line(body: &str, mut visit: impl FnMut(&str, bool, bool, bool, bool) -> bool) {
     let mut in_decision = false;
     let mut in_steelman = false;
     let mut fence_state: Option<(u8, usize)> = None;
@@ -91,26 +91,33 @@ fn for_each_body_line(body: &str, mut visit: impl FnMut(&str, bool, bool, bool) 
             in_steelman = h2_t.eq_ignore_ascii_case("steelman coverage");
         }
         let is_decision_h3 = !in_fence && !in_steelman && in_decision && trimmed.starts_with("### ");
-        if !visit(line, in_fence, is_decision_h3, in_steelman) {
+        if !visit(line, in_fence, is_decision_h3, in_decision, in_steelman) {
             break;
         }
     }
 }
 
 /// Walk every line of `body` outside `## Steelman Coverage`, tracking fenced code blocks and
-/// emitting `(line, in_fence, is_decision_h3)`. Shared with per-document scoring so
+/// emitting `(line, in_fence, is_decision_h3, in_decision)`. Shared with per-document scoring so
 /// `## Steelman Coverage` cross-references never drift between corpus scanning and scoring.
-pub(super) fn for_each_non_steelman_line(body: &str, mut visit: impl FnMut(&str, bool, bool)) {
-    for_each_body_line(body, |line, in_fence, is_decision_h3, in_steelman| {
-        if !in_steelman {
-            visit(line, in_fence, is_decision_h3);
-        }
-        true
-    });
+pub(super) fn for_each_non_steelman_line(
+    body: &str,
+    mut visit: impl FnMut(&str, bool, bool, bool),
+) {
+    for_each_body_line(
+        body,
+        |line, in_fence, is_decision_h3, in_decision, in_steelman| {
+            if !in_steelman {
+                visit(line, in_fence, is_decision_h3, in_decision);
+            }
+            true
+        },
+    );
 }
 
 pub(super) struct CorpusConjunctionState {
     pub(super) df: Vec<usize>,
+    pub(super) non_steelman_df: Vec<usize>,
     pub(super) exact_df: Vec<usize>,
     pub(super) bit_of_entry: Vec<Option<u8>>,
     pub(super) doc_exact_masks: Vec<ExactMask>,
@@ -201,7 +208,7 @@ pub(super) fn build_corpus_conjunction_state(
         if scan_text(node.title.as_str(), true) {
             // Single-pass body scan: update full corpus DF across every line while excluding
             // `## Steelman Coverage` cross-references from `non_steelman_df` and `doc_exact_masks`.
-            for_each_body_line(node.body.as_str(), |line, _, _, in_steelman| {
+            for_each_body_line(node.body.as_str(), |line, _, _, _, in_steelman| {
                 scan_text(line, !in_steelman)
             });
         }
@@ -215,7 +222,7 @@ pub(super) fn build_corpus_conjunction_state(
     let mut has_unseen_code_token = false;
 
     for (idx, entry) in entries.iter().enumerate() {
-        if matcher.is_suppressed_by_seen_parent(idx, &df) {
+        if matcher.is_suppressed_by_seen_parent(idx, &non_steelman_df) {
             continue;
         }
         let doc_freq = df[idx];
@@ -228,7 +235,7 @@ pub(super) fn build_corpus_conjunction_state(
             if entry.is_code
                 && !matcher.is_synthetic_subtoken(idx)
                 && !starts_with_digit
-                && !matcher.is_decomposed_compound_with_seen_sub(idx, &df)
+                && !matcher.is_decomposed_compound_with_seen_sub(idx, &non_steelman_df)
             {
                 has_unseen_code_token = true;
             }
@@ -264,6 +271,7 @@ pub(super) fn build_corpus_conjunction_state(
 
     CorpusConjunctionState {
         df,
+        non_steelman_df,
         exact_df,
         bit_of_entry,
         doc_exact_masks,

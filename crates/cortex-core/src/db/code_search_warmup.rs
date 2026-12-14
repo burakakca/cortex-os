@@ -61,8 +61,9 @@ pub(crate) struct WitnessFileInfo {
 }
 
 /// Dedicated strictly read-only SQLite connection used to observe external and cross-connection
-/// WAL commits in `O(1)` via a single `BEGIN DEFERRED` transaction without blocking on exclusive
-/// locks (`PRAGMA busy_timeout = 0`).
+/// WAL commits in `O(1)` via a single `BEGIN DEFERRED` transaction with a short bounded busy
+/// timeout (`PRAGMA busy_timeout = 5`) so transient WAL checkpoints succeed cleanly while
+/// external exclusive locks fail promptly.
 pub(crate) struct SharedWitness {
     epoch: u64,
     db_path: PathBuf,
@@ -179,9 +180,9 @@ impl SharedWitness {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|e| format!("open_with_flags: {e}"))?;
-        // SQLite WAL read acquisition retries transient writer races internally; `busy_timeout = 0`
-        // ensures instant failure on exclusive locks (e.g. external VACUUM) instead of stalling callers.
-        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 0;")
+        // Short bounded busy timeout absorbs transient WAL checkpoint contention without stalling
+        // callers behind external exclusive locks (such as an out-of-process VACUUM).
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5;")
             .map_err(|e| format!("execute_batch pragmas: {e}"))?;
         let _ = read_witness_versions(&conn)
             .map_err(|e| format!("read_witness_versions: {e}"))?;
@@ -213,7 +214,15 @@ impl SharedWitness {
     }
 
     pub(crate) fn read_stamp(&self) -> rusqlite::Result<WitnessStamp> {
-        let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        // Use non-blocking `try_lock` so concurrent callers never pile up behind a single
+        // `PRAGMA busy_timeout = 5` wait under external write contention; callers treat
+        // `SQLITE_BUSY` as `TransientWitnessBusy` and degrade to fast path-only stats.
+        let Ok(guard) = self.conn.try_lock() else {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("shared witness busy".to_string()),
+            ));
+        };
         let write_epoch = self.write_epoch.load(Ordering::Acquire);
         let (data_version, schema_version) = read_witness_versions(&guard)?;
         Ok(WitnessStamp {

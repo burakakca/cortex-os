@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use super::backend_ops::run_blocking_safe;
-use super::{monotonic_iso8601_utc, CortexCoreBackend};
+use super::ingest_worker::ForegroundActivityTracker;
+use super::{monotonic_iso8601_utc, BackendRecallParams, CortexCoreBackend};
 use crate::cli::parse_scip_sensitivity_arg;
 use crate::exit_codes::EXIT_OK;
 use crate::ipc::{RunScipRequest, RunScipResponse};
@@ -12,13 +13,236 @@ use crate::scip_runner::{
     DEFAULT_SCIP_TIMEOUT, MAX_SCIP_TIMEOUT_SECS, MIN_SCIP_TIMEOUT_SECS,
 };
 use cortex_core::{
-    resolve_effective_scip_sensitivity, EventsStore, Sensitivity, DEFAULT_EVENTS_RETENTION_DAYS,
+    merge_personal_profile_into_constitution, resolve_effective_scip_sensitivity,
+    resolve_unambiguous_scip_paths_for_pool, verify_policy_lock_nofollow, Constitution,
+    CortexEngine, EventsStore, PathGlobScopeMode, PersonalProfile, Sensitivity,
+    SqliteDeadlineGuard, DEFAULT_EVENTS_RETENTION_DAYS,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const STARTUP_WARMUP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const STARTUP_WARMUP_FG_YIELD: Duration = Duration::from_millis(150);
+
+/// Shutdown-aware background warmup worker that primes the neural E5 embedder and workspace
+/// cognitive passage caches (`QueryLruCache::cognitive_embeds`) once the UDS listener is bound.
+pub(crate) struct StartupNeuralWarmup {
+    stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Default for StartupNeuralWarmup {
+    fn default() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            done: Arc::new((Mutex::new(true), Condvar::new())),
+            handle: Mutex::new(None),
+        }
+    }
+}
+
+struct WarmupDoneGuard {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for WarmupDoneGuard {
+    fn drop(&mut self) {
+        let mut flag = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+        *flag = true;
+        self.done.1.notify_all();
+    }
+}
+
+impl StartupNeuralWarmup {
+    pub(crate) fn spawn_if_neural(
+        &self,
+        engine: Arc<CortexEngine>,
+        foreground: Arc<ForegroundActivityTracker>,
+        cortex_home: PathBuf,
+        workspace_root_opt: Option<PathBuf>,
+    ) {
+        if !engine.embedder().is_neural_e5() || self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let mut handle_guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if handle_guard.is_some() || self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            *done = false;
+        }
+        let stop = Arc::clone(&self.stop);
+        let done = Arc::clone(&self.done);
+        let spawn_res = crate::runtime_init::spawn_cortex_worker("cortex-neural-warmup", move || {
+            let _done_guard = WarmupDoneGuard { done };
+            run_startup_neural_warmup(
+                &engine,
+                &foreground,
+                &stop,
+                &cortex_home,
+                workspace_root_opt.as_deref(),
+            );
+        });
+        match spawn_res {
+            Ok(handle) => {
+                *handle_guard = Some(handle);
+            }
+            Err(_) => {
+                let mut flag = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+                *flag = true;
+                self.done.1.notify_all();
+            }
+        }
+    }
+
+    pub(crate) fn cancel_and_drain(
+        &self,
+        timeout: Duration,
+        foreground: &ForegroundActivityTracker,
+    ) {
+        self.stop.store(true, Ordering::Release);
+        foreground.notify_all();
+        // Acquire `handle` after setting `stop = true` to serialize against any concurrent
+        // `spawn_if_neural` so no new worker thread can be spawned after drain begins.
+        let handle_opt = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let deadline = Instant::now() + timeout;
+        let finished = {
+            let mut flag = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*flag {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next_flag, wait_res) = self
+                    .done
+                    .1
+                    .wait_timeout(flag, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                flag = next_flag;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            *flag
+        };
+        if finished && let Some(handle) = handle_opt {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StartupNeuralWarmup {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let finished = *self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+        if finished
+            && let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_startup_neural_warmup(
+    engine: &CortexEngine,
+    foreground: &ForegroundActivityTracker,
+    stop: &AtomicBool,
+    cortex_home: &Path,
+    workspace_root_opt: Option<&Path>,
+) {
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    foreground.wait_while_busy(STARTUP_WARMUP_FG_YIELD, Some(stop));
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let embedder = engine.embedder();
+    let _ = embedder.embed_query("warmup");
+
+    let Some(ws_root) = workspace_root_opt else {
+        return;
+    };
+    if stop.load(Ordering::Acquire) || verify_policy_lock_nofollow(ws_root).is_err() {
+        return;
+    }
+    let Ok((repo_constitution, true)) = Constitution::load_from_workspace(ws_root) else {
+        return;
+    };
+    let effective_constitution = match PersonalProfile::load_for_cortex_home_nofollow(cortex_home) {
+        Ok(Some(ref prof)) => merge_personal_profile_into_constitution(&repo_constitution, prof),
+        Ok(None) => repo_constitution,
+        Err(_) => return,
+    };
+    let ns = crate::commands::common::compute_workspace_namespace_readonly(ws_root);
+    engine
+        .cache()
+        .prewarm_cognitive_passages(&ns, &effective_constitution, embedder.as_ref(), || {
+            foreground.wait_while_busy(STARTUP_WARMUP_FG_YIELD, Some(stop));
+            !stop.load(Ordering::Acquire)
+        });
+}
+
+/// Supplement prose-fallback `BoostOnly` active paths with unambiguous file-leaf mentions
+/// (`serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) resolved strictly against egress-authorized
+/// `scip_symbols` rows, returning `(elapsed_micros, timed_out)` (`(0, false)` on fast-path skip).
+pub(super) fn augment_prose_paths_from_scip(
+    code_pool_opt: Option<&cortex_core::SqlitePool>,
+    ws_canon: &Path,
+    params: &mut BackendRecallParams,
+    suppress_code_db: bool,
+    code_db_budget: Option<Duration>,
+) -> (u64, bool) {
+    use crate::commands::prose_paths::{
+        MAX_PROSE_ACTIVE_PATHS, merge_verified_scip_prose_paths, query_may_contain_scip_path_token,
+    };
+    let Some(code_pool) = code_pool_opt else {
+        return (0, false);
+    };
+    if suppress_code_db
+        || params.path_scope_mode != PathGlobScopeMode::BoostOnly
+        || params.active_paths.len() >= MAX_PROSE_ACTIVE_PATHS
+        || !query_may_contain_scip_path_token(&params.query)
+    {
+        return (0, false);
+    }
+    if code_db_budget.is_some_and(|b| b.is_zero()) {
+        return (0, true);
+    }
+    let started = Instant::now();
+    let deadline = code_db_budget.and_then(|b| Instant::now().checked_add(b));
+    let scip_lookup = {
+        let Ok(code_conn) = code_pool.acquire() else {
+            return (started.elapsed().as_micros() as u64, false);
+        };
+        let _deadline_guard = SqliteDeadlineGuard::install(&code_conn, deadline);
+        resolve_unambiguous_scip_paths_for_pool(
+            &code_conn,
+            &params.namespace,
+            params.egress_mode,
+            &params.query,
+            MAX_PROSE_ACTIVE_PATHS,
+        )
+    };
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    let timed_out = match scip_lookup {
+        Ok(scip_paths) => {
+            merge_verified_scip_prose_paths(ws_canon, &mut params.active_paths, scip_paths);
+            false
+        }
+        Err(err) => cortex_core::is_sqlite_interrupted(&err),
+    };
+    (elapsed_us, timed_out)
+}
 
 fn post_scip_warmup_egress_modes(
     resp: &RunScipResponse,
@@ -149,23 +373,31 @@ impl CortexCoreBackend {
     pub(crate) fn exec_on_listener_ready(&self, local_endpoint_verified: bool) {
         self.local_endpoint_verified
             .store(local_endpoint_verified, Ordering::Release);
-        let Some(code_pool) = self.engine.code_pool() else {
-            return;
-        };
-        let priority_ns = std::env::current_dir()
-            .ok()
-            .map(|cwd| crate::commands::common::compute_workspace_namespace_readonly(&cwd));
-        let strictly_local_env =
-            std::env::var("CORTEX_EGRESS_MODE").is_ok_and(|v| v.trim() == "strictly_local");
-        let egress_modes: &[&'static str] = if local_endpoint_verified || strictly_local_env {
-            &["cloud_llm", "strictly_local"]
-        } else {
-            &["cloud_llm"]
-        };
-        code_pool.spawn_startup_path_stats_prewarm(priority_ns, egress_modes, 4);
+        let cwd_opt = std::env::current_dir().ok();
+        let priority_ns = cwd_opt
+            .as_deref()
+            .map(crate::commands::common::compute_workspace_namespace_readonly);
+        if let Some(code_pool) = self.engine.code_pool() {
+            let strictly_local_env =
+                std::env::var("CORTEX_EGRESS_MODE").is_ok_and(|v| v.trim() == "strictly_local");
+            let egress_modes: &[&'static str] = if local_endpoint_verified || strictly_local_env {
+                &["cloud_llm", "strictly_local"]
+            } else {
+                &["cloud_llm"]
+            };
+            code_pool.spawn_startup_path_stats_prewarm(priority_ns, egress_modes, 8);
+        }
+        self.startup_warmup.spawn_if_neural(
+            Arc::clone(&self.engine),
+            Arc::clone(&self.foreground_activity),
+            self.resolve_effective_cortex_home(),
+            cwd_opt,
+        );
     }
 
     pub(crate) fn exec_graceful_shutdown(&self) -> Result<(), String> {
+        self.startup_warmup
+            .cancel_and_drain(STARTUP_WARMUP_DRAIN_TIMEOUT, &self.foreground_activity);
         if let Some(cp) = self.engine.code_pool() {
             cp.cancel_and_drain_warmups(Duration::from_millis(250));
         }
