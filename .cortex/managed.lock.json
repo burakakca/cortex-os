@@ -18,7 +18,7 @@
     },
     ".agents/plugins/cortex-os/plugin.json": {
       "managed_version": "3.19.1",
-      "template_hash": "c4aa673f9a375aa748653b7c13e177212557a2dc666aae200a22e563d633be38",
+      "template_hash": "ecfcf52eb419ef4d8d6ae742f087e5b543308e8420e5bfc630e0170405a7970d",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/rules/AGENTS.md": {
