@@ -23,11 +23,13 @@ use std::path::Path;
 
 pub use crate::scip_query::count_matched_explicit_scip_targets;
 pub(crate) use crate::scip_query::{
-    CodeSearchQuerySpec, analyze_code_search_query, extract_display_name_tokens_for_df,
-    extract_path_segments_for_df, is_test_scip_symbol, query_has_code_shaped_token,
+    CodeSearchQuerySpec, analyze_code_search_query, extract_path_segments_for_df,
+    for_each_display_name_token_for_df, is_test_scip_symbol, query_has_code_shaped_token,
 };
 #[cfg(test)]
-pub(crate) use crate::scip_query::{MAX_SCIP_QUERY_TOKENS, extract_code_search_tokens};
+pub(crate) use crate::scip_query::{
+    MAX_SCIP_QUERY_TOKENS, extract_code_search_tokens, extract_display_name_tokens_for_df,
+};
 
 /// Strip the SCIP scheme/manager/package/version header prefix (e.g.
 /// `"rust-analyzer cargo cortex-core 3.16.0 "`) and return the compact descriptor tail

@@ -333,46 +333,53 @@ pub fn search_code_symbols_for_paths_pooled(
 /// fails soft ONLY on `SQLITE_INTERRUPT` (never swallowing corruption or busy errors). Callers
 /// MUST NOT cache responses when `timed_out == true`.
 pub fn search_code_symbols_for_paths_pooled_budgeted(
-    conn: &crate::db::PooledConnection,
-    namespace: &str,
-    egress_mode: &str,
-    raw_query: &str,
-    active_paths: &[String],
-    limit: usize,
-    deadline_opt: Option<std::time::Instant>,
+    conn: &crate::db::PooledConnection, namespace: &str, egress_mode: &str, raw_query: &str,
+    active_paths: &[String], limit: usize, deadline_opt: Option<std::time::Instant>,
 ) -> rusqlite::Result<(Vec<CodeContextSymbolHit>, bool)> {
+    search_code_symbols_for_paths_pooled_budgeted_detailed(
+        conn, namespace, egress_mode, raw_query, active_paths, limit, deadline_opt,
+    )
+    .map(|(hits, timed_out, _)| (hits, timed_out))
+}
+
+/// Detailed deadline-bounded pool-cached SCIP symbol search returning
+/// `(hits, timed_out, stats_complete)` so callers skip caching while background DF warmup runs.
+pub(crate) fn search_code_symbols_for_paths_pooled_budgeted_detailed(
+    conn: &crate::db::PooledConnection, namespace: &str, egress_mode: &str, raw_query: &str,
+    active_paths: &[String], limit: usize, deadline_opt: Option<std::time::Instant>,
+) -> rusqlite::Result<(Vec<CodeContextSymbolHit>, bool, bool)> {
     if limit == 0 {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, true));
     }
     if deadline_opt.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Ok((Vec::new(), true));
+        return Ok((Vec::new(), true, false));
     }
-    let _deadline_guard =
+    let deadline_guard =
         super::code_search_store::SqliteDeadlineGuard::install(conn, deadline_opt);
     let effective_egress = normalize_retrieval_egress(egress_mode);
-    let path_stats = match compute_workspace_path_stats_for_pool(conn, namespace, effective_egress)
-    {
-        Ok(stats) => stats,
+    let stats_res = match deadline_opt {
+        Some(_) => super::code_search_stats::compute_workspace_path_stats_for_pool_budgeted(
+            conn, namespace, effective_egress, &deadline_guard,
+        ),
+        None => compute_workspace_path_stats_for_pool(conn, namespace, effective_egress)
+            .map(|stats| (stats, true)),
+    };
+    let (path_stats, stats_complete) = match stats_res {
+        Ok(pair) => pair,
         Err(err) if super::code_search_store::is_sqlite_interrupted(&err) => {
-            return Ok((Vec::new(), true));
+            return Ok((Vec::new(), true, false));
         }
         Err(err) => return Err(err),
     };
     if deadline_opt.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Ok((Vec::new(), true));
+        return Ok((Vec::new(), true, false));
     }
     match search_code_symbols_for_paths_with_stats(
-        conn,
-        namespace,
-        effective_egress,
-        raw_query,
-        active_paths,
-        limit,
-        &path_stats,
+        conn, namespace, effective_egress, raw_query, active_paths, limit, &path_stats,
     ) {
-        Ok(hits) => Ok((hits, false)),
+        Ok(hits) => Ok((hits, false, stats_complete)),
         Err(err) if super::code_search_store::is_sqlite_interrupted(&err) => {
-            Ok((Vec::new(), true))
+            Ok((Vec::new(), true, false))
         }
         Err(err) => Err(err),
     }
@@ -3088,5 +3095,226 @@ mod tests {
         drop(conn_a);
         drop(multi_pool);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_witness_shares_across_conns_invalidates_on_truncate_and_guards_open_cursors_and_tx() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cx_shared_witness_{}_{uniq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("code_witness.sqlite");
+
+        let pool = SqlitePool::open_code(&db_path, 3).expect("open witness pool");
+        let ns = "ws:witness-guard";
+        {
+            let seed = pool.acquire().expect("seed conn");
+            upsert_scip_symbol_for_namespace(
+                &seed,
+                ns,
+                Sensitivity::Shareable,
+                &ScipSymbol {
+                    file_path: "crates/app/src/shared.rs".to_string(),
+                    symbol: "app shared/shared_fn().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "shared_fn".to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("seed shared");
+        }
+
+        // 1. Cross-connection sharing: two distinct pooled connections share the exact same Arc.
+        let conn_a = pool.acquire().expect("conn_a");
+        let conn_b = pool.acquire().expect("conn_b");
+        assert_ne!(conn_a.conn_id(), conn_b.conn_id());
+        let a1 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_a,
+            ns,
+            "cloud_llm",
+        )
+        .expect("a1");
+        let b1 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_b,
+            ns,
+            "cloud_llm",
+        )
+        .expect("b1");
+        assert!(
+            Arc::ptr_eq(&a1, &b1),
+            "shared witness must share Arc<WorkspacePathStats> across distinct pooled connections"
+        );
+        assert_eq!(a1.indexed_paths_lower, vec!["crates/app/src/shared.rs"]);
+
+        // 2. External local_only downgrade + PRAGMA wal_checkpoint(TRUNCATE) invalidates immediately.
+        {
+            let ext = rusqlite::Connection::open(&db_path).expect("ext open");
+            ext.execute(
+                "UPDATE scip_symbols SET sensitivity = 'local_only' WHERE namespace = ?1 AND file_path = 'crates/app/src/shared.rs'",
+                rusqlite::params![ns],
+            )
+            .expect("ext downgrade");
+            let _: (i64, i64, i64) = ext
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .expect("wal_checkpoint truncate");
+        }
+        let b2 = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_b,
+            ns,
+            "cloud_llm",
+        )
+        .expect("b2");
+        assert!(
+            b2.indexed_paths_lower.is_empty(),
+            "downgrade + wal_checkpoint(TRUNCATE) must invalidate shared cache: {:?}",
+            b2.indexed_paths_lower
+        );
+
+        // 3. Open Rows<'_> read cursor (SQLITE_TXN_READ with is_autocommit() == true) must bypass
+        //    the shared witness cache and never poison another connection with a revoked path.
+        {
+            let ext = rusqlite::Connection::open(&db_path).expect("ext re-seed");
+            ext.execute(
+                "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity)
+                 VALUES (?1, 'crates/app/src/secret.rs', 'app secret/secret_fn().', 'Function', 'secret_fn', NULL, 'shareable')",
+                rusqlite::params![ns],
+            )
+            .expect("ext insert secret");
+        }
+        {
+            let mut stmt = conn_a
+                .prepare("SELECT file_path FROM scip_symbols WHERE namespace = ?1")
+                .expect("prepare cursor");
+            let mut rows = stmt.query(rusqlite::params![ns]).expect("open cursor");
+            assert!(rows.next().expect("step cursor").is_some());
+            assert!(conn_a.is_autocommit(), "open SELECT cursor remains in autocommit mode");
+            assert_eq!(
+                conn_a.transaction_state(None).expect("txn state"),
+                rusqlite::TransactionState::Read
+            );
+
+            // External writer downgrades secret.rs to local_only while conn_a holds its read cursor.
+            {
+                let ext = rusqlite::Connection::open(&db_path).expect("ext downgrade secret");
+                ext.execute(
+                    "UPDATE scip_symbols SET sensitivity = 'local_only' WHERE namespace = ?1 AND file_path = 'crates/app/src/secret.rs'",
+                    rusqlite::params![ns],
+                )
+                .expect("downgrade secret");
+            }
+
+            // conn_a sees its older WAL snapshot (`secret.rs`), MUST bypass shared cache and NOT poison conn_b.
+            let stale_view = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+                &conn_a,
+                ns,
+                "cloud_llm",
+            )
+            .expect("stale cursor stats");
+            assert_eq!(stale_view.indexed_paths_lower, vec!["crates/app/src/secret.rs"]);
+
+            let clean_b = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+                &conn_b,
+                ns,
+                "cloud_llm",
+            )
+            .expect("conn_b must not be poisoned by open cursor");
+            assert!(
+                clean_b.indexed_paths_lower.is_empty(),
+                "conn_b must see empty cloud_llm paths after downgrade, got {:?}",
+                clean_b.indexed_paths_lower
+            );
+        }
+
+        // 4. Explicit BEGIN transaction on conn_a bypasses shared cache and never leaks uncommitted paths.
+        conn_a.execute_batch("BEGIN;").expect("begin tx");
+        upsert_scip_symbol_for_namespace(
+            &conn_a,
+            ns,
+            Sensitivity::Shareable,
+            &ScipSymbol {
+                file_path: "crates/app/src/uncommitted.rs".to_string(),
+                symbol: "app uncommitted/tmp_fn().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "tmp_fn".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("insert inside tx");
+        let tx_stats = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_a,
+            ns,
+            "cloud_llm",
+        )
+        .expect("tx stats");
+        assert_eq!(tx_stats.indexed_paths_lower, vec!["crates/app/src/uncommitted.rs"]);
+        let b_during_tx = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_b,
+            ns,
+            "cloud_llm",
+        )
+        .expect("conn_b during tx");
+        assert!(
+            b_during_tx.indexed_paths_lower.is_empty(),
+            "uncommitted BEGIN transaction must not pollute conn_b: {:?}",
+            b_during_tx.indexed_paths_lower
+        );
+        conn_a.execute_batch("ROLLBACK;").expect("rollback tx");
+
+        // 5. Same-pool autocommit local_only downgrade BEFORE conn_a drops invalidates conn_b immediately.
+        upsert_scip_symbol_for_namespace(
+            &conn_a,
+            ns,
+            Sensitivity::Shareable,
+            &ScipSymbol {
+                file_path: "crates/app/src/live_drop.rs".to_string(),
+                symbol: "app live_drop/live_fn().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "live_fn".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("insert live_drop");
+        let b_cached = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn_b,
+            ns,
+            "cloud_llm",
+        )
+        .expect("b caches live_drop");
+        assert_eq!(b_cached.indexed_paths_lower, vec!["crates/app/src/live_drop.rs"]);
+
+        conn_a
+            .execute(
+                "UPDATE scip_symbols SET sensitivity = 'local_only' WHERE namespace = ?1 AND file_path = 'crates/app/src/live_drop.rs'",
+                rusqlite::params![ns],
+            )
+            .expect("same-pool downgrade before drop");
+        let b_after_live_downgrade =
+            crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+                &conn_b,
+                ns,
+                "cloud_llm",
+            )
+            .expect("b after live downgrade");
+        assert!(
+            b_after_live_downgrade.indexed_paths_lower.is_empty(),
+            "same-pool autocommit downgrade before checkout drop must invalidate conn_b immediately: {:?}",
+            b_after_live_downgrade.indexed_paths_lower
+        );
+
+        drop(conn_b);
+        drop(conn_a);
+        drop(pool);
+        std::fs::remove_dir_all(&dir).expect("clean dir removal after pool drop");
     }
 }

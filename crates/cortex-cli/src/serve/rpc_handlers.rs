@@ -27,7 +27,7 @@ use cortex_core::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_COMPACT_RELATIONS: usize = 3;
 const MAX_COMPACT_RELATIONS_BYTES: usize = 160;
@@ -100,7 +100,7 @@ impl CortexCoreBackend {
         suppress_code_db: bool,
         include_standing_rules: bool,
         preacquired_code_conn: Option<&cortex_core::db::PooledConnection>,
-        code_db_deadline: Option<Instant>,
+        code_db_budget: Option<Duration>,
     ) -> Result<BackendRecallOutput, String> {
         self.sync_external_sqlite_wal()?;
         let effective_now = self
@@ -120,12 +120,15 @@ impl CortexCoreBackend {
         } else {
             self.engine.code_pool()
         };
+        let effective_preacquired = (!suppress_code_db)
+            .then_some(preacquired_code_conn)
+            .flatten();
         let decision_head = self.engine.decision_head();
         let resp = execute_hybrid_recall_with_path_scope_budgeted_and_head(
             self.engine.cortex_pool(),
             code_pool_opt,
-            preacquired_code_conn,
-            code_db_deadline,
+            effective_preacquired,
+            code_db_budget,
             self.engine.rcu(),
             self.engine.embedder().as_ref(),
             Some(decision_head.as_ref()),
@@ -285,6 +288,7 @@ impl CortexCoreBackend {
                 active_grants: Vec::new(),
             },
             code_db_latency_us: resp.code_db_latency_micros,
+            code_db_timed_out: resp.code_db_timed_out,
             node_wal_seqs,
         })
     }
@@ -359,6 +363,10 @@ impl RecallBackend for CortexCoreBackend {
 
     fn as_cortex_backend(&self) -> Option<&CortexCoreBackend> {
         Some(self)
+    }
+
+    fn on_listener_ready(&self, local_endpoint_verified: bool) {
+        self.exec_on_listener_ready(local_endpoint_verified);
     }
 
     fn on_graceful_shutdown(&self) -> Result<(), String> {
@@ -456,40 +464,47 @@ pub(crate) fn enforce_epistemic_and_egress_wall_with_visibility(
 
 /// Supplement prose-fallback `BoostOnly` active paths with unambiguous file-leaf mentions
 /// (`serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) resolved strictly against egress-authorized
-/// `scip_symbols` rows, returning elapsed microseconds (`0` on fast-path skip).
+/// `scip_symbols` rows, returning `(elapsed_micros, timed_out)` (`(0, false)` on fast-path skip).
 fn augment_prose_paths_from_scip(
     code_conn_opt: Option<&cortex_core::db::PooledConnection>,
     ws_canon: &Path,
     params: &mut BackendRecallParams,
     suppress_code_db: bool,
-    code_db_deadline: Option<Instant>,
-) -> u64 {
+    code_db_budget: Option<Duration>,
+) -> (u64, bool) {
     use crate::commands::prose_paths::{
         MAX_PROSE_ACTIVE_PATHS, merge_verified_scip_prose_paths, query_may_contain_scip_path_token,
     };
     let Some(code_conn) = code_conn_opt else {
-        return 0;
+        return (0, false);
     };
     if suppress_code_db
         || params.path_scope_mode != PathGlobScopeMode::BoostOnly
         || params.active_paths.len() >= MAX_PROSE_ACTIVE_PATHS
         || !query_may_contain_scip_path_token(&params.query)
-        || code_db_deadline.is_some_and(|d| Instant::now() >= d)
     {
-        return 0;
+        return (0, false);
+    }
+    if code_db_budget.is_some_and(|b| b.is_zero()) {
+        return (0, true);
     }
     let started = Instant::now();
-    let _deadline_guard = SqliteDeadlineGuard::install(code_conn, code_db_deadline);
-    if let Ok(scip_paths) = resolve_unambiguous_scip_paths_for_pool(
+    let deadline = code_db_budget.and_then(|b| Instant::now().checked_add(b));
+    let _deadline_guard = SqliteDeadlineGuard::install(code_conn, deadline);
+    let timed_out = match resolve_unambiguous_scip_paths_for_pool(
         code_conn,
         &params.namespace,
         params.egress_mode,
         &params.query,
         MAX_PROSE_ACTIVE_PATHS,
     ) {
-        merge_verified_scip_prose_paths(ws_canon, &mut params.active_paths, scip_paths);
-    }
-    started.elapsed().as_micros() as u64
+        Ok(scip_paths) => {
+            merge_verified_scip_prose_paths(ws_canon, &mut params.active_paths, scip_paths);
+            false
+        }
+        Err(err) => cortex_core::is_sqlite_interrupted(&err),
+    };
+    (started.elapsed().as_micros() as u64, timed_out)
 }
 
 pub(crate) fn execute_recall_context(
@@ -573,34 +588,39 @@ pub(crate) fn execute_recall_context(
                 return Err(("RECALL_BACKEND_ERROR".to_string(), msg));
             }
         };
-        let effective_code_budget = if cfg!(debug_assertions) {
-            params.code_db_budget.max(std::time::Duration::from_millis(250))
+        let effective_code_budget = if cfg!(debug_assertions) && !params.code_db_budget.is_zero() {
+            params.code_db_budget.max(Duration::from_millis(250))
         } else {
             params.code_db_budget
         };
-        let code_db_deadline = Some(Instant::now() + effective_code_budget);
         let shared_code_conn = if suppress_code_db {
             None
         } else {
             cb.engine.code_pool().and_then(|cp| cp.acquire().ok())
         };
-        let scip_aug_us = augment_prose_paths_from_scip(
+        let (scip_aug_us, scip_aug_timed_out) = augment_prose_paths_from_scip(
             shared_code_conn.as_ref(),
             &session.canonical_workspace_root,
             &mut params,
             suppress_code_db,
-            code_db_deadline,
+            Some(effective_code_budget),
         );
+        let remaining_code_budget = if scip_aug_timed_out {
+            Duration::ZERO
+        } else {
+            effective_code_budget.saturating_sub(Duration::from_micros(scip_aug_us))
+        };
         let mut out = cb
             .recall_with_code_db_policy_and_standing_rules_budgeted(
                 &params,
                 suppress_code_db,
                 is_fresh_scoped_session,
                 shared_code_conn.as_ref(),
-                code_db_deadline,
+                Some(remaining_code_budget),
             )
             .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
         out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
+        out.code_db_timed_out |= scip_aug_timed_out;
         out
     } else {
         state
@@ -705,6 +725,7 @@ pub(crate) fn execute_recall_context(
         dedup_suppressed_tokens: saved_tokens,
         total_latency_us,
         code_db_latency_us: raw_out.code_db_latency_us,
+        code_db_timed_out: raw_out.code_db_timed_out,
     })
 }
 
@@ -921,6 +942,7 @@ mod tests {
         });
         let parsed: RecallContextResponse = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(parsed.active_grants_count, 0);
+        assert!(!parsed.code_db_timed_out);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2407,7 +2429,7 @@ mod tests {
         };
         assert_eq!(
             augment_prose_paths_from_scip(code_conn.as_ref(), &ws_canon, &mut plain_params, false, None),
-            0,
+            (0, false),
             "chatter/plain-prose queries must skip SCIP path augmentation before DB acquire"
         );
         assert!(plain_params.active_paths.is_empty());
@@ -2522,5 +2544,125 @@ mod tests {
             "clean boundary truncation must not slice inside trailing identifier: {clean}"
         );
         assert!(clean.ends_with("..."), "truncated doc should end with ellipsis: {clean}");
+    }
+
+    #[test]
+    fn execute_recall_context_surfaces_code_db_timeout_on_zero_budget_and_recovers_on_normal_budget() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-rpc-scip-budget-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let cortex_home = base.join("cortex-home");
+        fs::create_dir_all(ws.join("src/payments")).unwrap();
+        fs::create_dir_all(&cortex_home).unwrap();
+        fs::write(ws.join("src/payments/webhook.rs"), "pub fn verify_stripe_sig() {}\n").unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = crate::commands::common::compute_workspace_namespace_readonly(&ws_canon);
+
+        let mut c = cortex_core::Constitution {
+            scip_sensitivity: Some(Sensitivity::Public),
+            ..Default::default()
+        };
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        let eng = Arc::new(
+            cortex_core::CortexEngine::open_with_embedder(
+                &cortex_home.join("cortex.sqlite"),
+                Some(&cortex_home.join("cortex_code.sqlite")),
+                None,
+                None,
+                2,
+                Arc::new(cortex_core::DeterministicEmbedder::default()),
+            )
+            .expect("open engine"),
+        );
+        {
+            let code_conn = eng.code_pool().unwrap().acquire().unwrap();
+            cortex_core::db::upsert_scip_symbol_for_namespace(
+                &code_conn,
+                &ws_ns,
+                Sensitivity::Public,
+                &cortex_core::ScipSymbol {
+                    file_path: "src/payments/webhook.rs".to_string(),
+                    symbol: "rust-analyzer cargo payments 1.0 webhook/verify_stripe_sig()."
+                        .to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "verify_stripe_sig".to_string(),
+                    doc_summary: Some("Verifies Stripe webhook HMAC signatures".to_string()),
+                },
+            )
+            .unwrap();
+        }
+        let backend = Arc::new(
+            CortexCoreBackend::new(Arc::clone(&eng))
+                .with_cortex_home(&cortex_home)
+                .with_home_dir(&base),
+        );
+        let cfg = DaemonConfig {
+            code_db_sub_budget: Duration::ZERO,
+            ..Default::default()
+        };
+        let state_zero = DaemonState::new(
+            cfg,
+            backend.clone(),
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon,
+            bound_namespace: ws_ns.clone(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: None,
+            peer_privilege_verified: true,
+        };
+        let req = RecallContextRequest {
+            query: "verify_stripe_sig".to_string(),
+            namespace: Some(ws_ns),
+            token_budget: 2048,
+            session_id: None,
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+        };
+
+        let timed_out = execute_recall_context(&req, &sess, &state_zero).expect("zero-budget rpc");
+        assert!(timed_out.code_db_timed_out);
+        assert_eq!(timed_out.code_symbols_count, 0);
+
+        let state_normal = DaemonState::new(
+            DaemonConfig::default(),
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let recovered = execute_recall_context(&req, &sess, &state_normal).expect("normal-budget rpc");
+        assert!(!recovered.code_db_timed_out);
+        assert!(
+            recovered.code_symbols_count >= 1,
+            "expected SCIP symbol hit after zero-budget call: {}",
+            recovered.xml_context
+        );
+        assert!(recovered.xml_context.contains("verify_stripe_sig"));
+
+        // File-leaf prose query under zero budget must also surface timeout cleanly.
+        let prose_req = RecallContextRequest {
+            query: "inspect signature verification in webhook.rs".to_string(),
+            ..req.clone()
+        };
+        let prose_timed_out =
+            execute_recall_context(&prose_req, &sess, &state_zero).expect("prose zero-budget rpc");
+        assert!(prose_timed_out.code_db_timed_out);
+        assert_eq!(prose_timed_out.code_symbols_count, 0);
+
+        // When SCIP is suppressed by local_only ceiling under cloud_llm, zero budget must not
+        // report a false code_db_timed_out.
+        c.scip_sensitivity = Some(Sensitivity::LocalOnly);
+        c.write_to_workspace_nofollow(&sess.canonical_workspace_root)
+            .unwrap();
+        let suppressed_zero =
+            execute_recall_context(&prose_req, &sess, &state_zero).expect("suppressed zero rpc");
+        assert!(!suppressed_zero.code_db_timed_out);
+        assert_eq!(suppressed_zero.code_symbols_count, 0);
+        assert_eq!(suppressed_zero.code_db_latency_us, 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

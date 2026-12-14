@@ -3,19 +3,24 @@
 
 #![forbid(unsafe_code)]
 
+use super::code_search_warmup::{SharedWitness, WitnessFileInfo, WitnessStamp};
 use crate::ipc_auth::validate_scip_relative_path;
 use crate::schema::{ScipRelationship, ScipSymbol, Sensitivity};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const PATH_STATS_CACHE_CAPACITY: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PathStatsCacheKey {
+    /// `0` when validated by the pool's shared witness (`witness_epoch > 0`),
+    /// or `conn.conn_id()` when falling back to per-connection `PRAGMA data_version`.
     pub(crate) conn_id: u64,
+    pub(crate) witness_epoch: u64,
     pub(crate) namespace: String,
     pub(crate) effective_egress: &'static str,
     pub(crate) data_version: i64,
@@ -24,18 +29,48 @@ pub(crate) struct PathStatsCacheKey {
 }
 
 /// Bounded LRU cache of `Arc<WorkspacePathStats>` owned by a `SqlitePool` (`cortex_code.sqlite`).
-/// Keyed by `(conn_id, namespace, effective_egress, PRAGMA data_version, PRAGMA schema_version,
-/// write_epoch)` because SQLite `PRAGMA data_version` is per-connection; LIFO pool checkout reuses
-/// the hot connection across consecutive lookups while external SQL writes, same-pool writes, and
-/// egress transitions invalidate in `O(1)`.
+/// When backed by a file-based WAL database, entries are validated through a dedicated read-only
+/// witness connection so all pooled connections and background warmup workers share cache entries
+/// while external SQL writes, same-pool commits, and egress transitions invalidate in `O(1)`.
 #[derive(Debug, Default)]
 pub(crate) struct PathStatsLruCache {
     entries: Mutex<VecDeque<(PathStatsCacheKey, Arc<super::code_search_paths::WorkspacePathStats>)>>,
+    witness: Option<SharedWitness>,
 }
 
 impl PathStatsLruCache {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn open_with_witness(db_path: &Path, write_epoch: Arc<AtomicU64>) -> Self {
+        Self {
+            entries: Mutex::new(VecDeque::new()),
+            witness: SharedWitness::open(db_path, write_epoch),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_witness(&self) -> bool {
+        self.witness.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn witness_matches_file_id(&self, conn_file_id: Option<(u64, u64)>) -> bool {
+        self.witness
+            .as_ref()
+            .is_some_and(|w| w.matches_file_id(conn_file_id))
+    }
+
+    pub(crate) fn read_witness_stamp(&self) -> rusqlite::Result<WitnessStamp> {
+        let Some(witness) = self.witness.as_ref() else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        witness.read_stamp()
+    }
+
+    pub(crate) fn witness_file_info(&self) -> Option<WitnessFileInfo> {
+        self.witness.as_ref().map(SharedWitness::file_info)
     }
 
     pub(crate) fn get(
@@ -50,6 +85,11 @@ impl PathStatsLruCache {
         Some(out)
     }
 
+    pub(crate) fn has_ready_entry(&self, key: &PathStatsCacheKey) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.iter().any(|(k, v)| k == key && v.symbol_df_ready)
+    }
+
     pub(crate) fn insert(
         &self,
         key: PathStatsCacheKey,
@@ -57,7 +97,33 @@ impl PathStatsLruCache {
     ) {
         let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            if guard[pos].1.symbol_df_ready && !stats.symbol_df_ready {
+                if let Some(existing) = guard.remove(pos) {
+                    guard.push_front(existing);
+                }
+                return;
+            }
             guard.remove(pos);
+        }
+        if key.witness_epoch > 0 {
+            let has_newer = guard.iter().any(|(k, _)| {
+                k.conn_id == key.conn_id
+                    && k.witness_epoch == key.witness_epoch
+                    && k.namespace == key.namespace
+                    && k.effective_egress == key.effective_egress
+                    && (k.write_epoch > key.write_epoch
+                        || k.data_version > key.data_version
+                        || k.schema_version > key.schema_version)
+            });
+            if has_newer {
+                return;
+            }
+            guard.retain(|(k, _)| {
+                !(k.conn_id == key.conn_id
+                    && k.witness_epoch == key.witness_epoch
+                    && k.namespace == key.namespace
+                    && k.effective_egress == key.effective_egress)
+            });
         }
         guard.push_front((key, stats));
         while guard.len() > PATH_STATS_CACHE_CAPACITY {
@@ -157,23 +223,65 @@ pub fn query_code_db_cache_stamp(
 }
 
 /// RAII guard installing a bounded synchronous SQLite `progress_handler` deadline on a
-/// connection and unconditionally clearing it on scope exit.
+/// connection and restoring a prior deadline (or clearing the handler) on scope exit.
 pub struct SqliteDeadlineGuard<'a> {
     conn: &'a Connection,
+    deadline: Option<std::time::Instant>,
+    restore_deadline: Option<std::time::Instant>,
 }
 
 impl<'a> SqliteDeadlineGuard<'a> {
     pub fn install(conn: &'a Connection, deadline_opt: Option<std::time::Instant>) -> Self {
+        Self::install_with_restore(conn, deadline_opt, None)
+    }
+
+    pub(crate) fn install_with_restore(
+        conn: &'a Connection,
+        deadline_opt: Option<std::time::Instant>,
+        restore_deadline: Option<std::time::Instant>,
+    ) -> Self {
         if let Some(deadline) = deadline_opt {
             conn.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
         }
-        Self { conn }
+        Self {
+            conn,
+            deadline: deadline_opt,
+            restore_deadline,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        self.deadline
+    }
+
+    #[inline]
+    pub(crate) fn is_for_connection(&self, conn: &Connection) -> bool {
+        std::ptr::eq(self.conn, conn)
+    }
+
+    /// Install a strictly tighter nested deadline bound to this outer guard's lifetime so the
+    /// outer deadline is restored unconditionally on drop and can never outlive the outer scope.
+    pub(crate) fn install_inner(
+        &self,
+        inner_deadline: std::time::Instant,
+    ) -> SqliteDeadlineGuard<'_> {
+        let effective = match self.deadline {
+            Some(outer) => inner_deadline.min(outer),
+            None => inner_deadline,
+        };
+        Self::install_with_restore(self.conn, Some(effective), self.deadline)
     }
 }
 
 impl Drop for SqliteDeadlineGuard<'_> {
     fn drop(&mut self) {
-        self.conn.progress_handler(0, None::<fn() -> bool>);
+        if let Some(restore) = self.restore_deadline {
+            self.conn
+                .progress_handler(1000, Some(move || std::time::Instant::now() >= restore));
+        } else {
+            self.conn.progress_handler(0, None::<fn() -> bool>);
+        }
     }
 }
 
@@ -553,5 +661,123 @@ mod tests {
             )
             .expect("connection must be clean after deadline guard drops");
         assert_eq!(ok_sum, 5000 * 5001 / 2);
+    }
+
+    #[test]
+    fn sqlite_deadline_guard_install_with_restore_reinstates_outer_deadline_on_inner_drop() {
+        let conn = Connection::open_in_memory().unwrap();
+        let outer_deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+        {
+            let _outer = SqliteDeadlineGuard::install(&conn, Some(outer_deadline));
+            {
+                let expired_inner = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_millis(5))
+                    .unwrap_or_else(std::time::Instant::now);
+                let _inner = SqliteDeadlineGuard::install_with_restore(
+                    &conn,
+                    Some(expired_inner),
+                    Some(outer_deadline),
+                );
+                let inner_res: rusqlite::Result<i64> = conn.query_row(
+                    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 500000)
+                     SELECT SUM(x) FROM cnt",
+                    [],
+                    |r| r.get(0),
+                );
+                let err = inner_res.expect_err("inner deadline must interrupt recursive query");
+                assert!(is_sqlite_interrupted(&err), "expected SQLITE_INTERRUPT, got {err:?}");
+            }
+            // Inner guard dropped: outer deadline must be restored (NOT cleared!).
+            let quick: i64 = conn
+                .query_row("SELECT 42", [], |r| r.get(0))
+                .expect("quick query must succeed while outer deadline still has remaining budget");
+            assert_eq!(quick, 42);
+
+            let long_res: rusqlite::Result<i64> = conn.query_row(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000)
+                 SELECT SUM(x) FROM cnt",
+                [],
+                |r| r.get(0),
+            );
+            let err = long_res.expect_err("restored outer deadline must interrupt runaway query");
+            assert!(is_sqlite_interrupted(&err), "expected SQLITE_INTERRUPT, got {err:?}");
+        }
+        // Outer guard dropped: connection must have no lingering progress handler.
+        let clean: i64 = conn
+            .query_row(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 5000)
+                 SELECT SUM(x) FROM cnt",
+                [],
+                |r| r.get(0),
+            )
+            .expect("connection must be clean after outer guard drops");
+        assert_eq!(clean, 5000 * 5001 / 2);
+    }
+
+    #[test]
+    fn path_stats_lru_cache_prevents_downgrade_and_evicts_superseded_versions() {
+        use std::collections::{HashMap, HashSet};
+
+        let cache = PathStatsLruCache::new();
+        let make_stats = |ready: bool, path: &str| {
+            Arc::new(super::super::code_search_paths::WorkspacePathStats {
+                ubiquitous_path_tokens: HashSet::new(),
+                ubiquitous_symbol_tokens: HashSet::new(),
+                indexed_paths_lower: vec![path.to_string()],
+                indexed_paths_raw_by_lower: HashMap::new(),
+                symbol_df_ready: ready,
+            })
+        };
+        let key_v1 = PathStatsCacheKey {
+            conn_id: 0,
+            witness_epoch: 7,
+            namespace: "ws:evict".to_string(),
+            effective_egress: "cloud_llm",
+            data_version: 1,
+            schema_version: 3,
+            write_epoch: 1,
+        };
+        let key_v1_local = PathStatsCacheKey {
+            effective_egress: "strictly_local",
+            ..key_v1.clone()
+        };
+        let key_v2 = PathStatsCacheKey {
+            data_version: 2,
+            ..key_v1.clone()
+        };
+
+        let ready_v1 = make_stats(true, "src/v1.rs");
+        let partial_v1 = make_stats(false, "src/v1_partial.rs");
+        let ready_local = make_stats(true, "src/local.rs");
+        let ready_v2 = make_stats(true, "src/v2.rs");
+
+        cache.insert(key_v1.clone(), Arc::clone(&ready_v1));
+        cache.insert(key_v1_local.clone(), Arc::clone(&ready_local));
+        // Inserting a partial entry at the same key must NOT downgrade an existing ready entry.
+        cache.insert(key_v1.clone(), Arc::clone(&partial_v1));
+        let got_v1 = cache.get(&key_v1).expect("v1 entry must remain");
+        assert!(Arc::ptr_eq(&got_v1, &ready_v1), "ready entry must not be downgraded to partial");
+        assert!(got_v1.symbol_df_ready);
+
+        // Inserting a newer version at the same (namespace, effective_egress) must evict v1 while
+        // preserving the strictly_local entry.
+        cache.insert(key_v2.clone(), Arc::clone(&ready_v2));
+        assert!(
+            cache.get(&key_v1).is_none(),
+            "superseded version for same namespace + egress must be evicted"
+        );
+        let got_v2 = cache.get(&key_v2).expect("v2 entry present");
+        assert!(Arc::ptr_eq(&got_v2, &ready_v2));
+        let got_local = cache.get(&key_v1_local).expect("other egress entry must remain");
+        assert!(Arc::ptr_eq(&got_local, &ready_local));
+
+        // A delayed older-version insert arriving after v2 must NOT evict v2 or re-insert v1.
+        cache.insert(key_v1.clone(), Arc::clone(&ready_v1));
+        assert!(
+            cache.get(&key_v1).is_none(),
+            "delayed older-version insert must be dropped when a newer version is already cached"
+        );
+        let still_v2 = cache.get(&key_v2).expect("v2 entry must remain intact");
+        assert!(Arc::ptr_eq(&still_v2, &ready_v2));
     }
 }

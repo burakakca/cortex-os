@@ -184,7 +184,8 @@ pub(crate) fn offline_recall_context(
             "code_symbols_count": code_symbols_count,
             "active_grants_count": active_grants_count,
             "total_latency_us": started.elapsed().as_micros() as u64,
-            "code_db_latency_us": 0
+            "code_db_latency_us": 0,
+            "code_db_timed_out": false
         }),
     )
 }

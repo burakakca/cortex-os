@@ -150,6 +150,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let mut pre_inv_abstentions = 0usize;
     let mut pre_inv_dedup_suppressed = 0usize;
     let mut pre_inv_ipc_errors = 0usize;
+    let mut pre_inv_code_db_timeouts = 0usize;
     let mut pre_inv_emitted = 0usize;
     let mut pre_inv_emitted_scip_only = 0usize;
     let mut pre_inv_emitted_revoked_only = 0usize;
@@ -178,6 +179,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let mut transcript_sync_completed_accepted_total = 0usize;
     let mut mcp_calls = 0usize;
     let mut mcp_errors = 0usize;
+    let mut mcp_code_db_timeouts = 0usize;
     let mut mcp_latencies: Vec<f64> = Vec::new();
     let mut mcp_tools_breakdown: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_harness: BTreeMap<String, usize> = BTreeMap::new();
@@ -208,6 +210,9 @@ pub fn summarize_metrics_file_nofollow_with_options(
                 } else {
                     if valid_lat {
                         pre_inv_recall_latencies.push(ev.latency_ms);
+                    }
+                    if ev.code_db_timed_out {
+                        pre_inv_code_db_timeouts += 1;
                     }
                     match outcome {
                         "dedup_suppressed" => pre_inv_dedup_suppressed += 1,
@@ -309,8 +314,11 @@ pub fn summarize_metrics_file_nofollow_with_options(
                 if ev.denied_rule_id.is_some() {
                     mcp_errors += 1;
                 }
-                let name = ev.mcp_tool_name.as_deref().unwrap_or("unknown").to_string();
-                *mcp_tools_breakdown.entry(name).or_insert(0) += 1;
+                let name = ev.mcp_tool_name.as_deref().unwrap_or("unknown");
+                if ev.code_db_timed_out && name == "recall_context" {
+                    mcp_code_db_timeouts += 1;
+                }
+                *mcp_tools_breakdown.entry(name.to_string()).or_insert(0) += 1;
             }
             _ => {}
         }
@@ -408,6 +416,17 @@ pub fn summarize_metrics_file_nofollow_with_options(
             mcp_calls
         ));
     }
+    let mcp_recall_calls = mcp_tools_breakdown.get("recall_context").copied().unwrap_or(0);
+    let total_recall_ops = non_skipped.saturating_add(mcp_recall_calls);
+    let total_scip_timeouts = pre_inv_code_db_timeouts.saturating_add(mcp_code_db_timeouts);
+    if total_scip_timeouts >= 3
+        && total_recall_ops > 0
+        && (total_scip_timeouts as f64) / (total_recall_ops as f64) > 0.10
+    {
+        alerts.push(format!(
+            "Elevated SCIP code-DB timeout rate ({total_scip_timeouts}/{total_recall_ops} recall calls timed out; pre_invocation={pre_inv_code_db_timeouts}, mcp={mcp_code_db_timeouts})"
+        ));
+    }
 
     let mut advisories = Vec::new();
     if non_skipped >= ZERO_MCP_ADVISORY_MIN_RECALLS && mcp_calls == 0 {
@@ -431,6 +450,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
         pre_invocation_dedup_suppressed: pre_inv_dedup_suppressed,
         pre_invocation_ipc_errors: pre_inv_ipc_errors,
         pre_invocation_ipc_error_rate,
+        pre_invocation_code_db_timeouts: pre_inv_code_db_timeouts,
         pre_invocation_emitted: pre_inv_emitted,
         pre_invocation_emitted_with_active: pre_inv_with_active,
         pre_invocation_emitted_scip_only: pre_inv_emitted_scip_only,
@@ -466,6 +486,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
         mcp_calls,
         mcp_errors,
         mcp_error_rate,
+        mcp_code_db_timeouts,
         mcp_latency_ms_p50: mcp_p50,
         mcp_latency_ms_p95: mcp_p95,
         mcp_tools_breakdown,

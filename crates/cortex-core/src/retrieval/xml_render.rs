@@ -100,6 +100,7 @@ mod tests {
             chatter_abstained: false,
             total_latency_micros: 42,
             code_db_latency_micros: 10,
+            code_db_timed_out: false,
             active_hits: vec![
                 RecallNodeHit {
                     uid: "ADR-0006".to_string(),
@@ -184,6 +185,7 @@ mod tests {
             chatter_abstained: false,
             total_latency_micros: 35,
             code_db_latency_micros: 8,
+            code_db_timed_out: false,
             active_hits: Vec::new(),
             revoked_decisions: Vec::new(),
             code_symbols: vec![

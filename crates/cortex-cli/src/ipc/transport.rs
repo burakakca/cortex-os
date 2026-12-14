@@ -6,12 +6,14 @@
 
 use super::{current_euid, MAX_IPC_FRAME_BYTES};
 use serde::{de::DeserializeOwned, Serialize};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 
 /// Verify kernel peer UID on a raw UDS socket descriptor (`LOCAL_PEERCRED` on macOS,
@@ -94,8 +96,276 @@ pub fn activate_launchd_listener(socket_name: &str) -> io::Result<UnixListener> 
     UnixListener::from_std(std_listener)
 }
 
-/// Bind a new `0600` Unix domain socket inside a `0700` parent directory owned by `geteuid()`.
-pub fn bind_unix_socket_0600(socket_path: &Path) -> io::Result<UnixListener> {
+/// RAII ownership guard for a self-bound `0600` Unix domain socket.
+///
+/// Holds an exclusive OS advisory lock (`flock`) on `<socket_path>.lock` for the daemon's
+/// lifetime so concurrent `cortex serve` launches fail closed immediately without touching the
+/// live socket, and unlinks the exact `(dev, ino)` socket inode on graceful shutdown while the
+/// lock is still held.
+pub struct BoundSocketGuard {
+    socket_path: PathBuf,
+    dev: u64,
+    ino: u64,
+    euid: u32,
+    unlink_on_drop: bool,
+    _lock_file: File,
+}
+
+impl BoundSocketGuard {
+    /// Disable socket-path unlinking when this guard drops (used by standalone callers that manage
+    /// socket cleanup externally).
+    pub fn disarm(mut self) {
+        self.unlink_on_drop = false;
+    }
+}
+
+impl Drop for BoundSocketGuard {
+    fn drop(&mut self) {
+        if !self.unlink_on_drop {
+            return;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_socket()
+            && meta.uid() == self.euid
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+fn socket_lock_path(socket_path: &Path) -> io::Result<PathBuf> {
+    if socket_path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDS socket path must have a file name",
+        ));
+    }
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".lock");
+    Ok(PathBuf::from(os))
+}
+
+/// Ensure `parent` exists as a non-symlink `euid`-owned `0700` directory via `O_DIRECTORY |
+/// O_NOFOLLOW` + `fstat` + `fchmod`, returning its canonical path.
+fn ensure_private_socket_parent(parent: &Path, euid: u32) -> io::Result<PathBuf> {
+    if parent.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDS socket path must have a non-empty parent directory",
+        ));
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "UDS parent directory must be a real directory (not a symlink)",
+                ));
+            }
+            if meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "UDS parent directory UID mismatch",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        Err(e) => return Err(e),
+    }
+
+    // Open `parent` directly with `O_DIRECTORY | O_NOFOLLOW` so `fstat` and `fchmod` operate on
+    // the exact directory descriptor with zero path-swap TOCTOU.
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
+    let dir_meta = dir_fd.metadata()?;
+    if !dir_meta.is_dir() || dir_meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UDS parent directory failed ownership/type verification",
+        ));
+    }
+    if (dir_meta.mode() & 0o777) != 0o700 {
+        dir_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
+        let verified = dir_fd.metadata()?;
+        if !verified.is_dir() || verified.uid() != euid || (verified.mode() & 0o777) != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "UDS parent directory permissions {:o} != 0700",
+                    verified.mode() & 0o777
+                ),
+            ));
+        }
+    }
+    fs::canonicalize(parent)
+}
+
+/// Acquire an exclusive `flock` on `<socket_path>.lock` (`O_NOFOLLOW | O_NONBLOCK`, regular file,
+/// `nlink == 1`, `uid == euid`, non-world-writable, verified `0600` + post-lock inode identity).
+fn acquire_socket_lock_file(lock_path: &Path, euid: u32) -> io::Result<File> {
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path)?;
+    let lock_meta = lock_file.metadata()?;
+    if !lock_meta.is_file() || lock_meta.uid() != euid || lock_meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UDS lockfile failed regular-file/hardlink/ownership verification",
+        ));
+    }
+    if (lock_meta.mode() & 0o002) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UDS lockfile is world-writable (refusing lock)",
+        ));
+    }
+    if (lock_meta.mode() & 0o777) != 0o600 {
+        lock_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let verified = lock_file.metadata()?;
+        if !verified.is_file()
+            || verified.uid() != euid
+            || verified.nlink() != 1
+            || (verified.mode() & 0o777) != 0o600
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "UDS lockfile permissions {:o} != 0600",
+                    verified.mode() & 0o777
+                ),
+            ));
+        }
+    }
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "UDS socket lock is already held by a live daemon: {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    // Verify the locked FD still matches the live directory entry at `lock_path` (not an unlinked
+    // orphan inode) before acting on `socket_path`.
+    let path_meta = fs::symlink_metadata(lock_path)?;
+    if path_meta.file_type().is_symlink()
+        || !path_meta.is_file()
+        || path_meta.uid() != euid
+        || path_meta.dev() != lock_meta.dev()
+        || path_meta.ino() != lock_meta.ino()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UDS lockfile inode changed during lock acquisition",
+        ));
+    }
+    Ok(lock_file)
+}
+
+/// Bounded (`200 ms`) UDS liveness check so a paused/full-backlog legacy unlocked listener on
+/// Linux can never block daemon startup indefinitely.
+fn check_socket_connection_refused_bounded(socket_path: &Path) -> io::Result<bool> {
+    let target = socket_path.to_path_buf();
+    let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let _ = std::thread::Builder::new()
+        .name("uds-stale-check".to_string())
+        .spawn(move || {
+            let res = std::os::unix::net::UnixStream::connect(&target).map(drop);
+            let _ = tx.send(res);
+        })?;
+    match rx.recv_timeout(Duration::from_millis(200)) {
+        Ok(Ok(())) => Ok(false),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(true),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "UDS liveness check timed out",
+        )),
+    }
+}
+
+/// While holding the exclusive lockfile, safely unlink `socket_path` strictly when it is a
+/// verified non-symlink `euid`-owned `S_IFSOCK` whose bounded connect check returns
+/// `ConnectionRefused`.
+fn reclaim_stale_socket_if_dead(socket_path: &Path, euid: u32) -> io::Result<()> {
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "UDS socket path failed symlink/ownership verification: {}",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "UDS socket path already exists and is not a Unix socket (refusing removal): {}",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            match check_socket_connection_refused_bounded(socket_path) {
+                Ok(true) => fs::remove_file(socket_path)?,
+                Ok(false) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "UDS socket already has an active listener: {}",
+                            socket_path.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "UDS socket path already exists and liveness check failed ({e}): {}",
+                            socket_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Bind a new `0600` Unix domain socket inside a `0700` parent directory owned by `geteuid()`,
+/// returning both the listener and an RAII [`BoundSocketGuard`] that holds an exclusive OS lock
+/// on `<socket_path>.lock` and unlinks the bound `(dev, ino)` inode on graceful drop.
+///
+/// Safely reclaims a leftover dead socket (e.g. after a reboot or crash) ONLY when:
+/// 1. the parent directory is verified non-symlink, `euid`-owned, and `0700` via `O_DIRECTORY | O_NOFOLLOW`;
+/// 2. this process holds the exclusive `O_NOFOLLOW` `0600` advisory lock on `<socket_path>.lock`;
+/// 3. `lstat(socket_path)` confirms a non-symlink `S_IFSOCK` owned by `euid`; and
+/// 4. a bounded `UnixStream::connect` check returns `ConnectionRefused` (no live listener).
+pub fn bind_unix_socket_0600_locked(
+    socket_path: &Path,
+) -> io::Result<(UnixListener, BoundSocketGuard)> {
     let euid = current_euid();
     let parent = socket_path.parent().ok_or_else(|| {
         io::Error::new(
@@ -103,66 +373,61 @@ pub fn bind_unix_socket_0600(socket_path: &Path) -> io::Result<UnixListener> {
             "UDS socket path must have a parent directory",
         )
     })?;
+    let file_name = socket_path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDS socket path must have a file name",
+        )
+    })?;
+    let canon_parent = ensure_private_socket_parent(parent, euid)?;
+    let canonical_socket_path = canon_parent.join(file_name);
+    let lock_path = socket_lock_path(&canonical_socket_path)?;
+    let lock_file = acquire_socket_lock_file(&lock_path, euid)?;
 
-    if let Ok(meta) = fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "UDS parent directory must be a real directory (not a symlink)",
-            ));
-        }
-        if meta.uid() != euid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "UDS parent directory UID mismatch",
-            ));
-        }
-        // L12: Enforce strict `0700` permissions on pre-existing UDS parent directories before `bind()`.
-        if (meta.mode() & 0o777) != 0o700 {
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-            let verified = fs::symlink_metadata(parent)?;
-            if verified.file_type().is_symlink()
-                || !verified.is_dir()
-                || verified.uid() != euid
-                || (verified.mode() & 0o777) != 0o700
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "UDS parent directory permissions {:o} != 0700",
-                        verified.mode() & 0o777
-                    ),
-                ));
-            }
-        }
-    } else {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
-
-    if fs::symlink_metadata(socket_path).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            format!(
-                "UDS socket path already exists (refusing removal): {}",
-                socket_path.display()
-            ),
-        ));
-    }
+    reclaim_stale_socket_if_dead(socket_path, euid)?;
 
     let std_listener = std::os::unix::net::UnixListener::bind(socket_path)?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
-
-    let sock_meta = fs::symlink_metadata(socket_path)?;
-    if sock_meta.file_type().is_symlink() || sock_meta.uid() != euid {
+    let cleanup_new_socket = || {
+        if let Ok(m) = fs::symlink_metadata(socket_path)
+            && !m.file_type().is_symlink()
+            && m.file_type().is_socket()
+            && m.uid() == euid
+        {
+            let _ = fs::remove_file(socket_path);
+        }
+    };
+    if let Err(e) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
+        drop(std_listener);
+        cleanup_new_socket();
+        return Err(e);
+    }
+    let sock_meta = match fs::symlink_metadata(socket_path) {
+        Ok(m) => m,
+        Err(e) => {
+            drop(std_listener);
+            cleanup_new_socket();
+            return Err(e);
+        }
+    };
+    if sock_meta.file_type().is_symlink()
+        || !sock_meta.file_type().is_socket()
+        || sock_meta.uid() != euid
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "bound UDS socket failed ownership/symlink verification",
         ));
     }
+    // Construct the armed guard before mode, nonblocking, and Tokio adoption checks so any error
+    // immediately unlinks our exact `(dev, ino)` inode while `_lock_file` is still held.
+    let guard = BoundSocketGuard {
+        socket_path: canonical_socket_path,
+        dev: sock_meta.dev(),
+        ino: sock_meta.ino(),
+        euid,
+        unlink_on_drop: true,
+        _lock_file: lock_file,
+    };
     if (sock_meta.mode() & 0o777) != 0o600 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -174,7 +439,20 @@ pub fn bind_unix_socket_0600(socket_path: &Path) -> io::Result<UnixListener> {
     }
 
     std_listener.set_nonblocking(true)?;
-    UnixListener::from_std(std_listener)
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err(io::Error::other(
+            "UDS listener adoption requires an active Tokio runtime",
+        ));
+    }
+    let listener = UnixListener::from_std(std_listener)?;
+    Ok((listener, guard))
+}
+
+/// Bind a new `0600` Unix domain socket inside a `0700` parent directory owned by `geteuid()`.
+pub fn bind_unix_socket_0600(socket_path: &Path) -> io::Result<UnixListener> {
+    let (listener, guard) = bind_unix_socket_0600_locked(socket_path)?;
+    guard.disarm();
+    Ok(listener)
 }
 
 /// Non-blocking newline-delimited JSON framing over `tokio::net::UnixStream`
@@ -321,6 +599,157 @@ mod tests {
                 .expect_err("symlink parent must be denied");
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bind_unix_socket_0600_locked_reclaims_stale_socket_guards_live_and_rejects_tamper() {
+        let root = std::env::temp_dir().join(format!(
+            "cx-uds-stale-{}-{}",
+            std::process::id(),
+            crate::xml_envelope::generate_csprng_nonce_128()
+                .unwrap_or_else(|_| "beefcafe".to_string())
+                .chars()
+                .take(8)
+                .collect::<String>()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let run_dir = root.join("run");
+        let sock_path = run_dir.join("daemon.sock");
+        let rt = build_tokio_runtime(1).expect("tokio rt");
+
+        rt.block_on(async {
+            // 1. Live guarded daemon blocks concurrent bind via flock without disturbing socket.
+            let (listener1, guard1) =
+                bind_unix_socket_0600_locked(&sock_path).expect("initial locked bind");
+            let err_live = bind_unix_socket_0600_locked(&sock_path)
+                .err()
+                .expect("second locked bind must fail while first holds flock");
+            assert_eq!(err_live.kind(), io::ErrorKind::AddrInUse);
+            assert!(
+                std::os::unix::net::UnixStream::connect(&sock_path).is_ok(),
+                "failed concurrent bind must leave live listener intact"
+            );
+
+            // 2. Disarm + drop simulates unclean reboot / SIGKILL leaving dead socket on disk.
+            guard1.disarm();
+            drop(listener1);
+            assert!(
+                fs::symlink_metadata(&sock_path)
+                    .expect("stale socket left on disk")
+                    .file_type()
+                    .is_socket()
+            );
+            // Wait briefly for any concurrent parallel test subprocess `fork`/`exec` to close
+            // inherited `FD_CLOEXEC` descriptors before asserting the dead socket refuses peers.
+            let stale_deadline = std::time::Instant::now() + Duration::from_millis(500);
+            let stale_err = loop {
+                match std::os::unix::net::UnixStream::connect(&sock_path) {
+                    Err(e) => break e,
+                    Ok(stream) => {
+                        drop(stream);
+                        assert!(
+                            std::time::Instant::now() < stale_deadline,
+                            "dead socket must refuse connections within 500ms after listener drop"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            };
+            assert_eq!(stale_err.kind(), io::ErrorKind::ConnectionRefused);
+
+            // 3. Reboot recovery: new bind safely reclaims dead stale socket and serves live peers.
+            let (listener2, guard2) =
+                bind_unix_socket_0600_locked(&sock_path).expect("reclaim dead stale socket");
+            assert!(
+                std::os::unix::net::UnixStream::connect(&sock_path).is_ok(),
+                "reclaimed socket must accept live connections"
+            );
+
+            // 4. Graceful drop removes the exact bound socket inode cleanly.
+            drop(listener2);
+            drop(guard2);
+            assert!(
+                fs::symlink_metadata(&sock_path).is_err(),
+                "graceful drop of armed guard must unlink its bound socket"
+            );
+
+            // 5. Legacy unlocked live listener is still protected via bounded connect() check.
+            let unlocked_listener =
+                bind_unix_socket_0600(&sock_path).expect("unlocked standalone bind");
+            let err_unlocked = bind_unix_socket_0600_locked(&sock_path)
+                .err()
+                .expect("must not unlink live unlocked listener");
+            assert_eq!(err_unlocked.kind(), io::ErrorKind::AddrInUse);
+            drop(unlocked_listener);
+
+            // 6. Regular file at socket_path MUST NOT be unlinked.
+            let reg_path = run_dir.join("regular.sock");
+            fs::write(&reg_path, b"do-not-delete").expect("write regular file");
+            let err_reg = bind_unix_socket_0600_locked(&reg_path)
+                .err()
+                .expect("regular file at socket path must fail closed");
+            assert_eq!(err_reg.kind(), io::ErrorKind::AddrInUse);
+            assert_eq!(fs::read(&reg_path).unwrap(), b"do-not-delete");
+
+            // 7. Symlink at socket_path, symlink lockfile, hardlink lockfile, and world-writable
+            //    lockfile MUST all fail closed and leave targets untouched.
+            let target_file = root.join("victim.txt");
+            fs::write(&target_file, b"untouched").expect("write victim");
+            let sym_sock = run_dir.join("sym.sock");
+            std::os::unix::fs::symlink(&target_file, &sym_sock).expect("symlink sock");
+            let err_sym = bind_unix_socket_0600_locked(&sym_sock)
+                .err()
+                .expect("symlink at socket path must fail closed");
+            assert_eq!(err_sym.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(&target_file).unwrap(), b"untouched");
+
+            let sym_lock_sock = run_dir.join("symlock.sock");
+            let sym_lock = run_dir.join("symlock.sock.lock");
+            std::os::unix::fs::symlink(&target_file, &sym_lock).expect("symlink lock");
+            assert!(
+                bind_unix_socket_0600_locked(&sym_lock_sock).is_err(),
+                "symlink lockfile must fail closed via O_NOFOLLOW"
+            );
+            assert_eq!(fs::read(&target_file).unwrap(), b"untouched");
+
+            let hl_sock = run_dir.join("hardlink.sock");
+            let hl_lock = run_dir.join("hardlink.sock.lock");
+            fs::hard_link(&target_file, &hl_lock).expect("hardlink lock");
+            let err_hl = bind_unix_socket_0600_locked(&hl_sock)
+                .err()
+                .expect("hardlinked lockfile must fail closed");
+            assert_eq!(err_hl.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(&target_file).unwrap(), b"untouched");
+
+            let ww_sock = run_dir.join("worldw.sock");
+            let ww_lock = run_dir.join("worldw.sock.lock");
+            fs::write(&ww_lock, b"").expect("create ww lock");
+            fs::set_permissions(&ww_lock, fs::Permissions::from_mode(0o666)).expect("chmod 0666");
+            let err_ww = bind_unix_socket_0600_locked(&ww_sock)
+                .err()
+                .expect("world-writable lockfile must fail closed");
+            assert_eq!(err_ww.kind(), io::ErrorKind::PermissionDenied);
+
+            // 8. Bare relative filename (empty parent) fails cleanly with InvalidInput.
+            let err_rel = bind_unix_socket_0600_locked(Path::new("bare.sock"))
+                .err()
+                .expect("empty parent must fail closed");
+            assert_eq!(err_rel.kind(), io::ErrorKind::InvalidInput);
+        });
+
+        // 9. Post-bind failure (UnixListener::from_std outside a Tokio runtime) must clean up
+        //    the newly bound socket inode instead of leaking a stale/permissive socket on disk.
+        let outside_rt_sock = run_dir.join("no-rt.sock");
+        assert!(
+            bind_unix_socket_0600_locked(&outside_rt_sock).is_err(),
+            "from_std outside Tokio runtime must return Err"
+        );
+        assert!(
+            fs::symlink_metadata(&outside_rt_sock).is_err(),
+            "post-bind error must unlink newly created socket cleanly"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -9,6 +9,7 @@ pub(crate) mod code_search_paths;
 pub(crate) mod code_search_rank;
 pub(crate) mod code_search_stats;
 pub(crate) mod code_search_store;
+pub(crate) mod code_search_warmup;
 pub mod edges_ops;
 pub mod events_store;
 pub mod maintenance;
@@ -87,6 +88,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 static MEM_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 static POOL_CONN_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -148,8 +150,17 @@ fn query_conn_mutation_counters(conn: &Connection) -> (i64, i64) {
     (total_changes, schema_version)
 }
 
+fn capture_file_id_for_target(target: &DbTarget) -> Option<(u64, u64)> {
+    match target {
+        DbTarget::File(path) => code_search_warmup::capture_db_file_identity(path),
+        DbTarget::ReadOnlyFile(_) | DbTarget::SharedMemoryUri(_) => None,
+    }
+}
+
+type IdlePoolEntry = (u64, i64, i64, Option<(u64, u64)>, Connection);
+
 struct PoolInner {
-    idle: Vec<(u64, i64, i64, Connection)>,
+    idle: Vec<IdlePoolEntry>,
     total_created: usize,
     max_size: usize,
 }
@@ -159,10 +170,13 @@ struct PoolInner {
 #[derive(Clone)]
 pub struct SqlitePool {
     target: DbTarget,
-    state: Arc<(Mutex<PoolInner>, Condvar)>,
     write_epoch: Arc<AtomicU64>,
     track_write_epoch: bool,
+    /// Declared before `path_stats_cache` and `state` so dropping the final pool or checkout
+    /// drains background warmup workers before closing the witness and pooled handles.
+    warmup_lifecycle: Arc<code_search_warmup::WarmupLifecycle>,
     path_stats_cache: Arc<code_search_store::PathStatsLruCache>,
+    state: Arc<(Mutex<PoolInner>, Condvar)>,
     /// Keeps shared-memory databases alive for the lifetime of the pool even if idle connections drain.
     _anchor: Option<Arc<Mutex<Connection>>>,
 }
@@ -196,10 +210,12 @@ impl Drop for PoolSlotGuard {
 pub struct PooledConnection {
     conn_id: u64,
     is_in_memory: bool,
+    file_id: Option<(u64, u64)>,
     checkout_total_changes: i64,
     checkout_schema_version: i64,
     track_write_epoch: bool,
     write_epoch: Arc<AtomicU64>,
+    warmup_lifecycle: Arc<code_search_warmup::WarmupLifecycle>,
     path_stats_cache: Arc<code_search_store::PathStatsLruCache>,
     conn: Option<Connection>,
     state: Arc<(Mutex<PoolInner>, Condvar)>,
@@ -214,6 +230,11 @@ impl PooledConnection {
     #[inline]
     pub fn is_in_memory(&self) -> bool {
         self.is_in_memory
+    }
+
+    #[inline]
+    pub(crate) fn file_id(&self) -> Option<(u64, u64)> {
+        self.file_id
     }
 
     /// Pool-local monotonic write epoch incremented whenever a connection checked out from this
@@ -241,6 +262,28 @@ impl PooledConnection {
     #[inline]
     pub(crate) fn path_stats_cache(&self) -> &code_search_store::PathStatsLruCache {
         &self.path_stats_cache
+    }
+
+    #[inline]
+    pub(crate) fn is_path_stats_warmup_in_flight(
+        &self,
+        namespace: &str,
+        effective_egress: &'static str,
+    ) -> bool {
+        self.warmup_lifecycle
+            .control()
+            .is_key_in_flight(namespace, effective_egress)
+    }
+
+    #[inline]
+    pub(crate) fn trigger_path_stats_warmup(&self, namespace: &str, effective_egress: &'static str) {
+        code_search_warmup::spawn_path_stats_warmup(
+            self.warmup_lifecycle.control(),
+            &self.path_stats_cache,
+            namespace,
+            effective_egress,
+            false,
+        );
     }
 }
 
@@ -275,7 +318,9 @@ impl Drop for PooledConnection {
             };
             let (lock, cvar) = &*self.state;
             if let Ok(mut guard) = lock.lock() {
-                guard.idle.push((self.conn_id, tc, sv, conn));
+                guard
+                    .idle
+                    .push((self.conn_id, tc, sv, self.file_id, conn));
                 cvar.notify_one();
             }
         }
@@ -421,17 +466,18 @@ impl SqlitePool {
 
         Ok(Self {
             target,
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: false,
+            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), 0, 0, init_conn)],
+                    idle: vec![(next_pool_conn_id(), 0, 0, None, init_conn)],
                     total_created: 1,
                     max_size,
                 }),
                 Condvar::new(),
             )),
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: false,
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: None,
         })
     }
@@ -446,17 +492,18 @@ impl SqlitePool {
 
         Ok(Self {
             target,
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: false,
+            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), 0, 0, init_conn)],
+                    idle: vec![(next_pool_conn_id(), 0, 0, None, init_conn)],
                     total_created: 1,
                     max_size,
                 }),
                 Condvar::new(),
             )),
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: false,
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: None,
         })
     }
@@ -472,6 +519,10 @@ impl SqlitePool {
 
         Ok(Self {
             target,
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: false,
+            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             state: Arc::new((
                 Mutex::new(PoolInner {
                     idle: Vec::new(),
@@ -480,9 +531,6 @@ impl SqlitePool {
                 }),
                 Condvar::new(),
             )),
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: false,
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: Some(Arc::new(Mutex::new(anchor_conn))),
         })
     }
@@ -500,20 +548,27 @@ impl SqlitePool {
         let init_conn = Self::open_raw_connection(&target)?;
         Self::init_code_schema(&init_conn, true)?;
         let (init_tc, init_sv) = query_conn_mutation_counters(&init_conn);
+        let init_file_id = code_search_warmup::capture_db_file_identity(path);
+        let write_epoch = Arc::new(AtomicU64::new(1));
+        let path_stats_cache = Arc::new(code_search_store::PathStatsLruCache::open_with_witness(
+            path,
+            Arc::clone(&write_epoch),
+        ));
 
         Ok(Self {
             target,
+            write_epoch,
+            track_write_epoch: true,
+            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
+            path_stats_cache,
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), init_tc, init_sv, init_conn)],
+                    idle: vec![(next_pool_conn_id(), init_tc, init_sv, init_file_id, init_conn)],
                     total_created: 1,
                     max_size,
                 }),
                 Condvar::new(),
             )),
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: true,
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: None,
         })
     }
@@ -529,6 +584,10 @@ impl SqlitePool {
 
         Ok(Self {
             target,
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: true,
+            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             state: Arc::new((
                 Mutex::new(PoolInner {
                     idle: Vec::new(),
@@ -537,9 +596,6 @@ impl SqlitePool {
                 }),
                 Condvar::new(),
             )),
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: true,
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
             _anchor: Some(Arc::new(Mutex::new(anchor_conn))),
         })
     }
@@ -552,7 +608,7 @@ impl SqlitePool {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some((conn_id, tc, sv, conn)) = guard.idle.pop() {
+            if let Some((conn_id, tc, sv, file_id, conn)) = guard.idle.pop() {
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
                 match &self.target {
@@ -563,14 +619,21 @@ impl SqlitePool {
                         apply_connection_init_hook(&conn)?;
                     }
                 }
+                let checkout_sv = if self.track_write_epoch {
+                    conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?
+                } else {
+                    sv
+                };
                 slot_guard.disarm();
                 return Ok(PooledConnection {
                     conn_id,
                     is_in_memory,
+                    file_id,
                     checkout_total_changes: tc,
-                    checkout_schema_version: sv,
+                    checkout_schema_version: checkout_sv,
                     track_write_epoch: self.track_write_epoch,
                     write_epoch: Arc::clone(&self.write_epoch),
+                    warmup_lifecycle: Arc::clone(&self.warmup_lifecycle),
                     path_stats_cache: Arc::clone(&self.path_stats_cache),
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
@@ -580,7 +643,22 @@ impl SqlitePool {
                 guard.total_created += 1;
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
+                let id_before = if self.track_write_epoch {
+                    capture_file_id_for_target(&self.target)
+                } else {
+                    None
+                };
                 let conn = Self::open_raw_connection(&self.target)?;
+                let file_id = if self.track_write_epoch {
+                    let id_after = capture_file_id_for_target(&self.target);
+                    if id_before.is_some() && id_before == id_after {
+                        id_after
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let (tc, sv) = if self.track_write_epoch {
                     query_conn_mutation_counters(&conn)
                 } else {
@@ -591,10 +669,12 @@ impl SqlitePool {
                 return Ok(PooledConnection {
                     conn_id,
                     is_in_memory,
+                    file_id,
                     checkout_total_changes: tc,
                     checkout_schema_version: sv,
                     track_write_epoch: self.track_write_epoch,
                     write_epoch: Arc::clone(&self.write_epoch),
+                    warmup_lifecycle: Arc::clone(&self.warmup_lifecycle),
                     path_stats_cache: Arc::clone(&self.path_stats_cache),
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
@@ -602,6 +682,41 @@ impl SqlitePool {
             }
             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Spawn a non-blocking singleflight background warmup for `(namespace, egress_mode)` in
+    /// `PathStatsLruCache`. If a worker is already scanning the same key, marks it for a bounded
+    /// post-mutation rescan so freshly ingested SCIP symbols are never skipped.
+    pub fn spawn_path_stats_warmup(&self, namespace: &str, egress_mode: &str) {
+        code_search_warmup::spawn_path_stats_warmup(
+            self.warmup_lifecycle.control(),
+            &self.path_stats_cache,
+            namespace,
+            egress_mode,
+            true,
+        );
+    }
+
+    /// Spawn a single non-blocking daemon startup pre-warm worker over real indexed namespaces
+    /// from `scip_meta` (optionally sorting `priority_namespace` first) across `egress_modes`.
+    pub fn spawn_startup_path_stats_prewarm(
+        &self,
+        priority_namespace: Option<String>,
+        egress_modes: &[&'static str],
+        max_namespaces: usize,
+    ) {
+        code_search_warmup::spawn_startup_path_stats_prewarm(
+            self.warmup_lifecycle.control(),
+            &self.path_stats_cache,
+            priority_namespace,
+            egress_modes,
+            max_namespaces,
+        );
+    }
+
+    /// Cooperatively cancel and drain active background path-stats warmup workers up to `timeout`.
+    pub fn cancel_and_drain_warmups(&self, timeout: Duration) {
+        self.warmup_lifecycle.control().cancel_and_drain(timeout);
     }
 
     /// Search `DEPRECATED` verified decisions matching `query` via `nodes_fts` first, backfilling
@@ -644,6 +759,10 @@ mod tests {
         // Build a max_size=1 pool pointing at a non-existent ReadOnlyFile so `open_raw_connection` fails.
         let pool = SqlitePool {
             target: DbTarget::ReadOnlyFile(missing_readonly),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            track_write_epoch: false,
+            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
+            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::default()),
             state: Arc::new((
                 Mutex::new(PoolInner {
                     idle: Vec::new(),
@@ -652,9 +771,6 @@ mod tests {
                 }),
                 Condvar::new(),
             )),
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: false,
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::default()),
             _anchor: None,
         };
 

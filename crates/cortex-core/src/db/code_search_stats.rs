@@ -3,10 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use crate::db::code_search_store::{
+    PathStatsCacheKey, SqliteDeadlineGuard, is_sqlite_interrupted,
+};
 use crate::retrieval::normalize_retrieval_egress;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Small-repo floor below which `ubiquitous_symbol_tokens` stays empty so compact workspaces and
 /// test fixtures never experience false suppression on concentrated domain subsystems.
@@ -16,12 +20,21 @@ const MIN_SYMBOL_DF_UBIQUITOUS_FILES: usize = 10;
 const MIN_SYMBOL_DF_UBIQUITOUS_SYMBOLS: usize = 15;
 const SYMBOL_DF_UBIQUITOUS_FILE_PCT: usize = 8;
 
+/// Minimum remaining outer recall budget required before attempting an inline symbol-DF scan slice.
+const INLINE_SYMBOL_DF_MIN_REMAINING: Duration = Duration::from_millis(12);
+/// Maximum inline symbol-DF slice duration per cold budgeted recall before deferring to background.
+#[cfg(debug_assertions)]
+const INLINE_SYMBOL_DF_MAX_SLICE: Duration = Duration::from_millis(40);
+#[cfg(not(debug_assertions))]
+const INLINE_SYMBOL_DF_MAX_SLICE: Duration = Duration::from_millis(6);
+
 #[derive(Debug)]
 pub(crate) struct WorkspacePathStats {
     pub(crate) ubiquitous_path_tokens: HashSet<String>,
     pub(crate) ubiquitous_symbol_tokens: HashSet<String>,
     pub(crate) indexed_paths_lower: Vec<String>,
     pub(crate) indexed_paths_raw_by_lower: HashMap<String, Vec<String>>,
+    pub(crate) symbol_df_ready: bool,
 }
 
 /// Loose index skip-scan over PK `(namespace, file_path, symbol)` for `strictly_local` egress
@@ -110,8 +123,15 @@ fn compute_ubiquitous_symbol_tokens(
     let mut rows = stmt.query(params![namespace])?;
 
     let mut total_def_symbols = 0usize;
-    let mut sym_df: HashMap<String, usize> = HashMap::new();
-    let mut file_tokens: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut token_to_id: HashMap<String, u32> = HashMap::new();
+    let mut sym_df: Vec<usize> = Vec::new();
+    let mut file_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut file_tokens: Vec<HashSet<u32>> = Vec::new();
+    let mut last_file_path = String::new();
+    let mut last_file_idx: Option<usize> = None;
+    let mut chars_buf: Vec<(usize, char)> = Vec::new();
+    let mut lower_buf = String::new();
+    let mut row_tok_ids: Vec<u32> = Vec::new();
 
     while let Some(row) = rows.next()? {
         let file_path = row.get_ref(0)?.as_str().unwrap_or("");
@@ -125,19 +145,51 @@ fn compute_ubiquitous_symbol_tokens(
         {
             continue;
         }
-        let toks = crate::scip_prune::extract_display_name_tokens_for_df(display_name);
-        if toks.is_empty() {
+        row_tok_ids.clear();
+        crate::scip_prune::for_each_display_name_token_for_df(
+            display_name,
+            &mut chars_buf,
+            &mut lower_buf,
+            |tok| {
+                let tid = if let Some(&existing_id) = token_to_id.get(tok) {
+                    existing_id
+                } else if let Ok(new_id) = u32::try_from(sym_df.len()) {
+                    sym_df.push(0);
+                    token_to_id.insert(tok.to_owned(), new_id);
+                    new_id
+                } else {
+                    return;
+                };
+                if !row_tok_ids.contains(&tid) {
+                    row_tok_ids.push(tid);
+                }
+            },
+        );
+        if row_tok_ids.is_empty() {
             continue;
         }
         total_def_symbols += 1;
-        let seen_in_file = if let Some(existing) = file_tokens.get_mut(file_path) {
-            existing
-        } else {
-            file_tokens.entry(file_path.to_string()).or_default()
+        let file_idx = match last_file_idx {
+            Some(idx) if last_file_path == file_path => idx,
+            _ => {
+                let idx = if let Some(&existing_idx) = file_to_idx.get(file_path) {
+                    existing_idx
+                } else {
+                    let new_idx = file_tokens.len();
+                    file_tokens.push(HashSet::new());
+                    file_to_idx.insert(file_path.to_owned(), new_idx);
+                    new_idx
+                };
+                last_file_path.clear();
+                last_file_path.push_str(file_path);
+                last_file_idx = Some(idx);
+                idx
+            }
         };
-        for tok in toks {
-            *sym_df.entry(tok.clone()).or_insert(0) += 1;
-            seen_in_file.insert(tok);
+        let seen_in_file = &mut file_tokens[file_idx];
+        for &tid in &row_tok_ids {
+            sym_df[tid as usize] += 1;
+            seen_in_file.insert(tid);
         }
     }
 
@@ -146,31 +198,32 @@ fn compute_ubiquitous_symbol_tokens(
         return Ok(HashSet::new());
     }
 
-    let mut file_df: HashMap<String, usize> = HashMap::with_capacity(sym_df.len());
-    for toks in file_tokens.into_values() {
-        for tok in toks {
-            *file_df.entry(tok).or_insert(0) += 1;
+    let mut file_df: Vec<usize> = vec![0; sym_df.len()];
+    for toks in &file_tokens {
+        for &tid in toks {
+            file_df[tid as usize] += 1;
         }
     }
 
-    let ubiquitous = file_df
+    let ubiquitous = token_to_id
         .into_iter()
-        .filter(|(tok, f_df)| {
-            *f_df >= MIN_SYMBOL_DF_UBIQUITOUS_FILES
-                && *f_df * 100 >= total_def_files * SYMBOL_DF_UBIQUITOUS_FILE_PCT
-                && sym_df.get(tok).copied().unwrap_or(0) >= MIN_SYMBOL_DF_UBIQUITOUS_SYMBOLS
+        .filter(|(_, tid)| {
+            let idx = *tid as usize;
+            let f_df = file_df[idx];
+            f_df >= MIN_SYMBOL_DF_UBIQUITOUS_FILES
+                && f_df.saturating_mul(100)
+                    >= total_def_files.saturating_mul(SYMBOL_DF_UBIQUITOUS_FILE_PCT)
+                && sym_df[idx] >= MIN_SYMBOL_DF_UBIQUITOUS_SYMBOLS
         })
         .map(|(tok, _)| tok)
         .collect();
     Ok(ubiquitous)
 }
 
-/// Deterministically scan all egress-allowed distinct indexed file paths and searchable definition
-/// `display_name`s in `namespace` to identify:
-/// - ubiquitous path segments appearing in `>= 50%` of indexed files (when `>= 4` files exist), and
-/// - ubiquitous cross-cutting definition identifier tokens (`>= 8%` of non-test definition files,
-///   `>= 10` files, `>= 15` definitions, active when `>= 200` definitions across `>= 25` files).
-pub(crate) fn compute_workspace_path_stats(
+/// Scan only egress-allowed distinct indexed file paths (`O(F log R)` loose index skip-scan)
+/// without running the full definition `display_name` DF scan. Small workspaces below
+/// `MIN_SYMBOL_DF_DEF_FILES` are already complete (`symbol_df_ready == true`).
+pub(crate) fn compute_workspace_path_index_only(
     conn: &Connection,
     namespace: &str,
     effective_egress: &str,
@@ -204,74 +257,396 @@ pub(crate) fn compute_workspace_path_stats(
             .map(|(seg, _)| seg)
             .collect()
     };
-    let ubiquitous_symbol_tokens = if total < MIN_SYMBOL_DF_DEF_FILES {
-        HashSet::new()
-    } else {
-        compute_ubiquitous_symbol_tokens(conn, namespace, effective_egress)?
-    };
     Ok(WorkspacePathStats {
         ubiquitous_path_tokens,
-        ubiquitous_symbol_tokens,
+        ubiquitous_symbol_tokens: HashSet::new(),
         indexed_paths_lower,
         indexed_paths_raw_by_lower,
+        symbol_df_ready: total < MIN_SYMBOL_DF_DEF_FILES,
     })
 }
 
-/// Pool-cached variant of [`compute_workspace_path_stats`] keyed by `(conn_id, namespace,
-/// effective_egress, PRAGMA data_version, PRAGMA schema_version, pool_write_epoch)`. Including
-/// `conn_id` ensures per-connection `PRAGMA data_version` counters can never alias across pooled
-/// connections; shared-memory pools and in-flight writes on the current checkout bypass the cache.
+/// Deterministically scan all egress-allowed distinct indexed file paths and searchable definition
+/// `display_name`s in `namespace` to identify:
+/// - ubiquitous path segments appearing in `>= 50%` of indexed files (when `>= 4` files exist), and
+/// - ubiquitous cross-cutting definition identifier tokens (`>= 8%` of non-test definition files,
+///   `>= 10` files, `>= 15` definitions, active when `>= 200` definitions across `>= 25` files).
+pub(crate) fn compute_workspace_path_stats(
+    conn: &Connection,
+    namespace: &str,
+    effective_egress: &str,
+) -> rusqlite::Result<WorkspacePathStats> {
+    let effective_egress = normalize_retrieval_egress(effective_egress);
+    let mut stats = compute_workspace_path_index_only(conn, namespace, effective_egress)?;
+    if !stats.symbol_df_ready {
+        stats.ubiquitous_symbol_tokens =
+            compute_ubiquitous_symbol_tokens(conn, namespace, effective_egress)?;
+        stats.symbol_df_ready = true;
+    }
+    Ok(stats)
+}
+
+enum CacheLookupState {
+    Bypass,
+    Shared {
+        key: PathStatsCacheKey,
+        cur_tc: i64,
+        conn_sv: i64,
+    },
+    PerConn {
+        key: PathStatsCacheKey,
+        cur_tc: i64,
+        conn_sv: i64,
+    },
+}
+
+fn conn_has_clean_autocommit_state(conn: &crate::db::PooledConnection) -> bool {
+    conn.tracks_write_epoch()
+        && !conn.is_in_memory()
+        && conn.is_autocommit()
+        && matches!(
+            conn.transaction_state(None),
+            Ok(rusqlite::TransactionState::None)
+        )
+}
+
+fn conn_can_use_shared_path_stats_cache(
+    conn: &crate::db::PooledConnection,
+    cur_tc: i64,
+    conn_sv: i64,
+) -> bool {
+    conn_has_clean_autocommit_state(conn)
+        && cur_tc == conn.checkout_total_changes()
+        && conn_sv == conn.checkout_schema_version()
+}
+
+fn resolve_cache_lookup_state(
+    conn: &crate::db::PooledConnection,
+    namespace: &str,
+    effective_egress: &'static str,
+) -> rusqlite::Result<CacheLookupState> {
+    if !conn_has_clean_autocommit_state(conn) {
+        return Ok(CacheLookupState::Bypass);
+    }
+    let conn_sv: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
+    let cur_tc: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
+    if !conn_can_use_shared_path_stats_cache(conn, cur_tc, conn_sv) {
+        return Ok(CacheLookupState::Bypass);
+    }
+    if conn.path_stats_cache().has_witness() {
+        if !conn
+            .path_stats_cache()
+            .witness_matches_file_id(conn.file_id())
+        {
+            return Ok(CacheLookupState::Bypass);
+        }
+        return match conn.path_stats_cache().read_witness_stamp() {
+            Ok(stamp) => Ok(CacheLookupState::Shared {
+                key: stamp.to_cache_key(namespace, effective_egress),
+                cur_tc,
+                conn_sv,
+            }),
+            Err(_) => Ok(CacheLookupState::Bypass),
+        };
+    }
+    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
+    let write_epoch = conn.pool_write_epoch();
+    Ok(CacheLookupState::PerConn {
+        key: PathStatsCacheKey {
+            conn_id: conn.conn_id(),
+            witness_epoch: 0,
+            namespace: namespace.to_string(),
+            effective_egress,
+            data_version,
+            schema_version: conn_sv,
+            write_epoch,
+        },
+        cur_tc,
+        conn_sv,
+    })
+}
+
+fn try_insert_validated(
+    conn: &crate::db::PooledConnection,
+    lookup: CacheLookupState,
+    stats: &Arc<WorkspacePathStats>,
+) {
+    match lookup {
+        CacheLookupState::Bypass => {}
+        CacheLookupState::Shared {
+            key,
+            cur_tc,
+            conn_sv,
+        } => {
+            if !conn_has_clean_autocommit_state(conn) {
+                return;
+            }
+            let Ok(sv_after) = conn.query_row("PRAGMA schema_version;", [], |r| r.get::<_, i64>(0))
+            else {
+                return;
+            };
+            let Ok(tc_after) = conn.query_row("SELECT total_changes();", [], |r| r.get::<_, i64>(0))
+            else {
+                return;
+            };
+            if tc_after != cur_tc
+                || sv_after != conn_sv
+                || !conn_can_use_shared_path_stats_cache(conn, tc_after, sv_after)
+                || conn.pool_write_epoch() != key.write_epoch
+            {
+                return;
+            }
+            let Ok(stamp_after) = conn.path_stats_cache().read_witness_stamp() else {
+                return;
+            };
+            if stamp_after.witness_epoch == key.witness_epoch
+                && stamp_after.data_version == key.data_version
+                && stamp_after.schema_version == key.schema_version
+                && stamp_after.write_epoch == key.write_epoch
+            {
+                conn.path_stats_cache().insert(key, Arc::clone(stats));
+            }
+        }
+        CacheLookupState::PerConn {
+            key,
+            cur_tc,
+            conn_sv,
+        } => {
+            if !conn_has_clean_autocommit_state(conn) {
+                return;
+            }
+            let Ok(dv_after) = conn.query_row("PRAGMA data_version;", [], |r| r.get::<_, i64>(0))
+            else {
+                return;
+            };
+            let Ok(sv_after) = conn.query_row("PRAGMA schema_version;", [], |r| r.get::<_, i64>(0))
+            else {
+                return;
+            };
+            let Ok(tc_after) = conn.query_row("SELECT total_changes();", [], |r| r.get::<_, i64>(0))
+            else {
+                return;
+            };
+            if dv_after == key.data_version
+                && sv_after == key.schema_version
+                && sv_after == conn_sv
+                && tc_after == cur_tc
+                && conn_can_use_shared_path_stats_cache(conn, tc_after, sv_after)
+                && conn.pool_write_epoch() == key.write_epoch
+            {
+                conn.path_stats_cache().insert(key, Arc::clone(stats));
+            }
+        }
+    }
+}
+
+/// Pool-cached path-index-only lookup for callers that only require `indexed_paths_lower` and
+/// `indexed_paths_raw_by_lower` (e.g. prose path augmentation). Reuses any cached entry in `O(1)`,
+/// runs only the `O(F log R)` loose index skip-scan on miss, and triggers background symbol-DF
+/// warmup when `symbol_df_ready == false` or if the path scan hits `SQLITE_INTERRUPT`.
+pub(crate) fn compute_workspace_path_index_for_pool(
+    conn: &crate::db::PooledConnection,
+    namespace: &str,
+    egress_mode: &str,
+) -> rusqlite::Result<Arc<WorkspacePathStats>> {
+    let effective_egress = normalize_retrieval_egress(egress_mode);
+    let lookup = resolve_cache_lookup_state(conn, namespace, effective_egress)?;
+    match &lookup {
+        CacheLookupState::Bypass => {
+            return Ok(Arc::new(compute_workspace_path_index_only(
+                conn,
+                namespace,
+                effective_egress,
+            )?));
+        }
+        CacheLookupState::Shared { key, .. } | CacheLookupState::PerConn { key, .. } => {
+            if let Some(hit) = conn.path_stats_cache().get(key) {
+                if !hit.symbol_df_ready && matches!(lookup, CacheLookupState::Shared { .. }) {
+                    conn.trigger_path_stats_warmup(namespace, effective_egress);
+                }
+                return Ok(hit);
+            }
+        }
+    }
+    let is_shared = matches!(lookup, CacheLookupState::Shared { .. });
+    let stats = match compute_workspace_path_index_only(conn, namespace, effective_egress) {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            if is_shared && is_sqlite_interrupted(&err) {
+                conn.trigger_path_stats_warmup(namespace, effective_egress);
+            }
+            return Err(err);
+        }
+    };
+    try_insert_validated(conn, lookup, &stats);
+    if is_shared && !stats.symbol_df_ready {
+        conn.trigger_path_stats_warmup(namespace, effective_egress);
+    }
+    Ok(stats)
+}
+
+fn complete_stats_from_optional_partial(
+    conn: &Connection,
+    namespace: &str,
+    effective_egress: &str,
+    partial_hit: Option<Arc<WorkspacePathStats>>,
+) -> rusqlite::Result<Arc<WorkspacePathStats>> {
+    if let Some(partial) = partial_hit {
+        let ubiquitous_symbol_tokens =
+            compute_ubiquitous_symbol_tokens(conn, namespace, effective_egress)?;
+        Ok(Arc::new(WorkspacePathStats {
+            ubiquitous_path_tokens: partial.ubiquitous_path_tokens.clone(),
+            ubiquitous_symbol_tokens,
+            indexed_paths_lower: partial.indexed_paths_lower.clone(),
+            indexed_paths_raw_by_lower: partial.indexed_paths_raw_by_lower.clone(),
+            symbol_df_ready: true,
+        }))
+    } else {
+        Ok(Arc::new(compute_workspace_path_stats(
+            conn,
+            namespace,
+            effective_egress,
+        )?))
+    }
+}
+
+/// Unbudgeted pool-cached variant of [`compute_workspace_path_stats`], always returning complete
+/// stats (`symbol_df_ready == true`). Upgrades any exact-key partial path-index entry in place
+/// without repeating the distinct-path skip-scan.
 pub(crate) fn compute_workspace_path_stats_for_pool(
     conn: &crate::db::PooledConnection,
     namespace: &str,
     egress_mode: &str,
 ) -> rusqlite::Result<Arc<WorkspacePathStats>> {
     let effective_egress = normalize_retrieval_egress(egress_mode);
-    if !conn.tracks_write_epoch() || conn.is_in_memory() {
-        return Ok(Arc::new(compute_workspace_path_stats(
-            conn,
-            namespace,
-            effective_egress,
-        )?));
-    }
-    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
-    let schema_version: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
-    let cur_tc: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
-    let write_epoch = conn.pool_write_epoch();
-    if cur_tc != conn.checkout_total_changes() || schema_version != conn.checkout_schema_version() {
-        return Ok(Arc::new(compute_workspace_path_stats(
-            conn,
-            namespace,
-            effective_egress,
-        )?));
-    }
-    let key = crate::db::code_search_store::PathStatsCacheKey {
-        conn_id: conn.conn_id(),
-        namespace: namespace.to_string(),
-        effective_egress,
-        data_version,
-        schema_version,
-        write_epoch,
+    let lookup = resolve_cache_lookup_state(conn, namespace, effective_egress)?;
+    let partial_hit = match &lookup {
+        CacheLookupState::Bypass => {
+            return Ok(Arc::new(compute_workspace_path_stats(
+                conn,
+                namespace,
+                effective_egress,
+            )?));
+        }
+        CacheLookupState::Shared { key, .. } | CacheLookupState::PerConn { key, .. } => {
+            match conn.path_stats_cache().get(key) {
+                Some(hit) if hit.symbol_df_ready => return Ok(hit),
+                other => other,
+            }
+        }
     };
-    if let Some(hit) = conn.path_stats_cache().get(&key) {
-        return Ok(hit);
-    }
-    let stats = Arc::new(compute_workspace_path_stats(
-        conn,
-        namespace,
-        effective_egress,
-    )?);
-    let dv_after: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
-    let sv_after: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
-    let tc_after: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
-    if dv_after == data_version
-        && sv_after == schema_version
-        && tc_after == cur_tc
-        && conn.pool_write_epoch() == write_epoch
-    {
-        conn.path_stats_cache().insert(key, Arc::clone(&stats));
-    }
+    let stats = complete_stats_from_optional_partial(conn, namespace, effective_egress, partial_hit)?;
+    try_insert_validated(conn, lookup, &stats);
     Ok(stats)
+}
+
+/// Deadline-bounded pool-cached lookup returning `(stats, stats_complete)`.
+///
+/// Requires an active outer [`SqliteDeadlineGuard`] for `conn` so any tighter inline symbol-DF
+/// slice is statically bound to the caller's outer guard and can never leak a `progress_handler`.
+/// On a shared-witness cold miss for large workspaces, attempts a tightly scoped inline symbol-DF
+/// slice while preserving the outer deadline for the actual SCIP search; if the slice interrupts
+/// or remaining budget is tight, caches and returns the path-index entry (`stats_complete = false`)
+/// and spawns singleflight background warmup so subsequent calls hit complete stats in `O(1)`.
+pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
+    conn: &crate::db::PooledConnection,
+    namespace: &str,
+    egress_mode: &str,
+    outer_guard: &SqliteDeadlineGuard<'_>,
+) -> rusqlite::Result<(Arc<WorkspacePathStats>, bool)> {
+    debug_assert!(
+        outer_guard.is_for_connection(conn),
+        "outer SqliteDeadlineGuard must belong to the same PooledConnection"
+    );
+    let Some(outer_deadline) = outer_guard.deadline() else {
+        return compute_workspace_path_stats_for_pool(conn, namespace, egress_mode)
+            .map(|stats| (stats, true));
+    };
+    let effective_egress = normalize_retrieval_egress(egress_mode);
+    let lookup = resolve_cache_lookup_state(conn, namespace, effective_egress)?;
+    match &lookup {
+        CacheLookupState::Bypass => {
+            return Ok((
+                Arc::new(compute_workspace_path_stats(
+                    conn,
+                    namespace,
+                    effective_egress,
+                )?),
+                true,
+            ));
+        }
+        CacheLookupState::PerConn { key, .. } => {
+            let partial_hit = match conn.path_stats_cache().get(key) {
+                Some(hit) if hit.symbol_df_ready => return Ok((hit, true)),
+                other => other,
+            };
+            let stats =
+                complete_stats_from_optional_partial(conn, namespace, effective_egress, partial_hit)?;
+            try_insert_validated(conn, lookup, &stats);
+            return Ok((stats, true));
+        }
+        CacheLookupState::Shared { key, .. } => {
+            if let Some(hit) = conn.path_stats_cache().get(key) {
+                if hit.symbol_df_ready {
+                    return Ok((hit, true));
+                }
+                conn.trigger_path_stats_warmup(namespace, effective_egress);
+                return Ok((hit, false));
+            }
+        }
+    }
+
+    let path_only = match compute_workspace_path_index_only(conn, namespace, effective_egress) {
+        Ok(s) => s,
+        Err(err) => {
+            if is_sqlite_interrupted(&err) {
+                conn.trigger_path_stats_warmup(namespace, effective_egress);
+            }
+            return Err(err);
+        }
+    };
+    if path_only.symbol_df_ready {
+        let stats = Arc::new(path_only);
+        try_insert_validated(conn, lookup, &stats);
+        return Ok((stats, true));
+    }
+
+    let rem = outer_deadline.saturating_duration_since(Instant::now());
+    if !conn.is_path_stats_warmup_in_flight(namespace, effective_egress)
+        && rem >= INLINE_SYMBOL_DF_MIN_REMAINING
+    {
+        let slice = (rem / 5).min(INLINE_SYMBOL_DF_MAX_SLICE);
+        let sym_res = {
+            let inner_deadline = Instant::now()
+                .checked_add(slice)
+                .map_or(outer_deadline, |d| d.min(outer_deadline));
+            let _inner_guard = outer_guard.install_inner(inner_deadline);
+            compute_ubiquitous_symbol_tokens(conn, namespace, effective_egress)
+        };
+        match sym_res {
+            Ok(ubiq_syms) => {
+                let full = Arc::new(WorkspacePathStats {
+                    ubiquitous_symbol_tokens: ubiq_syms,
+                    symbol_df_ready: true,
+                    ..path_only
+                });
+                try_insert_validated(conn, lookup, &full);
+                return Ok((full, true));
+            }
+            Err(err) if is_sqlite_interrupted(&err) => {
+                let partial = Arc::new(path_only);
+                try_insert_validated(conn, lookup, &partial);
+                conn.trigger_path_stats_warmup(namespace, effective_egress);
+                return Ok((partial, false));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let partial = Arc::new(path_only);
+    try_insert_validated(conn, lookup, &partial);
+    conn.trigger_path_stats_warmup(namespace, effective_egress);
+    Ok((partial, false))
 }
 
 #[cfg(test)]
@@ -606,6 +981,156 @@ mod tests {
             stats.ubiquitous_symbol_tokens.is_empty(),
             "inline /tests/, local, and /impl#[...] rows must not trip the 200-def floor or pollute DF: {:?}",
             stats.ubiquitous_symbol_tokens
+        );
+    }
+
+    #[test]
+    fn interned_df_tokenizer_matches_reference_unicode_and_deduplicates_per_symbol_row() {
+        let cases = [
+            "execute_hybrid_recall",
+            "HTTPServer",
+            "OAuth2Client",
+            "v2Api",
+            "v319_check",
+            "oauth2",
+            "Abc",
+            "[DecisionHead] score_node",
+            "foo_foo_bar",
+            "x\u{0130}a",
+            "\u{0130}a",
+            "\u{039f}\u{0394}\u{03a5}\u{03a3}\u{03a3}\u{0395}\u{03a5}\u{03a3}",
+            "M\u{00fc}ller_handle",
+            "\u{65e5}\u{672c}\u{8a9e}_fn",
+        ];
+        let mut chars_buf = Vec::new();
+        let mut lower_buf = String::new();
+        for input in cases {
+            let expected: HashSet<String> =
+                crate::scip_prune::extract_display_name_tokens_for_df(input)
+                    .into_iter()
+                    .collect();
+            let mut actual: HashSet<String> = HashSet::new();
+            crate::scip_prune::for_each_display_name_token_for_df(
+                input,
+                &mut chars_buf,
+                &mut lower_buf,
+                |tok| {
+                    actual.insert(tok.to_owned());
+                },
+            );
+            assert_eq!(
+                actual, expected,
+                "token set mismatch for display_name={input:?}"
+            );
+        }
+
+        // Verify specific Unicode SpecialCasing and pre-lowercase length rejections.
+        let mut turkish_expand = HashSet::new();
+        crate::scip_prune::for_each_display_name_token_for_df(
+            "x\u{0130}a",
+            &mut chars_buf,
+            &mut lower_buf,
+            |tok| {
+                turkish_expand.insert(tok.to_owned());
+            },
+        );
+        assert_eq!(
+            turkish_expand,
+            HashSet::from(["i\u{0307}a".to_string()])
+        );
+
+        let mut two_char_turkish = HashSet::new();
+        crate::scip_prune::for_each_display_name_token_for_df(
+            "\u{0130}a",
+            &mut chars_buf,
+            &mut lower_buf,
+            |tok| {
+                two_char_turkish.insert(tok.to_owned());
+            },
+        );
+        assert!(
+            two_char_turkish.is_empty(),
+            "2-char segment must be rejected before lowercasing: {two_char_turkish:?}"
+        );
+
+        let mut greek_sigma = HashSet::new();
+        crate::scip_prune::for_each_display_name_token_for_df(
+            "\u{039f}\u{0394}\u{03a5}\u{03a3}\u{03a3}\u{0395}\u{03a5}\u{03a3}",
+            &mut chars_buf,
+            &mut lower_buf,
+            |tok| {
+                greek_sigma.insert(tok.to_owned());
+            },
+        );
+        assert_eq!(
+            greek_sigma,
+            HashSet::from(["\u{03bf}\u{03b4}\u{03c5}\u{03c3}\u{03c3}\u{03b5}\u{03c5}\u{03c2}".to_string()])
+        );
+
+        // Verify repeated tokens within one symbol (`foo_foo_bar`) count once per symbol row
+        // and that rows emitting 0 tokens do not increment `total_def_files` or `total_def_symbols`.
+        let pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let conn = pool.acquire().expect("conn");
+
+        // 24 real files * 10 defs = 240 defs, plus 10 files with only <3-char names -> must stay < 25 files.
+        let ns_zero_tok = "ws:zero-tok-floor";
+        for f in 0..24usize {
+            let fp = format!("src/real_{f:02}.rs");
+            for d in 0..10usize {
+                seed_def(&conn, ns_zero_tok, &fp, &format!("common_alpha_{d}"), Sensitivity::Public);
+            }
+        }
+        for f in 0..10usize {
+            let fp = format!("src/tiny_{f:02}.rs");
+            seed_def(&conn, ns_zero_tok, &fp, "ab", Sensitivity::Public);
+            seed_def(&conn, ns_zero_tok, &fp, "\u{0130}a", Sensitivity::Public);
+        }
+        let zero_stats = compute_workspace_path_stats(&conn, ns_zero_tok, "cloud_llm").expect("zero stats");
+        assert!(
+            zero_stats.ubiquitous_symbol_tokens.is_empty(),
+            "zero-token rows must not inflate total_def_files above floor: {:?}",
+            zero_stats.ubiquitous_symbol_tokens
+        );
+
+        // 25 files * 7 defs = 175 defs + 24 valid defs = 199 defs + 50 zero-token defs -> must stay < 200 defs.
+        let ns_sym_floor = "ws:sym-count-floor";
+        for f in 0..25usize {
+            let fp = format!("src/mod_{f:02}.rs");
+            let valid_count = if f == 24 { 7 } else { 8 };
+            for d in 0..valid_count {
+                seed_def(&conn, ns_sym_floor, &fp, &format!("shared_token_{d}"), Sensitivity::Public);
+            }
+            seed_def(&conn, ns_sym_floor, &fp, "xy", Sensitivity::Public);
+            seed_def(&conn, ns_sym_floor, &fp, "ab", Sensitivity::Public);
+        }
+        let sym_floor_stats = compute_workspace_path_stats(&conn, ns_sym_floor, "cloud_llm").expect("sym floor");
+        assert!(
+            sym_floor_stats.ubiquitous_symbol_tokens.is_empty(),
+            "zero-token rows must not inflate total_def_symbols above 200 floor: {:?}",
+            sym_floor_stats.ubiquitous_symbol_tokens
+        );
+
+        // Repeated token in one display_name (`dup_dup_dup`) across 14 files = sym_df 14 (< 15 threshold).
+        let ns_dedup = "ws:row-dedup";
+        for f in 0..25usize {
+            let fp = format!("src/dedup_{f:02}.rs");
+            for d in 0..8usize {
+                seed_def(&conn, ns_dedup, &fp, &format!("base_item_{f}_{d}"), Sensitivity::Public);
+            }
+            if f < 14 {
+                seed_def(&conn, ns_dedup, &fp, "dup_dup_dup", Sensitivity::Public);
+            }
+        }
+        let dedup_14 = compute_workspace_path_stats(&conn, ns_dedup, "cloud_llm").expect("dedup 14");
+        assert!(
+            !dedup_14.ubiquitous_symbol_tokens.contains("dup"),
+            "repeated token inside a single symbol must only count once per definition"
+        );
+        seed_def(&conn, ns_dedup, "src/dedup_14.rs", "dup_dup_dup", Sensitivity::Public);
+        let dedup_15 = compute_workspace_path_stats(&conn, ns_dedup, "cloud_llm").expect("dedup 15");
+        assert!(
+            dedup_15.ubiquitous_symbol_tokens.contains("dup"),
+            "15th distinct symbol containing `dup` should cross the ubiquitous threshold"
         );
     }
 }

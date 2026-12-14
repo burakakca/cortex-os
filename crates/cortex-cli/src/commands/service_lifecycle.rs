@@ -29,7 +29,6 @@ use crate::neural_embed::artifacts::detect_expected_local_model_id;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -287,7 +286,7 @@ pub(crate) fn launchd_bootstrap_or_kickstart(
     domain: &str,
     domain_service: &str,
     plist: &Path,
-    socket_path: &Path,
+    _socket_path: &Path,
 ) -> Result<String, String> {
     let run_kickstart = || -> Result<String, String> {
         let ks = Command::new("launchctl")
@@ -303,13 +302,11 @@ pub(crate) fn launchd_bootstrap_or_kickstart(
             ))
         }
     };
+    let _ = Command::new("launchctl")
+        .args(["enable", domain_service])
+        .output();
     if is_launchd_service_loaded(domain_service) {
         return run_kickstart();
-    }
-    if !is_socket_listening(socket_path)
-        && fs::symlink_metadata(socket_path).is_ok_and(|m| m.file_type().is_socket())
-    {
-        let _ = fs::remove_file(socket_path);
     }
     let mut boot = Command::new("launchctl")
         .args(["bootstrap", domain])

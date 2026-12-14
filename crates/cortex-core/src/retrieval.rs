@@ -3,6 +3,7 @@
 //! and CSPRNG XML envelope formatting (`AC-01.2`, `AC-01.4`).
 
 mod cache;
+mod fts_conjunction;
 pub(crate) mod fts_filter;
 pub(crate) mod fts_match;
 pub(crate) mod fts_tokens;
@@ -27,7 +28,7 @@ pub use standing_rules::{
     StandingWorkflowRule, collect_standing_workflow_rules, estimate_standing_rule_tokens,
 };
 
-use crate::db::code_search::search_code_symbols_for_paths_pooled_budgeted;
+use crate::db::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed;
 use crate::db::revoked::resolve_superseded_by_map;
 use crate::db::{CodeContextSymbolHit, SqlitePool, query_code_db_cache_stamp_for_pool};
 use crate::path_globs::{PathGlobMatch, node_matches_active_paths};
@@ -45,7 +46,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct FtsSearchHit {
@@ -228,6 +229,8 @@ pub struct RecallResponse {
     pub chatter_abstained: bool,
     pub total_latency_micros: u64,
     pub code_db_latency_micros: u64,
+    #[serde(default)]
+    pub code_db_timed_out: bool,
     pub active_hits: Vec<RecallNodeHit>,
     pub revoked_decisions: Vec<RevokedDecisionHit>,
     pub code_symbols: Vec<CodeContextSymbolHit>,
@@ -298,12 +301,12 @@ pub fn execute_hybrid_recall_with_path_scope(
 #[allow(clippy::too_many_arguments)]
 pub fn execute_hybrid_recall_with_path_scope_budgeted(
     cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
-    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_deadline: Option<Instant>,
+    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_budget: Option<Duration>,
     rcu: &RcuIndex, embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
     active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_deadline, rcu, embedder, None, cache,
+        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_budget, rcu, embedder, None, cache,
         req, active_paths, path_scope_mode,
     )
     .map(|(resp, _)| resp)
@@ -314,13 +317,13 @@ pub fn execute_hybrid_recall_with_path_scope_budgeted(
 #[allow(clippy::too_many_arguments)]
 pub fn execute_hybrid_recall_with_path_scope_budgeted_and_head(
     cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
-    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_deadline: Option<Instant>,
+    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_budget: Option<Duration>,
     rcu: &RcuIndex, embedder: &dyn Embedder, decision_head: Option<&crate::ugate::DecisionHead>,
     cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
     path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_deadline, rcu, embedder,
+        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_budget, rcu, embedder,
         decision_head, cache, req, active_paths, path_scope_mode,
     )
     .map(|(resp, _)| resp)
@@ -342,7 +345,7 @@ pub(crate) fn execute_hybrid_recall_with_path_scope_and_qvec_with_head(
 #[allow(clippy::too_many_arguments)]
 fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
-    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_deadline: Option<Instant>,
+    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_budget: Option<Duration>,
     rcu: &RcuIndex, embedder: &dyn Embedder, decision_head_opt: Option<&crate::ugate::DecisionHead>,
     cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
     path_scope_mode: crate::path_globs::PathGlobScopeMode,
@@ -395,6 +398,8 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
 
     if let Some(mut cached) = cache.get(&cache_key) {
         cached.cache_hit = true;
+        cached.code_db_latency_micros = 0;
+        cached.code_db_timed_out = false;
         cached.total_latency_micros = started.elapsed().as_micros() as u64;
         return Ok((cached, None));
     }
@@ -753,20 +758,20 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         } else {
             active_paths
         };
-    let (code_symbols, code_db_timed_out) = if is_confident_chatter {
-        (Vec::new(), false)
+    let (code_symbols, code_db_timed_out, code_db_stats_complete) = if is_confident_chatter {
+        (Vec::new(), false, true)
     } else {
         match active_code_conn {
-            Some(code_conn) => search_code_symbols_for_paths_pooled_budgeted(
+            Some(code_conn) => search_code_symbols_for_paths_pooled_budgeted_detailed(
                 code_conn,
                 req.namespace,
                 effective_egress,
                 req.query,
                 scip_active_paths,
                 8,
-                code_db_deadline,
+                code_db_budget.and_then(|b| Instant::now().checked_add(b)),
             )?,
-            None => (Vec::new(), false),
+            None => (Vec::new(), false, true),
         }
     };
     let code_db_latency_micros = code_started.elapsed().as_micros() as u64;
@@ -781,12 +786,13 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         chatter_abstained,
         total_latency_micros: started.elapsed().as_micros() as u64,
         code_db_latency_micros,
+        code_db_timed_out,
         active_hits,
         revoked_decisions,
         code_symbols,
     };
 
-    if !code_db_timed_out {
+    if !code_db_timed_out && code_db_stats_complete {
         cache.insert_if_generation(cache_key, response.clone(), cache_gen);
     }
     Ok((response, Some(query_vec)))
@@ -4103,5 +4109,357 @@ echo ok\n\
         assert!(r3.chatter_abstained);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct SlowEmbedder {
+        delay: Duration,
+        embed_calls: std::sync::atomic::AtomicUsize,
+        inner: DeterministicEmbedder,
+    }
+
+    impl Embedder for SlowEmbedder {
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            self.embed_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.inner.embed_query(query)
+        }
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.inner.embed_passage(title, body)
+        }
+    }
+
+    #[test]
+    fn code_db_budget_arms_after_query_embedding_and_restores_scip_and_lru_caching() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let code_pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let ns = "ws:billing-service";
+        {
+            let conn = code_pool.acquire().expect("code conn");
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: "src/billing/refunds.rs".to_string(),
+                    symbol: "rust-analyzer cargo billing 1.0 refunds/process_invoice_refund()."
+                        .to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "process_invoice_refund".to_string(),
+                    doc_summary: Some("Issues idempotent Stripe invoice refunds".to_string()),
+                },
+            )
+            .expect("upsert scip");
+        }
+        let rcu = RcuIndex::new(DeterministicEmbedder::default().model_id());
+        let cache = QueryLruCache::new(64);
+        let slow_embedder = SlowEmbedder {
+            delay: Duration::from_millis(60),
+            embed_calls: std::sync::atomic::AtomicUsize::new(0),
+            inner: DeterministicEmbedder::default(),
+        };
+        let req = RecallRequest {
+            query: "process_invoice_refund",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 5,
+            token_budget: 1200,
+            now_iso_opt: None,
+        };
+        let code_conn = code_pool.acquire().expect("preacquired conn");
+
+        // Embedding takes 60ms (> 40ms budget), yet the SCIP budget must start only after
+        // embedding completes so symbols are returned and the response populates QueryLruCache.
+        let r1 = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            Some(&code_conn),
+            Some(Duration::from_millis(40)),
+            &rcu,
+            &slow_embedder,
+            None,
+            &cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("first budgeted recall");
+        assert!(!r1.cache_hit);
+        assert!(
+            !r1.code_db_timed_out,
+            "SCIP budget must not expire during query embedding"
+        );
+        assert!(
+            r1.code_symbols
+                .iter()
+                .any(|s| s.display_name == "process_invoice_refund"),
+            "expected SCIP symbol hit after slow embedding, got {:?}",
+            r1.code_symbols
+        );
+        assert_eq!(
+            slow_embedder
+                .embed_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let r2 = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            Some(&code_conn),
+            Some(Duration::from_millis(40)),
+            &rcu,
+            &slow_embedder,
+            None,
+            &cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("cached recall");
+        assert!(r2.cache_hit, "repeat recall must hit QueryLruCache");
+        assert!(!r2.code_db_timed_out);
+        assert_eq!(r2.code_db_latency_micros, 0);
+        assert_eq!(
+            slow_embedder
+                .embed_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "cache hit must not re-invoke embedder"
+        );
+        assert!(
+            r2.code_symbols
+                .iter()
+                .any(|s| s.display_name == "process_invoice_refund")
+        );
+
+        // Zero budget must fail closed on SCIP, flag code_db_timed_out, skip QueryLruCache,
+        // and leave the pooled SQLite connection clean for subsequent recalls.
+        let fresh_cache = QueryLruCache::new(64);
+        let det = DeterministicEmbedder::default();
+        let timed_out = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            Some(&code_conn),
+            Some(Duration::ZERO),
+            &rcu,
+            &det,
+            None,
+            &fresh_cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("zero-budget recall");
+        assert!(timed_out.code_db_timed_out);
+        assert!(timed_out.code_symbols.is_empty());
+
+        // Extreme Duration::MAX budget must saturate safely without Instant overflow panics.
+        let after_timeout = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            Some(&code_conn),
+            Some(Duration::MAX),
+            &rcu,
+            &det,
+            None,
+            &fresh_cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("post-timeout recall with Duration::MAX on same pooled connection");
+        assert!(
+            !after_timeout.cache_hit,
+            "timed-out recall must not have poisoned QueryLruCache"
+        );
+        assert!(!after_timeout.code_db_timed_out);
+        assert!(
+            after_timeout
+                .code_symbols
+                .iter()
+                .any(|s| s.display_name == "process_invoice_refund")
+        );
+    }
+
+    #[test]
+    fn budgeted_cold_miss_on_large_workspace_returns_scip_hit_without_poisoning_query_lru_cache() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cx_recall_cold_large_{}_{uniq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let code_db_path = dir.join("cortex_code.sqlite");
+
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let code_pool = SqlitePool::open_code(&code_db_path, 2).expect("file-backed code pool");
+        let ns = "ws:large-cold-recall";
+        {
+            let conn = code_pool.acquire().expect("seed conn");
+            conn.execute_batch("BEGIN IMMEDIATE;").expect("begin bulk");
+            let mut stmt = conn
+                .prepare(
+                    "INSERT OR REPLACE INTO scip_symbols
+                     (namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity)
+                     VALUES (?1, ?2, ?3, 'Function', ?4, NULL, 'shareable')",
+                )
+                .expect("prepare bulk");
+            for f in 0..60usize {
+                let fp = format!("src/mod_{f:03}/handler.rs");
+                for d in 0..260usize {
+                    let dn = format!("verify_policy_handler_{f}_{d}");
+                    let sym = format!("rust-analyzer cargo app 1.0 mod_{f:03}/{dn}().");
+                    stmt.execute(rusqlite::params![ns, fp, sym, dn])
+                        .expect("insert bulk sym");
+                }
+            }
+            drop(stmt);
+            conn.execute_batch("COMMIT;").expect("commit bulk");
+            crate::db::upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Shareable,
+                &crate::schema::ScipSymbol {
+                    file_path: "crates/cortex-core/src/retrieval.rs".to_string(),
+                    symbol: "rust-analyzer cargo cortex-core 1.0 retrieval/execute_hybrid_recall()."
+                        .to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "execute_hybrid_recall".to_string(),
+                    doc_summary: Some("Hybrid recall entrypoint".to_string()),
+                },
+            )
+            .expect("seed target symbol");
+        }
+
+        let rcu = RcuIndex::new(DeterministicEmbedder::default().model_id());
+        let cache = QueryLruCache::new(64);
+        let det = DeterministicEmbedder::default();
+        let req = RecallRequest {
+            query: "execute_hybrid_recall",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 5,
+            token_budget: 1200,
+            now_iso_opt: None,
+        };
+
+        // First cold call with tight 10 ms budget (< 12 ms inline-slice threshold): skips inline
+        // symbol-DF scan, returns exact SCIP hit with timed_out == false, spawns background warmup,
+        // and MUST NOT poison QueryLruCache while symbol_df_ready == false.
+        let code_conn = code_pool.acquire().expect("code conn");
+        let cold = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            Some(&code_conn),
+            Some(Duration::from_millis(10)),
+            &rcu,
+            &det,
+            None,
+            &cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("cold budgeted recall");
+        assert!(!cold.cache_hit);
+        assert!(
+            !cold.code_db_timed_out,
+            "cold recall must not time out while path-only fast path is active"
+        );
+        assert!(
+            cold.code_symbols
+                .iter()
+                .any(|s| s.display_name == "execute_hybrid_recall"),
+            "cold recall must return exact SCIP hit, got {:?}",
+            cold.code_symbols
+        );
+
+        // Wait for background warmup to complete (`symbol_df_ready == true`).
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, timed_out, complete) =
+                search_code_symbols_for_paths_pooled_budgeted_detailed(
+                    &code_conn,
+                    ns,
+                    "cloud_llm",
+                    "execute_hybrid_recall",
+                    &[],
+                    4,
+                    Some(Instant::now() + Duration::from_millis(8)),
+                )
+                .expect("check warmed state");
+            assert!(!timed_out);
+            if complete {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "background warmup did not reach symbol_df_ready == true within 10s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // First call after warmup must miss QueryLruCache (proving the cold partial-DF call did
+        // not poison QueryLruCache), hit PathStatsLruCache in O(1), and now populate QueryLruCache.
+        let warm_first = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            Some(&code_conn),
+            Some(Duration::from_millis(40)),
+            &rcu,
+            &det,
+            None,
+            &cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("first warm recall");
+        assert!(
+            !warm_first.cache_hit,
+            "partial-DF cold recall must not have poisoned QueryLruCache"
+        );
+        assert!(!warm_first.code_db_timed_out);
+        assert!(
+            warm_first
+                .code_symbols
+                .iter()
+                .any(|s| s.display_name == "execute_hybrid_recall")
+        );
+
+        // Subsequent call must now hit QueryLruCache cleanly.
+        let warm_second = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+            &cortex_pool,
+            Some(&code_pool),
+            Some(&code_conn),
+            Some(Duration::from_millis(40)),
+            &rcu,
+            &det,
+            None,
+            &cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::BoostOnly,
+        )
+        .expect("second warm recall");
+        assert!(
+            warm_second.cache_hit,
+            "complete-stats recall must populate QueryLruCache"
+        );
+        assert!(!warm_second.code_db_timed_out);
+
+        drop(code_conn);
+        drop(code_pool);
+        std::fs::remove_dir_all(&dir).expect("clean temp dir removal");
     }
 }

@@ -685,6 +685,7 @@ fn upgrade_and_service_cli_enforce_subagent_quarantine_and_tty_gates() {
     assert!(plist.contains("<string>--socket</string>"));
     assert!(plist.contains("<string>/Users/dev/.cortex/run/daemon.sock</string>"));
     assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
+    assert!(plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
     assert!(plist.contains("<key>Umask</key>\n    <integer>63</integer>"));
     assert!(
         !plist.contains("<key>Sockets</key>"),

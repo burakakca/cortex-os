@@ -155,6 +155,18 @@ struct HookRecallOutcome {
     xml: Option<String>,
     outcome_kind: &'static str,
     allow_step_commit: bool,
+    code_db_timed_out: bool,
+}
+
+impl HookRecallOutcome {
+    const fn new(xml: Option<String>, outcome_kind: &'static str, allow_step_commit: bool) -> Self {
+        Self {
+            xml,
+            outcome_kind,
+            allow_step_commit,
+            code_db_timed_out: false,
+        }
+    }
 }
 
 fn fetch_hook_recall_classified(
@@ -167,11 +179,7 @@ fn fetch_hook_recall_classified(
 ) -> HookRecallOutcome {
     let query = query.trim();
     if query.is_empty() {
-        return HookRecallOutcome {
-            xml: None,
-            outcome_kind: "ood_abstained",
-            allow_step_commit: true,
-        };
+        return HookRecallOutcome::new(None, "ood_abstained", true);
     }
 
     // `H7`: Enforce `egress_mode = "strictly_local"` cleanly across all 6 harnesses.
@@ -192,21 +200,21 @@ fn fetch_hook_recall_classified(
         }
         Ok(None) => false,
         Err(tamper_msg) => {
-            return HookRecallOutcome {
-                xml: Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
+            return HookRecallOutcome::new(
+                Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
                     &tamper_msg,
                 )),
-                outcome_kind: "policy_tamper",
-                allow_step_commit: true,
-            };
+                "policy_tamper",
+                true,
+            );
         }
     };
     if locked_strictly_local && !local_endpoint_verified {
-        return HookRecallOutcome {
-            xml: Some(build_strictly_local_suppressed_notice_xml()),
-            outcome_kind: "strictly_local_suppressed",
-            allow_step_commit: true,
-        };
+        return HookRecallOutcome::new(
+            Some(build_strictly_local_suppressed_notice_xml()),
+            "strictly_local_suppressed",
+            true,
+        );
     }
 
     let socket_path = socket_override.unwrap_or_else(resolve_default_socket_path);
@@ -217,18 +225,10 @@ fn fetch_hook_recall_classified(
             session_id.as_deref(),
             compaction_epoch.as_deref(),
         );
-        return HookRecallOutcome {
-            xml,
-            outcome_kind,
-            allow_step_commit: true,
-        };
+        return HookRecallOutcome::new(xml, outcome_kind, true);
     }
     let Ok(rt) = build_current_thread_tokio_runtime() else {
-        return HookRecallOutcome {
-            xml: None,
-            outcome_kind: "ipc_error_or_timeout",
-            allow_step_commit: false,
-        };
+        return HookRecallOutcome::new(None, "ipc_error_or_timeout", false);
     };
     let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
     let requested_egress = if local_endpoint_verified
@@ -248,11 +248,7 @@ fn fetch_hook_recall_classified(
             session_id.as_deref(),
             compaction_epoch.as_deref(),
         );
-        return HookRecallOutcome {
-            xml,
-            outcome_kind: "ipc_error_or_timeout",
-            allow_step_commit: true,
-        };
+        return HookRecallOutcome::new(xml, "ipc_error_or_timeout", true);
     }
     let (rpc_timeout_ms, outer_timeout_ms) = pre_invocation_timeouts_ms(cfg!(debug_assertions));
     let opts = ClientConnectOptions {
@@ -292,21 +288,25 @@ fn fetch_hook_recall_classified(
         Ok(Ok(Ok(out))) => {
             reset_timeout_circuit_breaker(effective_ws, session_id.as_deref(), query);
             let dedup_saved = out.dedup_suppressed_tokens;
+            let code_db_timed_out = out.code_db_timed_out;
             match extract_non_empty_recall_xml(out) {
                 Some(xml) => HookRecallOutcome {
                     xml: Some(xml),
                     outcome_kind: "emitted",
                     allow_step_commit: true,
+                    code_db_timed_out,
                 },
                 None if dedup_saved > 0 => HookRecallOutcome {
                     xml: None,
                     outcome_kind: "dedup_suppressed",
                     allow_step_commit: true,
+                    code_db_timed_out,
                 },
                 None => HookRecallOutcome {
                     xml: None,
                     outcome_kind: "ood_abstained",
                     allow_step_commit: true,
+                    code_db_timed_out,
                 },
             }
         }
@@ -317,28 +317,24 @@ fn fetch_hook_recall_classified(
                 session_id.as_deref(),
                 compaction_epoch.as_deref(),
             );
-            HookRecallOutcome {
-                xml,
-                outcome_kind,
-                allow_step_commit: true,
-            }
+            HookRecallOutcome::new(xml, outcome_kind, true)
         }
         Ok(Err(HookConnectError::AuthOrProtocol(ref err))) => {
             let msg = err.to_string();
             if msg.contains("POLICY_EGRESS_DENIED") {
-                HookRecallOutcome {
-                    xml: Some(build_strictly_local_suppressed_notice_xml()),
-                    outcome_kind: "strictly_local_suppressed",
-                    allow_step_commit: true,
-                }
+                HookRecallOutcome::new(
+                    Some(build_strictly_local_suppressed_notice_xml()),
+                    "strictly_local_suppressed",
+                    true,
+                )
             } else if msg.contains("POLICY_TAMPER_DETECTED") {
-                HookRecallOutcome {
-                    xml: Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
+                HookRecallOutcome::new(
+                    Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
                         &msg,
                     )),
-                    outcome_kind: "policy_tamper",
-                    allow_step_commit: true,
-                }
+                    "policy_tamper",
+                    true,
+                )
             } else if let Some(code) = extract_anchored_hello_mismatch_code(&msg) {
                 let first_notice_for_session = should_emit_mismatch_notice_once_for_workspace(
                     effective_ws,
@@ -368,17 +364,9 @@ fn fetch_hook_recall_classified(
                 // Keep `outcome_kind = "ipc_error_or_timeout"` so telemetry still alerts on stale
                 // daemon mismatches, while setting `allow_step_commit = true` so subsequent steps
                 // of the same turn skip cleanly instead of looping on deterministic mismatches.
-                HookRecallOutcome {
-                    xml,
-                    outcome_kind: "ipc_error_or_timeout",
-                    allow_step_commit: true,
-                }
+                HookRecallOutcome::new(xml, "ipc_error_or_timeout", true)
             } else {
-                HookRecallOutcome {
-                    xml: None,
-                    outcome_kind: "ipc_error_or_timeout",
-                    allow_step_commit: false,
-                }
+                HookRecallOutcome::new(None, "ipc_error_or_timeout", false)
             }
         }
         Ok(Ok(Err(_))) | Err(_) => {
@@ -389,17 +377,9 @@ fn fetch_hook_recall_classified(
                     session_id.as_deref(),
                     compaction_epoch.as_deref(),
                 );
-                return HookRecallOutcome {
-                    xml,
-                    outcome_kind: "ipc_error_or_timeout",
-                    allow_step_commit: true,
-                };
+                return HookRecallOutcome::new(xml, "ipc_error_or_timeout", true);
             }
-            HookRecallOutcome {
-                xml: None,
-                outcome_kind: "ipc_error_or_timeout",
-                allow_step_commit: false,
-            }
+            HookRecallOutcome::new(None, "ipc_error_or_timeout", false)
         }
     }
 }
@@ -553,12 +533,12 @@ pub(super) fn run_pre_invocation_flow(
     let payload = read_stdin_json_value();
     let compaction_epoch = extract_hook_compaction_epoch(&payload);
     let mut fastpath_skipped = false;
-    let (xml_opt, outcome_kind) = if short_circuit_continuation
+    let (xml_opt, outcome_kind, code_db_timed_out) = if short_circuit_continuation
         && compaction_epoch.is_none()
         && is_continuation_active(&payload)
     {
         fastpath_skipped = true;
-        (None, "fastpath_skipped")
+        (None, "fastpath_skipped", false)
     } else if let Some(ws) = resolve_ws(&payload) {
         let session_id = extract_hook_session_id(&payload);
         let verified_sid = extract_verified_hook_session_id(&payload);
@@ -590,9 +570,9 @@ pub(super) fn run_pre_invocation_flow(
         };
         if skip_unchanged_step {
             fastpath_skipped = true;
-            (None, "fastpath_skipped")
+            (None, "fastpath_skipped", false)
         } else {
-            // Capture stop baseline only on non-fast-path turns so unchanged steps stay ~0.3ms (`DF-Q8a`).
+            // Capture stop baseline only on non-fast-path turns so unchanged steps stay ~0.3ms.
             let home_opt = resolve_home_dir_opt();
             crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
                 &ws,
@@ -624,17 +604,22 @@ pub(super) fn run_pre_invocation_flow(
                     &active_paths,
                 );
             }
-            (recall_out.xml, recall_out.outcome_kind)
+            (
+                recall_out.xml,
+                recall_out.outcome_kind,
+                recall_out.code_db_timed_out,
+            )
         }
     } else {
-        (None, "ood_abstained")
+        (None, "ood_abstained", false)
     };
-    crate::quality_metrics::record_pre_invocation_metric(
+    crate::quality_metrics::record_pre_invocation_metric_with_code_db_timeout(
         harness,
         started.elapsed().as_secs_f64() * 1000.0,
         fastpath_skipped,
         outcome_kind,
         xml_opt.as_deref(),
+        code_db_timed_out,
     );
     println!("{}", format_out(xml_opt.as_deref()));
     ExitCode::from(EXIT_OK)
@@ -669,6 +654,7 @@ mod tests {
             dedup_suppressed_tokens: 0,
             total_latency_us: 50,
             code_db_latency_us: 0,
+            code_db_timed_out: false,
         };
         assert!(extract_non_empty_recall_xml(with_grant).is_some());
 
@@ -684,6 +670,7 @@ mod tests {
             dedup_suppressed_tokens: 0,
             total_latency_us: 50,
             code_db_latency_us: 0,
+            code_db_timed_out: false,
         };
         assert!(extract_non_empty_recall_xml(empty).is_none());
     }

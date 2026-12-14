@@ -295,8 +295,114 @@ pub(super) fn extract_atomic_identifier_segments(
 
 /// Extract deduplicated `>= 3`-char atomic identifier tokens from a SCIP `display_name` for
 /// workspace symbol-token DF estimation (stripping any derived `[Type]` impl prefix first).
+#[cfg(test)]
 pub(crate) fn extract_display_name_tokens_for_df(display_name: &str) -> Vec<String> {
     extract_atomic_identifier_segments(display_name, 3)
+}
+
+/// Stream lowercase `>= 3`-char atomic identifier tokens from `display_name` into `f` using
+/// caller-owned scratch buffers to avoid per-row heap allocations on ASCII identifiers while
+/// preserving exact `str::to_lowercase()` SpecialCasing semantics for non-ASCII segments.
+///
+/// Emitted tokens may repeat within a single `display_name`; callers interning tokens should
+/// deduplicate per symbol row.
+pub(crate) fn for_each_display_name_token_for_df<F>(
+    display_name: &str,
+    chars_buf: &mut Vec<(usize, char)>,
+    lower_buf: &mut String,
+    mut f: F,
+) where
+    F: FnMut(&str),
+{
+    const MIN_CHARS: usize = 3;
+    let stripped = strip_impl_type_prefix(display_name);
+    for raw_seg in stripped.split(|ch: char| !ch.is_alphanumeric()) {
+        if raw_seg.is_ascii() {
+            let bytes = raw_seg.as_bytes();
+            if bytes.len() < MIN_CHARS {
+                continue;
+            }
+            let mut has_lower = false;
+            let mut has_upper = false;
+            for &b in bytes {
+                if b.is_ascii_lowercase() {
+                    has_lower = true;
+                } else if b.is_ascii_uppercase() {
+                    has_upper = true;
+                }
+            }
+            if !has_upper {
+                f(raw_seg);
+                continue;
+            }
+            if has_lower {
+                let mut start = 0usize;
+                for idx in 1..bytes.len() {
+                    let prev = bytes[idx - 1];
+                    let cur = bytes[idx];
+                    let next_lower = bytes.get(idx + 1).is_some_and(u8::is_ascii_lowercase);
+                    let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+                        || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_lower)
+                        || (prev.is_ascii_digit() != cur.is_ascii_digit());
+                    if boundary {
+                        if idx - start >= MIN_CHARS {
+                            lower_buf.clear();
+                            lower_buf.push_str(&raw_seg[start..idx]);
+                            lower_buf.make_ascii_lowercase();
+                            f(lower_buf.as_str());
+                        }
+                        start = idx;
+                    }
+                }
+                if bytes.len() - start >= MIN_CHARS {
+                    lower_buf.clear();
+                    lower_buf.push_str(&raw_seg[start..]);
+                    lower_buf.make_ascii_lowercase();
+                    f(lower_buf.as_str());
+                }
+            } else {
+                lower_buf.clear();
+                lower_buf.push_str(raw_seg);
+                lower_buf.make_ascii_lowercase();
+                f(lower_buf.as_str());
+            }
+            continue;
+        }
+
+        chars_buf.clear();
+        chars_buf.extend(raw_seg.char_indices());
+        if chars_buf.len() < MIN_CHARS {
+            continue;
+        }
+        let has_lower = chars_buf.iter().any(|(_, ch)| ch.is_lowercase());
+        let has_upper = chars_buf.iter().any(|(_, ch)| ch.is_uppercase());
+        let mut emit_unicode = |sub: &str| {
+            let lower_val = sub.to_lowercase();
+            if lower_val.chars().count() >= MIN_CHARS {
+                f(lower_val.as_str());
+            }
+        };
+        if has_lower && has_upper {
+            let mut start = 0usize;
+            for idx in 1..chars_buf.len() {
+                let prev = chars_buf[idx - 1].1;
+                let cur = chars_buf[idx].1;
+                let next_lower = chars_buf
+                    .get(idx + 1)
+                    .is_some_and(|(_, ch)| ch.is_lowercase());
+                let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                    || (prev.is_uppercase() && cur.is_uppercase() && next_lower)
+                    || (prev.is_ascii_digit() != cur.is_ascii_digit());
+                if boundary {
+                    emit_unicode(&raw_seg[chars_buf[start].0..chars_buf[idx].0]);
+                    start = idx;
+                }
+            }
+            emit_unicode(&raw_seg[chars_buf[start].0..]);
+        } else {
+            emit_unicode(raw_seg);
+        }
+    }
 }
 
 /// Extract normalized lowercase alphanumeric/CamelCase segments from a file path for workspace-wide

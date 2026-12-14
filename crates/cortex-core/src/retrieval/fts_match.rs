@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::fts_tokens::{extract_compound_snake_subtokens, for_each_fts_token};
+use super::fts_tokens::{
+    extract_compound_snake_subtokens, for_each_fts_token_cased, lower_token_into,
+};
 use crate::util::fold_diacritics_for_fts_into;
 use std::collections::HashMap;
 
@@ -69,6 +71,14 @@ pub(crate) struct QueryTokenEntry {
     /// compound identifiers so sub-tokens are suppressed whenever every originating identifier
     /// already exists in the workspace corpus (`df[parent] > 0`).
     parent_indices: Vec<usize>,
+    /// All canonical compound `snake_case` parent entry indices from which this token was
+    /// extracted, retained even when the segment was also typed standalone so sibling dominance
+    /// checks stay monotonic across queries like `"process_stripe_refund refund"`.
+    compound_origins: Vec<usize>,
+    /// Folded `>= 3`-char word segments extracted from `CamelCase` / acronym-`CamelCase` query
+    /// identifiers (e.g., `StripeWebhook` -> `["stripe", "webhook"]`, `GrpcServer` -> `["grpc",
+    /// "server"]`) so `is_same_concept` treats `CamelCase` and `snake_case` symmetrically.
+    camel_segments: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,42 +88,103 @@ pub(crate) struct RawQueryToken {
     pub(crate) is_acronym: bool,
     pub(crate) is_pure_num: bool,
     pub(crate) compound_parent_folded: Option<String>,
+    pub(crate) camel_segments: Vec<String>,
+}
+
+/// Extract folded `>= 3`-char segments from a cased `CamelCase` / acronym-`CamelCase` token
+/// (`StripeWebhook` -> `["stripe", "webhook"]`, `HTTPServer` -> `["http", "server"]`). Returns
+/// empty for non-CamelCase or underscore-joined tokens.
+fn extract_camel_segments(raw_cased: &str) -> Vec<String> {
+    if raw_cased.contains('_') {
+        return Vec::new();
+    }
+    let chars: Vec<char> = raw_cased.chars().collect();
+    if chars.len() < 4 {
+        return Vec::new();
+    }
+    let mut segs: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut low_buf = String::with_capacity(32);
+    let mut fold_buf = String::with_capacity(32);
+    let mut push_seg = |slice: &[char]| {
+        if slice.len() >= 3 {
+            let s: String = slice.iter().collect();
+            lower_token_into(&s, &mut low_buf);
+            fold_diacritics_for_fts_into(&low_buf, &mut fold_buf);
+            if fold_buf.chars().count() >= 3 && !segs.iter().any(|x| x == &fold_buf) {
+                segs.push(fold_buf.clone());
+            }
+        }
+    };
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let cur = chars[i];
+        let next = chars.get(i + 1).copied();
+        let lower_to_upper = prev.is_lowercase() && cur.is_uppercase();
+        let digit_to_upper = prev.is_numeric() && cur.is_uppercase();
+        let acronym_end =
+            prev.is_uppercase() && cur.is_uppercase() && next.is_some_and(char::is_lowercase);
+        if lower_to_upper || digit_to_upper || acronym_end {
+            push_seg(&chars[start..i]);
+            start = i;
+        }
+    }
+    if start == 0 {
+        return Vec::new();
+    }
+    push_seg(&chars[start..]);
+    segs
 }
 
 /// Extract bounded direct query tokens plus bounded `>= 4`-char alphabetic sub-tokens from
 /// `>= 3`-segment compound `snake_case` identifiers, tagging each synthetic sub-token with its
 /// parent identifier.
-pub(crate) fn collect_query_raw_tokens(raw_query: &str, skip_short_pure_num: bool) -> Vec<RawQueryToken> {
+pub(crate) fn collect_query_raw_tokens(
+    raw_query: &str,
+    skip_short_pure_num: bool,
+) -> Vec<RawQueryToken> {
     let mut raw_tokens: Vec<RawQueryToken> = Vec::new();
     let mut direct_count = 0usize;
     let mut q_buf = String::with_capacity(64);
     let mut parent_fold = String::with_capacity(64);
-    for_each_fts_token(raw_query, true, &mut q_buf, |low, is_code, is_acronym, is_pure_num| {
-        if skip_short_pure_num && is_pure_num && low.chars().count() < 3 {
-            return true;
-        }
-        direct_count += 1;
-        raw_tokens.push(RawQueryToken {
-            raw_lower: low.to_string(),
-            is_code,
-            is_acronym,
-            is_pure_num,
-            compound_parent_folded: None,
-        });
-        if low.contains('_') {
-            fold_diacritics_for_fts_into(low, &mut parent_fold);
-            for sub in extract_compound_snake_subtokens(low) {
-                raw_tokens.push(RawQueryToken {
-                    raw_lower: sub,
-                    is_code: false,
-                    is_acronym: false,
-                    is_pure_num: false,
-                    compound_parent_folded: Some(parent_fold.clone()),
-                });
+    for_each_fts_token_cased(
+        raw_query,
+        true,
+        &mut q_buf,
+        |low, raw_cased, is_code, is_acronym, is_pure_num| {
+            if skip_short_pure_num && is_pure_num && low.chars().count() < 3 {
+                return true;
             }
-        }
-        direct_count < MAX_DIRECT_QUERY_TOKENS
-    });
+            direct_count += 1;
+            let camel_segments = if is_code {
+                extract_camel_segments(raw_cased)
+            } else {
+                Vec::new()
+            };
+            raw_tokens.push(RawQueryToken {
+                raw_lower: low.to_string(),
+                is_code,
+                is_acronym,
+                is_pure_num,
+                compound_parent_folded: None,
+                camel_segments,
+            });
+            if low.contains('_') {
+                fold_diacritics_for_fts_into(low, &mut parent_fold);
+                for sub in extract_compound_snake_subtokens(low) {
+                    raw_tokens.push(RawQueryToken {
+                        raw_lower: sub,
+                        is_code: false,
+                        is_acronym: false,
+                        is_pure_num: false,
+                        compound_parent_folded: Some(parent_fold.clone()),
+                        camel_segments: Vec::new(),
+                    });
+                }
+            }
+            direct_count < MAX_DIRECT_QUERY_TOKENS
+        },
+    );
     raw_tokens
 }
 
@@ -132,10 +203,33 @@ pub(crate) struct FtsQueryMatcher {
     morph_buckets: HashMap<String, Vec<usize>>,
 }
 
+/// Return `true` when `entry` has an informative (non-ubiquitous, corpus-present) document
+/// frequency for compound `snake_case` sibling dominance on a workspace of `total_docs` active
+/// documents: code identifiers up to `<= 85%` DF, `>= 5`-char terms up to `<= 50%` DF, and
+/// `<= 4`-char terms up to `<= 30%` DF.
+#[inline]
+pub(crate) fn is_informative_sibling_df(
+    entry: &QueryTokenEntry,
+    doc_freq: usize,
+    total_docs: usize,
+) -> bool {
+    if doc_freq == 0 || doc_freq >= total_docs {
+        return false;
+    }
+    if entry.is_code {
+        doc_freq * 20 <= total_docs * 17
+    } else if entry.char_len >= 5 {
+        doc_freq * 2 <= total_docs
+    } else {
+        doc_freq * 10 <= total_docs * 3
+    }
+}
+
 impl FtsQueryMatcher {
     pub(crate) fn from_raw_tokens(raw_tokens: Vec<RawQueryToken>) -> Self {
         let mut entries: Vec<QueryTokenEntry> = Vec::with_capacity(raw_tokens.len());
         let mut raw_parents: Vec<Option<Vec<String>>> = Vec::with_capacity(raw_tokens.len());
+        let mut raw_origins: Vec<Vec<String>> = Vec::with_capacity(raw_tokens.len());
         let mut exact_map: HashMap<String, usize> = HashMap::with_capacity(raw_tokens.len());
         let mut fold_buf = String::with_capacity(64);
 
@@ -157,6 +251,16 @@ impl FtsQueryMatcher {
                     && !entry.is_pure_num
                     && entry.char_len >= 5
                     && entry.folded.chars().all(char::is_alphabetic);
+                for seg in rt.camel_segments {
+                    if !entry.camel_segments.contains(&seg) {
+                        entry.camel_segments.push(seg);
+                    }
+                }
+                if let Some(ref p) = rt.compound_parent_folded
+                    && !raw_origins[idx].contains(p)
+                {
+                    raw_origins[idx].push(p.clone());
+                }
                 match (&mut raw_parents[idx], rt.compound_parent_folded) {
                     (Some(_), None) => raw_parents[idx] = None, // standalone overrides synthetic
                     (Some(ps), Some(p)) => {
@@ -175,6 +279,12 @@ impl FtsQueryMatcher {
                 && fold_buf.chars().all(char::is_alphabetic);
             let idx = entries.len();
             exact_map.insert(fold_buf.clone(), idx);
+            raw_origins.push(
+                rt.compound_parent_folded
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
             raw_parents.push(rt.compound_parent_folded.map(|p| vec![p]));
             entries.push(QueryTokenEntry {
                 folded: fold_buf.clone(),
@@ -186,6 +296,8 @@ impl FtsQueryMatcher {
                 morph_eligible,
                 morph_forms: vec![fold_buf.clone()],
                 parent_indices: Vec::new(),
+                compound_origins: Vec::new(),
+                camel_segments: rt.camel_segments,
             });
         }
 
@@ -236,6 +348,12 @@ impl FtsQueryMatcher {
                 {
                     absorbed_forms[root_idx].push(folded.to_string());
                 }
+                let other_origins = raw_origins[idx].clone();
+                for p in other_origins {
+                    if !raw_origins[root_idx].contains(&p) {
+                        raw_origins[root_idx].push(p);
+                    }
+                }
                 let other_parents = raw_parents[idx].clone();
                 match (&mut raw_parents[root_idx], other_parents) {
                     (Some(_), None) => raw_parents[root_idx] = None,
@@ -253,6 +371,7 @@ impl FtsQueryMatcher {
 
         let mut kept_entries: Vec<QueryTokenEntry> = Vec::with_capacity(entries.len());
         let mut kept_raw_parents: Vec<Option<Vec<String>>> = Vec::with_capacity(entries.len());
+        let mut kept_raw_origins: Vec<Vec<String>> = Vec::with_capacity(entries.len());
         let mut old_to_new: Vec<usize> = vec![usize::MAX; entries.len()];
         for (old_idx, entry) in entries.iter().enumerate() {
             if canonical_of[old_idx] == old_idx {
@@ -262,6 +381,7 @@ impl FtsQueryMatcher {
                 cloned.morph_forms.extend(absorbed_forms[old_idx].iter().cloned());
                 kept_entries.push(cloned);
                 kept_raw_parents.push(raw_parents[old_idx].clone());
+                kept_raw_origins.push(raw_origins[old_idx].clone());
             }
         }
         let mut final_exact: HashMap<String, usize> = HashMap::with_capacity(entries.len());
@@ -279,6 +399,16 @@ impl FtsQueryMatcher {
                     {
                         kept_entries[new_idx].parent_indices.push(p_idx);
                     }
+                }
+            }
+        }
+        for (new_idx, origin_keys) in kept_raw_origins.into_iter().enumerate() {
+            for pk in origin_keys {
+                if let Some(&p_idx) = final_exact.get(&pk)
+                    && p_idx != new_idx
+                    && !kept_entries[new_idx].compound_origins.contains(&p_idx)
+                {
+                    kept_entries[new_idx].compound_origins.push(p_idx);
                 }
             }
         }
@@ -312,6 +442,105 @@ impl FtsQueryMatcher {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Return `true` when `idx` is a synthetic `snake_case` sub-token (never typed standalone).
+    #[inline]
+    pub(crate) fn is_synthetic_subtoken(&self, idx: usize) -> bool {
+        !self.entries[idx].parent_indices.is_empty()
+    }
+
+    /// Return `true` when `parent_idx` is an unseen compound `snake_case` identifier that has at
+    /// least one corpus-present (`df > 0`) extracted sub-token.
+    pub(crate) fn is_decomposed_compound_with_seen_sub(&self, parent_idx: usize, df: &[usize]) -> bool {
+        self.entries[parent_idx].folded.contains('_')
+            && self
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(idx, e)| e.compound_origins.contains(&parent_idx) && df.get(idx).copied().unwrap_or(0) > 0)
+    }
+
+    /// Return `true` when `idx` originated from at least one unseen (`df == 0`) compound
+    /// `snake_case` query token (including segments also typed standalone).
+    #[inline]
+    pub(crate) fn has_unseen_compound_origin(&self, idx: usize, df: &[usize]) -> bool {
+        self.entries[idx]
+            .compound_origins
+            .iter()
+            .any(|&p| df.get(p).copied().unwrap_or(0) == 0)
+    }
+
+    /// Return `true` when `idx` originated from compound `snake_case` parent `parent_idx`.
+    #[inline]
+    pub(crate) fn has_compound_origin(&self, idx: usize, parent_idx: usize) -> bool {
+        self.entries[idx].compound_origins.contains(&parent_idx)
+    }
+
+    /// Return `true` when any compound `snake_case` parent in this query is unseen (`df == 0`).
+    pub(crate) fn has_unseen_compound_parent(&self, df: &[usize]) -> bool {
+        self.entries.iter().any(|e| {
+            e.parent_indices
+                .iter()
+                .any(|&p| df.get(p).copied().unwrap_or(0) == 0)
+        })
+    }
+
+    /// Return unseen (`df == 0`) compound `snake_case` parent indices for synthetic sub-token `idx`.
+    pub(crate) fn unseen_parent_indices(&self, idx: usize, df: &[usize]) -> Vec<usize> {
+        self.entries[idx]
+            .parent_indices
+            .iter()
+            .copied()
+            .filter(|&p| df.get(p).copied().unwrap_or(0) == 0)
+            .collect()
+    }
+
+    /// Return `true` when two canonical query tokens represent the same underlying concept:
+    /// exact match, `snake_case` vs `CamelCase` equivalence (`stripe_webhook` / `StripeWebhook`),
+    /// underscore/dot/hyphen or `CamelCase` word-segment containment (`stripe_webhook` + `webhook`,
+    /// `StripeWebhook` + `webhook`, `GrpcServer` + `gRPC`), or bounded inflection (`WebSocket` +
+    /// `websockets`, avoiding collapsing distinct `CamelCase` compounds such as `HttpClient` vs
+    /// `HttpClientPool`).
+    pub(crate) fn is_same_concept(&self, a_idx: usize, b_idx: usize) -> bool {
+        if a_idx == b_idx {
+            return true;
+        }
+        let ea = &self.entries[a_idx];
+        let eb = &self.entries[b_idx];
+        let a = ea.folded.as_str();
+        let b = eb.folded.as_str();
+        if a == b {
+            return true;
+        }
+        let both_code = ea.is_code && eb.is_code;
+        let strip_under = |s: &str| -> String { s.chars().filter(|&c| c != '_').collect() };
+        let (a_flat, b_flat) = (strip_under(a), strip_under(b));
+        if a_flat == b_flat {
+            return true;
+        }
+        let flat_delta = a_flat.chars().count().abs_diff(b_flat.chars().count());
+        if (!both_code || flat_delta <= 2) && morph_equiv(&a_flat, &b_flat) {
+            return true;
+        }
+        let contains_segment = |entry: &QueryTokenEntry, other: &QueryTokenEntry| {
+            let matches_seg = |seg: &str| {
+                !seg.is_empty()
+                    && other.morph_forms.iter().any(|part| {
+                        seg == part.as_str()
+                            || ((!both_code
+                                || seg.chars().count().abs_diff(part.chars().count()) <= 2)
+                                && morph_equiv(seg, part.as_str()))
+                    })
+            };
+            (entry.folded.contains(['_', '.', '-'])
+                && entry.folded.split(['_', '.', '-']).any(matches_seg))
+                || entry
+                    .camel_segments
+                    .iter()
+                    .any(|seg| matches_seg(seg.as_str()))
+        };
+        contains_segment(ea, eb) || contains_segment(eb, ea)
     }
 
     /// Return `true` when `idx` is a synthetic `snake_case` sub-token whose originating compound
@@ -455,6 +684,7 @@ mod tests {
                 is_acronym: false,
                 is_pure_num: false,
                 compound_parent_folded: None,
+                camel_segments: Vec::new(),
             },
             RawQueryToken {
                 raw_lower: "watermark".to_string(),
@@ -462,6 +692,7 @@ mod tests {
                 is_acronym: false,
                 is_pure_num: false,
                 compound_parent_folded: None,
+                camel_segments: Vec::new(),
             },
             RawQueryToken {
                 raw_lower: "guvensiz".to_string(),
@@ -469,6 +700,7 @@ mod tests {
                 is_acronym: false,
                 is_pure_num: false,
                 compound_parent_folded: None,
+                camel_segments: Vec::new(),
             },
         ]);
         assert_eq!(
@@ -598,5 +830,67 @@ mod tests {
             .join("_");
         assert!(extract_compound_snake_subtokens(&giant_snake).len() <= 12);
         assert!(sanitize_fts5_query(&giant_words).is_some());
+    }
+
+    #[test]
+    fn is_same_concept_and_informative_df_distinguish_camelcase_compounds_and_glue_words() {
+        let m = FtsQueryMatcher::from_raw_tokens(collect_query_raw_tokens(
+            "stripe_webhook StripeWebhook stripe_webhooks webhook stripe gRPC GrpcServer GrpcClient HttpClient HttpClientPool with the refund",
+            false,
+        ));
+        let idx = |s: &str| {
+            m.entries()
+                .iter()
+                .position(|e| e.folded == s)
+                .unwrap_or_else(|| panic!("missing token {s}"))
+        };
+        assert!(m.is_same_concept(idx("stripe_webhook"), idx("stripewebhook")));
+        assert!(m.is_same_concept(idx("stripe_webhook"), idx("stripe_webhooks")));
+        assert!(
+            m.is_same_concept(idx("stripewebhook"), idx("webhook")),
+            "CamelCase identifier must match its own word segment `webhook`"
+        );
+        assert!(
+            m.is_same_concept(idx("stripewebhook"), idx("stripe")),
+            "CamelCase identifier must match its own word segment `stripe`"
+        );
+        assert!(
+            m.is_same_concept(idx("grpc"), idx("grpcserver")),
+            "`gRPC` and `GrpcServer` must be treated as the same concept"
+        );
+        assert!(
+            !m.is_same_concept(idx("grpcserver"), idx("grpcclient")),
+            "`GrpcServer` and `GrpcClient` must stay distinct concepts"
+        );
+        assert!(
+            !m.is_same_concept(idx("httpclient"), idx("httpclientpool")),
+            "distinct CamelCase compounds with delta > 2 must stay distinct concepts"
+        );
+        // Alphanumeric digit-to-upper transitions (`HTTP2Server`, `Base64Encoder`, `S3Bucket`)
+        // and absorbed morphological forms (`StripeFormatters format formatter`).
+        let m2 = FtsQueryMatcher::from_raw_tokens(collect_query_raw_tokens(
+            "HTTP2Server http2 server Base64Encoder encoder S3Bucket bucket StripeFormatters format formatter",
+            false,
+        ));
+        let idx2 = |s: &str| {
+            m2.entries()
+                .iter()
+                .position(|e| e.folded == s)
+                .unwrap_or_else(|| panic!("missing token {s}"))
+        };
+        assert!(m2.is_same_concept(idx2("http2server"), idx2("http2")));
+        assert!(m2.is_same_concept(idx2("http2server"), idx2("server")));
+        assert!(m2.is_same_concept(idx2("base64encoder"), idx2("encoder")));
+        assert!(m2.is_same_concept(idx2("s3bucket"), idx2("bucket")));
+        assert!(
+            m2.is_same_concept(idx2("stripeformatters"), idx2("format")),
+            "absorbed morph form `formatter` must keep `StripeFormatters` same-concept under `format formatter`"
+        );
+        assert!(!is_informative_sibling_df(&m.entries()[idx("the")], 4, 10));
+        assert!(!is_informative_sibling_df(&m.entries()[idx("with")], 5, 10));
+        assert!(is_informative_sibling_df(&m.entries()[idx("with")], 3, 10));
+        assert!(is_informative_sibling_df(&m.entries()[idx("refund")], 5, 10));
+        assert!(!is_informative_sibling_df(&m.entries()[idx("refund")], 6, 10));
+        assert!(!is_informative_sibling_df(&m.entries()[idx("refund")], 10, 10));
     }
 }

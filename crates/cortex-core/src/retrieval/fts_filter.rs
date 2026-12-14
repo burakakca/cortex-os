@@ -4,7 +4,11 @@
 #![forbid(unsafe_code)]
 
 use super::FtsSearchHit;
-use super::fts_match::{FtsQueryMatcher, collect_query_raw_tokens};
+use super::fts_conjunction::{
+    apply_multi_subtoken_competition, build_corpus_conjunction_state,
+    evaluate_selective_code_conjunction, for_each_non_steelman_line,
+};
+use super::fts_match::{FtsQueryMatcher, collect_query_raw_tokens, is_informative_sibling_df};
 use crate::rcu::ActiveSnapshot;
 use crate::rcu::topk::snapshot_cosine_for_uid;
 use std::collections::HashSet;
@@ -126,6 +130,24 @@ pub(super) fn filter_revoked_rows_by_semantics(
         .collect()
 }
 
+pub(super) struct ScoredFtsHit {
+    pub(super) hit: FtsSearchHit,
+    pub(super) explicit_uid: bool,
+    pub(super) homogeneous_majority: bool,
+    pub(super) selective_code_conjunction: bool,
+    pub(super) ultra_rare_same_line_pair: bool,
+    pub(super) sole_synthetic_sub: Option<usize>,
+    pub(super) compound_sibling_matches: Vec<usize>,
+    pub(super) dominated_single_sub: bool,
+    pub(super) rare_code_matches: usize,
+    pub(super) disc_title_matches: usize,
+    pub(super) dominant_heading_disc_matches: usize,
+    pub(super) disc_matches: usize,
+    pub(super) has_ultra_rare_disc_match: bool,
+    pub(super) disc_idf_score: f64,
+    pub(super) weighted_idf_score: f64,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     snap: &ActiveSnapshot,
@@ -158,39 +180,10 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         return fts_hits;
     }
 
-    let mut df: Vec<usize> = vec![0; num_tokens];
-    let mut lower_buf = String::with_capacity(64);
-    let mut fold_buf = String::with_capacity(64);
-    let mut seen_gen: Vec<u32> = vec![0; num_tokens];
-    let mut cur_gen = 0u32;
-    for node in &live_nodes {
-        cur_gen = cur_gen.wrapping_add(1);
-        if cur_gen == 0 {
-            seen_gen.fill(0);
-            cur_gen = 1;
-        }
-        let mut matched_count = 0usize;
-        for text in [node.title.as_str(), node.body.as_str()] {
-            for_each_fts_token(text, false, &mut lower_buf, |tok, _, _, _| {
-                matcher.for_each_match(tok, &mut fold_buf, |idx, _| {
-                    if seen_gen[idx] != cur_gen {
-                        seen_gen[idx] = cur_gen;
-                        df[idx] += 1;
-                        matched_count += 1;
-                        if matched_count == num_tokens {
-                            return false;
-                        }
-                    }
-                    true
-                })
-            });
-            if matched_count == num_tokens {
-                break;
-            }
-        }
-    }
+    let conj_state = build_corpus_conjunction_state(&live_nodes, &matcher);
+    let df = &conj_state.df;
 
-    let active_num_tokens = matcher.active_len(&df);
+    let active_num_tokens = matcher.active_len(df);
     if active_num_tokens < 2 {
         return fts_hits;
     }
@@ -202,13 +195,18 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     let mut ultra_rare_long: Vec<bool> = vec![false; num_tokens];
     let mut ultra_rare_long_count = 0usize;
     for (idx, entry) in entries.iter().enumerate() {
-        if matcher.is_suppressed_by_seen_parent(idx, &df) {
+        if matcher.is_suppressed_by_seen_parent(idx, df) {
             continue;
         }
         let doc_freq = df[idx];
         let char_len = entry.char_len;
         if char_len >= 4 {
             len4_indices.push(idx);
+        }
+        // Unseen query tokens (`df == 0`) cannot match any active document and must never mark
+        // `has_any_disc` or inflate `ultra_rare_long_count`.
+        if doc_freq == 0 {
+            continue;
         }
         let rare_enough = if total_docs >= 6 {
             if entry.is_code || char_len >= 6 {
@@ -236,29 +234,25 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     }
     let total_len4_query = len4_indices.len();
 
-    if !has_any_disc && total_len4_query < 2 {
+    if !has_any_disc
+        && total_len4_query < 2
+        && !conj_state.can_form_conjunction
+        && !fts_hits
+            .iter()
+            .any(|h| query_explicitly_mentions_uid(raw_query, &h.node.uid))
+    {
         return Vec::new();
     }
 
     let long_prose_query = active_num_tokens >= 6;
+    let track_compound_dominance = total_docs >= 6 && matcher.has_unseen_compound_parent(df);
     let mut title_matched: Vec<bool> = vec![false; num_tokens];
     let mut h3_matched: Vec<bool> = vec![false; num_tokens];
     let mut body_matched: Vec<usize> = vec![0; num_tokens];
     let mut exact_matched: Vec<bool> = vec![false; num_tokens];
     let mut line_ultra_rare: HashSet<usize> = HashSet::with_capacity(ultra_rare_long_count);
     let mut tok_buf = String::with_capacity(64);
-    struct ScoredFtsHit {
-        hit: FtsSearchHit,
-        explicit_uid: bool,
-        homogeneous_majority: bool,
-        ultra_rare_same_line_pair: bool,
-        rare_code_matches: usize,
-        disc_title_matches: usize,
-        dominant_heading_disc_matches: usize,
-        disc_matches: usize,
-        has_ultra_rare_disc_match: bool,
-        weighted_idf_score: f64,
-    }
+    let mut fold_buf = String::with_capacity(64);
 
     let mut scored: Vec<ScoredFtsHit> = Vec::with_capacity(fts_hits.len());
     for hit in fts_hits {
@@ -278,38 +272,9 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             })
         });
 
-        let mut in_decision = false;
-        let mut in_steelman = false;
-        let mut fence_state: Option<(u8, usize)> = None;
         let mut ultra_rare_same_line_pair = false;
-        for line in hit.node.body.lines() {
+        for_each_non_steelman_line(&hit.node.body, |line, in_fence, is_decision_h3| {
             let trimmed = line.trim();
-            let first_b = trimmed.as_bytes().first().copied();
-            if let Some((f_char, f_len)) = fence_state {
-                if first_b == Some(f_char) {
-                    let run = trimmed.bytes().take_while(|&b| b == f_char).count();
-                    if run >= f_len && trimmed[run..].trim().is_empty() {
-                        fence_state = None;
-                    }
-                }
-            } else if matches!(first_b, Some(b'`') | Some(b'~')) {
-                let f_char = first_b.unwrap();
-                let run = trimmed.bytes().take_while(|&b| b == f_char).count();
-                if run >= 3 && (f_char == b'~' || !trimmed[run..].contains('`')) {
-                    fence_state = Some((f_char, run));
-                }
-            }
-
-            let in_fence = fence_state.is_some();
-            if !in_fence && let Some(h2) = trimmed.strip_prefix("## ") {
-                let h2_t = h2.trim();
-                in_decision = h2_t.eq_ignore_ascii_case("decision");
-                in_steelman = h2_t.eq_ignore_ascii_case("steelman coverage");
-            }
-            if in_steelman {
-                continue;
-            }
-            let is_decision_h3 = !in_fence && in_decision && trimmed.starts_with("### ");
             let check_same_line_ultra_rare = !ultra_rare_same_line_pair
                 && ultra_rare_long_count >= 2
                 && !in_fence
@@ -343,7 +308,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 }
                 true
             });
-        }
+        });
 
         let mut disc_matches = 0usize;
         let mut disc_title_matches = 0usize;
@@ -356,13 +321,32 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         let mut has_rare_disc_match = false;
         let mut has_ultra_rare_disc_match = false;
         let mut weighted_idf_score = 0.0f64;
+        let mut matched_direct_strong = false;
+        let mut compound_sibling_matches: Vec<usize> = Vec::new();
         for (idx, entry) in entries.iter().enumerate() {
-            if !discriminative[idx] {
-                continue;
-            }
             let in_primary_title = title_matched[idx];
             let in_any_heading = in_primary_title || h3_matched[idx];
             let body_tf = body_matched[idx];
+            if track_compound_dominance
+                && (in_any_heading || body_tf > 0)
+                && !matcher.is_suppressed_by_seen_parent(idx, df)
+                && (exact_matched[idx] || is_rare_df(df[idx], total_docs))
+            {
+                let has_unseen_origin = matcher.has_unseen_compound_origin(idx, df);
+                if !matcher.is_synthetic_subtoken(idx)
+                    && !has_unseen_origin
+                    && (discriminative[idx]
+                        || (entry.is_code && is_informative_sibling_df(entry, df[idx], total_docs)))
+                {
+                    matched_direct_strong = true;
+                }
+                if has_unseen_origin && is_informative_sibling_df(entry, df[idx], total_docs) {
+                    compound_sibling_matches.push(idx);
+                }
+            }
+            if !discriminative[idx] {
+                continue;
+            }
             if in_any_heading || body_tf > 0 {
                 let tok_df = df[idx];
                 // Restrict purely morphological (non-exact) matches to genuinely rare workspace
@@ -435,57 +419,95 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             }
         }
 
+        let sim_opt = if is_neural_e5 {
+            snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.node.uid)
+        } else {
+            None
+        };
+        let (selective_code_conjunction, conj_bonus_idf) = evaluate_selective_code_conjunction(
+            &conj_state,
+            &matcher,
+            &discriminative,
+            &title_matched,
+            &h3_matched,
+            &body_matched,
+            &exact_matched,
+            total_docs,
+            is_neural_e5,
+            explicit_uid,
+            rare_code_matches,
+            sim_opt,
+            vec_bg_median,
+        );
+        let sole_synthetic_sub = if track_compound_dominance
+            && !explicit_uid
+            && !matched_direct_strong
+            && compound_sibling_matches.len() == 1
+            && matcher.is_synthetic_subtoken(compound_sibling_matches[0])
+        {
+            Some(compound_sibling_matches[0])
+        } else {
+            None
+        };
+        let disc_idf_score = weighted_idf_score;
+        if selective_code_conjunction {
+            weighted_idf_score += conj_bonus_idf;
+        }
+
         // Neural secondary cosine floor on FTS-only hits: rare code tokens bypass the floor, while
-        // strong multi-token or ultra-rare dominant-heading lexical matches on corpora with >= 6
-        // live nodes qualify for a lower sanity floor paired with a finite positive margin above
-        // the corpus median (failing closed when `vec_bg_median` is unavailable or non-finite).
+        // strong multi-token, ultra-rare dominant-heading, or selective code conjunction matches on
+        // corpora with >= 6 live nodes qualify for a lower sanity floor paired with a finite
+        // positive margin above the corpus median (failing closed when `vec_bg_median` is absent).
         let has_strong_lexical_rescue = total_docs >= 6
             && (ultra_rare_same_line_pair
                 || (specific_title_disc_matches >= 2 && has_rare_specific_title)
-                || has_ultra_rare_dominant_heading);
+                || has_ultra_rare_dominant_heading
+                || selective_code_conjunction);
         if is_neural_e5
             && !explicit_uid
             && rare_code_matches == 0
-            && !vec_uid_set.contains(hit.node.uid.as_str())
-            && let Some(sim) = snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.node.uid)
-            && sim < RECALL_NEURAL_FTS_SECONDARY_COSINE
+            && let Some(sim) = sim_opt
         {
-            let rescued = has_strong_lexical_rescue
-                && sim >= RECALL_NEURAL_FTS_STRONG_LEXICAL_FLOOR
-                && vec_bg_median.is_some_and(|med| {
-                    med.is_finite()
-                        && (sim - med) >= RECALL_NEURAL_FTS_STRONG_LEXICAL_MEDIAN_MARGIN
-                });
-            if !rescued {
-                continue;
+            let in_vec = vec_uid_set.contains(hit.node.uid.as_str());
+            if !in_vec && sim < RECALL_NEURAL_FTS_SECONDARY_COSINE {
+                let rescued = has_strong_lexical_rescue
+                    && sim >= RECALL_NEURAL_FTS_STRONG_LEXICAL_FLOOR
+                    && vec_bg_median.is_some_and(|med| {
+                        med.is_finite()
+                            && (sim - med) >= RECALL_NEURAL_FTS_STRONG_LEXICAL_MEDIAN_MARGIN
+                    });
+                if !rescued {
+                    continue;
+                }
             }
         }
 
-        let homogeneous_majority_match = if !has_any_disc && total_len4_query >= 2 {
-            let len4_matches = len4_indices
-                .iter()
-                .filter(|&&idx| {
-                    exact_matched[idx] && (title_matched[idx] || body_matched[idx] > 0)
-                })
-                .count();
-            let len4_title_matches = len4_indices
-                .iter()
-                .filter(|&&idx| exact_matched[idx] && title_matched[idx])
-                .count();
-            let has_long_or_code_match = len4_indices.iter().any(|&idx| {
-                exact_matched[idx]
-                    && (entries[idx].char_len >= 7 || entries[idx].is_code)
-                    && (title_matched[idx] || body_matched[idx] > 0)
-            });
-            len4_matches >= 2
-                && len4_matches * 2 >= total_len4_query
-                && has_long_or_code_match
-                && (len4_title_matches >= 2
-                    || (len4_title_matches >= 1 && len4_matches == total_len4_query))
-        } else {
-            false
-        };
-        let admitted = if explicit_uid || homogeneous_majority_match {
+        let homogeneous_majority_match =
+            if !has_any_disc && !conj_state.has_unseen_code_token && total_len4_query >= 2 {
+                let len4_matches = len4_indices
+                    .iter()
+                    .filter(|&&idx| {
+                        exact_matched[idx] && (title_matched[idx] || body_matched[idx] > 0)
+                    })
+                    .count();
+                let len4_title_matches = len4_indices
+                    .iter()
+                    .filter(|&&idx| exact_matched[idx] && title_matched[idx])
+                    .count();
+                let has_long_or_code_match = len4_indices.iter().any(|&idx| {
+                    exact_matched[idx]
+                        && (entries[idx].char_len >= 7 || entries[idx].is_code)
+                        && (title_matched[idx] || body_matched[idx] > 0)
+                });
+                len4_matches >= 2
+                    && len4_matches * 2 >= total_len4_query
+                    && has_long_or_code_match
+                    && (len4_title_matches >= 2
+                        || (len4_title_matches >= 1 && len4_matches == total_len4_query))
+            } else {
+                false
+            };
+        let admitted = if explicit_uid || homogeneous_majority_match || selective_code_conjunction {
             true
         } else if active_num_tokens == 2 {
             disc_matches >= 2 || disc_title_matches >= 1 || rare_code_matches >= 1
@@ -519,30 +541,38 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 hit,
                 explicit_uid,
                 homogeneous_majority: homogeneous_majority_match,
+                selective_code_conjunction,
                 ultra_rare_same_line_pair,
+                sole_synthetic_sub,
+                compound_sibling_matches,
+                dominated_single_sub: false,
                 rare_code_matches,
                 disc_title_matches,
                 dominant_heading_disc_matches,
                 disc_matches,
                 has_ultra_rare_disc_match,
+                disc_idf_score,
                 weighted_idf_score,
             });
         }
     }
 
-    // Relative-to-top-hit corpus-IDF tail pruning + blended IDF/BM25 re-ranking: drops
-    // generic-collision tail ADRs while capping the floor at `1.60` and preserving explicit UIDs,
-    // title/dominant-heading matches, rare code tokens, and ultra-rare multi-token hits.
+    // Post-admission per-parent sub-token dominance, relative-to-top-hit corpus-IDF tail pruning,
+    // and blended IDF/BM25 re-ranking.
+    if total_docs >= 6 && scored.len() >= 2 {
+        apply_multi_subtoken_competition(&mut scored, &matcher, df);
+    }
     if total_docs >= 6 && scored.len() >= 2 {
         let best_idf_score = scored
             .iter()
-            .map(|s| s.weighted_idf_score)
+            .map(|s| s.disc_idf_score)
             .fold(0.0f64, f64::max);
         if best_idf_score >= 1.50 {
             let floor = (best_idf_score * 0.35).min(1.60);
             scored.retain(|s| {
                 s.explicit_uid
                     || s.homogeneous_majority
+                    || s.selective_code_conjunction
                     || s.ultra_rare_same_line_pair
                     || s.rare_code_matches > 0
                     || s.disc_title_matches > 0
@@ -575,6 +605,7 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         scored.sort_by(|a, b| {
             b.explicit_uid
                 .cmp(&a.explicit_uid)
+                .then_with(|| a.dominated_single_sub.cmp(&b.dominated_single_sub))
                 .then_with(|| blended(b).total_cmp(&blended(a)))
                 .then_with(|| a.hit.bm25_score.total_cmp(&b.hit.bm25_score))
                 .then_with(|| a.hit.node.uid.cmp(&b.hit.node.uid))
@@ -2299,6 +2330,1297 @@ mod tests {
         assert!(
             super::super::fts5_joined_search(&conn, ns, &giant_log, "cloud_llm", 8).is_ok(),
             "capped FTS5 query must execute cleanly"
+        );
+    }
+
+    #[test]
+    fn zero_df_unseen_tokens_preserve_homogeneous_fallback_and_moderate_code_conjunction() {
+        let ns = "ws:payments-platform";
+        // Build a 10-ADR user-project corpus where `pg_pool` (60% DF), `stripe_webhook` (50% DF),
+        // and `idempotency` (50% DF) are all repo-common (> 40% DF), yet only ADR-PAY-01 combines
+        // `pg_pool` + `stripe_webhook` + `idempotency`.
+        let mut nodes = Vec::new();
+        let make_emb = |sim_x: f32| {
+            let sim_y = (1.0 - sim_x * sim_x).max(0.0).sqrt();
+            let mut emb = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+            emb[0] = sim_x;
+            emb[1] = sim_y;
+            emb
+        };
+        let make_node = |idx: i64, uid: &str, title: &str, body: &str| IndexedNode {
+            rowid_id: idx,
+            uid: uid.to_string(),
+            namespace: ns.to_string(),
+            node_type: NodeType::Decision,
+            title: title.to_string(),
+            body: body.to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Sensitivity::Public,
+            model_id: "stub-neural-e5".to_string(),
+            wal_seq: idx as u64,
+            valid_from: "2026-12-01".to_string(),
+            review_horizon_days: 180,
+        };
+        let rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        let pay_node = make_node(
+            1,
+            "ADR-PAY-01",
+            "Payment Ledger Invariants",
+            "Use pg_pool transactions with stripe_webhook verification and idempotency keys.",
+        );
+        rcu.upsert_node(None, pay_node.clone(), make_emb(0.82), "2026-12-01T00:00:00Z")
+            .unwrap();
+        nodes.push(pay_node);
+        for i in 2..=6 {
+            let n = make_node(
+                i,
+                &format!("ADR-DB-0{i}"),
+                &format!("Database Pool Policy {i}"),
+                "Configure pg_pool timeouts and read-replica routing for background jobs.",
+            );
+            rcu.upsert_node(None, n.clone(), make_emb(0.78), "2026-12-01T00:00:00Z")
+                .unwrap();
+            nodes.push(n);
+        }
+        for i in 7..=10 {
+            let n = make_node(
+                i,
+                &format!("ADR-HOOK-{i}"),
+                &format!("Webhook Delivery Retry {i}"),
+                "Handle stripe_webhook retries with idempotency ledger dedup.",
+            );
+            rcu.upsert_node(None, n.clone(), make_emb(0.78), "2026-12-01T00:00:00Z")
+                .unwrap();
+            nodes.push(n);
+        }
+        let snap = rcu.load_snapshot();
+        let mut qv = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+        qv[0] = 1.0;
+        let bg_median = Some(0.78f32);
+        let raw_hits: Vec<FtsSearchHit> = nodes
+            .iter()
+            .map(|n| FtsSearchHit {
+                node: n.clone(),
+                bm25_score: -1.0,
+            })
+            .collect();
+
+        // 1. Cross-lingual query with unseen Turkish prose (`df == 0`) + two moderate-DF repo code
+        //    tokens (`pg_pool` 60% DF, `stripe_webhook` 50% DF) must recall ADR-PAY-01 cleanly.
+        let tr_q = "pg_pool ve stripe_webhook kontrolü nasıl çalışır";
+        let tr_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            tr_q,
+            true,
+            &qv,
+            bg_median,
+            &HashSet::new(),
+            raw_hits.clone(),
+        );
+        assert_eq!(
+            tr_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-PAY-01"],
+            "multi-code conjunction must isolate ADR-PAY-01 despite unseen Turkish words"
+        );
+
+        // 2. Single moderate-DF code token paired with unseen OOD words must NOT admit.
+        let single_code_q = "React useEffect hydration mismatch pg_pool";
+        let single_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            single_code_q,
+            true,
+            &qv,
+            bg_median,
+            &HashSet::new(),
+            raw_hits.clone(),
+        );
+        assert!(
+            single_kept.is_empty(),
+            "single high-DF code token with OOD prose must abstain, got {:?}",
+            single_kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+
+        // 3. Moderate-DF code conjunction with sub-floor neural cosine (`0.79 < 0.805`) must fail
+        //    closed under neural E5 (never bypass semantic sanity gating).
+        let low_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &nodes {
+            low_rcu
+                .upsert_node(None, n.clone(), make_emb(0.79), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let low_snap = low_rcu.load_snapshot();
+        let low_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &low_snap,
+            ns,
+            "cloud_llm",
+            tr_q,
+            true,
+            &qv,
+            Some(0.76),
+            &HashSet::new(),
+            raw_hits.clone(),
+        );
+        assert!(
+            low_kept.is_empty(),
+            "sub-0.805 neural cosine must still reject moderate-code conjunction"
+        );
+
+        // 4. OOD query with two generic prose words and four unseen words must NOT trigger
+        //    homogeneous_majority_match (`total_len4_query` still counts unseen >=4-char words).
+        let ood_q = "React useEffect hydration mismatch webhook ledger";
+        let ood_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            ood_q,
+            true,
+            &qv,
+            bg_median,
+            &HashSet::new(),
+            raw_hits.clone(),
+        );
+        assert!(
+            ood_kept.is_empty(),
+            "OOD prose with 2 high-DF words must abstain, got {:?}",
+            ood_kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+
+        // 5. Monotonicity: pairing a moderate-DF code token (`pg_pool` 60%) with a RARER
+        //    discriminative domain token (`transactions` 10% DF) or rarer code token must STILL
+        //    admit under neural `0.82 < 0.835` and `long_prose_query`.
+        let mono_q = "pg_pool ve transactions kontrolü nasıl çalışır";
+        let mono_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            mono_q,
+            true,
+            &qv,
+            bg_median,
+            &HashSet::new(),
+            raw_hits.clone(),
+        );
+        assert_eq!(
+            mono_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-PAY-01"],
+            "rarer discriminative domain token paired with moderate-DF code must stay monotonic"
+        );
+
+        // 6. Non-selective joint co-occurrence (`> 30%` joint DF: `stripe_webhook` + `idempotency`
+        //    co-occur in 5/10 = 50% of docs) must NOT trigger selective_code_conjunction even
+        //    offline (`is_neural_e5 == false`), and same-concept pairs (`stripe_webhook webhook`)
+        //    must never fabricate a 2-token conjunction.
+        let non_selective_q = "stripe_webhook ve idempotency kontrolü nasıl çalışır";
+        let non_selective_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            non_selective_q,
+            false,
+            &qv,
+            bg_median,
+            &HashSet::new(),
+            raw_hits.clone(),
+        );
+        assert!(
+            non_selective_kept.is_empty(),
+            "50% joint-DF pair must not bypass selective <=30% conjunction gate: {:?}",
+            non_selective_kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+        // Under neural `sim = 0.82 < 0.835` (where ADR-PAY-01 has `stripe_webhook` + `webhook` in
+        // body only), same-concept compound+segment and CamelCase+plural pairs must NOT fabricate
+        // a selective_code_conjunction rescue.
+        let mut sc_nodes = nodes.clone();
+        for n in &mut sc_nodes[..5] {
+            n.body.push_str(" WebSocket");
+        }
+        sc_nodes[0].body.push_str(" webhook websockets");
+        let sc_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in sc_nodes.iter().enumerate() {
+            let sim_x = if idx == 0 { 0.82 } else { 0.78 };
+            sc_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let sc_snap = sc_rcu.load_snapshot();
+        let sc_hits: Vec<FtsSearchHit> = sc_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        for same_concept_q in [
+            "stripe_webhook webhook kontrolü nasıl çalışır",
+            "WebSocket websockets kontrolü nasıl çalışır",
+        ] {
+            let same_concept_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &sc_snap,
+                ns,
+                "cloud_llm",
+                same_concept_q,
+                true,
+                &qv,
+                bg_median,
+                &HashSet::new(),
+                sc_hits.clone(),
+            );
+            assert!(
+                same_concept_kept.is_empty(),
+                "same-concept pair `{same_concept_q}` must not fabricate a conjunction: {:?}",
+                same_concept_kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+            );
+        }
+
+        // 7. Short 3-char code token (`k8s`) + discriminative >=6-char domain token (`transactions`)
+        //    must not be dropped by the early-return guard.
+        let short_code_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        let mut short_nodes = nodes.clone();
+        for (idx, n) in short_nodes.iter_mut().enumerate() {
+            if idx < 6 {
+                n.body.push_str(" k8s cluster");
+            }
+            let sim_x = if idx == 0 { 0.82 } else { 0.78 };
+            short_code_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let short_snap = short_code_rcu.load_snapshot();
+        let short_hits: Vec<FtsSearchHit> = short_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        let short_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &short_snap,
+            ns,
+            "cloud_llm",
+            "k8s transactions",
+            true,
+            &qv,
+            bg_median,
+            &HashSet::new(),
+            short_hits,
+        );
+        assert_eq!(
+            short_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-PAY-01"],
+            "3-char code token + discriminative domain token must not hit early return"
+        );
+
+        // 8. Ranking monotonicity: superset matching `{pg_pool, stripe_webhook, transactions}` must
+        //    strictly outrank subset matching only `{pg_pool, stripe_webhook}` (no 4.5x inversion),
+        //    and unseen wrong-stack code tokens (`MySQL`) must block `homogeneous_majority_match`.
+        let sup_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        let mut sup_nodes = nodes.clone();
+        sup_nodes[1].body = "Use pg_pool with stripe_webhook delivery.".to_string(); // subset
+        for (idx, n) in sup_nodes.iter().enumerate() {
+            let sim_x = if idx <= 1 { 0.85 } else { 0.78 };
+            sup_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let sup_snap = sup_rcu.load_snapshot();
+        let sup_hits: Vec<FtsSearchHit> = sup_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        let sup_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &sup_snap,
+            ns,
+            "cloud_llm",
+            "pg_pool stripe_webhook transactions",
+            true,
+            &qv,
+            bg_median,
+            &HashSet::new(),
+            sup_hits,
+        );
+        assert_eq!(
+            sup_kept.first().map(|h| h.node.uid.as_str()),
+            Some("ADR-PAY-01"),
+            "superset doc matching discriminative token must rank ahead of subset doc"
+        );
+
+        // Wrong-stack unseen CamelCase code token (`MySQL`) + common title words must abstain.
+        let wrong_stack = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "MySQL database pool policy",
+            false,
+            &qv,
+            bg_median,
+            &HashSet::new(),
+            raw_hits,
+        );
+        assert!(
+            wrong_stack.is_empty(),
+            "unseen wrong-stack code token must block homogeneous_majority_match: {:?}",
+            wrong_stack.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn compound_snake_case_single_synthetic_subtoken_does_not_hijack_short_doc_bm25() {
+        let ns = "ws:commerce-api";
+        let make_emb = |sim_x: f32| {
+            let sim_y = (1.0 - sim_x * sim_x).max(0.0).sqrt();
+            let mut emb = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+            emb[0] = sim_x;
+            emb[1] = sim_y;
+            emb
+        };
+        let make_node = |idx: i64, uid: &str, title: &str, body: &str| IndexedNode {
+            rowid_id: idx,
+            uid: uid.to_string(),
+            namespace: ns.to_string(),
+            node_type: NodeType::Decision,
+            title: title.to_string(),
+            body: body.to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Sensitivity::Public,
+            model_id: "stub-neural-e5".to_string(),
+            wal_seq: idx as u64,
+            valid_from: "2026-12-01".to_string(),
+            review_horizon_days: 180,
+        };
+        let rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        let mut nodes = Vec::new();
+        // Short unrelated summary matching ONLY one rare synthetic sub-token (`refund` or `stripe`
+        // — here `stripe` appears in 2/10 docs = 20% DF, while `refund` appears in 6/10 = 60% DF).
+        let decoy = make_node(
+            1,
+            "DEC-SHORT-DECOY",
+            "Legacy Billing Export",
+            "Export stripe CSV files nightly.",
+        );
+        // Full target ADR matching BOTH `stripe` AND `refund` (plus `process`).
+        let target = make_node(
+            2,
+            "ADR-REFUND-01",
+            "Idempotent Payment Reconciliation",
+            "Always execute stripe refund ledger mutations inside serializable transactions during process execution.",
+        );
+        // Legitimate ADR matching a single corpus-present sub-token (`waterfill`, unique 1/10 DF)
+        // when the other segments of `render_waterfill_slots` are absent from the corpus.
+        let single_sub_target = make_node(
+            3,
+            "ADR-BUDGET-01",
+            "Context Envelope Budgeting",
+            "Allocate clause quotas using max-min waterfill fairness across active records.",
+        );
+        for (n, sim_x) in [(&decoy, 0.85f32), (&target, 0.85), (&single_sub_target, 0.85)] {
+            rcu.upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+            nodes.push(n.clone());
+        }
+        for i in 4..=10 {
+            let body = if i <= 6 {
+                "Log refund status and process queue retries cleanly."
+            } else if i == 7 {
+                "Coordinate process worker lifecycles cleanly."
+            } else {
+                "Enforce TLS certificate rotation across ingress gateways."
+            };
+            let n = make_node(
+                i,
+                &format!("ADR-FILLER-{i}"),
+                &format!("Order Processing Policy {i}"),
+                body,
+            );
+            rcu.upsert_node(None, n.clone(), make_emb(0.76), "2026-12-01T00:00:00Z")
+                .unwrap();
+            nodes.push(n);
+        }
+        let snap = rcu.load_snapshot();
+        let mut qv = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+        qv[0] = 1.0;
+
+        // Give the short decoy a much stronger SQLite BM25 score (`-6.0` vs `-1.2`) to mirror
+        // short-document BM25 length normalization.
+        let hits: Vec<FtsSearchHit> = nodes
+            .iter()
+            .map(|n| FtsSearchHit {
+                node: n.clone(),
+                bm25_score: if n.uid == "DEC-SHORT-DECOY" { -6.0 } else { -1.2 },
+            })
+            .collect();
+
+        // 1. Unseen 3-segment `process_stripe_refund`: decoy matches only `stripe` (1/3 seen
+        //    sub-tokens, body-only) while target matches `process` + `stripe` + `refund` -> target
+        //    must rank #1 even when decoy has 5x stronger BM25 and vector membership.
+        let mut vec_set = HashSet::new();
+        vec_set.insert("DEC-SHORT-DECOY");
+        vec_set.insert("ADR-REFUND-01");
+        let kept_with_vec = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "process_stripe_refund",
+            true,
+            &qv,
+            Some(0.76),
+            &vec_set,
+            hits.clone(),
+        );
+        assert_eq!(
+            kept_with_vec.first().map(|h| h.node.uid.as_str()),
+            Some("ADR-REFUND-01"),
+            "multi-subtoken target must outrank short-doc single-subtoken decoy: {:?}",
+            kept_with_vec.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+
+        // Without vector confirmation, body-only single-subtoken decoy is dropped completely.
+        let kept_no_vec = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "process_stripe_refund",
+            false,
+            &qv,
+            Some(0.76),
+            &HashSet::new(),
+            hits.clone(),
+        );
+        assert_eq!(
+            kept_no_vec.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-REFUND-01"],
+            "single-subtoken body-only decoy must be rejected without vector/title confirmation"
+        );
+
+        // 2. When only ONE sub-token of an unseen compound identifier exists in the corpus
+        //    (`waterfill` in `render_waterfill_slots`), the single-subtoken guard must NOT drop it.
+        let single_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "render_waterfill_slots",
+            false,
+            &qv,
+            Some(0.76),
+            &HashSet::new(),
+            hits.clone(),
+        );
+        assert_eq!(
+            single_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-BUDGET-01"],
+            "sole corpus-present sub-token of unseen compound identifier must still be recalled"
+        );
+
+        // 3. Standalone segment override (`process_stripe_refund refund`) and stop-word prefix
+        //    (`the process_stripe_refund`) must still drop body-only decoy and rank target #1.
+        let mut sw_nodes = nodes.clone();
+        for n in &mut sw_nodes {
+            n.body.insert_str(0, "the ");
+        }
+        let sw_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in sw_nodes.iter().enumerate() {
+            let sim_x = if idx < 3 { 0.85 } else { 0.76 };
+            sw_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let sw_snap = sw_rcu.load_snapshot();
+        let sw_hits: Vec<FtsSearchHit> = sw_nodes
+            .into_iter()
+            .map(|node| {
+                let bm25 = if node.uid == "DEC-SHORT-DECOY" { -6.0 } else { -1.2 };
+                FtsSearchHit { node, bm25_score: bm25 }
+            })
+            .collect();
+        for q in ["process_stripe_refund refund", "the process_stripe_refund"] {
+            let kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &sw_snap,
+                ns,
+                "cloud_llm",
+                q,
+                true,
+                &qv,
+                Some(0.76),
+                &vec_set,
+                sw_hits.clone(),
+            );
+            assert_eq!(
+                kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+                vec!["ADR-REFUND-01"],
+                "query `{q}` must drop body-only decoy even with vec membership and strong BM25"
+            );
+        }
+
+        // 4. Per-parent dominance safety: legitimate sole target `ADR-BUDGET-01` (`waterfill`)
+        //    must NEVER be dropped or demoted by (a) an unrelated filler matching disjoint
+        //    sub-tokens `{render, slots}`, (b) a prose wrapper (`render_waterfill_slots policy`),
+        //    or (c) an explicit UID peer (`DEC-9 render_waterfill_slots`), and with a title
+        //    match must also outrank disjoint peers on `explain render_waterfill_slots policy`.
+        let mut rw_nodes = nodes.clone();
+        rw_nodes[3].body = "Render preview templates into layout slots with policy checks.".to_string();
+        rw_nodes[4].body = "Render preview templates with policy checks.".to_string();
+        for n in &mut rw_nodes[5..10] {
+            n.body.push_str(" Layout slots policy active.");
+        }
+        rw_nodes[9].uid = "DEC-9".to_string();
+        rw_nodes[0].body.push_str(" policy.");
+        rw_nodes[1].body.push_str(" policy.");
+        let rw_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in rw_nodes.iter().enumerate() {
+            let sim_x = if idx == 2 || idx == 3 || idx == 9 { 0.85 } else { 0.76 };
+            rw_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let rw_snap = rw_rcu.load_snapshot();
+        let rw_hits: Vec<FtsSearchHit> = rw_nodes
+            .iter()
+            .cloned()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.5 })
+            .collect();
+        for q in [
+            "render_waterfill_slots",
+            "render_waterfill_slots policy",
+            "DEC-9 render_waterfill_slots",
+        ] {
+            let rw_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &rw_snap,
+                ns,
+                "cloud_llm",
+                q,
+                true,
+                &qv,
+                Some(0.76),
+                &HashSet::new(),
+                rw_hits.clone(),
+            );
+            assert!(
+                rw_kept.iter().any(|h| h.node.uid == "ADR-BUDGET-01"),
+                "query `{q}` must preserve ADR-BUDGET-01 against disjoint/UID peers: {:?}",
+                rw_kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+            );
+        }
+        // Even with `"Waterfill"` in title under `explain render_waterfill_slots policy`,
+        // ADR-BUDGET-01 must outrank unrelated body-only disjoint peer ADR-FILLER-4.
+        let mut rwt_nodes = rw_nodes;
+        rwt_nodes[2].title = "Waterfill Context Envelope Budgeting".to_string();
+        let rwt_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in rwt_nodes.iter().enumerate() {
+            let sim_x = if idx == 2 || idx == 3 { 0.85 } else { 0.76 };
+            rwt_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let rwt_snap = rwt_rcu.load_snapshot();
+        let rwt_hits: Vec<FtsSearchHit> = rwt_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.5 })
+            .collect();
+        let rwt_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &rwt_snap,
+            ns,
+            "cloud_llm",
+            "explain render_waterfill_slots policy",
+            true,
+            &qv,
+            Some(0.76),
+            &HashSet::new(),
+            rwt_hits,
+        );
+        assert_eq!(
+            rwt_kept.first().map(|h| h.node.uid.as_str()),
+            Some("ADR-BUDGET-01"),
+            "title-matched ADR-BUDGET-01 must rank #1 over disjoint peer on long query: {:?}",
+            rwt_kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+
+        // 5. High-DF glue segments (`with` at 50% DF for 4-char, `handle` at 70% DF for 6-char)
+        //    must not let a decoy matching `glue + stripe` drop/demote a target matching `stripe`.
+        let mut gl_nodes = Vec::new();
+        let gl_target = make_node(1, "ADR-STRIPE-CORE", "Stripe Gateway", "Verify stripe signatures.");
+        let gl_decoy = make_node(2, "DEC-WITH-NOISE", "CSV Helper", "Export CSV with handle stripe columns.");
+        gl_nodes.push(gl_target);
+        gl_nodes.push(gl_decoy);
+        for i in 3..=10 {
+            let body = if i <= 6 {
+                "Run background tasks with handle structured logs."
+            } else if i <= 8 {
+                "Run background tasks handle retries."
+            } else {
+                "Rotate signing keys quarterly."
+            };
+            gl_nodes.push(make_node(i, &format!("ADR-OPS-{i}"), &format!("Ops Policy {i}"), body));
+        }
+        let gl_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &gl_nodes {
+            gl_rcu
+                .upsert_node(None, n.clone(), make_emb(0.85), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let gl_snap = gl_rcu.load_snapshot();
+        let gl_hits: Vec<FtsSearchHit> = gl_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.5 })
+            .collect();
+        for q in ["with_stripe_nonexistent", "handle_stripe_nonexistent"] {
+            let gl_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &gl_snap,
+                ns,
+                "cloud_llm",
+                q,
+                false,
+                &qv,
+                Some(0.76),
+                &HashSet::new(),
+                gl_hits.clone(),
+            );
+            assert!(
+                gl_kept.iter().any(|h| h.node.uid == "ADR-STRIPE-CORE"),
+                "high-DF glue segment in `{q}` must not drop target matching `stripe`: {:?}",
+                gl_kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+            );
+        }
+
+        // 6. 20-doc fixture where decoy has `is_ultra_rare_df` (`2/20 = 10%`), `body_tf = 15`,
+        //    `bm25 = -6.0`, `in_vec = true`, AND `policy` is in 16/20 (80% DF), while target's
+        //    second sub-token `refund` has 10/20 = 50% DF (non-discriminative `> 40%`, informative
+        //    sibling `<= 50%`): body-only decoy is dropped even on `"process_stripe_refund policy"`,
+        //    and title-matched decoy STILL loses rank #1 to multi-subtoken `ADR-REFUND-01`.
+        let mut nodes20 = Vec::new();
+        let stripe_repeat = "stripe ".repeat(15);
+        let body_decoy = make_node(1, "DEC-BODY-DECOY", "Nightly Billing Export", &format!("Export {stripe_repeat}CSV policy nightly."));
+        let title_decoy = make_node(2, "DEC-TITLE-DECOY", "Stripe Export Format", &format!("Format {stripe_repeat}CSV policy columns."));
+        let target20 = make_node(3, "ADR-REFUND-01", "Payment Reconciliation", "Handle stripe refund ledger policy updates.");
+        nodes20.push(body_decoy);
+        nodes20.push(title_decoy);
+        nodes20.push(target20);
+        for i in 4..=20 {
+            let body = if i <= 12 {
+                "Track refund ledger audit policy checkpoints."
+            } else if i <= 16 {
+                "Enforce TLS rotation policy across ingress proxies."
+            } else {
+                "Enforce TLS rotation across ingress proxies."
+            };
+            nodes20.push(make_node(i, &format!("ADR-GEN-{i}"), &format!("Service Policy {i}"), body));
+        }
+        // Test body-only decoy first (remove title_decoy so `stripe` DF = 2/20 = 10% ultra-rare).
+        let mut nodes_body = nodes20.clone();
+        nodes_body[1].title = "Unrelated Export".to_string();
+        nodes_body[1].body = "Archive CSV policy files quarterly.".to_string();
+        for n in &mut nodes_body {
+            n.body.push_str(" TypeScript");
+        }
+        // Also seed a seen compound parent `verify_ledger_policy` (`df = 2/20`) whose standalone
+        // segment `ledger` has `df = 10/20 = 50%` (non-discriminative, informative sibling).
+        nodes_body[0].body.push_str(" ledger");
+        nodes_body[3].body.push_str(" verify_ledger_policy");
+        nodes_body[4].body = "Track refund audit policy checkpoints verify_ledger_policy TypeScript.".to_string();
+        let rcu_body = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &nodes_body {
+            rcu_body
+                .upsert_node(None, n.clone(), make_emb(0.85), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let snap_body = rcu_body.load_snapshot();
+        let hits_body: Vec<FtsSearchHit> = nodes_body
+            .into_iter()
+            .map(|node| {
+                let bm25 = if node.uid == "DEC-BODY-DECOY" { -6.0 } else { -1.2 };
+                FtsSearchHit { node, bm25_score: bm25 }
+            })
+            .collect();
+        let mut vec20 = HashSet::new();
+        vec20.insert("DEC-BODY-DECOY");
+        vec20.insert("DEC-TITLE-DECOY");
+        vec20.insert("ADR-REFUND-01");
+        for q in [
+            "process_stripe_refund",
+            "process_stripe_refund policy",
+            "TypeScript process_stripe_refund",
+        ] {
+            let kept_body20 = filter_fts_hits_by_corpus_idf_and_semantics(
+                &snap_body,
+                ns,
+                "cloud_llm",
+                q,
+                true,
+                &qv,
+                Some(0.76),
+                &vec20,
+                hits_body.clone(),
+            );
+            assert_eq!(
+                kept_body20.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+                vec!["ADR-REFUND-01"],
+                "20-doc ultra-rare body-only decoy must be dropped for `{q}`"
+            );
+        }
+        let seen_parent_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap_body,
+            ns,
+            "cloud_llm",
+            "verify_ledger_policy ledger get_stripe_refund",
+            true,
+            &qv,
+            Some(0.76),
+            &vec20,
+            hits_body,
+        );
+        assert!(
+            seen_parent_kept.iter().any(|h| h.node.uid == "ADR-REFUND-01")
+                && !seen_parent_kept.iter().any(|h| h.node.uid == "DEC-BODY-DECOY"),
+            "standalone segment of seen compound parent must not shield body-only decoy of unseen parent: {:?}",
+            seen_parent_kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+
+        // Now test title-matched decoy (`stripe` DF = 2/20 = 10% ultra-rare, title + body_tf=15 + bm25=-6.0).
+        let mut nodes_title = nodes20;
+        nodes_title[0].body = "Archive CSV files quarterly.".to_string();
+        let rcu_title = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &nodes_title {
+            rcu_title
+                .upsert_node(None, n.clone(), make_emb(0.85), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let snap_title = rcu_title.load_snapshot();
+        let hits_title: Vec<FtsSearchHit> = nodes_title
+            .into_iter()
+            .map(|node| {
+                let bm25 = if node.uid == "DEC-TITLE-DECOY" { -6.0 } else { -1.2 };
+                FtsSearchHit { node, bm25_score: bm25 }
+            })
+            .collect();
+        let kept_title20 = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap_title,
+            ns,
+            "cloud_llm",
+            "process_stripe_refund",
+            true,
+            &qv,
+            Some(0.76),
+            &vec20,
+            hits_title,
+        );
+        assert_eq!(
+            kept_title20.first().map(|h| h.node.uid.as_str()),
+            Some("ADR-REFUND-01"),
+            "multi-subtoken target must outrank title-matched single-subtoken decoy with 15x TF & -6.0 BM25: {:?}",
+            kept_title20.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn selective_conjunction_order_independence_neural_symmetry_steelman_and_bitmask_headroom() {
+        let ns = "ws:service-mesh";
+        let make_emb = |sim_x: f32| {
+            let sim_y = (1.0 - sim_x * sim_x).max(0.0).sqrt();
+            let mut emb = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+            emb[0] = sim_x;
+            emb[1] = sim_y;
+            emb
+        };
+        let make_node = |idx: i64, uid: &str, title: &str, body: &str| IndexedNode {
+            rowid_id: idx,
+            uid: uid.to_string(),
+            namespace: ns.to_string(),
+            node_type: NodeType::Decision,
+            title: title.to_string(),
+            body: body.to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Sensitivity::Public,
+            model_id: "stub-neural-e5".to_string(),
+            wal_seq: idx as u64,
+            valid_from: "2026-12-01".to_string(),
+            review_horizon_days: 180,
+        };
+        let mut qv = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+        qv[0] = 1.0;
+
+        // 1. Order-independent superset monotonicity: `gRPC` (60% DF), `grpc_server` (50% DF),
+        //    `grpc_client` (50% DF); only ADR-GRPC-FULL has all three, while ADR-GRPC-PARTIAL has
+        //    `gRPC` + `grpc_server` (same-concept only).
+        let mut grpc_nodes = Vec::new();
+        grpc_nodes.push(make_node(
+            1,
+            "ADR-GRPC-FULL",
+            "Mesh Transport Routing",
+            "## Decision\nBridge gRPC calls between grpc_server and grpc_client with transactions.",
+        ));
+        grpc_nodes.push(make_node(
+            2,
+            "ADR-GRPC-PARTIAL",
+            "Server Listener Setup",
+            "## Decision\nConfigure gRPC listener inside grpc_server pool.",
+        ));
+        for i in 3..=5 {
+            grpc_nodes.push(make_node(
+                i,
+                &format!("ADR-SRV-{i}"),
+                &format!("Service Node {i}"),
+                "## Decision\nTune gRPC timeouts for grpc_server.\n## Steelman Coverage\nCross-check grpc_client failover.",
+            ));
+        }
+        for i in 6..=9 {
+            grpc_nodes.push(make_node(
+                i,
+                &format!("ADR-CLI-{i}"),
+                &format!("Client Node {i}"),
+                "## Decision\nTune grpc_client retries.\n## Steelman Coverage\nCompare gRPC and grpc_server load.",
+            ));
+        }
+        grpc_nodes.push(make_node(
+            10,
+            "ADR-EDGE-10",
+            "Edge Gateway",
+            "## Decision\nEnable gRPC keepalives on ingress.",
+        ));
+        let grpc_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in grpc_nodes.iter().enumerate() {
+            let sim_x = if idx == 0 { 0.82 } else { 0.78 };
+            grpc_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let grpc_snap = grpc_rcu.load_snapshot();
+        let grpc_hits: Vec<FtsSearchHit> = grpc_nodes
+            .iter()
+            .map(|n| FtsSearchHit { node: n.clone(), bm25_score: -1.0 })
+            .collect();
+
+        for q in [
+            "gRPC grpc_server grpc_client",
+            "grpc_server gRPC grpc_client",
+            "grpc_client grpc_server gRPC",
+            "gRPC grpc_server transactions",
+            "transactions gRPC grpc_server",
+        ] {
+            let kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &grpc_snap,
+                ns,
+                "cloud_llm",
+                q,
+                true,
+                &qv,
+                Some(0.78),
+                &HashSet::new(),
+                grpc_hits.clone(),
+            );
+            assert_eq!(
+                kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+                vec!["ADR-GRPC-FULL"],
+                "order-independent selective conjunction failed for `{q}` (and steelman cross-refs must not inflate joint_df)"
+            );
+        }
+
+        // 2. Symmetric neural sanity check: flat-median hub (`0.838` vs `0.835`) rejected for BOTH
+        //    `in_vec = true` and `in_vec = false`, while high-cosine (`0.91`) on focused/IVF
+        //    workspaces (`vec_bg_median = Some(0.90)` or `None`) is admitted.
+        let hub_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &grpc_nodes {
+            hub_rcu
+                .upsert_node(None, n.clone(), make_emb(0.838), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let hub_snap = hub_rcu.load_snapshot();
+        let mut in_vec_full = HashSet::new();
+        in_vec_full.insert("ADR-GRPC-FULL");
+        for vec_set in [HashSet::new(), in_vec_full.clone()] {
+            let kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &hub_snap,
+                ns,
+                "cloud_llm",
+                "gRPC grpc_server grpc_client",
+                true,
+                &qv,
+                Some(0.835),
+                &vec_set,
+                grpc_hits.clone(),
+            );
+            assert!(
+                kept.is_empty(),
+                "flat-median hub (0.838 vs 0.835) must be rejected symmetrically regardless of in_vec: {:?}",
+                kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+            );
+        }
+        let hi_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in grpc_nodes.iter().enumerate() {
+            let sim_x = if idx == 0 { 0.91 } else { 0.89 };
+            hi_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let hi_snap = hi_rcu.load_snapshot();
+        for med in [Some(0.90), None] {
+            let kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &hi_snap,
+                ns,
+                "cloud_llm",
+                "gRPC grpc_server grpc_client",
+                true,
+                &qv,
+                med,
+                &in_vec_full,
+                grpc_hits.clone(),
+            );
+            assert_eq!(
+                kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+                vec!["ADR-GRPC-FULL"],
+                "high-cosine (>= 0.89) conjunction must survive focused/IVF workspace median={med:?}"
+            );
+        }
+
+        // 3. Bitmask headroom: >64 direct unseen/ubiquitous >=6-char tokens BEFORE the matching
+        //    identifiers must NOT starve the 256-bit conjunction mask, AND IVF (`vec_bg_median ==
+        //    None`) at `sim = 0.87` (>= 0.85) admits while `sim = 0.82` (< 0.85) fails closed.
+        let direct_prefix = (0..80)
+            .map(|i| format!("unseentoken{i:03}xyz"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let long_stack_q = format!("{direct_prefix} gRPC grpc_server grpc_client");
+        let stack_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &grpc_snap,
+            ns,
+            "cloud_llm",
+            &long_stack_q,
+            true,
+            &qv,
+            Some(0.78),
+            &HashSet::new(),
+            grpc_hits.clone(),
+        );
+        assert_eq!(
+            stack_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-GRPC-FULL"],
+            ">64 direct prefix tokens must not starve 256-bit conjunction mask slots"
+        );
+        let ivf_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in grpc_nodes.iter().enumerate() {
+            let sim_x = if idx == 0 { 0.87 } else { 0.78 };
+            ivf_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let ivf_snap = ivf_rcu.load_snapshot();
+        let ivf_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &ivf_snap,
+            ns,
+            "cloud_llm",
+            "gRPC grpc_server grpc_client",
+            true,
+            &qv,
+            None,
+            &HashSet::new(),
+            grpc_hits.clone(),
+        );
+        assert_eq!(
+            ivf_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-GRPC-FULL"],
+            "IVF (`vec_bg_median = None`) conjunction at 0.87 >= 0.85 must admit"
+        );
+        let ivf_low = filter_fts_hits_by_corpus_idf_and_semantics(
+            &grpc_snap,
+            ns,
+            "cloud_llm",
+            "gRPC grpc_server grpc_client",
+            true,
+            &qv,
+            None,
+            &HashSet::new(),
+            grpc_hits.clone(),
+        );
+        assert!(
+            ivf_low.is_empty(),
+            "IVF (`vec_bg_median = None`) conjunction at 0.82 < 0.85 must fail closed"
+        );
+
+        // 3b. Flat-median hub with `disc_matches == 1` (40%-DF non-rare domain word) must STILL be
+        //     rejected symmetrically for BOTH `in_vec = true` and `in_vec = false` (`long_prose_query`
+        //     and 2-token query).
+        let mut flat_disc_nodes = grpc_nodes.clone();
+        for n in &mut flat_disc_nodes[1..4] {
+            n.body.push_str(" transactions");
+        }
+        let flat_disc_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &flat_disc_nodes {
+            flat_disc_rcu
+                .upsert_node(None, n.clone(), make_emb(0.838), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let flat_disc_snap = flat_disc_rcu.load_snapshot();
+        let flat_disc_hits: Vec<FtsSearchHit> = flat_disc_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        for vec_set in [HashSet::new(), in_vec_full.clone()] {
+            for q in [
+                "gRPC ve transactions kontrolü nasıl çalışır",
+                "gRPC transactions",
+            ] {
+                let kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                    &flat_disc_snap,
+                    ns,
+                    "cloud_llm",
+                    q,
+                    true,
+                    &qv,
+                    Some(0.835),
+                    &vec_set,
+                    flat_disc_hits.clone(),
+                );
+                assert!(
+                    kept.is_empty(),
+                    "flat-median hub with 40%-DF `transactions` must not bypass neural sanity check for `{q}`: {:?}",
+                    kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        // 3c. Morphological plural monotonicity (`service` exact in 2/10 + `services` in 6/10 = 80%
+        //     true non-steelman DF) AND CamelCase same-concept symmetry (`gRPC GrpcServer`,
+        //     `StripeWebhook webhook` must abstain while `GrpcServer GrpcClient` admits).
+        let mut morph_nodes = Vec::new();
+        for i in 1..=10 {
+            let body = match i {
+                1 => "Use pg_pool with service mesh gRPC GrpcServer GrpcClient StripeWebhook webhook.",
+                2 => "Configure service discovery gRPC GrpcServer StripeWebhook.",
+                3..=5 => "Manage services with pg_pool gRPC GrpcServer StripeWebhook.",
+                6..=8 => "Manage services with GrpcClient StripeWebhook.",
+                9 => "Tune pg_pool gRPC timeouts.",
+                _ => "Configure ingress keepalives.",
+            };
+            morph_nodes.push(make_node(i, &format!("ADR-MP-{i}"), &format!("Mesh Rule {i}"), body));
+        }
+        let morph_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in morph_nodes.iter().enumerate() {
+            let sim_x = if idx == 0 { 0.82 } else { 0.78 };
+            morph_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let morph_snap = morph_rcu.load_snapshot();
+        let morph_hits: Vec<FtsSearchHit> = morph_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        for q in [
+            "pg_pool service",
+            "pg_pool service services",
+            "gRPC GrpcServer kontrolü nasıl çalışır",
+            "StripeWebhook webhook kontrolü nasıl çalışır",
+        ] {
+            let kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &morph_snap,
+                ns,
+                "cloud_llm",
+                q,
+                true,
+                &qv,
+                Some(0.78),
+                &HashSet::new(),
+                morph_hits.clone(),
+            );
+            assert!(
+                kept.is_empty(),
+                "morphological-high-DF or CamelCase same-concept query `{q}` must abstain: {:?}",
+                kept.iter().map(|h| &h.node.uid).collect::<Vec<_>>()
+            );
+        }
+        let camel_pair = filter_fts_hits_by_corpus_idf_and_semantics(
+            &morph_snap,
+            ns,
+            "cloud_llm",
+            "GrpcServer GrpcClient kontrolü nasıl çalışır",
+            true,
+            &qv,
+            Some(0.78),
+            &HashSet::new(),
+            morph_hits,
+        );
+        assert_eq!(
+            camel_pair.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-MP-1"],
+            "distinct CamelCase pair `GrpcServer GrpcClient` must form a selective conjunction"
+        );
+
+        // 4. Homogeneous corpus: unseen decomposed `snake_case` (`execute_hybrid_recall`) and
+        //    digit-prefixed (`500ms`) tokens must NOT suppress `homogeneous_majority_match`, AND
+        //    a flat-median conjunction must NOT short-circuit `homogeneous_majority_match`.
+        let mut homo_nodes = Vec::new();
+        for i in 1..=6 {
+            let title = if i == 1 {
+                "Hybrid Recall Engine Policy"
+            } else {
+                "Service Runtime Policy"
+            };
+            let body = if i == 1 {
+                "Execute hybrid recall with pg_pool and grpc_client under latency budget."
+            } else {
+                "Execute hybrid recall across service nodes."
+            };
+            homo_nodes.push(make_node(i, &format!("ADR-HOMO-{i}"), title, body));
+        }
+        let homo_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &homo_nodes {
+            homo_rcu
+                .upsert_node(None, n.clone(), make_emb(0.85), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let homo_snap = homo_rcu.load_snapshot();
+        let homo_hits: Vec<FtsSearchHit> = homo_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        let homo_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &homo_snap,
+            ns,
+            "cloud_llm",
+            "execute_hybrid_recall 500ms",
+            false,
+            &qv,
+            Some(0.84),
+            &HashSet::new(),
+            homo_hits.clone(),
+        );
+        assert_eq!(
+            homo_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-HOMO-1"],
+            "decomposed compound snake_case and digit-prefixed tokens must not block homogeneous_majority_match"
+        );
+        // Flat-median `in_vec` doc whose title satisfies `homogeneous_majority_match` (all len4
+        // tokens in title/body) must NOT be killed early by conjunction sanity failure.
+        let mut homo2_nodes = Vec::new();
+        for i in 1..=6 {
+            let title = if i == 1 {
+                "pg_pool grpc_client Routing"
+            } else {
+                "Storage Routing"
+            };
+            let body = if i == 1 {
+                "pg_pool and grpc_client routing policy."
+            } else if i <= 4 {
+                "pg_pool routing policy."
+            } else {
+                "grpc_client routing policy."
+            };
+            homo2_nodes.push(make_node(i, &format!("ADR-HM2-{i}"), title, body));
+        }
+        let hm2_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &homo2_nodes {
+            hm2_rcu
+                .upsert_node(None, n.clone(), make_emb(0.85), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let hm2_snap = hm2_rcu.load_snapshot();
+        let hm2_hits: Vec<FtsSearchHit> = homo2_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        let mut hm2_vec = HashSet::new();
+        hm2_vec.insert("ADR-HM2-1");
+        let hm2_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &hm2_snap,
+            ns,
+            "cloud_llm",
+            "pg_pool grpc_client",
+            true,
+            &qv,
+            Some(0.84),
+            &hm2_vec,
+            hm2_hits,
+        );
+        assert_eq!(
+            hm2_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-HM2-1"],
+            "conjunction sanity rejection must never short-circuit homogeneous_majority_match"
+        );
+
+        // 5. Explicit UID citation (`DEC-49AF277CBD37 why`) where the UID is absent from title/body
+        //    (so every UID token has `df == 0`) must NEVER be dropped by the early-return guard.
+        let mut uid_nodes = Vec::new();
+        uid_nodes.push(make_node(
+            1,
+            "DEC-49AF277CBD37",
+            "Umbrella Drift Policy",
+            "Why we avoid bundling unrelated axes.",
+        ));
+        for i in 2..=10 {
+            uid_nodes.push(make_node(
+                i,
+                &format!("ADR-UID-{i}"),
+                &format!("Routine Policy {i}"),
+                if i <= 3 {
+                    "Why routine checks run."
+                } else {
+                    "Standard runtime invariants."
+                },
+            ));
+        }
+        let uid_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in &uid_nodes {
+            uid_rcu
+                .upsert_node(None, n.clone(), make_emb(0.78), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let uid_snap = uid_rcu.load_snapshot();
+        let uid_hits: Vec<FtsSearchHit> = uid_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        let uid_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &uid_snap,
+            ns,
+            "cloud_llm",
+            "DEC-49AF277CBD37 why",
+            true,
+            &qv,
+            Some(0.78),
+            &HashSet::new(),
+            uid_hits,
+        );
+        assert_eq!(
+            uid_kept.iter().map(|h| h.node.uid.as_str()).collect::<Vec<_>>(),
+            vec!["DEC-49AF277CBD37"],
+            "explicit UID citation with df==0 tokens must never be dropped by early return"
+        );
+
+        // 6. Relative-to-top-hit tail pruning must preserve a `selective_code_conjunction` hit
+        //    even when a competing peer hits `disc_idf_score >= 1.50` via a rare title+body prose
+        //    word (`reconciliation`), while the higher-IDF peer still ranks ahead monotonically.
+        let mut tp_nodes = grpc_nodes.clone();
+        tp_nodes[9].title = "Reconciliation Ledger Policy".to_string();
+        tp_nodes[9].body =
+            "Enforce reconciliation across reconciliation checkpoints: reconciliation audit reconciliation reconciliation reconciliation.".to_string();
+        let tp_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for (idx, n) in tp_nodes.iter().enumerate() {
+            let sim_x = if idx == 0 || idx == 9 { 0.85 } else { 0.78 };
+            tp_rcu
+                .upsert_node(None, n.clone(), make_emb(sim_x), "2026-12-01T00:00:00Z")
+                .unwrap();
+        }
+        let tp_snap = tp_rcu.load_snapshot();
+        let tp_hits: Vec<FtsSearchHit> = tp_nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+        let tp_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+            &tp_snap,
+            ns,
+            "cloud_llm",
+            "How does grpc_server interact with grpc_client during reconciliation?",
+            true,
+            &qv,
+            Some(0.78),
+            &HashSet::new(),
+            tp_hits,
+        );
+        let tp_uids: Vec<&str> = tp_kept.iter().map(|h| h.node.uid.as_str()).collect();
+        assert!(
+            tp_uids.contains(&"ADR-GRPC-FULL") && tp_uids.contains(&"ADR-EDGE-10"),
+            "tail pruning must preserve selective_code_conjunction hit alongside disc_idf>=1.50 peer: {tp_uids:?}"
         );
     }
 }

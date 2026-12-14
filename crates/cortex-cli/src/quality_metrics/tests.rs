@@ -18,6 +18,7 @@ fn sample_event(now: u64, event_kind: &str, harness: &str, latency_ms: f64) -> Q
         revoked_count: 0,
         scip_count: 0,
         active_truncated: false,
+        code_db_timed_out: false,
         tokens_est: 0,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -851,6 +852,121 @@ fn build_version_filter_async_transcript_completed_and_locked_rotation_guards() 
     let rot_err = append_quality_metric_to_path(&sym_metrics, &cur_stop)
         .expect_err("rotation must refuse symlinked .prev");
     assert_eq!(rot_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn quality_metrics_tracks_and_alerts_on_elevated_code_db_timeouts() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-scip-to-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    for i in 0..3u64 {
+        let mut pre = sample_event(now - i, "pre_invocation", "antigravity", 65.0);
+        pre.outcome_kind = Some("emitted".to_string());
+        pre.active_count = 1;
+        pre.tokens_est = 250;
+        pre.code_db_timed_out = i < 2;
+        append_quality_metric_to_path(&metrics_path, &pre).unwrap();
+    }
+    for i in 0..2u64 {
+        let mut mcp = sample_event(now - 10 - i, "mcp_tool", "mcp-stdio", 55.0);
+        mcp.mcp_tool_name = Some("recall_context".to_string());
+        mcp.active_count = 1;
+        mcp.code_db_timed_out = i == 0;
+        append_quality_metric_to_path(&metrics_path, &mcp).unwrap();
+    }
+
+    let report = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    assert_eq!(report.pre_invocation_code_db_timeouts, 2);
+    assert_eq!(report.mcp_code_db_timeouts, 1);
+    assert!(
+        report
+            .alerts
+            .iter()
+            .any(|a| a.contains("Elevated SCIP code-DB timeout rate (3/5")),
+        "expected SCIP timeout alert, got {:?}",
+        report.alerts
+    );
+
+    // Boundary checks: <3 timeouts must not alert, exact 10.0% (3/30) must not alert,
+    // fastpath_skipped and non-recall_context MCP events must not inflate the recall timeout count,
+    // and code_db_timed_out=false must be omitted from JSONL for compact N-1 storage.
+    let raw_default = serde_json::to_string(&sample_event(now, "pre_invocation", "antigravity", 1.0))
+        .expect("serialize default event");
+    assert!(
+        !raw_default.contains("code_db_timed_out"),
+        "false code_db_timed_out must be omitted from JSONL: {raw_default}"
+    );
+    let parsed_legacy: QualityMetricEvent = serde_json::from_str(&raw_default).expect("legacy parse");
+    assert!(!parsed_legacy.code_db_timed_out);
+
+    let boundary_path = base.join("boundary.jsonl");
+    for i in 0..30u64 {
+        let mut pre = sample_event(now - i, "pre_invocation", "antigravity", 20.0);
+        pre.outcome_kind = Some("emitted".to_string());
+        pre.code_db_timed_out = i < 3; // exact 3/30 = 10.0%
+        append_quality_metric_to_path(&boundary_path, &pre).unwrap();
+    }
+    let mut skipped_to = sample_event(now - 50, "pre_invocation", "antigravity", 0.2);
+    skipped_to.fastpath_skipped = true;
+    skipped_to.outcome_kind = Some("fastpath_skipped".to_string());
+    skipped_to.code_db_timed_out = true;
+    append_quality_metric_to_path(&boundary_path, &skipped_to).unwrap();
+
+    let mut other_mcp = sample_event(now - 51, "mcp_tool", "mcp-stdio", 15.0);
+    other_mcp.mcp_tool_name = Some("cortex_socratic_explain".to_string());
+    other_mcp.code_db_timed_out = true;
+    append_quality_metric_to_path(&boundary_path, &other_mcp).unwrap();
+
+    let b_report = summarize_metrics_file_nofollow(&boundary_path, 7, now + 1).expect("boundary");
+    assert_eq!(b_report.pre_invocation_code_db_timeouts, 3);
+    assert_eq!(b_report.mcp_code_db_timeouts, 0);
+    assert!(
+        !b_report
+            .alerts
+            .iter()
+            .any(|a| a.contains("Elevated SCIP code-DB timeout rate")),
+        "exact 10.0% (3/30) and excluded fastpath/non-recall events must not alert: {:?}",
+        b_report.alerts
+    );
+
+    // Direct JSON-RPC parsing check for `build_mcp_tool_metric_event` (`code_db_timed_out`
+    // present true, absent N-1 reply, and non-recall_context tools).
+    let mcp_timeout_reply = serde_json::json!({
+        "result": {
+            "content": [{"type": "text", "text": "<cortex_context></cortex_context>"}],
+            "structuredContent": {
+                "matched_nodes": 1,
+                "revoked_count": 0,
+                "code_symbols_count": 0,
+                "code_db_timed_out": true
+            }
+        }
+    });
+    let ev_to = build_mcp_tool_metric_event("recall_context", &mcp_timeout_reply, 45.0);
+    assert!(ev_to.code_db_timed_out);
+    assert_eq!(ev_to.active_count, 1);
+
+    let mcp_legacy_reply = serde_json::json!({
+        "result": {
+            "content": [{"type": "text", "text": ""}],
+            "structuredContent": {
+                "matched_nodes": 2,
+                "revoked_count": 0,
+                "code_symbols_count": 3
+            }
+        }
+    });
+    let ev_legacy = build_mcp_tool_metric_event("recall_context", &mcp_legacy_reply, 12.0);
+    assert!(!ev_legacy.code_db_timed_out);
+    assert_eq!(ev_legacy.scip_count, 3);
+
+    let ev_other = build_mcp_tool_metric_event("cortex_socratic_explain", &mcp_timeout_reply, 8.0);
+    assert!(!ev_other.code_db_timed_out);
 
     let _ = fs::remove_dir_all(&base);
 }

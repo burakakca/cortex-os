@@ -381,6 +381,7 @@ fn df314_32_stats_quality_cli_aggregates_prev_and_rejects_prev_symlink_exit_78()
         revoked_count: 0,
         scip_count: 0,
         active_truncated: false,
+        code_db_timed_out: false,
         tokens_est: 220,
         denied_rule_id: None,
         mcp_tool_name: None,

@@ -302,6 +302,18 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
             report.excluded_other_builds
         );
     }
+    let total_scip_timeouts = report
+        .pre_invocation_code_db_timeouts
+        .saturating_add(report.mcp_code_db_timeouts);
+    if total_scip_timeouts > 0 {
+        let _ = writeln!(
+            out,
+            "  SCIP DB timeouts:   {} total (pre_invocation={}, mcp={})",
+            total_scip_timeouts,
+            report.pre_invocation_code_db_timeouts,
+            report.mcp_code_db_timeouts,
+        );
+    }
     if !report.stop_outcomes.is_empty() {
         let stop_summary: Vec<String> = report
             .stop_outcomes
@@ -509,6 +521,7 @@ mod tests {
                 revoked_count: 0,
                 scip_count: 0,
                 active_truncated: false,
+                code_db_timed_out: false,
                 tokens_est: 0,
                 denied_rule_id: None,
                 mcp_tool_name: None,
@@ -555,6 +568,7 @@ mod tests {
             revoked_count: 0,
             scip_count: 0,
             active_truncated: false,
+            code_db_timed_out: false,
             tokens_est: if active_count > 0 { 220 } else { 0 },
             denied_rule_id: None,
             mcp_tool_name: None,
@@ -625,6 +639,21 @@ mod tests {
         assert!(
             alert_pos < advisory_pos,
             "ALERT lines must render before ADVISORY lines:\n{combined_rendered}"
+        );
+        assert!(
+            !combined_rendered.contains("SCIP DB timeouts:"),
+            "zero SCIP timeouts must not render timeout line:\n{combined_rendered}"
+        );
+
+        let mut scip_to_ev = make_pre_invocation("emitted", 1);
+        scip_to_ev.code_db_timed_out = true;
+        append_quality_metric_to_path(&metrics_path, &scip_to_ev).expect("append scip timeout");
+        let scip_report =
+            summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize scip");
+        let scip_rendered = format_stats_quality_report(&scip_report);
+        assert!(
+            scip_rendered.contains("SCIP DB timeouts:   1 total (pre_invocation=1, mcp=0)"),
+            "expected SCIP timeout summary line:\n{scip_rendered}"
         );
 
         let _ = fs::remove_dir_all(&base);

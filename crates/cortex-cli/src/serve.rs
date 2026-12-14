@@ -12,7 +12,10 @@ pub mod rpc_admin;
 pub mod rpc_handlers;
 pub mod session_dedup;
 
-pub use lifecycle::{acquire_daemon_listener, serve_with_listener, validate_hello_frame};
+pub use lifecycle::{
+    acquire_daemon_listener, acquire_daemon_listener_guarded, serve_with_listener,
+    validate_hello_frame,
+};
 pub use session_dedup::{derive_session_nonce_hex, SessionDedupCache, MAX_SESSION_DEDUP_ENTRIES};
 
 use crate::ipc::{
@@ -117,6 +120,7 @@ pub struct BackendRecallParams {
 pub struct BackendRecallOutput {
     pub envelope: RecallEnvelopeData,
     pub code_db_latency_us: u64,
+    pub code_db_timed_out: bool,
     pub node_wal_seqs: HashMap<String, u64>,
 }
 
@@ -178,6 +182,8 @@ pub trait RecallBackend: Send + Sync + 'static {
     fn as_cortex_backend(&self) -> Option<&CortexCoreBackend> {
         None
     }
+
+    fn on_listener_ready(&self, _local_endpoint_verified: bool) {}
 
     fn on_graceful_shutdown(&self) -> Result<(), String> {
         Ok(())
@@ -244,6 +250,7 @@ pub struct CortexCoreBackend {
     pub(crate) scip_coordinator: Arc<WorkspaceScipCoordinator<RunScipResponse>>,
     pub(crate) ingest_worker: ingest_worker::TranscriptIngestWorker,
     pub(crate) embedder_mode: crate::neural_embed::EmbedderSelectionMode,
+    pub(crate) local_endpoint_verified: AtomicBool,
 }
 
 impl CortexCoreBackend {
@@ -263,6 +270,7 @@ impl CortexCoreBackend {
             scip_coordinator: Arc::new(WorkspaceScipCoordinator::new(DEFAULT_DEBOUNCE_WINDOW)),
             ingest_worker,
             embedder_mode: crate::neural_embed::EmbedderSelectionMode::Auto,
+            local_endpoint_verified: AtomicBool::new(false),
         }
     }
 
@@ -587,7 +595,10 @@ impl Default for DaemonConfig {
             local_endpoint_verified: false,
             expected_version: PROTOCOL_VERSION.to_string(),
             expected_build_hash: compute_binary_build_hash().to_string(),
-            code_db_sub_budget: Duration::from_millis(15),
+            // Hard abort ceiling for per-query SCIP SQLite work (armed after query embedding).
+            // Gives cold PathStatsLruCache skip-scans headroom while warm queries stay well below
+            // the 15 ms P95 latency SLO.
+            code_db_sub_budget: Duration::from_millis(40),
         }
     }
 }

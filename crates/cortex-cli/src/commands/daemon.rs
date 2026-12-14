@@ -16,7 +16,8 @@ use crate::ipc::{resolve_default_socket_path, ClientConnectOptions, IpcClient};
 use crate::mcp_stdio::{run_mcp_stdio_loop, McpBridgeConfig};
 use crate::runtime_init::{build_tokio_runtime, CommandInitPolicy, SubcommandLazyResource};
 use crate::serve::{
-    acquire_daemon_listener, serve_with_listener, CortexCoreBackend, DaemonConfig, DaemonState,
+    acquire_daemon_listener_guarded, serve_with_listener, CortexCoreBackend, DaemonConfig,
+    DaemonState,
 };
 use crate::model_install::{
     EMBEDDED_TOOLCHAINS_LOCK_JSON, ModelInstallOptions, ModelLockSource, install_model_artifacts,
@@ -202,8 +203,10 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
         Arc::new(resolve_cortex_git_token_path),
     ));
 
-    let res = rt.block_on(async move {
-        let listener = acquire_daemon_listener(&cfg)?;
+    let mut socket_guard = None;
+    let res = rt.block_on(async {
+        let (listener, guard) = acquire_daemon_listener_guarded(&cfg)?;
+        socket_guard = guard;
         let shutdown_sigint = Arc::clone(&state.shutdown_flag);
         tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
@@ -225,6 +228,7 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
         serve_with_listener(listener, state).await
     });
     rt.shutdown_timeout(Duration::from_secs(3));
+    drop(socket_guard);
 
     match res {
         Ok(()) => ExitCode::from(EXIT_OK),

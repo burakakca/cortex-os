@@ -10,7 +10,8 @@ use super::code_search_rank::{
     CandidateCollector, SELECT_OUTGOING_RELS_SQL, TargetGroup, collect_outgoing_rels,
 };
 pub(crate) use super::code_search_stats::{
-    WorkspacePathStats, compute_workspace_path_stats, compute_workspace_path_stats_for_pool,
+    WorkspacePathStats, compute_workspace_path_index_for_pool, compute_workspace_path_index_only,
+    compute_workspace_path_stats, compute_workspace_path_stats_for_pool,
 };
 use crate::retrieval::normalize_retrieval_egress;
 use rusqlite::{Connection, params};
@@ -483,13 +484,13 @@ pub fn resolve_unambiguous_scip_paths_for_query(
         return Ok(Vec::new());
     }
     let effective_egress = normalize_retrieval_egress(egress_mode);
-    let stats = compute_workspace_path_stats(conn, namespace, effective_egress)?;
+    let stats = compute_workspace_path_index_only(conn, namespace, effective_egress)?;
     Ok(resolve_unambiguous_scip_paths_from_stats(&stats, &spec, max_paths))
 }
 
 /// Pool-cached variant of [`resolve_unambiguous_scip_paths_for_query`], sharing the pool's
 /// `Arc<WorkspacePathStats>` cache with SCIP symbol search so consecutive lookups perform zero
-/// duplicate `scip_symbols` path scans.
+/// duplicate `scip_symbols` path scans and cold misses skip the symbol-DF scan.
 pub fn resolve_unambiguous_scip_paths_for_pool(
     conn: &crate::db::PooledConnection,
     namespace: &str,
@@ -504,6 +505,6 @@ pub fn resolve_unambiguous_scip_paths_for_pool(
     if spec.path_cores.is_empty() {
         return Ok(Vec::new());
     }
-    let stats = compute_workspace_path_stats_for_pool(conn, namespace, egress_mode)?;
+    let stats = compute_workspace_path_index_for_pool(conn, namespace, egress_mode)?;
     Ok(resolve_unambiguous_scip_paths_from_stats(&stats, &spec, max_paths))
 }

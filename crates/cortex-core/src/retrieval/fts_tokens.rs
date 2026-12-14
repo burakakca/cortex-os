@@ -505,6 +505,22 @@ pub(crate) fn for_each_fts_token(
     buf: &mut String,
     mut emit: impl FnMut(&str, bool, bool, bool) -> bool,
 ) {
+    for_each_fts_token_cased(
+        text,
+        is_query,
+        buf,
+        |low, _raw, is_code, is_acronym, is_pure_num| emit(low, is_code, is_acronym, is_pure_num),
+    );
+}
+
+/// Variant of [`for_each_fts_token`] that also yields the original cased slice (`raw_tok`) so
+/// query-side token analysis can inspect `CamelCase` word boundaries before lowercasing.
+pub(crate) fn for_each_fts_token_cased(
+    text: &str,
+    is_query: bool,
+    buf: &mut String,
+    mut emit: impl FnMut(&str, &str, bool, bool, bool) -> bool,
+) {
     let nfc = crate::util::nfc_cow(text);
     let text = nfc.as_ref();
     let bytes = text.as_bytes();
@@ -512,7 +528,7 @@ pub(crate) fn for_each_fts_token(
     let flush = |start_idx: usize,
                  end_idx: usize,
                  buf: &mut String,
-                 emit: &mut dyn FnMut(&str, bool, bool, bool) -> bool|
+                 emit: &mut dyn FnMut(&str, &str, bool, bool, bool) -> bool|
      -> bool {
         let tok = &text[start_idx..end_idx];
         lower_token_into(tok, buf);
@@ -531,12 +547,12 @@ pub(crate) fn for_each_fts_token(
             });
         if is_dotfile {
             buf.insert(0, '.');
-            if !emit(buf.as_str(), true, false, false) {
+            if !emit(buf.as_str(), tok, true, false, false) {
                 return false;
             }
             if !is_query {
                 let plain = &buf[1..];
-                if !emit(plain, false, false, false) {
+                if !emit(plain, tok, false, false, false) {
                     return false;
                 }
             }
@@ -569,7 +585,7 @@ pub(crate) fn for_each_fts_token(
         } else {
             false
         };
-        emit(buf.as_str(), is_direct_code, is_acronym, is_pure_num)
+        emit(buf.as_str(), tok, is_direct_code, is_acronym, is_pure_num)
     };
 
     for (idx, ch) in text.char_indices() {

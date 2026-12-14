@@ -19,7 +19,6 @@ use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -117,9 +116,11 @@ use cortex_core::xml_safe::xml_escape;
 /// Render the canonical macOS `~/Library/LaunchAgents/com.cortex.serve.plist` LaunchAgent.
 ///
 /// Runs `cortex serve --socket <socket_path>` directly as the user's UID (`RunAtLoad` +
-/// `KeepAlive`, `Umask=0077`) rather than `<key>Sockets</key>` launchd-bound sockets: on macOS,
-/// launchd-bound sockets inherit PID 1 (`UID 0`) kernel `LOCAL_PEERCRED`, which fail-closed UDS
-/// clients reject (`UDS peer_cred UID 0 does not match EUID <user>`).
+/// `KeepAlive`, `ProcessType=Interactive`, `Umask=0077`) rather than `<key>Sockets</key>`
+/// launchd-bound sockets: on macOS, launchd-bound sockets inherit PID 1 (`UID 0`) kernel
+/// `LOCAL_PEERCRED`, which fail-closed UDS clients reject (`UDS peer_cred UID 0 does not match
+/// EUID <user>`). Setting `ProcessType=Interactive` prevents macOS `launchd` from throttling
+/// synchronous neural embedding and SQLite recall onto background efficiency cores.
 pub fn render_macos_launchd_plist(
     cortex_bin: &Path,
     cortex_home: &Path,
@@ -158,6 +159,8 @@ pub fn render_macos_launchd_plist(
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>{stdout_log}</string>
     <key>StandardErrorPath</key>
@@ -743,27 +746,34 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
-                    if fs::symlink_metadata(&socket_path)
-                        .is_ok_and(|m| m.file_type().is_socket())
-                    {
-                        let _ = fs::remove_file(&socket_path);
-                    }
-                    let mut boot = Command::new("launchctl")
-                        .args(["bootstrap", &domain, &plist])
-                        .output();
-                    if matches!(&boot, Ok(o) if !o.status.success()) {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                        boot = Command::new("launchctl")
+                    if is_socket_listening(&socket_path) {
+                        format!(
+                            "wrote plist; an active daemon is still listening on {} — stop it first and run `cortex service start`",
+                            socket_path.display()
+                        )
+                    } else {
+                        let _ = Command::new("launchctl")
+                            .args(["enable", &domain_service])
+                            .output();
+                        let mut boot = Command::new("launchctl")
                             .args(["bootstrap", &domain, &plist])
                             .output();
-                    }
-                    match boot {
-                        Ok(o) if o.status.success() => "launchd service bootstrapped".to_string(),
-                        Ok(o) => format!(
-                            "wrote plist; run `launchctl bootstrap {domain} {plist}` manually ({})",
-                            String::from_utf8_lossy(&o.stderr).trim()
-                        ),
-                        Err(e) => format!("wrote plist; launchctl invocation skipped ({e})"),
+                        if matches!(&boot, Ok(o) if !o.status.success()) {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            boot = Command::new("launchctl")
+                                .args(["bootstrap", &domain, &plist])
+                                .output();
+                        }
+                        match boot {
+                            Ok(o) if o.status.success() => {
+                                "launchd service bootstrapped".to_string()
+                            }
+                            Ok(o) => format!(
+                                "wrote plist; run `launchctl bootstrap {domain} {plist}` manually ({})",
+                                String::from_utf8_lossy(&o.stderr).trim()
+                            ),
+                            Err(e) => format!("wrote plist; launchctl invocation skipped ({e})"),
+                        }
                     }
                 }
                 ServicePlatform::LinuxSystemd => {
@@ -1163,6 +1173,7 @@ mod tests {
         assert!(!plist_disk.contains("--launchd-socket"));
         assert!(!plist_disk.contains("<key>Sockets</key>"));
         assert!(plist_disk.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(plist_disk.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
 
         let (expected_socket, expected_service) = render_linux_systemd_units(
             Path::new("%h/.local/bin/cortex"),

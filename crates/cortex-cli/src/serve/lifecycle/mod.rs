@@ -11,10 +11,11 @@ use crate::ipc::peer_process::{
     inspect_peer_process_origin_trace, PeerCredentials, PeerTraceInspection,
 };
 use crate::ipc::{
-    activate_launchd_listener, bind_unix_socket_0600, constant_time_eq, notify_systemd_ready,
-    read_ws_cap_token_file, resolve_client_egress_mode, resolve_logical_workspace_namespace,
-    try_activate_systemd_listen_fds, verify_stream_peer_credentials, FramedUdsConn, HelloAck,
-    HelloFrame, IpcRequest, IpcResponse, SCHEMA_VERSION,
+    activate_launchd_listener, bind_unix_socket_0600, bind_unix_socket_0600_locked,
+    constant_time_eq, notify_systemd_ready, read_ws_cap_token_file, resolve_client_egress_mode,
+    resolve_logical_workspace_namespace, try_activate_systemd_listen_fds,
+    verify_stream_peer_credentials, BoundSocketGuard, FramedUdsConn, HelloAck, HelloFrame,
+    IpcRequest, IpcResponse, SCHEMA_VERSION,
 };
 use crate::runtime_init::active_quant_profile_id;
 use dispatch::dispatch_authenticated_request;
@@ -35,6 +36,22 @@ pub fn acquire_daemon_listener(config: &DaemonConfig) -> io::Result<UnixListener
         return Ok(inherited);
     }
     bind_unix_socket_0600(&config.socket_path)
+}
+
+/// Acquire the daemon `UnixListener` together with an optional [`BoundSocketGuard`] (present for
+/// self-bound UDS sockets so the daemon holds its exclusive lock until exit and unlinks its exact
+/// socket inode on graceful shutdown; `None` for OS-owned `launchd`/`systemd` sockets).
+pub fn acquire_daemon_listener_guarded(
+    config: &DaemonConfig,
+) -> io::Result<(UnixListener, Option<BoundSocketGuard>)> {
+    if let Some(name) = config.launchd_socket_name.as_deref() {
+        return Ok((activate_launchd_listener(name)?, None));
+    }
+    if let Some(inherited) = try_activate_systemd_listen_fds()? {
+        return Ok((inherited, None));
+    }
+    let (listener, guard) = bind_unix_socket_0600_locked(&config.socket_path)?;
+    Ok((listener, Some(guard)))
 }
 
 /// Validate a `HELLO` handshake frame without OS peer credentials (fail-closed: `peer_privilege_verified = false`).
@@ -377,6 +394,9 @@ pub async fn serve_with_listener(
     if state.config.systemd_notify {
         let _ = notify_systemd_ready()?;
     }
+    state
+        .backend
+        .on_listener_ready(state.config.local_endpoint_verified);
 
     let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DAEMON_CONNS));
 
