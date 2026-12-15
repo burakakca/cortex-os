@@ -121,20 +121,37 @@ Start a new service or library with full protection using the default `~/.cortex
 
 Install a **single canonical `cortex` binary** onto `PATH` (avoiding `DOC-11` dual-binary `PATH` shadowing), either from a SHA-256-verified prebuilt release archive (fastest) or from source (`mise` + `Cargo`):
 
+| Distribution Target | Channel | Requirements & Notes |
+| :--- | :--- | :--- |
+| **macOS Apple Silicon (`aarch64-apple-darwin`)** | [`scripts/install.sh`](../scripts/install.sh) / GitHub Release `.tar.gz` | macOS `11.0+`; native Apple Accelerate F16/F32 (`libSystem`/`Accelerate` only). |
+| **macOS Intel (`x86_64-apple-darwin`)** | [`scripts/install.sh`](../scripts/install.sh) / GitHub Release `.tar.gz` | macOS `11.0+`; native Apple Accelerate F16/F32 (`libSystem`/`Accelerate` only). |
+| **Linux x86_64 (`x86_64-unknown-linux-gnu`)** | [`scripts/install.sh`](../scripts/install.sh) / GitHub Release `.tar.gz` | `glibc >= 2.39` (e.g., Ubuntu 24.04+, Debian 13+, Fedora 40+) with `$ORIGIN` `RUNPATH` for dynamic ORT `1.31.0`. Install `bubblewrap` and `fuse-overlayfs` for local SCIP sandboxes (`DOC-03`). |
+| **Linux Static musl CI Container (`linux/amd64`)** | GHCR `ghcr.io/burakakca/cortex-ci:<tag>-musl` ([`Dockerfile.ci`](../Dockerfile.ci)) | Minimal Alpine `3.24` non-root (`UID 10001`) stateless `ci-check` image (`--no-default-features`, zero `DT_NEEDED`); optional `scip-toolchains` target and `linux/arm64` images build cleanly from `Dockerfile.ci`. |
+| **Other Linux Targets (`aarch64-unknown-linux-gnu`, `glibc < 2.39`, musl workstation)** | Build from source (Option C) or [`scripts/build-linux-gnu-manylinux228.sh`](../scripts/build-linux-gnu-manylinux228.sh) | Use Cargo with pinned Rust `1.100.0` (or `cargo-zigbuild` for `manylinux_2_28` `glibc <= 2.28` tarballs). |
+
 ```bash
 # Option A (Prebuilt GitHub Release binary — recommended for fast setup):
-#   Downloads and SHA-256-verifies the release tarball for macOS (arm64/x86_64) or Linux (x86_64 glibc)
+#   Downloads SHA256SUMS.txt + the matching release archive over HTTPS (TLS 1.2+),
+#   verifies SHA-256 before extraction, smoke-tests `cortex --version`, and installs
+#   atomically into ~/.local/bin/cortex.
 curl -fsSL https://raw.githubusercontent.com/burakakca/cortex-os/main/scripts/install.sh | sh
 cortex --version
 
-# Option B (Manual GitHub Release download):
-#   Download `cortex-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` for one of the 3 CI-published targets
-#   (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-apple-darwin`), verify its SHA-256
-#   digest, place `cortex` on PATH, and confirm `cortex --version`.
-#   (Static `linux-musl` ships in the `linux/amd64` GHCR `cortex-ci` image via `Dockerfile.ci`;
-#    other Linux targets such as `aarch64-unknown-linux-gnu` or older glibc distros build from source via Option C.)
+# Optional version pinning and custom install directory (flags or env vars):
+#   curl -fsSL https://raw.githubusercontent.com/burakakca/cortex-os/main/scripts/install.sh \
+#     | sh -s -- --version v3.20.0 --install-dir "$HOME/.local/bin"
+#   (Equivalent env vars: CORTEX_VERSION=v3.20.0 CORTEX_INSTALL_DIR="$HOME/.local/bin")
 
-# Option C (From source — recommended for contributors & local builds):
+# Option B (Manual GitHub Release download & checksum verification):
+#   Download `cortex-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` for one of the 3 CI-published targets
+#   (`aarch64-apple-darwin`, `x86_64-apple-darwin`, or `x86_64-unknown-linux-gnu`), then verify:
+#   macOS: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+#   Linux: sha256sum -c --ignore-missing SHA256SUMS.txt
+#   tar -xzf "cortex-<tag>-<target>.tar.gz"
+#   install -m 0755 "cortex-<tag>-<target>/cortex" "$HOME/.local/bin/cortex"
+#   cortex --version --ast-grep
+
+# Option C (From source — recommended for contributors & unsupported prebuilt targets):
 #   Activates pinned toolchains (Rust 1.100.0, Node 26.13.1, pnpm 10.26.0, Python 3.15.2, Go 1.27.4)
 #   and installs ~/.cargo/bin/cortex deterministically
 mise install
@@ -145,7 +162,7 @@ mise exec -- cargo install --path crates/cortex-cli --locked --force
 cortex service install
 ```
 
-*(Live hooks and stateless offline recall work even before starting `cortex serve`. For persistent OS socket activation and lifecycle management, use `cortex service install|start|stop|restart`; see [Integrations, CI Governance & Isolation](./integrations-and-isolation.md).)*
+*(Live hooks and stateless offline recall work even before starting `cortex serve`. When upgrading an existing installation, run `cortex upgrade --restart-service` in managed repositories and reload long-lived IDE MCP servers to avoid `EXIT 76` `BUILD_HASH_MISMATCH`. For persistent OS socket activation and lifecycle management, use `cortex service install|start|stop|restart`; see [Integrations, CI Governance & Isolation](./integrations-and-isolation.md).)*
 
 ### Step 2: Initialize Your Repository & Harness (One Command)
 

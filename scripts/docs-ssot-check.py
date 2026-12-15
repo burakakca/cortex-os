@@ -578,10 +578,32 @@ def main() -> int:
 
     mise_path = root / "mise.toml"
     if mise_path.is_file():
-        line1 = (mise_path.read_text(encoding="utf-8").splitlines() or [""])[0]
+        mise_text = mise_path.read_text(encoding="utf-8")
+        line1 = (mise_text.splitlines() or [""])[0]
         for ver_found in re.findall(r"\bv?(\d+\.\d+\.\d+)\b", line1):
             if ver_found != ws_ver:
                 fail(mise_path, 1, "G6-MANIFESTS", f"mise.toml:1 hardcodes outdated version '{ver_found}' (workspace is '{ws_ver}')")
+
+    rt_path = root / "rust-toolchain.toml"
+    if rt_path.is_file():
+        rt_channel = tomllib.loads(rt_path.read_text(encoding="utf-8")).get("toolchain", {}).get("channel")
+        if isinstance(rt_channel, str) and re.fullmatch(r"\d+\.\d+\.\d+", rt_channel):
+            if mise_path.is_file():
+                mise_rust = tomllib.loads(mise_path.read_text(encoding="utf-8")).get("tools", {}).get("rust")
+                if mise_rust != rt_channel:
+                    fail(mise_path, 1, "G6-MANIFESTS", f"mise.toml tools.rust ({mise_rust!r}) != rust-toolchain.toml ({rt_channel!r})")
+            if df_path.is_file():
+                for idx, line in enumerate(df_path.read_text(encoding="utf-8").splitlines(), 1):
+                    if m := re.match(r"^\s*FROM\s+rust:(\d+\.\d+\.\d+)-", line):
+                        if m.group(1) != rt_channel:
+                            fail(df_path, idx, "G6-MANIFESTS", f"Dockerfile.ci rust:{m.group(1)} != rust-toolchain.toml ({rt_channel})")
+            for wf_rel in (".github/workflows/rust-ci.yml", ".github/workflows/release.yml"):
+                wf_path = root / wf_rel
+                if wf_path.is_file():
+                    for idx, line in enumerate(wf_path.read_text(encoding="utf-8").splitlines(), 1):
+                        if m := re.match(r'^\s*(RUST_TOOLCHAIN|RUSTUP_TOOLCHAIN)\s*:\s*["\']?(\d+\.\d+\.\d+)["\']?\s*$', line):
+                            if m.group(2) != rt_channel:
+                                fail(wf_path, idx, "G6-MANIFESTS", f"{m.group(1)}={m.group(2)} != rust-toolchain.toml ({rt_channel})")
 
     elapsed = time.monotonic() - t0
     if violations:

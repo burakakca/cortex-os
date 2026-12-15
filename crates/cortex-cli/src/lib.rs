@@ -52,7 +52,7 @@ pub const CORTEX_CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CORTEX_BUILD_VERSION: &str = env!("CORTEX_BUILD_VERSION");
 /// Layer 1 short Git commit SHA (`10` hex chars, or `"nogit"` in archive/container builds).
 pub const CORTEX_GIT_SHA: &str = env!("CORTEX_GIT_SHA");
-/// Layer 1 `git describe --tags --always --dirty` output at build time.
+/// Layer 1 `git describe --tags --match v[0-9]* --always --dirty` output at build time.
 pub const CORTEX_GIT_DESCRIBE: &str = env!("CORTEX_GIT_DESCRIBE");
 
 #[cfg(test)]
@@ -96,9 +96,17 @@ mod tests {
         );
         assert!(!CORTEX_GIT_DESCRIBE.is_empty());
         assert!(
+            !CORTEX_GIT_DESCRIBE.starts_with("models-"),
+            "non-release model tags must never pollute CORTEX_GIT_DESCRIBE: `{CORTEX_GIT_DESCRIBE}`"
+        );
+        assert!(
             CORTEX_BUILD_VERSION == pkg_ver
                 || CORTEX_BUILD_VERSION.starts_with(&format!("{pkg_ver}+")),
             "CORTEX_BUILD_VERSION must equal `{pkg_ver}` or `{pkg_ver}+<describe>`, got `{CORTEX_BUILD_VERSION}`"
+        );
+        assert!(
+            !CORTEX_BUILD_VERSION.contains("models-"),
+            "non-release model tags must never pollute CORTEX_BUILD_VERSION: `{CORTEX_BUILD_VERSION}`"
         );
 
         let sarif = build_tier1_sarif_log("cortex-ci", &[], &[]);

@@ -37,7 +37,7 @@ if objdump -T "${DIST_DIR}/cortex" | grep -E 'GLIBC_2\.(29|3[0-9]|4[0-9])' ; the
 fi
 
 # Verify DT_RUNPATH includes $ORIGIN so libonnxruntime.so loads alongside binary
-if ! readelf -d "${DIST_DIR}/cortex" | grep -E '(RUNPATH|RPATH).*\$ORIGIN' ; then
+if ! readelf -d "${DIST_DIR}/cortex" | grep -E "(RUNPATH|RPATH).*\\\$ORIGIN" ; then
   echo "ERROR: Missing \$ORIGIN RUNPATH for portable libonnxruntime.so loading" >&2
   exit 1
 fi

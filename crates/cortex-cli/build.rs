@@ -2,7 +2,7 @@
 //!
 //! Emits:
 //! - `CORTEX_GIT_SHA`: 10-char short commit SHA (`git rev-parse --short=10 HEAD`, fallback `"nogit"`).
-//! - `CORTEX_GIT_DESCRIBE`: `git describe --tags --always --dirty` (fallback `CARGO_PKG_VERSION`).
+//! - `CORTEX_GIT_DESCRIBE`: `git describe --tags --match v[0-9]* --always --dirty` (fallback `CARGO_PKG_VERSION`).
 //! - `CORTEX_BUILD_VERSION`:
 //!   - Exact clean release tag (`v<CARGO_PKG_VERSION>` == `HEAD` and clean): `"<CARGO_PKG_VERSION>"`
 //!   - Commits ahead of tag, untagged commit, or dirty tree: `"<CARGO_PKG_VERSION>+<metadata>"`
@@ -33,7 +33,10 @@ fn main() {
     let git_describe = if git_sha == "nogit" {
         pkg_version.clone()
     } else {
-        run_git(&repo_root, &["describe", "--tags", "--always", "--dirty"])
+        run_git(
+            &repo_root,
+            &["describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty"],
+        )
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| pkg_version.clone())
     };

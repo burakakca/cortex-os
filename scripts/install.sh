@@ -79,12 +79,22 @@ if [ -n "$REQUESTED_VERSION" ]; then
         v*) TAG="$REQUESTED_VERSION" ;;
         *)  TAG="v${REQUESTED_VERSION}" ;;
     esac
-    if ! printf '%s\n' "$TAG" | awk 'NR == 1 && /^v[0-9]+\.[0-9]+\.[0-9]+$/ { ok = 1 } END { exit(NR == 1 && ok ? 0 : 1) }'; then
+    if ! printf '%s\n' "$TAG" | LC_ALL=C awk 'NR == 1 && /^v[0-9]+\.[0-9]+\.[0-9]+$/ { ok = 1 } END { exit(NR == 1 && ok ? 0 : 1) }'; then
         die "invalid version '${REQUESTED_VERSION}' (expected SemVer X.Y.Z or vX.Y.Z)"
     fi
 else
     TAG=""
 fi
+
+has_glibc() {
+    if command -v getconf >/dev/null 2>&1 && getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+        return 0
+    fi
+    if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qiE 'glibc|gnu libc'; then
+        return 0
+    fi
+    return 1
+}
 
 detect_target() {
     os="$(uname -s)"
@@ -97,7 +107,7 @@ detect_target() {
             printf '%s' "x86_64-apple-darwin"
             ;;
         Linux:x86_64|Linux:amd64)
-            if [ -e /lib/ld-musl-x86_64.so.1 ] || (command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl); then
+            if ! has_glibc && { [ -e /lib/ld-musl-x86_64.so.1 ] || (command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl); }; then
                 die "musl Linux detected; prebuilt Linux release tarballs target glibc (x86_64-unknown-linux-gnu). Use the cortex-ci container image or build from source (see CONTRIBUTING.md)."
             fi
             printf '%s' "x86_64-unknown-linux-gnu"
@@ -112,7 +122,7 @@ download_file() {
     url="$1"
     dest="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 1 -o "$dest" "$url" \
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --retry 3 --retry-delay 1 -o "$dest" "$url" \
             || die "failed downloading ${url}"
     elif command -v wget >/dev/null 2>&1; then
         wget -q --secure-protocol=TLSv1_2 --https-only -O "$dest" "$url" \
@@ -125,17 +135,28 @@ download_file() {
 compute_sha256() {
     file="$1"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$file" | awk '{ print tolower($1) }'
+        sha256sum "$file" | LC_ALL=C awk '{ print tolower($1) }'
     elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$file" | awk '{ print tolower($1) }'
+        shasum -a 256 "$file" | LC_ALL=C awk '{ print tolower($1) }'
     else
         die "neither sha256sum nor shasum is installed; cannot verify archive integrity"
     fi
 }
 
+command -v awk >/dev/null 2>&1 || die "awk is required to verify SHA256SUMS.txt"
+command -v tar >/dev/null 2>&1 || die "tar is required to extract release archives"
+command -v mktemp >/dev/null 2>&1 || die "mktemp is required for atomic installation"
+
 TARGET="$(detect_target)"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cortex-install.XXXXXX")"
+TMP_BASE="${TMPDIR:-/tmp}"
+while [ "$TMP_BASE" != "/" ]; do
+    case "$TMP_BASE" in
+        */) TMP_BASE="${TMP_BASE%/}" ;;
+        *)  break ;;
+    esac
+done
+TMP_DIR="$(mktemp -d "${TMP_BASE}/cortex-install.XXXXXX")"
 chmod 700 "$TMP_DIR"
 STAGE_BIN=""
 
@@ -162,12 +183,17 @@ download_file "$SUMS_URL" "$SUMS_FILE"
 
 if [ -n "$TAG" ]; then
     ARCHIVE="cortex-${TAG}-${TARGET}.tar.gz"
-    MATCH_LINE="$(awk -v arch="$ARCHIVE" '
+    MATCH_LINE="$(LC_ALL=C awk -v arch="$ARCHIVE" '
         { sub(/\r$/, "") }
-        NF == 2 && $2 == arch {
-            if (length($1) != 64 || $1 !~ /^[0-9a-f]+$/) exit 2
-            count++
-            line = $1 " " $2
+        NF == 2 {
+            sum = tolower($1)
+            name = $2
+            sub(/^\*/, "", name)
+            if (name == arch) {
+                if (length(sum) != 64 || sum !~ /^[0-9a-f]+$/) exit 2
+                count++
+                line = sum " " name
+            }
         }
         END {
             if (count != 1) exit 1
@@ -175,16 +201,18 @@ if [ -n "$TAG" ]; then
         }
     ' "$SUMS_FILE")" || die "could not find a unique valid SHA-256 entry for ${ARCHIVE} in SHA256SUMS.txt"
 else
-    MATCH_LINE="$(awk -v suffix="-${TARGET}.tar.gz" '
+    MATCH_LINE="$(LC_ALL=C awk -v suffix="-${TARGET}.tar.gz" '
         { sub(/\r$/, "") }
         NF == 2 {
+            sum = tolower($1)
             name = $2
+            sub(/^\*/, "", name)
             if (substr(name, 1, 8) == "cortex-v" && length(name) > length(suffix) + 8 && substr(name, length(name) - length(suffix) + 1) == suffix) {
                 tag = substr(name, 8, length(name) - 7 - length(suffix))
                 if (tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
-                    if (length($1) != 64 || $1 !~ /^[0-9a-f]+$/) exit 2
+                    if (length(sum) != 64 || sum !~ /^[0-9a-f]+$/) exit 2
                     count++
-                    line = $1 " " name " " tag
+                    line = sum " " name " " tag
                 }
             }
         }
@@ -193,11 +221,11 @@ else
             print line
         }
     ' "$SUMS_FILE")" || die "could not resolve a unique latest archive for ${TARGET} from SHA256SUMS.txt"
-    ARCHIVE="$(printf '%s\n' "$MATCH_LINE" | awk '{ print $2 }')"
-    TAG="$(printf '%s\n' "$MATCH_LINE" | awk '{ print $3 }')"
+    ARCHIVE="$(printf '%s\n' "$MATCH_LINE" | LC_ALL=C awk '{ print $2 }')"
+    TAG="$(printf '%s\n' "$MATCH_LINE" | LC_ALL=C awk '{ print $3 }')"
 fi
 
-EXPECTED_SHA="$(printf '%s\n' "$MATCH_LINE" | awk '{ print $1 }')"
+EXPECTED_SHA="$(printf '%s\n' "$MATCH_LINE" | LC_ALL=C awk '{ print $1 }')"
 ARCHIVE_URL="${RELEASES_BASE}/download/${TAG}/${ARCHIVE}"
 ARCHIVE_FILE="${TMP_DIR}/${ARCHIVE}"
 
@@ -205,7 +233,7 @@ printf 'Downloading %s...\n' "$ARCHIVE_URL"
 download_file "$ARCHIVE_URL" "$ARCHIVE_FILE"
 
 ACTUAL_SHA="$(compute_sha256 "$ARCHIVE_FILE")"
-if ! printf '%s\n' "$ACTUAL_SHA" | awk 'NR == 1 && length($0) == 64 && $0 ~ /^[0-9a-f]+$/ { ok = 1 } END { exit(NR == 1 && ok ? 0 : 1) }'; then
+if ! printf '%s\n' "$ACTUAL_SHA" | LC_ALL=C awk 'NR == 1 && length($0) == 64 && $0 ~ /^[0-9a-f]+$/ { ok = 1 } END { exit(NR == 1 && ok ? 0 : 1) }'; then
     die "computed SHA-256 digest is malformed: '${ACTUAL_SHA}'"
 fi
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
@@ -233,6 +261,7 @@ mkdir -p "$INSTALL_DIR"
 if [ ! -d "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
     die "install target is not a real directory: ${INSTALL_DIR}"
 fi
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
 
 DEST_BIN="${INSTALL_DIR}/cortex"
 if [ -L "$DEST_BIN" ]; then
@@ -240,6 +269,10 @@ if [ -L "$DEST_BIN" ]; then
 fi
 if [ -d "$DEST_BIN" ] || { [ -e "$DEST_BIN" ] && [ ! -f "$DEST_BIN" ]; }; then
     die "refusing to overwrite non-regular install target: ${DEST_BIN}"
+fi
+WAS_INSTALLED=0
+if [ -f "$DEST_BIN" ]; then
+    WAS_INSTALLED=1
 fi
 
 STAGE_BIN="$(mktemp "${INSTALL_DIR}/.cortex.install.XXXXXX")"
@@ -253,16 +286,54 @@ STAGE_BIN=""
 
 printf 'Installed %s -> %s\n' "$VERSION_OUT" "$DEST_BIN"
 
-case ":${PATH:-}:" in
-    *":${INSTALL_DIR}:"*)
-        ;;
-    *)
-        printf '\nNote: %s is not on your PATH. Add it to your shell profile:\n' "$INSTALL_DIR"
-        printf '  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
-        ;;
-esac
+on_path=0
+other_bins=""
+seen_other_bins=""
+if [ -n "${PATH:-}" ]; then
+    remaining="${PATH}:"
+    while [ -n "$remaining" ]; do
+        p="${remaining%%:*}"
+        remaining="${remaining#*:}"
+        [ -n "$p" ] || p="."
+        while [ "$p" != "/" ]; do
+            case "$p" in
+                */) p="${p%/}" ;;
+                *)  break ;;
+            esac
+        done
+        p_canon="$(cd "$p" 2>/dev/null && pwd -P || printf '%s' "$p")"
+        if [ "$p" = "$INSTALL_DIR" ] || [ "$p_canon" = "$INSTALL_DIR" ]; then
+            on_path=1
+            continue
+        fi
+        cand="${p}/cortex"
+        cand_canon="${p_canon}/cortex"
+        if [ -f "$cand" ] && [ -x "$cand" ] && [ "$cand_canon" != "$DEST_BIN" ]; then
+            case ":${seen_other_bins}:" in
+                *":${cand_canon}:"*)
+                    continue
+                    ;;
+            esac
+            seen_other_bins="${seen_other_bins:+${seen_other_bins}:}${cand_canon}"
+            if [ -n "$other_bins" ]; then
+                other_bins="${other_bins}, ${cand}"
+            else
+                other_bins="$cand"
+            fi
+        fi
+    done
+fi
 
-if RESOLVED_BIN="$(command -v cortex 2>/dev/null || true)" && [ -n "$RESOLVED_BIN" ] && [ "$RESOLVED_BIN" != "$DEST_BIN" ]; then
-    printf '\nWarning: another `cortex` binary appears earlier on PATH: %s\n' "$RESOLVED_BIN" >&2
-    printf 'Remove the duplicate or adjust PATH so `cortex` resolves to %s (avoids DOC-11 shadowing).\n' "$DEST_BIN" >&2
+if [ "$on_path" -ne 1 ]; then
+    printf '\nNote: %s is not on your PATH. Add it to your shell profile:\n' "$INSTALL_DIR"
+    printf '  export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
+fi
+
+if [ -n "$other_bins" ]; then
+    printf '\nWarning: another cortex binary exists on PATH: %s\n' "$other_bins" >&2
+    printf 'Remove duplicates or adjust PATH so cortex resolves solely to %s (avoids DOC-11 shadowing).\n' "$DEST_BIN" >&2
+fi
+
+if [ "$WAS_INSTALLED" -eq 1 ]; then
+    printf "\nNote: upgraded existing installation; run 'cortex upgrade --restart-service' in managed repositories and reload IDE MCP servers.\n"
 fi

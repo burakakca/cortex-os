@@ -66,11 +66,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          WS_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_VER="${GITHUB_REF_NAME#v}"
+            if [ "${WS_VER}" != "${EXPECTED_VER}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${WS_VER}" >&2
+              exit 1
+            fi
+          fi
           # Note: native ubuntu-24.04 build links against glibc 2.39; see scripts/build-linux-gnu-manylinux228.sh
           # for optional cargo-zigbuild manylinux_2_28 builds.
           cargo build --profile dist --locked --target x86_64-unknown-linux-gnu --package cortex-cli --bin cortex
           readelf -d target/x86_64-unknown-linux-gnu/dist/cortex | grep -E '(RUNPATH|RPATH).*\$ORIGIN'
-          ./target/x86_64-unknown-linux-gnu/dist/cortex --version
+          VERSION_OUT="$(./target/x86_64-unknown-linux-gnu/dist/cortex --version --ast-grep)"
+          echo "${VERSION_OUT}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_VER="${GITHUB_REF_NAME#v}"
+            if [[ "${VERSION_OUT}" != "cortex ${EXPECTED_VER} "* ]] || [[ "${VERSION_OUT}" != *"build=${EXPECTED_VER},"* ]] || [[ "${VERSION_OUT}" == *".dirty"* ]]; then
+              echo "::error::Tagged Linux binary version/provenance mismatch: ${VERSION_OUT}" >&2
+              exit 1
+            fi
+          fi
 
       - name: Package release archive (x86_64-unknown-linux-gnu)
         shell: bash
@@ -140,6 +156,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          WS_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_VER="${GITHUB_REF_NAME#v}"
+            if [ "${WS_VER}" != "${EXPECTED_VER}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${WS_VER}" >&2
+              exit 1
+            fi
+          fi
           VERSION_TAG="${GITHUB_REF_NAME}"
           if [[ "${VERSION_TAG}" != v* ]]; then
             VERSION_TAG="sha-${GITHUB_SHA:0:12}"
@@ -152,7 +176,15 @@ jobs:
             echo "::error::Expected arm64 Mach-O binary for aarch64-apple-darwin, got: ${ARM64_ARCHS}" >&2
             exit 1
           fi
-          ./target/aarch64-apple-darwin/dist/cortex --version
+          VERSION_OUT="$(./target/aarch64-apple-darwin/dist/cortex --version --ast-grep)"
+          echo "${VERSION_OUT}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_VER="${GITHUB_REF_NAME#v}"
+            if [[ "${VERSION_OUT}" != "cortex ${EXPECTED_VER} "* ]] || [[ "${VERSION_OUT}" != *"build=${EXPECTED_VER},"* ]] || [[ "${VERSION_OUT}" == *".dirty"* ]]; then
+              echo "::error::Tagged macOS arm64 binary version/provenance mismatch: ${VERSION_OUT}" >&2
+              exit 1
+            fi
+          fi
 
           # 2. Cross-compiled Intel macOS (x86_64-apple-darwin) sharing host proc-macros & build scripts
           cargo build --profile dist --locked --target x86_64-apple-darwin --package cortex-cli --bin cortex
@@ -163,12 +195,17 @@ jobs:
           fi
 
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            BAD_DYLIBS="$(otool -L "target/${target}/dist/cortex" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' || true)"
+            if [ -n "${BAD_DYLIBS}" ]; then
+              echo "::error::Unexpected non-system macOS dylib link(s) in ${target}: ${BAD_DYLIBS}" >&2
+              exit 1
+            fi
             STAGE_DIR="dist/cortex-${VERSION_TAG}-${target}"
             mkdir -p "${STAGE_DIR}"
             cp "target/${target}/dist/cortex" "${STAGE_DIR}/cortex"
             chmod 0755 "${STAGE_DIR}/cortex"
             cp LICENSE README.md CHANGELOG.md "${STAGE_DIR}/"
-            tar -C dist -czf "dist/cortex-${VERSION_TAG}-${target}.tar.gz" "cortex-${VERSION_TAG}-${target}"
+            COPYFILE_DISABLE=1 tar -C dist -czf "dist/cortex-${VERSION_TAG}-${target}.tar.gz" "cortex-${VERSION_TAG}-${target}"
           done
 
       - name: Upload macOS archive artifacts
@@ -201,13 +238,15 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          export LC_ALL=C
           shopt -s nullglob
           ARCHIVES=(*.tar.gz)
           if [ "${#ARCHIVES[@]}" -ne 3 ]; then
             echo "::error::Expected 3 release target archives, found ${#ARCHIVES[@]}: ${ARCHIVES[*]}" >&2
             exit 1
           fi
-          LC_ALL=C sha256sum "${ARCHIVES[@]}" > SHA256SUMS.txt
+          sha256sum "${ARCHIVES[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload SHA256SUMS.txt artifact
@@ -226,13 +265,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          EXTRA_FLAGS=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
           else
             gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS.txt \
               --verify-tag \
               --title "CORTEX-OS ${GITHUB_REF_NAME}" \
-              --generate-notes
+              --generate-notes \
+              ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
           fi
 
   publish-ci-image:
@@ -266,6 +310,15 @@ jobs:
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
+          WS_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_VER="${GITHUB_REF_NAME#v}"
+            if [ "${WS_VER}" != "${EXPECTED_VER}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${WS_VER}" >&2
+              exit 1
+            fi
+          fi
+
           GHCR_LOGGED_IN=0
           cleanup_ghcr() {
             if [ "${GHCR_LOGGED_IN}" -eq 1 ]; then
@@ -286,7 +339,7 @@ jobs:
             CORTEX_VER="${GITHUB_REF_NAME#v}"
           else
             IMAGE_TAG="sha-${GITHUB_SHA:0:12}-musl"
-            CORTEX_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            CORTEX_VER="${WS_VER}"
           fi
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -326,8 +379,8 @@ jobs:
             exit 74
           fi
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && [ -n "${VARS_TOKEN:-}" ]; then
-            GH_TOKEN="${VARS_TOKEN}" gh variable set CORTEX_CI_IMAGE --body "${PINNED_REF}"
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "${GITHUB_REF}" == refs/tags/v* ]] && [ -n "${VARS_TOKEN:-}" ]; then
+            GH_TOKEN="${VARS_TOKEN}" gh variable set CORTEX_CI_IMAGE --repo "${GH_REPO}" --body "${PINNED_REF}"
             unset VARS_TOKEN
             echo "Updated repository variable vars.CORTEX_CI_IMAGE -> ${PINNED_REF}"
             {

@@ -105,7 +105,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     if printf '%s\n' "${DYN}" | grep -q '(NEEDED)'; then \
       echo "ERROR: /usr/local/bin/cortex has DT_NEEDED shared libraries:" >&2; \
       printf '%s\n' "${DYN}" | grep '(NEEDED)' >&2; exit 1; \
-    fi
+    fi; \
+    /usr/local/bin/cortex --version --ast-grep
 
 FROM rust:1.100.0-slim-bookworm AS scip-toolchains
 
