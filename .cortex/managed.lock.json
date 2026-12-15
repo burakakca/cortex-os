@@ -28,7 +28,7 @@
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.20.1",
-      "template_hash": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0",
+      "template_hash": "8edbd91a0507608ce88fb7484417d8374e077b36b9faf27a66342a474abb6cc3",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
@@ -58,7 +58,7 @@
     },
     ".opencode/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.20.1",
-      "template_hash": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0",
+      "template_hash": "8edbd91a0507608ce88fb7484417d8374e077b36b9faf27a66342a474abb6cc3",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-diagnostics/SKILL.md": {

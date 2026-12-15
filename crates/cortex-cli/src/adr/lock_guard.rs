@@ -19,7 +19,7 @@ fn is_quarantined_decisions_path(rel_str: &str) -> bool {
 /// Reject stamping any staged `.md` under `_cortex/decisions/` that is tracked in
 /// `_cortex/adr.lock` (by filename or frontmatter `uid`), failing closed with
 /// `POLICY_TAMPER_DETECTED` (`PermissionDenied` -> `EXIT 78`).
-pub(super) fn ensure_staged_adrs_not_lock_quarantined(
+pub(crate) fn ensure_staged_adrs_not_lock_quarantined(
     workspace_root: &Path,
     staged_md: &[String],
 ) -> io::Result<()> {
@@ -77,7 +77,7 @@ pub(super) fn ensure_staged_adrs_not_lock_quarantined(
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "POLICY_TAMPER_DETECTED: refusing to stamp quarantined `{rel_str}` in-place because it is tracked in `_cortex/adr.lock` (mutating it in-place would break `cortex adr audit`); copy and adapt `{rel_str}` into `docs/adr/ADR-XXXX-<slug>.md` with a repo-local UID, keep `{rel_str}` intact in `_cortex/adr.lock`, then run `git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged`"
+                    "POLICY_TAMPER_DETECTED: refusing to stamp quarantined `{rel_str}` in-place because it is tracked in `_cortex/adr.lock` (mutating it in-place would break `cortex adr audit`); generate a repo-local UID via `cortex adr new-id`, copy and adapt `{rel_str}` into `docs/adr/ADR-XXXX-<slug>.md` (e.g. `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md`), keep `{rel_str}` intact in `_cortex/adr.lock`, then run `git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged`"
                 ),
             ));
         }

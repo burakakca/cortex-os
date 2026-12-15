@@ -64,7 +64,10 @@ fn format_cited_axioms(axioms: &[ConstitutionAxiom]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn format_offline_steelman_response(out: SteelmanChallengeResponse) -> SteelmanResponse {
+pub(crate) fn format_offline_steelman_response(
+    out: SteelmanChallengeResponse,
+    suggested_adr_uid: Option<String>,
+) -> SteelmanResponse {
     let blind_spots = out
         .blind_spot_rubric
         .iter()
@@ -101,6 +104,7 @@ pub(crate) fn format_offline_steelman_response(out: SteelmanChallengeResponse) -
         reversibility: out.reversibility.as_str().to_string(),
         requires_checklist_coverage: out.requires_explicit_rationale,
         dropped_pack_ids: out.dropped_pack_ids,
+        suggested_adr_uid,
     })
 }
 
@@ -307,6 +311,31 @@ where
             id,
             JSONRPC_INTERNAL_ERROR,
             format_daemon_connect_error(err),
+            None,
+        )
+    }
+}
+
+pub(crate) fn steelman_uds_error_to_jsonrpc(id: Value, msg: &str) -> Value {
+    let denied_code = [
+        "POLICY_TAMPER_DETECTED",
+        "POLICY_EGRESS_DENIED",
+        "NAMESPACE_BOLA_DENIED",
+    ]
+    .into_iter()
+    .find(|code| msg.contains(code));
+    if let Some(code) = denied_code {
+        jsonrpc_err(
+            id,
+            JSONRPC_PERMISSION_DENIED,
+            format!("cortex_steelman_challenge failed: {msg}"),
+            Some(json!({ "code": code })),
+        )
+    } else {
+        jsonrpc_err(
+            id,
+            JSONRPC_INTERNAL_ERROR,
+            format!("cortex_steelman_challenge failed: {msg}"),
             None,
         )
     }
@@ -678,6 +707,7 @@ mod tests {
             reversibility: "one_way_door".to_string(),
             requires_checklist_coverage: true,
             dropped_pack_ids: vec![],
+            suggested_adr_uid: None,
         };
         let capped = cap_steelman_response_axioms(raw);
         assert_eq!(capped.relevant_axioms.len(), MAX_STEELMAN_MCP_AXIOMS);

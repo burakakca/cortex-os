@@ -36,7 +36,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **`policy.lock.json` v1.3 (`15` Controls), `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
 | **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Acceptance Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-0031`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-20261215-2C9408`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 ---
 
@@ -76,3 +76,4 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` are strictly append-only and byte-im
 | [ADR-0029](./adr/ADR-0029-decision-head-active-recall-boundary-and-parity.md) | `v3.20.0` | `DecisionHead` active-recall fail-safe boundary (SCIP skip only, never silencing active/revoked decisions), embedded BLAKE3 weight pin & provenance sidecar, repo-local `policy.lock.json` Tier-1 protection & two-tier `libm`-free / triple-target numeric parity *(narrows `ADR-0008` §2 & extends `ADR-0006` §1.4)* |
 | [ADR-0030](./adr/ADR-0030-ugate-similarity-calibration-dual-text-and-unit-boundary.md) | `v3.20.0` | Normative `s_hat` anisotropy calibration (`0.72` floor) & uniform `256`-token query cap, `cleaned` vs. `raw_display` dual-text passive contract (zero-arg callables, exact `O(N)` span memoization, UAX #29 graphemes on `cleaned`, expanded Unicode terminators) & bounded physical unit-alias boundary *(narrows `ADR-0008` §1/§4 & `ADR-0015` §1)* |
 | [ADR-0031](./adr/ADR-0031-opencode-zen-srt-egress-amendment.md) | `v3.20.2` | Narrow OpenCode Zen SRT egress allowlist amendment adding exact FQDN `opencode.ai` exclusively to `OPENCODE_CURATED_SRT_ALLOWED_DOMAINS` (`7` -> `8`-host curated union, excluding `opncd.ai`/`api.opencode.ai`/`models.dev`) and unconditionally pinning `OPENCODE_DISABLE_SHARE=1` across primary and `--test-cmd` invocations whenever `OpenCode` or `opencode.ai` is active *(narrows `ADR-0026` §1)* |
+| [ADR-20261215-2C9408](./adr/ADR-20261215-2C9408-collision-safe-adr-identity-and-stamp-guard.md) | `v3.21.0` | Collision-safe CSPRNG ADR identity (`ADR-YYYYMMDD-<6HEX>`), automatic `suggested_adr_uid` provisioning in online/offline `cortex_steelman_challenge`, read-only `StatelessZeroDb` `cortex adr new-id` (`ADR-0022` `ReadOnlySafe`), and fail-closed `ADR_UID_COLLISION:` guard + single-connection transactional `adr_sync` with `--allow-restamp` & canonical `path_globs`/`risk_tags` trailer preservation |

@@ -433,6 +433,34 @@ pub fn get_node_by_namespace_and_uid(
         .optional()
 }
 
+/// List all nodes in `namespace` matching `uid` ASCII case-insensitively (`ADR-20261215-2C9408`).
+pub fn list_nodes_by_namespace_and_uid_ci(
+    conn: &Connection,
+    namespace: &str,
+    uid: &str,
+) -> rusqlite::Result<Vec<NodeRecord>> {
+    let sql = format!(
+        "SELECT {NODE_SELECT_COLS} FROM nodes WHERE namespace = ?1 AND UPPER(uid) = UPPER(?2) ORDER BY rowid_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![namespace, uid], map_node_row)?;
+    rows.collect()
+}
+
+/// Return `true` if any row (any status) exists in `namespace` matching `uid` ASCII
+/// case-insensitively (`ADR-20261215-2C9408`).
+pub fn namespace_has_uid_ci(
+    conn: &Connection,
+    namespace: &str,
+    uid: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE namespace = ?1 AND UPPER(uid) = UPPER(?2))",
+        params![namespace, uid],
+        |row| row.get(0),
+    )
+}
+
 pub fn get_node_by_uid(conn: &Connection, uid: &str) -> rusqlite::Result<Option<NodeRecord>> {
     let sql = format!("SELECT {NODE_SELECT_COLS} FROM nodes WHERE uid = ?1 ORDER BY rowid_id ASC LIMIT 1");
     conn.query_row(&sql, params![uid], map_node_row).optional()

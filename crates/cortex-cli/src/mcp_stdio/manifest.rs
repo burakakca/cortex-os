@@ -26,7 +26,7 @@ pub fn mcp_tools_manifest() -> Value {
             },
             {
                 "name": "cortex_steelman_challenge",
-                "description": "Synthesize the strongest counter-thesis and >= 3 blind spots against a proposed irreversible (one_way_door) architectural decision using _genesis/constitution.yaml axioms and prior failure records.",
+                "description": "Synthesize the strongest counter-thesis, >= 3 blind spots, and a collision-checked suggested_adr_uid (ADR-YYYYMMDD-<6HEX>) against a proposed irreversible (one_way_door) architectural decision using _genesis/constitution.yaml axioms and prior failure records.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

@@ -2,11 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use super::backend_ops_policy::compute_workspace_policy_fingerprint;
-use super::{
-    monotonic_iso8601_utc, CachedWorkspacePolicyBundle, CortexCoreBackend, VerifiedWorkspaceBundle,
-    MAX_POLICY_CACHE_WORKSPACES,
+use super::backend_ops_policy::{
+    compute_adr_dirs_stat_fingerprint, compute_workspace_policy_fingerprint,
+    is_adr_dirs_fingerprint_cache_safe,
 };
+use super::{
+    CachedWorkspaceAdrUids, CachedWorkspacePolicyBundle, CortexCoreBackend,
+    VerifiedWorkspaceBundle, MAX_POLICY_CACHE_WORKSPACES,
+};
+use super::monotonic_iso8601_utc;
 use crate::ipc::{
     IngestTranscriptRequest, IngestTranscriptResponse, RelatedRuleCandidateDto, SocraticRequest,
     SocraticResponse, SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
@@ -337,6 +341,71 @@ impl CortexCoreBackend {
         ))
     }
 
+    /// Resolve occupied ADR UIDs under `workspace_root` using a bounded `O_NOFOLLOW`
+    /// stat-fingerprint cache, failing closed with `POLICY_TAMPER_DETECTED` on symlink/EUID tamper.
+    fn load_cached_workspace_adr_uids(
+        &self,
+        workspace_root: &Path,
+    ) -> Result<Option<Arc<std::collections::HashSet<String>>>, String> {
+        let fp_before = compute_adr_dirs_stat_fingerprint(workspace_root);
+        let cache_key = workspace_root.to_path_buf();
+        if let Some(ref fp) = fp_before {
+            let guard = self.adr_uid_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&cache_key).filter(|c| c.fingerprint == *fp) {
+                return Ok(Some(Arc::clone(&cached.occupied_upper_uids)));
+            }
+        }
+        let scanned = match cortex_core::scan_workspace_adr_uids_nofollow(workspace_root) {
+            Ok(set) => Arc::new(set),
+            Err(cortex_core::AdrScanError::Tamper(msg)) => return Err(msg),
+            Err(cortex_core::AdrScanError::LimitOrIo(_)) => return Ok(None),
+        };
+        if let Some(fp_b) = fp_before
+            && let Some(fp_after) = compute_adr_dirs_stat_fingerprint(workspace_root)
+            && fp_after == fp_b
+            && is_adr_dirs_fingerprint_cache_safe(&fp_after)
+        {
+            let mut guard = self.adr_uid_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_POLICY_CACHE_WORKSPACES && !guard.contains_key(&cache_key) {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key,
+                CachedWorkspaceAdrUids {
+                    fingerprint: fp_after,
+                    occupied_upper_uids: Arc::clone(&scanned),
+                },
+            );
+        }
+        Ok(Some(scanned))
+    }
+
+    fn suggest_adr_uid_for_steelman(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+    ) -> Result<Option<String>, String> {
+        let occupied_disk_opt = self.load_cached_workspace_adr_uids(workspace_root)?;
+        let Some(occupied_disk) = occupied_disk_opt else {
+            return Ok(None);
+        };
+        let (yyyymmdd, _) = cortex_core::current_utc_yyyymmdd_and_iso_date();
+        let conn = self
+            .engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("steelman_challenge DB acquire failed: {e}"))?;
+        let suggested = cortex_core::generate_collision_safe_adr_uid_with(&yyyymmdd, |cand| {
+            if occupied_disk.contains(&cand.to_ascii_uppercase()) {
+                return Ok(true);
+            }
+            cortex_core::db::namespace_has_uid_ci(&conn, authorized_namespace, cand)
+                .map_err(|e| format!("SQLite UID collision check failed: {e}"))
+        })
+        .ok();
+        Ok(suggested)
+    }
+
     pub(crate) fn exec_steelman(
         &self,
         workspace_root: &Path,
@@ -427,6 +496,9 @@ impl CortexCoreBackend {
                 guardian_domains.push(format!("cartridge:{pid}"));
             }
 
+            let suggested_adr_uid =
+                self.suggest_adr_uid_for_steelman(workspace_root, authorized_namespace)?;
+
             Ok(SteelmanResponse {
                 counter_thesis: out.counter_thesis,
                 blind_spots,
@@ -446,6 +518,7 @@ impl CortexCoreBackend {
                 reversibility: out.reversibility.as_str().to_string(),
                 requires_checklist_coverage: out.requires_explicit_rationale,
                 dropped_pack_ids: out.dropped_pack_ids,
+                suggested_adr_uid,
             })
         })
     }

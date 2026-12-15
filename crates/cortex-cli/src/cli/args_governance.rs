@@ -266,10 +266,20 @@ pub enum AdrSubcommand {
         /// Optional Ed25519 SSH private key (or test-ring key) path to attach `cortex_sig`.
         #[arg(long = "sign-key")]
         sign_key: Option<PathBuf>,
+        /// Explicitly allow intentional in-place re-stamping of a modified `HUMAN_VERIFIED` ADR (`ADR-20261215-2C9408`).
+        #[arg(long = "allow-restamp")]
+        allow_restamp: bool,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+    /// Generate a collision-safe `ADR-YYYYMMDD-<6HEX>` identifier strictly read-only (`StatelessZeroDb`).
+    NewId {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Promote an external `PROVISIONAL` ADR (by UID or `.md` path) to `HUMAN_VERIFIED` after human presence check.
     Adopt {

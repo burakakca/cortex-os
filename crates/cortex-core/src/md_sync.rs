@@ -24,8 +24,8 @@ use crate::schema::{
 };
 use crate::tensor::Embedder;
 use crate::yaml_lite::{
-    format_canonical_inline_yaml_list_header, from_yaml_str, reject_single_line_control_chars,
-    validate_single_line_fields, yaml_quote_string,
+    from_yaml_str, reject_single_line_control_chars, validate_single_line_fields,
+    yaml_quote_string,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
@@ -230,28 +230,7 @@ fn read_markdown_readonly_nofollow(path: &Path) -> io::Result<String> {
 }
 
 fn derive_fallback_uid_from_path(md_path: &Path) -> String {
-    let stem = md_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("adr");
-    let cleaned: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        "ADR-UNNAMED".to_string()
-    } else if trimmed.starts_with("ADR-") || trimmed.starts_with("DEC-") || trimmed.starts_with("AX-") {
-        trimmed.to_string()
-    } else {
-        format!("ADR-{trimmed}")
-    }
+    crate::adr_id::derive_canonical_adr_fallback_uid(md_path)
 }
 
 fn derive_fallback_title(body: &str, uid: &str) -> String {
@@ -432,7 +411,7 @@ fn push_unique_ci(out: &mut Vec<String>, candidate: &str) {
     }
 }
 
-fn extract_risk_tags_from_node_body(body: &str) -> Vec<String> {
+pub(crate) fn extract_risk_tags_from_node_body(body: &str) -> Vec<String> {
     let mut tags = Vec::new();
     let mut in_block = false;
     for raw_line in body.lines() {
@@ -779,27 +758,7 @@ fn sync_markdown_file_readonly_inner(
             .map(extract_path_globs_from_text)
             .unwrap_or_default()
     };
-    let mut body = raw_body;
-    // Append canonical `path_globs` / `risk_tags` trailers at the end of `nodes.body` (rather than
-    // byte 0) so embeddings (512-token E5 window) and raw snippets lead with decision prose while
-    // `extract_path_globs_from_text` and `extract_risk_tags_from_node_body` still scan the full body.
-    let mut trailers: Vec<String> = Vec::new();
-    if extract_path_globs_from_text(&body).is_empty()
-        && let Some(header) =
-            format_canonical_inline_yaml_list_header("path_globs", &frontmatter_globs, false)
-    {
-        trailers.push(header);
-    }
-    if !fm.risk_tags.is_empty()
-        && extract_risk_tags_from_node_body(&body).is_empty()
-        && let Some(header) =
-            format_canonical_inline_yaml_list_header("risk_tags", &fm.risk_tags, true)
-    {
-        trailers.push(header);
-    }
-    if !trailers.is_empty() {
-        body = format!("{}\n\n{}", body.trim_end(), trailers.join("\n"));
-    }
+    let body = crate::adr_id::build_canonical_adr_stored_body(&raw_body, &frontmatter_globs, &fm.risk_tags);
     let title = fm
         .title
         .as_deref()

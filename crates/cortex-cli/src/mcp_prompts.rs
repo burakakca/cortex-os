@@ -53,7 +53,7 @@ pub fn mcp_prompts_manifest() -> Value {
                     },
                     {
                         "name": "uid",
-                        "description": "Optional ADR UID (e.g., ADR-0042).",
+                        "description": "Optional ADR UID (e.g., ADR-YYYYMMDD-<6HEX>); omit to use suggested_adr_uid from cortex_steelman_challenge or cortex adr new-id.",
                         "required": false
                     }
                 ]
@@ -164,18 +164,30 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
         }
         "cortex-adr-draft" => {
             let topic = require_str_arg(args, "topic")?;
-            let uid_raw = opt_str_arg(args, "uid", "ADR-XXXX");
-            let uid = validate_prompt_adr_uid(uid_raw)?;
-            (
-                "Draft a PROVISIONAL ADR under docs/adr/",
+            let explicit_uid = args
+                .get("uid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body = if let Some(uid_raw) = explicit_uid {
+                let uid = validate_prompt_adr_uid(uid_raw)?;
                 format!(
                     "Draft a PROVISIONAL Architecture Decision Record (`{uid}`) for topic: {topic}.\n\n\
                      Steps:\n\
                      1. Call `recall_context` and `cortex_steelman_challenge` first.\n\
                      2. Write `docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly).\n\
-                     3. Provide `cortex decide` and `cortex adr stamp --staged` commands for human `/dev/tty` sealing."
-                ),
-            )
+                     3. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
+                )
+            } else {
+                format!(
+                    "Draft a PROVISIONAL Architecture Decision Record for topic: {topic}.\n\n\
+                     Steps:\n\
+                     1. Call `recall_context` and `cortex_steelman_challenge` first; use the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) returned by `cortex_steelman_challenge`, or run read-only `cortex adr new-id`.\n\
+                     2. Write `docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly).\n\
+                     3. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
+                )
+            };
+            ("Draft a PROVISIONAL ADR under docs/adr/", body)
         }
         "cortex-socratic" => {
             let concept = require_str_arg(args, "concept")?;
@@ -231,8 +243,29 @@ mod tests {
 
     #[test]
     fn adr_draft_prompt_validates_adr_uid_strictly() {
-        assert!(render_mcp_prompt("cortex-adr-draft", &json!({ "topic": "Auth" })).is_ok());
-        assert!(render_mcp_prompt("cortex-adr-draft", &json!({ "topic": "Auth", "uid": "ADR-0042" })).is_ok());
+        let omitted = render_mcp_prompt("cortex-adr-draft", &json!({ "topic": "Auth" }))
+            .expect("omitted uid succeeds");
+        let omitted_text = omitted["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(omitted_text.contains("suggested_adr_uid"), "{omitted_text}");
+        assert!(omitted_text.contains("cortex adr new-id"), "{omitted_text}");
+
+        let explicit = render_mcp_prompt("cortex-adr-draft", &json!({ "topic": "Auth", "uid": "ADR-0042" }))
+            .expect("explicit legacy uid succeeds");
+        assert!(explicit["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("docs/adr/ADR-0042.md"));
+
+        let dated = render_mcp_prompt(
+            "cortex-adr-draft",
+            &json!({ "topic": "Auth", "uid": "ADR-20261215-A1B2C3" }),
+        )
+        .expect("explicit dated uid succeeds");
+        assert!(dated["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("docs/adr/ADR-20261215-A1B2C3.md"));
+
         for bad in ["../etc/passwd", "ADR/001", "ADR\\001", "ADR-001\nINJECT", "adr-lower", ".."] {
             let (code, _) = render_mcp_prompt(
                 "cortex-adr-draft",

@@ -412,7 +412,7 @@ pub(crate) fn build_install_next_steps(
             .map(|a| a.id_or_uid.as_str())
             .unwrap_or("<UID>");
         steps.push(format!(
-            "To promote a quarantined pack ADR (e.g. `_cortex/decisions/{example_uid}.md`), copy and adapt it into `docs/adr/ADR-XXXX-<slug>.md` with a repo-local UID, keep `_cortex/decisions/{example_uid}.md` intact in `_cortex/adr.lock`, and seal via `git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged`."
+            "To promote a quarantined pack ADR (e.g. `_cortex/decisions/{example_uid}.md`), generate a repo-local UID via `cortex adr new-id`, copy and adapt it into `docs/adr/ADR-XXXX-<slug>.md` (e.g. `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md`), keep `_cortex/decisions/{example_uid}.md` intact in `_cortex/adr.lock`, and seal via `git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged`."
         ));
     }
     steps

@@ -240,6 +240,23 @@ pub(crate) struct VerifiedWorkspaceBundle {
     pub repo_constitution_blake3: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdrDirsStatFingerprint {
+    pub workspace_dir: FileStatFingerprint,
+    pub docs_dir: Option<FileStatFingerprint>,
+    pub docs_adr_dir: Option<FileStatFingerprint>,
+    pub docs_adr_entries: Vec<(String, FileStatFingerprint)>,
+    pub decisions_parent_dir: Option<FileStatFingerprint>,
+    pub decisions_dir: Option<FileStatFingerprint>,
+    pub decisions_entries: Vec<(String, FileStatFingerprint)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedWorkspaceAdrUids {
+    pub fingerprint: AdrDirsStatFingerprint,
+    pub occupied_upper_uids: Arc<std::collections::HashSet<String>>,
+}
+
 pub(crate) const MAX_POLICY_CACHE_WORKSPACES: usize = 64;
 
 pub struct CortexCoreBackend {
@@ -247,6 +264,7 @@ pub struct CortexCoreBackend {
     pub(crate) synced_wal_seq: Mutex<u64>,
     pub(crate) synced_wal_atomic: AtomicU64,
     pub(crate) policy_cache: Mutex<HashMap<(PathBuf, PathBuf), CachedWorkspacePolicyBundle>>,
+    pub(crate) adr_uid_cache: Mutex<HashMap<PathBuf, CachedWorkspaceAdrUids>>,
     pub(crate) synced_constitution_digests: Mutex<HashMap<String, String>>,
     pub(crate) now_iso_override: Option<String>,
     pub(crate) home_dir_override: Option<PathBuf>,
@@ -273,6 +291,7 @@ impl CortexCoreBackend {
             synced_wal_seq: Mutex::new(initial_wal),
             synced_wal_atomic: AtomicU64::new(initial_wal),
             policy_cache: Mutex::new(HashMap::new()),
+            adr_uid_cache: Mutex::new(HashMap::new()),
             synced_constitution_digests: Mutex::new(HashMap::new()),
             now_iso_override: None,
             home_dir_override: None,

@@ -86,6 +86,13 @@ pub(crate) const READ_ONLY_SAFE_SPECS: &[ReadOnlyCliSpec] = &[
         false,
     ),
     ro(
+        &["adr", "new-id"],
+        JSON_HELP,
+        &[],
+        PositionalPolicy::None,
+        false,
+    ),
+    ro(
         &["adr", "lint"],
         JSON_HELP,
         &[],
