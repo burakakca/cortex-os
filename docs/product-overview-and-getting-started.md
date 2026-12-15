@@ -25,7 +25,7 @@ AI coding agents (`agy`, Claude Code, Cursor, OpenCode, Pi) have multiplied code
 | **1. Context Amnesia & Bloated Rule Files** | After every bug, the team appends lines to `AGENTS.md` or `CLAUDE.md`. Once the file swells, the agent runs `/compact`, forgets half the rules, and re-implements a database pattern you retired 3 months ago. | No bloated static files dumped into every prompt. Before each turn, only relevant **`HUMAN_VERIFIED`** decisions (`## Decision`-first distillation + water-filling slot budgeting + trust-zone XML) and **revoked-decision warnings** (`<= 20%` quota, with `superseded_by`) are injected within a strict `1200`-token TR/EN-aware BPE budget with clause-level delta deduplication. |
 | **2. Sycophantic "Yes-Man" Agents** | Late on a Friday, a developer asks: *"Can we skip the auth check and return cached checkout data directly?"* The agent replies *"Great idea!"* and ships a security vulnerability in minutes. | On `one_way_door` choices, the agent invokes `cortex_steelman_challenge`, surfacing an **evidence-grounded counter-thesis** and blind spots anchored strictly to genuinely matched `_genesis/constitution.yaml` axioms, ADRs, and egress-safe 1-hop/3-hop SCIP neighbors before code is written. |
 | **3. Rule Suppressions & Secret Tampering** | Told to *"make tests and lint pass,"* an autonomous subagent quietly inserts `// ast-grep-ignore`, reads `.env`, edits hook configs, or tries running `cortex approve` / `gh pr edit` to bypass checks. | `< 15 ms` live hooks reject touches to protected paths, `.env*`, and agent governance bypass commands (`EXIT 78`). `ci-check` and `orchestrate` catch any newly added suppression comment (`EXIT 79` / `80`). |
-| **4. Legacy Debt Blocking Clean Refactors** | You rename a 5-year-old file or refactor a large module. Traditional linters treat 200 lines of pre-existing tech debt as brand-new violations and block your PR. | `4`-rule Kuhn-Munkres `AST` rename reconciliation recognizes moved/renamed legacy code without false alarms—while catching real new violations hidden inside `3–4` line wrapper helpers (`87.1%` short-wrapper trap). |
+| **4. Legacy Debt Blocking Clean Refactors** | You rename a 5-year-old file or refactor a large module. Traditional linters treat 200 lines of pre-existing tech debt as brand-new violations and block your PR. | `4`-rule Kuhn-Munkres `AST` rename reconciliation recognizes moved/renamed legacy code without false alarms—while catching real new violations hidden inside `3–4` line wrapper helpers (verified against the synthetic short-wrapper trap cases in `eval/sprint5_pr_benchmark.json`). |
 
 ---
 
@@ -84,17 +84,32 @@ CORTEX-OS equips your agent with **5 MCP tools** and **5 MCP workflow prompts** 
 
 ---
 
-## 3. Comprehensive Comparison Matrix
+## 3. How CORTEX-OS Compares to Alternatives
 
-| Criterion | Static Rule Files (`AGENTS.md` / `CLAUDE.md` / `.mdc`) | Cloud RAG / Chat Memory Tools | Traditional Linters & SAST (`ESLint` / `Semgrep` / `Sonar`) | **CORTEX-OS** |
+CORTEX-OS sits at the intersection of three tool categories: static instruction files and native harness controls, coding-agent memory layers, and static code analysis. Each alternative solves a distinct job well—the comparison below focuses on architectural boundaries and honest trade-offs rather than feature checklists.
+
+| Dimension | `AGENTS.md` / `CLAUDE.md` + Native Controls | Agent Memory Layers (`Mem0`, `Zep` / `Graphiti`, `Letta` / Letta Code, `Basic Memory`, `claude-mem`) | Linters & SAST (`ast-grep`, `Semgrep` + MCP/Hooks, `ESLint`, `SonarQube`) | **CORTEX-OS** |
 | :--- | :--- | :--- | :--- | :--- |
-| **Zero-bloat, context-budgeted recall** | No — entire file loaded every turn; lost after `/compact` | Partial — semantic search without architectural authority or call graph | No — disconnected from agent sessions and ADRs | **Yes** — `BM25 + Local Vector + 2-Hop Graph` inside `1200`-tok BPE budget with delta dedup |
-| **Chat noise & hallucination quarantine (`U-Gate v2`)** | No — manual editing; agents can corrupt rules | No — stores questions and speculative chat as truth | Out of scope | **Yes** — Language-agnostic `U-Gate v2` (`cortex_teach_rule` + E5 `DecisionHead` + shadow buffer) + `PROVISIONAL` quarantine until `/dev/tty` human PIN |
-| **Adversarial review on `one_way_door` changes** | No — passive text cannot break sycophancy | No — passive text retrieval only | No — post-hoc code scanning only | **Yes** — `cortex_steelman_challenge` grounded in `_genesis/constitution.yaml` |
-| **Preventing agent policy / hook / `.env` tampering** | No — agents can edit or delete rule files | No — no filesystem or shell gating | CI-only — cannot block live tool calls | **Yes** — `< 15 ms` live hooks + protected path lock (`EXIT 78`) + suppression gate (`EXIT 79`) |
-| **Legacy rename tolerance in PRs** | Out of scope | Out of scope | Weak — flags moved legacy debt as new failures | **Yes** — `4`-rule Kuhn-Munkres AST reconciliation + short-wrapper guard |
-| **100% local execution & privacy boundary** | Local text, no egress filtering | Usually cloud-hosted; code/prompts leave machine | Local or cloud server (no agent egress boundary) | **Yes** — `100%` local SQLite + triple-target neural `multilingual-e5-small` (`candle-core 0.11.1` / `ort 2.0.0-rc.15` / `tract-onnx 0.22.6`) with `DeterministicEmbedder` fallback; `local_only` never leaks to `cloud_llm` |
-| **Footprint & speed** | Zero setup, degrades with scale | API keys, network latency, external services | Heavy JVM/server footprints or slow full scans | **Single binary (`Apache-2.0`, `$0`)** — `< 15 ms` hooks, `< 120 MB` RSS CI gate |
+| **Primary job** | Human-readable repo instructions plus built-in declarative permissions (`permissions.deny`, `.cursorignore`) and per-harness hooks. | Cross-session fact/profile recall (`Mem0`), bi-temporal entity graphs (`Zep`/`Graphiti`), stateful agent runtimes/coding agents (`Letta` / Letta Code), local Markdown/Obsidian notes (`Basic Memory`), or hook-driven SQLite+Chroma session compression (`claude-mem`). | General security/quality rule scanning (`Semgrep`, `ESLint`, `SonarQube`) and fast structural search, rewrite, and `sg scan` CI linting (`ast-grep`). | Vendor-neutral engineering governance kernel combining human-verified architectural memory, tamper-resistant live hooks, and a stateless PR gate in one local binary. |
+| **Cross-harness portability** | `AGENTS.md` is shared across tools, while declarative deny syntax, hook schemas, and native memory stay vendor-specific. | Broadly portable via MCP (`Mem0`, `Graphiti`, `Basic Memory`, `claude-mem`, and `Letta` MCP servers; `Letta Code` also ships as its own CLI agent). | Tool-agnostic in CI; agent hook/MCP integrations vary by scanner. | Shared SQLite memory store, hook evaluator, and CI gate across 5 first-class harnesses (`Antigravity`, `Claude Code`, `Cursor`, `OpenCode`, `Pi`, plus `gemini-legacy`). |
+| **Epistemic authority (anti-poisoning)** | Manual Git review plus optional per-harness deny rules/hooks to keep agents from editing rule or settings files. | Optimized for low-friction capture—agents or automated extractors write directly to memory (human-editable in `Basic Memory` / `Letta` MemFS, without a `/dev/tty` or cryptographic promotion lock). | Rule files live in Git or policy dashboards; conversational memory is out of scope. | Fail-closed quarantine—agents can only stage `PROVISIONAL` candidates (`cortex_teach_rule` / shadow buffer); solo promotion requires `/dev/tty` 4-digit PIN, team promotion adds maintainer Ed25519 SSHSIG verification, and retired rules surface as `<revoked_decisions>`. |
+| **Live secret, path & bypass guardrails** | Declarative deny patterns (e.g., `permissions.deny`, `.cursorignore`) plus custom per-harness `PreToolUse` scripts maintained per tool. | Out of scope (memory retrieval/storage only; no shell or filesystem execution gating). | `Semgrep` hooks/MCP scan generated code post-write for code vulnerabilities and hardcoded secrets rather than pre-execution `.env*` read or governance-CLI blocking. | Built-in `< 15 ms` zero-DB/zero-model `PreToolUse` hooks emitting `POLICY_TAMPER_DETECTED` denials (`EXIT 78` on CLI/CI gates), enforcing 4-tier path protection, `.env*`/secret blocks, shell-parser/symlink hardening against Bash indirection, and scoped human-approved grants. |
+| **PR / CI code enforcement** | None (local prompt/tool-time controls only). | None (memory only; no AST or PR diff gate). | **Strongest general security & language rule ecosystems** (`Semgrep` OWASP/CWE/taint rules, `ESLint`, `SonarQube`); standalone `ast-grep` (`sg scan`) is a full, fast YAML-rule CI linter with SARIF output. | Embedded `ast-grep-core` Tier 1 gate (`< 120 MB` RSS, zero DB/model, `SARIF 2.1.0`) adding `--base` Git-blob tamper-locked rule loading, diff-only Kuhn-Munkres legacy rename reconciliation, inline suppression blocking (`EXIT 79`), `policy.lock.json` ratchets, and optional Tier 2 SCIP reachability. |
+| **Local-first & privacy boundary** | Local files, no built-in sensitivity/egress filtering. | Self-hostable locally across the board (`Basic Memory`, `claude-mem`, self-hosted `Mem0`, `Graphiti`, `Letta`); managed `Mem0`/`Zep` cloud tiers use external APIs. | `ast-grep` and `ESLint` run 100% locally; `Semgrep` OSS and `SonarQube Community Build` run locally/self-hosted while cloud tiers use SaaS. | 100% local single binary (`Apache-2.0`, `$0`, zero cloud account or remote telemetry); enforces `local_only` egress isolation across SQLite, MCP, and hooks, and works offline without downloading embedding weights. |
+| **Setup & workflow trade-off** | **Lowest friction** — zero binary install, instant onboarding. | Low for `Basic Memory` / `claude-mem`; moderate for `Graphiti` (requires a graph DB such as Neo4j/FalkorDB/Kuzu + extraction LLM) or self-hosted `Mem0`/`Letta`. | Low for `ast-grep`/`ESLint`; moderate for enterprise `Semgrep`/`SonarQube` rollouts. | **Higher initial ceremony** — requires installing a local binary and confirming permanent rules via `/dev/tty` PIN (plus maintainer SSHSIG in team repos); eased by `scripts/install.sh`, `cortex init --target`, and `--graceful-hooks` for mixed teams. |
+
+### When to Pick Another Tool Instead
+
+- **Small scripts, prototypes, or single-IDE repos where lightweight guidance is enough:** Stick with plain `AGENTS.md` / `CLAUDE.md` and built-in harness deny rules (`permissions.deny` / `.cursorignore`). CORTEX-OS's governance kernel adds unnecessary ceremony if you do not need cross-harness tamper-resistant guardrails or multi-month architectural memory.
+- **General application memory or a memory-first autonomous agent runtime:** Use **Mem0** (fact/profile extraction), **Zep / Graphiti** (bi-temporal entity knowledge graphs), or **Letta / Letta Code** (stateful self-editing agent memory). CORTEX-OS is purpose-built for *epistemic governance of software repositories*, not general conversational state.
+- **Low-ceremony local dev memory without human approval gates:** Use **Basic Memory** (human-editable local Markdown/Obsidian notes) or **claude-mem** (automatic hook-driven session compression backed by SQLite + Chroma) if you want frictionless capture without `PROVISIONAL` quarantine or `/dev/tty` PIN approvals.
+- **Broad OWASP / CWE code vulnerability or dependency CVE scanning:** Use **Semgrep**, **CodeQL**, or **SonarQube** for curated CWE/OWASP SAST rule catalogs (and SCA tools like **Dependabot**, **Trivy**, or **Semgrep Supply Chain** for dependency CVEs). CORTEX-OS enforces your repository's own architectural invariants, suppression bans, and agent boundaries rather than shipping a general vulnerability database.
+
+### Tools That Complement CORTEX-OS
+
+- **`AGENTS.md` / `CLAUDE.md`:** CORTEX-OS generates and tamper-protects lean baseline harness rule files while serving targeted verified decisions dynamically per turn.
+- **`Semgrep` / `CodeQL` / `ESLint`:** Run dedicated SAST and linters alongside `cortex ci-check`; `SARIF 2.1.0` reports (native in `Semgrep`/`CodeQL`, or via SARIF formatters for `ESLint`) can be ingested via `cortex feedback --from-sarif <report.sarif>` to stage findings as `PROVISIONAL` rule candidates (recording `dismissed` vs. active status).
+- **Standalone `ast-grep` (`sg`):** Use `sg` directly for ad-hoc structural search, codemods, and rule prototyping (`sg test`) while `cortex ci-check` enforces locked `.cortex/rules/**` patterns in PRs with tamper-locked Git-blob loading and legacy rename tolerance.
 
 ---
 
@@ -104,47 +119,49 @@ Start a new service or library with full protection using the default `~/.cortex
 
 ### Step 1: Canonical Installation & Daemon Startup
 
-Install a **single canonical `cortex` binary** onto `PATH` (avoiding `DOC-11` dual-binary `PATH` shadowing), either from source (`mise` + `Cargo`) or from a prebuilt release binary:
+Install a **single canonical `cortex` binary** onto `PATH` (avoiding `DOC-11` dual-binary `PATH` shadowing), either from a SHA-256-verified prebuilt release archive (fastest) or from source (`mise` + `Cargo`):
 
 ```bash
-# Option A (From source — recommended for contributors & local builds):
+# Option A (Prebuilt GitHub Release binary — recommended for fast setup):
+#   Downloads and SHA-256-verifies the release tarball for macOS (arm64/x86_64) or Linux (x86_64 glibc)
+curl -fsSL https://raw.githubusercontent.com/burakakca/cortex-os/main/scripts/install.sh | sh
+cortex --version
+
+# Option B (Manual GitHub Release download):
+#   Download `cortex-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` for one of the 3 CI-published targets
+#   (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-apple-darwin`), verify its SHA-256
+#   digest, place `cortex` on PATH, and confirm `cortex --version`.
+#   (Static `linux-musl` ships in the `linux/amd64` GHCR `cortex-ci` image via `Dockerfile.ci`;
+#    other Linux targets such as `aarch64-unknown-linux-gnu` or older glibc distros build from source via Option C.)
+
+# Option C (From source — recommended for contributors & local builds):
 #   Activates pinned toolchains (Rust 1.100.0, Node 26.13.1, pnpm 10.26.0, Python 3.15.2, Go 1.27.4)
 #   and installs ~/.cargo/bin/cortex deterministically
 mise install
 mise exec -- cargo install --path crates/cortex-cli --locked --force
+# Slim zero-weight CI binary: mise exec -- cargo build --release --locked --no-default-features
 
-# Option B (Local release binary without installing to ~/.cargo/bin, or slim zero-model CI binary):
-mise exec -- cargo build --release --locked
-# Slim zero-weight binary: mise exec -- cargo build --release --locked --no-default-features
-
-# Option C (Prebuilt GitHub Release binary):
-#   Download `cortex-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` for one of the 3 CI-published targets
-#   (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-apple-darwin`), verify its SHA-256
-#   digest, place `cortex` on PATH, and confirm:
-#   (Static `linux-musl` ships in the `linux/amd64` GHCR `cortex-ci` image via `Dockerfile.ci`;
-#    other Linux targets such as `aarch64-unknown-linux-gnu` or standalone `linux-musl` build from source via Option A/B.)
-cortex --version
-
-# Start the local 0600 UDS daemon (or install macOS launchd / Linux systemd --user via `cortex service install`):
-cortex serve --verify-local-endpoint &
+# (Optional) Start the local 0600 UDS daemon or install macOS launchd / Linux systemd --user:
+cortex service install
 ```
 
-*(For persistent OS socket activation and lifecycle management, use `cortex service install|start|stop|restart`; see [Integrations, CI Governance & Isolation](./integrations-and-isolation.md).)*
+*(Live hooks and stateless offline recall work even before starting `cortex serve`. For persistent OS socket activation and lifecycle management, use `cortex service install|start|stop|restart`; see [Integrations, CI Governance & Isolation](./integrations-and-isolation.md).)*
 
-### Step 2: Calibrate Constitution & Bootstrap Your Harnesses
+### Step 2: Initialize Your Repository & Harness (One Command)
 
 ```bash
 mkdir my-new-service && cd my-new-service
 git init
 
-# 1. Generate _genesis/constitution.yaml across 12 engineering dilemmas
-cortex calibrate --defaults
-
-# 2. Materialize native hooks, MCP configs, root AGENTS.md, and 3 SKILL.md bundles
-#    Options: antigravity | claude | cursor | opencode | pi | all
-#    (Add --profile lean for minimal directives, --git-hooks for pre-commit/pre-push, or --pin-bin / --no-pin-bin)
-cortex bootstrap --target all
+# Generates a default constitution, hydrates local memory, and wires native hooks/MCP/skills in one step.
+# Targets: antigravity | claude | cursor | opencode | pi | all
+# Optional flags: --preset <web-saas|systems-security|library-sdk|data-ml|minimal>,
+#                 --graceful-hooks (teammate-safe fallback when `cortex` is absent),
+#                 --profile lean, --git-hooks, --pin-bin / --no-pin-bin
+cortex init --target claude
 ```
+
+*(Need interactive 12-dilemma constitution calibration before bootstrapping? Run `cortex calibrate` followed by `cortex bootstrap --target <harness>`.)*
 
 ### Step 3: Record Your First Decision & Verify Health
 
@@ -232,7 +249,7 @@ External contributors forking your repository do not need team maintainer keys, 
 | **Per-Agent Memory Overhead (`cortex mcp-stdio`)** | **`+0 MB`** | Multiple IDE windows and CLI agents share one `0600` UDS daemon. |
 | **Live Hook Latency (`PreToolUse`)** | **`< 15 ms`** | Zero noticeable delay on tool or shell invocations (`StatelessZeroDb`). |
 | **CI `Tier 1` RSS & Latency** | **`< 120 MB` · `P95 <= 8s`** | Runs smoothly on minimal CI runners (`< 15s` in container CI). |
-| **PR Benchmark Accuracy (`120` PRs)** | **`1.64%` FPR · `100%` Capture** | Blocks all policy tampering and suppressions without noisy false alarms. |
+| **Synthetic 120-PR Fixture Suite (`eval/sprint5_pr_benchmark.json`)** | **`1.64%` FPR · `100%` Capture** | Internal synthetic regression corpus verifying tamper, suppression, and legacy-rename handling (not an external production pilot). |
 | **Local Socket & Secret Isolation** | **`0600` UDS + `17–19` Secret Paths** | Restricted to your `EUID`; `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.cargo/credentials*`, Keychains, and case-insensitive `.env*` are sandbox-locked. |
 
 ### Frequently Asked Questions (FAQ)

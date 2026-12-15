@@ -345,13 +345,13 @@ def main() -> int:
 
     discovered_docs = sorted((root / "docs").glob("*.md")) if (root / "docs").is_dir() else []
     versioning_doc = root / "docs" / "versioning-and-release-architecture.md"
-    ssot_banner_docs = (root / "README.md", versioning_doc)
+    ssot_banner_docs = (versioning_doc,)
     pointer_docs = list(dict.fromkeys(
         p for p in (root / "CONTRIBUTING.md", root / "docs" / "README.md", *discovered_docs)
         if p.resolve() != versioning_doc.resolve()
     ))
 
-    # G1-BANNER: Strict 2-file version SSOT + anti-sprawl pointer invariant
+    # G1-BANNER: Strict single-file version SSOT + anti-sprawl pointer invariant
     canonical_banner = (
         f'- **Product / Schema Version:** `v{ws_ver}` (`CORTEX_SCHEMA_VERSION = "{schema_ver}"`, '
         f'`user_version = {user_ver}`, `policy.lock.json` `schema_version = "{policy_ver}"`)'
@@ -370,14 +370,35 @@ def main() -> int:
                 fail(doc, idx, "G1-BANNER", "stale 'in preparation' version banner phrase in lines 1-25")
 
     versioning_res = versioning_doc.resolve()
+    root_readme_doc = root / "README.md"
+    if not root_readme_doc.is_file():
+        fail(root_readme_doc, 1, "G1-BANNER", "missing root README.md")
+    else:
+        readme_lines = root_readme_doc.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(readme_lines[:25], 1):
+            if re.search(r"\bin\s+preparation\b", line, re.I):
+                fail(root_readme_doc, idx, "G1-BANNER", "stale 'in preparation' version banner phrase in lines 1-25")
+        has_versioning_link = False
+        for line_no, line in iter_non_fenced_lines(root_readme_doc):
+            cleaned_line = INLINE_CODE_RE.sub(lambda m: m.group(1) + " ", line)
+            if banner_re.search(cleaned_line):
+                fail(root_readme_doc, line_no, "G1-BANNER", "version sprawl forbidden: only docs/versioning-and-release-architecture.md may carry '**Product / Schema Version:**'")
+            for tgt in extract_links_from_line(line):
+                if not EXTERNAL_SCHEME_RE.match(tgt) and resolve_link(root, root_readme_doc, tgt)[0] == versioning_res:
+                    has_versioning_link = True
+        if not has_versioning_link:
+            fail(root_readme_doc, 1, "G1-BANNER", "README.md must link to docs/versioning-and-release-architecture.md")
+
     for doc in pointer_docs:
         if not doc.is_file():
             fail(doc, 1, "G1-BANNER", "missing required living documentation file")
             continue
         top, has_ptr, ptr_line = doc.read_text(encoding="utf-8").splitlines()[:25], False, 1
+        for line_no, line in iter_non_fenced_lines(doc):
+            cleaned_line = INLINE_CODE_RE.sub(lambda m: m.group(1) + " ", line)
+            if banner_re.search(cleaned_line):
+                fail(doc, line_no, "G1-BANNER", "version sprawl forbidden: only docs/versioning-and-release-architecture.md may carry '**Product / Schema Version:**'")
         for idx, line in enumerate(top, 1):
-            if banner_re.search(line):
-                fail(doc, idx, "G1-BANNER", "version sprawl forbidden: only README.md and docs/versioning-and-release-architecture.md may carry '**Product / Schema Version:**'")
             if re.search(r"\bin\s+preparation\b", line, re.I):
                 fail(doc, idx, "G1-BANNER", "stale 'in preparation' version banner phrase in lines 1-25")
             if re.match(r"^\s*-\s+\*\*Version\s*&\s*Schema\s+SSOT:\*\*", line):
@@ -570,7 +591,7 @@ def main() -> int:
         return 1
     print(f"docs-ssot-check: OK (6/6 gates passed in {elapsed:.3f}s)")
     print(f"  SSOT version     : v{ws_ver} | schema={schema_ver} (user_version={user_ver}) | policy.lock={policy_ver}")
-    print(f"  Living docs      : {len(ssot_banner_docs)} version-SSOT + {len(pointer_docs)} pointer docs verified (G1)")
+    print(f"  Living docs      : {len(ssot_banner_docs)} version-SSOT + README.md + {len(pointer_docs)} pointer docs verified (G1)")
     print(f"  Links & anchors  : {checked_links} relative links verified across {len(link_scan_docs)} docs (G2)")
     print(f"  CLI subcommands  : {len(cli_commands)} Commands variants verified in docs/features-and-cli-guide.md (G4)")
     print(f"  Sealed ADRs      : {len(sealed_adrs)} HUMAN_VERIFIED ADRs in sole registry docs/README.md + README link (G5)")

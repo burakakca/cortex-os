@@ -140,7 +140,7 @@ PY
 '''
 
 [tasks.docs-ssot-check]
-description = "Fast zero-build 6-gate anti-drift SSOT verifier across 2-file version banners, links/anchors, CHANGELOG.md, CLI commands, sole ADR registry, and manifests"
+description = "Fast zero-build 6-gate anti-drift SSOT verifier across single-file version banner, links/anchors, CHANGELOG.md, CLI commands, sole ADR registry, and manifests"
 run = "python3 scripts/docs-ssot-check.py"
 
 [tasks.check-historical-hashes]
@@ -704,7 +704,7 @@ PY
 '''
 
 [tasks.release-prep]
-description = "Stage 1 deterministic local release runner: pre-release gates, bump Cargo.toml/Cargo.lock/CHANGELOG.md/Dockerfile.ci + 2 SSOT docs, and build ./target/release/cortex WITHOUT creating a premature commit or tag (supports --dry-run)"
+description = "Stage 1 deterministic local release runner: pre-release gates, bump Cargo.toml/Cargo.lock/CHANGELOG.md/Dockerfile.ci + version-SSOT doc, and build ./target/release/cortex WITHOUT creating a premature commit or tag (supports --dry-run)"
 usage = '''
 arg "<bump>" help="Target SemVer bump (auto | patch | minor | major)" default="auto"
 flag "--dry-run" help="Run pre-release checks and print planned release actions without mutating files, commits, or tags"
@@ -899,7 +899,7 @@ run_pre_release_gates()
 
 if dry_run:
     print("release-prep (--dry-run): Pre-release gates passed. Planned mutations (NOT applied):")
-    print("  Files  : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, README.md, docs/versioning-and-release-architecture.md, crates/cortex-cli/assets/historical_template_hashes.json")
+    print("  Files  : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, docs/versioning-and-release-architecture.md, crates/cortex-cli/assets/historical_template_hashes.json")
     print("  Archive: ensure previous tag archived + archive v" + new_ver + " canonical template hashes (via scripts/archive-template-hashes.py)")
     print("  Build  : ./target/release/cortex (no premature commit or tag)")
     print(f"  Next   : install binary -> `cortex upgrade --restart-service` in /dev/tty -> `mise run release-finalize` (single DCO commit + single tag v{new_ver})")
@@ -965,14 +965,14 @@ staged_paths: list[str] = [
     "crates/cortex-cli/assets/historical_template_hashes.json",
 ]
 
-# Atomically sync canonical Product / Schema Version banner in the 2 version-SSOT docs only
+# Atomically sync canonical Product / Schema Version banner in the sole version-SSOT doc
 canonical_banner = (
     f'- **Product / Schema Version:** `v{new_ver}` '
     f'(`CORTEX_SCHEMA_VERSION = "{schema_ver}"`, '
     f'`user_version = {user_ver}`, '
     f'`policy.lock.json` `schema_version = "{policy_ver}"`)'
 )
-for doc_path in (root / "README.md", root / "docs" / "versioning-and-release-architecture.md"):
+for doc_path in (root / "docs" / "versioning-and-release-architecture.md",):
     if not doc_path.is_file():
         sys.exit(f"ERROR: Missing version-SSOT doc {doc_path.relative_to(root).as_posix()}")
     doc_text = doc_path.read_text(encoding="utf-8")

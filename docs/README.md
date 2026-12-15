@@ -27,7 +27,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 
 | Topic | Single Canonical Owner |
 | :--- | :--- |
-| **Product Version, Schema Version & Release Tasks** | [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth) *(mirrored only in [README.md](../README.md))* |
+| **Product Version, Schema Version & Release Tasks** | [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth) |
 | **Installation, Quick Start & Onboarding** | [Product Introduction & Getting Started](./product-overview-and-getting-started.md) |
 | **CLI Subcommands (all 44), Flags, Exit Codes, Env Vars (`CORTEX_EMBEDDER`) & MCP** | [Features & Full CLI Reference](./features-and-cli-guide.md) |
 | **Storage Schemas (v5), RCU, Daemon, Neural Runtime & U-Gate v2 Internals** | [Architecture & Internal Mechanics](./architecture-and-internals.md) |
