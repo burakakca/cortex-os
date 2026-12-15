@@ -55,8 +55,9 @@ use cortex_core::{
     AstRuleViolation, CiPathClassification, DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES,
     DEFAULT_MIN_NORMALIZED_TOKENS, MIN_RENAME_JACCARD, MovedSymbolCandidate, POLICY_LOCK_FILENAME,
     PolicyLockfile, RepoPathPolicy, ScipAssertionViolation, Tier1AstDiffConfig,
-    build_combined_sarif_log_with_audit, build_tier1_sarif_log_with_audit,
-    evaluate_scip_assertions_diff_with_changed_files, parse_git_rename_map_tsv,
+    build_combined_sarif_log_with_metadata, collect_tier1_sarif_rule_metadata,
+    collect_tier2_sarif_rule_metadata, evaluate_scip_assertions_diff_with_changed_files,
+    parse_git_rename_map_tsv,
 };
 use git_batch::{
     DiffFileKind, collect_diff_entries_and_renames, ensure_non_shallow_git_repo,
@@ -687,7 +688,7 @@ fn execute_unborn_head_ci_check(
             min_normalized_tokens: opts.min_normalized_tokens.max(1),
             max_fanout_files: opts.max_fanout_files.max(1),
             min_rename_jaccard: MIN_RENAME_JACCARD,
-            collect_moved_symbols_when_clean: true,
+            collect_moved_symbols_when_clean: false,
         };
         if let Some(ref lock) = unborn_lock {
             let ec = &lock.effective_controls;
@@ -741,11 +742,14 @@ fn execute_unborn_head_ci_check(
                 &report.tier1_blocking_violations,
                 &report.tier1_advisory_violations,
             );
-            let log = build_tier1_sarif_log_with_audit(
+            let rule_meta = collect_tier1_sarif_rule_metadata(&ast_rules);
+            let log = build_combined_sarif_log_with_metadata(
                 "cortex-ci-tier1",
                 &sarif_violations,
-                &report.moved_symbol_candidates,
+                &[],
+                &[],
                 &report.custom_tier2a_audit_paths,
+                &rule_meta,
             );
             if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &log) {
                 let sym = CanonicalExitCode::from_u8(code)
@@ -857,12 +861,14 @@ fn execute_unborn_head_ci_check(
         .filter(|v| severity_rank_fail_closed(&v.severity) >= 3)
         .collect();
     if let Some(ref sarif_path) = opts.sarif_out {
-        let sarif_log = build_combined_sarif_log_with_audit(
+        let rule_meta = collect_tier2_sarif_rule_metadata(&scip_rules);
+        let sarif_log = build_combined_sarif_log_with_metadata(
             "cortex-ci-tier2",
             &[],
             &[],
             &report.tier2_blocking_violations,
             &report.custom_tier2a_audit_paths,
+            &rule_meta,
         );
         if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
             let sym = CanonicalExitCode::from_u8(code)
@@ -1367,7 +1373,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
             min_normalized_tokens: opts.min_normalized_tokens.max(1),
             max_fanout_files: opts.max_fanout_files.max(1),
             min_rename_jaccard: MIN_RENAME_JACCARD,
-            collect_moved_symbols_when_clean: true,
+            collect_moved_symbols_when_clean: false,
         };
         if let Some(ref lock) = resolved_locks.effective_policy_lock {
             let ec = &lock.effective_controls;
@@ -1422,11 +1428,14 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
                 &report.tier1_blocking_violations,
                 &report.tier1_advisory_violations,
             );
-            let sarif_log = build_tier1_sarif_log_with_audit(
+            let rule_meta = collect_tier1_sarif_rule_metadata(&ast_rules);
+            let sarif_log = build_combined_sarif_log_with_metadata(
                 "cortex-ci-tier1",
                 &sarif_violations,
-                &report.moved_symbol_candidates,
+                &[],
+                &[],
                 &report.custom_tier2a_audit_paths,
+                &rule_meta,
             );
             if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
                 let sym = CanonicalExitCode::from_u8(code)
@@ -1581,12 +1590,14 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         report.tier2_blocking_violations = blocking_scip;
 
         if let Some(ref sarif_path) = opts.sarif_out {
-            let sarif_log = build_combined_sarif_log_with_audit(
+            let rule_meta = collect_tier2_sarif_rule_metadata(&scip_rules);
+            let sarif_log = build_combined_sarif_log_with_metadata(
                 "cortex-ci-tier2",
                 &[],
                 &[],
                 &report.tier2_blocking_violations,
                 &report.custom_tier2a_audit_paths,
+                &rule_meta,
             );
             if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
                 let sym = CanonicalExitCode::from_u8(code)

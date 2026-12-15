@@ -773,6 +773,8 @@ pub(super) fn evaluate_route_guard_removal_on_file(
         || head_unguarded.len() > base_unguarded_count
     {
         for ug in head_unguarded {
+            let line_snip = ug.snippet.lines().next().unwrap_or("");
+            let span_chars = line_snip.strip_prefix('.').unwrap_or(line_snip).chars().count().max(1);
             violations.push(AstRuleViolation {
                 rule_id: "route-auth-guard-removed".to_string(),
                 severity: "error".to_string(),
@@ -783,7 +785,7 @@ pub(super) fn evaluate_route_guard_removal_on_file(
                 start_line: ug.line,
                 start_col: ug.col,
                 end_line: ug.line,
-                end_col: ug.col + ug.snippet.len().max(1),
+                end_col: ug.col + span_chars,
                 matched_snippet: ug.snippet.clone(),
                 enclosing_function: None,
             });

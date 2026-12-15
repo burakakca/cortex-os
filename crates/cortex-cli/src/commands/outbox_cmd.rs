@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+mod sarif_feedback;
+
+use sarif_feedback::stage_sarif_feedback_candidates;
 use super::common::{
     open_local_cli_engine, read_nofollow_utf8_with_tamper_code, resolve_cortex_db_path,
     resolve_workspace_namespace, resolve_workspace_or_cwd,
@@ -803,74 +806,13 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
                 return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
             }
         };
-        let mut staged_count = 0usize;
-        if let Some(runs) = doc.get("runs").and_then(Value::as_array) {
-            for run in runs {
-                let Some(results) = run.get("results").and_then(Value::as_array) else {
-                    continue;
-                };
-                for res in results {
-                    let rule_id = res.get("ruleId").and_then(Value::as_str).unwrap_or("unknown-rule");
-                    let msg = res.pointer("/message/text").and_then(Value::as_str).unwrap_or("");
-                    let uri = res
-                        .pointer("/locations/0/physicalLocation/artifactLocation/uri")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
-                    let line = res
-                        .pointer("/locations/0/physicalLocation/region/startLine")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1);
-                    let dismissed = res
-                        .get("suppressions")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty())
-                        || res.pointer("/properties/dismissed").and_then(Value::as_bool) == Some(true);
-                    let fp = blake3::hash(format!("{rule_id}:{uri}:{line}:{msg}").as_bytes()).to_hex();
-                    let short = &fp.as_str()[..12];
-                    let outbox_id = format!("OUTBOX-SARIF-{short}");
-                    let cand_uid = format!("PROV-SARIF-{}", short.to_ascii_uppercase());
-                    let payload = json!({
-                        "source": "sarif_feedback",
-                        "rule_id": rule_id,
-                        "uri": uri,
-                        "line": line,
-                        "dismissed": dismissed,
-                        "message": msg,
-                    })
-                    .to_string();
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO outbox_queue (outbox_id, namespace, event_type, payload_json, sensitivity, status, attempts, created_at, updated_at) VALUES (?1, ?2, 'RULE_CANDIDATE', ?3, 'local_only', 'PENDING', 0, ?4, ?4)",
-                        params![outbox_id, ns, payload, now_iso],
-                    );
-                    if cortex_core::db::get_node_by_namespace_and_uid(&conn, &ns, &cand_uid)
-                        .ok()
-                        .flatten()
-                        .is_none()
-                    {
-                        let _ = cortex_core::db::insert_node(
-                            &conn,
-                            &NewNode {
-                                uid: cand_uid,
-                                namespace: ns.clone(),
-                                node_type: NodeType::Rule,
-                                title: format!("SARIF feedback candidate ({rule_id})"),
-                                body: format!("[{rule_id}] {uri}:{line} (dismissed={dismissed}): {msg}"),
-                                reversibility: Reversibility::TwoWayDoor,
-                                epistemic_status: EpistemicStatus::Provisional,
-                                stage_status: StageStatus::Active,
-                                sensitivity: Some(Sensitivity::LocalOnly),
-                                model_id: Some(engine.embedder().model_id().to_string()),
-                                valid_from: now_iso.clone(),
-                                origin_trace_id: None,
-                                review_horizon_days: Some(180),
-                                created_at: now_iso.clone(),
-                            },
-                        );
-                    }
-                    staged_count += 1;
-                }
-            }
-        }
+        let staged_count = stage_sarif_feedback_candidates(
+            &conn,
+            &ns,
+            engine.embedder().model_id(),
+            &now_iso,
+            &doc,
+        );
         if args.json {
             println!("{}", json!({ "staged_sarif_candidates": staged_count, "namespace": ns }));
         } else {
@@ -1257,6 +1199,99 @@ mod h19_tests {
         let snap = engine.rcu().load_snapshot();
         assert!(snap.find_live_node_in_namespace(&ns, "RULE-OB-NEW").is_some());
         assert!(snap.find_live_node_in_namespace(&ns, "RULE-OB-OLD").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sarif_feedback_skips_audit_and_moved_symbol_rules_and_decodes_uris() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx_outbox_sarif_filter_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let conn = engine.cortex_pool().acquire().expect("acquire");
+        let doc = json!({
+            "version": "2.1.0",
+            "runs": [{
+                "results": [
+                    {
+                        "ruleId": "CORTEX-CUSTOM-TIER2A-AUDIT",
+                        "level": "note",
+                        "message": { "text": "Custom Tier-2A path modified" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "migrations/001.sql" },
+                                "region": { "startLine": 1 }
+                            }
+                        }]
+                    },
+                    {
+                        "ruleId": "CORTEX-MOVED-SYMBOL-CANDIDATE",
+                        "level": "warning",
+                        "message": { "text": "[MOVED_SYMBOL_CANDIDATE] foo -> bar" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/new.rs" },
+                                "region": { "startLine": 1 }
+                            }
+                        }]
+                    },
+                    {
+                        "ruleId": "no-raw-sql",
+                        "level": "error",
+                        "message": { "text": "Use parameterized query" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/my%20api/query%231.rs" },
+                                "region": { "startLine": 19 }
+                            }
+                        }]
+                    },
+                    {
+                        "ruleId": "no-eval",
+                        "level": "error",
+                        "message": { "text": "No eval" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/bad%00path.rs" },
+                                "region": { "startLine": 7 }
+                            }
+                        }]
+                    }
+                ]
+            }]
+        });
+
+        let staged = stage_sarif_feedback_candidates(
+            &conn,
+            "ns-sarif-filter",
+            "deterministic-test",
+            "2026-12-15T00:00:00Z",
+            &doc,
+        );
+        assert_eq!(staged, 2, "audit note and moved-symbol telemetry must be skipped");
+
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM outbox_queue WHERE namespace = 'ns-sarif-filter' ORDER BY outbox_id")
+            .unwrap();
+        let payloads: Vec<Value> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|r| serde_json::from_str::<Value>(&r.unwrap()).unwrap())
+            .collect();
+        assert_eq!(payloads.len(), 2);
+        assert!(payloads.iter().any(|p| p["rule_id"] == "no-raw-sql" && p["uri"] == "src/my api/query#1.rs"));
+        assert!(payloads.iter().any(|p| p["rule_id"] == "no-eval" && p["uri"] == "unknown"));
+        assert!(!payloads.iter().any(|p| {
+            matches!(
+                p["rule_id"].as_str(),
+                Some("CORTEX-CUSTOM-TIER2A-AUDIT" | "CORTEX-MOVED-SYMBOL-CANDIDATE")
+            )
+        }));
 
         let _ = fs::remove_dir_all(&dir);
     }

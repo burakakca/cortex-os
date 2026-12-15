@@ -749,7 +749,25 @@ fn ci_orchestrate_and_sarif_enforce_unrelaxed_workflow_precedence_and_audit_note
         "migrations/001.sql"
     );
     assert_eq!(res.locations[0].physical_location.region.start_line, 1);
-    assert!(res.partial_fingerprints.contains_key("primaryLocationLineHash"));
+    assert_eq!(res.locations[0].physical_location.region.start_column, None);
+    assert_eq!(res.locations[0].physical_location.region.end_column, None);
+    assert!(
+        !res.partial_fingerprints
+            .contains_key("primaryLocationLineHash"),
+        "CORTEX-OS must not emit GitHub's reserved primaryLocationLineHash key"
+    );
+    assert!(
+        res.partial_fingerprints
+            .contains_key(cortex_core::CORTEX_SARIF_FINGERPRINT_KEY)
+    );
+    assert!(
+        sarif.runs[0].tool.driver.rules[0]
+            .help
+            .as_ref()
+            .and_then(|h| h.markdown.as_deref())
+            .is_some_and(|m| !m.is_empty()),
+        "custom Tier-2A audit rule descriptor must include Markdown help"
+    );
 }
 
 #[test]

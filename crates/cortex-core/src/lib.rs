@@ -126,12 +126,12 @@ pub use bpe_budget::{
 pub use ci_ast_diff::{
     DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,
     ExtractedAstFunction, MAX_BIPARTITE_DIM, MIN_RENAME_JACCARD, MOVED_SYMBOL_MIN_JACCARD,
-    MOVED_SYMBOL_MIN_TOKENS, MOVED_SYMBOL_WARNING_TAG, MatchedFunctionRename,
-    MovedSymbolCandidate, ROUTE_GUARD_TARGET_GLOBS, Tier1AstDiffConfig, Tier1AstDiffReport,
-    Tier1ChangedFile, compute_token_multiset_jaccard, extract_ast_functions_from_source,
-    is_route_guard_target_path, match_renamed_functions_bipartite,
-    normalize_ast_tokens_preserving_taint_sinks, parse_git_rename_map_tsv,
-    reconcile_tier1_ast_diff, reconcile_tier1_ast_diff_lazy_base,
+    MOVED_SYMBOL_MIN_LINES, MOVED_SYMBOL_MIN_SUBSTANTIVE_TOKENS, MOVED_SYMBOL_MIN_TOKENS,
+    MOVED_SYMBOL_WARNING_TAG, MatchedFunctionRename, MovedSymbolCandidate,
+    ROUTE_GUARD_TARGET_GLOBS, Tier1AstDiffConfig, Tier1AstDiffReport, Tier1ChangedFile,
+    compute_token_multiset_jaccard, extract_ast_functions_from_source, is_route_guard_target_path,
+    match_renamed_functions_bipartite, normalize_ast_tokens_preserving_taint_sinks,
+    parse_git_rename_map_tsv, reconcile_tier1_ast_diff, reconcile_tier1_ast_diff_lazy_base,
 };
 pub use critic::{
     ALLOWED_CORTEX_PACK_SCHEMA_VERSIONS, ALLOWED_PACK_RULE_SEVERITIES, ChessCriticContext,
@@ -382,14 +382,18 @@ pub use rule_packs::{
 #[cfg(test)]
 pub use rule_packs::sign_rule_pack_test_ring;
 pub use sarif::{
-    CORTEX_INFORMATION_URI, CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID, MOVED_SYMBOL_SARIF_RULE_ID,
-    SARIF_SCHEMA_URI, SARIF_VERSION, SarifArtifactLocation, SarifCodeFlow, SarifDriver,
-    SarifLocation, SarifLog, SarifMessage, SarifPhysicalLocation, SarifRegion,
-    SarifReportingConfiguration, SarifReportingDescriptor, SarifResult, SarifRun,
-    SarifThreadFlow, SarifThreadFlowLocation, SarifTool, build_combined_sarif_log,
-    build_combined_sarif_log_with_audit, build_tier1_sarif_log, build_tier1_sarif_log_with_audit,
-    build_tier2_sarif_log, normalize_sarif_artifact_uri, normalize_sarif_level,
-    render_sarif_json_pretty, write_sarif_file_nofollow,
+    CORTEX_INFORMATION_URI, CORTEX_SARIF_FINGERPRINT_KEY, CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID,
+    MAX_SARIF_SHORT_DESCRIPTION_CHARS, MOVED_SYMBOL_SARIF_RULE_ID, SARIF_SCHEMA_URI,
+    SARIF_VERSION, SarifArtifactLocation, SarifCodeFlow, SarifDriver, SarifLocation, SarifLog,
+    SarifMessage, SarifMultiformatMessage, SarifPhysicalLocation, SarifRegion,
+    SarifReportingConfiguration, SarifReportingDescriptor, SarifResult, SarifRuleMetadata,
+    SarifRun, SarifThreadFlow, SarifThreadFlowLocation, SarifTool, build_combined_sarif_log,
+    build_combined_sarif_log_with_audit, build_combined_sarif_log_with_metadata,
+    build_tier1_sarif_log, build_tier1_sarif_log_with_audit, build_tier2_sarif_log,
+    collect_tier1_sarif_rule_metadata, collect_tier2_sarif_rule_metadata,
+    decode_sarif_artifact_uri_to_rel_path, is_non_violation_sarif_rule_id,
+    normalize_sarif_artifact_uri, normalize_sarif_level, render_sarif_json_pretty,
+    write_sarif_file_nofollow,
 };
 pub use schema::{
     CORTEX_CODE_SQLITE_DDL, CORTEX_SCHEMA_USER_VERSION, CORTEX_SCHEMA_VERSION, CORTEX_SQLITE_DDL,

@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use cortex_core::fs_safe::read_to_string_nofollow;
-use cortex_core::sarif::normalize_sarif_artifact_uri;
+use cortex_core::sarif::{decode_sarif_artifact_uri_to_rel_path, is_non_violation_sarif_rule_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -79,6 +79,9 @@ pub fn parse_sarif_findings_for_repair(path: &Path) -> Result<Vec<SarifRepairFin
                 .filter(|s| !s.is_empty())
                 .unwrap_or("SARIF-RULE")
                 .to_string();
+            if is_non_violation_sarif_rule_id(&rule_id) {
+                continue;
+            }
 
             let message = result
                 .get("message")
@@ -103,7 +106,7 @@ pub fn parse_sarif_findings_for_repair(path: &Path) -> Result<Vec<SarifRepairFin
                         .and_then(Value::as_str)
                 })
                 .unwrap_or("");
-            let file_path = normalize_sarif_artifact_uri(raw_uri, "unknown_artifact");
+            let file_path = decode_sarif_artifact_uri_to_rel_path(raw_uri, "unknown_artifact");
 
             let start_line = first_loc
                 .and_then(|loc| {

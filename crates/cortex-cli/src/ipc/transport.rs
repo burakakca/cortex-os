@@ -96,6 +96,23 @@ pub fn activate_launchd_listener(socket_name: &str) -> io::Result<UnixListener> 
     UnixListener::from_std(std_listener)
 }
 
+/// RAII wrapper around an exclusively `flock`-locked file descriptor that calls `File::unlock()`
+/// (`flock(LOCK_UN)`) explicitly on drop before closing the descriptor.
+///
+/// Explicit `LOCK_UN` releases the advisory lock from the kernel open file description
+/// immediately, even if a concurrently spawned child process temporarily holds an inherited
+/// `O_CLOEXEC` duplicate descriptor prior to `execve`/`posix_spawn` descriptor teardown.
+struct SocketLockFile(File);
+
+impl Drop for SocketLockFile {
+    fn drop(&mut self) {
+        while matches!(
+            self.0.unlock(),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted
+        ) {}
+    }
+}
+
 /// RAII ownership guard for a self-bound `0600` Unix domain socket.
 ///
 /// Holds an exclusive OS advisory lock (`flock`) on `<socket_path>.lock` for the daemon's
@@ -108,7 +125,7 @@ pub struct BoundSocketGuard {
     ino: u64,
     euid: u32,
     unlink_on_drop: bool,
-    _lock_file: File,
+    _lock_file: SocketLockFile,
 }
 
 impl BoundSocketGuard {
@@ -212,7 +229,7 @@ fn ensure_private_socket_parent(parent: &Path, euid: u32) -> io::Result<PathBuf>
 
 /// Acquire an exclusive `flock` on `<socket_path>.lock` (`O_NOFOLLOW | O_NONBLOCK`, regular file,
 /// `nlink == 1`, `uid == euid`, non-world-writable, verified `0600` + post-lock inode identity).
-fn acquire_socket_lock_file(lock_path: &Path, euid: u32) -> io::Result<File> {
+fn acquire_socket_lock_file(lock_path: &Path, euid: u32) -> io::Result<SocketLockFile> {
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -263,6 +280,7 @@ fn acquire_socket_lock_file(lock_path: &Path, euid: u32) -> io::Result<File> {
         }
         Err(fs::TryLockError::Error(e)) => return Err(e),
     }
+    let lock_guard = SocketLockFile(lock_file);
     // Verify the locked FD still matches the live directory entry at `lock_path` (not an unlinked
     // orphan inode) before acting on `socket_path`.
     let path_meta = fs::symlink_metadata(lock_path)?;
@@ -277,7 +295,7 @@ fn acquire_socket_lock_file(lock_path: &Path, euid: u32) -> io::Result<File> {
             "UDS lockfile inode changed during lock acquisition",
         ));
     }
-    Ok(lock_file)
+    Ok(lock_guard)
 }
 
 /// Bounded (`200 ms`) UDS liveness check so a paused/full-backlog legacy unlocked listener on
@@ -682,6 +700,10 @@ mod tests {
                 .err()
                 .expect("must not unlink live unlocked listener");
             assert_eq!(err_unlocked.kind(), io::ErrorKind::AddrInUse);
+            assert!(
+                err_unlocked.to_string().contains("active listener"),
+                "unlocked standalone bind must release flock so lock check reaches active-listener probe, got: {err_unlocked}"
+            );
             drop(unlocked_listener);
 
             // 6. Regular file at socket_path MUST NOT be unlinked.
@@ -752,5 +774,90 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn socket_lock_and_guard_drop_release_flock_while_duplicated_fd_remains_open() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp_base = if std::env::temp_dir().as_os_str().len() > 50 && Path::new("/tmp").is_dir()
+        {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = TempDirGuard(tmp_base.join(format!(
+            "cx-flk-{}-{}",
+            std::process::id(),
+            crate::xml_envelope::generate_csprng_nonce_128()
+                .unwrap_or_else(|_| "cafef00d".to_string())
+                .chars()
+                .take(8)
+                .collect::<String>()
+        )));
+        let _ = fs::remove_dir_all(&root.0);
+        let run_dir = root.0.join("run");
+        let sock_path = run_dir.join("daemon.sock");
+        let lock_path = socket_lock_path(&sock_path).expect("lock path");
+        let euid = current_euid();
+        let rt = build_tokio_runtime(1).expect("tokio rt");
+
+        rt.block_on(async {
+            // Armed guard drop must release flock via LOCK_UN even if a duplicate FD referencing
+            // the same kernel open file description is still open (models concurrent fork/spawn).
+            let (listener1, guard1) =
+                bind_unix_socket_0600_locked(&sock_path).expect("armed bind");
+            let dup_fd1 = guard1
+                ._lock_file
+                .0
+                .try_clone()
+                .expect("clone armed lock fd");
+            drop(listener1);
+            drop(guard1);
+            assert!(
+                fs::symlink_metadata(&sock_path).is_err(),
+                "armed drop must unlink bound socket before unlocking"
+            );
+
+            // Re-acquiring immediately while `dup_fd1` is still open must succeed.
+            let (listener2, guard2) = bind_unix_socket_0600_locked(&sock_path)
+                .expect("re-bind must succeed immediately while inherited dup fd is still open");
+            // Closing the old duplicated open file description must NOT disturb `guard2`'s lock.
+            drop(dup_fd1);
+            let err_lock_direct = acquire_socket_lock_file(&lock_path, euid)
+                .err()
+                .expect("closing old dup fd must not release guard2's flock");
+            assert_eq!(err_lock_direct.kind(), io::ErrorKind::AddrInUse);
+            assert!(
+                err_lock_direct.to_string().contains("already held"),
+                "expected flock contention error, got: {err_lock_direct}"
+            );
+            let err_still_locked = bind_unix_socket_0600_locked(&sock_path)
+                .err()
+                .expect("concurrent locked bind must still hit guard2's flock");
+            assert_eq!(err_still_locked.kind(), io::ErrorKind::AddrInUse);
+            assert!(
+                err_still_locked.to_string().contains("already held"),
+                "expected flock contention rather than listener probe, got: {err_still_locked}"
+            );
+
+            // Disarmed guard drop (`bind_unix_socket_0600` path) must also release flock via LOCK_UN.
+            let dup_fd2 = guard2
+                ._lock_file
+                .0
+                .try_clone()
+                .expect("clone disarmed lock fd");
+            guard2.disarm();
+            let lock3 = acquire_socket_lock_file(&lock_path, euid)
+                .expect("disarmed guard drop must release flock despite open dup fd");
+            drop(dup_fd2);
+            drop(lock3);
+            drop(listener2);
+        });
     }
 }

@@ -10,8 +10,10 @@
 //! 3. **Taint Source & Dangerous Sink Class Preservation:** `req.*`, `ctx.request.*`, `env.*` and
 //!    `sql.*`, `exec.*`, `eval`, `query_raw` tokens are preserved as canonical class markers in
 //!    `normalized_ast_tokens` and never abstracted into generic `$ID` placeholders.
-//! 4. **Cross-File Moved Symbols:** Cross-file pairs with `Jaccard >= 0.95` and
-//!    `normalized_tokens >= 30` emit `[MOVED_SYMBOL_CANDIDATE]` telemetry warnings.
+//! 4. **Cross-File Moved Symbols:** Cross-file named pairs where the `BASE` symbol disappears
+//!    from its original file with `Jaccard >= 0.95`, `normalized_tokens >= 30`, `lines >= 4`,
+//!    and substantive non-punctuation `tokens >= 15` emit `[MOVED_SYMBOL_CANDIDATE]` telemetry
+//!    warnings carrying exact 1-based line ranges.
 
 use crate::ast_synthesis::{
     AstRuleViolation, CompiledAstPolicyRule, detect_ast_language_from_path,
@@ -26,9 +28,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+mod bipartite;
 mod route_guard;
 mod tokenizer;
 
+pub use bipartite::match_renamed_functions_bipartite;
 use route_guard::{evaluate_route_guard_removal_on_file, head_has_unguarded_routes};
 use tokenizer::normalize_ast_tokens_from_cst_node;
 pub use tokenizer::{
@@ -43,6 +47,8 @@ pub const MAX_BIPARTITE_DIM: usize = 1024;
 pub const MIN_RENAME_JACCARD: f64 = 0.80;
 pub const MOVED_SYMBOL_MIN_JACCARD: f64 = 0.95;
 pub const MOVED_SYMBOL_MIN_TOKENS: usize = 30;
+pub const MOVED_SYMBOL_MIN_LINES: usize = 4;
+pub const MOVED_SYMBOL_MIN_SUBSTANTIVE_TOKENS: usize = 15;
 pub const MOVED_SYMBOL_WARNING_TAG: &str = "[MOVED_SYMBOL_CANDIDATE]";
 
 /// Frozen `Tier 1` route-protection target file globs (§6.3).
@@ -119,8 +125,16 @@ pub struct MatchedFunctionRename {
 pub struct MovedSymbolCandidate {
     pub base_file: String,
     pub base_symbol: String,
+    #[serde(default)]
+    pub base_start_line: usize,
+    #[serde(default)]
+    pub base_end_line: usize,
     pub head_file: String,
     pub head_symbol: String,
+    #[serde(default)]
+    pub head_start_line: usize,
+    #[serde(default)]
+    pub head_end_line: usize,
     pub jaccard: f64,
     pub normalized_tokens: usize,
     pub warning_message: String,
@@ -386,333 +400,6 @@ pub fn compute_token_multiset_jaccard(a: &[String], b: &[String]) -> f64 {
     } else {
         (intersection as f64) / (union as f64)
     }
-}
-
-// ============================================================================
-// Rule 2 & Rule 4: Exact Kuhn-Munkres (Hungarian) 1-to-1 Max-Weight Bipartite Matcher
-// ============================================================================
-
-struct PreparedTokenBag<'a> {
-    total_len: usize,
-    counts: Vec<(&'a str, usize)>,
-}
-
-fn prepare_token_bag(tokens: &[String]) -> PreparedTokenBag<'_> {
-    if tokens.is_empty() {
-        return PreparedTokenBag {
-            total_len: 0,
-            counts: Vec::new(),
-        };
-    }
-    let mut sorted: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let mut counts: Vec<(&str, usize)> = Vec::with_capacity(sorted.len().min(64));
-    for tok in sorted {
-        if let Some(last) = counts.last_mut()
-            && last.0 == tok
-        {
-            last.1 += 1;
-            continue;
-        }
-        counts.push((tok, 1));
-    }
-    PreparedTokenBag {
-        total_len: tokens.len(),
-        counts,
-    }
-}
-
-#[inline]
-fn bag_jaccard_with_threshold(
-    a: &PreparedTokenBag<'_>,
-    b: &PreparedTokenBag<'_>,
-    min_threshold: f64,
-) -> f64 {
-    if a.total_len == 0 && b.total_len == 0 {
-        return 1.0;
-    }
-    if a.total_len == 0 || b.total_len == 0 {
-        return 0.0;
-    }
-    let min_len = a.total_len.min(b.total_len) as f64;
-    let max_len = a.total_len.max(b.total_len) as f64;
-    if (min_len / max_len) + 1e-12 < min_threshold {
-        return 0.0;
-    }
-    let mut ia = 0usize;
-    let mut ib = 0usize;
-    let mut intersection = 0usize;
-    let mut union = 0usize;
-    while ia < a.counts.len() && ib < b.counts.len() {
-        match a.counts[ia].0.cmp(b.counts[ib].0) {
-            std::cmp::Ordering::Equal => {
-                let ca = a.counts[ia].1;
-                let cb = b.counts[ib].1;
-                intersection += ca.min(cb);
-                union += ca.max(cb);
-                ia += 1;
-                ib += 1;
-            }
-            std::cmp::Ordering::Less => {
-                union += a.counts[ia].1;
-                ia += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                union += b.counts[ib].1;
-                ib += 1;
-            }
-        }
-    }
-    while ia < a.counts.len() {
-        union += a.counts[ia].1;
-        ia += 1;
-    }
-    while ib < b.counts.len() {
-        union += b.counts[ib].1;
-        ib += 1;
-    }
-    if union == 0 {
-        0.0
-    } else {
-        (intersection as f64) / (union as f64)
-    }
-}
-
-fn prefilter_bipartite_candidates(
-    base_fns: &[ExtractedAstFunction],
-    head_fns: &[ExtractedAstFunction],
-    base_bags: &[Option<PreparedTokenBag<'_>>],
-    head_bags: &[Option<PreparedTokenBag<'_>>],
-    min_jaccard: f64,
-) -> (Vec<usize>, Vec<usize>) {
-    let mut best_base = vec![-1.0f64; base_fns.len()];
-    let mut best_head = vec![-1.0f64; head_fns.len()];
-
-    for (bi, b_bag_opt) in base_bags.iter().enumerate() {
-        let Some(b_bag) = b_bag_opt.as_ref() else {
-            continue;
-        };
-        for (hi, h_bag_opt) in head_bags.iter().enumerate() {
-            let Some(h_bag) = h_bag_opt.as_ref() else {
-                continue;
-            };
-            let j = bag_jaccard_with_threshold(b_bag, h_bag, min_jaccard);
-            if j >= min_jaccard {
-                if j > best_base[bi] {
-                    best_base[bi] = j;
-                }
-                if j > best_head[hi] {
-                    best_head[hi] = j;
-                }
-            }
-        }
-    }
-
-    let mut ranked_base: Vec<(usize, f64)> = best_base
-        .into_iter()
-        .enumerate()
-        .filter(|&(_, score)| score >= min_jaccard)
-        .collect();
-    ranked_base.sort_by(|&(ai, sa), &(bi, sb)| {
-        sb.total_cmp(&sa)
-            .then_with(|| base_fns[ai].file_path.cmp(&base_fns[bi].file_path))
-            .then_with(|| base_fns[ai].symbol_name.cmp(&base_fns[bi].symbol_name))
-            .then_with(|| ai.cmp(&bi))
-    });
-    ranked_base.truncate(MAX_BIPARTITE_DIM);
-
-    let mut ranked_head: Vec<(usize, f64)> = best_head
-        .into_iter()
-        .enumerate()
-        .filter(|&(_, score)| score >= min_jaccard)
-        .collect();
-    ranked_head.sort_by(|&(ai, sa), &(bi, sb)| {
-        sb.total_cmp(&sa)
-            .then_with(|| head_fns[ai].file_path.cmp(&head_fns[bi].file_path))
-            .then_with(|| head_fns[ai].symbol_name.cmp(&head_fns[bi].symbol_name))
-            .then_with(|| ai.cmp(&bi))
-    });
-    ranked_head.truncate(MAX_BIPARTITE_DIM);
-
-    (
-        ranked_base.into_iter().map(|(i, _)| i).collect(),
-        ranked_head.into_iter().map(|(i, _)| i).collect(),
-    )
-}
-
-/// Solve exact 1-to-1 maximum-weight bipartite matching over `(base_fns, head_fns)` enforcing:
-/// - Rule 1 (`min_ast_nodes >= 15`, `min_normalized_tokens >= 25`),
-/// - Rule 2 (`Jaccard >= min_rename_jaccard` (`0.80`)),
-/// - Rule 4 (`[MOVED_SYMBOL_CANDIDATE]` when cross-file `Jaccard >= 0.95` & `tokens >= 30`).
-///
-/// When `base_fns.len().max(head_fns.len()) > MAX_BIPARTITE_DIM`, deterministically pre-filters
-/// each side to the top [`MAX_BIPARTITE_DIM`] candidates ranked by best-pair Jaccard
-/// (`>= min_rename_jaccard`) with `(file_path, symbol_name)` tie-breaking to bound the
-/// Kuhn-Munkres solver at `O(MAX_BIPARTITE_DIM^3)`.
-pub fn match_renamed_functions_bipartite(
-    base_fns: &[ExtractedAstFunction],
-    head_fns: &[ExtractedAstFunction],
-    cfg: &Tier1AstDiffConfig,
-) -> (Vec<(usize, usize, f64)>, Vec<MovedSymbolCandidate>) {
-    let n_base_total = base_fns.len();
-    let n_head_total = head_fns.len();
-    if n_base_total == 0 || n_head_total == 0 {
-        return (Vec::new(), Vec::new());
-    }
-
-    let base_bags: Vec<Option<PreparedTokenBag<'_>>> = base_fns
-        .iter()
-        .map(|bf| {
-            bf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens)
-                .then(|| prepare_token_bag(&bf.normalized_tokens))
-        })
-        .collect();
-    let head_bags: Vec<Option<PreparedTokenBag<'_>>> = head_fns
-        .iter()
-        .map(|hf| {
-            hf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens)
-                .then(|| prepare_token_bag(&hf.normalized_tokens))
-        })
-        .collect();
-
-    let (selected_base, selected_head): (Vec<usize>, Vec<usize>) =
-        if n_base_total.max(n_head_total) > MAX_BIPARTITE_DIM {
-            prefilter_bipartite_candidates(
-                base_fns,
-                head_fns,
-                &base_bags,
-                &head_bags,
-                cfg.min_rename_jaccard,
-            )
-        } else {
-            ((0..n_base_total).collect(), (0..n_head_total).collect())
-        };
-
-    let n_base = selected_base.len();
-    let n_head = selected_head.len();
-    if n_base == 0 || n_head == 0 {
-        return (Vec::new(), Vec::new());
-    }
-
-    let dim = n_base.max(n_head);
-    let mut sim_matrix = vec![0.0f64; n_base * n_head];
-    let mut weight_matrix = vec![0i64; dim * dim];
-
-    for (sub_bi, &orig_bi) in selected_base.iter().enumerate() {
-        let Some(b_bag) = base_bags[orig_bi].as_ref() else {
-            continue;
-        };
-        let bf = &base_fns[orig_bi];
-        for (sub_hi, &orig_hi) in selected_head.iter().enumerate() {
-            let Some(h_bag) = head_bags[orig_hi].as_ref() else {
-                continue;
-            };
-            let j = bag_jaccard_with_threshold(b_bag, h_bag, cfg.min_rename_jaccard);
-            sim_matrix[sub_bi * n_head + sub_hi] = j;
-            if j >= cfg.min_rename_jaccard {
-                // Slight tie-break bonus (+1) for same-file matches at identical Jaccard.
-                let same_file_bonus = i64::from(bf.file_path == head_fns[orig_hi].file_path);
-                weight_matrix[sub_bi * dim + sub_hi] =
-                    ((j * 1_000_000.0).round() as i64) * 2 + same_file_bonus;
-            }
-        }
-    }
-
-    // Standard Hungarian algorithm minimizing `-weight` (1-indexed potentials `u`, `v`, `p`, `way`).
-    let mut u = vec![0i64; dim + 1];
-    let mut v = vec![0i64; dim + 1];
-    let mut p = vec![0usize; dim + 1];
-    let mut way = vec![0usize; dim + 1];
-    let mut minv = vec![0i64; dim + 1];
-    let mut used = vec![false; dim + 1];
-
-    for i in 1..=dim {
-        p[0] = i;
-        let mut j0 = 0usize;
-        minv.fill(i64::MAX / 4);
-        used.fill(false);
-        loop {
-            used[j0] = true;
-            let i0 = p[j0];
-            let row_off = (i0 - 1) * dim;
-            let mut delta = i64::MAX / 4;
-            let mut j1 = 0usize;
-            for j in 1..=dim {
-                if !used[j] {
-                    let cost = -weight_matrix[row_off + (j - 1)];
-                    let cur = cost - u[i0] - v[j];
-                    if cur < minv[j] {
-                        minv[j] = cur;
-                        way[j] = j0;
-                    }
-                    if minv[j] < delta {
-                        delta = minv[j];
-                        j1 = j;
-                    }
-                }
-            }
-            for j in 0..=dim {
-                if used[j] {
-                    u[p[j]] += delta;
-                    v[j] -= delta;
-                } else {
-                    minv[j] -= delta;
-                }
-            }
-            j0 = j1;
-            if p[j0] == 0 {
-                break;
-            }
-        }
-        loop {
-            let j1 = way[j0];
-            p[j0] = p[j1];
-            j0 = j1;
-            if j0 == 0 {
-                break;
-            }
-        }
-    }
-
-    // Extract valid pairs `(orig_bi, orig_hi, jaccard)` where `weight_matrix[sub_bi][sub_hi] > 0`.
-    let mut pairs = Vec::new();
-    let mut moved_candidates = Vec::new();
-    for j in 1..=dim {
-        let i = p[j];
-        if i >= 1 && i <= n_base && j <= n_head && weight_matrix[(i - 1) * dim + (j - 1)] > 0 {
-            let sub_bi = i - 1;
-            let sub_hi = j - 1;
-            let orig_bi = selected_base[sub_bi];
-            let orig_hi = selected_head[sub_hi];
-            let jaccard = sim_matrix[sub_bi * n_head + sub_hi];
-            pairs.push((orig_bi, orig_hi, jaccard));
-
-            let bf = &base_fns[orig_bi];
-            let hf = &head_fns[orig_hi];
-            if bf.file_path != hf.file_path
-                && jaccard >= MOVED_SYMBOL_MIN_JACCARD
-                && bf.normalized_tokens.len() >= MOVED_SYMBOL_MIN_TOKENS
-                && hf.normalized_tokens.len() >= MOVED_SYMBOL_MIN_TOKENS
-            {
-                let tok_len = hf.normalized_tokens.len();
-                moved_candidates.push(MovedSymbolCandidate {
-                    base_file: bf.file_path.clone(),
-                    base_symbol: bf.symbol_name.clone(),
-                    head_file: hf.file_path.clone(),
-                    head_symbol: hf.symbol_name.clone(),
-                    jaccard,
-                    normalized_tokens: tok_len,
-                    warning_message: format!(
-                        "{MOVED_SYMBOL_WARNING_TAG} `{}` ({}) -> `{}` ({}) [Jaccard={jaccard:.3}, tokens={tok_len}]",
-                        bf.symbol_name, bf.file_path, hf.symbol_name, hf.file_path
-                    ),
-                });
-            }
-        }
-    }
-    pairs.sort_by_key(|a| a.1);
-
-    (pairs, moved_candidates)
 }
 
 fn taint_or_sink_token_counts(tokens: &[String]) -> BTreeMap<&str, usize> {
@@ -2217,5 +1904,465 @@ export function runLegacyBatchJob(items: string[], tag: string, flag: boolean) {
             moved_rep.blocking_violations
         );
         assert_eq!(moved_rep.exempted_legacy_violations.len(), 1);
+    }
+
+    fn make_test_ast_fn(
+        file: &str,
+        symbol: &str,
+        start_line: usize,
+        end_line: usize,
+        bucket: usize,
+        extra_tokens: &[&str],
+    ) -> ExtractedAstFunction {
+        let mut normalized_tokens: Vec<String> = (0..32)
+            .map(|k| format!("tok_{bucket}_{k}"))
+            .collect();
+        for tok in extra_tokens {
+            normalized_tokens.push((*tok).to_string());
+        }
+        ExtractedAstFunction {
+            file_path: file.to_string(),
+            symbol_name: symbol.to_string(),
+            start_line,
+            end_line,
+            ast_nodes: 24,
+            normalized_tokens,
+            taint_and_sink_classes: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn prematch_eliminates_asymmetric_eviction_over_1024_and_preserves_late_rename() {
+        let cfg = Tier1AstDiffConfig::default();
+        let mut base_fns = Vec::new();
+        let mut head_fns = Vec::new();
+
+        // Populate MAX_BIPARTITE_DIM - 2 (1022) unchanged functions in `cortex-a` and 42 in
+        // `cortex-d`. Without same-file twin pre-matching, alphabetical truncation at 1024 keeps
+        // `cortex-core` on BASE (slots 1022..1023) while keeping `cortex-cli` on HEAD and evicting
+        // `cortex-core` from HEAD, triggering 2 false cross-crate moved-symbol pairs.
+        for i in 0..(MAX_BIPARTITE_DIM - 2) {
+            let f = make_test_ast_fn(
+                &format!("crates/cortex-a/src/mod_{i:04}.rs"),
+                &format!("unchanged_early_{i}"),
+                10,
+                25,
+                i,
+                &[],
+            );
+            base_fns.push(f.clone());
+            head_fns.push(f);
+        }
+        for i in 0..42 {
+            let f = make_test_ast_fn(
+                &format!("crates/cortex-d/src/mod_{i:04}.rs"),
+                &format!("unchanged_late_{i}"),
+                10,
+                25,
+                50_000 + i,
+                &[],
+            );
+            base_fns.push(f.clone());
+            head_fns.push(f);
+        }
+
+        // Untouched function in `cortex-core` + identical brand-new function in `cortex-cli`.
+        let helper_base_idx = base_fns.len();
+        let helper_head_idx = head_fns.len();
+        let untouched_helper = make_test_ast_fn(
+            "crates/cortex-core/src/ast_synthesis.rs",
+            "compact_scope_type_text",
+            498,
+            508,
+            900_001,
+            &[],
+        );
+        base_fns.push(untouched_helper.clone());
+        head_fns.push(untouched_helper);
+
+        let new_cli_helper_idx = head_fns.len();
+        head_fns.push(make_test_ast_fn(
+            "crates/cortex-cli/src/xml_envelope/symbols.rs",
+            "one_line",
+            192,
+            202,
+            900_001,
+            &[],
+        ));
+
+        // Untouched line-shifted anonymous closure in `cortex-core` + identical closure in `cortex-cli`.
+        let anon_base_idx = base_fns.len();
+        let anon_head_idx = head_fns.len();
+        base_fns.push(make_test_ast_fn(
+            "crates/cortex-core/src/ast_synthesis.rs",
+            "<anon@349>",
+            349,
+            356,
+            900_002,
+            &[],
+        ));
+        head_fns.push(make_test_ast_fn(
+            "crates/cortex-core/src/ast_synthesis.rs",
+            "<anon@355>",
+            355,
+            362,
+            900_002,
+            &[],
+        ));
+        let new_cli_anon_idx = head_fns.len();
+        head_fns.push(make_test_ast_fn(
+            "crates/cortex-cli/src/quality_metrics/hitl_stats.rs",
+            "<anon@96>",
+            96,
+            103,
+            900_002,
+            &[],
+        ));
+
+        // Genuine ~0.86-similarity rename in a dead-last sorting crate (`cortex-z`) that must
+        // never be starved out of exemption by >1024 untouched functions.
+        let rename_base_idx = base_fns.len();
+        let rename_head_idx = head_fns.len();
+        base_fns.push(make_test_ast_fn(
+            "crates/cortex-z/src/orders.rs",
+            "legacy_process_orders",
+            40,
+            60,
+            900_003,
+            &[],
+        ));
+        head_fns.push(make_test_ast_fn(
+            "crates/cortex-z/src/orders.rs",
+            "process_orders_v2",
+            40,
+            62,
+            900_003,
+            &["e1", "e2", "e3", "e4", "e5"],
+        ));
+
+        let (pairs, moved) = match_renamed_functions_bipartite(&base_fns, &head_fns, &cfg);
+
+        assert!(
+            moved.is_empty(),
+            "untouched functions and shifted closures must emit 0 moved-symbol false positives: {moved:?}"
+        );
+        assert!(
+            pairs.iter().any(|&(bi, hi, _)| bi == helper_base_idx && hi == helper_head_idx),
+            "untouched helper must pair with itself"
+        );
+        assert!(
+            pairs.iter().any(|&(bi, hi, _)| bi == anon_base_idx && hi == anon_head_idx),
+            "line-shifted anonymous closure must pair with itself in the same file"
+        );
+        assert!(
+            pairs.iter().any(|&(bi, hi, j)| bi == rename_base_idx && hi == rename_head_idx && j >= 0.80),
+            "genuine late-sorting rename must not be starved by >1024 untouched functions"
+        );
+        assert!(
+            !pairs.iter().any(|&(_, hi, _)| hi == new_cli_helper_idx || hi == new_cli_anon_idx),
+            "brand-new helpers in cortex-cli must remain unpaired"
+        );
+    }
+
+    #[test]
+    fn moved_symbol_enforces_live_symbol_trivial_body_anon_and_exact_line_spans() {
+        let cfg = Tier1AstDiffConfig::default();
+
+        // 1. Live-symbol guard: BASE symbol modified slightly in HEAD (still present in old file)
+        //    with an identical copy added to a new file must NOT emit MovedSymbolCandidate,
+        //    even though Rule-2 bipartite matching still pairs them.
+        let base_live = vec![make_test_ast_fn(
+            "src/old.rs",
+            "compute_digest",
+            10,
+            24,
+            101,
+            &[],
+        )];
+        let head_live = vec![
+            make_test_ast_fn(
+                "src/old.rs",
+                "compute_digest",
+                10,
+                26,
+                101,
+                &["x1", "x2", "x3", "x4"],
+            ),
+            make_test_ast_fn("src/new.rs", "compute_digest_copy", 30, 44, 101, &[]),
+        ];
+        let (live_pairs, live_moved) =
+            match_renamed_functions_bipartite(&base_live, &head_live, &cfg);
+        assert_eq!(live_pairs.len(), 1);
+        assert!(
+            live_moved.is_empty(),
+            "live BASE symbol still present in HEAD must not emit MovedSymbolCandidate: {live_moved:?}"
+        );
+
+        // 2. Trivial-body guards: real 3-line Rust one-liner with >= 30 tokens stays in Rule-2
+        //    pairs but does NOT emit MovedSymbolCandidate.
+        let one_line_base = "\nfn compact_scope_type_text(raw: &str) -> String {\n    raw.split_whitespace().collect::<Vec<_>>().join(\" \")\n}\n";
+        let one_line_head = "\nfn one_line(raw: &str) -> String {\n    raw.split_whitespace().collect::<Vec<_>>().join(\" \")\n}\n";
+        let trivial_base_fns =
+            extract_ast_functions_from_source("crates/cortex-core/src/ast_synthesis.rs", one_line_base);
+        let trivial_head_fns =
+            extract_ast_functions_from_source("crates/cortex-cli/src/xml_envelope/symbols.rs", one_line_head);
+        assert_eq!(trivial_base_fns.len(), 1);
+        assert_eq!(trivial_head_fns.len(), 1);
+        assert!(
+            trivial_base_fns[0].normalized_tokens.len() >= MOVED_SYMBOL_MIN_TOKENS,
+            "fixture must exceed MOVED_SYMBOL_MIN_TOKENS so trivial-body guards are exercised"
+        );
+        let (trivial_pairs, trivial_moved) =
+            match_renamed_functions_bipartite(&trivial_base_fns, &trivial_head_fns, &cfg);
+        assert_eq!(trivial_pairs.len(), 1, "Rule-2 pairing must still match for legacy tracking");
+        assert!(
+            trivial_moved.is_empty(),
+            "3-line punctuation-heavy helper must not emit MovedSymbolCandidate: {trivial_moved:?}"
+        );
+
+        // 2a. Line-span guard alone: >= 15 substantive tokens compressed into 3 lines (< 4) -> rejected.
+        let short_lines_base = vec![make_test_ast_fn("src/old.rs", "compact_fn", 10, 12, 104, &[])];
+        let short_lines_head = vec![make_test_ast_fn("src/new.rs", "compact_fn", 20, 22, 104, &[])];
+        let (short_pairs, short_moved) =
+            match_renamed_functions_bipartite(&short_lines_base, &short_lines_head, &cfg);
+        assert_eq!(short_pairs.len(), 1);
+        assert!(short_moved.is_empty(), "3-line function must not emit MovedSymbolCandidate");
+
+        // 2b. Substantive-token guard alone: >= 4 lines and >= 30 total tokens, but < 15 substantive tokens -> rejected.
+        let mut punct_tokens: Vec<String> = (0..10).map(|k| format!("tok_p_{k}")).collect();
+        punct_tokens.extend((0..24).map(|_| "(".to_string()));
+        let punct_base = vec![ExtractedAstFunction {
+            file_path: "src/old.rs".to_string(),
+            symbol_name: "wrapped_helper".to_string(),
+            start_line: 10,
+            end_line: 18,
+            ast_nodes: 24,
+            normalized_tokens: punct_tokens.clone(),
+            taint_and_sink_classes: BTreeSet::new(),
+        }];
+        let punct_head = vec![ExtractedAstFunction {
+            file_path: "src/new.rs".to_string(),
+            symbol_name: "wrapped_helper_v2".to_string(),
+            start_line: 20,
+            end_line: 28,
+            ast_nodes: 24,
+            normalized_tokens: punct_tokens,
+            taint_and_sink_classes: BTreeSet::new(),
+        }];
+        let (punct_pairs, punct_moved) =
+            match_renamed_functions_bipartite(&punct_base, &punct_head, &cfg);
+        assert_eq!(punct_pairs.len(), 1);
+        assert!(
+            punct_moved.is_empty(),
+            "punctuation-heavy multi-line helper (<15 substantive tokens) must not emit MovedSymbolCandidate"
+        );
+
+        // 3. Anonymous-closure guard: both bare `<anon@...>` and scoped `Foo::<anon@...>` stay in
+        //    Rule-2 pairs for legacy exemption but do not emit MovedSymbolCandidate; shifted
+        //    closures pre-match only within the same enclosing scope.
+        let anon_base = vec![
+            make_test_ast_fn("src/old.rs", "<anon@20>", 20, 32, 202, &[]),
+            make_test_ast_fn("src/old.rs", "Foo::<anon@40>", 40, 52, 203, &[]),
+        ];
+        let anon_head = vec![
+            make_test_ast_fn("src/new.rs", "<anon@50>", 50, 62, 202, &[]),
+            make_test_ast_fn("src/new.rs", "Bar::<anon@60>", 60, 72, 203, &[]),
+        ];
+        let (anon_pairs, anon_moved) =
+            match_renamed_functions_bipartite(&anon_base, &anon_head, &cfg);
+        assert_eq!(anon_pairs.len(), 2);
+        assert!(
+            anon_moved.is_empty(),
+            "bare and scoped anonymous closures must not emit MovedSymbolCandidate: {anon_moved:?}"
+        );
+
+        // Same-file shifted scoped closure pairs with matching scope `Foo` over `Bar`.
+        let scoped_base = vec![make_test_ast_fn("src/mod.rs", "Foo::<anon@10>", 10, 20, 204, &[])];
+        let scoped_head = vec![
+            make_test_ast_fn("src/mod.rs", "Bar::<anon@12>", 12, 22, 204, &[]),
+            make_test_ast_fn("src/mod.rs", "Foo::<anon@16>", 16, 26, 204, &[]),
+        ];
+        let (scoped_pairs, scoped_moved) =
+            match_renamed_functions_bipartite(&scoped_base, &scoped_head, &cfg);
+        assert_eq!(scoped_pairs, vec![(0, 1, 1.0)]);
+        assert!(scoped_moved.is_empty());
+
+        // 4. Duplicate identical twins in the same file remain strictly 1-to-1.
+        let dup_base = vec![
+            make_test_ast_fn("src/dup.rs", "dup_fn", 10, 20, 205, &[]),
+            make_test_ast_fn("src/dup.rs", "dup_fn", 30, 40, 205, &[]),
+        ];
+        let dup_head_one = vec![make_test_ast_fn("src/dup.rs", "dup_fn", 10, 20, 205, &[])];
+        let (dup_pairs_one, _) =
+            match_renamed_functions_bipartite(&dup_base, &dup_head_one, &cfg);
+        assert_eq!(dup_pairs_one, vec![(0, 0, 1.0)]);
+
+        let dup_head_three = vec![
+            make_test_ast_fn("src/dup.rs", "dup_fn", 10, 20, 205, &[]),
+            make_test_ast_fn("src/dup.rs", "dup_fn", 30, 40, 205, &[]),
+            make_test_ast_fn("src/dup.rs", "dup_fn", 50, 60, 205, &[]),
+        ];
+        let (dup_pairs_three, _) =
+            match_renamed_functions_bipartite(&dup_base, &dup_head_three, &cfg);
+        assert_eq!(dup_pairs_three, vec![(0, 0, 1.0), (1, 1, 1.0)]);
+
+        // 5. Genuine moved named function carries exact 1-based base & head line ranges.
+        let real_base = vec![make_test_ast_fn("src/old.rs", "reconcile_rows", 12, 27, 303, &[])];
+        let real_head = vec![make_test_ast_fn("src/new.rs", "reconcile_rows_v2", 45, 60, 303, &[])];
+        let (_real_pairs, real_moved) =
+            match_renamed_functions_bipartite(&real_base, &real_head, &cfg);
+        assert_eq!(real_moved.len(), 1);
+        assert_eq!(real_moved[0].base_start_line, 12);
+        assert_eq!(real_moved[0].base_end_line, 27);
+        assert_eq!(real_moved[0].head_start_line, 45);
+        assert_eq!(real_moved[0].head_end_line, 60);
+
+        // 6. Legacy JSON without line-span fields deserializes cleanly via #[serde(default)].
+        let legacy_json = r#"{
+            "base_file": "src/a.rs",
+            "base_symbol": "foo",
+            "head_file": "src/b.rs",
+            "head_symbol": "bar",
+            "jaccard": 1.0,
+            "normalized_tokens": 40,
+            "warning_message": "[MOVED_SYMBOL_CANDIDATE] `foo` (src/a.rs) -> `bar` (src/b.rs)"
+        }"#;
+        let decoded: MovedSymbolCandidate =
+            serde_json::from_str(legacy_json).expect("legacy MovedSymbolCandidate JSON");
+        assert_eq!(decoded.base_start_line, 0);
+        assert_eq!(decoded.head_start_line, 0);
+
+        // 7. Short-wrapper floor invariant & invalid min_rename_jaccard guards.
+        let tiny = ExtractedAstFunction {
+            file_path: "src/tiny.rs".to_string(),
+            symbol_name: "tiny_wrap".to_string(),
+            start_line: 1,
+            end_line: 3,
+            ast_nodes: 8,
+            normalized_tokens: vec!["fn".to_string(); 10],
+            taint_and_sink_classes: BTreeSet::new(),
+        };
+        let (tiny_pairs, tiny_moved) = match_renamed_functions_bipartite(
+            std::slice::from_ref(&tiny),
+            std::slice::from_ref(&tiny),
+            &cfg,
+        );
+        assert!(
+            tiny_pairs.is_empty() && tiny_moved.is_empty(),
+            "short wrapper below floor must never be pre-matched"
+        );
+
+        let zero_cfg = Tier1AstDiffConfig {
+            min_rename_jaccard: 0.0,
+            ..Tier1AstDiffConfig::default()
+        };
+        let (zero_pairs, zero_moved) =
+            match_renamed_functions_bipartite(&real_base, &real_head, &zero_cfg);
+        assert!(
+            zero_pairs.is_empty() && zero_moved.is_empty(),
+            "non-positive min_rename_jaccard must return empty matches"
+        );
+    }
+
+    #[test]
+    fn clean_vs_dirty_cross_file_move_with_collect_moved_symbols_when_clean_false() {
+        use crate::ast_synthesis::load_ast_rules_from_yaml_str;
+
+        let rules = load_ast_rules_from_yaml_str(
+            "id: no-eval\nlanguage: TypeScript\nseverity: error\nmessage: no eval\nrule:\n  pattern: eval($X)\n",
+            "test-rule.yml",
+        )
+        .expect("compile rule");
+        let cfg = Tier1AstDiffConfig {
+            collect_moved_symbols_when_clean: false,
+            ..Tier1AstDiffConfig::default()
+        };
+
+        let clean_fn = r#"
+export function formatOrderRows(items: string[], tag: string, flag: boolean) {
+    const out: string[] = [];
+    for (let i = 0; i < items.length; i++) {
+        const cur = items[i].trim();
+        if (cur.length > 0 && flag) {
+            out.push(tag + ":" + cur);
+        }
+    }
+    return out.join(",");
+}
+"#;
+        let clean_rep = reconcile_tier1_ast_diff(
+            &[
+                Tier1ChangedFile {
+                    head_path: "src/old_fmt.ts".to_string(),
+                    base_path: Some("src/old_fmt.ts".to_string()),
+                    base_source: Some(clean_fn.to_string()),
+                    head_source: None,
+                },
+                Tier1ChangedFile {
+                    head_path: "src/new_fmt.ts".to_string(),
+                    base_path: None,
+                    base_source: None,
+                    head_source: Some(clean_fn.to_string()),
+                },
+            ],
+            &rules,
+            &cfg,
+        );
+        assert!(clean_rep.blocking_violations.is_empty());
+        assert!(
+            clean_rep.moved_symbol_candidates.is_empty(),
+            "clean cross-file move with collect_moved_symbols_when_clean=false must skip moved-symbol collection"
+        );
+
+        let dirty_fn = "\n\nexport function runLegacyAudit(items: string[], tag: string, flag: boolean) {\n    const out: string[] = [];\n    for (let i = 0; i < items.length; i++) {\n        const cur = items[i].trim();\n        if (cur.length > 0 && flag) {\n            out.push(tag + \":\" + cur);\n        }\n    }\n    const summary = out.join(\",\");\n    return eval(summary);\n}\n";
+        let dirty_rep = reconcile_tier1_ast_diff(
+            &[
+                Tier1ChangedFile {
+                    head_path: "src/old_audit.ts".to_string(),
+                    base_path: Some("src/old_audit.ts".to_string()),
+                    base_source: Some(dirty_fn.to_string()),
+                    head_source: None,
+                },
+                Tier1ChangedFile {
+                    head_path: "src/new_audit.ts".to_string(),
+                    base_path: None,
+                    base_source: None,
+                    head_source: Some(format!("\n\n\n{dirty_fn}")),
+                },
+            ],
+            &rules,
+            &cfg,
+        );
+        assert!(dirty_rep.blocking_violations.is_empty());
+        assert_eq!(dirty_rep.exempted_legacy_violations.len(), 1);
+        assert_eq!(dirty_rep.moved_symbol_candidates.len(), 1);
+        assert_eq!(dirty_rep.moved_symbol_candidates[0].base_start_line, 3);
+        assert_eq!(dirty_rep.moved_symbol_candidates[0].base_end_line, 13);
+        assert_eq!(dirty_rep.moved_symbol_candidates[0].head_start_line, 6);
+        assert_eq!(dirty_rep.moved_symbol_candidates[0].head_end_line, 16);
+    }
+
+    #[test]
+    fn route_guard_end_col_uses_char_count_and_does_not_overshoot_chained_or_utf8_routes() {
+        let chained = "router.use(json()).post(\"/orders\", h)\n";
+        let chained_v = evaluate_route_guard_removal_on_file("src/routes.ts", None, chained);
+        assert_eq!(chained_v.len(), 1);
+        let line_chars = chained.trim_end().chars().count();
+        assert_eq!(chained_v[0].start_col, 20);
+        assert_eq!(
+            chained_v[0].end_col,
+            line_chars + 1,
+            "chained route end_col must match exclusive EOL column without counting synthetic dot"
+        );
+
+        let utf8_route = "router.post(\"/kullanıcı\", createOrder)\n";
+        let utf8_v = evaluate_route_guard_removal_on_file("src/routes.ts", None, utf8_route);
+        assert_eq!(utf8_v.len(), 1);
+        assert_eq!(utf8_v[0].start_col, 1);
+        assert_eq!(
+            utf8_v[0].end_col,
+            utf8_route.trim_end().chars().count() + 1,
+            "UTF-8 route end_col must count Unicode scalar chars rather than UTF-8 bytes"
+        );
     }
 }

@@ -453,6 +453,32 @@ fn p1_sarif_repair_parser_skips_suppressed_findings_and_enforces_o_nofollow() {
           ]
         },
         {
+          "ruleId": "CORTEX-CUSTOM-TIER2A-AUDIT",
+          "level": "note",
+          "message": { "text": "Custom Tier-2A protected path `migrations/001.sql` modified" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "migrations/001.sql" },
+                "region": { "startLine": 1 }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "CORTEX-MOVED-SYMBOL-CANDIDATE",
+          "level": "warning",
+          "message": { "text": "[MOVED_SYMBOL_CANDIDATE] `a` (src/old.rs) -> `b` (src/new.rs)" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "src/new.rs" },
+                "region": { "startLine": 1 }
+              }
+            }
+          ]
+        },
+        {
           "ruleId": "ROUTE-AUTH-GUARD",
           "level": "warning",
           "message": { "text": "Public route handler missing auth middleware" },
@@ -460,8 +486,21 @@ fn p1_sarif_repair_parser_skips_suppressed_findings_and_enforces_o_nofollow() {
           "locations": [
             {
               "physicalLocation": {
-                "artifactLocation": { "uri": "./crates/api/src/routes.rs" },
+                "artifactLocation": { "uri": "./crates/api/src/my%20routes%231.rs" },
                 "region": { "startLine": 88 }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "CONTROL-URI-SANITIZE",
+          "level": "error",
+          "message": { "text": "Control-tainted URI must fall back safely" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "src/bad%00%0afile.rs" },
+                "region": { "startLine": 12 }
               }
             }
           ]
@@ -473,7 +512,11 @@ fn p1_sarif_repair_parser_skips_suppressed_findings_and_enforces_o_nofollow() {
     fs::write(&sarif_path, sarif_json).expect("write sarif file");
 
     let findings = parse_sarif_findings_for_repair(&sarif_path).expect("parse sarif findings");
-    assert_eq!(findings.len(), 2, "suppressed finding must be skipped");
+    assert_eq!(
+        findings.len(),
+        3,
+        "suppressed, audit-note, and moved-symbol findings must be skipped"
+    );
     assert_eq!(findings[0].rule_id, "NO-RAW-SQL");
     assert_eq!(findings[0].level, "error");
     assert_eq!(findings[0].file_path, "src/db/query.rs");
@@ -481,13 +524,18 @@ fn p1_sarif_repair_parser_skips_suppressed_findings_and_enforces_o_nofollow() {
 
     assert_eq!(findings[1].rule_id, "ROUTE-AUTH-GUARD");
     assert_eq!(findings[1].level, "warning");
-    assert_eq!(findings[1].file_path, "crates/api/src/routes.rs");
+    assert_eq!(findings[1].file_path, "crates/api/src/my routes#1.rs");
     assert_eq!(findings[1].start_line, 88);
+
+    assert_eq!(findings[2].rule_id, "CONTROL-URI-SANITIZE");
+    assert_eq!(findings[2].file_path, "unknown_artifact");
 
     let feedback = format_sarif_repair_feedback(&findings);
     assert!(feedback.contains("1. [NO-RAW-SQL / error] src/db/query.rs:42:"));
-    assert!(feedback.contains("2. [ROUTE-AUTH-GUARD / warning] crates/api/src/routes.rs:88:"));
+    assert!(feedback.contains("2. [ROUTE-AUTH-GUARD / warning] crates/api/src/my routes#1.rs:88:"));
     assert!(!feedback.contains("SUPPRESSED-RULE"));
+    assert!(!feedback.contains("CORTEX-CUSTOM-TIER2A-AUDIT"));
+    assert!(!feedback.contains("CORTEX-MOVED-SYMBOL-CANDIDATE"));
 
     // Symlinked SARIF file must be rejected by O_NOFOLLOW
     let sarif_symlink = tmp.path().join("symlink.sarif.json");

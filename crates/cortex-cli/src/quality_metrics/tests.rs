@@ -970,3 +970,66 @@ fn quality_metrics_tracks_and_alerts_on_elevated_code_db_timeouts() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn metrics_rotation_lock_drop_releases_flock_while_duplicated_fd_remains_open() {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let root = TempDirGuard(std::env::temp_dir().join(format!(
+        "cx-qmetrics-flock-{}-{}",
+        std::process::id(),
+        &nonce[..8]
+    )));
+    let _ = fs::remove_dir_all(&root.0);
+    fs::create_dir_all(&root.0).expect("create temp dir");
+    let lock_path = root.0.join("metrics.lock");
+
+    let f1 = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock 1");
+    f1.try_lock().expect("acquire initial flock");
+    let guard1 = MetricsRotationLock(f1);
+    let dup_fd = guard1.0.try_clone().expect("clone lock fd");
+
+    // While guard1 is held, an independent open must see WouldBlock.
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open probe");
+    assert!(matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)));
+
+    // Dropping guard1 must release the flock via LOCK_UN even while dup_fd remains open.
+    drop(guard1);
+    probe
+        .try_lock()
+        .expect("dropping MetricsRotationLock must release flock despite open dup fd");
+    let guard2 = MetricsRotationLock(probe);
+
+    // Closing the old duplicated FD must not release guard2's flock.
+    drop(dup_fd);
+    let probe2 = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open probe 2");
+    assert!(matches!(
+        probe2.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(guard2);
+    probe2
+        .try_lock()
+        .expect("dropping guard2 must release flock");
+    let _ = probe2.unlock();
+}

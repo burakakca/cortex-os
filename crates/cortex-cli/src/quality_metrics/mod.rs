@@ -454,6 +454,20 @@ fn ensure_private_parent_dir(path: &Path, euid: u32) -> io::Result<()> {
     }
 }
 
+/// RAII wrapper around an exclusively `flock`-locked metrics rotation lockfile that calls
+/// `File::unlock()` (`flock(LOCK_UN)`) explicitly on drop so concurrent child spawns cannot keep
+/// the advisory lock pinned on an inherited open file description.
+struct MetricsRotationLock(fs::File);
+
+impl Drop for MetricsRotationLock {
+    fn drop(&mut self) {
+        while matches!(
+            self.0.unlock(),
+            Err(err) if err.kind() == ErrorKind::Interrupted
+        ) {}
+    }
+}
+
 fn metrics_rotation_lock_path(path: &Path) -> PathBuf {
     path.with_extension("lock")
 }
@@ -501,6 +515,7 @@ fn rotate_metrics_file_locked(path: &Path, euid: u32) -> io::Result<()> {
         // Another process holds the rotation lock and is rotating now; proceed to append.
         return Ok(());
     }
+    let _lock_guard = MetricsRotationLock(lock_file);
 
     let Ok(rechecked) = fs::symlink_metadata(path) else {
         return Ok(());

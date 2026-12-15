@@ -656,6 +656,9 @@ export function legacyFetchAuditRows(tenantId: string, actorId: string, limit: n
     assert!(
         String::from_utf8_lossy(&move_out.stderr).contains("[MOVED_SYMBOL_CANDIDATE]")
     );
+    assert!(
+        String::from_utf8_lossy(&move_out.stdout).contains("moved_candidates=1")
+    );
     let sarif_doc: Value =
         serde_json::from_str(&fs::read_to_string(&move_sarif).unwrap()).unwrap();
     assert_eq!(sarif_doc["version"], "2.1.0");
@@ -663,8 +666,14 @@ export function legacyFetchAuditRows(tenantId: string, actorId: string, limit: n
         sarif_doc["runs"][0]["results"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|r| r["ruleId"] == "CORTEX-MOVED-SYMBOL-CANDIDATE")
+            .is_empty(),
+        "moved-symbol refactor telemetry must stay in stderr/stdout/JSON and not pollute SARIF results"
+    );
+    assert!(
+        sarif_doc["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 
     // Case D: Removing `requireAuth` from `src/routes.ts` -> BLOCKED (`EXIT 1`), `controller.ts` untouched!
