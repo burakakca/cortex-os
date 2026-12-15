@@ -18,6 +18,7 @@ pub(crate) mod hooks_common;
 pub mod hooks_ext;
 pub(crate) mod hooks_payload;
 pub(crate) mod hooks_stop;
+pub mod init_bootstrap;
 pub mod init_cmd;
 pub mod memory;
 pub mod outbox_cmd;

@@ -572,26 +572,20 @@ fn write_executable_hook_nofollow(path: &Path, content: &[u8]) -> io::Result<()>
     Ok(())
 }
 
-/// Install managed `pre-commit` and `pre-push` hooks under the verified repository hooks
-/// directory (`<workspace_root>/.git/hooks` or linked `git worktree` common hooks directory;
-/// `0o755`, `O_NOFOLLOW`). Refuses overwriting existing custom hooks lacking [`MANAGED_HOOK_MARKER`]
-/// unless `force == true` (`ErrorKind::AlreadyExists`).
-pub fn install_managed_git_hooks(workspace_root: &Path, force: bool) -> io::Result<Vec<PathBuf>> {
+/// Verify non-mutating preconditions for managed Git hook installation (`.git` repository layout,
+/// non-symlink hooks directory, and absence of unforced foreign hooks) and return the resolved
+/// hooks directory path without modifying disk.
+pub(crate) fn preflight_managed_git_hooks_nofollow(
+    workspace_root: &Path,
+    force: bool,
+) -> io::Result<PathBuf> {
     let Some(hooks_dir) = resolve_git_hooks_dir_nofollow(workspace_root)? else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(".git directory not found under `{}`", workspace_root.display()),
         ));
     };
-    ensure_real_dir(&hooks_dir)?;
-
-    let specs = [
-        ("pre-commit", PRE_COMMIT_SCRIPT),
-        ("pre-push", PRE_PUSH_SCRIPT),
-    ];
-
-    // Pre-flight check all targets before writing so partial installs don't leave inconsistent state.
-    for (name, _) in &specs {
+    for name in ["pre-commit", "pre-push"] {
         let rel = format!(".git/hooks/{name}");
         match inspect_local_git_hook_nofollow(workspace_root, &rel)? {
             LocalGitHookState::Absent | LocalGitHookState::Managed { .. } => {}
@@ -607,6 +601,21 @@ pub fn install_managed_git_hooks(workspace_root: &Path, force: bool) -> io::Resu
             LocalGitHookState::Foreign { .. } => {}
         }
     }
+    Ok(hooks_dir)
+}
+
+/// Install managed `pre-commit` and `pre-push` hooks under the verified repository hooks
+/// directory (`<workspace_root>/.git/hooks` or linked `git worktree` common hooks directory;
+/// `0o755`, `O_NOFOLLOW`). Refuses overwriting existing custom hooks lacking [`MANAGED_HOOK_MARKER`]
+/// unless `force == true` (`ErrorKind::AlreadyExists`).
+pub fn install_managed_git_hooks(workspace_root: &Path, force: bool) -> io::Result<Vec<PathBuf>> {
+    let hooks_dir = preflight_managed_git_hooks_nofollow(workspace_root, force)?;
+    ensure_real_dir(&hooks_dir)?;
+
+    let specs = [
+        ("pre-commit", PRE_COMMIT_SCRIPT),
+        ("pre-push", PRE_PUSH_SCRIPT),
+    ];
 
     let mut installed = Vec::with_capacity(specs.len());
     for (name, script) in &specs {

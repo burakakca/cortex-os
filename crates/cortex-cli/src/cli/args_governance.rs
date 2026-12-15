@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::args_hooks::{BootstrapProfile, BootstrapTarget};
 use super::args_policy::{ExternalHostPolicyArg, GitLocalWritePolicyArg};
 use clap::{Args, Subcommand, ValueEnum};
 use cortex_core::policy_ratchet::ConstitutionPreset;
@@ -64,6 +65,45 @@ pub struct InitArgs {
     /// Opt-in bounded local reversible Git write posture (`workspace-allowed`, `grant-required`; `ADR-0021`).
     #[arg(long = "git-local-write", value_enum)]
     pub git_local_write: Option<GitLocalWritePolicyArg>,
+    /// Materialize native harness plugins, hooks, MCP configs, and skills in the same command (`antigravity`, `claude`, `cursor`, `opencode`, `pi`, `all`, or `gemini-legacy`).
+    #[arg(long, value_enum, conflicts_with_all = ["contributor", "oss_contributor"])]
+    pub target: Option<BootstrapTarget>,
+    /// Rule directive profile for `--target` bootstrap (`default`/`socratic` or `lean`; omits to inherit existing `managed.lock.json` profile).
+    #[arg(long, value_enum, requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
+    pub profile: Option<BootstrapProfile>,
+    /// Install managed `.git/hooks/pre-commit` and `pre-push` governance bridges alongside `--target`.
+    #[arg(long = "git-hooks", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
+    pub git_hooks: bool,
+    /// Overwrite existing non-CORTEX `.git/hooks/*` scripts when `--git-hooks` is passed.
+    #[arg(long = "force-git-hooks", requires = "git_hooks", conflicts_with_all = ["contributor", "oss_contributor"])]
+    pub force_git_hooks: bool,
+    /// Wrap generated shell hook commands in POSIX `command -v cortex` fallback so teammates without `cortex` on `PATH` are not blocked.
+    #[arg(
+        long = "graceful-hooks",
+        requires = "target",
+        conflicts_with_all = ["contributor", "oss_contributor", "no_graceful_hooks"]
+    )]
+    pub graceful_hooks: bool,
+    /// Explicitly disable POSIX `command -v cortex` hook fallback (overrides inherited `managed.lock.json` profile).
+    #[arg(long = "no-graceful-hooks", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
+    pub no_graceful_hooks: bool,
+    /// Pin absolute `/.../cortex` binary path in generated MCP and hook configs (workstation-scoped).
+    /// Pass bare `--pin-bin` to auto-resolve the running `cortex` executable, or `--pin-bin <PATH>`.
+    #[arg(
+        long = "pin-bin",
+        num_args = 0..=1,
+        default_missing_value = "auto",
+        value_name = "PATH",
+        requires = "target",
+        conflicts_with_all = ["contributor", "oss_contributor", "no_pin_bin"]
+    )]
+    pub pin_bin: Option<PathBuf>,
+    /// Explicitly clear any inherited workstation-scoped `--pin-bin` preference in `local_prefs.json` and render PATH-resolved `"cortex"`.
+    #[arg(long = "no-pin-bin", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
+    pub no_pin_bin: bool,
+    /// Explicit `$CORTEX_HOME` directory override (personal profile, default SQLite store, `local_prefs.json`, and upgrade base cache).
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]

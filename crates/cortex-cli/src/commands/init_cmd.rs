@@ -4,13 +4,17 @@
 #![forbid(unsafe_code)]
 
 use super::common::{
-    check_not_shallow_repo, open_local_cli_engine, read_nofollow_utf8_with_tamper_code,
-    resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd,
+    check_not_shallow_repo, open_local_cli_engine_in_cortex_home,
+    read_nofollow_utf8_with_tamper_code, resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
-use crate::bootstrap::{
-    BootstrapOptions, generate_bootstrap_packages_with_options_and_cortex_home,
+pub use super::init_bootstrap::{resolve_pin_bin_arg, run_bootstrap_cli};
+#[cfg(test)]
+pub(crate) use super::init_bootstrap::verify_policy_lock_for_bootstrap_db;
+use super::init_bootstrap::{
+    BootstrapPlanInput, execute_bootstrap_plan, prepare_bootstrap_plan,
+    workspace_has_constitution_nofollow,
 };
-use crate::cli::{BootstrapArgs, BootstrapProfile, InitArgs};
+use crate::cli::InitArgs;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_utc;
@@ -27,7 +31,7 @@ use cortex_core::{Constitution, MAX_CONSTITUTION_BYTES, MaintainersRegistry};
 use serde_json::json;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 /// Write a constitution override via [`crate::harnesses::io_safe::write_regular_nofollow`]: every
@@ -62,6 +66,24 @@ pub fn run_init_with_template(
     }
 
     let is_contributor = args.contributor || args.oss_contributor;
+    let has_target_dependent_flags = args.profile.is_some()
+        || args.git_hooks
+        || args.force_git_hooks
+        || args.graceful_hooks
+        || args.no_graceful_hooks
+        || args.pin_bin.is_some()
+        || args.no_pin_bin;
+    if is_contributor && (args.target.is_some() || has_target_dependent_flags) {
+        eprintln!(
+            "cortex init error: `--contributor` / `--oss-contributor` writes zero tracked workspace files and cannot be combined with `--target` or bootstrap flags"
+        );
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    if args.target.is_none() && has_target_dependent_flags {
+        eprintln!("cortex init error: bootstrap flags require `--target <HARNESS>`");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
     let template_opt = match template_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw_tpl) => match raw_tpl.parse::<PolicyTemplateKind>() {
             Ok(k) => Some(k),
@@ -73,9 +95,29 @@ pub fn run_init_with_template(
         None => None,
     };
     let preset_opt: Option<ConstitutionPreset> = args.preset.map(ConstitutionPreset::from);
+    let mut auto_default_constitution = false;
+    if args.target.is_some()
+        && !is_contributor
+        && output_constitution_override.is_none()
+        && template_opt.is_none()
+        && preset_opt.is_none()
+    {
+        match workspace_has_constitution_nofollow(&ws) {
+            Ok(true) => {}
+            Ok(false) => {
+                auto_default_constitution = true;
+            }
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return ExitCode::from(code);
+            }
+        }
+    }
     let effective_template_opt: Option<PolicyTemplateKind> =
         template_opt.or_else(|| preset_opt.map(|_| PolicyTemplateKind::Balanced));
-    let will_generate_constitution = template_opt.is_some() || preset_opt.is_some();
+    let constitution_write_template_opt: Option<PolicyTemplateKind> = effective_template_opt
+        .or_else(|| auto_default_constitution.then_some(PolicyTemplateKind::Balanced));
+    let will_generate_constitution = constitution_write_template_opt.is_some();
 
     let external_host_override = args.external_host.map(ExternalHostPolicy::from);
     let git_local_write_override = args.git_local_write.map(GitLocalWritePolicy::from);
@@ -91,8 +133,13 @@ pub fn run_init_with_template(
         let lock_path = ws.join(POLICY_LOCK_FILENAME);
         match fs::symlink_metadata(&lock_path) {
             Ok(_) => {
+                let trigger = if auto_default_constitution {
+                    "`--target` (auto-default constitution)"
+                } else {
+                    "`--template`/`--preset`"
+                };
                 eprintln!(
-                    "POLICY_TAMPER_DETECTED: refusing to mutate `_genesis/constitution.yaml` via `--template`/`--preset` while `{POLICY_LOCK_FILENAME}` exists without `--write-policy-lock` (pass `--write-policy-lock` to monotonically update `{POLICY_LOCK_FILENAME}`)"
+                    "POLICY_TAMPER_DETECTED: refusing to mutate `_genesis/constitution.yaml` via {trigger} while `{POLICY_LOCK_FILENAME}` exists without `--write-policy-lock` (pass `--write-policy-lock` to monotonically update `{POLICY_LOCK_FILENAME}`)"
                 );
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
@@ -303,8 +350,65 @@ pub fn run_init_with_template(
         hierarchy.push("repo:default".to_string());
     }
 
-    let mut generated_managed_paths: Vec<PathBuf> = Vec::new();
-    if let Some(kind) = effective_template_opt {
+    // Load personal profile BEFORE mutating `_genesis/constitution.yaml` so tampered/symlinked
+    // `$CORTEX_HOME/profile.yaml` fails closed with zero partial workspace writes.
+    let personal_opt = match personal_profile_override {
+        Some(pp_path) => match PersonalProfile::load_from_path_nofollow(pp_path) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            Err(e) => {
+                eprintln!("cortex init failed reading personal profile {}: {e}", pp_path.display());
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        },
+        None => match match args.cortex_home.as_deref() {
+            Some(ch) => PersonalProfile::load_for_cortex_home_nofollow(ch),
+            None => PersonalProfile::load_default_home_nofollow(),
+        } {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            Err(e) => {
+                eprintln!("POLICY_TAMPER_DETECTED: invalid personal profile.yaml: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        },
+    };
+
+    let bootstrap_plan = if let Some(target) = args.target {
+        match prepare_bootstrap_plan(
+            &ws,
+            BootstrapPlanInput {
+                target,
+                cortex_home: args.cortex_home.clone(),
+                profile: args.profile,
+                pin_bin: args.pin_bin.clone(),
+                no_pin_bin: args.no_pin_bin,
+                oss_contributor: args.graceful_hooks,
+                no_oss_contributor: args.no_graceful_hooks,
+                install_git_hooks: args.git_hooks,
+                force_git_hooks: args.force_git_hooks,
+                force: false,
+            },
+            "cortex init",
+        ) {
+            Ok(plan) => Some(plan),
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return ExitCode::from(code);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut generated_managed_paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(kind) = constitution_write_template_opt {
         if output_constitution_override.is_none()
             && !is_contributor
             && let Err(e) = crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(&ws)
@@ -325,7 +429,7 @@ pub fn run_init_with_template(
         } else if !is_contributor {
             tpl_doc.write_to_workspace_nofollow(&ws)
         } else {
-            Ok(PathBuf::new())
+            Ok(std::path::PathBuf::new())
         };
         match write_res {
             Ok(written) => {
@@ -377,30 +481,6 @@ pub fn run_init_with_template(
         }
     };
 
-    let personal_opt = match personal_profile_override {
-        Some(pp_path) => match PersonalProfile::load_from_path_nofollow(pp_path) {
-            Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            Err(e) => {
-                eprintln!("cortex init failed reading personal profile {}: {e}", pp_path.display());
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            }
-        },
-        None => match PersonalProfile::load_default_home_nofollow() {
-            Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            Err(e) => {
-                eprintln!("POLICY_TAMPER_DETECTED: invalid personal profile.yaml: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        },
-    };
     let personal_profile_loaded = personal_opt.is_some();
     let effective_constitution = match personal_opt {
         Some(ref prof) => merge_personal_profile_into_constitution(&repo_constitution, prof),
@@ -498,7 +578,7 @@ pub fn run_init_with_template(
         let _ = ensure_ws_cap_token(&ws);
     }
 
-    let engine = match open_local_cli_engine(args.db) {
+    let engine = match open_local_cli_engine_in_cortex_home(args.cortex_home.as_deref(), args.db, None) {
         Ok(eng) => eng,
         Err(e) => {
             eprintln!("cortex init DB open failed: {e}");
@@ -527,26 +607,40 @@ pub fn run_init_with_template(
     }
     let _ = engine.persist_snapshot();
 
+    let bootstrap_report = if let Some(ref plan) = bootstrap_plan {
+        match execute_bootstrap_plan(&ws, plan, "cortex init") {
+            Ok(rep) => Some(rep),
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return ExitCode::from(code);
+            }
+        }
+    } else {
+        None
+    };
+
     let mode_str = if is_contributor { "oss_contributor" } else { "standard" };
     if args.json {
-        println!(
-            "{}",
-            json!({
-                "status": "ok",
-                "mode": mode_str,
-                "namespace": ns,
-                "template": effective_template_opt.map(|t| t.as_str()),
-                "preset": preset_opt.map(|p| p.as_str()),
-                "constitution_loaded": constitution_on_disk,
-                "personal_profile_loaded": personal_profile_loaded,
-                "policy_lock_written": write_policy_lock,
-                "external_host_policy": active_external_host.as_str(),
-                "git_local_write_policy": active_git_local_write.as_str(),
-                "maintainers_loaded": maintainers_count,
-                "synced_axioms": synced_axioms,
-                "synced_adrs": synced_adrs,
-            })
-        );
+        let mut payload = json!({
+            "status": "ok",
+            "mode": mode_str,
+            "namespace": ns,
+            "template": effective_template_opt.map(|t| t.as_str()),
+            "preset": preset_opt.map(|p| p.as_str()),
+            "constitution_loaded": constitution_on_disk,
+            "personal_profile_loaded": personal_profile_loaded,
+            "policy_lock_written": write_policy_lock,
+            "external_host_policy": active_external_host.as_str(),
+            "git_local_write_policy": active_git_local_write.as_str(),
+            "maintainers_loaded": maintainers_count,
+            "synced_axioms": synced_axioms,
+            "synced_adrs": synced_adrs,
+        });
+        if let (Some(rep), Some(obj)) = (bootstrap_report.as_ref(), payload.as_object_mut()) {
+            obj.insert("bootstrap_target".to_string(), json!(rep.target.as_str()));
+            obj.insert("bootstrap_files_written".to_string(), json!(rep.written_files.len()));
+        }
+        println!("{payload}");
     } else {
         println!(
             "cortex init: OK (mode={mode_str}, namespace={ns}, constitution_loaded={constitution_on_disk}, maintainers={maintainers_count}, synced_axioms={synced_axioms}, synced_adrs={synced_adrs}, external_host_policy={}, git_local_write_policy={})",
@@ -558,201 +652,17 @@ pub fn run_init_with_template(
             active_external_host.as_str(),
             active_git_local_write.as_str(),
         );
-    }
-    ExitCode::from(EXIT_OK)
-}
-
-/// Resolve `--pin-bin` (`None`, bare `"auto"` -> canonical `current_exe()`, or explicit path).
-pub fn resolve_pin_bin_arg(raw: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
-    match raw {
-        None => Ok(None),
-        Some(p) if p.as_os_str() == "auto" => std::env::current_exe()
-            .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
-            .map(Some)
-            .map_err(|e| format!("failed resolving current executable for `--pin-bin`: {e}")),
-        Some(p) => Ok(Some(p)),
-    }
-}
-
-/// Verify `policy.lock.json` (`O_NOFOLLOW`, `BLAKE3`, `required_axiom_ids`) before `bootstrap --db`
-/// mutates workspace files or ingests workspace axioms/ADRs into SQLite (`M3`).
-pub(crate) fn verify_policy_lock_for_bootstrap_db(
-    ws: &Path,
-) -> Result<Option<cortex_core::PolicyLockfile>, (CanonicalExitCode, String)> {
-    let lock_opt = verify_policy_lock_nofollow(ws)
-        .map_err(|msg| (CanonicalExitCode::PolicyTamperDetected, msg))?;
-    if let Some(ref lock) = lock_opt {
-        let (repo_constitution, _) = Constitution::load_from_workspace(ws).map_err(|e| {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                (
-                    CanonicalExitCode::PolicyTamperDetected,
-                    format!("POLICY_TAMPER_DETECTED: {e}"),
-                )
-            } else {
-                (
-                    CanonicalExitCode::ShallowRepoOrUsage,
-                    format!("cortex bootstrap failed reading constitution: {e}"),
-                )
-            }
-        })?;
-        let axiom_violations =
-            check_required_axioms(&lock.effective_controls, &repo_constitution);
-        if !axiom_violations.is_empty() {
-            return Err((
-                CanonicalExitCode::PolicyTamperDetected,
-                format!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; ")),
-            ));
+        if let Some(ref rep) = bootstrap_report {
+            println!(
+                "  bootstrap: generated {} files for target `{}`",
+                rep.written_files.len(),
+                rep.target.as_str(),
+            );
+            println!(
+                "  next: live hooks & offline fallback are active; run `cortex service install` for the background daemon or `cortex decide ...` to record a verified decision."
+            );
         }
     }
-    Ok(lock_opt)
-}
-
-pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
-    if let Err(msg) = ensure_human_non_subagent_process("cortex bootstrap") {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-
-    let ws = match resolve_workspace_or_cwd(args.workspace) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-
-    let cortex_home = args.cortex_home.unwrap_or_else(resolve_cortex_home_dir);
-    let explicit_pin_bin = match resolve_pin_bin_arg(args.pin_bin) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("cortex bootstrap error: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-    let pin_bin = if args.no_pin_bin {
-        None
-    } else if explicit_pin_bin.is_some() {
-        explicit_pin_bin
-    } else {
-        match crate::upgrade::local_prefs::load_local_prefs_nofollow(&ws, &cortex_home) {
-            Ok(Some(prefs)) => prefs.pin_bin.map(PathBuf::from),
-            Ok(None) => None,
-            Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        }
-    };
-    if let Some(ref p) = pin_bin {
-        eprintln!(
-            "note: --pin-bin ({}) is workstation-scoped and embeds an absolute host path in generated harness configs; shared team repos should omit --pin-bin (or pass --no-pin-bin) and use PATH-resolved \"cortex\"",
-            p.display()
-        );
-    }
-
-    if args.db.is_some()
-        && let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(&ws)
-    {
-        eprintln!("{msg}");
-        return ExitCode::from(code);
-    }
-
-    let inherited_profile = match crate::upgrade::manifest::load_manifest_nofollow(&ws) {
-        Ok(Some(m)) => m.bootstrap_profile,
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("POLICY_TAMPER_DETECTED: cortex bootstrap failed: {e}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
-    let lean_profile = match args.profile {
-        Some(BootstrapProfile::Lean) => true,
-        Some(BootstrapProfile::Default) => false,
-        None => inherited_profile.is_some_and(|p| p.lean_profile),
-    };
-    let oss_contributor = if args.oss_contributor {
-        true
-    } else if args.no_oss_contributor {
-        false
-    } else {
-        inherited_profile.is_some_and(|p| p.oss_contributor)
-    };
-
-    let boot_opts = BootstrapOptions {
-        pin_bin,
-        oss_contributor,
-        lean_profile,
-        install_git_hooks: args.git_hooks,
-        force_git_hooks: args.force_git_hooks,
-        force: args.force,
-    };
-
-    let report = match generate_bootstrap_packages_with_options_and_cortex_home(
-        &ws,
-        args.target,
-        &boot_opts,
-        Some(&cortex_home),
-    ) {
-        Ok(r) => r,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            eprintln!("POLICY_TAMPER_DETECTED: cortex bootstrap failed: {e}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        Err(e) => {
-            eprintln!("cortex bootstrap failed: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-    if args.no_pin_bin
-        && let Err(msg) = crate::upgrade::local_prefs::write_local_prefs_nofollow(&ws, &cortex_home, None)
-    {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-
-    let mut synced_nodes = 0usize;
-    if args.db.is_some() {
-        if let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(&ws) {
-            eprintln!("{msg}");
-            return ExitCode::from(code);
-        }
-        let engine = match open_local_cli_engine(args.db) {
-            Ok(eng) => eng,
-            Err(e) => {
-                eprintln!("cortex bootstrap DB open failed: {e}");
-                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-            }
-        };
-        if let Err(e) = engine.reload_constitution_from_workspace(&ws) {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            eprintln!("cortex bootstrap failed reloading constitution: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-        let ns = resolve_workspace_namespace(&ws, None);
-        let now_iso = monotonic_iso8601_utc();
-        if let Ok(n) = engine.sync_constitution_axioms(&ns, &now_iso) {
-            synced_nodes += n;
-        }
-        for adr_rel in ["_cortex/decisions", "docs/adr"] {
-            let dir = ws.join(adr_rel);
-            if dir.is_dir()
-                && let Ok(items) = engine.sync_markdown_dir(&dir, &ns, &now_iso)
-            {
-                synced_nodes += items.len();
-            }
-        }
-        let _ = engine.persist_snapshot();
-    }
-
-    println!(
-        "cortex bootstrap: generated {} files for target {:?} (synced_nodes={})",
-        report.written_files.len(),
-        report.target,
-        synced_nodes
-    );
     ExitCode::from(EXIT_OK)
 }
 

@@ -159,6 +159,21 @@ pub enum BootstrapTarget {
     All,
 }
 
+impl BootstrapTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Gemini => "gemini",
+            Self::GeminiLegacy => "gemini-legacy",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::OpenCode => "opencode",
+            Self::Pi => "pi",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum BootstrapProfile {
     #[default]

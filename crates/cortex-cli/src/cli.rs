@@ -61,23 +61,25 @@ pub enum Commands {
     /// Manage background `cortex serve` OS service (`launchd` / `systemd --user`).
     Service(ServiceArgs),
     /// Google Antigravity (`agy` CLI / IDE / 2.0) lifecycle hook bridge.
+    #[command(hide = true)]
     HookAgy(HookAgyArgs),
     /// Legacy Enterprise/Vertex Gemini CLI (`gemini-legacy`) lifecycle hook bridge.
-    #[command(name = "hook-gemini")]
+    #[command(name = "hook-gemini", hide = true)]
     HookGemini(HookGeminiArgs),
     /// Claude Code (`claude`) lifecycle hook bridge (`user-prompt-submit`, `pre-tool-use`, `stop`).
-    #[command(name = "hook-claude")]
+    #[command(name = "hook-claude", hide = true)]
     HookClaude(HookClaudeArgs),
     /// Cursor (`cursor`) lifecycle hook bridge (`before-prompt`, `before-shell`, `pre-tool-use`, `stop`).
-    #[command(name = "hook-cursor")]
+    #[command(name = "hook-cursor", hide = true)]
     HookCursor(HookCursorArgs),
     /// OpenCode (`opencode`) lifecycle hook bridge (`pre-invocation`, `pre-tool-use`, `stop`).
-    #[command(name = "hook-opencode")]
+    #[command(name = "hook-opencode", hide = true)]
     HookOpenCode(HookOpenCodeArgs),
     /// Pi Coding Agent (`pi`) lifecycle hook bridge (`before-agent`, `pre-tool-use`, `stop`).
-    #[command(name = "hook-pi")]
+    #[command(name = "hook-pi", hide = true)]
     HookPi(HookPiArgs),
     /// Zero-extra-RAM (`+0 MB`) stdio MCP Exocortex bridge to `cortex serve`.
+    #[command(hide = true)]
     McpStdio(McpStdioArgs),
     /// Initialize repository workspace or zero-friction OSS contributor setup (`--contributor`).
     Init(InitArgs),
@@ -123,10 +125,12 @@ pub enum Commands {
     /// Statically lint `.cortex/rules/*.yml` and manage rule/ADR/critic packs (`cortex rules lint|pack`).
     Rules(RulesArgs),
     /// Inspect or resolve `outbox_queue` items (`cortex outbox list|resolve`).
+    #[command(hide = true)]
     Outbox(OutboxArgs),
     /// Ingest dismissed/flagged SARIF `2.1.0` findings or direct rule feedback (`cortex feedback`).
     Feedback(FeedbackArgs),
     /// Route candidate utterances, `.jsonl` transcripts, or `.md` files through language-agnostic U-Gate v2.
+    #[command(hide = true)]
     IngestHook(IngestHookArgs),
     /// Run quantitative `U-Gate` (`FP/FN <= 5%`) and `recall_context` (`MRR@5 >= 0.80`) benchmark gates.
     Eval(EvalArgs),
@@ -1305,6 +1309,52 @@ mod tests {
                 .find(|a| a.get_long() == Some("allow-subagents"))
                 .expect("--allow-subagents flag present");
             assert!(flag.get_all_aliases().is_none_or(|a| a.is_empty()));
+        }
+    }
+
+    #[test]
+    fn hidden_plumbing_commands_remain_callable_and_excluded_from_default_help() {
+        use clap::CommandFactory;
+        let root = Cli::command();
+        let expected_hidden = [
+            "hook-agy",
+            "hook-claude",
+            "hook-cursor",
+            "hook-gemini",
+            "hook-opencode",
+            "hook-pi",
+            "ingest-hook",
+            "mcp-stdio",
+            "outbox",
+        ];
+        let mut actual_hidden: Vec<&str> = root
+            .get_subcommands()
+            .filter(|sub| sub.is_hide_set())
+            .map(|sub| sub.get_name())
+            .collect();
+        actual_hidden.sort_unstable();
+        assert_eq!(actual_hidden, expected_hidden);
+
+        for visible in ["init", "decide", "approve", "ci-check", "doctor", "serve", "eval"] {
+            let sub = root
+                .get_subcommands()
+                .find(|s| s.get_name() == visible)
+                .unwrap_or_else(|| panic!("expected visible subcommand `{visible}`"));
+            assert!(!sub.is_hide_set(), "subcommand `{visible}` must stay visible");
+        }
+
+        // Hidden plumbing commands must still parse normally when invoked by harnesses/scripts.
+        for argv in [
+            &["cortex", "hook-claude", "--self-test"][..],
+            &["cortex", "hook-opencode", "--self-test"][..],
+            &["cortex", "mcp-stdio"][..],
+            &["cortex", "outbox", "list"][..],
+            &["cortex", "ingest-hook", "--json"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv).is_ok(),
+                "hidden plumbing command {argv:?} must parse cleanly"
+            );
         }
     }
 }

@@ -68,6 +68,12 @@ pub fn verify_local_prefs_file_security(
     workspace_root: &Path,
     expected_euid: u32,
 ) -> Result<(), String> {
+    let upgrades_root = cortex_home.join(crate::upgrade::UPGRADES_DIRNAME);
+    let _ = verify_optional_private_dir_strict(
+        &upgrades_root,
+        expected_euid,
+        "$CORTEX_HOME/upgrades",
+    )?;
     let state_dir = resolve_upgrade_state_dir(cortex_home, workspace_root);
     let _ = verify_optional_private_dir_strict(
         &state_dir,

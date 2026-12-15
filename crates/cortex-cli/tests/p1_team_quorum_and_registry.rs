@@ -845,18 +845,10 @@ fn init_with_template_ratchet_and_personal_profile_overlay_preserves_repo_axioms
     // Relaxing (`startup` child under `balanced` parent) must fail closed!
     let bad_code = run_init_with_template(
         InitArgs {
-            contributor: false,
-            oss_contributor: false,
-            template: None,
-            preset: None,
-            parent_policy: None,
-            write_policy_lock: false,
-            force_reset_policy: false,
-            external_host: None,
-            git_local_write: None,
             workspace: Some(ws.clone()),
             db: Some(db_path.clone()),
             json: true,
+            ..InitArgs::default()
         },
         Some("startup"),
         Some(&parent_policy_file),
