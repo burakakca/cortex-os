@@ -1,4 +1,4 @@
-//! Linux musl pure-Rust `tract-onnx 0.21.10` (`0` C++ FFI) `multilingual-e5-small` backend
+//! Linux musl pure-Rust `tract-onnx 0.22.6` (`0` C++ FFI) `multilingual-e5-small` backend
 //! (`MODEL_ID_TRACT_QINT8` — `ADR-0006` §1, zero-`mmap` `P3` crash safety).
 //!
 //! Loads SHA-256-verified unfused INT8 opset 13–14 ONNX bytes directly from memory via
@@ -24,7 +24,7 @@ use tract_onnx::prelude::*;
 
 type TractRunnablePlan = SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
 
-/// Pure-Rust `tract-onnx 0.21.10` neural `multilingual-e5-small` `Embedder` for static Linux musl.
+/// Pure-Rust `tract-onnx 0.22.6` neural `multilingual-e5-small` `Embedder` for static Linux musl.
 pub struct TractXlmrEmbedder {
     plan: TractRunnablePlan,
     input_slots: Vec<OnnxInputSlot>,

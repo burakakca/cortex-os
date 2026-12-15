@@ -39,8 +39,8 @@ cortex-admin = { path = "../cortex-admin" }
 
 # macOS: native Accelerate F16/F32 path (dynamically linked to libSystem.B.dylib & Accelerate.framework per Apple QA1118)
 [target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { version = "0.8.4", features = ["accelerate"], optional = true }
-candle-nn = { version = "0.8.4", optional = true }
+candle-core = { version = "0.11.1", features = ["accelerate"], optional = true }
+candle-nn = { version = "0.11.1", optional = true }
 
 # Linux GNU: ONNX Runtime INT8 dynamic/shared-lib path built against manylinux_2_28 (strictly excluded from musl)
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
@@ -49,7 +49,7 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["ndarray"
 # Linux musl: mimalloc replaces contending mallocng + pure-Rust tract-onnx for unfused opset 13-14 INT8 graphs (0 C++ FFI)
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false }
-tract-onnx = { version = "0.21.10", optional = true }
+tract-onnx = { version = "0.22.6", optional = true }
 
 [dev-dependencies]
 cortex-core = { path = "../cortex-core", features = ["test-support"] }

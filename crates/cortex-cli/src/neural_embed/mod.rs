@@ -13,7 +13,7 @@
 //! - **Linux GNU (`embed-runtime`):** `ort 2.0.0-rc.15` (`load-dynamic`) with SHA-256-verified
 //!   `libonnxruntime.so` and QInt8 ONNX model, bounded to `<= 4` intra-op threads
 //!   (`MODEL_ID_ORT_QINT8`).
-//! - **Linux musl (`embed-runtime`):** pure-Rust `tract-onnx 0.21.10` (0 C++ FFI) loading
+//! - **Linux musl (`embed-runtime`):** pure-Rust `tract-onnx 0.22.6` (0 C++ FFI) loading
 //!   SHA-256-verified unfused INT8 ONNX bytes via `Cursor` with strict named input binding
 //!   (`MODEL_ID_TRACT_QINT8`).
 //! - **Clean fallback / `--no-default-features`:** verified `PreadTableEmbedder`

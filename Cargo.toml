@@ -26,7 +26,7 @@ rayon = "1.12.0"
 rusqlite = { version = "0.33", features = ["bundled", "modern_sqlite", "backup", "hooks"] }
 # Pure-Rust SentencePiece + Fairseq +1 tokenizer (`SpFairseqTokenizer`) is built directly
 # into `cortex-core::tensor` to guarantee strictly 0 C++/cmake FFI on `linux-musl`.
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.154"
 serde_yaml = "0.9.34"
 tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
