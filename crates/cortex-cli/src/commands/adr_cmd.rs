@@ -3,12 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-pub use super::adr_sync::sync_and_approve_locally_stamped_adr;
+pub use super::adr_sync::{
+    sync_and_approve_locally_stamped_adr, sync_and_approve_locally_stamped_adr_with_options,
+};
 
 use super::adr_sync::sync_and_approve_locally_stamped_adr_full;
+use super::adr_sync_guard::{CollisionError, preflight_db_collisions_readonly};
 use super::common::{
-    open_local_cli_engine, resolve_cortex_home_dir, resolve_workspace_namespace,
-    resolve_workspace_or_cwd,
+    compute_workspace_namespace_readonly, open_local_cli_engine, resolve_cortex_home_dir,
+    resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
 use super::governance::sig_verify::{OwnedDecisionScopeTarget, MAINTAINER_VETO_SSHSIG_CHANNEL};
 use super::governance::{
@@ -16,10 +19,11 @@ use super::governance::{
     ensure_target_within_workspace, resolve_events_db_path_for_conn,
 };
 use crate::adr::{
-    collect_staged_md_files, git_add_relative_path, read_regular_file_nofollow,
-    resolve_workspace_relative_md_path, split_markdown_frontmatter, stamp_markdown_document_with_sig,
-    stamp_staged_adr_files_with_sig, update_adr_supersedes_frontmatter,
-    verify_safe_relative_md_path, veto_markdown_document, write_regular_file_atomic_nofollow,
+    collect_staged_md_files, git_add_relative_path, preflight_staged_adrs_for_stamp,
+    read_regular_file_nofollow, resolve_workspace_relative_md_path, split_markdown_frontmatter,
+    stamp_markdown_document_with_sig, stamp_staged_adr_files_with_sig,
+    update_adr_supersedes_frontmatter, verify_safe_relative_md_path, veto_markdown_document,
+    write_regular_file_atomic_nofollow,
 };
 use crate::cli::{AdrArgs, AdrSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -70,9 +74,13 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
             staged,
             signer,
             sign_key,
+            allow_restamp,
             workspace,
             db,
-        } => run_adr_stamp_cli(staged, signer, sign_key, workspace, db),
+        } => run_adr_stamp_cli(staged, signer, sign_key, allow_restamp, workspace, db),
+        AdrSubcommand::NewId { workspace, json } => {
+            super::adr_new_id::run_adr_new_id_cli(workspace, json)
+        }
         AdrSubcommand::Adopt {
             uid,
             sensitivity,
@@ -160,6 +168,7 @@ fn run_adr_stamp_cli(
     staged: bool,
     signer: Option<String>,
     sign_key: Option<PathBuf>,
+    allow_restamp: bool,
     workspace: Option<PathBuf>,
     explicit_db: Option<PathBuf>,
 ) -> ExitCode {
@@ -179,8 +188,8 @@ fn run_adr_stamp_cli(
         }
     };
 
-    // Fail closed (`EXIT 78`) on ANY `policy.lock.json` or `_genesis/maintainers.toml` tamper/parse error
-    // BEFORE mutating staged Markdown files or SQLite (`ADR-0003`/`ADR-0004`).
+    // 1. Fail closed (`EXIT 78`) on ANY `policy.lock.json` or `_genesis/maintainers.toml`
+    // tamper/parse error BEFORE mutating staged Markdown files or opening SQLite.
     let policy_lock_opt: Option<PolicyLockfile> = match verify_policy_lock_nofollow(&ws) {
         Ok(l) => l,
         Err(msg) => {
@@ -199,15 +208,31 @@ fn run_adr_stamp_cli(
             }
         };
 
+    // 2. Preflight staged ADR files (`O_NOFOLLOW`, partial-staging, `_cortex/adr.lock` quarantine,
+    // `is_valid_adr_uid`, and intra-batch case-insensitive duplicates) with ZERO DB opens or writes.
+    let preflight_snapshots = match preflight_staged_adrs_for_stamp(&ws) {
+        Ok(snaps) => snaps,
+        Err(e) => {
+            eprintln!("cortex adr stamp --staged aborted: {e}");
+            return if e.kind() == io::ErrorKind::PermissionDenied
+                || e.to_string().contains("POLICY_TAMPER_DETECTED")
+            {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            };
+        }
+    };
+
     let now_iso = monotonic_iso8601_utc();
 
-    // `#2`: When `--db` is supplied, enforce `/dev/tty` 4-digit PIN AND active-maintainer validation
-    // BEFORE mutating staged Markdown files or SQLite.
-    let verified_channel_opt: Option<String> = if explicit_db.is_some() {
+    // 3. When `--db` is supplied, enforce `/dev/tty` 4-digit PIN, active-maintainer check, and
+    // zero-sidecar read-only collision preflight BEFORE mutating any staged file or creating SQLite.
+    let verified_channel_opt: Option<String> = if let Some(ref db_path) = explicit_db {
         let verified_channel = match verify_human_tty_presence_for_db(
             "cortex adr stamp --staged --db",
             &ws.display().to_string(),
-            explicit_db.as_deref(),
+            Some(db_path.as_path()),
             false,
         ) {
             Ok(ch) => ch,
@@ -219,6 +244,21 @@ fn run_adr_stamp_cli(
         if let Err(msg) = ensure_registry_has_active_maintainers(reg_opt.as_ref(), &now_iso) {
             eprintln!("{msg}");
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        let ro_ns = compute_workspace_namespace_readonly(&ws);
+        if let Err(err) = preflight_db_collisions_readonly(
+            db_path,
+            &ro_ns,
+            &preflight_snapshots,
+            allow_restamp,
+        ) {
+            eprintln!("cortex adr stamp --staged --db aborted: {err}");
+            return match err {
+                CollisionError::Tamper(_) => ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                CollisionError::Collision(_) | CollisionError::Storage(_) => {
+                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+                }
+            };
         }
         Some(verified_channel)
     } else {
@@ -248,6 +288,7 @@ fn run_adr_stamp_cli(
                         &verified_channel,
                         reg_opt.as_ref(),
                         policy_lock_opt.as_ref(),
+                        allow_restamp,
                     ) {
                         eprintln!("cortex adr stamp --db sync failed for {}: {e}", item.uid);
                         return if e.contains("POLICY_TAMPER_DETECTED") {

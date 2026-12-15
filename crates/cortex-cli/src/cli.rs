@@ -206,6 +206,7 @@ impl Commands {
                     ..
                 }
                 | AdrSubcommand::Add { .. }
+                | AdrSubcommand::NewId { .. }
                 | AdrSubcommand::Lint { .. }
                 | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
                 AdrSubcommand::Site { .. } => CommandInitPolicy::SqliteOnlyZeroModel,

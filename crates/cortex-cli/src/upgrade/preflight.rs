@@ -102,7 +102,7 @@ pub fn scan_pending_provisional_adrs_nofollow(workspace_root: &Path) -> Vec<Pend
                     && locked_decision_files.contains(&name.to_ascii_lowercase());
                 let remediation = if is_locked_quarantine {
                     format!(
-                        "copy and adapt `{rel}` into `docs/adr/ADR-XXXX-<slug>.md` with a repo-local UID, keep `{rel}` intact in `_cortex/adr.lock`, then run `git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged`"
+                        "generate a repo-local UID via `cortex adr new-id`, copy and adapt `{rel}` into `docs/adr/ADR-XXXX-<slug>.md` (e.g. `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md`), keep `{rel}` intact in `_cortex/adr.lock`, then run `git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged`"
                     )
                 } else {
                     format!(

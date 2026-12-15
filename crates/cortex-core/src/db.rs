@@ -55,6 +55,7 @@ pub use nodes::{
     ApprovalAttestation, DEFAULT_REVOKED_DECISIONS_LIMIT, PendingHitlMutationRow,
     approve_hitl_mutation, deprecate_node, get_hitl_mutation_row, get_hitl_mutation_target_uid,
     get_node_by_namespace_and_uid, get_node_by_uid, has_approved_hitl_for_uid,
+    list_nodes_by_namespace_and_uid_ci, namespace_has_uid_ci,
     has_pending_hitl_mutation_for_namespace, has_verified_hitl_lineage_for_uid, insert_node,
     insert_node_attested, list_active_recall_nodes, list_nodes_since_wal_seq,
     list_pending_hitl_mutations, list_revoked_decisions, promote_provisional_teach_rule,

@@ -37,6 +37,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adr_id;
 pub mod adr_registry;
 pub mod ast_synthesis;
 mod ast_synthesis_blind_gate;
@@ -88,6 +89,15 @@ pub mod util;
 pub mod xml_safe;
 pub mod yaml_lite;
 pub mod yaml_rule_severity;
+pub use adr_id::{
+    AdrScanError, MAX_ADR_HEADER_SCAN_BYTES, MAX_ADR_SCAN_DEPTH, MAX_ADR_SCAN_ENTRIES,
+    MAX_ADR_UID_GENERATION_ATTEMPTS, adr_stored_body_matches_canonical,
+    build_canonical_adr_stored_body, current_utc_yyyymmdd_and_iso_date,
+    derive_canonical_adr_fallback_uid, extract_leading_dated_adr_uid_from_stem,
+    generate_collision_safe_adr_uid_with, generate_collision_safe_adr_uid_with_rng,
+    scan_workspace_adr_uids_nofollow, scan_workspace_adr_uids_nofollow_with_euid,
+    validate_utc_yyyymmdd,
+};
 pub use adr_registry::{
     ADR_LOCKFILE_SCHEMA_VERSION, ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT,
     ADR_WARN_STALE_STATUS_PROSE, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,

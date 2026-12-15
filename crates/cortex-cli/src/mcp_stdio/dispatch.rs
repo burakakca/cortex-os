@@ -419,7 +419,7 @@ where
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.counter_thesis.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Ok(Err(e)) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_steelman_challenge failed: {e}"), None),
+                Ok(Err(e)) => super::steelman_uds_error_to_jsonrpc(id, &e.to_string()),
             }
         }
         "cortex_teach_rule" => {
@@ -1559,5 +1559,21 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root_tmp);
+    }
+
+    #[test]
+    fn online_steelman_error_mapping_preserves_permission_denied_parity() {
+        for (raw, expected_code) in [
+            ("POLICY_TAMPER_DETECTED: symlink in docs/adr", "POLICY_TAMPER_DETECTED"),
+            ("POLICY_EGRESS_DENIED: local only", "POLICY_EGRESS_DENIED"),
+            ("NAMESPACE_BOLA_DENIED: foreign ns", "NAMESPACE_BOLA_DENIED"),
+        ] {
+            let reply = crate::mcp_stdio::steelman_uds_error_to_jsonrpc(json!(42), raw);
+            assert_eq!(reply["error"]["code"], JSONRPC_PERMISSION_DENIED);
+            assert_eq!(reply["error"]["data"]["code"], json!(expected_code));
+        }
+        let generic =
+            crate::mcp_stdio::steelman_uds_error_to_jsonrpc(json!(43), "unexpected db busy");
+        assert_eq!(generic["error"]["code"], JSONRPC_INTERNAL_ERROR);
     }
 }

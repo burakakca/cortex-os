@@ -3,8 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::{FileStatFingerprint, WorkspacePolicyFingerprint};
-use cortex_core::{MAX_PACK_DIR_DEPTH, MAX_PACK_FILES_CAP, POLICY_LOCK_FILENAME};
+use super::{AdrDirsStatFingerprint, FileStatFingerprint, WorkspacePolicyFingerprint};
+use cortex_core::{
+    MAX_ADR_SCAN_DEPTH, MAX_ADR_SCAN_ENTRIES, MAX_PACK_DIR_DEPTH, MAX_PACK_FILES_CAP,
+    POLICY_LOCK_FILENAME,
+};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -227,6 +230,88 @@ pub(super) fn compute_workspace_policy_fingerprint(
         rules_entries: rules_snap.entries,
         packs_dir: packs_snap.dir,
         packs_entries: packs_snap.entries,
+    })
+}
+
+pub(super) fn is_adr_dirs_fingerprint_cache_safe(fp: &AdrDirsStatFingerprint) -> bool {
+    let now_dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let now_ns = i128::from(now_dur.as_secs()) * 1_000_000_000 + i128::from(now_dur.subsec_nanos());
+    let now_secs = now_dur.as_secs() as i64;
+    if now_secs <= 0 {
+        return false;
+    }
+    const COARSE_TICK_GUARD_NS: i128 = 50_000_000;
+    let single_safe = |f: &FileStatFingerprint| {
+        if f.mtime_secs < 0 || f.ctime_secs < 0 {
+            return false;
+        }
+        if f.mtime_nanos == 0 && f.ctime_nanos == 0 {
+            return f.mtime_secs < now_secs && f.ctime_secs < now_secs;
+        }
+        let m_ns = i128::from(f.mtime_secs) * 1_000_000_000 + i128::from(f.mtime_nanos);
+        let c_ns = i128::from(f.ctime_secs) * 1_000_000_000 + i128::from(f.ctime_nanos);
+        now_ns.saturating_sub(m_ns) >= COARSE_TICK_GUARD_NS
+            && now_ns.saturating_sub(c_ns) >= COARSE_TICK_GUARD_NS
+    };
+    let opt_safe = |opt: &Option<FileStatFingerprint>| opt.as_ref().is_none_or(single_safe);
+    single_safe(&fp.workspace_dir)
+        && opt_safe(&fp.docs_dir)
+        && opt_safe(&fp.docs_adr_dir)
+        && opt_safe(&fp.decisions_parent_dir)
+        && opt_safe(&fp.decisions_dir)
+        && fp.docs_adr_entries.iter().all(|(_, f)| single_safe(f))
+        && fp.decisions_entries.iter().all(|(_, f)| single_safe(f))
+}
+
+pub(super) fn compute_adr_dirs_stat_fingerprint(
+    workspace_root: &Path,
+) -> Option<AdrDirsStatFingerprint> {
+    if cortex_core::verify_no_symlink_chain_full(workspace_root).is_err() {
+        return None;
+    }
+    let ws_meta = fs::symlink_metadata(workspace_root).ok()?;
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+        return None;
+    }
+    let workspace_dir = stat_fingerprint_from_meta(&ws_meta);
+    let docs_dir = stat_optional_dir_nofollow(&workspace_root.join("docs"))?;
+    let docs_adr_snap = if docs_dir.is_some() {
+        stat_dir_entries_nofollow(
+            &workspace_root.join("docs").join("adr"),
+            true,
+            MAX_ADR_SCAN_DEPTH,
+            MAX_ADR_SCAN_ENTRIES,
+        )?
+    } else {
+        DirStatSnapshot {
+            dir: None,
+            entries: Vec::new(),
+        }
+    };
+    let decisions_parent_dir = stat_optional_dir_nofollow(&workspace_root.join("_cortex"))?;
+    let decisions_snap = if decisions_parent_dir.is_some() {
+        stat_dir_entries_nofollow(
+            &workspace_root.join("_cortex").join("decisions"),
+            true,
+            MAX_ADR_SCAN_DEPTH,
+            MAX_ADR_SCAN_ENTRIES,
+        )?
+    } else {
+        DirStatSnapshot {
+            dir: None,
+            entries: Vec::new(),
+        }
+    };
+    Some(AdrDirsStatFingerprint {
+        workspace_dir,
+        docs_dir,
+        docs_adr_dir: docs_adr_snap.dir,
+        docs_adr_entries: docs_adr_snap.entries,
+        decisions_parent_dir,
+        decisions_dir: decisions_snap.dir,
+        decisions_entries: decisions_snap.entries,
     })
 }
 

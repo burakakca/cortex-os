@@ -226,21 +226,7 @@ pub fn split_markdown_frontmatter(raw: &str) -> (Option<&str>, &str) {
 }
 
 fn derive_default_adr_uid(rel_path: &str) -> String {
-    let stem = Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("adr");
-    let sanitized: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_uppercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    format!("ADR-{}", sanitized.trim_matches('-'))
+    cortex_core::derive_canonical_adr_fallback_uid(Path::new(rel_path))
 }
 
 fn validate_signing_key_nofollow(key_path: &Path) -> io::Result<()> {
@@ -486,8 +472,16 @@ pub fn stamp_markdown_document_with_sig(
         .get(&uid_key)
         .and_then(serde_yaml::Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
+        .map(|s| s.trim().to_string())
         .unwrap_or_else(|| derive_default_adr_uid(rel_path));
+    if !cortex_core::is_valid_adr_uid(&uid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "INVALID_ADR_UID: `{uid}` in `{rel_path}` violates `^[A-Z][A-Z0-9_-]{{1,63}}$`"
+            ),
+        ));
+    }
 
     map.insert(uid_key, serde_yaml::Value::String(uid.clone()));
     map.insert(
@@ -621,8 +615,16 @@ pub fn veto_markdown_document(
         .get(&uid_key)
         .and_then(serde_yaml::Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
+        .map(|s| s.trim().to_string())
         .unwrap_or_else(|| derive_default_adr_uid(rel_path));
+    if !cortex_core::is_valid_adr_uid(&uid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "INVALID_ADR_UID: `{uid}` in `{rel_path}` violates `^[A-Z][A-Z0-9_-]{{1,63}}$`"
+            ),
+        ));
+    }
     map.insert(uid_key, serde_yaml::Value::String(uid.clone()));
 
     let epistemic_key = serde_yaml::Value::String("epistemic_status".to_string());
@@ -852,7 +854,44 @@ pub fn stamp_staged_adr_files(workspace_root: &Path, now_iso: &str) -> io::Resul
     stamp_staged_adr_files_with_sig(workspace_root, now_iso, None, None)
 }
 
+/// Preflight all staged `.md` ADR files strictly read-only (`O_NOFOLLOW`), enforcing
+/// partial-staging, `_cortex/adr.lock` quarantine, `is_valid_adr_uid`, and intra-batch
+/// case-insensitive UID uniqueness before prompting `/dev/tty` or touching SQLite or disk.
+pub(crate) fn preflight_staged_adrs_for_stamp(
+    workspace_root: &Path,
+) -> io::Result<Vec<crate::commands::adr_sync_guard::IncomingAdrSnapshot>> {
+    let staged_md = collect_staged_md_files(workspace_root, "cortex adr stamp --staged")?;
+    lock_guard::ensure_staged_adrs_not_lock_quarantined(workspace_root, &staged_md)?;
+
+    let mut seen_upper: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut snapshots = Vec::with_capacity(staged_md.len());
+    for rel_str in &staged_md {
+        let rel_path = verify_safe_relative_md_path(rel_str)?;
+        let raw = read_regular_file_nofollow(workspace_root, rel_path)?;
+        let snap = crate::commands::adr_sync_guard::build_incoming_adr_snapshot(
+            &raw,
+            rel_path,
+            None,
+            true,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let upper = snap.uid.to_ascii_uppercase();
+        if let Some(prev_rel) = seen_upper.insert(upper, rel_str.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ADR_UID_COLLISION: duplicate staged ADR UID `{}` across `{prev_rel}` and `{rel_str}`; generate a fresh UID via `cortex adr new-id`",
+                    snap.uid
+                ),
+            ));
+        }
+        snapshots.push(snap);
+    }
+    Ok(snapshots)
+}
+
 /// Stamp staged `.md` ADR files with optional `--signer` / `--sign-key` signature attachment.
+/// Buffers all stamped documents in memory and validates UID uniqueness before mutating disk.
 pub fn stamp_staged_adr_files_with_sig(
     workspace_root: &Path,
     now_iso: &str,
@@ -862,16 +901,32 @@ pub fn stamp_staged_adr_files_with_sig(
     let staged_md = collect_staged_md_files(workspace_root, "cortex adr stamp --staged")?;
     lock_guard::ensure_staged_adrs_not_lock_quarantined(workspace_root, &staged_md)?;
 
-    let mut items = Vec::with_capacity(staged_md.len());
+    let mut seen_upper: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut prepared: Vec<(String, String, String, String)> = Vec::with_capacity(staged_md.len());
     for rel_str in &staged_md {
         let rel_path = verify_safe_relative_md_path(rel_str)?;
         let raw = read_regular_file_nofollow(workspace_root, rel_path)?;
         let (stamped_doc, uid, body_blake3) =
             stamp_markdown_document_with_sig(&raw, rel_str, now_iso, signer, sign_key)?;
+        let upper = uid.to_ascii_uppercase();
+        if let Some(prev_rel) = seen_upper.insert(upper, rel_str.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ADR_UID_COLLISION: duplicate staged ADR UID `{uid}` across `{prev_rel}` and `{rel_str}`; generate a fresh UID via `cortex adr new-id`"
+                ),
+            ));
+        }
+        prepared.push((rel_str.clone(), stamped_doc, uid, body_blake3));
+    }
+
+    let mut items = Vec::with_capacity(prepared.len());
+    for (rel_str, stamped_doc, uid, body_blake3) in prepared {
+        let rel_path = verify_safe_relative_md_path(&rel_str)?;
         write_regular_file_atomic_nofollow(workspace_root, rel_path, &stamped_doc)?;
-        git_add_relative_path(workspace_root, rel_str)?;
+        git_add_relative_path(workspace_root, &rel_str)?;
         items.push(StampedAdrItem {
-            relative_path: rel_str.clone(),
+            relative_path: rel_str,
             uid,
             body_blake3,
         });

@@ -4,10 +4,12 @@
 
 pub mod admin_cmd;
 pub mod adr_cmd;
+pub mod adr_new_id;
 pub mod adr_registry_cmd;
 pub mod adr_site_cmd;
 pub mod adr_supersede_link;
 pub mod adr_sync;
+pub(crate) mod adr_sync_guard;
 pub mod audit_pack_cmd;
 pub mod common;
 pub mod consolidate_cmd;

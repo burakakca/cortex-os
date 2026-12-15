@@ -247,7 +247,26 @@ pub(crate) fn offline_steelman_challenge(
         }
     };
 
-    let resp = format_offline_steelman_response(out);
+    let suggested_adr_uid = match cortex_core::scan_workspace_adr_uids_nofollow(&cfg.workspace_dir) {
+        Ok(occupied) => {
+            let (yyyymmdd, _) = cortex_core::current_utc_yyyymmdd_and_iso_date();
+            cortex_core::generate_collision_safe_adr_uid_with(&yyyymmdd, |cand| {
+                Ok(occupied.contains(&cand.to_ascii_uppercase()))
+            })
+            .ok()
+        }
+        Err(cortex_core::AdrScanError::Tamper(msg)) => {
+            return jsonrpc_err(
+                id,
+                JSONRPC_PERMISSION_DENIED,
+                msg,
+                Some(json!({ "code": "POLICY_TAMPER_DETECTED", "offline_stateless": true })),
+            );
+        }
+        Err(cortex_core::AdrScanError::LimitOrIo(_)) => None,
+    };
+
+    let resp = format_offline_steelman_response(out, suggested_adr_uid);
     finalize_offline_json_reply(
         id,
         &resp,

@@ -121,6 +121,8 @@ pub struct SteelmanResponse {
     pub requires_checklist_coverage: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_pack_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_adr_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
