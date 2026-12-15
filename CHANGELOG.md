@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.19.1`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.20.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces. Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.x.y`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, Migration v5 / `user_version = 5`):**
@@ -12,6 +12,36 @@ All notable changes in this project are documented in accordance with [Keep a Ch
    - Upgrading older (`user_version < 5`) databases to `3.5.0-FINAL` (`ADR-0009` §1) runs automatically with a verified `0600` `O_NOFOLLOW` SQLite Online Backup (`$CORTEX_HOME/backups/cortex-pre-v5-<utc-ts>.sqlite`), `PRAGMA integrity_check`, atomic rollback on failure, and `restore_pre_v5_backup` recovery.
 
 ---
+
+## [3.20.0] - 2026-12-15
+
+### Added
+- feat(cli,install): add verified install.sh, one-command cortex init --target, and lean CLI help (`35ce94e`)
+- feat(ugate,retrieval): seal ADR-0029/ADR-0030, Option A SCIP boundary, and 8-domain multilingual DecisionHead (`5cf5018`)
+- feat(retrieval,scip): unify Unicode NFC/diacritics, colon lead-ins, SCIP display_name DF, and snake_case morphology (`dd2d40b`)
+- feat(cli): add --superseded-by atomic supersession linking to cortex adr revoke (`1bc508f`)
+- feat(recall): corpus-IDF FTS ranking, SCIP diversity dedup, strict revoked gating, and prose path boosting (`46be8cf`)
+- feat(recall): water-filling slot budgeting, compact XML framing, and syntax-aware BPE calibration (`af9606e`)
+- feat(ci): add Docker Linux ONNX/ORT asset builder, parity harness, and staged CI patches (`75ad391`)
+- feat(grants): implement ADR-0027 subagent RO grants and orphan parent reauth (`24adc61`)
+- feat(sys): populate ProcInfo start_time_token for ADR-0027 (`f969adf`)
+
+### Fixed
+- fix(cd,install): harden release workflow, install.sh, build provenance, and distribution docs (`6d2e314`)
+- fix(deps): upgrade candle, tract-onnx, serde, and pin-project-lite (`c202630`)
+- fix(retrieval,scip,daemon): harden SCIP budgeting, cross-lingual standout, dedup, and cognitive grounding (`f999a01`)
+- fix(retrieval,daemon): eliminate cold path_stats_cache timeouts, harden FTS conjunction, and recover stale UDS sockets (`d731dac`)
+- perf(daemon,stop): optimize recall/Stop latency, async transcript sync, and quality telemetry (`b958928`)
+- fix(recall): harden DF-ratio ranking, SCIP coherence, and pool-cached skip-scans (`d5c51a9`)
+- fix(recall): self-identifying symbol headers, whole-relation packing, revoked sentence condensation, and distillation hygiene (Wave 1) (`5c61606`)
+- fix(meta): point repository URLs to burakakca/cortex-os (`edecf95`)
+
+### Documentation
+- docs: rewrite README front door, add honest tool comparison, and align SSOT/benchmark docs (`e015167`)
+- docs: align living docs with latest implementation and validated versions (`2616f49`)
+- docs: update living guides for recall and revoke changes and clean comments (`c7e41c5`)
+- docs: sync living docs for pinned Linux ONNX assets and 7-job rust-ci (`57f946a`)
+- docs(adr): seal ADR-0027 (`d44e25e`)
 
 ## [3.19.1] - 2026-12-07
 
