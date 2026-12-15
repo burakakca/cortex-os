@@ -10,7 +10,8 @@ pub use super::agent_presets::{
 };
 
 use super::secret_proxy::SecretEnvSanitizer;
-use crate::exit_codes::CORTEX_ERR_SANDBOX_UNAVAILABLE;
+use super::srt_tmpdir::{ScopedSrtFallbackTmp, build_srt_wrapped_shell_cmd};
+use crate::exit_codes::{CORTEX_ERR_SANDBOX_UNAVAILABLE, POLICY_TAMPER_DETECTED};
 use crate::scip_runner::os_proc::{
     configure_isolated_process_group, kill_process_group_sigkill, pipe_reader_deadline,
     read_pipe_bounded_cancellable,
@@ -60,6 +61,7 @@ pub(crate) fn invoke_isolated_shell_cmd(
     sarif_feedback: Option<&str>,
     secret_sanitizer: Option<&SecretEnvSanitizer>,
     force_strictly_local_egress: bool,
+    disable_opencode_share: bool,
 ) -> Result<SubprocessExecResult, (u8, String)> {
     invoke_isolated_shell_cmd_with_timeout(
         runner,
@@ -75,6 +77,7 @@ pub(crate) fn invoke_isolated_shell_cmd(
         sarif_feedback,
         secret_sanitizer,
         force_strictly_local_egress,
+        disable_opencode_share,
         resolve_orchestrate_cmd_timeout(),
     )
 }
@@ -94,17 +97,28 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
     sarif_feedback: Option<&str>,
     secret_sanitizer: Option<&SecretEnvSanitizer>,
     force_strictly_local_egress: bool,
+    disable_opencode_share: bool,
     timeout: Duration,
 ) -> Result<SubprocessExecResult, (u8, String)> {
+    let mut srt_tmp_guard = if runner == OrchestrateRunnerKind::Srt {
+        Some(ScopedSrtFallbackTmp::prepare(workspace)?)
+    } else {
+        None
+    };
+
     let mut command = match runner {
         OrchestrateRunnerKind::Srt => {
             let bin = srt_bin_override
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("srt"));
+            let nonce = srt_tmp_guard
+                .as_ref()
+                .map_or("", ScopedSrtFallbackTmp::nonce);
+            let wrapped_cmd = build_srt_wrapped_shell_cmd(shell_cmd, nonce)?;
             let mut c = Command::new(bin);
             c.arg("--settings")
                 .arg(ro_srt_settings)
-                .args(["/bin/sh", "-c", shell_cmd]);
+                .args(["/bin/sh", "-c", &wrapped_cmd]);
             c
         }
         OrchestrateRunnerKind::ContainerUse => {
@@ -154,6 +168,9 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
         .env("CORTEX_SRT_SETTINGS_PATH", ro_srt_settings);
     if force_strictly_local_egress {
         command.env("CORTEX_EGRESS_MODE", "strictly_local");
+    }
+    if disable_opencode_share {
+        command.env("OPENCODE_DISABLE_SHARE", "1");
     }
     if let Some(sf) = sarif_feedback.filter(|s| !s.is_empty()) {
         command.env("CORTEX_REPAIR_SARIF_FEEDBACK", sf);
@@ -223,6 +240,9 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
     let status_opt = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                // Terminate any surviving background grandchildren in the isolated process group
+                // before host-side cleanup or post-step barrier checks inspect the workspace.
+                kill_process_group_sigkill(pgid);
                 child_exited.store(true, Ordering::Release);
                 break Some(status);
             }
@@ -250,6 +270,14 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
 
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
+    let cleanup_res = srt_tmp_guard
+        .as_mut()
+        .map_or(Ok(()), ScopedSrtFallbackTmp::finish);
+    if let Err((code, msg)) = &cleanup_res
+        && *code == POLICY_TAMPER_DETECTED
+    {
+        return Err((*code, msg.clone()));
+    }
 
     let Some(status) = status_opt else {
         return Err((
@@ -261,6 +289,7 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
             ),
         ));
     };
+    cleanup_res?;
 
     let code = status.code().unwrap_or(1);
     let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
@@ -308,6 +337,7 @@ mod tests {
             None,
             None,
             false,
+            false,
             Duration::from_millis(300),
         );
         let elapsed = started.elapsed();
@@ -333,6 +363,7 @@ mod tests {
             "",
             None,
             None,
+            false,
             false,
             Duration::from_secs(5),
         )

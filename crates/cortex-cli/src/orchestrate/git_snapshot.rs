@@ -534,6 +534,7 @@ pub(crate) fn collect_ignored_protected_digests_with_policy(
         }
     }
 
+    super::srt_tmpdir::collect_ephemeral_scratch_digests_into(workspace, &mut digests)?;
     Ok(digests)
 }
 

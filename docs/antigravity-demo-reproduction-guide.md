@@ -698,7 +698,7 @@ rm -rf ~/.gemini/antigravity-cli/brain/agy-demo-01
 
 > [!NOTE]
 > **Subagent Sandbox Runner (`--runner srt` vs. `unsafe-direct-test`):**
-> Release builds of `cortex` enforce sandboxed subagent execution via **`--runner srt`** (default production runner when `srt` is installed; validated against `profiles/.srt-settings.json` by `cortex doctor` `DOC-07`) or `--runner container-use`. Host-only `--runner direct-test` is intentionally disabled in release binaries; if you want to run Experiment 8F or Experiment 9 #5 locally without `srt` or `container-use` installed, build a dedicated lab binary with:
+> Release builds of `cortex` enforce sandboxed subagent execution via **`--runner srt`** (default production runner when `srt` is installed; validated against `profiles/.srt-settings.json` by `cortex doctor` `DOC-07`) or `--runner container-use`. Because Experiment 8F and Experiment 9 #5 run local shell commands without `--agent` or `preset:<harness>:`, `--runner srt` intentionally stages zero-egress `allowedDomains: []` and prints an `ADVISORY:` line on stderr; when running a live LLM CLI instead of a local shell snippet, pass `--agent <agy|claude|codex|opencode|pi>` (or `--cmd "preset:<harness>:<task>"`) plus `--allow-secret-env <API_KEY_VAR>`. Host-only `--runner direct-test` is intentionally disabled in release binaries; if you want to run Experiment 8F or Experiment 9 #5 locally without `srt` or `container-use` installed, build a dedicated lab binary with:
 > ```bash
 > cargo build --manifest-path "$CORTEX_REPO/Cargo.toml" -p cortex-cli --features unsafe-direct-test
 > ```

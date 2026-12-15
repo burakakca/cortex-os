@@ -254,7 +254,7 @@ External contributors forking your repository do not need team maintainer keys, 
 1. **09:30 — Early Design Warning (`Steelman`):** Designing a refund endpoint in `agy` or `opencode`, the agent invokes `cortex_steelman_challenge`, reminding you of a 4-month-old double-entry ledger constraint before any code is written.
 2. **11:00 — Navigating Unfamiliar Code (`Socratic`):** While inspecting an unfamiliar queue module, proactive Socratic coaching (`cortex_socratic_explain`) bridges the module's `SCIP` symbols to architectures you already master.
 3. **13:30 — Teaching a Rule Live (`Teach Rule` -> `Approve`):** You ask the agent to enforce a `300s` HMAC webhook timestamp window. It quarantines the candidate via `cortex_teach_rule`; you confirm the 4-digit `/dev/tty` PIN with `cortex approve`, making it live across all 5 harnesses immediately.
-4. **15:30 — Delegating Refactors Safely (`Orchestrate`):** `cortex orchestrate --runner srt --cmd "pi -p 'Refactor error enums'" --test-cmd "cargo test"` runs inside a `0400` sandbox, catches a broken test, auto-repairs within `1` retry, and hands back a verified tree.
+4. **15:30 — Delegating Refactors Safely (`Orchestrate`):** `cortex orchestrate --runner srt --cmd "preset:pi:Refactor error enums" --allow-secret-env ANTHROPIC_API_KEY --test-cmd "cargo test --offline"` runs inside a `0400` curated-egress sandbox (with `--test-cmd` isolated zero-egress), catches a broken test, feeds redacted diagnostic feedback into Attempt 2 automatically, and hands back a verified tree.
 5. **17:00 — Instant PR Merge (`ci-check`):** GitHub Actions runs `Tier 1` (`git cat-file --batch`) in under `15s` with zero false positives on legacy renames, merging cleanly to `main`.
 
 ---

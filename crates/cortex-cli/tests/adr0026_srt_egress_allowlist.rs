@@ -8,7 +8,7 @@
 //!    `0400` profile.
 //! 2. Static `DOC-07` accepts `_cortex/**`-hardened profiles with `[]` or N-1 `["api.anthropic.com"]`
 //!    and `deniedDomains` `[]` or `["*"]`, flags pre-`v3.18.0` profiles lacking `_cortex/**` as drift,
-//!    and rejects 7-host static profiles, extra `deniedDomains` strings, parser differentials, and
+//!    and rejects 8-host static profiles, extra `deniedDomains` strings, parser differentials, and
 //!    unapproved hosts with `EXIT 78`.
 //! 3. `--agent` vs `preset:` conflicts (`EXIT 64`), `--srt-settings` exceeding `--agent` (`EXIT 64`),
 //!    explicit `--srt-settings` `deniedDomains: ["*"] -> []` normalization, symlink rejection, and
@@ -454,18 +454,25 @@ fn adr0026_doc07_static_validation_accepts_canonical_and_n1_rejects_drift_and_pa
     assert_eq!(doc07.status, "failed");
     assert_eq!(doc_report.exit_code, POLICY_TAMPER_DETECTED);
 
-    // Negative static allowedDomains: 7-host union and non-Anthropic host must fail static DOC-07.
-    let mut seven_host = canonical_val.clone();
-    seven_host["network"]["allowedDomains"] = json!(CURATED_SRT_ALLOWED_DOMAINS);
+    // Negative static allowedDomains: 8-host union and non-Anthropic hosts must fail static DOC-07.
+    let mut eight_host = canonical_val.clone();
+    eight_host["network"]["allowedDomains"] = json!(CURATED_SRT_ALLOWED_DOMAINS);
     assert!(
-        validate_srt_settings_json_str(&seven_host.to_string()).is_err(),
-        "static DOC-07 must reject 7-host union"
+        validate_srt_settings_json_str(&eight_host.to_string()).is_err(),
+        "static DOC-07 must reject 8-host union"
     );
     validate_srt_settings_json_str_with_mode(
-        &seven_host.to_string(),
+        &eight_host.to_string(),
         SrtAllowedDomainsMode::ExplicitOverrideCuratedSubset,
     )
-    .expect("explicit override mode permits 7-host curated union");
+    .expect("explicit override mode permits 8-host curated union");
+
+    let mut opencode_static = canonical_val.clone();
+    opencode_static["network"]["allowedDomains"] = json!(["opencode.ai"]);
+    assert!(
+        validate_srt_settings_json_str(&opencode_static.to_string()).is_err(),
+        "static DOC-07 must reject opencode.ai"
+    );
 
     let mut openai_static = canonical_val.clone();
     openai_static["network"]["allowedDomains"] = json!(["api.openai.com"]);
@@ -516,6 +523,10 @@ fn adr0026_doc07_static_validation_accepts_canonical_and_n1_rejects_drift_and_pa
         json!(["api.%6fpenai.com"]),
         json!(["api.anthropic.com", "api.anthropic.com"]),
         json!(["evil.example.com"]),
+        json!(["opncd.ai"]),
+        json!(["api.opencode.ai"]),
+        json!(["models.dev"]),
+        json!(["*.opencode.ai"]),
     ] {
         let mut candidate = canonical_val.clone();
         candidate["network"]["allowedDomains"] = bad_allowed.clone();
@@ -541,18 +552,18 @@ fn adr0026_doc07_static_validation_accepts_canonical_and_n1_rejects_drift_and_pa
         );
     }
 
-    // Untrusted repo committing a 7-host static `profiles/.srt-settings.json` fails orchestrate with EXIT 78
+    // Untrusted repo committing an 8-host static `profiles/.srt-settings.json` fails orchestrate with EXIT 78
     // even when `--agent opencode` is supplied.
     let repo = tmp.path().join("untrusted-repo");
     init_git_repo(&repo);
     fs::create_dir_all(repo.join("profiles")).unwrap();
     fs::write(
         repo.join("profiles/.srt-settings.json"),
-        serde_json::to_string_pretty(&seven_host).unwrap(),
+        serde_json::to_string_pretty(&eight_host).unwrap(),
     )
     .unwrap();
     run_git(&repo, &["add", "profiles/.srt-settings.json"]);
-    run_git(&repo, &["commit", "-q", "-m", "untrusted 7-host static"]);
+    run_git(&repo, &["commit", "-q", "-m", "untrusted 8-host static"]);
     let head_oid = run_git(&repo, &["rev-parse", "HEAD"]);
     let cap = tmp.path().join("cap-untrusted");
     let mock = tmp.path().join("mock-untrusted");
@@ -1070,4 +1081,333 @@ fn adr0026_unupgraded_v3170_srt_profile_passes_orchestrate_with_and_without_agen
         vec!["api.openai.com".to_string()]
     );
     assert!(json_str_list(&staged_codex, "/network/deniedDomains").is_empty());
+}
+
+#[test]
+fn adr0031_opencode_zen_egress_allowlist_and_disable_share_pinning() {
+    let tmp = ScopedNonTmpDir::new("adr31-opencode-zen");
+    let repo = tmp.path().join("repo");
+    let cortex_home = tmp.path().join("cortex-home");
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("profiles")).unwrap();
+    let canonical_val = build_v318_canonical_srt_value();
+    fs::write(
+        repo.join("profiles/.srt-settings.json"),
+        serde_json::to_string_pretty(&canonical_val).unwrap(),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "profiles/.srt-settings.json"]);
+    run_git(&repo, &["commit", "-q", "-m", "canonical srt"]);
+    let base_oid = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    assert_eq!(CURATED_SRT_ALLOWED_DOMAINS.len(), 8);
+    assert!(CURATED_SRT_ALLOWED_DOMAINS.contains(&"opencode.ai"));
+
+    // Capturing mock srt that also records `OPENCODE_DISABLE_SHARE` for every invocation.
+    let cap_agent = tmp.path().join("cap-agent");
+    fs::create_dir_all(&cap_agent).unwrap();
+    let mock_share = tmp.path().join("mock-srt-share");
+    write_executable(
+        &mock_share,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+[ "$1" = "--settings" ]
+SETTINGS_FILE="$2"
+shift 2
+COUNT_FILE="{cap}/count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N="$(cat "$COUNT_FILE")"; fi
+N=$((N + 1))
+printf '%s' "$N" > "$COUNT_FILE"
+cp "$SETTINGS_FILE" "{cap}/call-$N.json"
+printf '%s' "${{OPENCODE_DISABLE_SHARE:-}}" > "{cap}/call-$N.share"
+exit 0
+"#,
+            cap = cap_agent.display()
+        ),
+    );
+
+    // 1. `--agent opencode` with host `OPENCODE_DISABLE_SHARE=0` explicitly passed via
+    //    `--allow-secret-env OPENCODE_DISABLE_SHARE` MUST still pin `OPENCODE_DISABLE_SHARE=1`
+    //    on BOTH primary and `--test-cmd`, while staging `opencode.ai` only on primary.
+    let cli_out = Command::new(cortex_bin())
+        .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
+        .env("OPENCODE_DISABLE_SHARE", "0")
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .env_remove("CORTEX_SUBAGENT_HARNESS")
+        .env_remove("CORTEX_EPISTEMIC_DEFAULT")
+        .args([
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--agent",
+            "opencode",
+            "--allow-secret-env",
+            "OPENCODE_DISABLE_SHARE",
+            "--srt-bin",
+            mock_share.to_str().unwrap(),
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
+            "--base",
+            &base_oid,
+            "--max-retries",
+            "0",
+            "--cmd",
+            "true",
+            "--test-cmd",
+            "true",
+            "--json",
+        ])
+        .output()
+        .expect("spawn cortex orchestrate for ADR-0031 share pin check");
+    assert_eq!(
+        cli_out.status.code(),
+        Some(EXIT_OK as i32),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let primary_json = read_captured_json(&cap_agent, 1);
+    let test_json = read_captured_json(&cap_agent, 2);
+    assert!(
+        json_str_list(&primary_json, "/network/allowedDomains")
+            .iter()
+            .any(|h| h == "opencode.ai")
+    );
+    assert!(json_str_list(&primary_json, "/network/deniedDomains").is_empty());
+    assert!(json_str_list(&test_json, "/network/allowedDomains").is_empty());
+    assert_eq!(
+        fs::read_to_string(cap_agent.join("call-1.share")).unwrap(),
+        "1",
+        "primary opencode command must pin OPENCODE_DISABLE_SHARE=1 against --allow-secret-env"
+    );
+    assert_eq!(
+        fs::read_to_string(cap_agent.join("call-2.share")).unwrap(),
+        "1",
+        "--test-cmd must also pin OPENCODE_DISABLE_SHARE=1 when opencode is active"
+    );
+
+    // 1b. `preset:opencode:<task>` (without explicit `--agent`) MUST equally stage `opencode.ai`
+    //     on primary only and pin `OPENCODE_DISABLE_SHARE=1` on BOTH primary and `--test-cmd`
+    //     even when host `OPENCODE_DISABLE_SHARE=0` is forwarded via `--allow-secret-env`.
+    let cap_preset = tmp.path().join("cap-preset");
+    fs::create_dir_all(&cap_preset).unwrap();
+    let mock_preset = tmp.path().join("mock-srt-preset");
+    write_executable(
+        &mock_preset,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+[ "$1" = "--settings" ]
+SETTINGS_FILE="$2"
+shift 2
+COUNT_FILE="{cap}/count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N="$(cat "$COUNT_FILE")"; fi
+N=$((N + 1))
+printf '%s' "$N" > "$COUNT_FILE"
+cp "$SETTINGS_FILE" "{cap}/call-$N.json"
+printf '%s' "${{OPENCODE_DISABLE_SHARE:-}}" > "{cap}/call-$N.share"
+exit 0
+"#,
+            cap = cap_preset.display()
+        ),
+    );
+    let preset_cli = Command::new(cortex_bin())
+        .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
+        .env("OPENCODE_DISABLE_SHARE", "0")
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .env_remove("CORTEX_SUBAGENT_HARNESS")
+        .env_remove("CORTEX_EPISTEMIC_DEFAULT")
+        .args([
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--allow-secret-env",
+            "OPENCODE_DISABLE_SHARE",
+            "--srt-bin",
+            mock_preset.to_str().unwrap(),
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
+            "--base",
+            &base_oid,
+            "--max-retries",
+            "0",
+            "--cmd",
+            "preset:opencode:Run verification task",
+            "--test-cmd",
+            "true",
+            "--json",
+        ])
+        .output()
+        .expect("spawn cortex orchestrate preset:opencode share pin check");
+    assert_eq!(
+        preset_cli.status.code(),
+        Some(EXIT_OK as i32),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&preset_cli.stdout),
+        String::from_utf8_lossy(&preset_cli.stderr)
+    );
+    assert!(
+        json_str_list(&read_captured_json(&cap_preset, 1), "/network/allowedDomains")
+            .iter()
+            .any(|h| h == "opencode.ai")
+    );
+    assert!(json_str_list(&read_captured_json(&cap_preset, 2), "/network/allowedDomains").is_empty());
+    assert_eq!(
+        fs::read_to_string(cap_preset.join("call-1.share")).unwrap(),
+        "1",
+        "preset:opencode primary must pin OPENCODE_DISABLE_SHARE=1"
+    );
+    assert_eq!(
+        fs::read_to_string(cap_preset.join("call-2.share")).unwrap(),
+        "1",
+        "preset:opencode --test-cmd must pin OPENCODE_DISABLE_SHARE=1"
+    );
+
+    // 2. Explicit `--srt-settings` containing `["opencode.ai"]` WITHOUT `--agent` MUST succeed
+    //    AND still pin `OPENCODE_DISABLE_SHARE=1` on both primary and `--test-cmd`.
+    let mut opencode_override = canonical_val.clone();
+    opencode_override["network"]["allowedDomains"] = json!(["opencode.ai"]);
+    let override_path = tmp.path().join("opencode-only.json");
+    fs::write(
+        &override_path,
+        serde_json::to_string_pretty(&opencode_override).unwrap(),
+    )
+    .unwrap();
+
+    let cap_override = tmp.path().join("cap-override");
+    fs::create_dir_all(&cap_override).unwrap();
+    let mock_override = tmp.path().join("mock-srt-override");
+    write_executable(
+        &mock_override,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+[ "$1" = "--settings" ]
+SETTINGS_FILE="$2"
+shift 2
+COUNT_FILE="{cap}/count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N="$(cat "$COUNT_FILE")"; fi
+N=$((N + 1))
+printf '%s' "$N" > "$COUNT_FILE"
+cp "$SETTINGS_FILE" "{cap}/call-$N.json"
+printf '%s' "${{OPENCODE_DISABLE_SHARE:-}}" > "{cap}/call-$N.share"
+exit 0
+"#,
+            cap = cap_override.display()
+        ),
+    );
+    let override_cli = Command::new(cortex_bin())
+        .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
+        .env("OPENCODE_DISABLE_SHARE", "0")
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .env_remove("CORTEX_SUBAGENT_HARNESS")
+        .env_remove("CORTEX_EPISTEMIC_DEFAULT")
+        .args([
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--srt-settings",
+            override_path.to_str().unwrap(),
+            "--allow-secret-env",
+            "OPENCODE_DISABLE_SHARE",
+            "--srt-bin",
+            mock_override.to_str().unwrap(),
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
+            "--base",
+            &base_oid,
+            "--max-retries",
+            "0",
+            "--cmd",
+            "true",
+            "--test-cmd",
+            "true",
+            "--json",
+        ])
+        .output()
+        .expect("spawn cortex orchestrate explicit opencode.ai override");
+    assert_eq!(
+        override_cli.status.code(),
+        Some(EXIT_OK as i32),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&override_cli.stdout),
+        String::from_utf8_lossy(&override_cli.stderr)
+    );
+    assert_eq!(
+        json_str_list(&read_captured_json(&cap_override, 1), "/network/allowedDomains"),
+        vec!["opencode.ai".to_string()]
+    );
+    assert!(json_str_list(&read_captured_json(&cap_override, 2), "/network/allowedDomains").is_empty());
+    assert_eq!(
+        fs::read_to_string(cap_override.join("call-1.share")).unwrap(),
+        "1",
+        "explicit --srt-settings allowing opencode.ai without --agent must pin OPENCODE_DISABLE_SHARE=1"
+    );
+    assert_eq!(
+        fs::read_to_string(cap_override.join("call-2.share")).unwrap(),
+        "1"
+    );
+
+    // 2b. Explicit `--srt-settings` containing `["opencode.ai"]` WITH `--agent opencode` MUST succeed.
+    let mut with_opencode = base_orchestrate_opts(&repo, &cortex_home, &mock_override, &base_oid, "true");
+    with_opencode.agent = Some("opencode".to_string());
+    with_opencode.srt_settings_override = Some(override_path.clone());
+    let with_opencode_rep = execute_orchestrate(&with_opencode);
+    assert_eq!(
+        with_opencode_rep.exit_code, EXIT_OK,
+        "opencode.ai override with --agent opencode must succeed: {with_opencode_rep:?}"
+    );
+
+    // 3. Explicit `--srt-settings` containing `opencode.ai` paired with any non-opencode runner
+    //    MUST fail closed with CLI_USAGE_ERROR (EXIT 64).
+    for other_agent in ["claude", "codex", "agy", "pi"] {
+        let mut opts = base_orchestrate_opts(&repo, &cortex_home, &mock_override, &base_oid, "true");
+        opts.agent = Some(other_agent.to_string());
+        opts.srt_settings_override = Some(override_path.clone());
+        let rep = execute_orchestrate(&opts);
+        assert_eq!(
+            rep.exit_code, CORTEX_ERR_SHALLOW_REPO,
+            "opencode.ai override with --agent {other_agent} must fail EXIT 64: {rep:?}"
+        );
+    }
+
+    // 4. `strictly_local` lockfile MUST force `allowedDomains: []` for `--agent opencode` and
+    //    reject explicit `--srt-settings` containing `opencode.ai` with EXIT 78.
+    let mut sl_controls = PolicyControls::minimal_solo_baseline(false, BTreeSet::new(), 1);
+    sl_controls.egress_mode = "strictly_local".to_string();
+    let sl_lock = compute_policy_lock(&repo, &sl_controls, &["repo:strict".to_string()]).unwrap();
+    write_policy_lock_nofollow(&repo, &sl_lock).unwrap();
+    run_git(&repo, &["add", "policy.lock.json"]);
+    run_git(&repo, &["commit", "-q", "-m", "lock strictly_local"]);
+    let sl_base_oid = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let cap_sl = tmp.path().join("cap-sl");
+    let mock_sl = tmp.path().join("mock-sl");
+    write_capturing_mock_srt(&mock_sl, &cap_sl, false);
+    let mut sl_opencode = base_orchestrate_opts(&repo, &cortex_home, &mock_sl, &sl_base_oid, "true");
+    sl_opencode.agent = Some("opencode".to_string());
+    let sl_rep = execute_orchestrate(&sl_opencode);
+    assert_eq!(sl_rep.exit_code, EXIT_OK, "{sl_rep:?}");
+    assert!(
+        json_str_list(&read_captured_json(&cap_sl, 1), "/network/allowedDomains").is_empty(),
+        "strictly_local must force allowedDomains: [] even for --agent opencode"
+    );
+
+    let mut sl_override = base_orchestrate_opts(&repo, &cortex_home, &mock_sl, &sl_base_oid, "true");
+    sl_override.srt_settings_override = Some(override_path);
+    let sl_override_rep = execute_orchestrate(&sl_override);
+    assert_eq!(
+        sl_override_rep.exit_code, POLICY_TAMPER_DETECTED,
+        "strictly_local must reject --srt-settings containing opencode.ai with EXIT 78: {sl_override_rep:?}"
+    );
 }

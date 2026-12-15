@@ -295,6 +295,7 @@ fn runners_utf8_truncation_timeout_and_bounded_output_prevent_panics_and_hangs()
         None,
         None,
         false,
+        false,
         Duration::from_millis(200),
     )
     .err()
@@ -812,4 +813,796 @@ fn ug11_orchestrate_lang_flag_parses_optional_and_formats_deprecation_warning() 
     assert!(warn.contains("deprecated"), "{warn}");
     assert!(warn.contains("v3.9.0"), "{warn}");
     assert!(warn.contains("v4.0.0"), "{warn}");
+}
+
+#[test]
+fn srt_tmpdir_wrapper_recovers_missing_tmpdir_rejects_trailing_slash_symlink_and_cleans_up() {
+    use super::{OrchestrateOptions, execute_orchestrate};
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let tmp = non_tmp_scratch_dir("cx-srt-tmpdir");
+    let repo = tmp.join("repo");
+    let cortex_home = tmp.join("cortex-home");
+    let bin_dir = tmp.join("bin");
+    let ext_dir = tmp.join("external");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@cortex.local"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+    }
+    let head_oid = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. Mock srt that mimics real `@anthropic-ai/sandbox-runtime` Commander `-c` parsing
+    //    (consuming `-c <cmd>` and dropping any trailing positional args!) AND forces nonexistent
+    //    `TMPDIR=/nonexistent-srt-claude-dir-$$`. Proves our single-arg wrapper executes the real
+    //    command (never silent no-op) AND recovers via Tier 2 workspace fallback cleanly.
+    let mock_missing_tmp = bin_dir.join("mock-srt-missing-tmp");
+    fs::write(
+        &mock_missing_tmp,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "--settings" ]
+shift 2
+CMD=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-c" ]; then
+    CMD="$2"
+    break
+  fi
+  shift
+done
+[ -n "$CMD" ] || { echo "mock-srt: missing -c arg" >&2; exit 91; }
+export TMPDIR="/nonexistent-srt-claude-dir-$$"
+exec /bin/sh -c "$CMD"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_missing_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let marker_file = repo.join("src/ran.rs");
+    let report_missing = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "srt".to_string(),
+        agent: None,
+        cmd: "test -d \"$TMPDIR\" && test -d \"$XDG_DATA_HOME\" && test -d \"$XDG_CACHE_HOME\" && test -d \"$XDG_STATE_HOME\" && test -d \"$XDG_CONFIG_HOME\" && printf 'ok' > \"$TMPDIR/rustc-check.tmp\" && printf 'log' > \"$XDG_DATA_HOME/opencode.log\" && printf 'pub fn ran() -> u32 { 7 }\\n' > src/ran.rs".to_string(),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 0,
+        test_cmd: Some("test -f src/ran.rs && test -d \"$TMPDIR\" && printf 'test-ok' > \"$TMPDIR/cargo-check.tmp\"".to_string()),
+        srt_bin: Some(mock_missing_tmp.clone()),
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(
+        report_missing.exit_code,
+        crate::exit_codes::EXIT_OK,
+        "Tier 2 fallback must recover from nonexistent SRT TMPDIR under Commander -c parsing: {report_missing:?}"
+    );
+    assert!(
+        marker_file.is_file(),
+        "real -c command must actually execute (not silent no-op)"
+    );
+    let _ = fs::remove_file(&marker_file);
+    for entry in fs::read_dir(&repo).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".cortex-orch-tmp-"),
+            "leftover fallback temp dir found in workspace: {name}"
+        );
+    }
+
+    // 2. Trailing-slash symlink TMPDIR must NOT be trusted for Tier 1 (POSIX `[ -L "/sym/" ]` trap).
+    let real_target = ext_dir.join("real-target");
+    let sym_tmp = ext_dir.join("sym-tmp");
+    fs::create_dir_all(&real_target).unwrap();
+    symlink(&real_target, &sym_tmp).unwrap();
+    let mock_sym_tmp = bin_dir.join("mock-srt-sym-tmp");
+    fs::write(
+        &mock_sym_tmp,
+        format!(
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"--settings\" ]\nshift 2\nexport TMPDIR=\"{}/\"\nexec \"$@\"\n",
+            sym_tmp.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_sym_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let report_sym = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "srt".to_string(),
+        agent: None,
+        cmd: "test -d \"$TMPDIR\" && printf 'ok' > \"$TMPDIR/probe.tmp\"".to_string(),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 0,
+        test_cmd: None,
+        srt_bin: Some(mock_sym_tmp),
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(report_sym.exit_code, crate::exit_codes::EXIT_OK, "{report_sym:?}");
+    assert!(
+        fs::read_dir(&real_target).unwrap().next().is_none(),
+        "trailing-slash symlink TMPDIR target must remain completely untouched"
+    );
+
+    // 3. Subagent `chmod 000` + internal symlink to external canary inside fallback TMPDIR must be
+    //    cleaned up safely without touching external canary.
+    let canary_file = ext_dir.join("canary.txt");
+    fs::write(&canary_file, "keep-me\n").unwrap();
+    let report_chmod = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "srt".to_string(),
+        agent: None,
+        cmd: format!(
+            "mkdir -p \"$TMPDIR/locked\" && ln -s '{}' \"$TMPDIR/locked/ext-link\" && chmod 000 \"$TMPDIR/locked\"",
+            canary_file.display()
+        ),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 0,
+        test_cmd: None,
+        srt_bin: Some(mock_missing_tmp.clone()),
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(report_chmod.exit_code, crate::exit_codes::EXIT_OK, "{report_chmod:?}");
+    assert_eq!(fs::read_to_string(&canary_file).unwrap(), "keep-me\n");
+    for entry in fs::read_dir(&repo).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".cortex-orch-tmp-"), "locked dir leaked: {name}");
+    }
+
+    // 4. Subagent replacing `.cortex-orch-tmp-<nonce>` with a symlink to external canary dir
+    //    must fail closed with POLICY_TAMPER_DETECTED (EXIT 78) and never delete canary dir contents.
+    let canary_dir = ext_dir.join("canary-dir");
+    fs::create_dir_all(&canary_dir).unwrap();
+    fs::write(canary_dir.join("precious.txt"), "do-not-delete\n").unwrap();
+    let report_tamper = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "srt".to_string(),
+        agent: None,
+        cmd: format!("rm -rf \"$TMPDIR\" && ln -s '{}' \"$TMPDIR\"", canary_dir.display()),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 2,
+        test_cmd: None,
+        srt_bin: Some(mock_missing_tmp.clone()),
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(
+        report_tamper.exit_code,
+        crate::exit_codes::POLICY_TAMPER_DETECTED,
+        "symlink swap of fallback temp dir must halt with EXIT 78: {report_tamper:?}"
+    );
+    assert_eq!(report_tamper.state, "POLICY_TAMPER_DETECTED");
+    assert_eq!(report_tamper.attempts_used, 1, "tamper halt must consume 0 retries");
+    assert_eq!(
+        fs::read_to_string(canary_dir.join("precious.txt")).unwrap(),
+        "do-not-delete\n"
+    );
+
+    // 5. Subagent replacing `.cortex-orch-tmp-<nonce>` with a regular file must NOT be masked by
+    //    the shell wrapper's cleanup (`[ -d "$_cx_t" ]`) and must halt with EXIT 78 (`0` retries).
+    let report_nondir = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "srt".to_string(),
+        agent: None,
+        cmd: "rm -rf \"$TMPDIR\" && printf 'spoof' > \"$TMPDIR\"".to_string(),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 2,
+        test_cmd: None,
+        srt_bin: Some(mock_missing_tmp.clone()),
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(
+        report_nondir.exit_code,
+        crate::exit_codes::POLICY_TAMPER_DETECTED,
+        "regular-file replacement at fallback temp path must halt with EXIT 78: {report_nondir:?}"
+    );
+    assert_eq!(report_nondir.attempts_used, 1);
+
+    // 6. Tier-1 external writable TMPDIR (with macOS-style trailing slash): allocates `<TMPDIR>/cx-<nonce>`
+    //    without touching the workspace, cleans up cleanly, AND detects Tier-1 symlink swap with EXIT 78.
+    let ext_writable_tmp = ext_dir.join("tier1-writable");
+    fs::create_dir_all(&ext_writable_tmp).unwrap();
+    let mock_tier1_tmp = bin_dir.join("mock-srt-tier1-tmp");
+    fs::write(
+        &mock_tier1_tmp,
+        format!(
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"--settings\" ]\nshift 2\nexport TMPDIR=\"{}/\"\nexec \"$@\"\n",
+            ext_writable_tmp.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_tier1_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let report_t1_ok = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "srt".to_string(),
+        agent: None,
+        cmd: format!(
+            "case \"$TMPDIR\" in {}/cx-*) printf 'ok' > \"$TMPDIR/t1.tmp\" ;; *) exit 97 ;; esac",
+            ext_writable_tmp.display()
+        ),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 0,
+        test_cmd: None,
+        srt_bin: Some(mock_tier1_tmp),
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(report_t1_ok.exit_code, crate::exit_codes::EXIT_OK, "{report_t1_ok:?}");
+    assert!(
+        fs::read_dir(&ext_writable_tmp).unwrap().next().is_none(),
+        "Tier-1 temp subdir must be removed on exit"
+    );
+
+    // 7. Symlink tamper at fallback temp path MUST take precedence over command timeout (EXIT 78 > EXIT 77).
+    let dummy_srt = tmp.join("dummy-srt.json");
+    fs::write(&dummy_srt, "{}").unwrap();
+    let timeout_tamper = super::runners::invoke_isolated_shell_cmd_with_timeout(
+        super::runners::OrchestrateRunnerKind::Srt,
+        &repo,
+        &format!(
+            "rm -rf \"$TMPDIR\" && ln -s '{}' \"$TMPDIR\" && sleep 5",
+            canary_dir.display()
+        ),
+        Some(&mock_missing_tmp),
+        None,
+        &dummy_srt,
+        None,
+        "trace-timeout-tamper",
+        1,
+        "",
+        None,
+        None,
+        false,
+        false,
+        std::time::Duration::from_millis(350),
+    );
+    let (tt_code, tt_msg) = timeout_tamper.err().expect("timeout + symlink swap must fail closed");
+    assert_eq!(
+        tt_code,
+        crate::exit_codes::POLICY_TAMPER_DETECTED,
+        "symlink tamper (78) must take precedence over timeout (77): {tt_msg}"
+    );
+    assert_eq!(
+        fs::read_to_string(canary_dir.join("precious.txt")).unwrap(),
+        "do-not-delete\n"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn preset_feedback_injection_is_shell_inert_preserves_resume_and_bounds_sarif_secrets() {
+    use super::agent_presets::{MAX_ORCHESTRATE_FEEDBACK_BYTES, OrchestrateAgentHarness};
+    use super::{OrchestrateOptions, execute_orchestrate};
+    use std::process::Command;
+
+    let tmp = non_tmp_scratch_dir("cx-preset-fb");
+    let marker = tmp.join("injected-pwn");
+
+    // 1. Unit: single-quoted CSPRNG-delimited prompt neutralizes shell injection, strips Bidi/C0/C1,
+    //    and preserves `--resume <sid>` on Claude/Agy even with multiline feedback.
+    let hostile_fb = format!(
+        "err line 1\r\n$(touch '{}') `touch '{}'` $HOME 'single' \"double\" \\ \u{202E}bidi\u{200B}\u{0007}\u{0085}",
+        marker.display(),
+        marker.display()
+    );
+    let claude_cmd = OrchestrateAgentHarness::Claude
+        .build_command_with_feedback(
+            "Fix failing test",
+            &hostile_fb,
+            2,
+            "0123456789abcdef",
+            Some("  sess-warm-42 \n"),
+        )
+        .expect("build feedback command");
+    assert!(claude_cmd.contains("<cortex_orchestrate_feedback_0123456789abcdef>"));
+    assert!(claude_cmd.contains("for attempt 2"));
+    assert!(claude_cmd.ends_with(" --resume sess-warm-42"));
+    assert!(!claude_cmd.contains('\u{202E}') && !claude_cmd.contains('\u{200B}') && !claude_cmd.contains('\u{0007}'));
+
+    // Execute generated prompt argument via real `/bin/sh -c` with a stub `claude` binary to prove
+    // zero command substitution occurred.
+    let stub_bin = tmp.join("bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let captured_prompt = tmp.join("captured-prompt.txt");
+    fs::write(
+        stub_bin.join("claude"),
+        format!("#!/bin/sh\nprintf '%s' \"$2\" > '{}'\n", captured_prompt.display()),
+    )
+    .unwrap();
+    fs::set_permissions(stub_bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+    let sh_out = Command::new("/bin/sh")
+        .args(["-c", &claude_cmd])
+        .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
+        .output()
+        .expect("run stub claude");
+    assert!(sh_out.status.success(), "{sh_out:?}");
+    assert!(!marker.exists(), "shell injection executed inside single-quoted feedback!");
+    let got_prompt = fs::read_to_string(&captured_prompt).unwrap();
+    assert!(got_prompt.contains("$(touch "));
+    assert!(got_prompt.contains("Fix failing test"));
+
+    // Control-only feedback falls back cleanly to plain command (no empty tag block).
+    let plain_fallback = OrchestrateAgentHarness::OpenCode
+        .build_command_with_feedback("Run lint", "\u{202E}\u{200B}\x07  ", 2, "abcdef0123456789", None)
+        .unwrap();
+    assert_eq!(plain_fallback, "opencode run \"Run lint\" --format json");
+
+    // 2. E2E: `preset:opencode:` Attempt 1 violates RISK-RAW-SQL -> Attempt 2 receives feedback
+    //    inside the `opencode` argv prompt (NOT env) and self-heals; `--from-sarif` is redacted
+    //    and capped <= MAX_ORCHESTRATE_FEEDBACK_BYTES; `--test-cmd` receives empty LAST_FEEDBACK.
+    let repo = tmp.join("repo");
+    let cortex_home = tmp.join("cortex-home");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join(".cortex/rules")).unwrap();
+    fs::write(
+        repo.join(".cortex/rules/no-raw-sql.yml"),
+        "id: RISK-RAW-SQL\nlanguage: TypeScript\nseverity: error\nmessage: \"No raw SQL\"\nrule:\n  pattern: db.query($Q)\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/app.ts"), "export const ok = 1;\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@cortex.local"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+    }
+    let head_oid = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Oversized (> 20 KiB) SARIF containing an Anthropic secret literal.
+    let sarif_path = tmp.join("big.sarif.json");
+    let huge_msg = format!(
+        "leak sk-ant-api03-supersecretvalue1234567890 {}",
+        "x".repeat(20_000)
+    );
+    let sarif_doc = serde_json::json!({
+        "version": "2.1.0",
+        "runs": [{
+            "results": [{
+                "ruleId": "SARIF-BIG",
+                "level": "error",
+                "message": { "text": huge_msg },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": "src/app.ts" },
+                        "region": { "startLine": 1 }
+                    }
+                }]
+            }]
+        }]
+    });
+    fs::write(&sarif_path, serde_json::to_string(&sarif_doc).unwrap()).unwrap();
+
+    let sarif_len_file = tmp.join("sarif-env-len.txt");
+    let test_fb_file = tmp.join("test-fb.txt");
+    let fake_opencode = stub_bin.join("opencode");
+    fs::write(
+        &fake_opencode,
+        format!(
+            r#"#!/bin/sh
+set -eu
+PROMPT="$2"
+printf '%s' "${{CORTEX_REPAIR_SARIF_FEEDBACK:-}}" | wc -c > '{sarif_len}'
+if printf '%s' "${{CORTEX_REPAIR_SARIF_FEEDBACK:-}}" | grep -q "supersecretvalue1234567890"; then
+  echo "UNREDACTED SECRET IN SARIF ENV" >&2
+  exit 95
+fi
+if printf '%s' "$PROMPT" | grep -q "supersecretvalue1234567890"; then
+  echo "UNREDACTED SECRET IN PROMPT" >&2
+  exit 96
+fi
+if [ "$CORTEX_ORCHESTRATE_ATTEMPT" = "1" ]; then
+  printf '%s' "$PROMPT" | grep -q "SARIF-BIG"
+  printf 'export const bad = (db: any, q: string) => db.query(q);\n' > src/app.ts
+else
+  printf '%s' "$PROMPT" | grep -q "cortex_orchestrate_feedback_"
+  printf '%s' "$PROMPT" | grep -q "RISK-RAW-SQL"
+  printf 'export const fixed = (db: any, q: string) => db.executeParam(q, []);\n' > src/app.ts
+fi
+"#,
+            sarif_len = sarif_len_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_opencode, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_srt = stub_bin.join("mock-srt-path");
+    fs::write(
+        &mock_srt,
+        format!(
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"--settings\" ]\nshift 2\nexport PATH=\"{}:$PATH\"\nexec \"$@\"\n",
+            stub_bin.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_srt, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rep = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo,
+        cortex_home,
+        runner: "srt".to_string(),
+        agent: None,
+        cmd: "preset:opencode:Repair SQL call".to_string(),
+        base: Some(head_oid),
+        worktree: false,
+        from_sarif: Some(sarif_path),
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 2,
+        test_cmd: Some(format!(
+            "printf '%s' \"${{CORTEX_ORCHESTRATE_LAST_FEEDBACK:-}}\" > '{}'",
+            test_fb_file.display()
+        )),
+        srt_bin: Some(mock_srt),
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(rep.exit_code, crate::exit_codes::EXIT_OK, "{rep:?}");
+    assert_eq!(rep.attempts_used, 2);
+    let sarif_env_bytes: usize = fs::read_to_string(&sarif_len_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        sarif_env_bytes <= MAX_ORCHESTRATE_FEEDBACK_BYTES,
+        "SARIF feedback exceeded cap: {sarif_env_bytes}"
+    );
+    assert_eq!(
+        fs::read_to_string(&test_fb_file).unwrap(),
+        "",
+        "--test-cmd must not inherit prior attempt agent feedback"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ephemeral_ci_scratch_dir_baseline_allows_untouched_and_blocks_subagent_writes_exit_78() {
+    use super::{OrchestrateOptions, execute_orchestrate};
+    use std::process::Command;
+
+    let tmp = non_tmp_scratch_dir("cx-scratch-guard");
+    let repo = tmp.join("repo");
+    let cortex_home = tmp.join("cortex-home");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join(".cortex-ci-out")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(repo.join(".cortex-ci-out/existing.sarif"), "{}\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@cortex.local"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "src/lib.rs"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+    }
+    let head_oid = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. Pre-existing untouched `.cortex-ci-out/existing.sarif` causes 0 false positives.
+    let ok_rep = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "direct-test".to_string(),
+        agent: None,
+        cmd: "printf 'pub fn clean() {}\n' >> src/lib.rs".to_string(),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 0,
+        test_cmd: None,
+        srt_bin: None,
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(ok_rep.exit_code, crate::exit_codes::EXIT_OK, "{ok_rep:?}");
+
+    // 2. Subagent writing an untracked file inside `.cortex-ci-tmp/` (even without `.gitignore`)
+    //    must halt immediately with EXIT 78 (`POLICY_TAMPER_DETECTED`).
+    let file_rep = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "direct-test".to_string(),
+        agent: None,
+        cmd: "mkdir -p .cortex-ci-tmp && printf '// ast-grep-ignore\n' > .cortex-ci-tmp/hidden.ts".to_string(),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 2,
+        test_cmd: None,
+        srt_bin: None,
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(
+        file_rep.exit_code,
+        crate::exit_codes::POLICY_TAMPER_DETECTED,
+        "hidden write in .cortex-ci-tmp must fail closed EXIT 78: {file_rep:?}"
+    );
+    assert_eq!(file_rep.attempts_used, 1);
+    let _ = fs::remove_dir_all(repo.join(".cortex-ci-tmp"));
+
+    // 3. Even creating an empty `.cortex-tier2-out` directory triggers EXIT 78.
+    let dir_rep = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "direct-test".to_string(),
+        agent: None,
+        cmd: "mkdir -p .cortex-tier2-out".to_string(),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 1,
+        test_cmd: None,
+        srt_bin: None,
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(
+        dir_rep.exit_code,
+        crate::exit_codes::POLICY_TAMPER_DETECTED,
+        "empty scratch dir creation must fail closed EXIT 78: {dir_rep:?}"
+    );
+    let _ = fs::remove_dir_all(repo.join(".cortex-tier2-out"));
+
+    // 4. Case-variant `.CORTEX-CI-TMP` and scratch writes during `--test-cmd` trigger EXIT 78.
+    let test_scratch_rep = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "direct-test".to_string(),
+        agent: None,
+        cmd: "true".to_string(),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 1,
+        test_cmd: Some("mkdir -p .CORTEX-CI-TMP && printf 'x' > .CORTEX-CI-TMP/sneak.txt".to_string()),
+        srt_bin: None,
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(
+        test_scratch_rep.exit_code,
+        crate::exit_codes::POLICY_TAMPER_DETECTED,
+        "case-variant scratch write during --test-cmd must fail closed EXIT 78: {test_scratch_rep:?}"
+    );
+    let _ = fs::remove_dir_all(repo.join(".CORTEX-CI-TMP"));
+
+    // 5. Modifying pre-existing `.cortex-ci-out/existing.sarif` or planting a symlink triggers EXIT 78.
+    let mod_rep = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "direct-test".to_string(),
+        agent: None,
+        cmd: "printf '{\"tampered\":true}\n' > .cortex-ci-out/existing.sarif".to_string(),
+        base: Some(head_oid.clone()),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 1,
+        test_cmd: None,
+        srt_bin: None,
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(
+        mod_rep.exit_code,
+        crate::exit_codes::POLICY_TAMPER_DETECTED,
+        "modifying pre-existing scratch file must fail closed EXIT 78: {mod_rep:?}"
+    );
+    fs::write(repo.join(".cortex-ci-out/existing.sarif"), "{}\n").unwrap();
+
+    let sym_rep = execute_orchestrate(&OrchestrateOptions {
+        workspace: repo,
+        cortex_home,
+        runner: "direct-test".to_string(),
+        agent: None,
+        cmd: "ln -s /etc/hosts .cortex-ci-out/link".to_string(),
+        base: Some(head_oid),
+        worktree: false,
+        from_sarif: None,
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 1,
+        test_cmd: None,
+        srt_bin: None,
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: None,
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: true,
+    });
+    assert_eq!(
+        sym_rep.exit_code,
+        crate::exit_codes::POLICY_TAMPER_DETECTED,
+        "symlink inside scratch dir must fail closed EXIT 78: {sym_rep:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

@@ -32,7 +32,9 @@ pub(crate) struct PreparedSandboxSession {
     pub(crate) trace_id: String,
     pub(crate) runner_kind: OrchestrateRunnerKind,
     pub(crate) resolved_agent: Option<OrchestrateAgentHarness>,
+    pub(crate) preset_task: Option<(OrchestrateAgentHarness, String)>,
     pub(crate) strictly_local: bool,
+    pub(crate) disable_opencode_share: bool,
     pub(crate) effective_cmd: String,
     pub(crate) canon_workspace: PathBuf,
     pub(crate) task_base_oid: String,
@@ -406,6 +408,11 @@ impl PreparedSandboxSession {
                 "ADVISORY: `cortex orchestrate --runner srt` staged zero-egress `network.allowedDomains: []` because no `--agent`, `preset:<harness>:`, or `--srt-settings` was provided. Pass `--agent <agy|claude|codex|opencode|pi>` or `--cmd \"preset:<harness>:<task>\"` to allow curated LLM API egress."
             );
         }
+        let disable_opencode_share = resolved_agent == Some(OrchestrateAgentHarness::OpenCode)
+            || primary_srt
+                .staged_allowed_domains
+                .iter()
+                .any(|h| h == "opencode.ai");
         let staged_srt = StagedReadOnlyFile::stage_0400_in_run_dir(
             &canon_run_dir,
             "cortex-srt-settings",
@@ -468,7 +475,9 @@ impl PreparedSandboxSession {
             trace_id,
             runner_kind,
             resolved_agent,
+            preset_task: super::agent_presets::extract_preset_harness_and_task(&opts.cmd),
             strictly_local,
+            disable_opencode_share,
             effective_cmd,
             canon_workspace,
             task_base_oid,

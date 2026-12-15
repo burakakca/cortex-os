@@ -3,9 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::agent_presets::MAX_ORCHESTRATE_FEEDBACK_BYTES;
 use super::barrier::LoopAttemptCtx;
 use super::checkpoint::OrchestrateResumeCheckpoint;
-use super::runners::invoke_isolated_shell_cmd;
+use super::runners::{invoke_isolated_shell_cmd, truncate_utf8_bytes};
 use super::sarif_repair::{format_sarif_repair_feedback, parse_sarif_findings_for_repair};
 use super::secret_proxy::SecretEnvSanitizer;
 use super::session_prepare::PreparedSandboxSession;
@@ -14,9 +15,10 @@ use super::{
     quarantine_subagent_candidates,
 };
 use crate::exit_codes::{
-    CORTEX_ERR_SHALLOW_REPO, CanonicalExitCode, EXIT_OK, NEEDS_HUMAN_INTERVENTION,
-    POLICY_TAMPER_DETECTED,
+    CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, CanonicalExitCode, EXIT_OK,
+    NEEDS_HUMAN_INTERVENTION, POLICY_TAMPER_DETECTED,
 };
+use crate::xml_envelope::generate_csprng_nonce_128;
 
 pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> OrchestrateReport {
     // Fail-closed ON (`#17`, `L14`): explicitly reject `--redact-secrets=false` with `EXIT 64`
@@ -86,7 +88,9 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
                 );
             }
         };
-        format_sarif_repair_feedback(&findings)
+        let raw_sarif_feedback = format_sarif_repair_feedback(&findings);
+        let redacted = secret_sanitizer.redact_secrets_in_text(&raw_sarif_feedback);
+        truncate_utf8_bytes(&redacted, MAX_ORCHESTRATE_FEEDBACK_BYTES).to_string()
     } else {
         String::new()
     };
@@ -97,12 +101,14 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
         .as_ref()
         .map(|c| c.last_feedback.as_str())
         .filter(|s| !s.trim().is_empty());
-    let mut last_feedback = match (resume_prev_feedback, !initial_sarif_feedback.is_empty()) {
+    let merged_feedback = match (resume_prev_feedback, !initial_sarif_feedback.is_empty()) {
         (Some(prev), true) => format!("{prev}\n{initial_sarif_feedback}"),
         (Some(prev), false) => prev.to_string(),
         (None, _) => initial_sarif_feedback.clone(),
     };
-    last_feedback = secret_sanitizer.redact_secrets_in_text(&last_feedback);
+    let redacted_initial = secret_sanitizer.redact_secrets_in_text(&merged_feedback);
+    let mut last_feedback =
+        truncate_utf8_bytes(&redacted_initial, MAX_ORCHESTRATE_FEEDBACK_BYTES).to_string();
 
     let mut last_tree_oid: Option<String> = session
         .resume_checkpoint
@@ -120,10 +126,53 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             return rep;
         }
 
+        let attempt_cmd = if let Some((harness, ref base_task)) = session.preset_task
+            && !last_feedback.trim().is_empty()
+        {
+            let full_nonce = match generate_csprng_nonce_128() {
+                Ok(n) => n,
+                Err(e) => {
+                    return ctx.abort_simple(
+                        "SANDBOX_UNAVAILABLE",
+                        CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                        attempt,
+                        last_tree_oid,
+                        attempt_history,
+                        format!("failed generating CSPRNG nonce for repair feedback framing: {e}"),
+                    );
+                }
+            };
+            let resume_sid = session
+                .resume_checkpoint
+                .as_ref()
+                .and_then(|c| c.agent_session_id.as_deref());
+            match harness.build_command_with_feedback(
+                base_task,
+                &last_feedback,
+                attempt,
+                &full_nonce[..16],
+                resume_sid,
+            ) {
+                Ok(cmd) => cmd,
+                Err(msg) => {
+                    return ctx.abort_simple(
+                        "CLI_USAGE_ERROR",
+                        CORTEX_ERR_SHALLOW_REPO,
+                        attempt,
+                        last_tree_oid,
+                        attempt_history,
+                        msg,
+                    );
+                }
+            }
+        } else {
+            session.effective_cmd.clone()
+        };
+
         let sub_exec = match invoke_isolated_shell_cmd(
             session.runner_kind,
             &session.canon_workspace,
-            &session.effective_cmd,
+            &attempt_cmd,
             opts.srt_bin.as_deref(),
             opts.container_use_bin.as_deref(),
             &session.staged_srt.path,
@@ -134,9 +183,20 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             (!initial_sarif_feedback.is_empty()).then_some(initial_sarif_feedback.as_str()),
             Some(&secret_sanitizer),
             session.strictly_local,
+            session.disable_opencode_share,
         ) {
             Ok(res) => res,
             Err((code, msg)) => {
+                if code == POLICY_TAMPER_DETECTED {
+                    return ctx.abort_tamper(
+                        code,
+                        attempt,
+                        last_tree_oid,
+                        vec![msg.clone()],
+                        attempt_history,
+                        msg,
+                    );
+                }
                 let state_str = CanonicalExitCode::from_u8(code)
                     .map(|c| c.symbol().to_string())
                     .unwrap_or_else(|| "SANDBOX_UNAVAILABLE".to_string());
@@ -193,10 +253,11 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
                 session.staged_cu_env.as_ref().map(|s| s.path.as_path()),
                 &session.trace_id,
                 attempt,
-                &last_feedback,
+                "",
                 None,
                 Some(&secret_sanitizer),
                 session.strictly_local,
+                session.disable_opencode_share,
             ) {
                 Ok(tres) => {
                     test_exit_opt = Some(tres.exit_code);
@@ -208,8 +269,21 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
                     }
                 }
                 Err((code, msg)) => {
+                    if code == POLICY_TAMPER_DETECTED {
+                        return ctx.abort_tamper(
+                            code,
+                            attempt,
+                            Some(snap_tree_oid),
+                            vec![msg.clone()],
+                            attempt_history,
+                            msg,
+                        );
+                    }
+                    let state_str = CanonicalExitCode::from_u8(code)
+                        .map(|c| c.symbol().to_string())
+                        .unwrap_or_else(|| "SANDBOX_UNAVAILABLE".to_string());
                     return ctx.abort_simple(
-                        "SANDBOX_UNAVAILABLE",
+                        &state_str,
                         code,
                         attempt,
                         Some(snap_tree_oid),
@@ -291,7 +365,9 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             };
         }
 
-        last_feedback = secret_sanitizer.redact_secrets_in_text(&mechanical_reasons.join("\n"));
+        let redacted_next = secret_sanitizer.redact_secrets_in_text(&mechanical_reasons.join("\n"));
+        last_feedback =
+            truncate_utf8_bytes(&redacted_next, MAX_ORCHESTRATE_FEEDBACK_BYTES).to_string();
         let resume_ckpt = OrchestrateResumeCheckpoint {
             trace_id: session.trace_id.clone(),
             task_base_oid: session.task_base_oid.clone(),

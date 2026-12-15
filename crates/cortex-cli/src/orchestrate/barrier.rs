@@ -230,9 +230,9 @@ impl LoopAttemptCtx<'_> {
         let ignored_tampered = diff_ignored_baseline(self.ignored_baseline, &current_ignored);
         if !ignored_tampered.is_empty() {
             let phase_label = if is_post_test_phase {
-                "protected gitignored/git files touched during `--test-cmd`"
+                "protected gitignored/scratch/git files touched during `--test-cmd`"
             } else {
-                "protected gitignored files touched"
+                "protected gitignored/scratch files touched"
             };
             let msg = format!(
                 "POLICY_TAMPER_DETECTED (origin_trace_id={}): {phase_label}: {}",

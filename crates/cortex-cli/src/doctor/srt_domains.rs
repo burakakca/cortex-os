@@ -32,11 +32,12 @@ pub const AGY_CURATED_SRT_ALLOWED_DOMAINS: &[&str] = &[
 /// Curated minimal API hostnames for OpenAI Codex (`codex`).
 pub const CODEX_CURATED_SRT_ALLOWED_DOMAINS: &[&str] = &["api.openai.com"];
 
-/// Curated minimal API hostnames for OpenCode (`opencode`).
+/// Curated minimal API hostnames for OpenCode (`opencode`; `ADR-0026` §1, `ADR-0031` §1).
 pub const OPENCODE_CURATED_SRT_ALLOWED_DOMAINS: &[&str] = &[
     "api.anthropic.com",
     "api.openai.com",
     "generativelanguage.googleapis.com",
+    "opencode.ai",
     "openrouter.ai",
 ];
 
@@ -47,7 +48,7 @@ pub const PI_CURATED_SRT_ALLOWED_DOMAINS: &[&str] = &[
     "generativelanguage.googleapis.com",
 ];
 
-/// Closed 7-host union across all five supported harnesses (`<= MAX_CURATED_SRT_ALLOWED_DOMAINS`).
+/// Closed 8-host union across all five supported harnesses (`<= MAX_CURATED_SRT_ALLOWED_DOMAINS`).
 pub const CURATED_SRT_ALLOWED_DOMAINS: &[&str] = &[
     "api.anthropic.com",
     "api.openai.com",
@@ -55,6 +56,7 @@ pub const CURATED_SRT_ALLOWED_DOMAINS: &[&str] = &[
     "daily-cloudcode-pa.googleapis.com",
     "generativelanguage.googleapis.com",
     "oauth2.googleapis.com",
+    "opencode.ai",
     "openrouter.ai",
 ];
 
@@ -62,7 +64,7 @@ pub const CURATED_SRT_ALLOWED_DOMAINS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SrtAllowedDomainsMode {
     /// Static tracked `profiles/.srt-settings.json` (`DOC-07` & `task_base` Git blob):
-    /// permits strictly `[]` or N-1 `["api.anthropic.com"]` — never the 7-host union.
+    /// permits strictly `[]` or N-1 `["api.anthropic.com"]` — never the 8-host union.
     StaticTrackable,
     /// Ephemeral `0400` staged runtime settings for a single resolved runner (`Some(harness)`),
     /// or zero-egress `[]` (`None`, used for `strictly_local` and `--test-cmd`).
@@ -341,9 +343,10 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn curated_registry_invariants_match_adr0026_exact_seven_host_union() {
-        assert_eq!(CURATED_SRT_ALLOWED_DOMAINS.len(), 7);
+    fn curated_registry_invariants_match_adr0026_and_adr0031_exact_eight_host_union() {
+        assert_eq!(CURATED_SRT_ALLOWED_DOMAINS.len(), 8);
         assert!(CURATED_SRT_ALLOWED_DOMAINS.len() <= MAX_CURATED_SRT_ALLOWED_DOMAINS);
+        assert!(OPENCODE_CURATED_SRT_ALLOWED_DOMAINS.contains(&"opencode.ai"));
 
         let mut union = BTreeSet::new();
         for harness in [
@@ -402,6 +405,10 @@ mod tests {
             json!("api.openai.com\n"),
             json!("api.%6fpenai.com"),
             json!("evil.example.com"),
+            json!("opncd.ai"),
+            json!("api.opencode.ai"),
+            json!("models.dev"),
+            json!("*.opencode.ai"),
         ];
         for bad in bad_entries {
             let err = match validate_srt_allowed_domains(
@@ -424,7 +431,7 @@ mod tests {
 
     #[test]
     fn split_static_runtime_override_modes_and_denied_domains_enforce_exact_bounds() {
-        // StaticTrackable: strictly [] or ["api.anthropic.com"], never 7-host union or api.openai.com.
+        // StaticTrackable: strictly [] or ["api.anthropic.com"], never 8-host union or opencode.ai/api.openai.com.
         assert_eq!(
             validate_srt_allowed_domains(&[], SrtAllowedDomainsMode::StaticTrackable),
             Ok(Vec::new())
@@ -443,21 +450,28 @@ mod tests {
             )
             .is_err()
         );
-        let all_seven: Vec<Value> = CURATED_SRT_ALLOWED_DOMAINS
+        assert!(
+            validate_srt_allowed_domains(
+                &[json!("opencode.ai")],
+                SrtAllowedDomainsMode::StaticTrackable
+            )
+            .is_err()
+        );
+        let all_eight: Vec<Value> = CURATED_SRT_ALLOWED_DOMAINS
             .iter()
             .map(|host| json!(host))
             .collect();
         assert!(
-            validate_srt_allowed_domains(&all_seven, SrtAllowedDomainsMode::StaticTrackable)
+            validate_srt_allowed_domains(&all_eight, SrtAllowedDomainsMode::StaticTrackable)
                 .is_err()
         );
         assert_eq!(
             validate_srt_allowed_domains(
-                &all_seven,
+                &all_eight,
                 SrtAllowedDomainsMode::ExplicitOverrideCuratedSubset
             )
             .map(|hosts| hosts.len()),
-            Ok(7)
+            Ok(8)
         );
 
         // RuntimeForHarness(None): strictly [].

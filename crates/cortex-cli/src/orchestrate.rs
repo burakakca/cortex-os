@@ -39,6 +39,7 @@ pub mod sarif_repair;
 pub mod secret_proxy;
 pub mod session_prepare;
 pub mod srt_profile;
+pub mod srt_tmpdir;
 pub mod worktree;
 
 #[cfg(test)]
