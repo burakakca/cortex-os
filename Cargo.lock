@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-admin"
-version = "3.20.1"
+version = "3.21.0"
 dependencies = [
  "anyhow",
  "cortex-core",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-cli"
-version = "3.20.1"
+version = "3.21.0"
 dependencies = [
  "anyhow",
  "ast-grep-config",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-core"
-version = "3.20.1"
+version = "3.21.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-sys"
-version = "3.20.1"
+version = "3.21.0"
 dependencies = [
  "libc",
 ]
