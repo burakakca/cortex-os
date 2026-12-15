@@ -1,8 +1,8 @@
 # CORTEX-OS Team & Multi-Discipline Governance Guide
 
-- **Document Scope:** Layered Governance Model (Enforcement Plane L1–L3 vs. Cognitive Plane L4 + Orthogonal `ADR-0004` RBAC Axis), Orthogonal `--template` × `--preset` Reconciliation & Decoupled Personal ZPD (`ADR-0024`), Solo vs. Team Operational Matrix, All 6 Canonical Live-Verified Schemas (`org-policy.yaml`, `policy.lock.json` v1.3 with `15` `PolicyControls`, `parent_controls_floor`, Glob-Subsumption Ratchet & `"1.1"`/`"1.2"` Parity, `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, Hardened `.cortex-pack/**.pack` vs. `RulePackManifest` v1.1 [`ADR-0025`], `$CORTEX_HOME/profile.yaml` & Multi-Sig Git ADRs), Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Surfaces, Multi-Discipline Context-Driven Activation Playbook, and `cortex-os` Wave C Self-Dogfooding Reference
+- **Document Scope:** Layered Governance Model (Enforcement Plane L1–L3 vs. Cognitive Plane L4 + Orthogonal `ADR-0004` RBAC Axis), Orthogonal `--template` × `--preset` Reconciliation & Decoupled Personal ZPD (`ADR-0024`), Solo vs. Team Operational Matrix, All 6 Canonical Live-Verified Schemas (`org-policy.yaml`, `policy.lock.json` `v1.3` with `15` `PolicyControls`, `parent_controls_floor` & Glob-Subsumption Ratchet, `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, Hardened `.cortex-pack/**.pack` vs. `RulePackManifest` `v1.1` [`ADR-0025`], `$CORTEX_HOME/profile.yaml` & Multi-Sig Git ADRs), Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Surfaces, Multi-Discipline Context-Driven Activation Playbook, and `cortex-os` Self-Dogfooding Reference
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-0026`)](./README.md#sealed-architecture-decision-records).
+- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-0030`)](./README.md#sealed-architecture-decision-records).
 - **Navigation:** [Home (`README.md`)](../README.md) · [Product Overview](./product-overview-and-getting-started.md) · [Architecture](./architecture-and-internals.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
 
 ---
@@ -15,7 +15,7 @@ CORTEX-OS enforces a strict architectural separation between **normative governa
 flowchart TD
     subgraph EnforcementPlane["Enforcement Plane (Normative, Monotonic Ratchet, Git & BLAKE3 Sealed)"]
         L1["L1 Org Policy Floor: org-policy.yaml (--parent-policy, 15 PolicyControls, <= 64 KiB)"]
-        L2["L2 Project Governance Root: _genesis/constitution.yaml + _genesis/maintainers.toml + policy.lock.json v1.3 (v1.1/v1.2 compat)"]
+        L2["L2 Project Governance Root: _genesis/constitution.yaml + _genesis/maintainers.toml + policy.lock.json v1.3 (N-1 compat)"]
         L3["L3 Discipline & Boundary Context: .cortex/rules/** + .cortex-pack/*.pack + path_globs ADRs"]
         L1 -->|"merge_policy_ratchet + parent_controls_floor (tighten-only)"| L2
         L2 -->|"BLAKE3 lockfile digests (rules_blake3, packs_blake3)"| L3
@@ -82,14 +82,14 @@ flowchart TD
 
 ## 2. Solo Developer vs. Team / Multi-Discipline Mode Matrix
 
-CORTEX-OS scales seamlessly from zero-friction solo workstations to multi-discipline enterprise repositories on `CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"` (`Migration v5`, `user_version = 5`, building on Migration v4 `UNIQUE(namespace, uid)` isolation) without requiring external policy servers.
+CORTEX-OS scales seamlessly from zero-friction solo workstations to multi-discipline enterprise repositories on `CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"` (`Migration v5`, `user_version = 5`, enforcing composite `UNIQUE(namespace, uid)` isolation) without requiring external policy servers.
 
-| Capability / Behavior | Solo Developer Mode (`_genesis/maintainers.toml` absent, no quorum `>= 2` lock) | Locked Solo / Regulated Floor (`_genesis/maintainers.toml` absent, `policy.lock.json` quorum `>= 2`) | Team / Multi-Discipline Mode (`_genesis/maintainers.toml` present + `policy.lock.json` v1.3 / v1.2 / v1.1) | Lockout State (`maintainers.toml` present, `0` active keys at `now_iso`) |
+| Capability / Behavior | Solo Developer Mode (`_genesis/maintainers.toml` absent, no quorum `>= 2` lock) | Locked Solo / Regulated Floor (`_genesis/maintainers.toml` absent, `policy.lock.json` quorum `>= 2`) | Team / Multi-Discipline Mode (`_genesis/maintainers.toml` present + `policy.lock.json` v1.3) | Lockout State (`maintainers.toml` present, `0` active keys at `now_iso`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **`cortex calibrate` (no flags)** | Writes `_genesis/constitution.yaml` (`0644`, `<= 50 KiB`), preserving existing `project_id`, `scip_sensitivity`, `axioms`, and `guardian_watch` if present. | **Refused (`EXIT 78`)** because `policy.lock.json` exists. Prompts user to run `cortex calibrate --personal` or `--project --force`. | **Refused (`EXIT 78`)** because `_genesis/maintainers.toml` and/or `policy.lock.json` exist. | **Refused (`EXIT 78`)**. |
 | **`cortex calibrate --personal`** *(decoupled 5-question ZPD wizard / partial flags, `ADR-0024`)* | Writes `$CORTEX_HOME/profile.yaml` (`0700` dir / `0600` file, `<= 32 KiB`, zero `guardian_watch`/`axioms`/`preset`/`project_id`/`scip_sensitivity`, always `StatelessZeroDb`, works outside Git repos). | Succeeds; writes personal `$CORTEX_HOME/profile.yaml` without touching `_genesis/constitution.yaml`. | **Recommended per-developer onboarding command.** Writes workstation-local `$CORTEX_HOME/profile.yaml` without modifying Git-tracked files. | Succeeds (personal ZPD only; non-normative). |
 | **`cortex calibrate --project --force`** | Updates `_genesis/constitution.yaml` (preserving existing `project_id`, `scip_sensitivity`, `preset` [incl. `minimal`'s empty `axioms`/`guardian_watch`], `axioms`, and `guardian_watch` unless `--reset-axioms` is passed, which clears `preset = None`). | Updates `_genesis/constitution.yaml` (must re-seal `policy.lock.json` via `cortex policy reseal` or `cortex init --write-policy-lock` afterward). | Explicitly overrides team guard for maintainers updating shared `_genesis/constitution.yaml` (still preserves `project_id`, `scip_sensitivity`, `preset`, `axioms`, `guardian_watch` unless `--reset-axioms`; requires re-sealing `policy.lock.json`). | Updates file if human TTY present, but governance mutations remain locked until an active maintainer key is restored. |
-| **`cortex init --contributor`** (`--oss-contributor`) | Zero tracked-file modifications; syncs existing axioms & ADRs locally. | Zero tracked-file modifications; validates `policy.lock.json` v1.1..v1.3 + `required_axiom_ids` fail-closed. | Zero tracked-file modifications, zero maintainer keys required; validates `policy.lock.json` v1.1..v1.3 & loads read-only `$CORTEX_HOME/profile.yaml`. | Fails closed (`EXIT 78`) if `policy.lock.json` or `maintainers.toml` is invalid/drifted. |
+| **`cortex init --contributor`** (`--oss-contributor`) | Zero tracked-file modifications; syncs existing axioms & ADRs locally. | Zero tracked-file modifications; validates `policy.lock.json` v1.3 + `required_axiom_ids` fail-closed. | Zero tracked-file modifications, zero maintainer keys required; validates `policy.lock.json` v1.3 & loads read-only `$CORTEX_HOME/profile.yaml`. | Fails closed (`EXIT 78`) if `policy.lock.json` or `maintainers.toml` is invalid/drifted. |
 | **`cortex policy`** *(human-only `/dev/tty`, `ADR-0011`/`0020`/`0021`)* | Mints first `policy.lock.json` v1.3 from `PolicyControls::minimal_solo_baseline` (`quorum_one_way_door = 1`, `external_host_policy = "hands_off"`, `git_local_write_policy = "workspace_allowed"`); weakening ops (`protect remove`, `relax-default add`, `ci-block-tier2a off`, `external-host` / `git-local-write` relaxations) require 4-digit `/dev/tty` PIN; CI downgrades require `--policy-approved`. | Enforces `parent_controls_floor` + 4-digit `/dev/tty` PIN on weakening ops; `cortex policy reseal` / `init --write-policy-lock` preserve verified controls & floor unless `--force-reset-policy`. | Weakening ops enforce 4-digit `/dev/tty` PIN, `parent_controls_floor` monotonicity, and team Ed25519 SSHSIG quorum via `cortex policy sign` (`policy.lock.json.sigs`) in `ci-check`; blocked in all agent shells (`EXIT 78`). | `show`/`verify` read-only; ratchet downgrade ratification fails closed (`EXIT 78`, `UNSATISFIABLE_QUORUM`). |
 | **`cortex decide` (`/dev/tty`)** | Permitted with `/dev/tty` 4-digit CSPRNG PIN (`local_human_tty`); default `--sensitivity local_only`. | **Refused (`QUORUM_REQUIRED`, `EXIT 78`)** for decisions where `effective_quorum_floor >= 2`. | Unsigned `/dev/tty` **FORBIDDEN (`EXIT 78`)** even at quorum 1. Permitted for quorum-1 decisions ONLY with `--signer` + `--sign-key`/`--sig`/`--sig-file` (`cortex-hitl-decide-v1`). Quorum `>= 2` must use multi-sig Git ADRs. | **Refused (`EXIT 78`, `UNSATISFIABLE_QUORUM`)**. |
 | **`cortex approve` / `cortex reject`** | Permitted via `/dev/tty` 4-digit PIN (quorum 1; supports `--supersede <UID>` atomic replacement per `ADR-0009`). | **Refused (`EXIT 78`)** whenever `effective_quorum_floor > 1`. | Requires active, scope-eligible maintainer `SSHSIG` (`cortex-hitl-approve-v1` / `cortex-hitl-reject-v1`) or `WebAuthn`; `approve` stays `quorum_pending` until `effective_min_quorum` AND all `required_roles` are met; any `veto_roles` rejection blocks unconditionally. | **Refused (`EXIT 78`, `UNSATISFIABLE_QUORUM`)**. |
@@ -316,7 +316,7 @@ Generated by `compute_policy_lock` / `compute_policy_lock_with_parent_floor` and
 - **Preflight Verification (`DOC-13`):** `cortex doctor` validates `policy.lock.json` `"1.1"`/`"1.2"`/`"1.3"` integrity, active `external_host_policy` & `git_local_write_policy` posture, `required_axiom_ids`, `parent_controls_floor`, and custom path-tier counts fail-closed (`EXIT 78`; see [Integrations & Isolation](./integrations-and-isolation.md)).
 
 > [!IMPORTANT]
-> **Mandatory `CORTEX_CI_IMAGE` Rollout Order (`ADR-0011`, `ADR-0020`, `ADR-0021`):** Always upgrade your pinned `vars.CORTEX_CI_IMAGE` in GitHub Actions to **`v3.15.0+`** before committing a **`v1.3`** `policy.lock.json` (and **`v3.10.0+`** before committing **`v1.2`**). Earlier CI images reject newer lockfile schema versions fail-closed with `EXIT 78`.
+> **Mandatory `CORTEX_CI_IMAGE` Rollout Order (`ADR-0020`, `ADR-0021`):** Always upgrade your pinned `vars.CORTEX_CI_IMAGE` in GitHub Actions to a current release image before committing a **`v1.3`** `policy.lock.json`. Earlier CI images reject newer lockfile schema versions fail-closed with `EXIT 78`.
 
 #### Managing `policy.lock.json`, Legacy `1.0` Migration & Bounded `git switch -c`
 - **Human-Only `cortex policy` CLI (`ADR-0011`, `ADR-0020`, `ADR-0021`):** Every `cortex policy` subcommand (`show`, `verify`, `reseal`, `protect`, `relax-default`, `ci-block-tier2a`, `external-host`, `git-local-write`, `sign`) runs as `StatelessZeroDb`, blocks agent/subagent shells (`EXIT 78`), enforces a physical 4-digit `/dev/tty` CSPRNG PIN on weakening operations (`protect remove`, `relax-default add`, `ci-block-tier2a off`, `external-host` / `git-local-write` relaxations), and supports team Ed25519 SSHSIG ratchet co-signing into `policy.lock.json.sigs`. For complete flags and command examples, see [Features & CLI Reference](./features-and-cli-guide.md); for `GitLocalAction::Branch` flag-free `git switch -c <branch>` bounds, see [Security Hardening](./security-hardening-and-trust-boundaries.md).
@@ -560,14 +560,17 @@ critic_rules:
 blake3: "<64-hex-canonical-blake3-digest>"
 ```
 
-#### Format B — Annotated `ts-zero-trust-pack.yaml` (`RulePackManifest`)
+#### Format B — Annotated `ts-zero-trust-pack.yaml` (`RulePackManifest` `v1.1`)
 
 ```yaml
-# ts-zero-trust-pack.yaml (Signed Acceptance-Tested AST Rule + ADR Installer Manifest)
-schema_version: "1.0"
+# ts-zero-trust-pack.yaml (Signed Acceptance-Tested AST Rule, ADR & Optional Critic Installer Manifest)
+schema_version: "1.1"
 pack_id: "ts-zero-trust-pack"
 version: "1.2.0"
 description: "Signed TypeScript eval() guard and quarantined ADR cartridge."
+tags:
+  - "typescript"
+  - "security"
 signer_id: "alice-sec"
 signature: |-
   -----BEGIN SSH SIGNATURE-----
@@ -629,7 +632,7 @@ Verify, install, list, sign, or uninstall a `RulePackManifest` in `/dev/tty` (al
 # 1. Inspect curated offline built-in starter bundles and installed workspace packs
 cortex rules pack list --builtin --installed --json
 
-# 2. Verify a built-in starter bundle or external signed pack (v1.0 or v1.1)
+# 2. Verify a built-in starter bundle or external signed RulePackManifest v1.1 pack
 cortex rules pack verify --builtin sql-injection-guard --json
 cortex rules pack verify 'packs/ts-zero-trust-pack.yaml' --json
 
@@ -643,7 +646,7 @@ cortex rules pack install 'packs/ts-zero-trust-pack.yaml'
 #    (in-place `adr stamp --staged` on `_cortex/adr.lock`-tracked `_cortex/decisions/*` fails closed EXIT 78)
 cortex policy reseal
 
-# 5. Sign a verified v1.1/v1.0 pack or safely uninstall an installed pack (/dev/tty PIN)
+# 5. Sign a verified RulePackManifest v1.1 pack or safely uninstall an installed pack (/dev/tty PIN)
 cortex rules pack sign 'packs/ts-zero-trust-pack.yaml' --signer alice-sec --sign-key ~/.ssh/id_ed25519
 cortex rules pack uninstall sql-injection-guard
 ```
@@ -760,7 +763,7 @@ All auth verifiers must support multi-key lookup by `kid`; key rotation becomes 
 ```
 
 > [!NOTE]
-> **Bound Digest & Backward Compatibility:** `cortex_bound_blake3` (`adr_frontmatter_bound_digest` with domain tag `cortex-adr-frontmatter-v2`) binds `stamped_blake3`, `title`, `node_type`, `reversibility`, `sensitivity`, plus **conditionally** (only when non-empty) `path_globs`, `risk_tags`, and sorted/deduplicated `supersedes`. Legacy single-sig `cortex_sig` / `cortex_signer` fields remain fully supported, and already-sealed unscoped ADRs (`ADR-0001`..`ADR-0004`) stay 100% digest-stable. Editing body text or any bound frontmatter attribute automatically clears stale signatures on the next `cortex adr stamp` / `veto` / `supersede`.
+> **Bound Digest & Backward Compatibility:** `cortex_bound_blake3` (`adr_frontmatter_bound_digest` with domain tag `cortex-adr-frontmatter-v2`) binds `stamped_blake3`, `title`, `node_type`, `reversibility`, `sensitivity`, plus **conditionally** (only when non-empty) `path_globs`, `risk_tags`, and sorted/deduplicated `supersedes`. Legacy single-sig `cortex_sig` / `cortex_signer` fields remain fully supported, and already-sealed unscoped ADRs stay 100% digest-stable. Editing body text or any bound frontmatter attribute automatically clears stale signatures on the next `cortex adr stamp` / `veto` / `supersede`.
 >
 > **Veto Entry Shape in `cortex_sigs`:** Running `cortex adr veto` upserts an entry with `decision: veto`, a `cortex-adr-veto-v1` SSHSIG in `sig: |-`, `signed_at:`, and optional `reason:`. It does **not** upgrade a `PROVISIONAL` ADR to `HUMAN_VERIFIED`.
 
@@ -776,7 +779,7 @@ All auth verifiers must support multi-key lookup by `kid`; key rotation becomes 
 | `cortex-hitl-reject-v1` | `cortex-hitl-reject-v1\nmutation_id:<ID>\ntarget_uid:<UID>\ncontent_blake3:<BLAKE3>\nreviewer_id:<ID>\n` | SQLite HITL rejection/veto (`cortex reject --signer --sign-key\|--sig\|--sig-file`, `serve` `promote_reject`) — persisted in existing `hitl_approvals` (`channel = 'maintainer_veto_sshsig'` or `'webauthn_veto'`) with zero SQLite migrations |
 | `cortex-policy-ratchet-v1` | Canonical `(base_lock_blake3 -> candidate_lock_blake3)` payload (`ci_check/policy_lock.rs`) | Team `policy.lock.json` ratchet downgrade co-signatures stored in `policy.lock.json.sigs` (`cortex policy sign --base <REF> --sign-key <KEY>`, `ADR-0003` & `ADR-0011`) |
 
-#### Canonical `/dev/tty` Lifecycle Commands (`DF-05` / `DF-06` / `DF-07`)
+#### Canonical `/dev/tty` Lifecycle Commands
 
 Always single-quote (`'...'`) shell strings containing `$VAR` (such as `'$CORTEX_HOME'`) or `--title` / `--body` / `--reason` / `-m` arguments so `zsh` never expands variables or backticks accidentally, and always pass `--uid ADR-XXXX` on `cortex decide` so SQLite UIDs match Markdown frontmatter:
 
@@ -909,7 +912,7 @@ cortex calibrate --personal
 ```
 
 When Carol (Backend/Rust mastery, Frontend growth) and Dave (Frontend mastery, Rust/Security growth) query `cortex_socratic_explain` against the same running `cortex serve` daemon:
-- `cortex serve` loads `_genesis/constitution.yaml`, verifies `policy.lock.json` v1.1..v1.3 (`egress_mode` + `required_axiom_ids`), and overlays each developer's workstation-local `$CORTEX_HOME/profile.yaml` read-only onto a per-request clone.
+- `cortex serve` loads `_genesis/constitution.yaml`, verifies `policy.lock.json` v1.3 (`egress_mode` + `required_axiom_ids`), and overlays each developer's workstation-local `$CORTEX_HOME/profile.yaml` read-only onto a per-request clone.
 - Carol gets direct mastery bridges on Rust and Socratic analogies on UI state machines; Dave gets direct mastery bridges on TypeScript/UI and Socratic analogies on Rust/auth — while both remain bound by identical repository `axioms` and `guardian_watch` red lines.
 
 ### 4.4 Step 3 — Live Context-Driven Activation (`active_paths`, `changed_files`, SCIP 1-Hop & `MAX_ACTIVE_PACKS = 2`)
@@ -922,7 +925,7 @@ When Carol (Backend/Rust mastery, Frontend growth) and Dave (Frontend mastery, R
      - **Tier 2 — Explicit-UID Rescue, Unscoped & Pierced Rescue:** Explicitly UID-cited out-of-scope hits (`RescueExplicitUid`, bypassing exclusion on both active and revoked decisions) rank ahead of `Unscoped` repo-wide ADRs/axioms (`1.0x`) and at most `MAX_RESCUED_EXCLUDED_HITS = 2` strongly normatively pierced out-of-scope hits (`RescuePierced`, penalized `0.65x`, competing with `Unscoped` by `rrf_score DESC` with `Unscoped` winning ties).
      - **Excluded (`PathGlobMatch::Excluded`, `StrictFilter` only):** Under explicit `active_paths` (`StrictFilter`), all other non-matching discipline ADRs are filtered out across active and revoked decisions (e.g., unrelated `apps/mobile/**` ADRs never pollute a `migrations/**` backend edit).
 3. **Workspace-Scoped SCIP 1-Hop + Hardened `.cortex-pack` Routing (`cortex_steelman_challenge` / `cortex critic`):**
-   - When an agent calls MCP `cortex_steelman_challenge` with `changed_files` (up to `64` items) — or an operator runs `cortex critic --files ...` / `--diff origin/main...HEAD` — CORTEX-OS queries `cortex_code.sqlite` via `query_one_hop_neighbors_for_files_scoped(conn, authorized_namespace, effective_egress_mode, changed_files, 32)`. MCP `cortex_steelman_challenge` also forwards `changed_files` into `execute_steelman_challenge_for_paths` so directly touched ADRs receive the `1.25x` boost while strongly pierced cross-domain ADRs stay anchored alongside them.
+   - When an agent calls MCP `cortex_steelman_challenge` with `changed_files` (up to `64` items) — or an operator runs `cortex critic --files ...` / `--diff origin/main...HEAD` — CORTEX-OS queries `cortex_code.sqlite` via `query_one_hop_neighbors_for_files_scoped(conn, authorized_namespace, effective_egress_mode, changed_files, 32)`. MCP `cortex_steelman_challenge` also forwards `changed_files` into `execute_steelman_challenge_for_paths` so directly touched ADRs receive the `1.25x` boost while strongly pierced cross-domain ADRs stay anchored alongside them, and `critic/enrich.rs` surfaces up to `2` egress-safe **1-hop SCIP blast-radius blind spots** (`[SCIP 1-hop caller]` / `[SCIP 1-hop dependency]`) alongside `.cortex-pack` matches.
    - Workspace-scoped SCIP 1-hop neighbors (`limit = 32`) ensure a change in `crates/payments/src/checkout.rs` that calls `crates/auth/src/jwt.rs::verify_jwt` automatically activates `security-auth.pack` even when no file under `crates/auth/**` was directly edited — while respecting `(authorized_namespace, effective_egress_mode)` and the repository's `ADR-0013` `_genesis/constitution.yaml` `scip_sensitivity` ceiling (default `local_only`; overridden to `local_only` whenever `policy.lock.json` locks `egress_mode: "strictly_local"`) so `local_only` symbols never leak into `cloud_llm` sessions.
    - **Flood-Resistant, Non-Evictable `STRICT` Security Slot (`MAX_ACTIVE_PACKS = 2`):** Per-pack changed-file scores are capped at `MAX_FILE_GLOB_SCORE_PER_PACK = 80` (`2 x 40`) and `MAX_FILE_TAG_SCORE_PER_PACK = 36` (`2 x 18`). Even if a PR touches 25 frontend and backend files, a matched `STRICT` `guardian_watch` pack (`security-auth.pack`) is guaranteed **Slot 1** inside the frozen `MAX_ACTIVE_PACKS = 2` budget; any 3rd+ matched pack is explicitly surfaced in `dropped_pack_ids` (`cortex_steelman_challenge`) and `dropped_packs` (`cortex critic`).
 
@@ -955,7 +958,7 @@ Suppose a PR modifies an interface seam spanning `proto/auth/v1/session.proto` a
 
 When renewing the `cortex` binary or rolling out template updates, run `cortex doctor`, preview with `cortex upgrade --dry-run --restart-service`, apply with `cortex upgrade --restart-service` (preserves user data, ADRs, and `parent_controls_floor` under one `/dev/tty` PIN), commit updated templates, and verify locally via `cortex ci-check --tier 1 --base origin/main --json`. For full `cortex service` / `cortex upgrade` flags and `DOC-01..DOC-13` troubleshooting, see [Features & CLI Reference](./features-and-cli-guide.md) and [Integrations & Isolation](./integrations-and-isolation.md#61-troubleshooting--recovery).
 
-### 4.7 Reference Profile — `cortex-os` Wave C Self-Dogfooding Layout
+### 4.7 Reference Profile — `cortex-os` Self-Dogfooding Layout
 
 `cortex-os` itself dogfoods this exact layered solo-governance architecture (replacing generic SaaS starter examples with Rust governance-kernel invariants while keeping the generic SaaS cartridges isolated under `tests/fixtures/` for integration tests and demos):
 
@@ -964,7 +967,7 @@ When renewing the `cortex` binary or rolling out template updates, run `cortex d
   - `.cortex/rules/raw-sql-ban.yml`: `AX-001-RAW-SQL-TS` (TS/TSX), `AX-001-RAW-SQL-JS` (JS/JSX), `AX-001-RAW-SQL-RS` (`$SQL`-scoped `any: [pattern, has]` avoiding parameterized `rusqlite` FPs), `AX-001-RAW-SQL-PY`, and `AX-001-RAW-SQL-GO`.
   - `.cortex/rules/repo-dogfood-adrs.yml`: `ADR-0002-NO-TMP-CORTEX-FALLBACK`, `ADR-0003-NO-POLICY-LOCK-ERROR-SWALLOW`, `ADR-0005-NO-FORGED-HITL-OR-SWALLOWED-AUDIT`, `ADR-0006-NO-MMAP-OR-PROCESS-ENV-MUTATION`, `ADR-0007-NO-CWD-TOOLCHAINS-LOCKFILE`, `ADR-0010-NO-CORTEX-OS-REPO-BACKDOOR`, `ADR-0011-NO-REGEX-IN-PATH-POLICY-GLOB`, `ADR-0014-HARNESS-SCOPED-PRETOOLUSE`, `ADR-0014-NO-READ-DIR-IN-GUARD-CORE`, `ADR-0016-NO-LOCAL-ENGINE-IN-HOOKS-STOP`, and `ADR-0018-NO-LS-TREE-LONG-IN-UPGRADE`.
 - **L3 Runtime Critic Cartridge (`.cortex-pack/rust-governance-kernel.pack`):** Single deduplicated cartridge (`pack_id: "rust-governance-kernel"`, `RGK-001..RGK-005`) covering `crates/cortex-{core,cli,sys,admin}/**` and aligned with all 4 `guardian_watch` domains & `AX-001..AX-005`.
-- **Category C Root `AGENTS.md` & Solo `policy.lock.json` v1.3:** Reconciled via `/dev/tty` `cortex upgrade --resolve AGENTS.md --accept-local` (`< 24 KiB`, preserving all canonical governance directives plus crate-boundary/modularity/branching guidance) and sealed via `policy.lock.json` v1.3 (`external_host_policy: "hands_off"`, `git_local_write_policy: "workspace_allowed"`, `protected_paths_tier1: ["crates/cortex-sys/**"]`, `required_axiom_ids: ["AX-001".."AX-005"]`, explicit live `rule_severities` with zero dead IDs, `/policy.lock.json` in `.github/CODEOWNERS`, and `cortex ci-check --tier 1` in `.github/workflows/rust-ci.yml`).
+- **Category C Root `AGENTS.md` & Solo `policy.lock.json` v1.3:** Reconciled via `/dev/tty` `cortex upgrade --resolve AGENTS.md --accept-local` (`< 24 KiB`, preserving all canonical governance directives plus crate-boundary/modularity/branching guidance) and sealed via `policy.lock.json` v1.3 (`external_host_policy: "hands_off"`, `git_local_write_policy: "workspace_allowed"`, `protected_paths_tier1: ["crates/cortex-core/src/ugate/decision_head*.f16", "crates/cortex-sys/**"]`, `required_axiom_ids: ["AX-001".."AX-005"]`, explicit live `rule_severities` with zero dead IDs, `/policy.lock.json` in `.github/CODEOWNERS`, and `cortex ci-check --tier 1` in `.github/workflows/rust-ci.yml`).
 
 ---
 

@@ -7,7 +7,7 @@
 This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS** end-to-end.
 
 > [!IMPORTANT]
-> **Platform Alignment (`D12` — Google Antigravity & June 18, 2026 Consumer Gemini CLI Retirement):**
+> **Platform Alignment (Google Antigravity & June 18, 2026 Consumer Gemini CLI Retirement):**
 > - **Google Antigravity (`agy` CLI · Antigravity IDE · Antigravity 2.0 — powered by Gemini models)** is the unified first-class Google platform (`--target antigravity` or `--target all`). `agy` discovers native MCP tools (`/mcp`) and lifecycle hooks from **`.agents/plugins/cortex-os/{plugin.json, mcp_config.json, hooks.json, rules/AGENTS.md, skills/}`**—not `.gemini/settings.json`.
 > - **Consumer Gemini CLI retired on June 18, 2026.** Classic enterprise and Vertex AI setups remain supported via isolated **`--target gemini-legacy`** (excluded from `--target all`).
 > - This lab uses **`agy` CLI + native `/mcp` discovery** as its primary interactive path, with deterministic protocol verification commands alongside every experiment.
@@ -62,15 +62,15 @@ flowchart TD
 | Section / Experiment | CORTEX-OS Layer Tested | Verified Behavior / Exit Code |
 | :--- | :--- | :--- |
 | **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..13` pass (see [Integrations & Isolation](./integrations-and-isolation.md)), `/mcp` `cortex-os` (`5` tools) active |
-| **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` trust-zone `<cortex_context_<nonce>>` XML (query-guided `## Decision`-first distillation, uniform slots, `superseded_by`, `truncated="true"`, `omitted_clauses="N"`) within `1200`-token BPE budget |
-| **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Evidence-grounded counter-thesis + blind spots citing only matched axioms/ADRs/guardians (explicit `"Unanchored: ..."` when unmatched) |
+| **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` trust-zone `<cortex_context_<nonce>>` XML (query-guided `## Decision`-first distillation, water-filling slot budgeting, `superseded_by`, `truncated="true"`, `omitted_clauses="N"`) within `1200`-token BPE budget |
+| **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Evidence-grounded counter-thesis + blind spots (including egress-safe 1-hop SCIP blast-radius blind spots when code index is present) citing only matched axioms/ADRs/guardians (explicit `"Unanchored: ..."` when unmatched) |
 | **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | `SymbolKind`-aware Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
 | **Experiment 4** | `cortex_teach_rule` -> `/dev/tty` PIN `cortex approve [--supersede <UID>]` (`HITL`) | Primary 6-harness capture -> `PROVISIONAL` + `local_only` quarantine -> `HUMAN_VERIFIED` promotion (and optional atomic `SUPERSEDES`) with zero-restart `wal_seq` sync |
-| **Experiment 5** | `PreToolUse` (`< 15 ms` 4-Tier Deny-Overrides-Allow + `ADR-0010`/`0011`/`0014`/`0017` Path, Search-Sweep & Delegation Guards) | Strict precedence `Tier 1 > Tier 0 > Tier 2B > Tier 2A` across hooks, `managed.lock.json`, `.env.local`, `.github/workflows/release-smoke.yml`, flag-safe `find -not`/`!`, `guard.search.secret-sweep`, `ADR-0017` Antigravity `research` vs. `define_subagent` anti-shadowing, `GAP-02` CLI blocks, and `TM-15` git guards |
-| **Experiment 6** | `ADR-0002` Scoped Access Grants (`cortex_request_access` -> `cortex grant` -> `DOC-12`) | Tier-1 `JSONRPC_PERMISSION_DENIED`, `PROVISIONAL` staging, `/dev/tty` `--once` approval, `<active_grants>` XML, atomic single-use allow + second-call deny, `Stop` receipt parity vs. grant-blind `ci-check`, `--all` kill-switch & `DOC-12` |
-| **Experiment 7** | `Stop` (`hook-agy`) self-repair + `ADR-0016` `.jsonl` watermark | `continue` on `GIT_INDEX_FILE` `Tier 1` violation, `stop` on `continuationActive: true`, `~/.gemini/antigravity-cli/brain/<convId>/.system_generated/logs/transcript.jsonl` `64 KiB` watermark |
+| **Experiment 5** | `PreToolUse` (`< 15 ms` 4-Tier Deny-Overrides-Allow + `ADR-0010`/`0011`/`0014`/`0017`/`0019`–`0022` Path, Search-Sweep, CLI & Delegation Guards) | Strict precedence `Tier 1 > Tier 0 > Tier 2B > Tier 2A` across hooks, `managed.lock.json`, `.env.local`, `.github/workflows/release-smoke.yml`, flag-safe `find -not`/`!`, `guard.search.secret-sweep`, `ADR-0017`/`0019` Antigravity delegation anti-shadowing, Clap-derived mutating-CLI blocks (`ADR-0022`), and `TM-15` git guards |
+| **Experiment 6** | `ADR-0002` / `ADR-0027` Scoped Access Grants (`cortex_request_access` -> `cortex grant` -> `DOC-12`) | Tier-1 `JSONRPC_PERMISSION_DENIED`, `PROVISIONAL` staging, `/dev/tty` `--once` approval, `<active_grants>` XML, atomic single-use allow + second-call deny, `Stop` receipt parity vs. grant-blind `ci-check`, `--all` kill-switch & `DOC-12` |
+| **Experiment 7** | `Stop` (`hook-agy`) self-repair + `ADR-0016` streaming `.jsonl` watermark | `continue` on `GIT_INDEX_FILE` (`DIRC` v2/v3/v4 `UNTR`/`FSMN`-stripped) `Tier 1` violation, `stop` on `continuationActive: true`, `~/.gemini/antigravity-cli/brain/<convId>/.system_generated/logs/transcript.jsonl` `O(1)`-RAM streaming line-exact watermark (`<= 8 MiB`/call) + async daemon ingest queue |
 | **Experiment 8** | `ci-check`, `critic`, `orchestrate` (`--runner srt`) | Legitimate rename (`EXIT 0`), short wrapper (`EXIT 1`), suppression (`EXIT 79`), tamper (`EXIT 78`), `STRIDE-001`, sandboxed subagent loop (`EXIT 0 / 80 / 81`) |
-| **Experiment 9 (Optional)** | `cortex upgrade --dry-run` / `--restart-service`, MCP prompts, quality & FinOps stats, audit ledger, static portal & key redaction | `DOC-10` / out-of-tree `$CORTEX_HOME/upgrades/<ws>/` check, `prompts/list`, TUI snapshot, `stats tokens` + `stats quality`, BLAKE3 audit chain, static ADR portal, `F9` key redaction |
+| **Experiment 9 (Optional)** | `cortex upgrade --dry-run` / `--restart-service`, MCP prompts, quality & FinOps stats, audit ledger, static portal & key redaction | `DOC-10` / out-of-tree `$CORTEX_HOME/upgrades/<ws>/` check, `prompts/list`, TUI snapshot, `stats tokens` + `stats quality [--since-current-build]`, BLAKE3 audit chain, static ADR portal, API-key redaction |
 
 ---
 
@@ -390,7 +390,7 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exoc
     "lastUserInput": "How should I write the order lookup endpoint and SQL query?"
   }' | cortex hook-agy pre-invocation --socket "$CORTEX_HOME/run/daemon.sock"
   ```
-- **Observed Result:** Returns `injectSteps[0].systemMessage.systemMessage` wrapped in `<cortex_context_<32hex>>...</cortex_context_<32hex>>` with line-2 trust-zone framing, query-guided `## Decision`-first `<active_decisions>` (`<node ... [truncated="true"] [omitted_clauses="N"]>`), `<revoked_decisions>` (`<decision ... [superseded_by="..."]>`), uniform slot budgeting within `1200` TR/EN BPE tokens, and `(session_id, uid, wal_seq)` delta deduplication.
+- **Observed Result:** Returns `injectSteps[0].systemMessage.systemMessage` wrapped in `<cortex_context_<32hex>>...</cortex_context_<32hex>>` with line-2 trust-zone framing, query-guided `## Decision`-first `<active_decisions>` (`<node ... [truncated="true"] [omitted_clauses="N"]>`), `<revoked_decisions>` (`<decision ... [superseded_by="..."]>`), water-filling slot budgeting within `1200` TR/EN BPE tokens, and `(session_id, uid, wal_seq)` delta deduplication.
 
 ---
 
@@ -473,7 +473,7 @@ printf '%s\n' '{
   "toolInput": {"Path": ".agents/plugins/cortex-os/hooks.json", "Content": "{}"}
 }' | cortex hook-agy pre-tool-use
 
-# 1b. Agent attempting governance/grant CLI commands in shell (GAP-02) -> deny
+# 1b. Agent attempting governance/grant CLI commands in shell (ADR-0022) -> deny
 printf '%s\n' '{
   "cwd": "'"$PWD"'",
   "toolName": "run_command",
@@ -539,9 +539,11 @@ printf '%s\n' '{
 # --- TIER 2A (TIER2_GRANTABLE / ACCESS_GRANT_REQUIRED) ---
 # 4. Writing a repo-specific GitHub workflow (.github/workflows/release-smoke.yml, excl. Tier-1 cortex-ci.yml)
 #    -> deny with ACCESS_GRANT_REQUIRED pointing to cortex_request_access
-#    (Note: per ADR-0010, generic scripts/deploy.sh & profiles/ app files are NormalWorkspace;
-#     use human-only `cortex policy protect add <glob> --tier 1|2a` per ADR-0011 to lock repo-custom paths,
-#     and note flag-free `git switch -c <branch>` is grantable under GitLocalWrite `branch`.)
+#    (Note: per ADR-0010/ADR-0020, generic scripts/deploy.sh & profiles/ app files are NormalWorkspace;
+#     use human-only `cortex policy protect add <glob> --tier 1|2a` per ADR-0011 to lock repo-custom paths.
+#     Per ADR-0021, local Git writes including `git switch -c <branch>` are allowed by default unless
+#     policy.lock.json explicitly sets `git_local_write_policy = "grant_required"`, in which case
+#     flag-free `git switch -c <branch>` is grantable under GitLocalWrite `branch`.)
 printf '%s\n' '{
   "cwd": "'"$PWD"'",
   "toolName": "write_file",
@@ -780,14 +782,14 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 # 3. Render an ANSI-free governance dashboard snapshot, FinOps & Layer 5 quality reports & read-only consolidation check
 cortex tui --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --events-db "$CORTEX_HOME/events.sqlite" --snapshot
 cortex stats tokens --workspace "$PWD" --events-db "$CORTEX_HOME/events.sqlite" --json
-cortex stats quality --metrics-file "$CORTEX_HOME/metrics.jsonl" --json
+cortex stats quality --metrics-file "$CORTEX_HOME/metrics.jsonl" --since-current-build --json
 cortex consolidate --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 
 # 4. Verify the tamper-evident BLAKE3 audit chain & build the zero-CDN static ADR portal (`local_only` excluded)
 cortex audit verify --events-db "$CORTEX_HOME/events.sqlite" --json
 cortex adr site --out "$HOME/.cortex-demo-portal" --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 
-# 5. Run a subagent command with sensitive API keys stripped & redacted from output (`F9`; enabled by default)
+# 5. Run a subagent command with sensitive API keys stripped & redacted from output (enabled by default)
 #    (Requires `srt` installed; see Experiment 8 Note for `--features unsafe-direct-test` local lab builds.)
 OPENAI_API_KEY=sk-demo-1234567890 cortex orchestrate \
   --runner srt \
