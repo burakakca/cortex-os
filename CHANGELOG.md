@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.21.0`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.22.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces. Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.x.y`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, Migration v5 / `user_version = 5`):**
@@ -12,6 +12,14 @@ All notable changes in this project are documented in accordance with [Keep a Ch
    - Upgrading older (`user_version < 5`) databases to `3.5.0-FINAL` (`ADR-0009` §1) runs automatically with a verified `0600` `O_NOFOLLOW` SQLite Online Backup (`$CORTEX_HOME/backups/cortex-pre-v5-<utc-ts>.sqlite`), `PRAGMA integrity_check`, atomic rollback on failure, and `restore_pre_v5_backup` recovery.
 
 ---
+
+## [3.22.0] - 2026-12-16
+
+### Added
+- feat(harnesses): interactive hooks, MCP parity, and sessionStart bootstrap recall (ADR-20261215-927F01) (`4037d59`)
+
+### Documentation
+- docs(adr): seal ADR-20261215-927F01 and ADR-20261215-0EC2C9 (`f13e7cc`)
 
 ## [3.21.0] - 2026-12-15
 
