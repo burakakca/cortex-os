@@ -130,6 +130,60 @@ pub fn collect_standing_workflow_rules(
     out
 }
 
+/// Collect up to `max_axioms` verified constitutional axioms (`EpistemicStatus::Constitutional` or
+/// verified `NodeType::Axiom`) for `namespace` and `egress_mode` from `ActiveSnapshot` in
+/// deterministic `uid` order, without requiring query keywords.
+pub fn collect_bootstrap_constitutional_axioms(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    egress_mode: &str,
+    now_iso_opt: Option<&str>,
+    max_axioms: usize,
+) -> Vec<StandingWorkflowRule> {
+    if max_axioms == 0 {
+        return Vec::new();
+    }
+    let effective_egress = normalize_retrieval_egress(egress_mode);
+    let mut eligible: Vec<(&IndexedNode, String, usize)> = Vec::new();
+    for n in collect_live_namespace_nodes(snap, namespace, effective_egress) {
+        let is_verified_axiom = n.epistemic_status == EpistemicStatus::Constitutional
+            || (n.node_type == NodeType::Axiom
+                && n.epistemic_status == EpistemicStatus::HumanVerified);
+        if !is_verified_axiom {
+            continue;
+        }
+        let cleaned_body = crate::bpe_budget::strip_node_metadata_headers(&n.body);
+        if cleaned_body.trim().is_empty() {
+            continue;
+        }
+        let est_tokens = estimate_standing_rule_tokens(&n.uid, &n.title, &cleaned_body);
+        eligible.push((n, cleaned_body, est_tokens));
+    }
+    eligible.sort_by(|(a, _, _), (b, _, _)| a.uid.as_str().cmp(b.uid.as_str()));
+    eligible
+        .into_iter()
+        .take(max_axioms)
+        .map(|(n, cleaned_body, est_tokens)| {
+            let review_due =
+                is_review_horizon_due(&n.valid_from, n.review_horizon_days, now_iso_opt);
+            StandingWorkflowRule {
+                uid: n.uid.clone(),
+                namespace: n.namespace.clone(),
+                node_type: n.node_type,
+                title: n.title.clone(),
+                body: cleaned_body,
+                reversibility: n.reversibility,
+                epistemic_status: n.epistemic_status,
+                sensitivity: n.sensitivity,
+                wal_seq: n.wal_seq.max(1),
+                review_horizon_days: n.review_horizon_days,
+                review_due,
+                estimated_tokens: est_tokens,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

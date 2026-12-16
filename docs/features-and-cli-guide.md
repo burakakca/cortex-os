@@ -231,7 +231,7 @@ All hook bridges read JSON from `stdin` and return pure single-line JSON on `std
 | :--- | :--- | :--- |
 | `cortex hook-agy` | `pre-invocation` \| `pre-tool-use` \| `stop` | Google Antigravity (`agy` CLI / IDE / 2.0) |
 | `cortex hook-claude` | `user-prompt-submit` \| `pre-tool-use` \| `stop` | Claude Code (`claude`) |
-| `cortex hook-cursor` | `before-prompt` \| `before-shell` \| `pre-tool-use` \| `stop` | Cursor (`cursor`) |
+| `cortex hook-cursor` | `session-start` \| `before-prompt` \| `before-read-file` \| `before-shell` \| `pre-tool-use` \| `stop` | Cursor (`cursor`) |
 | `cortex hook-opencode` | `pre-invocation` \| `pre-tool-use` \| `stop` | OpenCode (`opencode`) |
 | `cortex hook-pi` | `before-agent` \| `pre-tool-use` \| `stop` | Pi Coding Agent (`pi`) |
 | `cortex hook-gemini` | `before-agent` \| `before-tool` \| `after-agent` | Enterprise Gemini Legacy (`--target gemini-legacy`) |

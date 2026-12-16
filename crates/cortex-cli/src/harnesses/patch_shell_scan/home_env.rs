@@ -96,7 +96,17 @@ pub(super) fn is_safe_dev_env_assign(tok: &str, ctx: &PathContext<'_>) -> bool {
 }
 
 pub(super) fn normalize_home_env_token(tok: &str) -> String {
-    let low = tok.to_ascii_lowercase().replace('\\', "/");
+    let low = tok
+        .to_ascii_lowercase()
+        .replace('\\', "/")
+        .replace("${env:userprofile}", "${home}")
+        .replace("$env:userprofile", "$home")
+        .replace("${env:home}", "${home}")
+        .replace("$env:home", "$home")
+        .replace("${env:cortex_home}", "${cortex_home}")
+        .replace("$env:cortex_home", "$cortex_home")
+        .replace("${env:xdg_config_home}", "${xdg_config_home}")
+        .replace("$env:xdg_config_home", "$xdg_config_home");
     let (bytes, mut out, mut i) = (low.as_bytes(), String::with_capacity(low.len()), 0usize);
     while i < bytes.len() {
         if bytes[i..].starts_with(b"${")
@@ -142,32 +152,29 @@ pub(super) enum HomeEnvMatch {
     },
 }
 
-/// Strip a clean, un-obfuscated `$HOME/` or `${HOME}/` prefix (case-insensitive) while preserving
-/// original path case on the suffix and rejecting `..`, wildcards, or parameter expansions.
+/// Strip a clean, un-obfuscated `$HOME/`, `${HOME}/`, `$env:HOME/`, or `$env:USERPROFILE/` prefix
+/// (case-insensitive) while preserving original path case on the suffix and rejecting `..`,
+/// wildcards, or parameter expansions.
 pub(super) fn try_expand_clean_home_env_to_tilde(tok: &str) -> Option<(String, bool)> {
     let trimmed = tok.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['\0', '*', '?', '[', '{', '}'])
-            && !(trimmed.starts_with("${")
-                && trimmed.find('}') == Some(6)
-                && trimmed
-                    .get(7..)
-                    .is_some_and(|rest| !rest.contains(['*', '?', '[', '{', '}'])))
-    {
+    if trimmed.is_empty() {
         return None;
     }
     let slash_norm = trimmed.replace('\\', "/");
-    let rest_opt = if slash_norm.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("$home/")) {
-        slash_norm.get(6..)
-    } else if slash_norm.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("${home}/")) {
-        slash_norm.get(8..)
-    } else {
-        None
-    };
+    let low = slash_norm.to_ascii_lowercase();
+    let rest_opt = [
+        "$home/",
+        "${home}/",
+        "$env:home/",
+        "${env:home}/",
+        "$env:userprofile/",
+        "${env:userprofile}/",
+    ]
+    .iter()
+    .find_map(|pfx| low.starts_with(pfx).then(|| &slash_norm[pfx.len()..]));
     let rest = rest_opt?.trim_start_matches('/');
     if rest.is_empty()
-        || rest.contains('$')
-        || rest.contains('`')
+        || rest.contains(['\0', '*', '?', '[', '{', '}', '$', '`'])
         || rest.split('/').any(|seg| seg == "..")
     {
         return None;
@@ -355,6 +362,13 @@ pub(super) fn check_home_env_path(
         if let Some(rest) = norm.strip_prefix(pfx) && is_denied(&format!("~/.config/{rest}")) {
             return Some(cand.to_string());
         }
+    }
+    if norm == "$cortex_home"
+        || norm == "${cortex_home}"
+        || norm.starts_with("$cortex_home/")
+        || norm.starts_with("${cortex_home}/")
+    {
+        return Some(cand.to_string());
     }
     None
 }

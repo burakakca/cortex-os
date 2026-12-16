@@ -8,7 +8,7 @@
 use crate::harnesses::HarnessId;
 use crate::harnesses::guard_core::{
     PreToolUseDecision, classify_protected_candidate_pub, collect_file_and_dir_phase1_pub,
-    collect_shell_command_phase1_pub,
+    collect_shell_command_phase1_pub, collect_workflow_script_shell_phase1_pub,
 };
 use crate::harnesses::guard_core_denials::{
     Tier2Candidate, deny_tier1_invariant, truncate_token, with_rule_prefix,
@@ -16,8 +16,13 @@ use crate::harnesses::guard_core_denials::{
 use crate::harnesses::harness_runtime_paths::is_verified_antigravity_scratch_script_path;
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::harnesses::patch_shell_scan::{
-    ScanIntent, collect_file_targets_and_contents_with_cmds, contains_inline_suppression_comment,
-    scan_host_inline_script_governance, scan_workflow_script_git, scan_workflow_script_paths,
+    ScanIntent, WorkflowScopedItems, WorkflowStepCwd, WorkflowStepTargetKind,
+    canonicalize_ws_cwd_segments, collect_file_targets_and_contents_with_cmds,
+    collect_workflow_scoped_items, contains_inline_suppression_comment,
+    extract_unified_patch_target_paths_for_ws, get_unique_str_norm, is_cwd_rel_tainted,
+    norm_key_alnum, rebase_relative_targets_with_cwd, resolve_workflow_step_cwd_rel,
+    scan_host_inline_script_governance, scan_workflow_script_git,
+    scan_workflow_script_paths_with_cwd,
 };
 use crate::harnesses::path_namei::{
     normalize_lexical_abs, resolve_kernel_abs_preserving_tail,
@@ -42,15 +47,6 @@ const MAX_WORKFLOW_SCRIPT_BYTES: u64 = 256 * 1024;
 
 pub(crate) use crate::harnesses::guard_delegation::evaluate_delegation_or_schedule_tool;
 pub(crate) use crate::harnesses::guard_search_sweep::evaluate_read_only_search_sweep;
-
-fn get_str_ci<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    for &k in keys {
-        if let Some(s) = map.get(k).and_then(Value::as_str) {
-            return Some(s);
-        }
-    }
-    None
-}
 
 fn deny_suppression() -> PreToolUseDecision {
     PreToolUseDecision::deny_with_diag(
@@ -86,14 +82,21 @@ pub(crate) fn evaluate_manage_task_tool(
             "requires structured object arguments",
         ));
     };
-    let action = get_str_ci(map, &["Action", "action"])
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let action = match get_unique_str_norm(map, &["action"]) {
+        Ok(Some(a)) => a.trim().to_ascii_lowercase(),
+        Ok(None) => String::new(),
+        Err(msg) => return Some(deny_tier1_invariant("guard.task.invalid-args", tool_name, msg)),
+    };
     match action.as_str() {
         "list" | "status" | "kill" => Some(PreToolUseDecision::allow()),
         "send_input" => {
-            if let Some(input) = get_str_ci(map, &["Input", "input"]) {
+            let input_opt = match get_unique_str_norm(map, &["input"]) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return Some(deny_tier1_invariant("guard.task.invalid-args", tool_name, msg));
+                }
+            };
+            if let Some(input) = input_opt {
                 if contains_inline_suppression_comment(input) {
                     return Some(deny_suppression());
                 }
@@ -148,12 +151,18 @@ pub(crate) fn evaluate_read_resource_tool(
             "requires structured object arguments",
         ));
     };
-    let Some(raw_uri) = get_str_ci(map, &["Uri", "uri"]).map(str::trim) else {
-        return Some(deny_tier1_invariant(
-            "guard.resource.protected-uri",
-            tool_name,
-            "missing required `Uri` parameter",
-        ));
+    let raw_uri = match get_unique_str_norm(map, &["uri"]) {
+        Ok(Some(u)) => u.trim(),
+        Ok(None) => {
+            return Some(deny_tier1_invariant(
+                "guard.resource.protected-uri",
+                tool_name,
+                "missing required `Uri` parameter",
+            ));
+        }
+        Err(msg) => {
+            return Some(deny_tier1_invariant("guard.resource.protected-uri", tool_name, msg));
+        }
     };
     if raw_uri.is_empty() {
         return Some(deny_tier1_invariant(
@@ -194,6 +203,16 @@ pub(crate) fn evaluate_read_resource_tool(
             ));
         }
         path_candidates.push(stripped.to_string());
+    } else if low.starts_with("file:/") {
+        let rest = &clean_uri[5..];
+        if rest.len() <= 1 {
+            return Some(deny_tier1_invariant(
+                "guard.resource.protected-uri",
+                raw_uri,
+                "malformed `file:/` resource URI",
+            ));
+        }
+        path_candidates.push(rest.to_string());
     } else if let Some(scheme_pos) = clean_uri.find("://") {
         let after_scheme = &clean_uri[scheme_pos + 3..];
         // Check embedded path segments after `scheme://authority/...` AND raw `after_scheme`.
@@ -382,6 +401,7 @@ fn inspect_workflow_code(
     code: &str,
     tool_name: &str,
     ctx: &PathContext<'_>,
+    initial_cwd_rel: Option<&[String]>,
     ws_canon: &str,
     home_roots: &[String],
     cortex_home_opt: Option<&Path>,
@@ -397,7 +417,7 @@ fn inspect_workflow_code(
             with_rule_prefix(gov.rule_id, &gov.reason),
         ));
     }
-    for hit in scan_workflow_script_paths(code, ctx) {
+    for hit in scan_workflow_script_paths_with_cwd(code, ctx, initial_cwd_rel, false) {
         let shown = truncate_token(&hit.matched_token);
         if let Some(reason_tag) = hit.non_grantable_reason {
             // Allow normal Tier-2B single-file reads to classify via `classify_protected_candidate`,
@@ -459,11 +479,14 @@ fn inspect_workflow_code(
             ),
         ));
     }
-    None
+    collect_workflow_script_shell_phase1_pub(
+        code, tool_name, ctx, initial_cwd_rel, is_cwd_rel_tainted(initial_cwd_rel, ctx), ws_canon,
+        home_roots, cortex_home_opt, candidates,
+    )
 }
 
-/// `ADR-0014` §1: Fail-closed `run_workflow` evaluator inspecting inline `Script`, `Cwd`,
-/// `O_NOFOLLOW`-verified `ScriptPath` file contents (`<= 256 KiB`), and recursive `Args`.
+/// Fail-closed `run_workflow` / `Workflow` evaluator inspecting inline `Script`, `Cwd`,
+/// `O_NOFOLLOW`-verified `ScriptPath` file contents (`<= 256 KiB`), and remaining structured fields.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_run_workflow_tool(
     harness_opt: Option<HarnessId>,
@@ -476,7 +499,8 @@ pub(crate) fn evaluate_run_workflow_tool(
     cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
-    if !tool_name.trim().eq_ignore_ascii_case("run_workflow") {
+    let tool_low = tool_name.trim().to_ascii_lowercase();
+    if !matches!(tool_low.as_str(), "run_workflow" | "workflow") {
         return None;
     }
     let Some(map) = args.as_object() else {
@@ -487,9 +511,16 @@ pub(crate) fn evaluate_run_workflow_tool(
         ));
     };
 
-    // 1. Validate optional `Cwd`.
+    // 1. Validate optional `Cwd` / `working_directory` / `workdir` / `cwd_override` (case/underscore-normalized, fail-closed on duplicates).
     let mut effective_cwd = ctx.ws_root.to_path_buf();
-    if let Some(raw_cwd) = get_str_ci(map, &["Cwd", "cwd"]).map(str::trim).filter(|s| !s.is_empty()) {
+    let mut top_cwd_rel: Option<Vec<String>> = None;
+    let chosen_cwd = match get_unique_str_norm(map, &["cwd", "workingdirectory", "workdir", "cwdoverride"]) {
+        Ok(opt) => opt.map(str::trim).filter(|s| !s.is_empty()),
+        Err(msg) => {
+            return Some(deny_tier1_invariant("guard.workflow.protected-cwd", tool_name, msg));
+        }
+    };
+    if let Some(raw_cwd) = chosen_cwd {
         if has_percent_encoded_path_smuggling(raw_cwd)
             || contains_forbidden_terminal_chars(raw_cwd)
             || contains_confusable_path_homoglyph(raw_cwd)
@@ -523,16 +554,30 @@ pub(crate) fn evaluate_run_workflow_tool(
                 "working directory escapes authorized workspace scope",
             ));
         }
+        let Some(segs) = canonicalize_ws_cwd_segments(raw_cwd, ctx) else {
+            return Some(deny_tier1_invariant(
+                "guard.workflow.protected-cwd",
+                raw_cwd,
+                "working directory could not be resolved within authorized workspace",
+            ));
+        };
+        top_cwd_rel = Some(segs);
         effective_cwd = abs;
     }
 
-    // 2. Inspect inline `Script`.
-    if let Some(script) = get_str_ci(map, &["Script", "script"])
-        && !script.trim().is_empty()
+    // 2. Inspect inline `Script` (case/underscore-normalized, fail-closed on duplicate aliases).
+    let script_opt = match get_unique_str_norm(map, &["script"]) {
+        Ok(opt) => opt.filter(|s| !s.trim().is_empty()),
+        Err(msg) => {
+            return Some(deny_tier1_invariant("guard.workflow.invalid-args", tool_name, msg));
+        }
+    };
+    if let Some(script) = script_opt
         && let Some(dec) = inspect_workflow_code(
             script,
             tool_name,
             ctx,
+            top_cwd_rel.as_deref(),
             ws_canon,
             home_roots,
             cortex_home_opt,
@@ -544,10 +589,13 @@ pub(crate) fn evaluate_run_workflow_tool(
 
     // 3. Validate and read `ScriptPath` strictly with `O_NOFOLLOW | O_NONBLOCK` (`<= 256 KiB`),
     //    then run the identical scanners over its contents.
-    if let Some(script_path) =
-        get_str_ci(map, &["ScriptPath", "script_path", "scriptPath"]).map(str::trim)
-        && !script_path.is_empty()
-    {
+    let script_path_opt = match get_unique_str_norm(map, &["scriptpath"]) {
+        Ok(opt) => opt.map(str::trim).filter(|s| !s.is_empty()),
+        Err(msg) => {
+            return Some(deny_tier1_invariant("guard.workflow.invalid-args", tool_name, msg));
+        }
+    };
+    if let Some(script_path) = script_path_opt {
         let content = match read_verified_workflow_script_nofollow(
             script_path,
             &effective_cwd,
@@ -569,6 +617,7 @@ pub(crate) fn evaluate_run_workflow_tool(
             &content,
             tool_name,
             ctx,
+            top_cwd_rel.as_deref(),
             ws_canon,
             home_roots,
             cortex_home_opt,
@@ -578,22 +627,102 @@ pub(crate) fn evaluate_run_workflow_tool(
         }
     }
 
-    // 4. Recursively scan `Args` for embedded protected paths, URIs, suppressions, or commands.
-    if let Some(wf_args) = map.get("Args").or_else(|| map.get("args")) {
-        let (mut targets, mut dir_targets, mut contents, mut patch_texts, mut shell_cmds) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // 4. Recursively scan `Args` and any remaining structured fields (e.g. `steps`, `run`, `command`,
+    //    file targets, unified patches) with top-level and per-step CWD propagation.
+    let mut residual = serde_json::Map::new();
+    for (k, v) in map {
+        let nk = norm_key_alnum(k);
+        if matches!(
+            nk.as_str(),
+            "cwd" | "workingdirectory" | "workdir" | "cwdoverride" | "script" | "scriptpath"
+        ) {
+            continue;
+        }
+        residual.insert(k.clone(), v.clone());
+    }
+    if !residual.is_empty() {
+        let residual_val = Value::Object(residual);
+        let (mut targets, mut dir_targets, mut cwd_targets, mut contents, mut patch_texts, mut shell_cmds) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let _ = collect_file_targets_and_contents_with_cmds(
             "run_workflow_args",
-            wf_args,
+            &residual_val,
+            None,
+            false,
             false,
             false,
             &mut targets,
             &mut dir_targets,
+            &mut cwd_targets,
             &mut contents,
             &mut patch_texts,
             &mut shell_cmds,
             &ctx.policy,
         );
+        let mut extracted_patch_paths = Vec::new();
+        for &p_txt in &patch_texts {
+            match extract_unified_patch_target_paths_for_ws(p_txt, ctx.ws_root) {
+                Ok(found) => extracted_patch_paths.extend(found),
+                Err(reason) => {
+                    return Some(deny_tier1_invariant("guard.patch.quoted-header", tool_name, reason));
+                }
+            }
+        }
+        let mut scoped = WorkflowScopedItems::default();
+        collect_workflow_scoped_items(&residual_val, 0, &WorkflowStepCwd::Inherit, &mut scoped);
+        let mut step_rebased_files: Vec<String> = Vec::new();
+        let mut step_rebased_dirs: Vec<String> = Vec::new();
+        let resolve_step = |step_cwd: &WorkflowStepCwd<'_>| -> Result<Option<Vec<String>>, PreToolUseDecision> {
+            match step_cwd {
+                WorkflowStepCwd::Inherit => Ok(None),
+                WorkflowStepCwd::Conflict => Err(deny_tier1_invariant(
+                    "guard.workflow.protected-cwd", tool_name, "conflicting working directory aliases in workflow step",
+                )),
+                WorkflowStepCwd::Chain(chain) => resolve_workflow_step_cwd_rel(chain, top_cwd_rel.as_deref(), ctx)
+                    .map(Some)
+                    .ok_or_else(|| deny_tier1_invariant(
+                        "guard.workflow.protected-cwd", chain.last().copied().unwrap_or(tool_name),
+                        "workflow step working directory escapes or cannot resolve within workspace",
+                    )),
+            }
+        };
+        for (step_cwd, kind, raw_val) in &scoped.targets {
+            let resolved_step = match resolve_step(step_cwd) {
+                Ok(v) => v,
+                Err(dec) => return Some(dec),
+            };
+            let Some(eff_rel) = resolved_step.as_deref().or(top_cwd_rel.as_deref()) else {
+                continue;
+            };
+            match *kind {
+                WorkflowStepTargetKind::File => {
+                    step_rebased_files.extend(rebase_relative_targets_with_cwd(&[*raw_val], eff_rel));
+                }
+                WorkflowStepTargetKind::Dir => {
+                    step_rebased_dirs.extend(rebase_relative_targets_with_cwd(&[*raw_val], eff_rel));
+                }
+                WorkflowStepTargetKind::Patch => {
+                    if let Ok(found) = extract_unified_patch_target_paths_for_ws(raw_val, ctx.ws_root) {
+                        let refs: Vec<&str> = found.iter().map(String::as_str).collect();
+                        step_rebased_files.extend(rebase_relative_targets_with_cwd(&refs, eff_rel));
+                    }
+                }
+            }
+        }
+        let mut all_targets: Vec<&str> = targets;
+        all_targets.extend(extracted_patch_paths.iter().map(String::as_str));
+        let rebased: Vec<String> = top_cwd_rel
+            .as_deref()
+            .map(|rel| rebase_relative_targets_with_cwd(&all_targets, rel))
+            .unwrap_or_default();
+        let rebased_dirs: Vec<String> = top_cwd_rel
+            .as_deref()
+            .map(|rel| rebase_relative_targets_with_cwd(&dir_targets, rel))
+            .unwrap_or_default();
+        all_targets.extend(rebased.iter().map(String::as_str));
+        all_targets.extend(step_rebased_files.iter().map(String::as_str));
+        dir_targets.extend(rebased_dirs.iter().map(String::as_str));
+        dir_targets.extend(step_rebased_dirs.iter().map(String::as_str));
         if contents
             .iter()
             .any(|c| contains_inline_suppression_comment(c))
@@ -602,11 +731,12 @@ pub(crate) fn evaluate_run_workflow_tool(
         }
         if let Some(dec) = collect_file_and_dir_phase1_pub(
             harness_opt,
-            &targets,
+            &all_targets,
             &dir_targets,
+            &cwd_targets,
             tool_name,
             payload,
-            !shell_cmds.is_empty(),
+            !shell_cmds.is_empty() || !scoped.cmds.is_empty(),
             false,
             ctx,
             ws_canon,
@@ -616,13 +746,26 @@ pub(crate) fn evaluate_run_workflow_tool(
         ) {
             return Some(dec);
         }
+        for (step_cwd, cmd) in &scoped.cmds {
+            let resolved_step = match resolve_step(step_cwd) {
+                Ok(v) => v,
+                Err(dec) => return Some(dec),
+            };
+            let eff_rel = resolved_step.as_deref().or(top_cwd_rel.as_deref());
+            if let Some(dec) = collect_shell_command_phase1_pub(
+                cmd, tool_name, ctx, eff_rel, is_cwd_rel_tainted(eff_rel, ctx), ws_canon,
+                home_roots, cortex_home_opt, candidates,
+            ) {
+                return Some(dec);
+            }
+        }
         for cmd in &shell_cmds {
             if let Some(dec) = collect_shell_command_phase1_pub(
                 cmd,
                 tool_name,
                 ctx,
-                None,
-                false,
+                top_cwd_rel.as_deref(),
+                is_cwd_rel_tainted(top_cwd_rel.as_deref(), ctx),
                 ws_canon,
                 home_roots,
                 cortex_home_opt,

@@ -19,6 +19,7 @@ use super::home_env::{
     match_home_env_classified, strip_file_uri,
 };
 use super::payload_and_patch::contains_inline_suppression_comment;
+use super::powershell::PwshWorkdirTracker;
 use super::shell_cwd::{
     PendingCwdOp, ShellCwdState, SingleHit, check_single, check_word_hits,
     is_ancestor_destructive_cmd, is_rfc3986_uri_prefix, push_unique_hit,
@@ -493,8 +494,7 @@ fn scan_inner(
     let mut subshell_stack: Vec<(usize, ShellCwdState)> = Vec::new();
     let mut pending_cwd = PendingCwdOp::None;
     let mut cmd_cwd_override: Option<ShellCwdState> = None;
-    let mut env_expect_chdir = false;
-    let mut env_saw_dd = false;
+    let (mut env_expect_chdir, mut env_saw_dd, mut pwsh_wd) = (false, false, PwshWorkdirTracker::default());
     let record_heredoc_cwds = !parsed.heredoc_bodies.is_empty();
     let mut cmd_cwds: HashMap<usize, ShellCwdState> = HashMap::new();
 
@@ -519,6 +519,9 @@ fn scan_inner(
             let mut et = eval_tainted_in;
             let mut vs = vars_in.clone();
             scan_inner(&parse_shell_command(code), ctx, d + 1, strict, &mut ch, &mut sh, &mut et, link_op_in, &mut vs, out);
+            for norm in [super::powershell_norm::normalize_powershell_command(code), super::powershell_norm::expand_powershell_whitespace_escapes(code)].into_iter().flatten() {
+                scan_inner(&parse_shell_command(&norm), ctx, d + 1, false, &mut cwd_in.clone(), &mut shadowed_in.to_vec(), &mut eval_tainted_in.clone(), link_op_in, &mut vars_in.clone(), out);
+            }
         }
     }
 
@@ -589,9 +592,10 @@ fn scan_inner(
                 );
             }
             pending_cwd.apply(cwd, vars, ctx);
+            if !cursor.pwsh_cmd_args.is_empty() { let j = std::mem::take(&mut cursor.pwsh_cmd_args).join(" "); recurse_child(&j, ctx, depth, !j.contains('`'), cmd_cwd_override.as_ref().unwrap_or(cwd), shadowed, *eval_tainted, link_op_tainted, vars, out); }
             cmd_cwd_override = None;
-            env_expect_chdir = false;
-            env_saw_dd = false;
+            (env_expect_chdir, env_saw_dd) = (false, false);
+            pwsh_wd.reset();
             if !cursor.eval_args.is_empty() {
                 let joined = cursor.eval_args.join(" ");
                 cursor.eval_args.clear();
@@ -634,14 +638,14 @@ fn scan_inner(
         let word_link_op = link_op_tainted || metas.get(word.cmd_idx).is_some_and(|m| m.is_link_op);
         for nested in &word.nested_cmds {
             let eff_cwd = cmd_cwd_override.as_ref().unwrap_or(cwd);
-            recurse_child(nested, ctx, depth, true, eff_cwd, shadowed, *eval_tainted, word_link_op, vars, out);
+            recurse_child(nested, ctx, depth, strict_syntax, eff_cwd, shadowed, *eval_tainted, word_link_op, vars, out);
         }
         if word.had_cmd_subst
             && let Some(span) = outer_cmd_subst_span(&word.assembled)
             && !word.nested_cmds.iter().any(|n| n == span)
         {
             let eff_cwd = cmd_cwd_override.as_ref().unwrap_or(cwd);
-            recurse_child(span, ctx, depth, true, eff_cwd, shadowed, *eval_tainted, word_link_op, vars, out);
+            recurse_child(span, ctx, depth, strict_syntax, eff_cwd, shadowed, *eval_tainted, word_link_op, vars, out);
         }
         if word.is_herestring_operand {
             if contains_inline_suppression_comment(&word.assembled) { out.suppression_hit = true; }
@@ -698,6 +702,7 @@ fn scan_inner(
             continue;
         }
         if word.is_cmd_pos {
+            if contains_inline_suppression_comment(&word.assembled) { out.suppression_hit = true; }
             if let Some(p) = match_home_env(&word.assembled, true) { out.set_home(p); }
             let eff_cwd = cmd_cwd_override.as_ref().unwrap_or(cwd);
             for hit in check_word_hits(word, false, false, eff_cwd, link_op_tainted, *eval_tainted, vars, ctx) {
@@ -710,17 +715,15 @@ fn scan_inner(
             if matches!(base.as_str(), "eval" | "source" | ".") {
                 *eval_tainted = true;
             }
-            if base == "env" {
-                env_expect_chdir = false;
-                env_saw_dd = false;
-            }
+            (env_expect_chdir, env_saw_dd) = (false, false); pwsh_wd.reset();
             pending_cwd.enter_cmd(&base);
             cursor.enter_cmd_pos(base);
             continue;
         }
-        if cursor.active_cmd() == Some("env")
-            && let Some(chdir_tok) = parse_env_chdir_arg(&mut env_expect_chdir, &mut env_saw_dd, &word.assembled)
-        {
+        let chdir_opt = if cursor.active_cmd() == Some("env") {
+            parse_env_chdir_arg(&mut env_expect_chdir, &mut env_saw_dd, &word.assembled)
+        } else { pwsh_wd.feed(cursor.active_cmd(), &word.assembled) };
+        if let Some(chdir_tok) = chdir_opt {
             if let Some(m) = match_home_env_classified(chdir_tok, false) {
                 match m {
                     HomeEnvMatch::Tier1Invariant(p) => out.set_home(p),
@@ -795,7 +798,10 @@ fn scan_inner(
                 }
             }
         }
-        match cursor.classify_arg(word, meta, depth > 0 || meta.in_proc_subst, shadowed, *eval_tainted) {
+        let was_env = cursor.active_cmd() == Some("env");
+        let role = cursor.classify_arg(word, meta, depth > 0 || meta.in_proc_subst, shadowed, *eval_tainted);
+        if was_env && cursor.active_cmd() != Some("env") { pwsh_wd.reset(); }
+        match role {
             ArgRole::ShellCommand(inner) => {
                 recurse_child(inner, ctx, depth, true, eff_cwd, shadowed, *eval_tainted, word_link_op, vars, out);
             }
@@ -927,6 +933,7 @@ fn scan_inner(
         *eval_tainted = true;
         recurse_in_place(&cursor.eval_args.join(" "), ctx, depth, true, cwd, shadowed, eval_tainted, link_op_tainted, vars, out);
     }
+    if !cursor.pwsh_cmd_args.is_empty() { let j = std::mem::take(&mut cursor.pwsh_cmd_args).join(" "); recurse_child(&j, ctx, depth, !j.contains('`'), cmd_cwd_override.as_ref().unwrap_or(cwd), shadowed, *eval_tainted, link_op_tainted, vars, out); }
     if !cursor.shadow_args.is_empty() {
         recurse_in_place(&cursor.shadow_args.join(" "), ctx, depth, false, cwd, shadowed, eval_tainted, link_op_tainted, vars, out);
     }
@@ -975,11 +982,9 @@ fn scan_inner(
     }
 }
 
-pub(crate) fn scan_shell_targets_and_checks_with_cwd(
-    parsed: &ParsedShell,
-    ctx: &PathContext<'_>,
-    initial_cwd_rel: Option<&[String]>,
-    initial_cwd_tainted: bool,
+pub(crate) fn scan_shell_targets_and_checks_with_mode(
+    parsed: &ParsedShell, ctx: &PathContext<'_>, initial_cwd_rel: Option<&[String]>,
+    initial_cwd_tainted: bool, strict_syntax: bool,
 ) -> ShellScanOutcome {
     let mut out = ShellScanOutcome::default();
     let (mut cwd, mut shadowed, mut eval_tainted, mut vars) = (
@@ -988,8 +993,14 @@ pub(crate) fn scan_shell_targets_and_checks_with_cwd(
         false,
         HashMap::new(),
     );
-    scan_inner(parsed, ctx, 0, true, &mut cwd, &mut shadowed, &mut eval_tainted, false, &mut vars, &mut out);
+    scan_inner(parsed, ctx, 0, strict_syntax, &mut cwd, &mut shadowed, &mut eval_tainted, false, &mut vars, &mut out);
     out
+}
+
+pub(crate) fn scan_shell_targets_and_checks_with_cwd(
+    parsed: &ParsedShell, ctx: &PathContext<'_>, initial_cwd_rel: Option<&[String]>, initial_cwd_tainted: bool,
+) -> ShellScanOutcome {
+    scan_shell_targets_and_checks_with_mode(parsed, ctx, initial_cwd_rel, initial_cwd_tainted, true)
 }
 
 pub(crate) fn scan_shell_targets_and_checks(parsed: &ParsedShell, ctx: &PathContext<'_>) -> ShellScanOutcome {
@@ -998,11 +1009,13 @@ pub(crate) fn scan_shell_targets_and_checks(parsed: &ParsedShell, ctx: &PathCont
 
 /// Scan an inline workflow script (e.g., Antigravity `run_workflow` `Script` or `ScriptPath` file
 /// contents, `ADR-0014` §1) for protected/secret paths, link ops, and `$HOME` env access.
-pub(crate) fn scan_workflow_script_paths(
+pub(crate) fn scan_workflow_script_paths_with_cwd(
     code: &str,
     ctx: &PathContext<'_>,
+    initial_cwd_rel: Option<&[String]>,
+    initial_cwd_tainted: bool,
 ) -> Vec<ShellTargetHit> {
-    let cwd = ShellCwdState::default();
+    let cwd = ShellCwdState::from_initial(initial_cwd_rel, initial_cwd_tainted);
     scan_inline_script_paths(code, None, &cwd, false, ctx)
 }
 

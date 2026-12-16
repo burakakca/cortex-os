@@ -155,7 +155,7 @@ pub(super) fn check_cortex_inline_subtokens(
         || idx + 1 + tail.len() < subtokens.len()
         || subtokens
             .iter()
-            .filter(|(t, _)| cmd_base_lower(t) == "cortex")
+            .filter(|(t, _)| matches!(cmd_base_lower(t).as_str(), "cortex" | "cortex.exe"))
             .count()
             > 1
         || subtokens[..idx]

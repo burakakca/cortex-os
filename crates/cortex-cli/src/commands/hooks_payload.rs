@@ -32,7 +32,7 @@ pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
     .map(ToOwned::to_owned)
 }
 
-fn is_verified_session_id(s: &str) -> bool {
+pub(crate) fn is_verified_session_id(s: &str) -> bool {
     if s.is_empty() || s.len() > 512 {
         return false;
     }

@@ -11,7 +11,8 @@ pub use crate::harnesses::claude::{
     claude_settings_json, claude_settings_json_with_options, verify_claude_code_layout,
 };
 pub use crate::harnesses::cursor::{
-    cursor_hooks_json, cursor_hooks_json_with_options, verify_cursor_layout,
+    cursor_hooks_json, cursor_hooks_json_with_options, cursor_mcp_json,
+    cursor_mcp_json_with_options, verify_cursor_layout,
 };
 pub use crate::harnesses::gemini_legacy::{
     gemini_extension_hooks_json, gemini_extension_json, gemini_settings_json,

@@ -516,6 +516,7 @@ mod tests {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             }
         )));
         assert!(is_heavy_compute_rpc(&IpcRequest::SteelmanChallenge(

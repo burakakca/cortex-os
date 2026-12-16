@@ -383,6 +383,20 @@ pub fn canonical_mcp_config_json() -> Value {
         .expect("default MCP config JSON")
 }
 
+/// Return `true` iff `args` matches the exact allowlisted `cortex mcp-stdio` invocation for
+/// `label`. Permits `["mcp-stdio", "--workspace", "${workspaceFolder}"]` exclusively for
+/// `.cursor/mcp.json` alongside legacy `["mcp-stdio"]`.
+pub(crate) fn is_allowed_cortex_mcp_args(label: &str, args: &[Value]) -> bool {
+    if args.len() == 1 && args[0].as_str() == Some("mcp-stdio") {
+        return true;
+    }
+    label == ".cursor/mcp.json"
+        && args.len() == 3
+        && args[0].as_str() == Some("mcp-stdio")
+        && args[1].as_str() == Some("--workspace")
+        && args[2].as_str() == Some("${workspaceFolder}")
+}
+
 /// Validate `mcpServers.cortex-os` inside a parsed MCP config JSON value (`DOC-08`), optionally
 /// enforcing non-workspace containment on pinned binaries against `workspace_root` (`ADR-0018` §2).
 pub fn verify_standard_mcp_servers_json_for_workspace(
@@ -390,28 +404,37 @@ pub fn verify_standard_mcp_servers_json_for_workspace(
     label: &str,
     workspace_root: Option<&Path>,
 ) -> Result<(), String> {
-    let cmd = val
-        .pointer("/mcpServers/cortex-os/command")
+    let servers_obj = val
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("DOC-08 {label} missing `mcpServers` object"))?;
+    crate::doctor::mcp_poison::verify_no_duplicate_or_alias_cortex_servers(servers_obj, label)?;
+    let cortex_obj = servers_obj
+        .get("cortex-os")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("DOC-08 {label} missing `mcpServers.cortex-os` object"))?;
+    if label != ".pi/mcp.json"
+        && (cortex_obj.contains_key("exposure") || cortex_obj.contains_key("description"))
+    {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: DOC-08 {label} `mcpServers.cortex-os` contains Pi-only metadata key"
+        ));
+    }
+    let cmd = cortex_obj
+        .get("command")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("DOC-08 {label} missing `mcpServers.cortex-os.command`"))?;
     verify_cortex_bin_spec_for_workspace(cmd, workspace_root)?;
-    let args = val
-        .pointer("/mcpServers/cortex-os/args")
+    let args = cortex_obj
+        .get("args")
         .and_then(Value::as_array)
         .ok_or_else(|| format!("DOC-08 {label} missing `mcpServers.cortex-os.args` array"))?;
-    if args.len() != 1 || args[0].as_str() != Some("mcp-stdio") {
+    if !is_allowed_cortex_mcp_args(label, args) {
         return Err(format!(
-            "POLICY_TAMPER_DETECTED: DOC-08 {label} `mcpServers.cortex-os.args` must be exactly [\"mcp-stdio\"]"
+            "POLICY_TAMPER_DETECTED: DOC-08 {label} `mcpServers.cortex-os.args` is not an allowlisted `mcp-stdio` invocation"
         ));
     }
-    let egress = val
-        .pointer("/mcpServers/cortex-os/env/CORTEX_EGRESS_MODE")
-        .and_then(Value::as_str);
-    if egress != Some("cloud_llm") {
-        return Err(format!(
-            "DOC-08 {label} must set `mcpServers.cortex-os.env.CORTEX_EGRESS_MODE` to \"cloud_llm\""
-        ));
-    }
+    crate::doctor::mcp_poison::verify_cortex_mcp_env_object(cortex_obj, "env", label)?;
     Ok(())
 }
 

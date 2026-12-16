@@ -69,7 +69,7 @@ pub enum Commands {
     /// Claude Code (`claude`) lifecycle hook bridge (`user-prompt-submit`, `pre-tool-use`, `stop`).
     #[command(name = "hook-claude", hide = true)]
     HookClaude(HookClaudeArgs),
-    /// Cursor (`cursor`) lifecycle hook bridge (`before-prompt`, `before-shell`, `pre-tool-use`, `stop`).
+    /// Cursor (`cursor`) lifecycle hook bridge (`session-start`, `before-prompt`, `before-read-file`, `before-shell`, `pre-tool-use`, `stop`).
     #[command(name = "hook-cursor", hide = true)]
     HookCursor(HookCursorArgs),
     /// OpenCode (`opencode`) lifecycle hook bridge (`pre-invocation`, `pre-tool-use`, `stop`).
@@ -263,8 +263,10 @@ impl Commands {
                     || matches!(
                         args.event,
                         Some(
-                            HookCursorEvent::BeforeShell
+                            HookCursorEvent::SessionStart
                                 | HookCursorEvent::BeforePrompt
+                                | HookCursorEvent::BeforeReadFile
+                                | HookCursorEvent::BeforeShell
                                 | HookCursorEvent::PreToolUse
                         )
                     )

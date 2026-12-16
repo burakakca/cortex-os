@@ -15,8 +15,8 @@ use crate::harnesses::claude::{
 };
 use crate::harnesses::cursor::{
     cursor_hooks_json, evaluate_cursor_before_shell_json, evaluate_cursor_pre_tool_use_json,
-    format_cursor_before_prompt_output, format_cursor_stop_output, run_hook_cursor_self_test,
-    verify_cursor_layout,
+    format_cursor_before_prompt_output, format_cursor_session_start_output,
+    format_cursor_stop_output, run_hook_cursor_self_test, verify_cursor_layout,
 };
 use crate::harnesses::io_safe::{
     ensure_real_dir, verify_hook_command_str, write_regular_nofollow,
@@ -186,10 +186,7 @@ fn all_six_harnesses_pre_tool_pre_invocation_and_stop_evaluators_parity() {
         None,
         Some(&home),
     );
-    assert_eq!(
-        claude_read_gov.pointer("/hookSpecificOutput/permissionDecision"),
-        Some(&json!("allow"))
-    );
+    assert_eq!(claude_read_gov, json!({}));
     let claude_read_env = evaluate_claude_pre_tool_use_json(
         &json!({ "cwd": ws.to_string_lossy(), "tool_name": "Read", "tool_input": { "file_path": ".env" } }),
         None,
@@ -201,11 +198,15 @@ fn all_six_harnesses_pre_tool_pre_invocation_and_stop_evaluators_parity() {
     );
     assert_eq!(format_user_prompt_submit_output(None), "{}");
 
-    // 4. Cursor: `beforeSubmitPrompt` hook registered; read-only shell on governance allowed; `.env` denied.
+    // 4. Cursor: `sessionStart`, `beforeSubmitPrompt`, and `beforeReadFile` registered; read-only shell allowed; `.env` denied.
     let cur_hooks = cursor_hooks_json();
+    assert!(cur_hooks.pointer("/hooks/sessionStart/0/command").is_some());
     assert!(cur_hooks.pointer("/hooks/beforeSubmitPrompt/0/command").is_some());
+    assert_eq!(cur_hooks.pointer("/hooks/beforeReadFile/0/failClosed"), Some(&json!(true)));
     assert_eq!(format_cursor_before_prompt_output(None), "{\"continue\":true}");
-    assert!(format_cursor_before_prompt_output(Some("<ctx/>")).contains("additional_context"));
+    assert_eq!(format_cursor_before_prompt_output(Some("<ctx/>")), "{\"continue\":true}");
+    assert_eq!(format_cursor_session_start_output(None), "{}");
+    assert!(format_cursor_session_start_output(Some("<ctx/>")).contains("additional_context"));
     let cur_allow = evaluate_cursor_before_shell_json(
         &json!({ "command": "cat AGENTS.md && ls -la profiles/", "workspace_roots": [ws.to_string_lossy()] }),
         None,
@@ -701,7 +702,7 @@ fn v37_p1b_cursor_opencode_pi_session_id_and_unsafe_read_tokens() {
         "tool_name": "mcp_fs_read",
         "tool_input": { "path": "src/lib.rs", "session_id": "forged-inner" }
     });
-    let norm_pre = normalize_cursor_pre_tool_use_payload(&pre_with_top, &ws);
+    let norm_pre = normalize_cursor_pre_tool_use_payload(&pre_with_top, &ws).expect("norm pre");
     assert_eq!(norm_pre.get("session_id").and_then(|v| v.as_str()), Some("cur-sess-99"));
 
     for forged_payload in [
@@ -711,7 +712,7 @@ fn v37_p1b_cursor_opencode_pi_session_id_and_unsafe_read_tokens() {
         json!({ "conversation_id": "   ", "tool_name": "read", "tool_input": { "path": "src/lib.rs" } }),
         json!({ "session_id": "agy-default-session", "tool_name": "read", "tool_input": { "path": "src/lib.rs" } }),
     ] {
-        let norm = normalize_cursor_pre_tool_use_payload(&forged_payload, &ws);
+        let norm = normalize_cursor_pre_tool_use_payload(&forged_payload, &ws).expect("norm forged");
         assert!(
             norm.get("session_id").is_none(),
             "must not forward forged/empty/sentinel session_id: {forged_payload}"

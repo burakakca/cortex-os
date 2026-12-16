@@ -6,6 +6,7 @@
 use super::common::{read_stdin_json_value, resolve_home_dir_opt};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
+    build_stateless_offline_xml_bootstrap_deduped,
     build_stateless_offline_xml_fallback_deduped_with_epoch, check_pre_invocation_step_fast_path,
     commit_pre_invocation_step_fast_path, format_drift_notice_once_for_workspace,
     format_offline_notice_once_for_workspace, is_timeout_circuit_open,
@@ -85,13 +86,23 @@ fn resolve_stateless_offline_fallback_classified(
     query: &str,
     session_key_opt: Option<&str>,
     compaction_epoch_opt: Option<&str>,
+    session_bootstrap: bool,
 ) -> (Option<String>, &'static str) {
-    match build_stateless_offline_xml_fallback_deduped_with_epoch(
-        effective_ws,
-        query,
-        session_key_opt,
-        compaction_epoch_opt,
-    ) {
+    let outcome = if session_bootstrap {
+        build_stateless_offline_xml_bootstrap_deduped(
+            effective_ws,
+            session_key_opt,
+            compaction_epoch_opt,
+        )
+    } else {
+        build_stateless_offline_xml_fallback_deduped_with_epoch(
+            effective_ws,
+            query,
+            session_key_opt,
+            compaction_epoch_opt,
+        )
+    };
+    match outcome {
         StatelessFallbackOutcome::Emit(xml) => (Some(xml), "offline_fallback"),
         StatelessFallbackOutcome::AlreadyEmittedForSession => (None, "dedup_suppressed"),
         StatelessFallbackOutcome::NoLocalSnapshot => {
@@ -147,6 +158,7 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
         compaction_epoch,
         active_paths,
         socket_override,
+        false,
     )
     .xml
 }
@@ -176,9 +188,10 @@ fn fetch_hook_recall_classified(
     compaction_epoch: Option<String>,
     active_paths: Vec<String>,
     socket_override: Option<PathBuf>,
+    session_bootstrap: bool,
 ) -> HookRecallOutcome {
     let query = query.trim();
-    if query.is_empty() {
+    if !session_bootstrap && query.is_empty() {
         return HookRecallOutcome::new(None, "ood_abstained", true);
     }
 
@@ -224,6 +237,7 @@ fn fetch_hook_recall_classified(
             query,
             session_id.as_deref(),
             compaction_epoch.as_deref(),
+            session_bootstrap,
         );
         return HookRecallOutcome::new(xml, outcome_kind, true);
     }
@@ -241,12 +255,14 @@ fn fetch_hook_recall_classified(
     } else {
         resolve_client_egress_mode(env_egress.as_deref(), local_endpoint_verified)
     };
-    if is_timeout_circuit_open(effective_ws, session_id.as_deref(), query) {
+    let circuit_key = if session_bootstrap { "__session_bootstrap__" } else { query };
+    if is_timeout_circuit_open(effective_ws, session_id.as_deref(), circuit_key) {
         let (xml, _fallback_kind) = resolve_stateless_offline_fallback_classified(
             effective_ws,
             query,
             session_id.as_deref(),
             compaction_epoch.as_deref(),
+            session_bootstrap,
         );
         return HookRecallOutcome::new(xml, "ipc_error_or_timeout", true);
     }
@@ -269,7 +285,16 @@ fn fetch_hook_recall_classified(
             let mut client =
                 IpcClient::connect_and_handshake_classified(&opts, resolve_cortex_git_token_path)
                     .await?;
-            Ok::<_, HookConnectError>(
+            let res = if session_bootstrap {
+                client
+                    .recall_context_bootstrap(
+                        None,
+                        DEFAULT_HOOK_TOKEN_BUDGET,
+                        sid_for_ipc,
+                        epoch_for_ipc,
+                    )
+                    .await
+            } else {
                 client
                     .recall_context_with_session_and_epoch(
                         query_owned,
@@ -279,14 +304,15 @@ fn fetch_hook_recall_classified(
                         epoch_for_ipc,
                         active_paths,
                     )
-                    .await,
-            )
+                    .await
+            };
+            Ok::<_, HookConnectError>(res)
         })
         .await
     });
     match ipc_outcome {
         Ok(Ok(Ok(out))) => {
-            reset_timeout_circuit_breaker(effective_ws, session_id.as_deref(), query);
+            reset_timeout_circuit_breaker(effective_ws, session_id.as_deref(), circuit_key);
             let dedup_saved = out.dedup_suppressed_tokens;
             let code_db_timed_out = out.code_db_timed_out;
             match extract_non_empty_recall_xml(out) {
@@ -316,6 +342,7 @@ fn fetch_hook_recall_classified(
                 query,
                 session_id.as_deref(),
                 compaction_epoch.as_deref(),
+                session_bootstrap,
             );
             HookRecallOutcome::new(xml, outcome_kind, true)
         }
@@ -326,14 +353,17 @@ fn fetch_hook_recall_classified(
             query,
             session_id.as_deref(),
             compaction_epoch.as_deref(),
+            session_bootstrap,
         ),
         Err(_) => {
-            if record_timeout_and_should_fallback(effective_ws, session_id.as_deref(), query) {
+            if record_timeout_and_should_fallback(effective_ws, session_id.as_deref(), circuit_key)
+            {
                 let (xml, _fallback_kind) = resolve_stateless_offline_fallback_classified(
                     effective_ws,
                     query,
                     session_id.as_deref(),
                     compaction_epoch.as_deref(),
+                    session_bootstrap,
                 );
                 return HookRecallOutcome::new(xml, "ipc_error_or_timeout", true);
             }
@@ -348,8 +378,10 @@ fn classify_auth_or_protocol_error(
     query: &str,
     session_id: Option<&str>,
     compaction_epoch: Option<&str>,
+    session_bootstrap: bool,
 ) -> HookRecallOutcome {
     let msg = err.to_string();
+    let circuit_key = if session_bootstrap { "__session_bootstrap__" } else { query };
     if msg.contains("POLICY_TAMPER_DETECTED") {
         HookRecallOutcome::new(
             Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(&msg)),
@@ -370,12 +402,17 @@ fn classify_auth_or_protocol_error(
         {
             eprintln!("{notice}");
         }
-        let xml = match build_stateless_offline_xml_fallback_deduped_with_epoch(
-            effective_ws,
-            query,
-            session_id,
-            compaction_epoch,
-        ) {
+        let fallback = if session_bootstrap {
+            build_stateless_offline_xml_bootstrap_deduped(effective_ws, session_id, compaction_epoch)
+        } else {
+            build_stateless_offline_xml_fallback_deduped_with_epoch(
+                effective_ws,
+                query,
+                session_id,
+                compaction_epoch,
+            )
+        };
+        let xml = match fallback {
             StatelessFallbackOutcome::Emit(raw_xml) => {
                 Some(attach_daemon_mismatch_notice_xml(&code, Some(raw_xml)))
             }
@@ -386,12 +423,13 @@ fn classify_auth_or_protocol_error(
         };
         HookRecallOutcome::new(xml, "ipc_error_or_timeout", true)
     } else if err.kind() == std::io::ErrorKind::TimedOut {
-        if record_timeout_and_should_fallback(effective_ws, session_id, query) {
+        if record_timeout_and_should_fallback(effective_ws, session_id, circuit_key) {
             let (xml, _fallback_kind) = resolve_stateless_offline_fallback_classified(
                 effective_ws,
                 query,
                 session_id,
                 compaction_epoch,
+                session_bootstrap,
             );
             HookRecallOutcome::new(xml, "ipc_error_or_timeout", true)
         } else {
@@ -477,7 +515,7 @@ pub(super) fn emit_self_test_result(
     ExitCode::from(EXIT_OK)
 }
 
-fn extract_denied_rule_from_decision_value(v: &Value) -> Option<String> {
+pub(super) fn extract_denied_rule_from_decision_value(v: &Value) -> Option<String> {
     let is_denied = v.get("decision").and_then(Value::as_str) == Some("deny")
         || v.get("permission").and_then(Value::as_str) == Some("deny")
         || v.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str)
@@ -609,6 +647,7 @@ pub(super) fn run_pre_invocation_flow(
                 effective_epoch.clone(),
                 active_paths.clone(),
                 socket,
+                false,
             );
             // Commit the `.seen` step marker ONLY after recall completes (or hits a deterministic
             // mismatch handled via stateless fallback), never before recall or on transient timeout/kill.
@@ -635,6 +674,60 @@ pub(super) fn run_pre_invocation_flow(
         harness,
         started.elapsed().as_secs_f64() * 1000.0,
         fastpath_skipped,
+        outcome_kind,
+        xml_opt.as_deref(),
+        code_db_timed_out,
+    );
+    println!("{}", format_out(xml_opt.as_deref()));
+    ExitCode::from(EXIT_OK)
+}
+
+pub(super) fn run_session_start_bootstrap_flow(
+    harness: &str,
+    heavy_gate: &SubcommandLazyResource<()>,
+    socket: Option<PathBuf>,
+    resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
+    format_out: impl FnOnce(Option<&str>) -> String,
+) -> ExitCode {
+    debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+    let started = Instant::now();
+    let payload = read_stdin_json_value();
+    let compaction_epoch = extract_hook_compaction_epoch(&payload);
+    let (xml_opt, outcome_kind, code_db_timed_out) = if let Some(ws) = resolve_ws(&payload) {
+        let session_id = extract_hook_session_id(&payload);
+        let verified_sid = extract_verified_hook_session_id(&payload);
+        let home_opt = resolve_home_dir_opt();
+        crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
+            &ws,
+            home_opt.as_deref(),
+            verified_sid.as_deref(),
+        );
+        if let Some(drift_notice) =
+            format_drift_notice_once_for_workspace(&ws, session_id.as_deref())
+        {
+            eprintln!("{drift_notice}");
+        }
+        let recall_out = fetch_hook_recall_classified(
+            &ws,
+            "",
+            session_id,
+            compaction_epoch,
+            Vec::new(),
+            socket,
+            true,
+        );
+        (
+            recall_out.xml,
+            recall_out.outcome_kind,
+            recall_out.code_db_timed_out,
+        )
+    } else {
+        (None, "ood_abstained", false)
+    };
+    crate::quality_metrics::record_pre_invocation_metric_with_code_db_timeout(
+        harness,
+        started.elapsed().as_secs_f64() * 1000.0,
+        false,
         outcome_kind,
         xml_opt.as_deref(),
         code_db_timed_out,
@@ -834,7 +927,7 @@ mod tests {
             "HELLO rejected (PEER_CRED_DENIED): uid mismatch",
         );
         for _ in 0..3 {
-            let out = classify_auth_or_protocol_error(&auth_err, &dir, query, sid, None);
+            let out = classify_auth_or_protocol_error(&auth_err, &dir, query, sid, None, false);
             assert!(out.xml.is_none());
             assert!(!out.allow_step_commit);
         }
@@ -849,7 +942,7 @@ mod tests {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "UDS handshake timed out");
         let mut tripped_fallback = false;
         for _ in 0..4 {
-            let out = classify_auth_or_protocol_error(&timeout_err, &dir, query, sid, None);
+            let out = classify_auth_or_protocol_error(&timeout_err, &dir, query, sid, None, false);
             if out.allow_step_commit && out.xml.is_some() {
                 tripped_fallback = true;
                 break;
@@ -866,7 +959,8 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             "HELLO rejected (POLICY_EGRESS_DENIED): POLICY_TAMPER_DETECTED: invalid locked egress_mode",
         );
-        let tamper_out = classify_auth_or_protocol_error(&tamper_wrapped, &dir, query, sid, None);
+        let tamper_out =
+            classify_auth_or_protocol_error(&tamper_wrapped, &dir, query, sid, None, false);
         assert_eq!(tamper_out.outcome_kind, "policy_tamper");
 
         reset_timeout_circuit_breaker(&dir, sid, query);

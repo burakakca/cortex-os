@@ -30,6 +30,7 @@ use super::governance_bypass_rules::{
     github_approval_label_hit, is_multiplexer_cmd, max_depth_hit, multiplexer_escape_hit,
     mutating_cortex_hit,
 };
+use super::powershell::has_powershell_encoded_command;
 #[cfg(test)]
 use super::cortex_cli_policy::{
     CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS, MUTATING_FORBIDDEN_CLI_PATHS, READ_ONLY_SAFE_SPECS,
@@ -162,7 +163,19 @@ pub(crate) fn scan_host_inline_script_governance(code: &str) -> Option<GovBypass
 fn is_net_or_script_tool(base_low: &str) -> bool {
     is_python_cmd(base_low)
         || is_inline_code_interpreter(base_low)
-        || matches!(base_low, "gh" | "curl" | "wget" | "http")
+        || matches!(
+            base_low,
+            "gh" | "gh.exe"
+                | "curl"
+                | "curl.exe"
+                | "wget"
+                | "wget.exe"
+                | "http"
+                | "irm"
+                | "invoke-restmethod"
+                | "iwr"
+                | "invoke-webrequest"
+        )
 }
 
 pub(super) fn resolve_simple_echo_subst_word(raw_word: &str) -> Option<String> {
@@ -237,7 +250,24 @@ fn scan_nested_shell_child(
     let mut sh = shadowed.to_vec();
     let mut et = eval_tainted;
     let mut vs = vars.clone();
-    detect_governance_bypass_inner(&parse_shell_command(code), code, depth + 1, &mut sh, &mut et, &mut vs)
+    if let Some(hit) = detect_governance_bypass_inner(&parse_shell_command(code), code, depth + 1, &mut sh, &mut et, &mut vs) {
+        return Some(hit);
+    }
+    for norm in [
+        super::powershell_norm::normalize_powershell_command(code),
+        super::powershell_norm::expand_powershell_whitespace_escapes(code),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut sh2 = shadowed.to_vec();
+        let mut et2 = eval_tainted;
+        let mut vs2 = vars.clone();
+        if let Some(hit) = detect_governance_bypass_inner(&parse_shell_command(&norm), &norm, depth + 1, &mut sh2, &mut et2, &mut vs2) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 fn scan_nested_shell_in_place(
@@ -260,6 +290,10 @@ fn check_cortex_subcmd(
     check_cortex_shell_words(words, idx, meta, exec_redir_tainted)
 }
 
+fn is_cortex_bin_name(base_low: &str) -> bool {
+    matches!(base_low, "cortex" | "cortex.exe")
+}
+
 fn detect_governance_bypass_inner(
     parsed: &ParsedShell,
     raw_cmd: &str,
@@ -268,6 +302,13 @@ fn detect_governance_bypass_inner(
     eval_tainted: &mut bool,
     vars: &mut HashMap<String, String>,
 ) -> Option<GovBypassHit> {
+    if has_powershell_encoded_command(parsed) {
+        return Some(GovBypassHit {
+            rule_id: "guard.governance.powershell-encoded",
+            matched_token: Some("-EncodedCommand".to_string()),
+            reason: "POLICY_TAMPER_DETECTED: encoded PowerShell command execution (`-EncodedCommand` / `-enc`) is forbidden. Run explicit plain commands or ask the human user.".to_string(),
+        });
+    }
     merge_shadowed(shadowed, &parsed.shadowed_cmds);
     let metas = summarize_commands(parsed);
     let has_config_env = parsed.words.iter().any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
@@ -316,6 +357,12 @@ fn detect_governance_bypass_inner(
                 cursor.eval_args.clear();
                 *eval_tainted = true;
                 if let Some(hit) = scan_nested_shell_in_place(&joined, depth, shadowed, eval_tainted, vars) {
+                    return Some(hit);
+                }
+            }
+            if !cursor.pwsh_cmd_args.is_empty() {
+                let joined = std::mem::take(&mut cursor.pwsh_cmd_args).join(" ");
+                if let Some(hit) = scan_nested_shell_child(&joined, depth, shadowed, *eval_tainted, vars) {
                     return Some(hit);
                 }
             }
@@ -373,29 +420,36 @@ fn detect_governance_bypass_inner(
         let effective_cmd_pos = word.is_cmd_pos || unwrapped_cmd_idx == Some(idx);
         let var_expanded_cortex = effective_cmd_pos
             && expand_known_vars(&word.assembled, vars)
-                .is_some_and(|exp| cmd_base_lower(&exp) == "cortex");
+                .is_some_and(|exp| is_cortex_bin_name(&cmd_base_lower(&exp)));
         let subst_resolved = word
             .had_cmd_subst
             .then(|| resolve_simple_echo_subst_word(&word.assembled))
             .flatten();
         let subst_is_known_other = subst_resolved
             .as_deref()
-            .is_some_and(|s| cmd_base_lower(s) != "cortex" && !s.contains(['$', '`', '\'', '"', '\\']));
-        let is_cortex = base_low == "cortex"
+            .is_some_and(|s| !is_cortex_bin_name(&cmd_base_lower(s)) && !s.contains(['$', '`', '\'', '"', '\\']));
+        let is_cortex = is_cortex_bin_name(&base_low)
             || var_expanded_cortex
             || (effective_cmd_pos
                 && ((word.had_cmd_subst
                     && (word.nested_cmds.iter().any(|n| n.to_ascii_lowercase().contains("cortex"))
-                        || subst_resolved.as_deref().is_some_and(|s| cmd_base_lower(s) == "cortex")
+                        || subst_resolved.as_deref().is_some_and(|s| is_cortex_bin_name(&cmd_base_lower(s)))
                         || (!subst_is_known_other && cortex_args_look_mutating(&parsed.words, idx))))
                     || (word.has_unquoted_glob && glob_matches_cortex(&word.assembled))
                     || deobfuscate_variants(&word.assembled).variants.iter().any(|v| {
-                        cmd_base_lower(v) == "cortex" || (word.has_unquoted_glob && glob_matches_cortex(v))
+                        is_cortex_bin_name(&cmd_base_lower(v)) || (word.has_unquoted_glob && glob_matches_cortex(v))
                     })));
         if is_cortex && (effective_cmd_pos || cmd_has_interp) {
             if let Some(hit) = check_cortex_subcmd(&parsed.words, idx, &metas[word.cmd_idx], exec_redir_tainted) { return Some(hit); }
             if effective_cmd_pos && cmd_has_xargs {
                 return Some(mutating_cortex_hit("xargs"));
+            }
+            if matches!(cursor.active_cmd(), Some("start-process" | "saps" | "start"))
+                && parsed.words[..idx]
+                    .iter()
+                    .any(|w| w.cmd_idx == word.cmd_idx && !w.is_cmd_pos && !w.is_env_assign && !w.is_redir_target && !w.is_fd_dup)
+            {
+                return Some(mutating_cortex_hit("Start-Process"));
             }
         }
 
@@ -514,6 +568,12 @@ fn detect_governance_bypass_inner(
     if !cursor.eval_args.is_empty() {
         *eval_tainted = true;
         if let Some(hit) = scan_nested_shell_in_place(&cursor.eval_args.join(" "), depth, shadowed, eval_tainted, vars) {
+            return Some(hit);
+        }
+    }
+    if !cursor.pwsh_cmd_args.is_empty() {
+        let joined = std::mem::take(&mut cursor.pwsh_cmd_args).join(" ");
+        if let Some(hit) = scan_nested_shell_child(&joined, depth, shadowed, *eval_tainted, vars) {
             return Some(hit);
         }
     }

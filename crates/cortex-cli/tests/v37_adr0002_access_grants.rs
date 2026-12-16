@@ -1762,14 +1762,22 @@ fn tm22_session_grant_parity_across_all_six_harness_adapters() {
     fs::write(ws.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
     let _ = git_init_and_commit(&ws);
 
-    // Precondition check: `HookCursorEvent::PreToolUse` maps to `StatelessZeroDb`.
-    let cursor_cmd = Commands::HookCursor(HookCursorArgs {
-        self_test: false,
-        event: Some(HookCursorEvent::PreToolUse),
-        db: None,
-        socket: None,
-    });
-    assert_eq!(cursor_cmd.init_policy(), CommandInitPolicy::StatelessZeroDb);
+    // Precondition check: interactive Cursor hooks map to `StatelessZeroDb`.
+    for ev in [
+        HookCursorEvent::SessionStart,
+        HookCursorEvent::BeforePrompt,
+        HookCursorEvent::BeforeReadFile,
+        HookCursorEvent::BeforeShell,
+        HookCursorEvent::PreToolUse,
+    ] {
+        let cursor_cmd = Commands::HookCursor(HookCursorArgs {
+            self_test: false,
+            event: Some(ev),
+            db: None,
+            socket: None,
+        });
+        assert_eq!(cursor_cmd.init_policy(), CommandInitPolicy::StatelessZeroDb);
+    }
 
     let now = current_unix_secs();
     let sid = "sess-tm22-all-6";
@@ -1840,13 +1848,213 @@ fn tm22_session_grant_parity_across_all_six_harness_adapters() {
         let ok_out = run_cli_with_stdin(args, &ws, &home, &cortex_home, &[], Some(&ok_p));
         assert_eq!(ok_out.status.code(), Some(i32::from(EXIT_OK)));
         let ok_v: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
-        assert_eq!(ok_v.pointer(ptr).and_then(Value::as_str), Some("allow"), "TM-22 {args:?} allow");
+        if args[0] == "hook-claude" {
+            assert_eq!(ok_v, json!({}), "TM-22 {args:?} pass-through");
+        } else {
+            assert_eq!(ok_v.pointer(ptr).and_then(Value::as_str), Some("allow"), "TM-22 {args:?} allow");
+        }
 
         let bad_out = run_cli_with_stdin(args, &ws, &home, &cortex_home, &[], Some(&bad_p));
         assert_eq!(bad_out.status.code(), Some(i32::from(EXIT_OK)));
         let bad_v: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
         assert_eq!(bad_v.pointer(ptr).and_then(Value::as_str), Some("deny"), "TM-22 {args:?} deny");
     }
+
+    let claude_malformed = run_cli_with_stdin(
+        &["hook-claude", "pre-tool-use"],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        None,
+    );
+    assert_eq!(claude_malformed.status.code(), Some(i32::from(EXIT_OK)));
+    let malformed_v: Value = serde_json::from_slice(&claude_malformed.stdout).unwrap();
+    assert_eq!(
+        malformed_v.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str),
+        Some("deny"),
+        "Claude pre-tool-use must fail closed on empty/malformed stdin"
+    );
+
+    // Cursor `before-read-file` CLI streaming contract: denies `.env` with strict 2-key envelope,
+    // allows benign workspace file with `{"permission":"allow"}`, and `before-prompt` emits `{"continue":true}`.
+    fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(ws.join("Cargo.lock"), "lock\n").unwrap();
+    let cur_read_deny = run_cli_with_stdin(
+        &["hook-cursor", "before-read-file"],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        Some(&json!({ "workspace_roots": [ws_s], "file_path": ".env", "content": "SECRET=1" })),
+    );
+    assert_eq!(cur_read_deny.status.code(), Some(i32::from(EXIT_OK)));
+    let cur_read_deny_v: Value = serde_json::from_slice(&cur_read_deny.stdout).unwrap();
+    assert_eq!(cur_read_deny_v["permission"], "deny");
+    assert_eq!(cur_read_deny_v.as_object().unwrap().len(), 2);
+
+    let cur_read_ok = run_cli_with_stdin(
+        &["hook-cursor", "before-read-file"],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        Some(&json!({ "workspace_roots": [ws_s], "file_path": "Cargo.lock", "content": "lock" })),
+    );
+    assert_eq!(cur_read_ok.status.code(), Some(i32::from(EXIT_OK)));
+    let cur_read_ok_v: Value = serde_json::from_slice(&cur_read_ok.stdout).unwrap();
+    assert_eq!(cur_read_ok_v, json!({ "permission": "allow" }));
+
+    let cur_bp = run_cli_with_stdin(
+        &["hook-cursor", "before-prompt"],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        Some(&json!({ "workspace_roots": [ws_s], "prompt": "hello" })),
+    );
+    assert_eq!(cur_bp.status.code(), Some(i32::from(EXIT_OK)));
+    let cur_bp_v: Value = serde_json::from_slice(&cur_bp.stdout).unwrap();
+    assert_eq!(cur_bp_v, json!({ "continue": true }));
+}
+
+#[test]
+fn tm22_cursor_before_read_file_session_and_tier2b_once_grants() {
+    let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("tm22-cur-read");
+    fs::write(ws.join("README.md"), "# Test\n").unwrap();
+    fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    let c = cortex_core::build_constitution_from_template(
+        cortex_core::PolicyTemplateKind::Strict,
+        Some("tm22-cur-read"),
+    );
+    c.write_to_workspace_nofollow(&ws).unwrap();
+    let lock = cortex_core::compute_policy_lock(
+        &ws,
+        &cortex_core::PolicyControls::from_template(cortex_core::PolicyTemplateKind::Strict),
+        &[],
+    )
+    .expect("strict policy lock");
+    cortex_core::write_policy_lock_nofollow(&ws, &lock).unwrap();
+    let _ = git_init_and_commit(&ws);
+
+    let ws_s = ws.to_string_lossy().into_owned();
+    let now = current_unix_secs();
+    let sid = "sess-tm22-cursor-read";
+
+    // Under `strict_grant_required`, external non-secret host reads require a Tier-2A FsRead grant.
+    let ext_dir = home.join("external_specs/project");
+    fs::create_dir_all(&ext_dir).unwrap();
+    let ext_spec = ext_dir.join("design.md");
+    fs::write(&ext_spec, "# Design\n").unwrap();
+    let ext_spec_s = ext_spec.to_string_lossy().into_owned();
+    let strict_policy = cortex_core::RepoPathPolicy::from_controls(&lock.effective_controls)
+        .expect("strict policy");
+    let ext_cls = cortex_cli::grants::classify_target_for_workspace_with_policy(
+        &ext_spec_s,
+        &ws,
+        Some(&home),
+        Some(&cortex_home),
+        &strict_policy,
+    )
+    .expect("classify external read under strict_grant_required");
+    assert_eq!(ext_cls.tier, GrantTier::Tier2Grantable);
+    let ws_ns = resolve_workspace_namespace(&ws, None);
+    mint_grant_into_store(
+        &grants_dir,
+        None,
+        &ws_ns,
+        None,
+        ext_cls.tier,
+        GrantCapability::FsRead,
+        GrantTarget::Path {
+            canonical_path: ext_cls.canonical_path,
+            recursive: false,
+            anchor_ancestor: ext_cls.anchor_ancestor,
+            rel_tail: ext_cls.rel_tail,
+        },
+        GrantDuration::Session {
+            session_id: sid.to_string(),
+            hard_cap_secs: SESSION_GRANT_HARD_CAP_SECS,
+        },
+        "ADR-0002 TM-22 session FsRead grant",
+        "human_tty_pin",
+        Some(now + SESSION_GRANT_HARD_CAP_SECS),
+        Some(format_unix_to_rfc3339_utc(now + SESSION_GRANT_HARD_CAP_SECS)),
+        now,
+    )
+    .expect("mint external strict FsRead session grant");
+    for ok_session_payload in [
+        json!({ "workspace_roots": [ws_s], "session_id": sid, "file_path": ext_spec_s, "content": "# Design\n" }),
+        json!({ "workspace_roots": [ws_s], "conversation_id": sid, "file_path": ext_spec_s, "content": "# Design\n" }),
+    ] {
+        let out = run_cli_with_stdin(
+            &["hook-cursor", "before-read-file"],
+            &ws,
+            &home,
+            &cortex_home,
+            &[],
+            Some(&ok_session_payload),
+        );
+        assert_eq!(out.status.code(), Some(i32::from(EXIT_OK)));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v, json!({ "permission": "allow" }), "session FsRead grant must allow: {ok_session_payload}");
+    }
+    for bad_session_payload in [
+        json!({ "workspace_roots": [ws_s], "session_id": "wrong", "file_path": ext_spec_s, "content": "# Design\n" }),
+        json!({ "workspace_roots": [ws_s], "file_path": ext_spec_s, "content": "# Design\n" }),
+    ] {
+        let out = run_cli_with_stdin(
+            &["hook-cursor", "before-read-file"],
+            &ws,
+            &home,
+            &cortex_home,
+            &[],
+            Some(&bad_session_payload),
+        );
+        assert_eq!(out.status.code(), Some(i32::from(EXIT_OK)));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["permission"], "deny", "wrong/missing session must deny: {bad_session_payload}");
+        assert_eq!(v.as_object().unwrap().len(), 2);
+    }
+
+    // Tier-2B `.env` `--once` FsRead grant allows exactly once and denies subsequent reads.
+    mint_path_grant(
+        &grants_dir,
+        None,
+        &ws,
+        &home,
+        &cortex_home,
+        ".env",
+        GrantCapability::FsRead,
+        false,
+        GrantDuration::Once { max_idle_secs: 600 },
+        Some(now + 600),
+        now,
+    );
+    let env_once_allow = run_cli_with_stdin(
+        &["hook-cursor", "before-read-file"],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        Some(&json!({ "workspace_roots": [ws_s], "session_id": sid, "file_path": ".env", "content": "SECRET=1" })),
+    );
+    assert_eq!(env_once_allow.status.code(), Some(i32::from(EXIT_OK)));
+    let env_once_allow_v: Value = serde_json::from_slice(&env_once_allow.stdout).unwrap();
+    assert_eq!(env_once_allow_v, json!({ "permission": "allow" }));
+
+    let env_once_consumed = run_cli_with_stdin(
+        &["hook-cursor", "before-read-file"],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        Some(&json!({ "workspace_roots": [ws_s], "session_id": sid, "file_path": ".env", "content": "SECRET=1" })),
+    );
+    assert_eq!(env_once_consumed.status.code(), Some(i32::from(EXIT_OK)));
+    let env_once_consumed_v: Value = serde_json::from_slice(&env_once_consumed.stdout).unwrap();
+    assert_eq!(env_once_consumed_v["permission"], "deny");
+    assert_eq!(env_once_consumed_v.as_object().unwrap().len(), 2);
 }
 
 #[test]

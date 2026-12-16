@@ -468,10 +468,30 @@ fn p3_3_offline_and_online_pre_invocation_dedup_and_compaction_epoch_reinject() 
         session_id: Some("online-s1".to_string()),
         active_paths: Vec::new(),
         compaction_epoch: Some("count=1".to_string()),
+        session_bootstrap: false,
     };
-    let roundtrip: RecallContextRequest =
-        serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
+    let req_wire = serde_json::to_string(&req).unwrap();
+    assert!(
+        !req_wire.contains("session_bootstrap"),
+        "N-1 compatibility: session_bootstrap=false must be omitted on the wire: {req_wire}"
+    );
+    let roundtrip: RecallContextRequest = serde_json::from_str(&req_wire).unwrap();
     assert_eq!(roundtrip, req);
+    let boot_req = RecallContextRequest {
+        session_bootstrap: true,
+        ..req.clone()
+    };
+    let boot_wire = serde_json::to_string(&boot_req).unwrap();
+    assert!(boot_wire.contains("\"session_bootstrap\":true"));
+    assert_eq!(
+        serde_json::from_str::<RecallContextRequest>(&boot_wire).unwrap(),
+        boot_req
+    );
+    let legacy_wire: RecallContextRequest = serde_json::from_str(
+        r#"{"query":"SQL parameters","token_budget":1200,"session_id":"online-s1"}"#,
+    )
+    .unwrap();
+    assert!(!legacy_wire.session_bootstrap);
 
     let cache = SessionDedupCache::with_boot_secret([0x77u8; 32]);
     let env = RecallEnvelopeData {

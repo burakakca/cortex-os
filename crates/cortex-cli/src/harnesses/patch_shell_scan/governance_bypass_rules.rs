@@ -190,7 +190,7 @@ fn detect_cortex_bypass_in_subtokens_with_raw(
                 return Some(multiplexer_escape_hit(&base_low));
             }
         }
-        if base_low == "cortex" && (is_cmd || saw_interp) {
+        if matches!(base_low.as_str(), "cortex" | "cortex.exe") && (is_cmd || saw_interp) {
             if force_interp
                 && let Some(raw_code) = raw_code_opt
             {

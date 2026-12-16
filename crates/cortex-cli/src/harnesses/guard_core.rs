@@ -25,11 +25,15 @@ pub use crate::harnesses::guard_policy::is_protected_governance_path_with_policy
 use crate::harnesses::harness_runtime_paths::{
     is_authorized_harness_runtime_target, is_suppression_exempt_runtime_artifact,
 };
-use crate::harnesses::patch_shell_scan::protected_targets::scan_shell_targets_and_checks_with_cwd;
+use crate::harnesses::patch_shell_scan::protected_targets::scan_shell_targets_and_checks_with_mode;
 use crate::harnesses::patch_shell_scan::{
-    ScanIntent, collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
-    evaluate_git_local_write_command_with_cwd, extract_unified_patch_target_paths_for_ws,
-    parse_shell_command,
+    INVALID_MCP_SERVER_SENTINEL, ScanIntent, collect_envelope_cwds,
+    collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
+    evaluate_git_local_write_command_with_cwd, expand_powershell_whitespace_escapes,
+    extract_shell_args_cwd, extract_top_level_mcp_server_name,
+    extract_unified_patch_target_paths_for_ws, is_dedicated_powershell_tool,
+    is_relative_target_str, normalize_powershell_command, parse_shell_command,
+    rebase_relative_targets_with_cwd, should_normalize_powershell,
 };
 pub use crate::harnesses::patch_shell_scan::{
     contains_inline_suppression, contains_inline_suppression_comment,
@@ -38,14 +42,13 @@ pub use crate::harnesses::patch_shell_scan::{
     scan_command_subtokens,
 };
 use crate::harnesses::path_policy::{
-    PathContext, extract_ws_rel_segments_ctx, is_allowed_read_only_skill_path_ctx,
+    PathContext, is_allowed_read_only_skill_path_ctx,
     is_protected_ancestor_dir_ctx, is_protected_governance_path_ctx,
     is_secret_or_external_path_ctx, is_suppression_exempt_non_code_path_ctx,
 };
 pub use crate::harnesses::path_policy::{
     is_protected_governance_path, is_suppression_exempt_non_code_path,
 };
-use cortex_core::grants::tiers::classify_ws_rel_segments_with_policy;
 use cortex_core::grants::{GrantCapability, GrantTier, validate_canonical_target_scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -85,7 +88,7 @@ pub(crate) fn is_read_only_tool_name(tool_name: &str) -> bool {
 }
 
 /// Verify that a `PreToolUse` / `BeforeTool` matcher accepts `*`/`.*` or covers every required
-/// tool/pattern alternative separated by `|` (`DOC-08`).
+/// tool/pattern alternative separated by `|` (`DOC-08`), rejecting regex grouping/lookaround tricks.
 pub(crate) fn matcher_covers_required(actual: &str, required: &[&str]) -> bool {
     let trimmed = actual.trim();
     if matches!(trimmed, "*" | ".*") {
@@ -95,7 +98,12 @@ pub(crate) fn matcher_covers_required(actual: &str, required: &[&str]) -> bool {
         return false;
     }
     let alts: Vec<&str> = trimmed.split('|').collect();
-    if alts.iter().any(|a| a.is_empty()) {
+    if alts.iter().any(|a| {
+        a.is_empty()
+            || !a
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'*' | b':'))
+    }) {
         return false;
     }
     required.iter().all(|req| alts.contains(req))
@@ -193,6 +201,7 @@ pub(crate) fn collect_file_and_dir_phase1_pub(
     harness_opt: Option<HarnessId>,
     files: &[&str],
     dirs: &[&str],
+    cwd_dirs: &[&str],
     tool_name: &str,
     payload: &Value,
     has_shell_cmd: bool,
@@ -207,6 +216,7 @@ pub(crate) fn collect_file_and_dir_phase1_pub(
         harness_opt,
         files,
         dirs,
+        cwd_dirs,
         tool_name,
         payload,
         has_shell_cmd,
@@ -221,26 +231,25 @@ pub(crate) fn collect_file_and_dir_phase1_pub(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_shell_command_phase1_pub(
-    cmd_str: &str,
-    tool_name: &str,
-    ctx: &PathContext<'_>,
-    shell_cwd_rel: Option<&[String]>,
-    shell_cwd_tainted: bool,
-    ws_canon: &str,
-    home_roots: &[String],
-    cortex_home_opt: Option<&Path>,
+    cmd_str: &str, tool_name: &str, ctx: &PathContext<'_>, shell_cwd_rel: Option<&[String]>,
+    shell_cwd_tainted: bool, ws_canon: &str, home_roots: &[String], cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
-    collect_shell_command_phase1(
-        cmd_str,
-        tool_name,
-        ctx,
-        shell_cwd_rel,
-        shell_cwd_tainted,
-        ws_canon,
-        home_roots,
-        cortex_home_opt,
-        candidates,
+    collect_shell_command_phase1_mode(
+        cmd_str, tool_name, ctx, shell_cwd_rel, shell_cwd_tainted, true, ws_canon, home_roots,
+        cortex_home_opt, candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_workflow_script_shell_phase1_pub(
+    code: &str, tool_name: &str, ctx: &PathContext<'_>, shell_cwd_rel: Option<&[String]>,
+    shell_cwd_tainted: bool, ws_canon: &str, home_roots: &[String], cortex_home_opt: Option<&Path>,
+    candidates: &mut Vec<Tier2Candidate>,
+) -> Option<PreToolUseDecision> {
+    collect_shell_command_phase1_mode(
+        code, tool_name, ctx, shell_cwd_rel, shell_cwd_tainted, false, ws_canon, home_roots,
+        cortex_home_opt, candidates,
     )
 }
 
@@ -353,6 +362,7 @@ fn collect_file_and_dir_phase1(
     harness_opt: Option<HarnessId>,
     files: &[&str],
     dirs: &[&str],
+    cwd_dirs: &[&str],
     tool_name: &str,
     payload: &Value,
     has_shell_cmd: bool,
@@ -450,74 +460,83 @@ fn collect_file_and_dir_phase1(
             return Some(dec);
         }
     }
+    for &d in cwd_dirs {
+        if flagged(d)
+            && let Some(dec) = classify_protected_candidate(
+                d,
+                "guard.path.protected-dir",
+                cap,
+                true,
+                ctx,
+                ws_canon,
+                home_roots,
+                cortex_home_opt,
+                candidates,
+            )
+        {
+            return Some(dec);
+        }
+    }
     None
 }
 
-fn find_shell_args_cwd_str(val: &Value, depth: usize, is_top_level: bool) -> Option<&str> {
-    if depth > 8 {
-        return None;
-    }
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let ks = k.as_str();
-                if let Some(s) = v.as_str() {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty()
-                        && (matches!(ks, "cwd_override" | "workdir")
-                            || (matches!(ks, "cwd" | "Cwd" | "worktree")
-                                && !(is_top_level && depth == 0)))
-                    {
-                        return Some(trimmed);
-                    }
-                } else if (v.is_object() || v.is_array())
-                    && let Some(found) = find_shell_args_cwd_str(v, depth + 1, is_top_level)
-                {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => arr
-            .iter()
-            .find_map(|item| find_shell_args_cwd_str(item, depth + 1, is_top_level)),
-        _ => None,
-    }
-}
-
-fn extract_shell_args_cwd(
-    args: &Value,
-    is_top_level_payload: bool,
-    ctx: &PathContext<'_>,
-) -> (Option<Vec<String>>, bool) {
-    let Some(raw_cwd) = find_shell_args_cwd_str(args, 0, is_top_level_payload) else {
-        return (None, false);
-    };
-    if let Some(segs) = extract_ws_rel_segments_ctx(raw_cwd, ctx) {
-        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        let tainted = !refs.is_empty()
-            && classify_ws_rel_segments_with_policy(&refs, &ctx.policy)
-                != GrantTier::NormalWorkspace;
-        (Some(segs), tainted)
-    } else {
-        (None, true)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn collect_shell_command_phase1(
+fn collect_shell_command_phase1_mode(
     cmd_str: &str,
     tool_name: &str,
     ctx: &PathContext<'_>,
     initial_cwd_rel: Option<&[String]>,
     initial_cwd_tainted: bool,
+    strict_syntax: bool,
+    ws_canon: &str,
+    home_roots: &[String],
+    cortex_home_opt: Option<&Path>,
+    candidates: &mut Vec<Tier2Candidate>,
+) -> Option<PreToolUseDecision> {
+    let runs_ps_first = is_dedicated_powershell_tool(tool_name);
+    let do_ps = runs_ps_first
+        || !strict_syntax
+        || should_normalize_powershell(tool_name, cmd_str);
+    let norm_ps = do_ps.then(|| normalize_powershell_command(cmd_str)).flatten();
+    let ws_ps = do_ps.then(|| expand_powershell_whitespace_escapes(cmd_str)).flatten();
+    let variants: [Option<&str>; 3] = if runs_ps_first {
+        [
+            Some(norm_ps.as_deref().unwrap_or(cmd_str)),
+            norm_ps.as_ref().map(|_| cmd_str),
+            ws_ps.as_deref(),
+        ]
+    } else {
+        [Some(cmd_str), norm_ps.as_deref(), ws_ps.as_deref()]
+    };
+    for (idx, candidate) in variants.into_iter().flatten().enumerate() {
+        let strict = strict_syntax && idx == 0;
+        if let Some(dec) = collect_shell_command_phase1_once(
+            candidate, tool_name, ctx, initial_cwd_rel, initial_cwd_tainted, strict, ws_canon,
+            home_roots, cortex_home_opt, candidates,
+        ) {
+            return Some(dec);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_shell_command_phase1_once(
+    cmd_str: &str,
+    tool_name: &str,
+    ctx: &PathContext<'_>,
+    initial_cwd_rel: Option<&[String]>,
+    initial_cwd_tainted: bool,
+    strict_syntax: bool,
     ws_canon: &str,
     home_roots: &[String],
     cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
     let parsed = parse_shell_command(cmd_str);
-    let scan = scan_shell_targets_and_checks_with_cwd(&parsed, ctx, initial_cwd_rel, initial_cwd_tainted);
+    let scan = scan_shell_targets_and_checks_with_mode(
+        &parsed, ctx, initial_cwd_rel, initial_cwd_tainted, strict_syntax,
+    );
     if scan.suppression_hit {
         return Some(PreToolUseDecision::deny_with_diag(
             "guard.suppression.shell-comment",
@@ -707,9 +726,9 @@ fn evaluate_pre_tool_use_inner(
     let ws_canon = canonical_workspace_root_str(ws_root);
     let home_roots = collect_home_roots(home_dir_opt);
 
-    // ADR-0014 §1: Specialized evaluators for `manage_task`, `read_resource`, and `run_workflow`.
+    // Specialized evaluators for `manage_task`, `read_resource`, and `run_workflow` / `Workflow`.
     let tool_low = tool_name.trim().to_ascii_lowercase();
-    if matches!(tool_low.as_str(), "manage_task" | "read_resource" | "run_workflow") {
+    if matches!(tool_low.as_str(), "manage_task" | "read_resource" | "run_workflow" | "workflow") {
         let is_ro_special = tool_low == "read_resource";
         if !is_ro_special
             && let Some(ref policy_err) = loaded_policy.tamper_error
@@ -743,12 +762,25 @@ fn evaluate_pre_tool_use_inner(
         );
     }
 
-    let (mut targets, mut dir_targets, mut contents, mut patch_texts, mut shell_cmds) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut targets, mut dir_targets, mut cwd_targets, mut contents, mut patch_texts, mut shell_cmds) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mcp_server_name = match extract_top_level_mcp_server_name(payload, Some(ws_root)) {
+        Ok(srv) => srv,
+        Err(()) => Some(INVALID_MCP_SERVER_SENTINEL),
+    };
+    let is_top_level_payload = std::ptr::eq(args, payload);
+    let is_before_mcp_event = payload
+        .get("hook_event_name")
+        .or_else(|| payload.get("hookEventName"))
+        .and_then(Value::as_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("beforeMCPExecution"));
+    let require_verified_server =
+        matches!(harness_opt, Some(HarnessId::Cursor | HarnessId::Pi)) || is_before_mcp_event;
     let first_party_ro_mcp = collect_file_targets_and_contents_with_cmds(
-        tool_name, args, std::ptr::eq(args, payload), harness_opt == Some(HarnessId::Claude),
-        &mut targets, &mut dir_targets, &mut contents, &mut patch_texts, &mut shell_cmds,
-        &loaded_policy.policy,
+        tool_name, args, mcp_server_name, is_top_level_payload,
+        harness_opt == Some(HarnessId::Claude), require_verified_server,
+        &mut targets, &mut dir_targets, &mut cwd_targets, &mut contents, &mut patch_texts,
+        &mut shell_cmds, &loaded_policy.policy,
     );
 
     let mut extracted_patch_paths = Vec::new();
@@ -833,10 +865,43 @@ fn evaluate_pre_tool_use_inner(
         return dec;
     }
 
+    let has_rel_target = all_files.iter().any(|t| is_relative_target_str(t))
+        || dir_targets.iter().any(|d| is_relative_target_str(d));
+    if !is_top_level_payload {
+        let include_soft_envelope =
+            has_shell_cmd || has_rel_target || (all_files.is_empty() && dir_targets.is_empty());
+        collect_envelope_cwds(payload, include_soft_envelope, &mut cwd_targets);
+    }
+    let cwd_info = extract_shell_args_cwd(payload, args, is_top_level_payload, &ctx);
+    if cwd_info.tainted
+        && cwd_info.rel.is_none()
+        && (!all_files.is_empty() || !dir_targets.is_empty())
+        && (!cwd_info.envelope_only || has_rel_target)
+    {
+        return deny_tier1_invariant(
+            "guard.path.tainted-cwd",
+            tool_name,
+            "unresolved, broken-symlink, or conflicting working directory cannot be trusted for file operations",
+        );
+    }
+    let rebased_files: Vec<String> = cwd_info
+        .rel
+        .as_deref()
+        .map(|rel| rebase_relative_targets_with_cwd(&all_files, rel))
+        .unwrap_or_default();
+    let rebased_dirs: Vec<String> = cwd_info
+        .rel
+        .as_deref()
+        .map(|rel| rebase_relative_targets_with_cwd(&dir_targets, rel))
+        .unwrap_or_default();
+    all_files.extend(rebased_files.iter().map(String::as_str));
+    dir_targets.extend(rebased_dirs.iter().map(String::as_str));
+
     if let Some(dec) = collect_file_and_dir_phase1(
         harness_opt,
         &all_files,
         &dir_targets,
+        &cwd_targets,
         tool_name,
         payload,
         has_shell_cmd,
@@ -850,18 +915,14 @@ fn evaluate_pre_tool_use_inner(
         return dec;
     }
 
-    let (shell_cwd_rel, shell_cwd_tainted) = if has_shell_cmd {
-        extract_shell_args_cwd(args, std::ptr::eq(args, payload), &ctx)
-    } else {
-        (None, false)
-    };
     for cmd_str in &shell_cmds {
-        if let Some(dec) = collect_shell_command_phase1(
+        if let Some(dec) = collect_shell_command_phase1_mode(
             cmd_str,
             tool_name,
             &ctx,
-            shell_cwd_rel.as_deref(),
-            shell_cwd_tainted,
+            cwd_info.rel.as_deref(),
+            cwd_info.tainted,
+            true,
             &ws_canon,
             &home_roots,
             cortex_home_opt,

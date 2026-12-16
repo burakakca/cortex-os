@@ -73,8 +73,12 @@ pub struct HookClaudeArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HookCursorEvent {
+    #[value(name = "session-start")]
+    SessionStart,
     #[value(name = "before-prompt")]
     BeforePrompt,
+    #[value(name = "before-read-file")]
+    BeforeReadFile,
     #[value(name = "before-shell")]
     BeforeShell,
     #[value(name = "pre-tool-use")]

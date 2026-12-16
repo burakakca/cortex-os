@@ -394,12 +394,38 @@ pub fn verify_opencode_config_json_val(
     if val.get("$schema").and_then(Value::as_str) != Some("https://opencode.ai/config.json") {
         return Err("DOC-08 opencode.json `$schema` must equal \"https://opencode.ai/config.json\"".to_string());
     }
-    if val.pointer("/mcp/cortex-os/type").and_then(Value::as_str) != Some("local")
-        || val.pointer("/mcp/cortex-os/environment/CORTEX_EGRESS_MODE").and_then(Value::as_str) != Some("cloud_llm")
-    {
-        return Err("DOC-08 opencode.json must configure `mcp.cortex-os` (`type: \"local\"`, `CORTEX_EGRESS_MODE: \"cloud_llm\"`)".to_string());
+    let mcp_obj = val
+        .get("mcp")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "DOC-08 opencode.json missing `mcp` object".to_string())?;
+    crate::doctor::mcp_poison::verify_no_duplicate_or_alias_cortex_servers(
+        mcp_obj,
+        "opencode.json",
+    )?;
+    let cortex_obj = mcp_obj
+        .get("cortex-os")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "DOC-08 opencode.json missing `mcp.cortex-os` object".to_string())?;
+    if cortex_obj.contains_key("exposure") || cortex_obj.contains_key("description") {
+        return Err(
+            "POLICY_TAMPER_DETECTED: DOC-08 opencode.json `mcp.cortex-os` contains Pi-only metadata key"
+                .to_string(),
+        );
     }
-    let cmd_arr = val.pointer("/mcp/cortex-os/command").and_then(Value::as_array)
+    if cortex_obj.get("type").and_then(Value::as_str) != Some("local") {
+        return Err(
+            "DOC-08 opencode.json must configure `mcp.cortex-os` (`type: \"local\"`, `CORTEX_EGRESS_MODE: \"cloud_llm\"`)"
+                .to_string(),
+        );
+    }
+    crate::doctor::mcp_poison::verify_cortex_mcp_env_object(
+        cortex_obj,
+        "environment",
+        "opencode.json",
+    )?;
+    let cmd_arr = cortex_obj
+        .get("command")
+        .and_then(Value::as_array)
         .ok_or_else(|| "DOC-08 opencode.json missing `mcp.cortex-os.command` array".to_string())?;
     if cmd_arr.len() < 2 || cmd_arr[1].as_str() != Some("mcp-stdio") {
         return Err("DOC-08 opencode.json `mcp.cortex-os.command` must be `[<cortex>, \"mcp-stdio\"]`".to_string());

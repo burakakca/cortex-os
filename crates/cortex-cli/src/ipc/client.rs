@@ -279,14 +279,42 @@ impl IpcClient {
         compaction_epoch: Option<String>,
         active_paths: Vec<String>,
     ) -> io::Result<RecallContextResponse> {
-        let req = IpcRequest::RecallContext(RecallContextRequest {
+        self.recall_context_request(RecallContextRequest {
             query: query.into(),
             namespace,
             token_budget,
             session_id,
             active_paths,
             compaction_epoch,
-        });
+            session_bootstrap: false,
+        })
+        .await
+    }
+
+    pub async fn recall_context_bootstrap(
+        &mut self,
+        namespace: Option<String>,
+        token_budget: usize,
+        session_id: Option<String>,
+        compaction_epoch: Option<String>,
+    ) -> io::Result<RecallContextResponse> {
+        self.recall_context_request(RecallContextRequest {
+            query: String::new(),
+            namespace,
+            token_budget,
+            session_id,
+            active_paths: Vec::new(),
+            compaction_epoch,
+            session_bootstrap: true,
+        })
+        .await
+    }
+
+    async fn recall_context_request(
+        &mut self,
+        payload: RecallContextRequest,
+    ) -> io::Result<RecallContextResponse> {
+        let req = IpcRequest::RecallContext(payload);
         match self.call_rpc(req, self.timeout).await? {
             IpcResponse::RecallContext(out) => Ok(out),
             IpcResponse::Error { code, message } => Err(io::Error::new(

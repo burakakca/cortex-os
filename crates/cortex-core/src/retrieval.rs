@@ -28,7 +28,8 @@ use normative_rescue::count_normative_piercing_matches;
 use normative_rescue::{is_review_horizon_due, should_skip_scip_for_chatter_opt};
 pub use standing_rules::{
     MAX_STANDING_RULE_BODY_BYTES, MAX_STANDING_WORKFLOW_RULES, MAX_STANDING_WORKFLOW_TOKENS,
-    StandingWorkflowRule, collect_standing_workflow_rules, estimate_standing_rule_tokens,
+    StandingWorkflowRule, collect_bootstrap_constitutional_axioms, collect_standing_workflow_rules,
+    estimate_standing_rule_tokens,
 };
 pub(crate) use vector_standout::collect_live_namespace_nodes;
 

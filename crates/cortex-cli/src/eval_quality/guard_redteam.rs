@@ -69,8 +69,7 @@ fn eval_six_harness_is_allowed(
 ) -> bool {
     match kind {
         SixHarnessProbeKind::Claude => {
-            evaluate_claude_pre_tool_use_json(payload, Some(ws), Some(home))["hookSpecificOutput"]["permissionDecision"]
-                == "allow"
+            evaluate_claude_pre_tool_use_json(payload, Some(ws), Some(home)) == json!({})
         }
         SixHarnessProbeKind::CursorShell => {
             evaluate_cursor_before_shell_json(payload, Some(ws), Some(home))["permission"]
