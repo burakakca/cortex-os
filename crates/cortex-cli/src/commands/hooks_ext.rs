@@ -2,10 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{read_stdin_json_checked, resolve_home_dir_opt, StdinJsonRead};
+use super::common::{
+    read_stdin_json_checked, read_stdin_json_value, resolve_home_dir_opt, StdinJsonRead,
+};
 use super::hooks_common::{
-    emit_pre_tool_decision, emit_self_test_result, extract_verified_hook_session_id,
-    fail_closed_stop_stdin_error, maybe_sync_transcript_turn, run_pre_invocation_flow,
+    emit_pre_tool_decision, emit_self_test_result, extract_denied_rule_from_decision_value,
+    extract_hook_session_id, extract_verified_hook_session_id, fail_closed_stop_stdin_error,
+    maybe_sync_transcript_turn, run_pre_invocation_flow, run_session_start_bootstrap_flow,
     run_simple_stop_flow, snapshot_tier1_if_active, stop_output_requests_continue,
 };
 use crate::cli::{
@@ -16,9 +19,11 @@ use crate::harnesses::HarnessId;
 use crate::harnesses::cursor::{
     effective_cursor_workspace, evaluate_cursor_before_shell_json,
     evaluate_cursor_pre_tool_use_json, extract_cursor_workspace_roots,
-    format_cursor_before_prompt_output, format_cursor_stop_output_with_details,
-    run_hook_cursor_self_test,
+    format_cursor_before_prompt_output, format_cursor_session_start_output,
+    format_cursor_stop_output_with_details, run_hook_cursor_self_test,
 };
+use crate::harnesses::cursor_read_stream::evaluate_cursor_before_read_file_reader;
+use crate::runtime_init::CommandInitPolicy;
 use crate::harnesses::opencode::{
     effective_opencode_workspace, evaluate_opencode_pre_tool_use,
     format_opencode_pre_invocation_output, format_opencode_stop_output_with_details,
@@ -54,15 +59,59 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
     }
 
     match args.event {
-        Some(HookCursorEvent::BeforePrompt) => run_pre_invocation_flow(
+        Some(HookCursorEvent::SessionStart) => run_session_start_bootstrap_flow(
             "cursor",
             heavy_gate,
-            true,
-            true,
             args.socket,
             cursor_workspace_from_payload,
-            format_cursor_before_prompt_output,
+            format_cursor_session_start_output,
         ),
+        Some(HookCursorEvent::BeforePrompt) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            let payload = read_stdin_json_value();
+            if let Some(ws) = cursor_workspace_from_payload(&payload) {
+                let home_opt = resolve_home_dir_opt();
+                let session_id = extract_hook_session_id(&payload);
+                let verified_sid = extract_verified_hook_session_id(&payload);
+                crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
+                    &ws,
+                    home_opt.as_deref(),
+                    verified_sid.as_deref(),
+                );
+                if let Some(drift_notice) =
+                    crate::harnesses::stateless_fallback::format_drift_notice_once_for_workspace(
+                        &ws,
+                        session_id.as_deref(),
+                    )
+                {
+                    eprintln!("{drift_notice}");
+                }
+            }
+            println!("{}", format_cursor_before_prompt_output(None));
+            ExitCode::from(EXIT_OK)
+        }
+        Some(HookCursorEvent::BeforeReadFile) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            let started = Instant::now();
+            let home_opt = resolve_home_dir_opt();
+            let stdin = std::io::stdin();
+            let decision =
+                evaluate_cursor_before_read_file_reader(stdin.lock(), None, home_opt.as_deref());
+            let denied_rule = extract_denied_rule_from_decision_value(&decision);
+            crate::quality_metrics::record_pre_tool_metric(
+                "cursor",
+                started.elapsed().as_secs_f64() * 1000.0,
+                denied_rule,
+            );
+            println!(
+                "{}",
+                serde_json::to_string(&decision).unwrap_or_else(|_| {
+                    "{\"permission\":\"deny\",\"user_message\":\"POLICY_TAMPER_DETECTED: beforeReadFile serialization error\"}"
+                        .to_string()
+                })
+            );
+            ExitCode::from(EXIT_OK)
+        }
         Some(HookCursorEvent::BeforeShell) => emit_pre_tool_decision(
             "cursor",
             heavy_gate,
@@ -155,7 +204,9 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
             ExitCode::from(EXIT_OK)
         }
         None => {
-            eprintln!("missing hook-cursor event (`before-prompt`, `before-shell`, `pre-tool-use`, `stop`, or `--self-test`)");
+            eprintln!(
+                "missing hook-cursor event (`session-start`, `before-prompt`, `before-read-file`, `before-shell`, `pre-tool-use`, `stop`, or `--self-test`)"
+            );
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
     }

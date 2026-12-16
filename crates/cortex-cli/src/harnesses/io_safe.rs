@@ -329,6 +329,18 @@ pub fn verify_hook_command_str_for_workspace(
     false
 }
 
+/// Extract the parsed fallback JSON value from a canonical `--oss-contributor` hook wrapper,
+/// returning `None` when `cmd_str` is a direct binary invocation or malformed.
+pub fn extract_oss_hook_fallback_json(cmd_str: &str, expected_subargs: &str) -> Option<Value> {
+    let trimmed = cmd_str.trim();
+    let rest = trimmed.strip_prefix("sh -c 'if command -v ")?;
+    let (bin_spec, after_mid) = rest.split_once(" >/dev/null 2>&1; then exec ")?;
+    let exec_prefix = format!("{bin_spec} {expected_subargs}; fi; printf \"%s\\n\" '\\''");
+    let json_tail = after_mid.strip_prefix(&exec_prefix)?;
+    let fallback_json = json_tail.strip_suffix("'\\'''")?;
+    serde_json::from_str::<Value>(fallback_json).ok()
+}
+
 /// Verify that `cmd_str` invokes `<cortex_bin> <expected_subargs>` directly or via the
 /// canonical `--oss-contributor` POSIX `sh -c` advisory wrapper.
 pub fn verify_hook_command_str(cmd_str: &str, expected_subargs: &str) -> bool {

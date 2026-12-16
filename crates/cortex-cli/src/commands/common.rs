@@ -18,7 +18,15 @@ use std::process::ExitCode;
 
 pub fn resolve_workspace_or_cwd(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     match explicit {
-        Some(p) => Ok(p),
+        Some(p) => {
+            let trimmed = p.to_string_lossy();
+            let trimmed = trimmed.trim();
+            if trimmed.is_empty() || trimmed == "${workspaceFolder}" {
+                std::env::current_dir().map_err(|e| format!("failed to read current_dir: {e}"))
+            } else {
+                Ok(p)
+            }
+        }
         None => std::env::current_dir().map_err(|e| format!("failed to read current_dir: {e}")),
     }
 }

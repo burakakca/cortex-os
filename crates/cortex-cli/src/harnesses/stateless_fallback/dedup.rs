@@ -4,7 +4,7 @@
 
 use super::{
     StatelessCandidatesOutcome, build_policy_tamper_warning_xml,
-    collect_stateless_fallback_candidates, load_stateless_recall_grants_with_visibility,
+    collect_stateless_fallback_candidates_mode, load_stateless_recall_grants_with_visibility,
     render_stateless_fallback_xml_with_report, workspace_has_cortex_markers,
 };
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
@@ -559,42 +559,41 @@ pub fn should_emit_mismatch_notice_once_for_workspace(
     true
 }
 
-/// Build a session-deduplicated `<cortex_context_<nonce>>` XML snapshot emitting only new or changed
-/// UIDs per `(workspace, session, origin_trace)` within [`STATELESS_DEDUP_TTL_SECS`].
 pub fn build_stateless_offline_xml_fallback_deduped(
     workspace_root: &Path,
     query: &str,
     session_key_opt: Option<&str>,
 ) -> StatelessFallbackOutcome {
-    build_stateless_offline_xml_fallback_deduped_with_epoch(
-        workspace_root,
-        query,
-        session_key_opt,
-        None,
+    build_stateless_offline_xml_fallback_deduped_inner(
+        workspace_root, query, session_key_opt, None, None, None, None, None, false,
     )
 }
 
-/// Build a session- and compaction-epoch-deduplicated `<cortex_context_<nonce>>` XML snapshot
-/// emitting only new or changed UIDs per `(workspace, session, origin_trace, compaction_epoch)`
-/// within [`STATELESS_DEDUP_TTL_SECS`].
 pub fn build_stateless_offline_xml_fallback_deduped_with_epoch(
     workspace_root: &Path,
     query: &str,
     session_key_opt: Option<&str>,
     compaction_epoch_opt: Option<&str>,
 ) -> StatelessFallbackOutcome {
-    build_stateless_offline_xml_fallback_deduped_with_overrides(
-        workspace_root,
-        query,
-        session_key_opt,
-        compaction_epoch_opt,
-        None,
-        None,
-        None,
-        None,
+    build_stateless_offline_xml_fallback_deduped_inner(
+        workspace_root, query, session_key_opt, compaction_epoch_opt, None, None, None, None, false,
     )
 }
 
+pub(super) fn build_stateless_offline_xml_fallback_deduped_mode(
+    workspace_root: &Path,
+    query: &str,
+    session_key_opt: Option<&str>,
+    compaction_epoch_opt: Option<&str>,
+    bootstrap_mode: bool,
+) -> StatelessFallbackOutcome {
+    build_stateless_offline_xml_fallback_deduped_inner(
+        workspace_root, query, session_key_opt, compaction_epoch_opt, None, None, None, None,
+        bootstrap_mode,
+    )
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
     workspace_root: &Path,
@@ -606,9 +605,33 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
     origin_trace_override: Option<&str>,
     now_secs_override: Option<u64>,
 ) -> StatelessFallbackOutcome {
-    let node_candidates = match collect_stateless_fallback_candidates(workspace_root, query) {
+    build_stateless_offline_xml_fallback_deduped_inner(
+        workspace_root, query, session_key_opt, compaction_epoch_opt, grants_dir_override,
+        home_override, origin_trace_override, now_secs_override, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stateless_offline_xml_fallback_deduped_inner(
+    workspace_root: &Path,
+    query: &str,
+    session_key_opt: Option<&str>,
+    compaction_epoch_opt: Option<&str>,
+    grants_dir_override: Option<&Path>,
+    home_override: Option<&Path>,
+    origin_trace_override: Option<&str>,
+    now_secs_override: Option<u64>,
+    bootstrap_mode: bool,
+) -> StatelessFallbackOutcome {
+    let node_candidates =
+        match collect_stateless_fallback_candidates_mode(workspace_root, query, bootstrap_mode) {
         StatelessCandidatesOutcome::PolicyTamper(reason) => {
             return StatelessFallbackOutcome::Emit(build_policy_tamper_warning_xml(&reason));
+        }
+        StatelessCandidatesOutcome::StrictlyLocalSuppressed => {
+            return StatelessFallbackOutcome::Emit(
+                crate::commands::hooks_common::build_strictly_local_suppressed_notice_xml(),
+            );
         }
         StatelessCandidatesOutcome::Ready(items) => items,
         StatelessCandidatesOutcome::Empty => Vec::new(),
@@ -635,6 +658,7 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
             node_candidates,
             loaded_grants.active,
             query,
+            bootstrap_mode,
         )
             .map_or(StatelessFallbackOutcome::NoLocalSnapshot, |(xml, _, _)| {
                 StatelessFallbackOutcome::Emit(xml)
@@ -745,7 +769,7 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
     }
 
     let Some((rendered, rendered_active_uids, rendered_grant_ids)) =
-        render_stateless_fallback_xml_with_report(delta_items, delta_grants, query)
+        render_stateless_fallback_xml_with_report(delta_items, delta_grants, query, bootstrap_mode)
     else {
         return if has_seen_active_grants {
             StatelessFallbackOutcome::AlreadyEmittedForSession

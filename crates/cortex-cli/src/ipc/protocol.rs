@@ -54,6 +54,8 @@ pub struct RecallContextRequest {
     pub active_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_bootstrap: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

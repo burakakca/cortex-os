@@ -689,11 +689,15 @@ fn evaluate_single_git_invocation(
 
 use super::{merge_shadowed, record_var_assign};
 
+fn is_git_bin(base_low: &str) -> bool {
+    matches!(base_low, "git" | "git.exe")
+}
+
 fn is_git_cmd_word(word: &ShellWord, vars: &HashMap<String, String>) -> bool {
-    if cmd_base_lower(&word.assembled) == "git" {
+    if is_git_bin(&cmd_base_lower(&word.assembled)) {
         return true;
     }
-    if expand_known_vars(&word.assembled, vars).is_some_and(|e| cmd_base_lower(&e) == "git") {
+    if expand_known_vars(&word.assembled, vars).is_some_and(|e| is_git_bin(&cmd_base_lower(&e))) {
         return true;
     }
     if word.has_unquoted_glob && glob_matches_git(&word.assembled) {
@@ -701,12 +705,12 @@ fn is_git_cmd_word(word: &ShellWord, vars: &HashMap<String, String>) -> bool {
     }
     if word.had_cmd_subst
         && resolve_simple_echo_subst_word(&word.assembled)
-            .is_some_and(|s| cmd_base_lower(&s) == "git")
+            .is_some_and(|s| is_git_bin(&cmd_base_lower(&s)))
     {
         return true;
     }
     deobfuscate_variants(&word.assembled).variants.iter().any(|v| {
-        cmd_base_lower(v) == "git" || (word.has_unquoted_glob && glob_matches_git(v))
+        is_git_bin(&cmd_base_lower(v)) || (word.has_unquoted_glob && glob_matches_git(v))
     })
 }
 
@@ -725,7 +729,7 @@ fn eval_parsed_inner(
         return;
     }
     merge_shadowed(shadowed, &parsed.shadowed_cmds);
-    if shadowed.iter().any(|s| s == "git") {
+    if shadowed.iter().any(|s| is_git_bin(s)) {
         out.set_block(
             "guard.git.shadowed-command",
             "git()",
@@ -756,10 +760,27 @@ fn eval_parsed_inner(
         }
         let (mut cwd_c, mut sh_c, mut et_c, mut vs_c) = (cwd_in.clone(), sh.to_vec(), et, vs.clone());
         eval_parsed_inner(&parse_shell_command(code), ctx, d + 1, &mut cwd_c, &mut sh_c, &mut et_c, &mut vs_c, out);
+        for norm in [
+            super::powershell_norm::normalize_powershell_command(code),
+            super::powershell_norm::expand_powershell_whitespace_escapes(code),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if out.blocked.is_some() {
+                break;
+            }
+            let (mut c2, mut s2, mut e2, mut v2) = (cwd_in.clone(), sh.to_vec(), et, vs.clone());
+            eval_parsed_inner(&parse_shell_command(&norm), ctx, d + 1, &mut c2, &mut s2, &mut e2, &mut v2, out);
+        }
     };
 
     for word in &parsed.words {
         if word.cmd_idx != cursor.current_cmd_idx {
+            if !cursor.pwsh_cmd_args.is_empty() {
+                let joined = std::mem::take(&mut cursor.pwsh_cmd_args).join(" ");
+                recurse(&joined, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
+            }
             cwd_tracker.on_cmd_transition(word.cmd_idx, cursor.cd_targets_home(), cwd, vars, ctx);
             if !cursor.eval_args.is_empty() {
                 let joined = cursor.eval_args.join(" ");
@@ -886,12 +907,18 @@ fn eval_parsed_inner(
                 if cursor.is_active_shadowed(shadowed, *eval_tainted) {
                     cursor.shadow_args.push(word.assembled.clone());
                     recurse(&word.assembled, depth, eff_cwd, shadowed, *eval_tainted, vars, out);
+                } else if cursor.active_cmd().is_some_and(is_bypass_interpreter) {
+                    recurse(&word.assembled, depth, eff_cwd, shadowed, *eval_tainted, vars, out);
                 }
             }
             _ => {}
         }
     }
 
+    if !cursor.pwsh_cmd_args.is_empty() {
+        let joined = std::mem::take(&mut cursor.pwsh_cmd_args).join(" ");
+        recurse(&joined, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
+    }
     cwd_tracker.finish(cursor.cd_targets_home(), cwd, vars, ctx);
     if !cursor.eval_args.is_empty() {
         *eval_tainted = true;
@@ -955,6 +982,40 @@ fn eval_parsed_inner(
             && cmd_base_lower(&words[0].assembled) == "sudo"
         {
             cmd_pos += 1;
+        }
+        if cmd_pos < words.len()
+            && matches!(
+                cmd_base_lower(&words[cmd_pos].assembled).as_str(),
+                "start-process" | "saps" | "start"
+            )
+            && let Some(git_rel) = words[cmd_pos + 1..].iter().position(|w| is_git_cmd_word(w, vars))
+        {
+            let git_idx = cmd_pos + 1 + git_rel;
+            let cmd_cwd = cwd_tracker.cwd_for_cmd(cmd_idx, cwd);
+            if git_rel > 0 {
+                let mut reordered: Vec<&ShellWord> = Vec::with_capacity(words.len());
+                reordered.extend(&words[git_idx + 1..]);
+                let mut skip_wd_val = false;
+                for w in &words[cmd_pos + 1..git_idx] {
+                    if skip_wd_val {
+                        skip_wd_val = false;
+                        continue;
+                    }
+                    if let Some(rest) = super::powershell::strip_powershell_dash_prefix(&w.assembled) {
+                        let low = rest.to_ascii_lowercase();
+                        if !low.contains([':', '='])
+                            && super::powershell::is_pwsh_workdir_flag_head(&low)
+                        {
+                            skip_wd_val = true;
+                        }
+                        continue;
+                    }
+                    reordered.push(w);
+                }
+                evaluate_single_git_invocation(&reordered, cmd_cwd, ctx, out);
+            } else {
+                evaluate_single_git_invocation(&words[git_idx + 1..], cmd_cwd, ctx, out);
+            }
         }
         if cmd_pos < words.len() && is_git_cmd_word(words[cmd_pos], vars) {
             if unwrap.saw_xargs {

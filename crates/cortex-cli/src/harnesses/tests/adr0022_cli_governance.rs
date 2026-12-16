@@ -589,14 +589,14 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
             eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,
             "allow"
         );
-        assert_ne!(
+        assert_eq!(
             evaluate_claude_pre_tool_use_json(
                 &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
                 Some(&ws),
                 Some(&home),
-            )["hookSpecificOutput"]["permissionDecision"],
-            "deny",
-            "claude must allow `{cmd}`"
+            ),
+            json!({}),
+            "claude must pass through `{cmd}` with `{{}}`"
         );
         assert_eq!(
             evaluate_cursor_before_shell_json(
@@ -1418,14 +1418,14 @@ fn df317_02_adr0022_help_parity_allow_deny_and_clap_verification() {
             eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,
             "allow"
         );
-        assert_ne!(
+        assert_eq!(
             evaluate_claude_pre_tool_use_json(
                 &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
                 Some(&ws),
                 Some(&home),
-            )["hookSpecificOutput"]["permissionDecision"],
-            "deny",
-            "claude must allow `{cmd}`"
+            ),
+            json!({}),
+            "claude must pass through `{cmd}` with `{{}}`"
         );
         assert_eq!(
             evaluate_cursor_before_shell_json(

@@ -7,7 +7,7 @@
 use crate::calibrate::{build_constitution_from_choices, default_dilemma_choices};
 use crate::harnesses::antigravity::{antigravity_hooks_json_with_options, antigravity_plugin_json};
 use crate::harnesses::claude::claude_settings_json_with_options;
-use crate::harnesses::cursor::cursor_hooks_json_with_options;
+use crate::harnesses::cursor::{cursor_hooks_json_with_options, cursor_mcp_json_with_options};
 use crate::harnesses::gemini_legacy::{
     gemini_extension_json_with_options, gemini_settings_json_with_options,
 };
@@ -415,7 +415,7 @@ pub fn build_workspace_template_catalog(
     if has_non_symlink_path(workspace_root, ".cursor")
         || manifest_tracks_prefix(existing_manifest, ".cursor/")
     {
-        if let Ok(val) = canonical_mcp_config_json_with_options(opts)
+        if let Ok(val) = cursor_mcp_json_with_options(opts)
             && let Ok(b) = serialize_pretty_json(&val)
         {
             push_full(&mut catalog, ".cursor/mcp.json", b, 0o644);

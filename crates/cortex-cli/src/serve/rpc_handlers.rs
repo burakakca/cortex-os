@@ -582,38 +582,43 @@ pub(crate) fn execute_recall_context(
                 return Err(("RECALL_BACKEND_ERROR".to_string(), msg));
             }
         };
-        let effective_code_budget = if cfg!(debug_assertions) && !params.code_db_budget.is_zero() {
-            params.code_db_budget.max(Duration::from_millis(250))
+        if req.session_bootstrap {
+            cb.recall_session_bootstrap(&params)
+                .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
         } else {
-            params.code_db_budget
-        };
-        let code_pool_opt = (!suppress_code_db)
-            .then(|| cb.engine.code_pool())
-            .flatten();
-        let (scip_aug_us, scip_aug_timed_out) = augment_prose_paths_from_scip(
-            code_pool_opt,
-            &session.canonical_workspace_root,
-            &mut params,
-            suppress_code_db,
-            Some(effective_code_budget),
-        );
-        let remaining_code_budget = if scip_aug_timed_out {
-            Duration::ZERO
-        } else {
-            effective_code_budget.saturating_sub(Duration::from_micros(scip_aug_us))
-        };
-        let mut out = cb
-            .recall_with_code_db_policy_and_standing_rules_budgeted(
-                &params,
+            let effective_code_budget = if cfg!(debug_assertions) && !params.code_db_budget.is_zero() {
+                params.code_db_budget.max(Duration::from_millis(250))
+            } else {
+                params.code_db_budget
+            };
+            let code_pool_opt = (!suppress_code_db)
+                .then(|| cb.engine.code_pool())
+                .flatten();
+            let (scip_aug_us, scip_aug_timed_out) = augment_prose_paths_from_scip(
+                code_pool_opt,
+                &session.canonical_workspace_root,
+                &mut params,
                 suppress_code_db,
-                is_fresh_scoped_session,
-                None,
-                Some(remaining_code_budget),
-            )
-            .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
-        out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
-        out.code_db_timed_out |= scip_aug_timed_out;
-        out
+                Some(effective_code_budget),
+            );
+            let remaining_code_budget = if scip_aug_timed_out {
+                Duration::ZERO
+            } else {
+                effective_code_budget.saturating_sub(Duration::from_micros(scip_aug_us))
+            };
+            let mut out = cb
+                .recall_with_code_db_policy_and_standing_rules_budgeted(
+                    &params,
+                    suppress_code_db,
+                    is_fresh_scoped_session,
+                    None,
+                    Some(remaining_code_budget),
+                )
+                .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
+            out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
+            out.code_db_timed_out |= scip_aug_timed_out;
+            out
+        }
     } else {
         state
             .backend
@@ -691,11 +696,13 @@ pub(crate) fn execute_recall_context(
         Some(n) => n,
         None => generate_csprng_nonce_128().map_err(|e| ("CSPRNG_ERROR".to_string(), e.to_string()))?,
     };
+    let render_query =
+        (!req.session_bootstrap && !params.query.trim().is_empty()).then_some(params.query.as_str());
     let report = render_cortex_context_xml_with_report_for_query(
         &nonce,
         &deduped,
         params.token_budget,
-        Some(&params.query),
+        render_query,
     )
     .map_err(|e| ("XML_ENVELOPE_ERROR".to_string(), e.to_string()))?;
     state.session_dedup.record_rendered_scoped_with_clause_meta(
@@ -877,6 +884,7 @@ mod tests {
             session_id: Some("sess-rpc-1".to_string()),
             active_paths: Vec::new(),
             compaction_epoch: None,
+            session_bootstrap: false,
         };
 
         // Turn 1: non-subagent sees `<active_grants>` even with 0 matched nodes, without restart.
@@ -1144,6 +1152,7 @@ mod tests {
             session_id: None,
             active_paths: Vec::new(),
             compaction_epoch: None,
+            session_bootstrap: false,
         };
 
         // Visible while constitution allows `shareable`.
@@ -1222,6 +1231,7 @@ mod tests {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &empty_sess,
             &state,
@@ -1252,6 +1262,7 @@ mod tests {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &cloud_sess,
             &state,
@@ -1271,6 +1282,7 @@ mod tests {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &cloud_sess,
             &state,
@@ -1304,6 +1316,7 @@ mod tests {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &local_sess,
             &state,
@@ -1344,6 +1357,7 @@ mod tests {
                     session_id: None,
                     active_paths: Vec::new(),
                     compaction_epoch: None,
+                    session_bootstrap: false,
                 },
                 sess,
                 &state,
@@ -1432,6 +1446,7 @@ mod tests {
             session_id: None,
             active_paths: Vec::new(),
             compaction_epoch: None,
+            session_bootstrap: false,
         };
         let prod_resp = execute_recall_context(&req, &sess, &prod_state).expect("prod recall");
         assert!(
@@ -1561,6 +1576,7 @@ mod tests {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &cloud_sess,
             &state,
@@ -1579,6 +1595,7 @@ mod tests {
             session_id: Some("sess-df45-main".to_string()),
             active_paths: Vec::new(),
             compaction_epoch: None,
+            session_bootstrap: false,
         };
         let step1 = execute_recall_context(&step1_req, &cloud_sess, &state).expect("step 1");
         assert_eq!(step1.matched_nodes, 1);
@@ -1795,6 +1812,7 @@ mod tests {
                 session_id: Some("sess-df317-05".to_string()),
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &sess,
             &state,
@@ -1828,6 +1846,7 @@ mod tests {
                 session_id: Some("sess-df317-05".to_string()),
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &sess,
             &state,
@@ -1867,6 +1886,7 @@ mod tests {
                 session_id: Some("sess-df317-05".to_string()),
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &sess,
             &state,
@@ -1889,6 +1909,7 @@ mod tests {
                 session_id: Some("sess-df317-05".to_string()),
                 active_paths: Vec::new(),
                 compaction_epoch: Some("count=1".to_string()),
+                session_bootstrap: false,
             },
             &sess,
             &state,
@@ -1908,6 +1929,7 @@ mod tests {
                 session_id: Some("sess-df317-05".to_string()),
                 active_paths: Vec::new(),
                 compaction_epoch: Some("count=1".to_string()),
+                session_bootstrap: false,
             },
             &sess,
             &state,
@@ -2089,6 +2111,7 @@ mod tests {
             session_id: Some("sess-adr0027-rpc".to_string()),
             active_paths: Vec::new(),
             compaction_epoch: None,
+            session_bootstrap: false,
         };
 
         // 1. Unverified orphan (`__unverified_ancestry__:*`): MUST see 0 grants!
@@ -2386,6 +2409,7 @@ mod tests {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &cloud_sess,
             &state,
@@ -2447,6 +2471,7 @@ mod tests {
                 session_id: None,
                 active_paths: vec!["crates/cortex-cli/src/serve/rpc_admin/mod.rs".to_string()],
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &cloud_sess,
             &state,
@@ -2507,6 +2532,7 @@ mod tests {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             },
             &cloud_sess,
             &state,
@@ -2626,6 +2652,7 @@ mod tests {
             session_id: None,
             active_paths: Vec::new(),
             compaction_epoch: None,
+            session_bootstrap: false,
         };
 
         let timed_out = execute_recall_context(&req, &sess, &state_zero).expect("zero-budget rpc");
@@ -2666,6 +2693,410 @@ mod tests {
         assert!(!suppressed_zero.code_db_timed_out);
         assert_eq!(suppressed_zero.code_symbols_count, 0);
         assert_eq!(suppressed_zero.code_db_latency_us, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_bootstrap_recall_emits_axioms_rules_revoked_and_respects_egress_wall() {
+        use cortex_core::{
+            ApprovalAttestation, EpistemicStatus, NewNode, NodeType, Reversibility, StageStatus,
+        };
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-session-bootstrap-rpc-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let cortex_home = base.join("cortex-home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cortex_home).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ns = crate::commands::common::compute_workspace_namespace_readonly(&ws_canon);
+
+        let c = cortex_core::build_constitution_from_template(
+            cortex_core::PolicyTemplateKind::Strict,
+            Some("bootstrap-rpc"),
+        );
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        let engine = Arc::new(
+            cortex_core::CortexEngine::open_with_embedder(
+                &cortex_home.join("cortex.sqlite"),
+                None,
+                None,
+                None,
+                2,
+                Arc::new(cortex_core::DeterministicEmbedder::default()),
+            )
+            .expect("open engine"),
+        );
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "bootstrap-test".to_string(),
+        };
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "RULE-STAND-01".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Never edit directly on main".to_string(),
+                    body: "Always branch off main before editing files.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .unwrap();
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "RULE-LOCAL-SECRET".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Private local rule".to_string(),
+                    body: "INTERNAL_SECRET_TOKEN must never leak to cloud_llm.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .unwrap();
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "ADR-OLD-REVOKED".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Decision,
+                    title: "Deprecated legacy auth".to_string(),
+                    body: "Do not use static bearer tokens.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Deprecated,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2025-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2025-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .unwrap();
+
+        let backend = Arc::new(
+            CortexCoreBackend::new(Arc::clone(&engine))
+                .with_cortex_home(&cortex_home)
+                .with_home_dir(&base),
+        );
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon,
+            bound_namespace: ns,
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: None,
+            peer_privilege_verified: true,
+        };
+        let req = RecallContextRequest {
+            query: String::new(),
+            namespace: None,
+            token_budget: cortex_core::DEFAULT_HOOK_TOKEN_BUDGET,
+            session_id: Some("boot-sess-1".to_string()),
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+            session_bootstrap: true,
+        };
+        let resp = execute_recall_context(&req, &sess, &state).expect("bootstrap recall");
+        assert!(
+            resp.matched_nodes >= 2,
+            "expected axioms + standing rules: {}",
+            resp.xml_context
+        );
+        assert!(
+            resp.revoked_count >= 1,
+            "expected revoked warning: {}",
+            resp.xml_context
+        );
+        assert_eq!(resp.code_symbols_count, 0);
+        assert!(resp.xml_context.contains("RULE-STAND-01"));
+        assert!(resp.xml_context.contains("ADR-OLD-REVOKED"));
+        assert!(
+            !resp.xml_context.contains("RULE-LOCAL-SECRET")
+                && !resp.xml_context.contains("INTERNAL_SECRET_TOKEN"),
+            "local_only rule must NEVER leak under cloud_llm: {}",
+            resp.xml_context
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_bootstrap_enforces_policy_tamper_grant_visibility_and_local_only_ceiling() {
+        use cortex_core::{
+            ApprovalAttestation, EpistemicStatus, NewNode, NodeType, PolicyControls,
+            PolicyTemplateKind, Reversibility, StageStatus, compute_policy_lock,
+            write_policy_lock_nofollow,
+        };
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-boot-sec-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let cortex_home = home.join(".cortex");
+        let grants_dir = cortex_home.join("grants");
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        fs::write(ws.join(".github/workflows/sub-ro.yml"), "name: sub-ro\n").unwrap();
+        fs::write(ws.join(".github/workflows/parent-wr.yml"), "name: parent-wr\n").unwrap();
+        fs::create_dir_all(&cortex_home).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ns = crate::commands::common::compute_workspace_namespace_readonly(&ws_canon);
+
+        let c = cortex_core::build_constitution_from_template(
+            PolicyTemplateKind::Balanced,
+            Some("boot-sec"),
+        );
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let lock = compute_policy_lock(
+            &ws_canon,
+            &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+            &[],
+        )
+        .expect("compute policy lock");
+        write_policy_lock_nofollow(&ws_canon, &lock).unwrap();
+
+        let now = 1_795_100_000u64;
+        let now_iso = format_unix_to_rfc3339_utc(now + 5);
+        let engine = Arc::new(
+            CortexEngine::open_with_embedder(
+                &cortex_home.join("cortex.sqlite"),
+                None,
+                None,
+                None,
+                2,
+                Arc::new(cortex_core::DeterministicEmbedder::default()),
+            )
+            .expect("open engine"),
+        );
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "boot-sec-test".to_string(),
+        };
+        for (uid, node_type, title, body, epistemic, stage, sens) in [
+            (
+                "AX-PUBLIC-01",
+                NodeType::Axiom,
+                "Public constitutional invariant",
+                "Always preserve cryptographic verification.",
+                EpistemicStatus::Constitutional,
+                StageStatus::Active,
+                Sensitivity::Public,
+            ),
+            (
+                "AX-LOCAL-SECRET",
+                NodeType::Axiom,
+                "Local-only constitutional invariant",
+                "LOCAL_ONLY_AXIOM_SECRET_BODY",
+                EpistemicStatus::Constitutional,
+                StageStatus::Active,
+                Sensitivity::LocalOnly,
+            ),
+            (
+                "ADR-REVOKED-LOCAL",
+                NodeType::Decision,
+                "Local-only revoked decision",
+                "LOCAL_ONLY_REVOKED_SECRET_BODY",
+                EpistemicStatus::HumanVerified,
+                StageStatus::Deprecated,
+                Sensitivity::LocalOnly,
+            ),
+        ] {
+            engine
+                .insert_node_attested(
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.clone(),
+                        node_type,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: epistemic,
+                        stage_status: stage,
+                        sensitivity: Some(sens),
+                        model_id: None,
+                        valid_from: "2026-01-01T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-01-01T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .unwrap();
+        }
+
+        let sub_ro_cls = crate::grants::classify_target_for_workspace(
+            ".github/workflows/sub-ro.yml",
+            &ws_canon,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
+        let parent_wr_cls = crate::grants::classify_target_for_workspace(
+            ".github/workflows/parent-wr.yml",
+            &ws_canon,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
+        let g_sub_ro = crate::grants::cli::mint_grant_into_store_with_subagents(
+            &grants_dir,
+            None,
+            &ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsRead,
+            GrantTarget::Path {
+                canonical_path: sub_ro_cls.canonical_path,
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Ttl { ttl_secs: 1800 },
+            "subagent readable workflow",
+            "human_tty_pin",
+            Some(now + 1800),
+            Some(format_unix_to_rfc3339_utc(now + 1800)),
+            now,
+            true,
+        )
+        .unwrap();
+        let g_parent_wr = crate::grants::mint_grant_into_store(
+            &grants_dir,
+            None,
+            &ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            GrantTarget::Path {
+                canonical_path: parent_wr_cls.canonical_path,
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Once { max_idle_secs: 600 },
+            "parent write workflow",
+            "human_tty_pin",
+            Some(now + 600),
+            Some(format_unix_to_rfc3339_utc(now + 600)),
+            now,
+        )
+        .unwrap();
+
+        let backend = Arc::new(
+            CortexCoreBackend::with_now_iso(Arc::clone(&engine), &now_iso)
+                .with_cortex_home(&cortex_home)
+                .with_home_dir(&home),
+        );
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let mk_req = |sid: &str| RecallContextRequest {
+            query: String::new(),
+            namespace: None,
+            token_budget: cortex_core::DEFAULT_HOOK_TOKEN_BUDGET,
+            session_id: Some(sid.to_string()),
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+            session_bootstrap: true,
+        };
+
+        // 1. Human parent under `cloud_llm`: sees both grants and public axiom, zero `local_only` leaks.
+        let parent_cloud = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ns.clone(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        let r_parent = execute_recall_context(&mk_req("boot-parent-cloud"), &parent_cloud, &state)
+            .expect("parent cloud bootstrap");
+        assert!(r_parent.xml_context.contains("AX-PUBLIC-01"));
+        assert!(!r_parent.xml_context.contains("AX-LOCAL-SECRET"));
+        assert!(!r_parent.xml_context.contains("LOCAL_ONLY_AXIOM_SECRET_BODY"));
+        assert!(!r_parent.xml_context.contains("ADR-REVOKED-LOCAL"));
+        assert!(!r_parent.xml_context.contains("LOCAL_ONLY_REVOKED_SECRET_BODY"));
+        assert!(r_parent.xml_context.contains(&g_sub_ro.grant_id));
+        assert!(r_parent.xml_context.contains(&g_parent_wr.grant_id));
+
+        // 2. Quarantined subagent: sees ONLY `allow_subagents=true` read grant; parent write stripped.
+        let subagent_sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ns.clone(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: Some("trace-boot-sub".to_string()),
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: false,
+        };
+        let r_sub = execute_recall_context(&mk_req("boot-sub"), &subagent_sess, &state)
+            .expect("subagent bootstrap");
+        assert!(r_sub.xml_context.contains(&g_sub_ro.grant_id));
+        assert!(!r_sub.xml_context.contains(&g_parent_wr.grant_id));
+
+        // 3. Unverified orphan: sees ZERO `<active_grants>`.
+        let orphan_sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ns.clone(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}no-ancestry")),
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: false,
+        };
+        let r_orphan = execute_recall_context(&mk_req("boot-orphan"), &orphan_sess, &state)
+            .expect("orphan bootstrap");
+        assert_eq!(r_orphan.active_grants_count, 0);
+        assert!(!r_orphan.xml_context.contains("<active_grants>"));
+
+        // 4. `strictly_local` parent receives `local_only` axiom and revoked warning.
+        let parent_local = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ns,
+            effective_egress_mode: "strictly_local",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        let r_local = execute_recall_context(&mk_req("boot-parent-local"), &parent_local, &state)
+            .expect("local bootstrap");
+        assert!(r_local.xml_context.contains("AX-LOCAL-SECRET"));
+        assert!(r_local.xml_context.contains("ADR-REVOKED-LOCAL"));
+
+        // 5. Tampered `policy.lock.json` fails closed with `POLICY_TAMPER_DETECTED`.
+        fs::write(
+            ws_canon.join("_genesis/constitution.yaml"),
+            format!("{}\n# tampered\n", c.to_yaml_string()),
+        )
+        .unwrap();
+        let err = execute_recall_context(&mk_req("boot-tampered"), &parent_cloud, &state)
+            .expect_err("tampered policy lock must fail closed");
+        assert_eq!(err.0, "POLICY_TAMPER_DETECTED");
 
         let _ = fs::remove_dir_all(&base);
     }

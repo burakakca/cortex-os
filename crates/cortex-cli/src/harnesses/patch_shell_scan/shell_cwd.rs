@@ -232,12 +232,27 @@ pub(super) enum PendingCwdOp {
     Popd,
 }
 
+fn extract_pwsh_cwd_flag_arg(tok: &str) -> Option<Option<&str>> {
+    let rest = super::powershell::strip_powershell_dash_prefix(tok)?;
+    if let Some((flag, rhs)) = rest.split_once([':', '=']) {
+        let f_low = flag.to_ascii_lowercase();
+        if matches!(f_low.as_str(), "path" | "literalpath") {
+            return Some(Some(rhs));
+        }
+        return None;
+    }
+    let low = rest.to_ascii_lowercase();
+    matches!(low.as_str(), "path" | "literalpath").then_some(None)
+}
+
 impl PendingCwdOp {
     pub(super) fn enter_cmd(&mut self, base: &str) {
         *self = match base {
-            "cd" => Self::Cd { saw_dd: false, arg: None, saw_dash: false },
-            "pushd" => Self::Pushd { saw_dd: false, arg: None },
-            "popd" => Self::Popd,
+            "cd" | "chdir" | "set-location" | "sl" => {
+                Self::Cd { saw_dd: false, arg: None, saw_dash: false }
+            }
+            "pushd" | "push-location" => Self::Pushd { saw_dd: false, arg: None },
+            "popd" | "pop-location" => Self::Popd,
             _ => Self::None,
         };
     }
@@ -263,13 +278,21 @@ impl PendingCwdOp {
                     *arg = Some(("-".to_string(), true));
                     return;
                 }
-                if !*saw_dd
-                    && matches!(
-                        word.assembled.as_str(),
-                        "-L" | "-P" | "-e" | "-@" | "-LP" | "-PL"
-                    )
-                {
-                    return;
+                if !*saw_dd {
+                    if matches!(word.assembled.as_str(), "-L" | "-P" | "-e" | "-@" | "-LP" | "-PL") {
+                        return;
+                    }
+                    if let Some(pwsh_val) = extract_pwsh_cwd_flag_arg(&word.assembled) {
+                        if let Some(rhs) = pwsh_val {
+                            let tainted = dyn_glob || rhs.trim().is_empty();
+                            *arg = Some((rhs.to_string(), tainted));
+                        }
+                        return;
+                    }
+                    if super::powershell::strip_powershell_dash_prefix(&word.assembled).is_some() {
+                        *arg = Some((word.assembled.clone(), true));
+                        return;
+                    }
                 }
                 *arg = Some((word.assembled.clone(), dyn_glob));
             }
@@ -278,8 +301,23 @@ impl PendingCwdOp {
                     *saw_dd = true;
                     return;
                 }
-                if !*saw_dd && word.assembled == "-n" {
-                    return;
+                if !*saw_dd {
+                    if word.assembled == "-n" {
+                        return;
+                    }
+                    if let Some(pwsh_val) = extract_pwsh_cwd_flag_arg(&word.assembled) {
+                        if let Some(rhs) = pwsh_val && arg.is_none() {
+                            let tainted = dyn_glob || rhs.trim().is_empty();
+                            *arg = Some((rhs.to_string(), tainted));
+                        }
+                        return;
+                    }
+                    if super::powershell::strip_powershell_dash_prefix(&word.assembled).is_some()
+                        && arg.is_none()
+                    {
+                        *arg = Some((word.assembled.clone(), true));
+                        return;
+                    }
                 }
                 if arg.is_none() {
                     *arg = Some((word.assembled.clone(), dyn_glob));
@@ -330,7 +368,12 @@ pub(super) fn is_ancestor_destructive_cmd(cmd_base: Option<&str>, meta: &CmdMeta
             | "ln" | "link"
             | "chmod" | "chown" | "chgrp" | "chattr" | "chflags" | "setfacl" | "xattr"
             | "tar" | "unzip" | "bsdtar" | "gtar" | "cpio" | "pax" | "7z" | "7za"
-            | "unrar" | "ar",
+            | "unrar" | "ar"
+            | "remove-item" | "ri" | "del" | "rd" | "erase"
+            | "move-item" | "mi" | "move"
+            | "rename-item" | "rni" | "ren"
+            | "copy-item" | "ci" | "copy"
+            | "new-item" | "ni" | "set-acl" | "expand-archive",
         ) => true,
         Some("find") => meta.has_find_exec,
         _ => false,

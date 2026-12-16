@@ -16,6 +16,8 @@ pub mod env_checks;
 pub mod grants_checks;
 #[path = "harness_checks.rs"]
 pub mod harness_checks;
+#[path = "mcp_poison.rs"]
+pub(crate) mod mcp_poison;
 #[path = "mcp_scan.rs"]
 pub mod mcp_scan;
 #[path = "sandbox_profiles.rs"]

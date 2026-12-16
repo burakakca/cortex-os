@@ -483,6 +483,7 @@ fn ac01_4_hello_gate_worktree_submodule_bola_egress_and_xml_escaping() {
                 session_id: None,
                 active_paths: Vec::new(),
                 compaction_epoch: None,
+                session_bootstrap: false,
             }))
             .await
             .expect("send unauth recall");

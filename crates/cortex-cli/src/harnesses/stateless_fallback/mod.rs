@@ -282,11 +282,20 @@ pub(super) enum StatelessCandidatesOutcome {
     Ready(Vec<RecallNodeItem>),
     Empty,
     PolicyTamper(String),
+    StrictlyLocalSuppressed,
 }
 
 pub(super) fn collect_stateless_fallback_candidates(
     ws: &Path,
     query: &str,
+) -> StatelessCandidatesOutcome {
+    collect_stateless_fallback_candidates_mode(ws, query, false)
+}
+
+pub(super) fn collect_stateless_fallback_candidates_mode(
+    ws: &Path,
+    query: &str,
+    bootstrap_mode: bool,
 ) -> StatelessCandidatesOutcome {
     let Ok(ws_meta) = fs::symlink_metadata(ws) else {
         return StatelessCandidatesOutcome::Empty;
@@ -301,6 +310,22 @@ pub(super) fn collect_stateless_fallback_candidates(
         Ok(lock_opt) => lock_opt,
         Err(tamper_err) => return StatelessCandidatesOutcome::PolicyTamper(tamper_err),
     };
+    if bootstrap_mode
+        && let Some(ref lock) = policy_lock_opt
+    {
+        let locked_strictly_local = lock
+            .effective_controls
+            .egress_mode
+            .trim()
+            .eq_ignore_ascii_case("strictly_local")
+            || lock
+                .parent_controls_floor
+                .as_ref()
+                .is_some_and(|f| f.egress_mode.trim().eq_ignore_ascii_case("strictly_local"));
+        if locked_strictly_local && !crate::ipc::verify_local_endpoint_from_config(ws) {
+            return StatelessCandidatesOutcome::StrictlyLocalSuppressed;
+        }
+    }
 
     let mut candidates = Vec::new();
     // 1. Read `_genesis/constitution.yaml` once (load_from_workspace enforces O_NOFOLLOW + UID checks).
@@ -384,6 +409,18 @@ pub(super) fn collect_stateless_fallback_candidates(
     }
     if candidates.is_empty() {
         return StatelessCandidatesOutcome::Empty;
+    }
+
+    if bootstrap_mode {
+        // Language-agnostic session bootstrap: emit verified constitutional axioms first,
+        // followed by verified stamped non-`local_only` ADRs up to 8 total items.
+        candidates.sort_by(|a, b| {
+            (a.epistemic_status != "CONSTITUTIONAL")
+                .cmp(&(b.epistemic_status != "CONSTITUTIONAL"))
+                .then_with(|| a.uid.cmp(&b.uid))
+        });
+        candidates.truncate(8);
+        return StatelessCandidatesOutcome::Ready(candidates);
     }
 
     let keywords = tokenize_query_keywords(query);
@@ -513,6 +550,7 @@ pub(super) fn render_stateless_fallback_xml_with_report(
     candidates: Vec<RecallNodeItem>,
     active_grants: Vec<ActiveGrantItem>,
     query: &str,
+    bootstrap_mode: bool,
 ) -> Option<(String, Vec<String>, Vec<String>)> {
     let nonce = generate_csprng_nonce_128().ok()?;
     let env_data = RecallEnvelopeData {
@@ -520,8 +558,14 @@ pub(super) fn render_stateless_fallback_xml_with_report(
         active_grants,
         ..RecallEnvelopeData::default()
     };
+    let budget = if bootstrap_mode {
+        cortex_core::DEFAULT_HOOK_TOKEN_BUDGET
+    } else {
+        800
+    };
+    let query_opt = (!bootstrap_mode && !query.trim().is_empty()).then_some(query);
     let report =
-        render_cortex_context_xml_with_report_for_query(&nonce, &env_data, 800, Some(query)).ok()?;
+        render_cortex_context_xml_with_report_for_query(&nonce, &env_data, budget, query_opt).ok()?;
     if report.rendered_active_uids.is_empty() && report.rendered_grant_ids.is_empty() {
         return None;
     }
@@ -530,6 +574,22 @@ pub(super) fn render_stateless_fallback_xml_with_report(
         report.rendered_active_uids,
         report.rendered_grant_ids,
     ))
+}
+
+/// Build a language-agnostic session-bootstrap offline XML snapshot (`0` SQLite opens, `O_NOFOLLOW`,
+/// session-deduplicated) emitting verified constitutional axioms, stamped ADRs, and active grants.
+pub fn build_stateless_offline_xml_bootstrap_deduped(
+    workspace_root: &Path,
+    session_key_opt: Option<&str>,
+    compaction_epoch_opt: Option<&str>,
+) -> StatelessFallbackOutcome {
+    dedup::build_stateless_offline_xml_fallback_deduped_mode(
+        workspace_root,
+        "",
+        session_key_opt,
+        compaction_epoch_opt,
+        true,
+    )
 }
 
 /// Build a compact `<cortex_context_<nonce>>` XML snapshot from `_genesis/constitution.yaml`,
@@ -549,6 +609,9 @@ pub fn build_stateless_offline_xml_fallback_with_origin(
         StatelessCandidatesOutcome::PolicyTamper(reason) => {
             return Some(build_policy_tamper_warning_xml(&reason));
         }
+        StatelessCandidatesOutcome::StrictlyLocalSuppressed => {
+            return Some(crate::commands::hooks_common::build_strictly_local_suppressed_notice_xml());
+        }
         StatelessCandidatesOutcome::Ready(items) => items,
         StatelessCandidatesOutcome::Empty => Vec::new(),
     };
@@ -564,7 +627,7 @@ pub fn build_stateless_offline_xml_fallback_with_origin(
     if candidates.is_empty() && grants.active.is_empty() {
         return None;
     }
-    render_stateless_fallback_xml_with_report(candidates, grants.active, query)
+    render_stateless_fallback_xml_with_report(candidates, grants.active, query, false)
         .map(|(xml, _, _)| xml)
 }
 
@@ -805,6 +868,91 @@ veto_roles = [\"architect\"]
             StatelessFallbackOutcome::Emit(out) => {
                 assert!(out.contains(STATELESS_POLICY_TAMPER_BANNER), "{out}");
                 assert!(!out.contains("UNIQUE_AXIOM_SHOULD_NOT_INJECT_ON_TAMPER"));
+            }
+            other => panic!("expected Emit(tamper alert), got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_bootstrap_stateless_fallback_enforces_tamper_strictly_local_and_epoch_dedup() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cx-stateless-bootstrap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut c = cortex_core::build_constitution_from_template(
+            PolicyTemplateKind::Balanced,
+            Some("bootstrap-offline"),
+        );
+        c.axioms[0].statement = "BOOTSTRAP_CONSTITUTIONAL_INVARIANT_MARKER".to_string();
+        c.write_to_workspace_nofollow(&ws).unwrap();
+
+        let balanced_lock = compute_policy_lock(
+            &ws,
+            &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+            &[],
+        )
+        .expect("balanced lock");
+        write_policy_lock_nofollow(&ws, &balanced_lock).unwrap();
+
+        // 1. First session-bootstrap turn emits axioms cleanly even with empty query.
+        match build_stateless_offline_xml_bootstrap_deduped(&ws, Some("boot-offline-s1"), None) {
+            StatelessFallbackOutcome::Emit(xml) => {
+                assert!(xml.contains("BOOTSTRAP_CONSTITUTIONAL_INVARIANT_MARKER"), "{xml}");
+            }
+            other => panic!("expected Emit on first bootstrap turn, got {other:?}"),
+        }
+
+        // 2. Repeated bootstrap in the same session suppresses unchanged payload.
+        assert_eq!(
+            build_stateless_offline_xml_bootstrap_deduped(&ws, Some("boot-offline-s1"), None),
+            StatelessFallbackOutcome::AlreadyEmittedForSession
+        );
+
+        // 3. Advancing compaction epoch re-emits the bootstrap snapshot.
+        match build_stateless_offline_xml_bootstrap_deduped(
+            &ws,
+            Some("boot-offline-s1"),
+            Some("epoch-2"),
+        ) {
+            StatelessFallbackOutcome::Emit(xml) => {
+                assert!(xml.contains("BOOTSTRAP_CONSTITUTIONAL_INVARIANT_MARKER"), "{xml}");
+            }
+            other => panic!("expected Emit after compaction epoch reset, got {other:?}"),
+        }
+
+        // 4. `strictly_local` lock without a verified local endpoint emits ONLY the H7 suppression
+        //    policy notice with ZERO workspace axiom injection.
+        let mut strict_controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        strict_controls.egress_mode = "strictly_local".to_string();
+        let strict_lock = compute_policy_lock(&ws, &strict_controls, &[]).expect("strict lock");
+        write_policy_lock_nofollow(&ws, &strict_lock).unwrap();
+        match build_stateless_offline_xml_bootstrap_deduped(&ws, Some("boot-offline-s2"), None) {
+            StatelessFallbackOutcome::Emit(xml) => {
+                assert!(xml.contains("mode=\"strictly_local\""), "{xml}");
+                assert!(xml.contains("egress=\"suppressed\""), "{xml}");
+                assert!(!xml.contains("BOOTSTRAP_CONSTITUTIONAL_INVARIANT_MARKER"), "{xml}");
+            }
+            other => panic!("expected Emit(strictly_local suppression notice), got {other:?}"),
+        }
+
+        // 5. Tampering `_genesis/constitution.yaml` against `policy.lock.json` emits tamper alert
+        //    with ZERO workspace axiom injection.
+        fs::write(
+            ws.join("_genesis/constitution.yaml"),
+            format!("{}\n# tampered\n", c.to_yaml_string()),
+        )
+        .unwrap();
+        match build_stateless_offline_xml_bootstrap_deduped(&ws, Some("boot-offline-s3"), None) {
+            StatelessFallbackOutcome::Emit(xml) => {
+                assert!(xml.contains(STATELESS_POLICY_TAMPER_BANNER), "{xml}");
+                assert!(xml.contains("POLICY_TAMPER_DETECTED"), "{xml}");
+                assert!(!xml.contains("BOOTSTRAP_CONSTITUTIONAL_INVARIANT_MARKER"));
             }
             other => panic!("expected Emit(tamper alert), got {other:?}"),
         }

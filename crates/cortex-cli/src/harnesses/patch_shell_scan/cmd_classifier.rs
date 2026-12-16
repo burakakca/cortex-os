@@ -9,6 +9,10 @@ use super::cmd_flag_rules::{
     evaluate_sed_command_ro_safe, find_clustered_script_flag, short_flag_ends_with,
     targets_git_or_git_cortex_dir,
 };
+use super::powershell::{
+    is_known_pwsh_slash_flag, is_powershell_bin, is_powershell_file_value_flag,
+    is_powershell_value_flag, strip_powershell_flag_prefix,
+};
 use super::shell_lexer::{ParsedShell, ShellWord};
 use super::shell_quotes::{is_long_abbrev, strip_long_abbrev_eq};
 
@@ -17,7 +21,11 @@ pub(super) fn cmd_base_lower(tok: &str) -> String {
 }
 
 pub(super) fn is_shell_interpreter(b: &str) -> bool {
-    matches!(b, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+    matches!(
+        b,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+            | "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
+    )
 }
 
 pub(super) fn is_python_cmd(b: &str) -> bool {
@@ -30,7 +38,13 @@ pub(super) fn is_inline_code_interpreter(b: &str) -> bool {
 }
 
 pub(super) fn is_bypass_interpreter(b: &str) -> bool {
-    is_shell_interpreter(b) || is_inline_code_interpreter(b) || matches!(b, "eval" | "xargs")
+    is_shell_interpreter(b)
+        || is_inline_code_interpreter(b)
+        || matches!(
+            b,
+            "eval" | "xargs" | "iex" | "invoke-expression" | "invoke-command" | "icm"
+                | "start-process" | "saps" | "start"
+        )
 }
 
 pub(super) fn is_awk_cmd(b: &str) -> bool {
@@ -440,7 +454,9 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
 pub(super) struct CommandCursor {
     pub(super) current_cmd_idx: usize,
     pub(super) eval_args: Vec<String>,
+    pub(super) pwsh_cmd_args: Vec<String>,
     pub(super) shadow_args: Vec<String>,
+    expect_ps_file: bool,
     st: CmdState,
 }
 
@@ -449,12 +465,15 @@ impl CommandCursor {
         Self {
             current_cmd_idx: usize::MAX,
             eval_args: Vec::new(),
+            pwsh_cmd_args: Vec::new(),
             shadow_args: Vec::new(),
+            expect_ps_file: false,
             st: CmdState::default(),
         }
     }
 
     pub(super) fn reset_command_state(&mut self) {
+        self.expect_ps_file = false;
         self.st = CmdState::default();
     }
 
@@ -495,6 +514,7 @@ impl CommandCursor {
     }
 
     pub(super) fn enter_cmd_pos(&mut self, base_low: String) {
+        self.expect_ps_file = false;
         self.st = CmdState { active_cmd: Some(base_low), ..CmdState::default() };
     }
 
@@ -528,7 +548,7 @@ impl CommandCursor {
                     && !meta.has_find_unsafe_ro_flag
                     && !meta.pipe_has_reader_or_xargs
             }
-            Some("git") => matches!(
+            Some("git" | "git.exe") => matches!(
                 self.st.git_sub.as_deref(),
                 Some("status" | "diff" | "log" | "show" | "grep" | "ls-files" | "rev-parse" | "describe" | "blame")
             ),
@@ -551,7 +571,7 @@ impl CommandCursor {
         } else if matches!(cmd.as_str(), "flock" | "script") {
             classify_flock_script(&mut self.st, tok)
         } else if is_shell_interpreter(&cmd) {
-            self.classify_shell(tok)
+            self.classify_shell(&cmd, tok)
         } else if cmd == "eval" {
             if !self.st.saw_dd && tok == "--" { self.st.saw_dd = true; ArgRole::FlagOnly }
             else { self.eval_args.push(tok.to_string()); ArgRole::EvalPart(tok) }
@@ -561,7 +581,7 @@ impl CommandCursor {
             self.classify_awk_sed(&cmd, word)
         } else if is_grep_cmd(&cmd) {
             classify_grep(&mut self.st, &cmd, tok)
-        } else if cmd == "git" {
+        } else if matches!(cmd.as_str(), "git" | "git.exe") {
             classify_git(&mut self.st, tok)
         } else if matches!(cmd.as_str(), "echo" | "printf") {
             if !meta.is_piped
@@ -604,8 +624,50 @@ impl CommandCursor {
         }
     }
 
-    fn classify_shell<'a>(&mut self, tok: &'a str) -> ArgRole<'a> {
-        if self.st.expect_sh_opt { self.st.expect_sh_opt = false; return ArgRole::FlagOnly; }
+    fn classify_shell<'a>(&mut self, cmd: &str, tok: &'a str) -> ArgRole<'a> {
+        if self.st.expect_sh_opt {
+            self.st.expect_sh_opt = false;
+            let as_file = std::mem::take(&mut self.expect_ps_file);
+            return if as_file { ArgRole::Operand } else { ArgRole::FlagOnly };
+        }
+        if is_powershell_bin(cmd) {
+            if self.st.saw_sh_c {
+                self.pwsh_cmd_args.push(tok.to_string());
+                return ArgRole::EvalPart(tok);
+            }
+            if !self.st.saw_dd {
+                if tok == "--" { self.st.saw_dd = true; return ArgRole::FlagOnly; }
+                if let Some(rest) = strip_powershell_flag_prefix(tok) {
+                    if tok.trim().starts_with('/') && !is_known_pwsh_slash_flag(rest) {
+                        return ArgRole::Operand;
+                    }
+                    if let Some((flag_raw, val)) = rest.split_once([':', '=']) {
+                        let flag_low = flag_raw.to_ascii_lowercase();
+                        if flag_low == "c"
+                            || (flag_low.len() >= 2 && "command".starts_with(&flag_low))
+                        {
+                            self.st.saw_sh_c = true;
+                            if !val.is_empty() {
+                                self.pwsh_cmd_args.push(val.to_string());
+                            }
+                            return ArgRole::EvalPart(val);
+                        }
+                        return ArgRole::Operand;
+                    }
+                    let low = rest.to_ascii_lowercase();
+                    if low == "c" || (low.len() >= 2 && "command".starts_with(&low)) {
+                        self.st.saw_sh_c = true;
+                    } else if low == "f" || (low.len() >= 2 && "file".starts_with(&low)) {
+                        self.st.saw_dd = true;
+                    } else if is_powershell_value_flag(tok) {
+                        self.st.expect_sh_opt = true;
+                        self.expect_ps_file = is_powershell_file_value_flag(tok);
+                    }
+                    return ArgRole::FlagOnly;
+                }
+            }
+            return ArgRole::Operand;
+        }
         if !self.st.saw_dd {
             if tok == "--" { self.st.saw_dd = true; return ArgRole::FlagOnly; }
             if matches!(tok, "-o" | "+o") { self.st.expect_sh_opt = true; return ArgRole::FlagOnly; }

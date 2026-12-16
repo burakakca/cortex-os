@@ -7,6 +7,7 @@ pub mod agy_transcript;
 pub mod antigravity;
 pub mod claude;
 pub mod cursor;
+pub mod cursor_read_stream;
 pub mod gemini_legacy;
 pub mod git_hooks;
 pub mod guard_core;

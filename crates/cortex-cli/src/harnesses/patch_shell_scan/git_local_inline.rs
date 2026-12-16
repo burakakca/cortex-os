@@ -432,7 +432,7 @@ pub(super) fn scan_inline_script_for_git(
                 );
                 return;
             }
-            if cmd_base_lower(tok) != "git" {
+            if !matches!(cmd_base_lower(tok).as_str(), "git" | "git.exe") {
                 continue;
             }
             let mut saw_unsafe_global = false;

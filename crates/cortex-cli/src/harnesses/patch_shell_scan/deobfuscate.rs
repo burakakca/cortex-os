@@ -650,6 +650,16 @@ fn decode_chr_call(chars: &[char], start: usize) -> Option<(char, usize)> {
 }
 
 pub(super) fn collapse_script_string_concats(code: &str) -> Option<String> {
+    collapse_script_string_concats_mode(code, true)
+}
+
+/// Collapse only explicit `+`/`.` string-literal concatenations (never merging whitespace-separated
+/// shell/PowerShell arguments like `"cortex" "approve"`).
+pub(super) fn collapse_explicit_string_concats(code: &str) -> Option<String> {
+    collapse_script_string_concats_mode(code, false)
+}
+
+fn collapse_script_string_concats_mode(code: &str, allow_implicit_adj: bool) -> Option<String> {
     if !code.contains(['\'', '"', '`']) && !code.contains("chr(") {
         return None;
     }
@@ -709,11 +719,15 @@ pub(super) fn collapse_script_string_concats(code: &str) -> Option<String> {
                 while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\r' | '\n' | '(') {
                     j += 1;
                 }
-            } else {
+            } else if allow_implicit_adj {
                 j = resume_i;
                 while j < chars.len() && chars[j].is_ascii_whitespace() {
                     j += 1;
                 }
+            } else {
+                out.push(if cur_q.is_some() { chars[i] } else { open_q });
+                i = resume_i;
+                break;
             }
             if j < chars.len() && matches!(chars[j], '\'' | '"' | '`') {
                 changed = true;

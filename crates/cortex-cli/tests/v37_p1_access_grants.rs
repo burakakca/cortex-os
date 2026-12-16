@@ -705,7 +705,7 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
     );
     assert_eq!(claude_out.status.code(), Some(i32::from(EXIT_OK)));
     let claude_json: Value = serde_json::from_slice(&claude_out.stdout).unwrap();
-    assert_eq!(claude_json["hookSpecificOutput"]["permissionDecision"], "allow");
+    assert_eq!(claude_json, json!({}));
 
     let cursor_tool_out = run_cli_with_stdin(
         &["hook-cursor", "pre-tool-use"],

@@ -730,9 +730,8 @@ fn h5_and_df01_all_six_harnesses_full_6x6_cross_harness_isolation_matrix() {
         "tool_input": { "file_path": claude_tool_res.to_string_lossy() }
     });
     assert_eq!(
-        evaluate_claude_pre_tool_use_json(&claude_pub, None, Some(&home))
-            ["hookSpecificOutput"]["permissionDecision"],
-        "allow"
+        evaluate_claude_pre_tool_use_json(&claude_pub, None, Some(&home)),
+        json!({})
     );
     let cursor_pub = json!({
         "cwd": ws.to_string_lossy(),
