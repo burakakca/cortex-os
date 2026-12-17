@@ -11,6 +11,7 @@ pub mod decide;
 pub mod sig_verify;
 
 pub use approve::run_approve_cli_with_quorum;
+pub(crate) use approve_tx::compute_review_binding_hash;
 pub use calibrate_cmd::run_calibrate_cli_with_options;
 pub use decide::{run_decide_cli_with_options, DecideSigningOptions};
 

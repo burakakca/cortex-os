@@ -278,6 +278,7 @@ fn admin_rpc_egress_redacts_local_only_candidates_and_preserves_in_strictly_loca
         .find(|i| i.mutation_id == "HITL-EGRESS-LOCAL")
         .expect("local item");
     assert_eq!(cloud_local.target_title, "[REDACTED: local_only]");
+    assert_eq!(cloud_local.target_body, "[REDACTED: local_only]");
     assert_eq!(cloud_local.reason, "[REDACTED: local_only]");
     assert!(cloud_local.related_candidates_json.is_none());
 

@@ -174,7 +174,7 @@ impl AdminReadStore {
         let mut stmt = match (ns_opt.is_some(), has_v5_cols) {
             (true, true) => conn.prepare(
                 "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
-                        COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
+                        COALESCE(n.title, ''), COALESCE(n.body, ''), COALESCE(n.reversibility, 'two_way_door'),
                         m.requested_action, m.status, m.actor, m.reason, m.created_at,
                         m.supersedes_uid, m.related_candidates_json
                  FROM pending_hitl_mutations m
@@ -190,7 +190,7 @@ impl AdminReadStore {
             )?,
             (false, true) => conn.prepare(
                 "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
-                        COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
+                        COALESCE(n.title, ''), COALESCE(n.body, ''), COALESCE(n.reversibility, 'two_way_door'),
                         m.requested_action, m.status, m.actor, m.reason, m.created_at,
                         m.supersedes_uid, m.related_candidates_json
                  FROM pending_hitl_mutations m
@@ -203,7 +203,7 @@ impl AdminReadStore {
             )?,
             (true, false) => conn.prepare(
                 "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
-                        COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
+                        COALESCE(n.title, ''), COALESCE(n.body, ''), COALESCE(n.reversibility, 'two_way_door'),
                         m.requested_action, m.status, m.actor, m.reason, m.created_at,
                         NULL, NULL
                  FROM pending_hitl_mutations m
@@ -219,7 +219,7 @@ impl AdminReadStore {
             )?,
             (false, false) => conn.prepare(
                 "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
-                        COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
+                        COALESCE(n.title, ''), COALESCE(n.body, ''), COALESCE(n.reversibility, 'two_way_door'),
                         m.requested_action, m.status, m.actor, m.reason, m.created_at,
                         NULL, NULL
                  FROM pending_hitl_mutations m
@@ -235,11 +235,11 @@ impl AdminReadStore {
         let mut rows = stmt
             .query_map(params![ns_opt, cap], |r| {
                 let supersedes_uid = r
-                    .get::<_, Option<String>>(10)?
+                    .get::<_, Option<String>>(11)?
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 let related_candidates_json = r
-                    .get::<_, Option<String>>(11)?
+                    .get::<_, Option<String>>(12)?
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 Ok(AdminPendingHitlItem {
@@ -247,13 +247,14 @@ impl AdminReadStore {
                     target_uid: r.get(1)?,
                     target_rev_seq: r.get(2)?,
                     target_title: r.get(3)?,
-                    target_reversibility: r.get(4)?,
-                    requested_action: r.get(5)?,
-                    status: r.get(6)?,
-                    actor: r.get(7)?,
-                    reason: r.get(8)?,
+                    target_body: r.get(4)?,
+                    target_reversibility: r.get(5)?,
+                    requested_action: r.get(6)?,
+                    status: r.get(7)?,
+                    actor: r.get(8)?,
+                    reason: r.get(9)?,
                     approvals_count: 0,
-                    created_at: r.get(9)?,
+                    created_at: r.get(10)?,
                     supersedes_uid,
                     related_candidates_json,
                 })

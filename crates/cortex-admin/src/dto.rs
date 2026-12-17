@@ -33,6 +33,8 @@ pub struct AdminPendingHitlItem {
     pub target_uid: String,
     pub target_rev_seq: i64,
     pub target_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_body: String,
     pub target_reversibility: String,
     pub requested_action: String,
     pub status: String,
