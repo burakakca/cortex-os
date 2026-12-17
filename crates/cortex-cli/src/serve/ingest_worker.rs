@@ -65,30 +65,44 @@ pub(crate) fn tally_ugate_outcomes(
                 resp.dropped_count += 1;
                 resp.duplicate_dropped += 1;
             }
-            UGateV2Decision::ShadowStage { .. } => match oc.shadow_outcome {
-                Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+            UGateV2Decision::ShadowStage { .. } => {
+                if oc.stage_error.is_some() {
                     resp.dropped_count += 1;
-                    resp.subagent_quarantined += 1;
+                    resp.shadow_stage_errors += 1;
+                } else {
+                    match oc.shadow_outcome {
+                        Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+                            resp.dropped_count += 1;
+                            resp.subagent_quarantined += 1;
+                        }
+                        Some(ShadowUpsertOutcome::DuplicateSameSession { .. }) => {
+                            resp.dropped_count += 1;
+                            resp.duplicate_dropped += 1;
+                        }
+                        _ => {
+                            resp.accepted_count += 1;
+                            resp.shadow_staged += 1;
+                        }
+                    }
                 }
-                Some(ShadowUpsertOutcome::DuplicateSameSession { .. }) => {
+            }
+            UGateV2Decision::EscalateConflict { .. } => {
+                if oc.stage_error.is_some() {
                     resp.dropped_count += 1;
-                    resp.duplicate_dropped += 1;
+                    resp.shadow_stage_errors += 1;
+                } else {
+                    match oc.shadow_outcome {
+                        Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+                            resp.dropped_count += 1;
+                            resp.subagent_quarantined += 1;
+                        }
+                        _ => {
+                            resp.accepted_count += 1;
+                            resp.escalated_conflict += 1;
+                        }
+                    }
                 }
-                _ => {
-                    resp.accepted_count += 1;
-                    resp.shadow_staged += 1;
-                }
-            },
-            UGateV2Decision::EscalateConflict { .. } => match oc.shadow_outcome {
-                Some(ShadowUpsertOutcome::SubagentQuarantined) => {
-                    resp.dropped_count += 1;
-                    resp.subagent_quarantined += 1;
-                }
-                _ => {
-                    resp.accepted_count += 1;
-                    resp.escalated_conflict += 1;
-                }
-            },
+            }
         }
     }
 }
@@ -739,6 +753,16 @@ fn worker_loop(
         let harness_label = job.harness.as_deref().unwrap_or("antigravity");
         match run_queued_ingest_job_yielding(&engine, &job, Some(&foreground), Some(&abort_flag)) {
             Ok(resp) => {
+                if resp.shadow_stage_errors > 0 {
+                    let conv_tag = &blake3::hash(job.conversation_id.as_bytes()).to_hex()[..12];
+                    eprintln!(
+                        "cortex serve ingest_worker: isolated {} staging constraint error(s) (harness={}, ns={}, conv_tag={})",
+                        resp.shadow_stage_errors,
+                        harness_label,
+                        job.authorized_namespace,
+                        conv_tag
+                    );
+                }
                 crate::quality_metrics::record_transcript_sync_completed(
                     harness_label,
                     started.elapsed().as_secs_f64() * 1000.0,
@@ -746,7 +770,15 @@ fn worker_loop(
                     resp.accepted_count,
                 );
             }
-            Err(_) => {
+            Err(err) => {
+                let conv_tag = &blake3::hash(job.conversation_id.as_bytes()).to_hex()[..12];
+                eprintln!(
+                    "cortex serve ingest_worker: transcript ingest failed (harness={}, ns={}, conv_tag={}): {}",
+                    harness_label,
+                    job.authorized_namespace,
+                    conv_tag,
+                    crate::tui::sanitize_terminal_text(&err)
+                );
                 crate::quality_metrics::record_transcript_sync_completed(
                     harness_label,
                     started.elapsed().as_secs_f64() * 1000.0,
@@ -887,5 +919,40 @@ mod tests {
             waited >= Duration::from_millis(30) && waited < Duration::from_millis(450),
             "background worker should wake promptly once foreground guard drops, waited={waited:?}"
         );
+    }
+
+    #[test]
+    fn tally_ugate_outcomes_counts_stage_error_separately_from_accepted() {
+        let outcomes = vec![
+            UGateIngestOutcome {
+                sentence: "Poisoned shadow sentence.".to_string(),
+                decision: UGateV2Decision::ShadowStage { rule_score: 0.9 },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: None,
+                stage_error: Some("UNIQUE constraint failed".to_string()),
+            },
+            UGateIngestOutcome {
+                sentence: "Poisoned conflict sentence.".to_string(),
+                decision: UGateV2Decision::EscalateConflict {
+                    related_uid: "RULE-1".to_string(),
+                    s_hat: 0.9,
+                    unit_conflict: false,
+                    rule_score: 0.9,
+                },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: None,
+                stage_error: Some("CHECK constraint failed".to_string()),
+            },
+        ];
+        let mut resp = IngestTranscriptResponse::default();
+        tally_ugate_outcomes(&outcomes, &mut resp);
+        assert_eq!(resp.parsed_sentences, 2);
+        assert_eq!(resp.shadow_stage_errors, 2);
+        assert_eq!(resp.dropped_count, 2);
+        assert_eq!(resp.accepted_count, 0);
+        assert_eq!(resp.shadow_staged, 0);
+        assert_eq!(resp.escalated_conflict, 0);
     }
 }

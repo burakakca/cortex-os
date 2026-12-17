@@ -19,12 +19,208 @@ use crate::db::{self, ShadowUpsertInput, ShadowUpsertOutcome};
 use crate::exocortex::RelatedRuleCandidate;
 use crate::rcu::IndexedNode;
 use crate::schema::{
-    EpistemicStatus, HitlAction, NewNode, NodeType, Reversibility, Sensitivity, StageStatus,
+    EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
+    StageStatus,
 };
 use crate::schema_v5;
 use crate::util::{normalize_unicode_lower, truncate_utf8_word_boundary};
 use crate::{CortexEngine, UGateIngestOutcome};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::io;
+
+fn is_non_retryable_stage_constraint_error(err: &rusqlite::Error) -> bool {
+    let rusqlite::Error::SqliteFailure(e, msg_opt) = err else {
+        return false;
+    };
+    if e.code != rusqlite::ErrorCode::ConstraintViolation {
+        return false;
+    }
+    let msg = msg_opt.as_deref().unwrap_or("");
+    !msg.contains("HITL_APPROVAL_REQUIRED")
+        && !msg.contains("PHYSICAL_DELETE_FORBIDDEN")
+        && !msg.contains("NAMESPACE_BOLA_DENIED")
+}
+
+enum ConflictStageResult {
+    Created {
+        node: Box<NodeRecord>,
+        mutation_id: String,
+    },
+    ExistingPending {
+        node_uid: String,
+        mutation_id: String,
+    },
+    AlreadyVerified {
+        node_uid: String,
+    },
+    Exhausted,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_conflict_escalation_in_tx(
+    tx: &Connection,
+    namespace: &str,
+    dedup_hex: &str,
+    raw_display: &str,
+    model_id: &str,
+    origin_trace_id: Option<&str>,
+    related_uid: &str,
+    related_json: Option<&str>,
+    base_reason: &str,
+    now_iso: &str,
+) -> rusqlite::Result<ConflictStageResult> {
+    let mut prior_history: Vec<String> = Vec::new();
+    for generation in 0..=db::MAX_SHADOW_GENERATIONS {
+        let (cand_uid, mut_id) = if generation == 0 {
+            let dedup_short = &dedup_hex[..12];
+            (
+                format!("PROV-CONF-{}", dedup_short.to_ascii_uppercase()),
+                format!("HITL-CONF-{dedup_short}"),
+            )
+        } else {
+            let gen_hex = db::shadow_ops::deterministic_shadow_id(
+                &format!("conflict-escalate-v1#g{generation}"),
+                namespace,
+                dedup_hex,
+            );
+            let short = &gen_hex[..12];
+            (
+                format!("PROV-CONF-{}", short.to_ascii_uppercase()),
+                format!("HITL-CONF-{short}"),
+            )
+        };
+
+        if let Some(existing) = db::get_node_by_namespace_and_uid(tx, namespace, &cand_uid)? {
+            if existing.stage_status == StageStatus::Active
+                && existing.epistemic_status.is_recall_eligible()
+            {
+                return Ok(ConflictStageResult::AlreadyVerified {
+                    node_uid: existing.uid,
+                });
+            }
+            if existing.stage_status == StageStatus::Active
+                && existing.epistemic_status == EpistemicStatus::Provisional
+            {
+                let pending_mid: Option<String> = tx
+                    .query_row(
+                        "SELECT mutation_id FROM pending_hitl_mutations
+                         WHERE target_namespace = ?1 AND target_uid = ?2 AND target_rev_seq = ?3
+                           AND requested_action = 'PROMOTE_TEACH_RULE' AND status = 'PENDING'
+                         ORDER BY created_at ASC, mutation_id ASC
+                         LIMIT 1",
+                        params![namespace, existing.uid, existing.rev_seq],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(mid) = pending_mid {
+                    return Ok(ConflictStageResult::ExistingPending {
+                        node_uid: existing.uid,
+                        mutation_id: mid,
+                    });
+                }
+            }
+            let latest_mut: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT mutation_id, status FROM pending_hitl_mutations
+                     WHERE target_namespace = ?1 AND target_uid = ?2
+                       AND requested_action = 'PROMOTE_TEACH_RULE'
+                     ORDER BY created_at DESC, mutation_id DESC
+                     LIMIT 1",
+                    params![namespace, existing.uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let label = match latest_mut {
+                Some((mid, st)) => {
+                    format!("{}:{}/{mid}:{st}", existing.uid, existing.stage_status.as_str())
+                }
+                None => format!("{}:{}", existing.uid, existing.stage_status.as_str()),
+            };
+            prior_history.push(label);
+            continue;
+        }
+
+        if let Some(existing_mut) = db::get_hitl_mutation_row(tx, &mut_id)? {
+            if existing_mut.target_namespace == namespace {
+                prior_history.push(format!("{}:{}", existing_mut.mutation_id, existing_mut.status));
+            }
+            continue;
+        }
+
+        let effective_reason = if !prior_history.is_empty() {
+            format!(
+                "{base_reason} [generation={generation}, prior={}]",
+                prior_history.join(",")
+            )
+        } else if generation > 0 {
+            format!("{base_reason} [generation={generation}]")
+        } else {
+            base_reason.to_string()
+        };
+
+        tx.execute_batch("SAVEPOINT cortex_conf_gen_slot;")?;
+        let slot_res = (|| -> rusqlite::Result<Option<ConflictStageResult>> {
+            let rec = db::insert_node(
+                tx,
+                &NewNode {
+                    uid: cand_uid,
+                    namespace: namespace.to_string(),
+                    node_type: NodeType::Rule,
+                    title: truncate_utf8_word_boundary(raw_display, 96),
+                    body: raw_display.to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some(model_id.to_string()),
+                    valid_from: now_iso.to_string(),
+                    origin_trace_id: origin_trace_id.map(ToOwned::to_owned),
+                    review_horizon_days: Some(180),
+                    created_at: now_iso.to_string(),
+                },
+            )?;
+            let inserted = db::request_hitl_mutation_for_namespace_v5_if_absent(
+                tx,
+                &mut_id,
+                namespace,
+                &rec.uid,
+                rec.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "ugate_v2_escalate_conflict",
+                &effective_reason,
+                now_iso,
+                Some(related_uid),
+                related_json,
+            )?;
+            if inserted {
+                Ok(Some(ConflictStageResult::Created {
+                    node: Box::new(rec),
+                    mutation_id: mut_id,
+                }))
+            } else {
+                Ok(None)
+            }
+        })();
+        match slot_res {
+            Ok(Some(created)) => {
+                tx.execute_batch("RELEASE SAVEPOINT cortex_conf_gen_slot;")?;
+                return Ok(created);
+            }
+            Ok(None) => {
+                tx.execute_batch(
+                    "ROLLBACK TO SAVEPOINT cortex_conf_gen_slot; RELEASE SAVEPOINT cortex_conf_gen_slot;",
+                )?;
+            }
+            Err(err) => {
+                let _ = tx.execute_batch(
+                    "ROLLBACK TO SAVEPOINT cortex_conf_gen_slot; RELEASE SAVEPOINT cortex_conf_gen_slot;",
+                );
+                return Err(err);
+            }
+        }
+    }
+    Ok(ConflictStageResult::Exhausted)
+}
 
 impl CortexEngine {
     /// Sequential language-agnostic U-Gate v2 passive pipeline (`ADR-0008`, `ADR-0009`, `DF-314-22`):
@@ -70,6 +266,7 @@ impl CortexEngine {
             staged_node_uid: None,
             hitl_mutation_id: None,
             shadow_outcome: None,
+            stage_error: None,
         };
         let cleaned = match outcome {
             PrefilterOutcome::Pass { cleaned } => cleaned,
@@ -116,13 +313,34 @@ impl CortexEngine {
                 },
             ));
         }
+        let canon_now = db::canonicalize_shadow_utc_iso(now_iso)?;
         {
             let conn = self.cortex_pool.acquire()?;
             // O(log N) point lookup for conflict-staged `PROV-CONF-<DEDUP12>` via UNIQUE(namespace, uid).
+            // Exclude PROVISIONAL rows whose promotion mutation was REJECTED/EXPIRED (with no live
+            // PENDING replacement) so re-utterances can proceed to generation re-escalation.
             let prov_conf_uid = format!("PROV-CONF-{}", dedup_hex[..12].to_ascii_uppercase());
             let prov_conf_dup: Option<(String, String)> =
                 rusqlite::OptionalExtension::optional(conn.query_row(
-                    "SELECT uid, body FROM nodes WHERE namespace = ?1 AND uid = ?2 AND stage_status = 'ACTIVE' LIMIT 1",
+                    "SELECT n.uid, n.body FROM nodes n
+                     WHERE n.namespace = ?1 AND n.uid = ?2 AND n.stage_status = 'ACTIVE'
+                       AND (
+                           n.epistemic_status != 'PROVISIONAL'
+                           OR EXISTS (
+                               SELECT 1 FROM pending_hitl_mutations m
+                               WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                                 AND m.target_rev_seq = n.rev_seq
+                                 AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                                 AND m.status = 'PENDING'
+                           )
+                           OR NOT EXISTS (
+                               SELECT 1 FROM pending_hitl_mutations m
+                               WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                                 AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                                 AND m.status IN ('REJECTED', 'EXPIRED')
+                           )
+                       )
+                     LIMIT 1",
                     rusqlite::params![namespace, &prov_conf_uid],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 ))?;
@@ -137,11 +355,26 @@ impl CortexEngine {
                     },
                 ));
             }
-            // Indexed lookup restricted strictly to pending `PROVISIONAL` nodes (`idx_nodes_ns_stage_sens`),
-            // avoiding any scan over `HUMAN_VERIFIED` / `CONSTITUTIONAL` rows.
+            // Indexed lookup restricted strictly to active non-rejected `PROVISIONAL` nodes
+            // (`idx_nodes_ns_stage_sens`), avoiding any scan over `HUMAN_VERIFIED` / `CONSTITUTIONAL` rows.
             let mut prov_stmt = conn.prepare(
-                "SELECT uid, body FROM nodes
-                 WHERE namespace = ?1 AND stage_status = 'ACTIVE' AND epistemic_status = 'PROVISIONAL'
+                "SELECT n.uid, n.body FROM nodes n
+                 WHERE n.namespace = ?1 AND n.stage_status = 'ACTIVE' AND n.epistemic_status = 'PROVISIONAL'
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM pending_hitl_mutations m
+                           WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                             AND m.target_rev_seq = n.rev_seq
+                             AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                             AND m.status = 'PENDING'
+                       )
+                       OR NOT EXISTS (
+                           SELECT 1 FROM pending_hitl_mutations m
+                           WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                             AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                             AND m.status IN ('REJECTED', 'EXPIRED')
+                       )
+                   )
                  LIMIT 256",
             )?;
             let mut prov_rows = prov_stmt.query(rusqlite::params![namespace])?;
@@ -163,7 +396,7 @@ impl CortexEngine {
                 rusqlite::OptionalExtension::optional(conn.query_row(
                     "SELECT candidate_id, last_session_id, promoted_mutation_id FROM shadow_rule_candidates
                      WHERE namespace = ?1 AND dedup_hash = ?2 AND expires_at > ?3",
-                    rusqlite::params![namespace, &dedup_hex, now_iso],
+                    rusqlite::params![namespace, &dedup_hex, &canon_now],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 ))?;
             if let Some((cand_id, last_sess, promoted_mid)) = shadow_dup
@@ -236,7 +469,8 @@ impl CortexEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some();
-        let (mut staged_node_uid, mut hitl_mutation_id, mut shadow_outcome) = (None, None, None);
+        let (mut staged_node_uid, mut hitl_mutation_id, mut shadow_outcome, mut stage_error) =
+            (None, None, None, None);
         match &decision {
             UGateV2Decision::DropNoise { .. } | UGateV2Decision::DropDuplicate { .. } => {}
             UGateV2Decision::EscalateConflict {
@@ -250,11 +484,6 @@ impl CortexEngine {
                     // or RCU state when an origin trace indicates subagent ancestry.
                     shadow_outcome = Some(ShadowUpsertOutcome::SubagentQuarantined);
                 } else {
-                    let dedup_short = &dedup_hex[..12];
-                    let (cand_uid, mut_id) = (
-                        format!("PROV-CONF-{}", dedup_short.to_ascii_uppercase()),
-                        format!("HITL-CONF-{dedup_short}"),
-                    );
                     let related_top3: Vec<RelatedRuleCandidate> = top_hv
                         .iter()
                         .take(schema_v5::MAX_RELATED_RULE_CANDIDATES)
@@ -267,65 +496,64 @@ impl CortexEngine {
                     let related_json = (!related_top3.is_empty())
                         .then(|| serde_json::to_string(&related_top3).ok())
                         .flatten();
+                    let base_reason = format!(
+                        "U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3})"
+                    );
                     let mut conn = self.cortex_pool.acquire()?;
-                    let tx =
-                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    if let Some(existing) =
-                        db::get_node_by_namespace_and_uid(&tx, namespace, &cand_uid)?
-                    {
-                        tx.commit()?;
-                        staged_node_uid = Some(existing.uid);
-                    } else {
-                        let rec = db::insert_node(
-                            &tx,
-                            &NewNode {
-                                uid: cand_uid,
-                                namespace: namespace.to_string(),
-                                node_type: NodeType::Rule,
-                                title: truncate_utf8_word_boundary(&raw_display, 96),
-                                body: raw_display.clone(),
-                                reversibility: Reversibility::TwoWayDoor,
-                                epistemic_status: EpistemicStatus::Provisional,
-                                stage_status: StageStatus::Active,
-                                sensitivity: Some(Sensitivity::LocalOnly),
-                                model_id: Some(self.embedder.model_id().to_string()),
-                                valid_from: now_iso.to_string(),
-                                origin_trace_id: origin_trace_id.map(ToOwned::to_owned),
-                                review_horizon_days: Some(180),
-                                created_at: now_iso.to_string(),
-                            },
+                    let stage_res: rusqlite::Result<ConflictStageResult> = (|| {
+                        let tx = conn.transaction_with_behavior(
+                            rusqlite::TransactionBehavior::Immediate,
                         )?;
-                        let reason = format!(
-                            "U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3})"
-                        );
-                        db::request_hitl_mutation_for_namespace_v5(
+                        let res = stage_conflict_escalation_in_tx(
                             &tx,
-                            &mut_id,
                             namespace,
-                            &rec.uid,
-                            rec.rev_seq,
-                            HitlAction::PromoteTeachRule,
-                            "ugate_v2_escalate_conflict",
-                            &reason,
-                            now_iso,
-                            Some(related_uid),
+                            &dedup_hex,
+                            &raw_display,
+                            self.embedder.model_id(),
+                            origin_trace_id,
+                            related_uid,
                             related_json.as_deref(),
+                            &base_reason,
+                            &canon_now,
                         )?;
                         tx.commit()?;
-                        self.rcu.upsert_node(
-                            Some(&conn),
-                            IndexedNode::from_record(&rec),
-                            Vec::new(),
-                            now_iso,
-                        )?;
-                        staged_node_uid = Some(rec.uid);
-                        hitl_mutation_id = Some(mut_id);
+                        Ok(res)
+                    })();
+                    match stage_res {
+                        Ok(ConflictStageResult::Created { node, mutation_id }) => {
+                            self.rcu.upsert_node(
+                                Some(&conn),
+                                IndexedNode::from_record(&node),
+                                Vec::new(),
+                                &canon_now,
+                            )?;
+                            staged_node_uid = Some(node.uid);
+                            hitl_mutation_id = Some(mutation_id);
+                        }
+                        Ok(ConflictStageResult::ExistingPending {
+                            node_uid,
+                            mutation_id,
+                        }) => {
+                            staged_node_uid = Some(node_uid);
+                            hitl_mutation_id = Some(mutation_id);
+                        }
+                        Ok(ConflictStageResult::AlreadyVerified { node_uid }) => {
+                            staged_node_uid = Some(node_uid);
+                        }
+                        Ok(ConflictStageResult::Exhausted) => {
+                            stage_error =
+                                Some("conflict_escalation_generations_exhausted".to_string());
+                        }
+                        Err(err) if is_non_retryable_stage_constraint_error(&err) => {
+                            stage_error = Some(err.to_string());
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
             UGateV2Decision::ShadowStage { rule_score } => {
                 let conn = self.cortex_pool.acquire()?;
-                let out = db::upsert_or_corroborate_shadow_candidate(
+                let upsert_res = db::upsert_or_corroborate_shadow_candidate(
                     &conn,
                     &ShadowUpsertInput {
                         namespace,
@@ -337,19 +565,27 @@ impl CortexEngine {
                         is_subagent,
                         origin_trace_id,
                         model_id: self.embedder.model_id(),
-                        now_iso,
+                        now_iso: &canon_now,
                     },
-                )?;
-                if let ShadowUpsertOutcome::PromotedToHitl {
-                    ref node_uid,
-                    ref mutation_id,
-                    ..
-                } = out
-                {
-                    staged_node_uid = Some(node_uid.clone());
-                    hitl_mutation_id = Some(mutation_id.clone());
+                );
+                match upsert_res {
+                    Ok(out) => {
+                        if let ShadowUpsertOutcome::PromotedToHitl {
+                            ref node_uid,
+                            ref mutation_id,
+                            ..
+                        } = out
+                        {
+                            staged_node_uid = Some(node_uid.clone());
+                            hitl_mutation_id = Some(mutation_id.clone());
+                        }
+                        shadow_outcome = Some(out);
+                    }
+                    Err(err) if is_non_retryable_stage_constraint_error(&err) => {
+                        stage_error = Some(err.to_string());
+                    }
+                    Err(err) => return Err(err),
                 }
-                shadow_outcome = Some(out);
             }
         }
         Ok(UGateIngestOutcome {
@@ -358,6 +594,7 @@ impl CortexEngine {
             staged_node_uid,
             hitl_mutation_id,
             shadow_outcome,
+            stage_error,
         })
     }
 
@@ -1096,5 +1333,38 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             dup_conf.decision,
             UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == &conf_uid
         ));
+    }
+
+    #[test]
+    fn stage_constraint_filter_excludes_governance_triggers() {
+        let mk = |code: rusqlite::ErrorCode, msg: &str| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code,
+                    extended_code: 0,
+                },
+                Some(msg.to_string()),
+            )
+        };
+        assert!(is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::ConstraintViolation,
+            "UNIQUE constraint failed: pending_hitl_mutations.mutation_id",
+        )));
+        assert!(!is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::ConstraintViolation,
+            "HITL_APPROVAL_REQUIRED: cannot promote without approval",
+        )));
+        assert!(!is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::ConstraintViolation,
+            "PHYSICAL_DELETE_FORBIDDEN: nodes are append-only",
+        )));
+        assert!(!is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::ConstraintViolation,
+            "NAMESPACE_BOLA_DENIED: foreign namespace target",
+        )));
+        assert!(!is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::DatabaseBusy,
+            "database is locked",
+        )));
     }
 }

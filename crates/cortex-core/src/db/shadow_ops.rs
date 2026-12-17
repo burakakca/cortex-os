@@ -10,7 +10,8 @@
 
 use crate::db::migrations::msg_err_to_sqlite;
 use crate::db::nodes::{
-    get_node_by_namespace_and_uid, insert_node, request_hitl_mutation_for_namespace,
+    get_hitl_mutation_row, get_node_by_namespace_and_uid, insert_node,
+    request_hitl_mutation_for_namespace_v5_if_absent,
 };
 use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeType, Reversibility, Sensitivity, StageStatus,
@@ -30,6 +31,49 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 const SHADOW_TTL_SECS: i64 = SHADOW_TTL_DAYS * 86_400;
+
+/// Primary BLAKE3 domain used to derive deterministic `PROV-SHADOW-*` / `HITL-SHADOW-*` IDs.
+pub const SHADOW_PROMOTE_DOMAIN: &str = "shadow-promote-v1";
+/// Legacy consolidate BLAKE3 domain checked alongside generation 0 so ingest and consolidate converge.
+pub const SHADOW_CONSOLIDATE_LEGACY_DOMAIN: &str = "shadow-consolidate-stage-v1";
+/// Maximum re-proposal generation suffix (`0..=MAX_SHADOW_GENERATIONS`) for deterministic shadow promotion.
+pub const MAX_SHADOW_GENERATIONS: u32 = 8;
+
+/// Input to [`stage_shadow_promotion`] for idempotent, lifecycle-aware Tier-1 promotion staging.
+#[derive(Debug, Clone)]
+pub struct ShadowPromotionRequest<'a> {
+    pub namespace: &'a str,
+    pub dedup_hash: &'a str,
+    pub text: &'a str,
+    pub model_id: &'a str,
+    pub actor: &'a str,
+    pub reason: &'a str,
+    pub related_candidates_json: Option<&'a str>,
+    pub now_iso: &'a str,
+}
+
+/// Outcome of [`stage_shadow_promotion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShadowPromotionResult {
+    /// Inserted a fresh `PROVISIONAL` + `local_only` node and `PENDING` `PROMOTE_TEACH_RULE` mutation.
+    Created {
+        node_uid: String,
+        mutation_id: String,
+        generation: u32,
+    },
+    /// Found an active `PROVISIONAL` node in this dedup family that already has a live `PENDING` mutation.
+    ExistingPending {
+        node_uid: String,
+        mutation_id: String,
+    },
+    /// Found an active `HUMAN_VERIFIED` or `CONSTITUTIONAL` node in this dedup family; no re-proposal needed.
+    AlreadyVerified {
+        node_uid: String,
+        approved_mutation_id: Option<String>,
+    },
+    /// Every generation slot (`0..=MAX_SHADOW_GENERATIONS`) has already been consumed; safe no-op.
+    Exhausted,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShadowCandidateRow {
@@ -118,17 +162,70 @@ pub fn decode_embedding_q8(blob: &[u8], expected_dim: usize) -> Option<Vec<f32>>
     Some(out)
 }
 
-fn compute_shadow_expires_at(now_iso: &str) -> rusqlite::Result<String> {
-    let (secs, _) = parse_iso8601_unix_secs_and_nanos(now_iso).ok_or_else(|| {
-        msg_err_to_sqlite(format!("INVALID_TIMESTAMP: invalid ISO-8601 UTC timestamp '{now_iso}'"))
+/// Validate and canonicalize a UTC ISO-8601 timestamp into exact `YYYY-MM-DDTHH:MM:SSZ` format so
+/// SQLite string TTL comparisons (`expires_at <= now_iso` / `expires_at > now_iso`) match exact UTC
+/// second ordering. Accepts optional fractional seconds and `'T'` or `' '` date/time separators,
+/// and rejects non-UTC offsets, non-existent calendar dates, and trailing garbage.
+pub fn canonicalize_shadow_utc_iso(raw: &str) -> rusqlite::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 19 || !trimmed.as_bytes()[0..4].iter().all(u8::is_ascii_digit) {
+        return Err(msg_err_to_sqlite(format!(
+            "INVALID_TIMESTAMP: invalid ISO-8601 UTC timestamp '{raw}'"
+        )));
+    }
+    let (secs, _) = parse_iso8601_unix_secs_and_nanos(trimmed).ok_or_else(|| {
+        msg_err_to_sqlite(format!(
+            "INVALID_TIMESTAMP: invalid ISO-8601 UTC timestamp '{raw}'"
+        ))
+    })?;
+    let tail = &trimmed[19..];
+    let tz_part = if let Some(after_dot) = tail.strip_prefix('.') {
+        let digit_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            return Err(msg_err_to_sqlite(format!(
+                "INVALID_TIMESTAMP: empty fractional seconds in '{raw}'"
+            )));
+        }
+        &after_dot[digit_len..]
+    } else {
+        tail
+    };
+    if !matches!(tz_part, "" | "Z" | "z") {
+        return Err(msg_err_to_sqlite(format!(
+            "INVALID_TIMESTAMP: non-UTC offset or trailing suffix '{tz_part}' in '{raw}'; supply UTC '...Z'"
+        )));
+    }
+    let canonical = format_utc_iso8601_from_unix_secs(secs);
+    if canonical.len() != 20
+        || canonical.as_bytes().get(0..10) != trimmed.as_bytes().get(0..10)
+        || canonical.as_bytes().get(11..19) != trimmed.as_bytes().get(11..19)
+    {
+        return Err(msg_err_to_sqlite(format!(
+            "INVALID_TIMESTAMP: non-existent calendar date/time '{raw}'"
+        )));
+    }
+    Ok(canonical)
+}
+
+fn compute_shadow_expires_at(canon_now_iso: &str) -> rusqlite::Result<String> {
+    let (secs, _) = parse_iso8601_unix_secs_and_nanos(canon_now_iso).ok_or_else(|| {
+        msg_err_to_sqlite(format!(
+            "INVALID_TIMESTAMP: invalid ISO-8601 UTC timestamp '{canon_now_iso}'"
+        ))
     })?;
     let exp_secs = secs
         .checked_add(SHADOW_TTL_SECS)
         .ok_or_else(|| msg_err_to_sqlite("INVALID_TIMESTAMP: shadow expires_at overflow"))?;
-    Ok(format_utc_iso8601_from_unix_secs(exp_secs))
+    let exp_iso = format_utc_iso8601_from_unix_secs(exp_secs);
+    if exp_iso.len() != 20 || !exp_iso.as_bytes()[0..4].iter().all(u8::is_ascii_digit) {
+        return Err(msg_err_to_sqlite(
+            "INVALID_TIMESTAMP: shadow expires_at exceeds 4-digit UTC year 9999",
+        ));
+    }
+    Ok(exp_iso)
 }
 
-fn deterministic_shadow_id(domain: &str, namespace: &str, dedup_hash: &str) -> String {
+pub(crate) fn deterministic_shadow_id(domain: &str, namespace: &str, dedup_hash: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain.as_bytes());
     hasher.update(b"\0");
@@ -136,6 +233,293 @@ fn deterministic_shadow_id(domain: &str, namespace: &str, dedup_hash: &str) -> S
     hasher.update(b"\0");
     hasher.update(dedup_hash.as_bytes());
     hasher.finalize().to_hex().to_string()
+}
+
+fn find_pending_promote_mutation_for_node(
+    conn: &Connection,
+    namespace: &str,
+    node_uid: &str,
+    rev_seq: i64,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT mutation_id FROM pending_hitl_mutations
+         WHERE target_namespace = ?1 AND target_uid = ?2 AND target_rev_seq = ?3
+           AND requested_action = 'PROMOTE_TEACH_RULE' AND status = 'PENDING'
+         ORDER BY created_at ASC, mutation_id ASC
+         LIMIT 1",
+        params![namespace, node_uid, rev_seq],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn find_latest_promote_mutation_status(
+    conn: &Connection,
+    namespace: &str,
+    node_uid: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    conn.query_row(
+        "SELECT mutation_id, status FROM pending_hitl_mutations
+         WHERE target_namespace = ?1 AND target_uid = ?2
+           AND requested_action = 'PROMOTE_TEACH_RULE'
+         ORDER BY created_at DESC, mutation_id DESC
+         LIMIT 1",
+        params![namespace, node_uid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+fn find_approved_promote_mutation_id(
+    conn: &Connection,
+    namespace: &str,
+    node_uid: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT mutation_id FROM pending_hitl_mutations
+         WHERE target_namespace = ?1 AND target_uid = ?2
+           AND requested_action = 'PROMOTE_TEACH_RULE' AND status = 'APPROVED'
+         ORDER BY created_at DESC, mutation_id DESC
+         LIMIT 1",
+        params![namespace, node_uid],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Idempotently stage a shadow candidate into Tier-1 `nodes` (`PROVISIONAL` + `local_only`) and
+/// `pending_hitl_mutations` (`PENDING` `PROMOTE_TEACH_RULE`). Manages its own atomic write
+/// envelope (`BEGIN IMMEDIATE` when autocommit, or a nested `SAVEPOINT` when called inside an
+/// existing transaction).
+///
+/// Inspects existing node lifecycles across the legacy consolidate domain (generation 0) and
+/// hashed generation slots (`shadow-promote-v1`, `shadow-promote-v1#g1..#g8`) while keeping the
+/// `PROV-SHADOW-<12HEX>` / `HITL-SHADOW-<12hex>` ID format unchanged:
+/// - Active `HUMAN_VERIFIED` or `CONSTITUTIONAL` -> `AlreadyVerified` (no-op).
+/// - Active `PROVISIONAL` with a live `PENDING` mutation -> `ExistingPending` (reuses it).
+/// - `DEPRECATED`, `ARCHIVED`, or rejected/expired `PROVISIONAL`, or a pre-existing colliding
+///   `mutation_id` -> records same-namespace prior lifecycle metadata in the reason and advances
+///   to the next generation instead of failing with a primary-key collision.
+pub fn stage_shadow_promotion(
+    conn: &Connection,
+    req: &ShadowPromotionRequest<'_>,
+) -> rusqlite::Result<ShadowPromotionResult> {
+    let ns = req.namespace.trim();
+    if ns.is_empty() {
+        return Err(msg_err_to_sqlite(
+            "NAMESPACE_BOLA_DENIED: stage_shadow_promotion requires verified non-empty namespace",
+        ));
+    }
+    let dedup_hash = req.dedup_hash.trim();
+    let text = req.text.trim();
+    if dedup_hash.is_empty() || text.is_empty() {
+        return Err(msg_err_to_sqlite(
+            "INVALID_SHADOW_CANDIDATE: stage_shadow_promotion requires non-empty dedup_hash and text",
+        ));
+    }
+    let canon_now = canonicalize_shadow_utc_iso(req.now_iso)?;
+    let use_savepoint = !conn.is_autocommit();
+    conn.execute_batch(if use_savepoint {
+        "SAVEPOINT cortex_shadow_stage_promote;"
+    } else {
+        "BEGIN IMMEDIATE;"
+    })?;
+
+    let tx_res = (|| -> rusqlite::Result<ShadowPromotionResult> {
+        let mut prior_history: Vec<String> = Vec::new();
+
+        // Check legacy consolidate UID family first so ingest and consolidate converge without duplicates.
+        let legacy_hex = deterministic_shadow_id(SHADOW_CONSOLIDATE_LEGACY_DOMAIN, ns, dedup_hash);
+        let legacy_uid = format!("PROV-SHADOW-{}", legacy_hex[..12].to_ascii_uppercase());
+        if let Some(leg_node) = get_node_by_namespace_and_uid(conn, ns, &legacy_uid)? {
+            if leg_node.stage_status == StageStatus::Active
+                && leg_node.epistemic_status.is_recall_eligible()
+            {
+                let approved_mid = find_approved_promote_mutation_id(conn, ns, &leg_node.uid)?;
+                return Ok(ShadowPromotionResult::AlreadyVerified {
+                    node_uid: leg_node.uid,
+                    approved_mutation_id: approved_mid,
+                });
+            }
+            if leg_node.stage_status == StageStatus::Active
+                && leg_node.epistemic_status == EpistemicStatus::Provisional
+                && let Some(pending_mid) = find_pending_promote_mutation_for_node(
+                    conn,
+                    ns,
+                    &leg_node.uid,
+                    leg_node.rev_seq,
+                )?
+            {
+                return Ok(ShadowPromotionResult::ExistingPending {
+                    node_uid: leg_node.uid,
+                    mutation_id: pending_mid,
+                });
+            }
+            let label = match find_latest_promote_mutation_status(conn, ns, &leg_node.uid)? {
+                Some((mid, st)) => {
+                    format!("{}:{}/{mid}:{st}", leg_node.uid, leg_node.stage_status.as_str())
+                }
+                None => format!("{}:{}", leg_node.uid, leg_node.stage_status.as_str()),
+            };
+            prior_history.push(label);
+        }
+
+        for generation in 0..=MAX_SHADOW_GENERATIONS {
+            let domain = if generation == 0 {
+                SHADOW_PROMOTE_DOMAIN.to_string()
+            } else {
+                format!("{SHADOW_PROMOTE_DOMAIN}#g{generation}")
+            };
+            let hash_hex = deterministic_shadow_id(&domain, ns, dedup_hash);
+            let short_hex = &hash_hex[..12];
+            let node_uid = format!("PROV-SHADOW-{}", short_hex.to_ascii_uppercase());
+            let mutation_id = format!("HITL-SHADOW-{short_hex}");
+
+            if let Some(existing) = get_node_by_namespace_and_uid(conn, ns, &node_uid)? {
+                if existing.stage_status == StageStatus::Active
+                    && existing.epistemic_status.is_recall_eligible()
+                {
+                    let approved_mid = find_approved_promote_mutation_id(conn, ns, &existing.uid)?;
+                    return Ok(ShadowPromotionResult::AlreadyVerified {
+                        node_uid: existing.uid,
+                        approved_mutation_id: approved_mid,
+                    });
+                }
+                if existing.stage_status == StageStatus::Active
+                    && existing.epistemic_status == EpistemicStatus::Provisional
+                    && let Some(pending_mid) = find_pending_promote_mutation_for_node(
+                        conn,
+                        ns,
+                        &existing.uid,
+                        existing.rev_seq,
+                    )?
+                {
+                    return Ok(ShadowPromotionResult::ExistingPending {
+                        node_uid: existing.uid,
+                        mutation_id: pending_mid,
+                    });
+                }
+                let label = match find_latest_promote_mutation_status(conn, ns, &existing.uid)? {
+                    Some((mid, st)) => {
+                        format!("{}:{}/{mid}:{st}", existing.uid, existing.stage_status.as_str())
+                    }
+                    None => format!("{}:{}", existing.uid, existing.stage_status.as_str()),
+                };
+                prior_history.push(label);
+                continue;
+            }
+
+            // Guard against any pre-existing mutation_id collision BEFORE inserting a new node so
+            // we never leave an orphaned PROVISIONAL node behind. Only record same-namespace
+            // metadata in `prior_history` to prevent cross-namespace BOLA disclosure.
+            if let Some(existing_mut) = get_hitl_mutation_row(conn, &mutation_id)? {
+                if existing_mut.target_namespace == ns {
+                    prior_history.push(format!("{}:{}", existing_mut.mutation_id, existing_mut.status));
+                }
+                continue;
+            }
+
+            let effective_reason = if !prior_history.is_empty() {
+                format!(
+                    "{} [generation={generation}, prior={}]",
+                    req.reason,
+                    prior_history.join(",")
+                )
+            } else if generation > 0 {
+                format!("{} [generation={generation}]", req.reason)
+            } else {
+                req.reason.to_string()
+            };
+
+            conn.execute_batch("SAVEPOINT cortex_shadow_gen_slot;")?;
+            let slot_res = (|| -> rusqlite::Result<Option<ShadowPromotionResult>> {
+                let rec = insert_node(
+                    conn,
+                    &NewNode {
+                        uid: node_uid,
+                        namespace: ns.to_string(),
+                        node_type: NodeType::Rule,
+                        title: truncate_utf8_word_boundary(text, 96),
+                        body: text.to_string(),
+                        reversibility: Reversibility::TwoWayDoor,
+                        epistemic_status: EpistemicStatus::Provisional,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::LocalOnly),
+                        model_id: Some(req.model_id.to_string()),
+                        valid_from: canon_now.clone(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: canon_now.clone(),
+                    },
+                )?;
+                let inserted = request_hitl_mutation_for_namespace_v5_if_absent(
+                    conn,
+                    &mutation_id,
+                    ns,
+                    &rec.uid,
+                    rec.rev_seq,
+                    HitlAction::PromoteTeachRule,
+                    req.actor,
+                    &effective_reason,
+                    &canon_now,
+                    None,
+                    req.related_candidates_json,
+                )?;
+                if inserted {
+                    Ok(Some(ShadowPromotionResult::Created {
+                        node_uid: rec.uid,
+                        mutation_id,
+                        generation,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            })();
+            match slot_res {
+                Ok(Some(created)) => {
+                    conn.execute_batch("RELEASE SAVEPOINT cortex_shadow_gen_slot;")?;
+                    return Ok(created);
+                }
+                Ok(None) => {
+                    conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT cortex_shadow_gen_slot; RELEASE SAVEPOINT cortex_shadow_gen_slot;",
+                    )?;
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT cortex_shadow_gen_slot; RELEASE SAVEPOINT cortex_shadow_gen_slot;",
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(ShadowPromotionResult::Exhausted)
+    })();
+
+    let rollback_sql = if use_savepoint {
+        "ROLLBACK TO SAVEPOINT cortex_shadow_stage_promote; RELEASE SAVEPOINT cortex_shadow_stage_promote;"
+    } else {
+        "ROLLBACK;"
+    };
+    match tx_res {
+        Ok(res) => {
+            let commit_sql = if use_savepoint {
+                "RELEASE SAVEPOINT cortex_shadow_stage_promote;"
+            } else {
+                "COMMIT;"
+            };
+            if let Err(err) = conn.execute_batch(commit_sql) {
+                let _ = conn.execute_batch(rollback_sql);
+                return Err(err);
+            }
+            Ok(res)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(rollback_sql);
+            Err(err)
+        }
+    }
 }
 
 fn map_shadow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShadowCandidateRow> {
@@ -163,14 +547,15 @@ pub fn prune_expired_shadow_candidates(
     namespace: Option<&str>,
     now_iso: &str,
 ) -> rusqlite::Result<usize> {
+    let canon_now = canonicalize_shadow_utc_iso(now_iso)?;
     match namespace {
         Some(ns) => conn.execute(
             "DELETE FROM shadow_rule_candidates WHERE namespace = ?1 AND expires_at <= ?2",
-            params![ns, now_iso],
+            params![ns, canon_now],
         ),
         None => conn.execute(
             "DELETE FROM shadow_rule_candidates WHERE expires_at <= ?1",
-            params![now_iso],
+            params![canon_now],
         ),
     }
 }
@@ -192,6 +577,7 @@ pub fn list_shadow_candidates(
     }
     let cap = limit.min(SHADOW_MAX_ROWS_PER_NAMESPACE) as i64;
     if let Some(ts) = now_iso {
+        let canon_ts = canonicalize_shadow_utc_iso(ts)?;
         let mut stmt = conn.prepare(
             "SELECT candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
@@ -201,7 +587,7 @@ pub fn list_shadow_candidates(
              ORDER BY hit_count DESC, decision_score DESC, updated_at DESC, candidate_id ASC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![ns, ts, cap], map_shadow_row)?;
+        let rows = stmt.query_map(params![ns, canon_ts, cap], map_shadow_row)?;
         rows.collect()
     } else {
         let mut stmt = conn.prepare(
@@ -295,14 +681,15 @@ pub fn upsert_or_corroborate_shadow_candidate(
     }
 
     let embedding_q8 = encode_embedding_q8(input.embedding_f32)?;
-    let expires_at = compute_shadow_expires_at(input.now_iso)?;
+    let canon_now = canonicalize_shadow_utc_iso(input.now_iso)?;
+    let expires_at = compute_shadow_expires_at(&canon_now)?;
     let use_savepoint = !conn.is_autocommit();
     conn.execute_batch(if use_savepoint { "SAVEPOINT cortex_shadow_upsert;" } else { "BEGIN IMMEDIATE;" })?;
 
     let tx_res = (|| -> rusqlite::Result<ShadowUpsertOutcome> {
-        let _ = prune_expired_shadow_candidates(conn, Some(ns), input.now_iso)?;
+        let _ = prune_expired_shadow_candidates(conn, Some(ns), &canon_now)?;
         if let Some((matched, cosine)) =
-            find_exact_or_cosine_match(conn, ns, dedup_hash, input.embedding_f32, input.now_iso)?
+            find_exact_or_cosine_match(conn, ns, dedup_hash, input.embedding_f32, &canon_now)?
         {
             if matched.last_session_id == session_id {
                 return Ok(ShadowUpsertOutcome::DuplicateSameSession {
@@ -316,55 +703,84 @@ pub fn upsert_or_corroborate_shadow_candidate(
                 "UPDATE shadow_rule_candidates
                  SET hit_count = ?3, last_session_id = ?4, updated_at = ?5, expires_at = ?6
                  WHERE candidate_id = ?1 AND namespace = ?2",
-                params![matched.candidate_id, ns, new_hit_count, session_id, input.now_iso, expires_at],
+                params![matched.candidate_id, ns, new_hit_count, session_id, &canon_now, &expires_at],
             )?;
             if new_hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD && matched.promoted_mutation_id.is_none() {
-                let hash_hex = deterministic_shadow_id("shadow-promote-v1", ns, &matched.dedup_hash);
-                let short_hex = &hash_hex[..12];
-                let node_uid = format!("PROV-SHADOW-{}", short_hex.to_ascii_uppercase());
-                let mutation_id = format!("HITL-SHADOW-{short_hex}");
-                let rec = match get_node_by_namespace_and_uid(conn, ns, &node_uid)? {
-                    Some(existing) => existing,
-                    None => insert_node(
-                        conn,
-                        &NewNode {
-                            uid: node_uid,
-                            namespace: ns.to_string(),
-                            node_type: NodeType::Rule,
-                            title: truncate_utf8_word_boundary(&matched.text, 96),
-                            body: matched.text.clone(),
-                            reversibility: Reversibility::TwoWayDoor,
-                            epistemic_status: EpistemicStatus::Provisional,
-                            stage_status: StageStatus::Active,
-                            sensitivity: Some(Sensitivity::LocalOnly),
-                            model_id: Some(input.model_id.to_string()),
-                            valid_from: input.now_iso.to_string(),
-                            origin_trace_id: None,
-                            review_horizon_days: Some(180),
-                            created_at: input.now_iso.to_string(),
-                        },
-                    )?,
-                };
                 let reason = format!(
                     "Tier-2 shadow candidate corroborated across {new_hit_count} sessions (cos={cosine:.3}, candidate={})",
                     matched.candidate_id
                 );
-                request_hitl_mutation_for_namespace(
-                    conn, &mutation_id, ns, &rec.uid, rec.rev_seq,
-                    HitlAction::PromoteTeachRule, "shadow_buffer_corroboration", &reason, input.now_iso,
-                )?;
-                conn.execute(
-                    "UPDATE shadow_rule_candidates SET promoted_mutation_id = ?3, updated_at = ?4
-                     WHERE candidate_id = ?1 AND namespace = ?2",
-                    params![matched.candidate_id, ns, mutation_id, input.now_iso],
-                )?;
-                return Ok(ShadowUpsertOutcome::PromotedToHitl {
-                    candidate_id: matched.candidate_id,
-                    hit_count: new_hit_count,
-                    cosine,
-                    node_uid: rec.uid,
-                    mutation_id,
-                });
+                match stage_shadow_promotion(
+                    conn,
+                    &ShadowPromotionRequest {
+                        namespace: ns,
+                        dedup_hash: &matched.dedup_hash,
+                        text: &matched.text,
+                        model_id: input.model_id,
+                        actor: "shadow_buffer_corroboration",
+                        reason: &reason,
+                        related_candidates_json: None,
+                        now_iso: &canon_now,
+                    },
+                )? {
+                    ShadowPromotionResult::Created {
+                        node_uid,
+                        mutation_id,
+                        ..
+                    } => {
+                        conn.execute(
+                            "UPDATE shadow_rule_candidates SET promoted_mutation_id = ?3, updated_at = ?4
+                             WHERE candidate_id = ?1 AND namespace = ?2",
+                            params![matched.candidate_id, ns, mutation_id, &canon_now],
+                        )?;
+                        return Ok(ShadowUpsertOutcome::PromotedToHitl {
+                            candidate_id: matched.candidate_id,
+                            hit_count: new_hit_count,
+                            cosine,
+                            node_uid,
+                            mutation_id,
+                        });
+                    }
+                    ShadowPromotionResult::ExistingPending { mutation_id, .. } => {
+                        conn.execute(
+                            "UPDATE shadow_rule_candidates SET promoted_mutation_id = ?3, updated_at = ?4
+                             WHERE candidate_id = ?1 AND namespace = ?2",
+                            params![matched.candidate_id, ns, mutation_id, &canon_now],
+                        )?;
+                        return Ok(ShadowUpsertOutcome::Corroborated {
+                            candidate_id: matched.candidate_id,
+                            hit_count: new_hit_count,
+                            cosine,
+                            already_promoted_mutation_id: Some(mutation_id),
+                        });
+                    }
+                    ShadowPromotionResult::AlreadyVerified {
+                        approved_mutation_id,
+                        ..
+                    } => {
+                        if let Some(ref mid) = approved_mutation_id {
+                            conn.execute(
+                                "UPDATE shadow_rule_candidates SET promoted_mutation_id = ?3, updated_at = ?4
+                                 WHERE candidate_id = ?1 AND namespace = ?2",
+                                params![matched.candidate_id, ns, mid, &canon_now],
+                            )?;
+                        }
+                        return Ok(ShadowUpsertOutcome::Corroborated {
+                            candidate_id: matched.candidate_id,
+                            hit_count: new_hit_count,
+                            cosine,
+                            already_promoted_mutation_id: approved_mutation_id,
+                        });
+                    }
+                    ShadowPromotionResult::Exhausted => {
+                        return Ok(ShadowUpsertOutcome::Corroborated {
+                            candidate_id: matched.candidate_id,
+                            hit_count: new_hit_count,
+                            cosine,
+                            already_promoted_mutation_id: None,
+                        });
+                    }
+                }
             }
             return Ok(ShadowUpsertOutcome::Corroborated {
                 candidate_id: matched.candidate_id,
@@ -383,20 +799,31 @@ pub fn upsert_or_corroborate_shadow_candidate(
                  first_session_id, last_session_id, hit_count, promoted_mutation_id,
                  created_at, updated_at, expires_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1, NULL, ?8, ?8, ?9)",
-            params![candidate_id, ns, dedup_hash, text, input.decision_score, embedding_q8, session_id, input.now_iso, expires_at],
+            params![candidate_id, ns, dedup_hash, text, input.decision_score, embedding_q8, session_id, &canon_now, &expires_at],
         )?;
         Ok(ShadowUpsertOutcome::Inserted { candidate_id })
     })();
 
+    let rollback_sql = if use_savepoint {
+        "ROLLBACK TO SAVEPOINT cortex_shadow_upsert; RELEASE SAVEPOINT cortex_shadow_upsert;"
+    } else {
+        "ROLLBACK;"
+    };
     match tx_res {
         Ok(outcome) => {
-            conn.execute_batch(if use_savepoint { "RELEASE SAVEPOINT cortex_shadow_upsert;" } else { "COMMIT;" })?;
+            let commit_sql = if use_savepoint {
+                "RELEASE SAVEPOINT cortex_shadow_upsert;"
+            } else {
+                "COMMIT;"
+            };
+            if let Err(err) = conn.execute_batch(commit_sql) {
+                let _ = conn.execute_batch(rollback_sql);
+                return Err(err);
+            }
             Ok(outcome)
         }
         Err(err) => {
-            let _ = conn.execute_batch(if use_savepoint {
-                "ROLLBACK TO SAVEPOINT cortex_shadow_upsert; RELEASE SAVEPOINT cortex_shadow_upsert;"
-            } else { "ROLLBACK;" });
+            let _ = conn.execute_batch(rollback_sql);
             Err(err)
         }
     }
@@ -683,5 +1110,387 @@ mod tests {
         assert_eq!(remaining.len(), 256);
         assert!(remaining.iter().all(|r| r.candidate_id != "SHAD-CAP-007"));
         assert_eq!(list_shadow_candidates(&conn, "ws:ns-b", None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stage_shadow_promotion_handles_legacy_domain_already_verified_orphan_mid_and_exhaustion() {
+        use crate::db::nodes::{
+            ApprovalAttestation, insert_node_attested, reject_hitl_mutation,
+            request_hitl_mutation_for_namespace,
+        };
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+
+        // 1. Legacy consolidate-domain active PENDING node is converged without creating duplicates.
+        let ns_leg = "ws:legacy-converge";
+        let leg_hex = deterministic_shadow_id(SHADOW_CONSOLIDATE_LEGACY_DOMAIN, ns_leg, "h-leg");
+        let leg_uid = format!("PROV-SHADOW-{}", leg_hex[..12].to_ascii_uppercase());
+        let leg_mid = format!("HITL-CONSOL-SHAD-{}", &leg_hex[..12]);
+        let rec = insert_node(
+            &conn,
+            &NewNode {
+                uid: leg_uid.clone(),
+                namespace: ns_leg.to_string(),
+                node_type: NodeType::Rule,
+                title: "Legacy staged rule".to_string(),
+                body: "Legacy staged rule".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: Some("m1".to_string()),
+                valid_from: "2026-11-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-01T00:00:00Z".to_string(),
+            },
+        )
+        .expect("insert legacy node");
+        request_hitl_mutation_for_namespace(
+            &conn,
+            &leg_mid,
+            ns_leg,
+            &rec.uid,
+            rec.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "cortex_consolidate_shadow",
+            "legacy consolidate",
+            "2026-11-01T00:00:00Z",
+        )
+        .expect("insert legacy mut");
+
+        let res_leg = stage_shadow_promotion(
+            &conn,
+            &ShadowPromotionRequest {
+                namespace: ns_leg,
+                dedup_hash: "h-leg",
+                text: "Legacy staged rule",
+                model_id: "m1",
+                actor: "shadow_buffer_corroboration",
+                reason: "corroborated",
+                related_candidates_json: None,
+                now_iso: "2026-11-02T00:00:00Z",
+            },
+        )
+        .expect("stage legacy");
+        assert_eq!(
+            res_leg,
+            ShadowPromotionResult::ExistingPending {
+                node_uid: leg_uid,
+                mutation_id: leg_mid,
+            }
+        );
+
+        // 2. Active HUMAN_VERIFIED gen-0 node returns AlreadyVerified without creating new rows.
+        let ns_hv = "ws:already-hv";
+        let hv_hex = deterministic_shadow_id(SHADOW_PROMOTE_DOMAIN, ns_hv, "h-hv");
+        let hv_uid = format!("PROV-SHADOW-{}", hv_hex[..12].to_ascii_uppercase());
+        insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: hv_uid.clone(),
+                namespace: ns_hv.to_string(),
+                node_type: NodeType::Rule,
+                title: "Verified rule".to_string(),
+                body: "Verified rule".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: Some("m1".to_string()),
+                valid_from: "2026-11-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-01T00:00:00Z".to_string(),
+            },
+            &ApprovalAttestation::TestSynthetic {
+                reviewer_id: "lead".to_string(),
+            },
+        )
+        .expect("insert verified");
+        let res_hv = stage_shadow_promotion(
+            &conn,
+            &ShadowPromotionRequest {
+                namespace: ns_hv,
+                dedup_hash: "h-hv",
+                text: "Verified rule",
+                model_id: "m1",
+                actor: "shadow_buffer_corroboration",
+                reason: "corroborated",
+                related_candidates_json: None,
+                now_iso: "2026-11-02T00:00:00Z",
+            },
+        )
+        .expect("stage hv");
+        assert_eq!(
+            res_hv,
+            ShadowPromotionResult::AlreadyVerified {
+                node_uid: hv_uid,
+                approved_mutation_id: None,
+            }
+        );
+
+        // 3. Pre-existing colliding gen-0 mutation_id on another node skips gen 0 without creating
+        //    a dangling node, and cleanly allocates gen 1.
+        let ns_col = "ws:orphan-mid";
+        let col_hex = deterministic_shadow_id(SHADOW_PROMOTE_DOMAIN, ns_col, "h-col");
+        let col_gen0_uid = format!("PROV-SHADOW-{}", col_hex[..12].to_ascii_uppercase());
+        let col_gen0_mid = format!("HITL-SHADOW-{}", &col_hex[..12]);
+        let decoy = insert_node(
+            &conn,
+            &NewNode {
+                uid: "DECOY-NODE".to_string(),
+                namespace: ns_col.to_string(),
+                node_type: NodeType::Rule,
+                title: "Decoy".to_string(),
+                body: "Decoy".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: Some("m1".to_string()),
+                valid_from: "2026-11-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-01T00:00:00Z".to_string(),
+            },
+        )
+        .expect("insert decoy");
+        request_hitl_mutation_for_namespace(
+            &conn,
+            &col_gen0_mid,
+            ns_col,
+            &decoy.uid,
+            decoy.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "test",
+            "pre-existing id",
+            "2026-11-01T00:00:00Z",
+        )
+        .expect("insert colliding mid");
+
+        let res_col = stage_shadow_promotion(
+            &conn,
+            &ShadowPromotionRequest {
+                namespace: ns_col,
+                dedup_hash: "h-col",
+                text: "Real candidate",
+                model_id: "m1",
+                actor: "shadow_buffer_corroboration",
+                reason: "corroborated",
+                related_candidates_json: None,
+                now_iso: "2026-11-02T00:00:00Z",
+            },
+        )
+        .expect("stage skip collision");
+        assert!(matches!(
+            res_col,
+            ShadowPromotionResult::Created { generation: 1, .. }
+        ));
+        assert!(
+            get_node_by_namespace_and_uid(&conn, ns_col, &col_gen0_uid)
+                .unwrap()
+                .is_none(),
+            "colliding gen-0 slot must not leave a dangling node behind"
+        );
+
+        // 4. Exhausting all generations returns Exhausted cleanly with zero errors.
+        let ns_ex = "ws:exhaust";
+        for expected_gen in 0..=MAX_SHADOW_GENERATIONS {
+            let res = stage_shadow_promotion(
+                &conn,
+                &ShadowPromotionRequest {
+                    namespace: ns_ex,
+                    dedup_hash: "h-ex",
+                    text: "Repeatedly rejected rule",
+                    model_id: "m1",
+                    actor: "shadow_buffer_corroboration",
+                    reason: "corroborated",
+                    related_candidates_json: None,
+                    now_iso: "2026-11-02T00:00:00Z",
+                },
+            )
+            .expect("stage gen");
+            let mid = match res {
+                ShadowPromotionResult::Created {
+                    mutation_id,
+                    generation,
+                    ..
+                } => {
+                    assert_eq!(generation, expected_gen);
+                    mutation_id
+                }
+                other => panic!("expected Created gen {expected_gen}, got {other:?}"),
+            };
+            assert!(reject_hitl_mutation(&conn, &mid, "2026-11-03T00:00:00Z", "nope").unwrap());
+        }
+        let exhausted = stage_shadow_promotion(
+            &conn,
+            &ShadowPromotionRequest {
+                namespace: ns_ex,
+                dedup_hash: "h-ex",
+                text: "Repeatedly rejected rule",
+                model_id: "m1",
+                actor: "shadow_buffer_corroboration",
+                reason: "corroborated",
+                related_candidates_json: None,
+                now_iso: "2026-11-04T00:00:00Z",
+            },
+        )
+        .expect("exhausted must not error");
+        assert_eq!(exhausted, ShadowPromotionResult::Exhausted);
+    }
+
+    #[test]
+    fn stage_shadow_promotion_cross_namespace_collision_hides_foreign_metadata_and_manages_tx() {
+        use crate::db::nodes::{reject_hitl_mutation, request_hitl_mutation_for_namespace};
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        assert!(conn.is_autocommit());
+
+        let ns_local = "ws:local-shadow";
+        let ns_foreign = "ws:foreign-secret-tenant";
+        let dedup_hash = "h-xns-collision";
+        let gen0_hex = deterministic_shadow_id(SHADOW_PROMOTE_DOMAIN, ns_local, dedup_hash);
+        let gen0_uid = format!("PROV-SHADOW-{}", gen0_hex[..12].to_ascii_uppercase());
+        let gen0_mid = format!("HITL-SHADOW-{}", &gen0_hex[..12]);
+
+        let foreign_node = insert_node(
+            &conn,
+            &NewNode {
+                uid: "PROV-FOREIGN-01".to_string(),
+                namespace: ns_foreign.to_string(),
+                node_type: NodeType::Rule,
+                title: "Foreign tenant secret rule".to_string(),
+                body: "Foreign tenant secret rule".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: Some("m1".to_string()),
+                valid_from: "2026-11-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-01T00:00:00Z".to_string(),
+            },
+        )
+        .expect("insert foreign node");
+        request_hitl_mutation_for_namespace(
+            &conn,
+            &gen0_mid,
+            ns_foreign,
+            &foreign_node.uid,
+            foreign_node.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "foreign_actor",
+            "foreign reason",
+            "2026-11-01T00:00:00Z",
+        )
+        .expect("insert colliding foreign mutation");
+        assert!(reject_hitl_mutation(&conn, &gen0_mid, "2026-11-01T01:00:00Z", "foreign reject").unwrap());
+
+        let res = stage_shadow_promotion(
+            &conn,
+            &ShadowPromotionRequest {
+                namespace: ns_local,
+                dedup_hash,
+                text: "Local workspace standing rule.",
+                model_id: "m1",
+                actor: "shadow_buffer_corroboration",
+                reason: "corroborated across sessions",
+                related_candidates_json: None,
+                now_iso: "2026-11-02T00:00:00Z",
+            },
+        )
+        .expect("stage local promotion past foreign mutation collision");
+        assert!(conn.is_autocommit(), "autocommit connection must remain clean after return");
+
+        let (mid1, gen1) = match res {
+            ShadowPromotionResult::Created {
+                mutation_id,
+                generation,
+                ..
+            } => (mutation_id, generation),
+            other => panic!("expected Created gen 1, got {other:?}"),
+        };
+        assert_eq!(gen1, 1);
+        assert!(
+            get_node_by_namespace_and_uid(&conn, ns_local, &gen0_uid)
+                .unwrap()
+                .is_none(),
+            "skipped gen-0 slot must not leave an orphan node"
+        );
+        let row = get_hitl_mutation_row(&conn, &mid1).unwrap().unwrap();
+        assert!(row.reason.contains("[generation=1]"), "{}", row.reason);
+        assert!(!row.reason.contains("prior="), "must omit empty prior=: {}", row.reason);
+        assert!(!row.reason.contains(&gen0_mid), "must not leak foreign mutation_id: {}", row.reason);
+        assert!(!row.reason.contains("REJECTED"), "must not leak foreign status: {}", row.reason);
+        assert!(!row.reason.contains(ns_foreign), "must not leak foreign namespace: {}", row.reason);
+    }
+
+    #[test]
+    fn shadow_utc_timestamp_canonicalization_normalizes_and_rejects_offsets_and_invalid_dates() {
+        assert_eq!(
+            canonicalize_shadow_utc_iso("2026-11-15T00:00:00Z").unwrap(),
+            "2026-11-15T00:00:00Z"
+        );
+        assert_eq!(
+            canonicalize_shadow_utc_iso("2026-11-15T00:00:00.500000000Z").unwrap(),
+            "2026-11-15T00:00:00Z"
+        );
+        assert_eq!(
+            canonicalize_shadow_utc_iso("2026-11-15 00:00:00").unwrap(),
+            "2026-11-15T00:00:00Z"
+        );
+
+        for bad in [
+            "-123-01-01T00:00:00Z",
+            "+2026-01-01T00:00:00Z",
+            "2026-11-15T00:00:00+03:00",
+            "2026-11-15T00:00:00-05:00",
+            "2026-11-15T00:00:00+00:00",
+            "2026-02-30T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-11-15T00:00:00.Z",
+            "2026-11-15T00:00:00Zextra",
+        ] {
+            assert!(
+                canonicalize_shadow_utc_iso(bad).is_err(),
+                "expected invalid timestamp error for `{bad}`"
+            );
+        }
+        assert!(
+            compute_shadow_expires_at("9999-12-20T00:00:00Z").is_err(),
+            "year-10000 TTL rollover must be rejected"
+        );
+
+        // Fractional-second UTC timestamps must prune rows expiring at the same whole second
+        // instead of failing lexicographic comparison (`'.' < 'Z'`).
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        let v = basis_vec(3);
+        upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: "ws:ts",
+                dedup_hash: "h-ts",
+                text: "Always validate timestamps.",
+                decision_score: 0.9,
+                embedding_f32: &v,
+                session_id: "s1",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-01 00:00:00",
+            },
+        )
+        .expect("insert space-sep ts");
+        assert_eq!(
+            prune_expired_shadow_candidates(&conn, Some("ws:ts"), "2026-11-15T00:00:00.500000000Z")
+                .unwrap(),
+            1
+        );
     }
 }

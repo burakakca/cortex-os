@@ -61,7 +61,8 @@ pub use nodes::{
     list_pending_hitl_mutations, list_revoked_decisions, promote_provisional_teach_rule,
     promote_provisional_teach_rule_in_namespace, read_cortex_meta, reject_hitl_mutation,
     request_hitl_mutation, request_hitl_mutation_for_namespace,
-    request_hitl_mutation_for_namespace_v5, search_revoked_decisions_relevant,
+    request_hitl_mutation_for_namespace_v5, request_hitl_mutation_for_namespace_v5_if_absent,
+    search_revoked_decisions_relevant,
     search_revoked_decisions_strict, set_snapshot_epoch,
 };
 pub use promote_tx::{
@@ -74,8 +75,10 @@ pub use runtime_guard::{
     process_runtime_capability, set_process_runtime_capability,
 };
 pub use shadow_ops::{
-    ShadowCandidateRow, ShadowUpsertInput, ShadowUpsertOutcome, decode_embedding_q8,
-    encode_embedding_q8, list_shadow_candidates, prune_expired_shadow_candidates,
+    MAX_SHADOW_GENERATIONS, SHADOW_CONSOLIDATE_LEGACY_DOMAIN, SHADOW_PROMOTE_DOMAIN,
+    ShadowCandidateRow, ShadowPromotionRequest, ShadowPromotionResult, ShadowUpsertInput,
+    ShadowUpsertOutcome, canonicalize_shadow_utc_iso, decode_embedding_q8, encode_embedding_q8,
+    list_shadow_candidates, prune_expired_shadow_candidates, stage_shadow_promotion,
     upsert_or_corroborate_shadow_candidate,
 };
 

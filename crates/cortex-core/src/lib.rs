@@ -513,6 +513,10 @@ pub struct UGateIngestOutcome {
     pub hitl_mutation_id: Option<String>,
     /// Set when `ShadowStage` evaluates Tier-2 `shadow_rule_candidates`.
     pub shadow_outcome: Option<ShadowUpsertOutcome>,
+    /// Set when a non-retryable per-sentence staging constraint failure is isolated so transcript
+    /// ingestion can continue advancing the watermark for subsequent sentences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_error: Option<String>,
 }
 
 /// High-level crash-consistent hybrid memory & Exocortex engine uniting `cortex.sqlite`,

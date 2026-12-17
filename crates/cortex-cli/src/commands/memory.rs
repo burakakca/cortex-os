@@ -54,7 +54,8 @@ fn count_accepted_ugate_outcomes(outcomes: &[cortex_core::UGateIngestOutcome]) -
     outcomes
         .iter()
         .filter(|o| {
-            !o.decision.is_dropped()
+            o.stage_error.is_none()
+                && !o.decision.is_dropped()
                 && !matches!(
                     o.shadow_outcome,
                     Some(

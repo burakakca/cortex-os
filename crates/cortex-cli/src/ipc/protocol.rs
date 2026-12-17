@@ -238,6 +238,8 @@ pub struct IngestTranscriptResponse {
     pub shadow_staged: usize,
     #[serde(default)]
     pub escalated_conflict: usize,
+    #[serde(default)]
+    pub shadow_stage_errors: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
