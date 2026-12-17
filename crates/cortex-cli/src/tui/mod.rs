@@ -6,26 +6,29 @@ pub mod sanitize;
 pub mod term;
 pub mod views;
 
-pub use sanitize::sanitize_terminal_text;
+pub use sanitize::{escape_for_terminal_review, reveal_invisible_chars, sanitize_terminal_text};
 
 use crate::commands::common::{open_local_cli_engine, resolve_workspace_namespace};
+use crate::commands::governance::approve::{format_approve_review_evidence, ApproveReviewEvidence};
+use crate::commands::governance::compute_review_binding_hash;
 use crate::commands::governance::sig_verify::{
     partition_hitl_approval_rows, OwnedDecisionScopeTarget,
 };
 use crate::ipc::is_namespace_within_boundary;
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
-use crate::tty_challenge::verify_human_tty_presence_for_db;
+use crate::tty_challenge::{verify_human_tty_presence_for_db, HumanTty};
 use cortex_admin::AdminReadStore;
 use cortex_core::db::nodes::{
     deprecate_node_in_namespace, get_hitl_mutation_row, get_node_by_namespace_and_uid,
 };
 use cortex_core::db::{
-    approve_hitl_mutation, count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation,
-    record_hitl_approval, reject_hitl_mutation,
+    apply_promotion_outcome_to_rcu, approve_hitl_mutation, count_hitl_approvals_for_mutation,
+    list_hitl_approvals_for_mutation, promote_teach_rule_in_tx, record_hitl_approval,
+    reject_hitl_mutation, validate_supersedes_target_in_namespace, PromoteTeachRuleRequest,
 };
 use cortex_core::{
-    GovernanceVerdict, IndexedNode, MaintainersRegistry, NodeRecord, PolicyLockfile, Sensitivity,
+    GovernanceVerdict, MaintainersRegistry, NodeRecord, PolicyLockfile, Sensitivity,
 };
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -113,7 +116,7 @@ fn handle_interactive_hitl_approve(
     // for an unsigned `/dev/tty` PIN: whenever `_genesis/maintainers.toml` is present (even at
     // quorum 1!) or `policy.lock.json` requires quorum > 1, unsigned TUI approval is refused.
     let trust_utc = monotonic_iso8601_utc();
-    {
+    let (pre_row, pre_node, pre_sup_node) = {
         let conn = engine
             .cortex_pool()
             .acquire()
@@ -121,18 +124,37 @@ fn handle_interactive_hitl_approve(
         let Some(row) = get_hitl_mutation_row(&conn, mutation_id).ok().flatten() else {
             return Err(format!("unknown mutation_id '{mutation_id}'"));
         };
-        let target_uid = row.target_uid;
-        let action_raw = row.requested_action;
-        if action_raw == "MODIFY_CONSTITUTIONAL" {
+        if row.status != "PENDING" {
+            return Err(format!(
+                "mutation '{mutation_id}' is not PENDING (status={})",
+                row.status
+            ));
+        }
+        if row.requested_action == "MODIFY_CONSTITUTIONAL" {
             return Err("payloadless MODIFY_CONSTITUTIONAL approval is forbidden".to_string());
         }
+        if !matches!(
+            row.requested_action.as_str(),
+            "PROMOTE_TEACH_RULE" | "DEPRECATE"
+        ) {
+            return Err(format!(
+                "unsupported HITL action '{}' in interactive TUI (use `cortex approve`)",
+                row.requested_action
+            ));
+        }
         let Some(existing) =
-            get_node_by_namespace_and_uid(&conn, &row.target_namespace, &target_uid)
+            get_node_by_namespace_and_uid(&conn, &row.target_namespace, &row.target_uid)
                 .ok()
                 .flatten()
         else {
-            return Err(format!("target node '{target_uid}' missing"));
+            return Err(format!("target node '{}' missing", row.target_uid));
         };
+        if row.target_rev_seq != existing.rev_seq {
+            return Err(format!(
+                "stale mutation '{mutation_id}' (target_rev_seq={} != current rev_seq={})",
+                row.target_rev_seq, existing.rev_seq
+            ));
+        }
         if let Some(ws) = workspace_root {
             let ws_ns = resolve_workspace_namespace(ws, None);
             if !is_namespace_within_boundary(&ws_ns, &existing.namespace) {
@@ -193,14 +215,51 @@ fn handle_interactive_hitl_approve(
                 "QUORUM_REQUIRED: `policy.lock.json` requires quorum {lock_quorum} > 1; unsigned `/dev/tty` TUI approval cannot satisfy quorum (`ADR-0004`)."
             ));
         }
-    }
+        let sup_node = if row.requested_action == "PROMOTE_TEACH_RULE" {
+            row.supersedes_uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|sup| {
+                    get_node_by_namespace_and_uid(&conn, &row.target_namespace, sup)
+                        .ok()
+                        .flatten()
+                })
+        } else {
+            None
+        };
+        (row, existing, sup_node)
+    };
 
-    let channel = verify_human_tty_presence_for_db(
-        "cortex tui approve",
+    let review_binding_hash =
+        compute_review_binding_hash(&pre_row, &pre_node, pre_sup_node.as_ref());
+    let evidence = format_approve_review_evidence(&ApproveReviewEvidence {
         mutation_id,
-        Some(cortex_db),
-        false,
-    )?;
+        requested_action: &pre_row.requested_action,
+        status: &pre_row.status,
+        actor: &pre_row.actor,
+        reason: &pre_row.reason,
+        target_namespace: &pre_row.target_namespace,
+        target_uid: &pre_row.target_uid,
+        target_rev_seq: pre_row.target_rev_seq,
+        epistemic_status: pre_node.epistemic_status.as_str(),
+        stage_status: pre_node.stage_status.as_str(),
+        reversibility: pre_node.reversibility.as_str(),
+        sensitivity: pre_node.sensitivity.as_str(),
+        approval_sensitivity: Sensitivity::LocalOnly.as_str(),
+        title: &pre_node.title,
+        body: &pre_node.body,
+        supersedes_uid: pre_row
+            .supersedes_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        supersedes_title: pre_sup_node.as_ref().map(|n| n.title.as_str()),
+        related_candidates_json: pre_row.related_candidates_json.as_deref(),
+    });
+    let (tty_target, _) = escape_for_terminal_review(mutation_id);
+    let channel = HumanTty::acquire_for_db("cortex tui approve", Some(cortex_db))?
+        .confirm_with_context("cortex tui approve", &tty_target, &evidence)?;
 
     let mut conn = engine
         .cortex_pool()
@@ -213,18 +272,59 @@ fn handle_interactive_hitl_approve(
     let Some(row) = get_hitl_mutation_row(&tx, mutation_id).ok().flatten() else {
         return Err(format!("unknown mutation_id '{mutation_id}'"));
     };
+    if row.status != "PENDING" {
+        return Err(format!(
+            "mutation '{mutation_id}' is not PENDING (status={})",
+            row.status
+        ));
+    }
+    if row.requested_action == "MODIFY_CONSTITUTIONAL" {
+        return Err("payloadless MODIFY_CONSTITUTIONAL approval is forbidden".to_string());
+    }
+    let Some(existing) =
+        get_node_by_namespace_and_uid(&tx, &row.target_namespace, &row.target_uid)
+            .ok()
+            .flatten()
+    else {
+        return Err(format!("target node '{}' missing", row.target_uid));
+    };
+    let sup_node = if row.requested_action == "PROMOTE_TEACH_RULE" {
+        row.supersedes_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sup| {
+                get_node_by_namespace_and_uid(&tx, &row.target_namespace, sup)
+                    .ok()
+                    .flatten()
+            })
+    } else {
+        None
+    };
+    if compute_review_binding_hash(&row, &existing, sup_node.as_ref()) != review_binding_hash {
+        return Err(format!(
+            "MUTATION_CHANGED_SINCE_REVIEW: mutation '{mutation_id}' or its target node changed between review and commit"
+        ));
+    }
+    if row.target_rev_seq != existing.rev_seq {
+        return Err(format!(
+            "stale mutation '{mutation_id}' (target_rev_seq={} != current rev_seq={})",
+            row.target_rev_seq, existing.rev_seq
+        ));
+    }
     let target_ns = row.target_namespace;
     let target_uid = row.target_uid;
     let action_raw = row.requested_action;
-    if action_raw == "MODIFY_CONSTITUTIONAL" {
-        return Err("payloadless MODIFY_CONSTITUTIONAL approval is forbidden".to_string());
+    if action_raw == "PROMOTE_TEACH_RULE"
+        && let Some(sup_uid) = row
+            .supersedes_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        validate_supersedes_target_in_namespace(&tx, &target_ns, &target_uid, sup_uid)
+            .map_err(|e| e.to_string())?;
     }
-    let Some(existing) = get_node_by_namespace_and_uid(&tx, &target_ns, &target_uid)
-        .ok()
-        .flatten()
-    else {
-        return Err(format!("target node '{target_uid}' missing"));
-    };
     if let Some(ws) = workspace_root {
         let ws_ns = resolve_workspace_namespace(ws, None);
         if !is_namespace_within_boundary(&ws_ns, &existing.namespace) {
@@ -271,46 +371,47 @@ fn handle_interactive_hitl_approve(
     }
 
     let reason = format!("approved via cortex tui ({mutation_id})");
-    let approved_rows = approve_hitl_mutation(&tx, mutation_id, &now_iso).map_err(|e| e.to_string())?;
-    if approved_rows != 1 {
-        return Err(format!("mutation '{mutation_id}' was not PENDING (updated {approved_rows} rows)"));
-    }
-
-    let updated = match action_raw.as_str() {
+    let (updated, promotion_outcome) = match action_raw.as_str() {
         "PROMOTE_TEACH_RULE" => {
-            let rows = tx
-                .execute(
-                    "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?3,
-                     valid_from = ?4, change_reason = ?5, updated_at = ?4
-                     WHERE namespace = ?1 AND uid = ?2 AND epistemic_status = 'PROVISIONAL' AND rev_seq = ?6",
-                    rusqlite::params![
-                        target_ns,
-                        target_uid,
-                        Sensitivity::LocalOnly.as_str(),
-                        now_iso,
-                        reason,
-                        existing.rev_seq
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-            if rows != 1 {
-                return Err("target node changed before promotion commit".to_string());
-            }
-            get_node_by_namespace_and_uid(&tx, &target_ns, &target_uid)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "promoted node missing".to_string())?
+            let po = promote_teach_rule_in_tx(
+                &tx,
+                &PromoteTeachRuleRequest {
+                    namespace: &target_ns,
+                    mutation_id,
+                    supersedes_override: None,
+                    target_sensitivity: Some(Sensitivity::LocalOnly),
+                    reason: &reason,
+                    now_iso: &now_iso,
+                    attestation: None,
+                    allow_pre_approved: false,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            (po.promoted_node.clone(), Some(po))
         }
-        "DEPRECATE" => deprecate_node_in_namespace(&tx, &target_ns, &target_uid, &now_iso, &reason)
-            .map_err(|e| e.to_string())?,
+        "DEPRECATE" => {
+            let approved_rows =
+                approve_hitl_mutation(&tx, mutation_id, &now_iso).map_err(|e| e.to_string())?;
+            if approved_rows != 1 {
+                return Err(format!(
+                    "mutation '{mutation_id}' was not PENDING (updated {approved_rows} rows)"
+                ));
+            }
+            let rec = deprecate_node_in_namespace(&tx, &target_ns, &target_uid, &now_iso, &reason)
+                .map_err(|e| e.to_string())?;
+            (rec, None)
+        }
         other => return Err(format!("unsupported HITL action '{other}'")),
     };
     tx.commit().map_err(|e| format!("sqlite commit failed: {e}"))?;
 
-    if action_raw == "PROMOTE_TEACH_RULE" {
-        let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
-        let _ = engine
-            .rcu()
-            .upsert_node(Some(&conn), IndexedNode::from_record(&updated), vec, &now_iso);
+    if let Some(ref po) = promotion_outcome {
+        let _ = apply_promotion_outcome_to_rcu(
+            Some(&conn),
+            engine.rcu(),
+            engine.embedder().as_ref(),
+            po,
+        );
     } else if action_raw == "DEPRECATE" {
         let _ = engine.rcu().mark_deprecated_in_namespace(
             Some(&conn),

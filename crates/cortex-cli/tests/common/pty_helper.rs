@@ -48,6 +48,15 @@ pub fn run_with_pty_pin(cmd: &mut Command) -> Output {
 
 /// Same as [`run_with_pty_pin`], while also piping optional `stdin_bytes` to the child's stdin.
 pub fn run_with_pty_pin_and_stdin(cmd: &mut Command, stdin_bytes: Option<&[u8]>) -> Output {
+    run_with_pty_pin_capturing_tty(cmd, stdin_bytes).0
+}
+
+/// Same as [`run_with_pty_pin_and_stdin`], also returning everything written by the child to its
+/// controlling `/dev/tty` (useful for verifying pre-PIN review evidence and non-leakage to stdout).
+pub fn run_with_pty_pin_capturing_tty(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+) -> (Output, String) {
     ensure_hermetic_model_env(cmd);
     let (mut master_fd, mut slave_fd): (libc::c_int, libc::c_int) = (-1, -1);
     // SAFETY: `openpty` writes two newly allocated open FDs on return code 0.
@@ -83,7 +92,8 @@ pub fn run_with_pty_pin_and_stdin(cmd: &mut Command, stdin_bytes: Option<&[u8]>)
         // Keep `master_file` alive until the child exits (`done_bg`), preventing macOS/POSIX
         // from delivering premature `SIGHUP` when the child takes > 15s (`DF-14`).
         let deadline = Instant::now() + Duration::from_secs(120);
-        let (mut accum, mut buf, mut pty_open) = (String::new(), [0u8; 512], true);
+        let (mut accum, mut full_tty_bytes, mut buf, mut pty_open) =
+            (String::new(), Vec::new(), [0u8; 512], true);
         while !done_bg.load(Ordering::Acquire) && Instant::now() < deadline {
             if !pty_open {
                 thread::sleep(Duration::from_millis(25));
@@ -100,6 +110,7 @@ pub fn run_with_pty_pin_and_stdin(cmd: &mut Command, stdin_bytes: Option<&[u8]>)
                         pty_open = false;
                     }
                     Ok(n) => {
+                        full_tty_bytes.extend_from_slice(&buf[..n]);
                         accum.push_str(&String::from_utf8_lossy(&buf[..n]));
                         if let Some(pin) = extract_prompt_pin(&accum) {
                             let _ = master_file.write_all(format!("{pin}\n").as_bytes());
@@ -113,6 +124,7 @@ pub fn run_with_pty_pin_and_stdin(cmd: &mut Command, stdin_bytes: Option<&[u8]>)
             }
         }
         drop(master_file);
+        String::from_utf8_lossy(&full_tty_bytes).into_owned()
     });
 
     if let Some(bytes) = stdin_bytes
@@ -123,8 +135,8 @@ pub fn run_with_pty_pin_and_stdin(cmd: &mut Command, stdin_bytes: Option<&[u8]>)
     let output = child.wait_with_output().expect("wait child on PTY");
     done.store(true, Ordering::Release);
     drop(slave_file);
-    let _ = responder.join();
-    output
+    let tty_transcript = responder.join().unwrap_or_default();
+    (output, tty_transcript)
 }
 
 /// Spawn `cmd` in a detached session (`setsid`, NO controlling `/dev/tty`) for fail-closed `EXIT 78` tests.

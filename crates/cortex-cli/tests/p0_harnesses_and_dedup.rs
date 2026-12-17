@@ -816,6 +816,10 @@ fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rul
         .env("CORTEX_INTERNAL_TEST_TTY_BYPASS", "1")
         .args(["approve", "MUT-NONE", "--db", db_path.to_str().unwrap()]);
     assert_eq!(pty_helper::run_headless_no_tty(&mut hl_approve).status.code(), Some(78));
+    assert!(
+        !db_path.exists(),
+        "headless approve must fail closed before creating database files"
+    );
 
     // `#35`: `cortex calibrate --defaults` and `--answers` fail closed without TTY AND under `CORTEX_ORIGIN_TRACE_ID`!
     fs::create_dir_all(repo.join("_genesis")).unwrap();

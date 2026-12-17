@@ -7,6 +7,7 @@ use crate::exit_codes::CanonicalExitCode;
 use crate::serve::monotonic_iso8601_after;
 use cortex_core::db::nodes::{
     approve_hitl_mutation, get_hitl_mutation_row, get_node_by_namespace_and_uid,
+    PendingHitlMutationRow,
 };
 use cortex_core::db::{
     count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation, promote_teach_rule_in_tx,
@@ -36,6 +37,11 @@ pub(super) enum ApproveTxOutcome {
 pub(super) struct ApproveTxParams<'a> {
     pub mutation_id: &'a str,
     pub expected_action: &'a str,
+    pub expected_target_namespace: &'a str,
+    pub expected_target_uid: &'a str,
+    pub expected_target_rev_seq: i64,
+    pub expected_mutation_supersedes: Option<&'a str>,
+    pub expected_review_binding_hash: Option<&'a str>,
     pub effective_reviewer: &'a str,
     pub approval_channel: &'a str,
     pub sig_to_store: Option<&'a str>,
@@ -45,6 +51,63 @@ pub(super) struct ApproveTxParams<'a> {
     pub trust_utc: &'a str,
     pub reason: &'a str,
     pub registry_opt: Option<&'a MaintainersRegistry>,
+}
+
+fn norm_opt_str(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn hash_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Bind every mutation, target-node, and optional superseded-node field shown to a reviewer before
+/// `/dev/tty` confirmation so approval commit rejects any modification that occurred while the
+/// human was reviewing. Deliberately excludes `hitl_approvals` counts so concurrent quorum
+/// reviewers can approve the same pending mutation without false conflicts.
+pub(crate) fn compute_review_binding_hash(
+    row: &PendingHitlMutationRow,
+    node: &NodeRecord,
+    superseded_node: Option<&NodeRecord>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"cortex-approve-review-binding-v2\0");
+    hash_len_prefixed(&mut h, row.mutation_id.as_bytes());
+    hash_len_prefixed(&mut h, row.target_namespace.as_bytes());
+    hash_len_prefixed(&mut h, row.target_uid.as_bytes());
+    h.update(&row.target_rev_seq.to_le_bytes());
+    hash_len_prefixed(&mut h, row.requested_action.as_bytes());
+    hash_len_prefixed(&mut h, row.actor.as_bytes());
+    hash_len_prefixed(&mut h, row.reason.as_bytes());
+    hash_len_prefixed(&mut h, norm_opt_str(row.supersedes_uid.as_deref()).unwrap_or("").as_bytes());
+    hash_len_prefixed(
+        &mut h,
+        norm_opt_str(row.related_candidates_json.as_deref()).unwrap_or("").as_bytes(),
+    );
+    hash_len_prefixed(&mut h, node.node_type.as_str().as_bytes());
+    hash_len_prefixed(&mut h, node.title.as_bytes());
+    hash_len_prefixed(&mut h, node.body.as_bytes());
+    hash_len_prefixed(&mut h, node.epistemic_status.as_str().as_bytes());
+    hash_len_prefixed(&mut h, node.stage_status.as_str().as_bytes());
+    hash_len_prefixed(&mut h, node.reversibility.as_str().as_bytes());
+    hash_len_prefixed(&mut h, node.sensitivity.as_str().as_bytes());
+    h.update(&node.rev_seq.to_le_bytes());
+    match superseded_node {
+        Some(sup) => {
+            h.update(&[1u8]);
+            hash_len_prefixed(&mut h, sup.uid.as_bytes());
+            h.update(&sup.rev_seq.to_le_bytes());
+            hash_len_prefixed(&mut h, sup.title.as_bytes());
+            hash_len_prefixed(&mut h, sup.body.as_bytes());
+            hash_len_prefixed(&mut h, sup.epistemic_status.as_str().as_bytes());
+            hash_len_prefixed(&mut h, sup.stage_status.as_str().as_bytes());
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    h.finalize().to_hex().to_string()
 }
 
 fn map_promote_tx_err(err: rusqlite::Error) -> (ExitCode, String) {
@@ -88,9 +151,22 @@ pub(super) fn execute_approve_tx(
             row.requested_action
         )));
     }
+    // Check immutable target identity first (never mutated by legitimate reject/approve/replay),
+    // before dereferencing `row.target_uid`, so repointing to a missing node still fails closed.
+    let identity_changed = row.target_namespace != p.expected_target_namespace
+        || row.target_uid != p.expected_target_uid
+        || row.target_rev_seq != p.expected_target_rev_seq
+        || row.requested_action != p.expected_action;
+    if identity_changed {
+        return Err(tamper(format!(
+            "MUTATION_CHANGED_SINCE_REVIEW: mutation '{}' target identity changed between review and commit",
+            p.mutation_id
+        )));
+    }
     let existing = get_node_by_namespace_and_uid(&tx, &row.target_namespace, &row.target_uid)
         .map_err(|e| usage(e.to_string()))?
         .ok_or_else(|| usage(format!("target node '{}' not found", row.target_uid)))?;
+
     let scope_target = OwnedDecisionScopeTarget::from_node(&existing);
 
     // Idempotent crash-after-commit retry handling (`ADR-0004` distributed-sre):
@@ -172,6 +248,33 @@ pub(super) fn execute_approve_tx(
             p.mutation_id, row.status
         )));
     }
+
+    // Verify that every reviewed field of the still-PENDING mutation, target node, and effective
+    // superseded node matches what was shown on `/dev/tty` before PIN confirmation.
+    let effective_sup_opt = if row.requested_action == "PROMOTE_TEACH_RULE" {
+        supersedes_override.or_else(|| norm_opt_str(row.supersedes_uid.as_deref()))
+    } else {
+        None
+    };
+    let supersedes_changed =
+        norm_opt_str(row.supersedes_uid.as_deref()) != norm_opt_str(p.expected_mutation_supersedes);
+    let binding_changed = if let Some(expected) = p.expected_review_binding_hash {
+        let sup_node = match effective_sup_opt {
+            Some(sup_uid) => get_node_by_namespace_and_uid(&tx, &row.target_namespace, sup_uid)
+                .map_err(|e| usage(e.to_string()))?,
+            None => None,
+        };
+        compute_review_binding_hash(&row, &existing, sup_node.as_ref()) != expected
+    } else {
+        false
+    };
+    if supersedes_changed || binding_changed {
+        return Err(tamper(format!(
+            "MUTATION_CHANGED_SINCE_REVIEW: mutation '{}' or its target node changed between review and commit",
+            p.mutation_id
+        )));
+    }
+
     if row.target_rev_seq != existing.rev_seq || row.requested_action != p.expected_action {
         return Err(usage(format!(
             "stale or concurrently modified mutation '{}' (target_rev_seq={}, node rev_seq={})",
@@ -481,6 +584,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-AUTH-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-AUTH-1",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
                 effective_reviewer: "carol-ui",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-carol"),
@@ -503,6 +611,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-AUTH-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-AUTH-1",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
                 effective_reviewer: "bob-arch",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-bob"),
@@ -534,6 +647,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-AUTH-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-AUTH-1",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
                 effective_reviewer: "alice-sec",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-alice"),
@@ -568,6 +686,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-AUTH-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-AUTH-1",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
                 effective_reviewer: "alice-sec",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-alice"),
@@ -603,6 +726,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-VETO-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-VETO-1",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
                 effective_reviewer: "bob-arch",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-bob"),
@@ -631,6 +759,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-M5-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-M5-1",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
                 effective_reviewer: "local_human_tty",
                 approval_channel: "tty_pin_verified",
                 sig_to_store: None,
@@ -721,6 +854,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-SUP-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-NEW-AUTH",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
                 effective_reviewer: "local_human_tty",
                 approval_channel: "tty_pin_verified",
                 sig_to_store: None,
@@ -749,6 +887,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-SUP-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-NEW-AUTH",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
                 effective_reviewer: "local_human_tty",
                 approval_channel: "tty_pin_verified",
                 sig_to_store: None,
@@ -797,6 +940,11 @@ mod tests {
             &ApproveTxParams {
                 mutation_id: "MUT-SUP-1",
                 expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: "proj:test",
+                expected_target_uid: "RULE-NEW-AUTH",
+                expected_target_rev_seq: 1,
+                expected_mutation_supersedes: Some("RULE-OLD-AUTH"),
+                expected_review_binding_hash: None,
                 effective_reviewer: "local_human_tty",
                 approval_channel: "tty_pin_verified",
                 sig_to_store: None,
@@ -811,5 +959,274 @@ mod tests {
         .err()
         .expect("mutating supersede on replay must fail closed");
         assert!(rmsg.contains("SUPERSEDES_IMMUTABLE_ON_REPLAY"), "{rmsg}");
+    }
+
+    #[test]
+    fn approve_tx_rejects_mutation_modified_between_review_and_commit() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let mut conn = pool.acquire().expect("conn");
+        seed_provisional_auth_mutation(&conn, "MUT-TOCTOU-1", "RULE-TOCTOU-1");
+        let pre_row = get_hitl_mutation_row(&conn, "MUT-TOCTOU-1")
+            .unwrap()
+            .unwrap();
+        let pre_node = get_node_by_namespace_and_uid(&conn, "proj:test", "RULE-TOCTOU-1")
+            .unwrap()
+            .unwrap();
+        let binding = compute_review_binding_hash(&pre_row, &pre_node, None);
+
+        // Tamper with `reason` after the reviewer already inspected the mutation.
+        conn.execute(
+            "UPDATE pending_hitl_mutations SET reason = 'silently altered reason' WHERE mutation_id = 'MUT-TOCTOU-1'",
+            [],
+        )
+        .expect("alter reason");
+        let (code, msg) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-TOCTOU-1",
+                expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: &pre_row.target_namespace,
+                expected_target_uid: &pre_row.target_uid,
+                expected_target_rev_seq: pre_row.target_rev_seq,
+                expected_mutation_supersedes: pre_row.supersedes_uid.as_deref(),
+                expected_review_binding_hash: Some(&binding),
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: None,
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:00Z",
+                reason: "approved after review",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("altered reason must fail closed");
+        assert_eq!(code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(msg.contains("MUTATION_CHANGED_SINCE_REVIEW"), "{msg}");
+        assert!(
+            list_hitl_approvals_for_mutation(&conn, "MUT-TOCTOU-1")
+                .unwrap()
+                .is_empty(),
+            "zero approvals may be recorded when mutation changed since review"
+        );
+
+        // Also reject repointing `supersedes_uid` even without passing a hash.
+        conn.execute(
+            "UPDATE pending_hitl_mutations SET supersedes_uid = 'RULE-OTHER' WHERE mutation_id = 'MUT-TOCTOU-1'",
+            [],
+        )
+        .expect("alter supersedes");
+        let (code2, msg2) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-TOCTOU-1",
+                expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: &pre_row.target_namespace,
+                expected_target_uid: &pre_row.target_uid,
+                expected_target_rev_seq: pre_row.target_rev_seq,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: None,
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: None,
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:00Z",
+                reason: "approved after review",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("altered supersedes_uid must fail closed");
+        assert_eq!(code2, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(msg2.contains("MUTATION_CHANGED_SINCE_REVIEW"), "{msg2}");
+    }
+
+    #[test]
+    fn approve_tx_handles_concurrent_reject_teammate_approve_replay_and_superseded_node_edit() {
+        use cortex_core::db::nodes::reject_hitl_mutation;
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let mut conn = pool.acquire().expect("conn");
+
+        // 1. Concurrent `cortex reject` during human think time (changes status + overwrites reason)
+        //    must return usage error (`status=REJECTED`), NOT tamper `MUTATION_CHANGED_SINCE_REVIEW`.
+        seed_provisional_auth_mutation(&conn, "MUT-CONC-REJ", "RULE-CONC-REJ");
+        let rej_row = get_hitl_mutation_row(&conn, "MUT-CONC-REJ").unwrap().unwrap();
+        let rej_node = get_node_by_namespace_and_uid(&conn, "proj:test", "RULE-CONC-REJ")
+            .unwrap()
+            .unwrap();
+        let rej_binding = compute_review_binding_hash(&rej_row, &rej_node, None);
+        assert!(reject_hitl_mutation(&conn, "MUT-CONC-REJ", "2026-11-26T12:00:01Z", "superseded").unwrap());
+        let (code, msg) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-CONC-REJ",
+                expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: &rej_row.target_namespace,
+                expected_target_uid: &rej_row.target_uid,
+                expected_target_rev_seq: rej_row.target_rev_seq,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: Some(&rej_binding),
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: None,
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:02Z",
+                reason: "approved after reject",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("rejected mutation must not approve");
+        assert_eq!(code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage), "{msg}");
+        assert!(msg.contains("status=REJECTED"), "{msg}");
+
+        // 2. Concurrent approval by another reviewer returns `status=APPROVED` (EXIT 64), while a
+        //    concurrent same-reviewer race returns `idempotent_replay: true` cleanly.
+        seed_provisional_auth_mutation(&conn, "MUT-CONC-APP", "RULE-CONC-APP");
+        let app_row = get_hitl_mutation_row(&conn, "MUT-CONC-APP").unwrap().unwrap();
+        let app_node = get_node_by_namespace_and_uid(&conn, "proj:test", "RULE-CONC-APP")
+            .unwrap()
+            .unwrap();
+        let app_binding = compute_review_binding_hash(&app_row, &app_node, None);
+        execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-CONC-APP",
+                expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: &app_row.target_namespace,
+                expected_target_uid: &app_row.target_uid,
+                expected_target_rev_seq: app_row.target_rev_seq,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: Some(&app_binding),
+                effective_reviewer: "reviewer-a",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: None,
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:05Z",
+                reason: "first approval",
+                registry_opt: None,
+            },
+        )
+        .expect("first approval");
+
+        let (other_code, other_msg) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-CONC-APP",
+                expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: &app_row.target_namespace,
+                expected_target_uid: &app_row.target_uid,
+                expected_target_rev_seq: app_row.target_rev_seq,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: Some(&app_binding),
+                effective_reviewer: "reviewer-b",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: None,
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:06Z",
+                reason: "second reviewer after already approved",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("other reviewer on already-approved must return usage error");
+        assert_eq!(other_code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage), "{other_msg}");
+        assert!(other_msg.contains("status=APPROVED"), "{other_msg}");
+
+        let replay = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-CONC-APP",
+                expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: &app_row.target_namespace,
+                expected_target_uid: &app_row.target_uid,
+                expected_target_rev_seq: app_row.target_rev_seq,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: Some(&app_binding),
+                effective_reviewer: "reviewer-a",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: None,
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:07Z",
+                reason: "same reviewer retry",
+                registry_opt: None,
+            },
+        )
+        .expect("same-reviewer race must succeed as idempotent replay");
+        assert!(matches!(replay, ApproveTxOutcome::Applied { idempotent_replay: true, .. }));
+
+        // 3. Modifying the superseded node's title/body during human think time must fail closed
+        //    with `MUTATION_CHANGED_SINCE_REVIEW`.
+        let att = ApprovalAttestation::TtyPin {
+            reviewer_id: "lead".to_string(),
+            pin_nonce_hash: "cc".repeat(32),
+        };
+        let old_sup = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "RULE-SUP-BIND".to_string(),
+                namespace: "proj:test".to_string(),
+                node_type: NodeType::Rule,
+                title: "Original superseded title".to_string(),
+                body: "Original superseded body.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-11-20T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-20T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed old sup");
+        seed_provisional_auth_mutation(&conn, "MUT-SUP-BIND", "RULE-NEW-BIND");
+        let new_row = get_hitl_mutation_row(&conn, "MUT-SUP-BIND").unwrap().unwrap();
+        let new_node = get_node_by_namespace_and_uid(&conn, "proj:test", "RULE-NEW-BIND")
+            .unwrap()
+            .unwrap();
+        let mut stale_sup = old_sup.clone();
+        stale_sup.title = "Different title shown before PIN".to_string();
+        let stale_binding = compute_review_binding_hash(&new_row, &new_node, Some(&stale_sup));
+        let (sup_code, sup_msg) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-SUP-BIND",
+                expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: &new_row.target_namespace,
+                expected_target_uid: &new_row.target_uid,
+                expected_target_rev_seq: new_row.target_rev_seq,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: Some(&stale_binding),
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: Some("RULE-SUP-BIND"),
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:10Z",
+                reason: "approve with mutated superseded node",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("mutated superseded node must fail closed");
+        assert_eq!(sup_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(sup_msg.contains("MUTATION_CHANGED_SINCE_REVIEW"), "{sup_msg}");
     }
 }

@@ -187,12 +187,14 @@ pub(crate) fn redact_local_only_pending_hitl_items(
             .ok();
         let Some((target_ns, sens)) = meta else {
             item.target_title = "[REDACTED: local_only]".to_string();
+            item.target_body = "[REDACTED: local_only]".to_string();
             item.reason = "[REDACTED: local_only]".to_string();
             item.related_candidates_json = None;
             continue;
         };
         if !is_egress_shareable_or_public(Some(&sens)) {
             item.target_title = "[REDACTED: local_only]".to_string();
+            item.target_body = "[REDACTED: local_only]".to_string();
             item.reason = "[REDACTED: local_only]".to_string();
             item.related_candidates_json = None;
             continue;
@@ -859,6 +861,7 @@ mod tests {
         assert!(items[0].target_title.contains("TOP_SECRET_LOCAL_ONLY_HITL_TITLE"));
         redact_local_only_pending_hitl_items(&store, &mut items);
         assert_eq!(items[0].target_title, "[REDACTED: local_only]");
+        assert_eq!(items[0].target_body, "[REDACTED: local_only]");
         assert_eq!(items[0].reason, "[REDACTED: local_only]");
         assert!(items[0].related_candidates_json.is_none());
 
@@ -1072,6 +1075,7 @@ mod tests {
             .find(|i| i.mutation_id == "HITL-LOCAL-TARGET")
             .expect("local item present");
         assert_eq!(local_redacted.target_title, "[REDACTED: local_only]");
+        assert_eq!(local_redacted.target_body, "[REDACTED: local_only]");
         assert_eq!(local_redacted.reason, "[REDACTED: local_only]");
         assert!(
             local_redacted.related_candidates_json.is_none(),

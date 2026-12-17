@@ -9,7 +9,7 @@
 
 use crate::commands::common::resolve_cortex_db_path_no_create;
 use crate::ipc::constant_time_eq;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
@@ -94,6 +94,31 @@ pub fn verify_tty_pin_exchange<R: BufRead, W: Write>(
     target_summary: &str,
     expected_pin: &str,
 ) -> Result<String, String> {
+    verify_tty_pin_exchange_with_context(
+        reader,
+        writer,
+        action_label,
+        target_summary,
+        &[],
+        expected_pin,
+    )
+}
+
+/// Same as [`verify_tty_pin_exchange`], first writing caller-supplied review `context_lines` to the
+/// terminal so the human sees the evidence before confirming. Callers must pass lines already
+/// sanitized for terminal display; each line is written verbatim followed by `\n`.
+pub fn verify_tty_pin_exchange_with_context<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    action_label: &str,
+    target_summary: &str,
+    context_lines: &[String],
+    expected_pin: &str,
+) -> Result<String, String> {
+    for line in context_lines {
+        writeln!(writer, "{line}")
+            .map_err(|e| format!("failed writing review context to /dev/tty: {e}"))?;
+    }
     write!(
         writer,
         "[CORTEX-OS HITL /dev/tty Gate] Action: {action_label}\nTarget: {target_summary}\nEnter 4-digit PIN [{expected_pin}] to confirm human presence: "
@@ -113,16 +138,9 @@ pub fn verify_tty_pin_exchange<R: BufRead, W: Write>(
     }
 }
 
-/// Verify interactive human presence strictly on controlling `/dev/tty` (`O_RDWR | O_NOFOLLOW`)
-/// for stateless actions without touching any SQLite path, returning `"tty_pin_verified"`.
-/// Always fails closed without any environment or temp-DB bypass.
-pub fn verify_human_pin_for_action(
-    action_label: &str,
-    target_summary: &str,
-) -> Result<String, String> {
-    crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
-
-    let mut tty_writer = OpenOptions::new()
+/// Open the controlling terminal `/dev/tty` (`O_RDWR | O_NOFOLLOW`) and require a character device.
+fn open_controlling_tty(action_label: &str) -> Result<File, String> {
+    let tty = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -132,7 +150,7 @@ pub fn verify_human_pin_for_action(
                 "controlling terminal `/dev/tty` unavailable ({e}); run `{action_label}` directly from an interactive human terminal"
             )
         })?;
-    if !tty_writer
+    if !tty
         .metadata()
         .map_err(|e| format!("failed stating `/dev/tty`: {e}"))?
         .file_type()
@@ -140,14 +158,56 @@ pub fn verify_human_pin_for_action(
     {
         return Err("POLICY_TAMPER_DETECTED: `/dev/tty` is not a character device".to_string());
     }
+    Ok(tty)
+}
+
+fn run_pin_exchange_on_tty(
+    tty: &mut File,
+    action_label: &str,
+    target_summary: &str,
+    context_lines: &[String],
+) -> Result<String, String> {
     let mut reader = BufReader::new(
-        tty_writer
-            .try_clone()
+        tty.try_clone()
             .map_err(|e| format!("failed cloning `/dev/tty`: {e}"))?,
     );
     let pin =
         generate_csprng_4digit_pin().map_err(|e| format!("CSPRNG `/dev/tty` PIN error: {e}"))?;
-    verify_tty_pin_exchange(&mut reader, &mut tty_writer, action_label, target_summary, &pin)
+    verify_tty_pin_exchange_with_context(
+        &mut reader,
+        tty,
+        action_label,
+        target_summary,
+        context_lines,
+        &pin,
+    )
+}
+
+/// Verify interactive human presence strictly on controlling `/dev/tty` (`O_RDWR | O_NOFOLLOW`)
+/// for stateless actions without touching any SQLite path, returning `"tty_pin_verified"`.
+/// Always fails closed without any environment or temp-DB bypass.
+pub fn verify_human_pin_for_action(
+    action_label: &str,
+    target_summary: &str,
+) -> Result<String, String> {
+    crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
+    let mut tty = open_controlling_tty(action_label)?;
+    run_pin_exchange_on_tty(&mut tty, action_label, target_summary, &[])
+}
+
+/// Fail-closed preflight shared by `/dev/tty`-gated DB actions: rejects subagent ancestry and
+/// symlinked database targets before any database is opened. Does not prompt for a PIN.
+fn preflight_human_for_db(action_label: &str, target_db_path: Option<&Path>) -> Result<(), String> {
+    crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
+
+    let resolved_db = resolve_cortex_db_path_no_create(target_db_path);
+    if fs::symlink_metadata(&resolved_db).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlinked database target `{}`",
+            resolved_db.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Verify interactive human presence strictly on controlling `/dev/tty` (`O_RDWR | O_NOFOLLOW`),
@@ -158,17 +218,41 @@ pub fn verify_human_tty_presence_for_db(
     target_db_path: Option<&Path>,
     _non_interactive_test_bypass: bool,
 ) -> Result<String, String> {
-    crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
+    preflight_human_for_db(action_label, target_db_path)?;
+    verify_human_pin_for_action(action_label, target_summary)
+}
 
-    let resolved_db = resolve_cortex_db_path_no_create(target_db_path);
-    if fs::symlink_metadata(&resolved_db).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlinked database target `{}`",
-            resolved_db.display()
-        ));
+/// A verified-human controlling terminal acquired BEFORE any database is opened.
+///
+/// [`HumanTty::acquire_for_db`] runs the subagent-ancestry and symlinked-database checks and opens
+/// `/dev/tty`, so headless or subagent callers fail closed without touching SQLite. The caller may
+/// then read (never write) the data it needs to show the human, and finally call
+/// [`HumanTty::confirm_with_context`] to render that evidence and request the PIN on the same
+/// terminal handle. Evidence written here never reaches stdout or stderr.
+pub struct HumanTty {
+    tty: File,
+}
+
+impl HumanTty {
+    pub fn acquire_for_db(action_label: &str, target_db_path: Option<&Path>) -> Result<Self, String> {
+        preflight_human_for_db(action_label, target_db_path)?;
+        Ok(Self {
+            tty: open_controlling_tty(action_label)?,
+        })
     }
 
-    verify_human_pin_for_action(action_label, target_summary)
+    /// Write sanitized `context_lines` to the terminal, then run the PIN exchange. Process
+    /// ancestry is re-verified first so a caller orphaned while evidence was loading still fails
+    /// closed.
+    pub fn confirm_with_context(
+        mut self,
+        action_label: &str,
+        target_summary: &str,
+        context_lines: &[String],
+    ) -> Result<String, String> {
+        crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
+        run_pin_exchange_on_tty(&mut self.tty, action_label, target_summary, context_lines)
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +281,36 @@ mod tests {
             verify_tty_pin_exchange(&mut Cursor::new("99999\n"), &mut out, "approve", "M1", &pin)
                 .is_err()
         );
+
+        let mut plain = Vec::new();
+        verify_tty_pin_exchange(&mut Cursor::new(format!("{pin}\n")), &mut plain, "approve", "M1", &pin)
+            .unwrap();
+        let mut with_empty_ctx = Vec::new();
+        verify_tty_pin_exchange_with_context(
+            &mut Cursor::new(format!("{pin}\n")),
+            &mut with_empty_ctx,
+            "approve",
+            "M1",
+            &[],
+            &pin,
+        )
+        .unwrap();
+        assert_eq!(plain, with_empty_ctx, "empty context must not change the prompt bytes");
+
+        let mut with_ctx = Vec::new();
+        verify_tty_pin_exchange_with_context(
+            &mut Cursor::new(format!("{pin}\n")),
+            &mut with_ctx,
+            "approve",
+            "M1",
+            &["Review evidence:".to_string(), "  body: Always bind SQL parameters.".to_string()],
+            &pin,
+        )
+        .unwrap();
+        let rendered = String::from_utf8(with_ctx).unwrap();
+        let ctx_at = rendered.find("body: Always bind SQL parameters.").expect("context rendered");
+        let prompt_at = rendered.find("Enter 4-digit PIN").expect("prompt rendered");
+        assert!(ctx_at < prompt_at, "review context must precede the PIN prompt: {rendered}");
 
         let tmp = std::env::temp_dir().join(format!("cx-tty-test-{}", std::process::id()));
         let fake_home = tmp.join("home");

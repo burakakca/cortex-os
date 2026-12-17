@@ -2,36 +2,70 @@
 
 #![forbid(unsafe_code)]
 
-use super::sanitize::sanitize_terminal_text;
+use super::sanitize::{escape_for_terminal_review, sanitize_terminal_text};
 use cortex_admin::{
     AdminFinOpsReport, AdminGovernanceEventItem, AdminOverviewSnapshot, AdminPendingHitlItem,
     AdminReadStore, AdminRuleItem, AdminViolationHeatmapRow,
 };
-use cortex_core::RelatedRuleCandidate;
+use cortex_core::util::truncate_utf8_word_boundary;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+
+const TUI_BODY_PREVIEW_MAX_CHARS: usize = 240;
+const TUI_REASON_MAX_CHARS: usize = 300;
+const TUI_ACTOR_MAX_CHARS: usize = 120;
+const TUI_ID_MAX_CHARS: usize = 160;
+const TUI_RELATED_MAX: usize = 8;
+const TUI_RELATED_KIND_MAX_CHARS: usize = 40;
+const TUI_RELATED_TITLE_MAX_CHARS: usize = 160;
+const TUI_RELATED_RAW_FALLBACK_MAX_CHARS: usize = 300;
+
+#[derive(Deserialize)]
+struct DisplayRelatedEntry {
+    uid: String,
+    title: String,
+    cosine: f32,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+fn sanitize_for_queue(raw: &str, max_chars: usize) -> String {
+    let (escaped, _) = escape_for_terminal_review(raw);
+    truncate_utf8_word_boundary(&escaped, max_chars)
+}
 
 fn format_hitl_related_summary(related_candidates_json: Option<&str>) -> Option<String> {
     let raw = related_candidates_json
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    match serde_json::from_str::<Vec<RelatedRuleCandidate>>(raw) {
+    match serde_json::from_str::<Vec<DisplayRelatedEntry>>(raw) {
         Ok(candidates) if !candidates.is_empty() => {
-            let parts: Vec<String> = candidates
+            let total = candidates.len();
+            let mut parts: Vec<String> = candidates
                 .into_iter()
+                .take(TUI_RELATED_MAX)
                 .map(|c| {
-                    format!(
-                        "{} ({:.2}: {})",
-                        sanitize_terminal_text(&c.uid),
-                        c.cosine,
-                        sanitize_terminal_text(&c.title),
-                    )
+                    let uid = sanitize_for_queue(&c.uid, TUI_RELATED_TITLE_MAX_CHARS);
+                    let title = sanitize_for_queue(&c.title, TUI_RELATED_TITLE_MAX_CHARS);
+                    match c.kind.as_deref().map(str::trim).filter(|k| !k.is_empty() && *k != "verified") {
+                        Some(kind) => format!(
+                            "[{}] {} ({:.2}: {})",
+                            sanitize_for_queue(kind, TUI_RELATED_KIND_MAX_CHARS),
+                            uid,
+                            c.cosine,
+                            title
+                        ),
+                        None => format!("{uid} ({:.2}: {title})", c.cosine),
+                    }
                 })
                 .collect();
+            if total > TUI_RELATED_MAX {
+                parts.push(format!("(+{} more)", total - TUI_RELATED_MAX));
+            }
             Some(parts.join(", "))
         }
         Ok(_) => None,
-        Err(_) => Some(sanitize_terminal_text(raw)),
+        Err(_) => Some(sanitize_for_queue(raw, TUI_RELATED_RAW_FALLBACK_MAX_CHARS)),
     }
 }
 
@@ -128,21 +162,29 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| format!(" | supersedes={}", sanitize_terminal_text(s)))
+                .map(|s| format!(" | supersedes={}", sanitize_for_queue(s, TUI_ID_MAX_CHARS)))
                 .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  - {} | uid={} (rev {}) | action={} | risk={} | approvals={} | actor={}{} | reason={}",
-                sanitize_terminal_text(&item.mutation_id),
-                sanitize_terminal_text(&item.target_uid),
+                "  - {} | uid={} (rev {}) | title={} | action={} | risk={} | approvals={} | actor={}{} | reason={}",
+                sanitize_for_queue(&item.mutation_id, TUI_ID_MAX_CHARS),
+                sanitize_for_queue(&item.target_uid, TUI_ID_MAX_CHARS),
                 item.target_rev_seq,
-                sanitize_terminal_text(&item.requested_action),
-                sanitize_terminal_text(&item.target_reversibility),
+                sanitize_for_queue(&item.target_title, TUI_RELATED_TITLE_MAX_CHARS),
+                sanitize_for_queue(&item.requested_action, TUI_ID_MAX_CHARS),
+                sanitize_for_queue(&item.target_reversibility, TUI_ID_MAX_CHARS),
                 item.approvals_count,
-                sanitize_terminal_text(&item.actor),
+                sanitize_for_queue(&item.actor, TUI_ACTOR_MAX_CHARS),
                 sup_suffix,
-                sanitize_terminal_text(&item.reason),
+                sanitize_for_queue(&item.reason, TUI_REASON_MAX_CHARS),
             );
+            if !item.target_body.trim().is_empty() {
+                let _ = writeln!(
+                    out,
+                    "      body: {}",
+                    sanitize_for_queue(&item.target_body, TUI_BODY_PREVIEW_MAX_CHARS)
+                );
+            }
             if let Some(rel) = format_hitl_related_summary(item.related_candidates_json.as_deref()) {
                 let _ = writeln!(out, "      related: {rel}");
             }
@@ -256,20 +298,28 @@ pub fn render_interactive_frame(state: &TuiAppState, cols: u16, _rows: u16) -> S
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(|s| format!(" | supersedes={}", sanitize_terminal_text(s)))
+                        .map(|s| format!(" | supersedes={}", sanitize_for_queue(s, TUI_ID_MAX_CHARS)))
                         .unwrap_or_default();
                     let _ = write!(
                         out,
-                        "{mark} {} | {} (rev {}) | {} | {} | approvals={}{} | {}\r\n",
-                        sanitize_terminal_text(&item.mutation_id),
-                        sanitize_terminal_text(&item.target_uid),
+                        "{mark} {} | {} (rev {}) | {} | {} | {} | approvals={}{} | {}\r\n",
+                        sanitize_for_queue(&item.mutation_id, TUI_ID_MAX_CHARS),
+                        sanitize_for_queue(&item.target_uid, TUI_ID_MAX_CHARS),
                         item.target_rev_seq,
-                        sanitize_terminal_text(&item.requested_action),
-                        sanitize_terminal_text(&item.target_reversibility),
+                        sanitize_for_queue(&item.target_title, TUI_RELATED_TITLE_MAX_CHARS),
+                        sanitize_for_queue(&item.requested_action, TUI_ID_MAX_CHARS),
+                        sanitize_for_queue(&item.target_reversibility, TUI_ID_MAX_CHARS),
                         item.approvals_count,
                         sup_suffix,
-                        sanitize_terminal_text(&item.reason),
+                        sanitize_for_queue(&item.reason, TUI_REASON_MAX_CHARS),
                     );
+                    if !item.target_body.trim().is_empty() {
+                        let _ = write!(
+                            out,
+                            "    body: {}\r\n",
+                            sanitize_for_queue(&item.target_body, TUI_BODY_PREVIEW_MAX_CHARS)
+                        );
+                    }
                     if let Some(rel) =
                         format_hitl_related_summary(item.related_candidates_json.as_deref())
                     {
@@ -358,17 +408,18 @@ mod tests {
                 mutation_id: "HITL-TUI-1".into(),
                 target_uid: "RULE-NEW".into(),
                 target_rev_seq: 1,
-                target_title: "New 30s timeout".into(),
+                target_title: "New 30s \u{1b}[31mtimeout".into(),
+                target_body: "Always enforce a 30s timeout\u{200B} on RPC.\x1b_HiddenTail".into(),
                 target_reversibility: "two_way_door".into(),
                 requested_action: "PROMOTE_TEACH_RULE".into(),
                 status: "PENDING".into(),
                 actor: "mcp-agent".into(),
-                reason: "awaiting review".into(),
+                reason: "awaiting review\x1b_HiddenReason".into(),
                 approvals_count: 0,
                 created_at: "2026-11-27T00:00:00Z".into(),
                 supersedes_uid: Some("RULE-OLD".into()),
                 related_candidates_json: Some(
-                    r#"[{"uid":"RULE-OLD","title":"Legacy \u001b[31m5s\u001b[0m timeout","cosine":0.94}]"#
+                    r#"[{"uid":"RULE-OLD","title":"Legacy \u001b[31m5s\u001b[0m timeout","cosine":0.94},{"uid":"SHADOW-VARIANT:SHAD-1:abcd","title":"Never enforce 30s timeout","cosine":0.98,"kind":"shadow_variant"}]"#
                         .into(),
                 ),
             }],
@@ -393,8 +444,21 @@ mod tests {
         };
 
         let ascii = render_snapshot_ascii(&payload);
+        assert!(ascii.contains("title=New 30s <U+001B>[31mtimeout"), "{ascii}");
+        assert!(ascii.contains("reason=awaiting review<U+001B>_HiddenReason"), "{ascii}");
+        assert!(
+            ascii.contains("body: Always enforce a 30s timeout<U+200B> on RPC.<U+001B>_HiddenTail"),
+            "{ascii}"
+        );
         assert!(ascii.contains("supersedes=RULE-OLD"), "{ascii}");
-        assert!(ascii.contains("RULE-OLD (0.94: Legacy 5s timeout)"), "{ascii}");
+        assert!(
+            ascii.contains("RULE-OLD (0.94: Legacy <U+001B>[31m5s<U+001B>[0m timeout)"),
+            "{ascii}"
+        );
+        assert!(
+            ascii.contains("[shadow_variant] SHADOW-VARIANT:SHAD-1:abcd (0.98: Never enforce 30s timeout)"),
+            "{ascii}"
+        );
         assert!(!ascii.contains('\x1b'), "ascii snapshot must be ANSI-free");
 
         let frame = render_interactive_frame(
@@ -407,8 +471,21 @@ mod tests {
             100,
             30,
         );
+        assert!(frame.contains("| New 30s <U+001B>[31mtimeout |"), "{frame}");
+        assert!(frame.contains("| awaiting review<U+001B>_HiddenReason"), "{frame}");
+        assert!(
+            frame.contains("body: Always enforce a 30s timeout<U+200B> on RPC.<U+001B>_HiddenTail"),
+            "{frame}"
+        );
         assert!(frame.contains("supersedes=RULE-OLD"), "{frame}");
-        assert!(frame.contains("RULE-OLD (0.94: Legacy 5s timeout)"), "{frame}");
-        assert!(!frame.contains("\x1b[31m"), "untrusted title ANSI escape must be stripped");
+        assert!(
+            frame.contains("RULE-OLD (0.94: Legacy <U+001B>[31m5s<U+001B>[0m timeout)"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("[shadow_variant] SHADOW-VARIANT:SHAD-1:abcd (0.98: Never enforce 30s timeout)"),
+            "{frame}"
+        );
+        assert!(!frame.contains("\x1b[31m"), "untrusted title ANSI escape must be neutralized");
     }
 }
