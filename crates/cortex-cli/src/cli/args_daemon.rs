@@ -395,9 +395,17 @@ pub struct ConsolidateArgs {
     /// Minimum cosine similarity threshold for duplicate consolidation pairs (`0.0..=1.0`, default `0.85`).
     #[arg(long)]
     pub threshold: Option<f64>,
-    /// Queue consolidation proposals into `pending_hitl_mutations` (`PROVISIONAL` review; blocks subagents).
+    /// Queue duplicate, expired-horizon, and stale-provisional proposals into `pending_hitl_mutations` (never stages shadow candidates; blocks subagents).
     #[arg(long)]
     pub stage: bool,
+    /// Explicitly stage selected active unpromoted shadow candidate IDs into `pending_hitl_mutations` (max `16` per run; repeatable or comma-separated; blocks subagents).
+    #[arg(
+        long = "stage-shadow",
+        value_name = "CANDIDATE_ID",
+        value_delimiter = ',',
+        num_args = 1..
+    )]
+    pub stage_shadow: Vec<String>,
     #[arg(long)]
     pub json: bool,
 }

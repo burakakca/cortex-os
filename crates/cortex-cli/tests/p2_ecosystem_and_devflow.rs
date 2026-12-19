@@ -446,6 +446,7 @@ fn consolidate_detects_duplicates_expired_horizons_dry_run_zero_writes_and_stage
         Some(db_path.clone()),
         Some(0.85),
         false,
+        &[],
         None,
         true,
     );
@@ -457,16 +458,30 @@ fn consolidate_detects_duplicates_expired_horizons_dry_run_zero_writes_and_stage
         assert_eq!(read_cortex_meta(&conn).expect("meta").next_wal_seq, before_wal);
     }
 
-    // Subagent session blocked with EXIT 78 on `--stage`.
+    // Subagent session blocked with EXIT 78 on `--stage` and `--stage-shadow`.
     let subagent_code = run_consolidate_cli_with_origin(
         Some(tmp.path().to_path_buf()),
         Some(db_path.clone()),
         Some(0.85),
         true,
+        &[],
         Some("orch-trace-subagent-1"),
         true,
     );
     assert_eq!(subagent_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+    let subagent_shadow_code = run_consolidate_cli_with_origin(
+        Some(tmp.path().to_path_buf()),
+        Some(db_path.clone()),
+        Some(0.85),
+        false,
+        &["SHAD-ANY".to_string()],
+        Some("orch-trace-subagent-1"),
+        true,
+    );
+    assert_eq!(
+        subagent_shadow_code,
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+    );
 
     // Human `--stage`: queues PENDING HITL mutations without modifying `nodes`.
     let stage_code = run_consolidate_cli_with_origin(
@@ -474,6 +489,7 @@ fn consolidate_detects_duplicates_expired_horizons_dry_run_zero_writes_and_stage
         Some(db_path.clone()),
         Some(0.85),
         true,
+        &[],
         None,
         true,
     );

@@ -540,6 +540,58 @@ fn map_shadow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShadowCandidateRo
     })
 }
 
+/// Look up a single shadow rule candidate strictly scoped to verified `namespace`.
+pub fn get_shadow_candidate_by_namespace_and_id(
+    conn: &Connection,
+    namespace: &str,
+    candidate_id: &str,
+) -> rusqlite::Result<Option<ShadowCandidateRow>> {
+    let ns = namespace.trim();
+    if ns.is_empty() {
+        return Err(msg_err_to_sqlite(
+            "NAMESPACE_BOLA_DENIED: get_shadow_candidate_by_namespace_and_id requires verified non-empty namespace",
+        ));
+    }
+    conn.query_row(
+        "SELECT candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                created_at, updated_at, expires_at
+         FROM shadow_rule_candidates
+         WHERE candidate_id = ?1 AND namespace = ?2",
+        params![candidate_id, ns],
+        map_shadow_row,
+    )
+    .optional()
+}
+
+/// Look up an active, unpromoted shadow rule candidate strictly scoped to verified `namespace`
+/// (`promoted_mutation_id IS NULL AND expires_at > canon_now`).
+pub fn get_unpromoted_active_shadow_candidate_by_id(
+    conn: &Connection,
+    namespace: &str,
+    candidate_id: &str,
+    now_iso: &str,
+) -> rusqlite::Result<Option<ShadowCandidateRow>> {
+    let ns = namespace.trim();
+    if ns.is_empty() {
+        return Err(msg_err_to_sqlite(
+            "NAMESPACE_BOLA_DENIED: get_unpromoted_active_shadow_candidate_by_id requires verified non-empty namespace",
+        ));
+    }
+    let canon_now = canonicalize_shadow_utc_iso(now_iso)?;
+    conn.query_row(
+        "SELECT candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                created_at, updated_at, expires_at
+         FROM shadow_rule_candidates
+         WHERE candidate_id = ?1 AND namespace = ?2
+           AND promoted_mutation_id IS NULL AND expires_at > ?3",
+        params![candidate_id, ns, canon_now],
+        map_shadow_row,
+    )
+    .optional()
+}
+
 /// Delete expired rows (`expires_at <= now_iso`) from `shadow_rule_candidates`, optionally scoped
 /// to a single verified `namespace`.
 pub fn prune_expired_shadow_candidates(
@@ -1491,6 +1543,98 @@ mod tests {
             prune_expired_shadow_candidates(&conn, Some("ws:ts"), "2026-11-15T00:00:00.500000000Z")
                 .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn shadow_candidate_id_lookups_enforce_namespace_expiry_and_unpromoted_guards() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        let q8 = encode_embedding_q8(&basis_vec(5)).unwrap();
+
+        conn.execute(
+            "INSERT INTO shadow_rule_candidates (
+                 candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                 first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                 created_at, updated_at, expires_at
+             ) VALUES
+             ('SHAD-ACTIVE', 'ws:a', 'h1', 'Active unpromoted rule.', 0.9, ?1, 's1', 's1', 1, NULL,
+              '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-15T00:00:00Z'),
+             ('SHAD-PROMOTED', 'ws:a', 'h2', 'Already promoted rule.', 0.9, ?1, 's1', 's2', 2, 'HITL-SHADOW-111111111111',
+              '2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z', '2026-11-15T00:00:00Z'),
+             ('SHAD-EXPIRED', 'ws:a', 'h3', 'Expired rule.', 0.9, ?1, 's1', 's1', 1, NULL,
+              '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z', '2026-10-15T00:00:00Z'),
+             ('SHAD-FOREIGN', 'ws:b', 'h4', 'Foreign rule.', 0.9, ?1, 's1', 's1', 1, NULL,
+              '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-15T00:00:00Z')",
+            params![q8],
+        )
+        .expect("seed rows");
+
+        assert!(
+            get_shadow_candidate_by_namespace_and_id(&conn, "   ", "SHAD-ACTIVE").is_err(),
+            "empty namespace must fail closed"
+        );
+        assert!(
+            get_unpromoted_active_shadow_candidate_by_id(
+                &conn,
+                "   ",
+                "SHAD-ACTIVE",
+                "2026-11-05T00:00:00Z"
+            )
+            .is_err(),
+            "empty namespace must fail closed"
+        );
+
+        let now = "2026-11-05T00:00:00.500000000Z";
+        assert_eq!(
+            get_unpromoted_active_shadow_candidate_by_id(&conn, "ws:a", "SHAD-ACTIVE", now)
+                .unwrap()
+                .map(|r| r.candidate_id),
+            Some("SHAD-ACTIVE".to_string())
+        );
+        assert!(
+            get_unpromoted_active_shadow_candidate_by_id(&conn, "ws:a", "SHAD-PROMOTED", now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_unpromoted_active_shadow_candidate_by_id(&conn, "ws:a", "SHAD-EXPIRED", now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_unpromoted_active_shadow_candidate_by_id(&conn, "ws:a", "SHAD-FOREIGN", now)
+                .unwrap()
+                .is_none()
+        );
+        // Exact expiry boundary (`expires_at == canon_now`) is expired and excluded.
+        assert!(
+            get_unpromoted_active_shadow_candidate_by_id(
+                &conn,
+                "ws:a",
+                "SHAD-ACTIVE",
+                "2026-11-15T00:00:00.999999999Z"
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Diagnostic lookup still isolates foreign namespace while distinguishing local states.
+        assert!(
+            get_shadow_candidate_by_namespace_and_id(&conn, "ws:a", "SHAD-FOREIGN")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_shadow_candidate_by_namespace_and_id(&conn, "ws:a", "SHAD-PROMOTED")
+                .unwrap()
+                .and_then(|r| r.promoted_mutation_id)
+                .is_some()
+        );
+        assert!(
+            get_shadow_candidate_by_namespace_and_id(&conn, "ws:a", "SHAD-EXPIRED")
+                .unwrap()
+                .is_some()
         );
     }
 }

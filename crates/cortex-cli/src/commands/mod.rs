@@ -376,6 +376,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                 args.db,
                 args.threshold,
                 args.stage,
+                args.stage_shadow,
                 args.json,
             )
         }
