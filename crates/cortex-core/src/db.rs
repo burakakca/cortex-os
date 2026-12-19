@@ -171,6 +171,29 @@ struct PoolInner {
     max_size: usize,
 }
 
+struct PoolSharedState {
+    inner: Mutex<PoolInner>,
+    cvar: Condvar,
+    dropped_open_tx_rollbacks: AtomicU64,
+    dropped_poisoned_connections: AtomicU64,
+}
+
+impl PoolSharedState {
+    fn new(idle: Vec<IdlePoolEntry>, max_size: usize) -> Arc<Self> {
+        let total_created = idle.len();
+        Arc::new(Self {
+            inner: Mutex::new(PoolInner {
+                idle,
+                total_created,
+                max_size,
+            }),
+            cvar: Condvar::new(),
+            dropped_open_tx_rollbacks: AtomicU64::new(0),
+            dropped_poisoned_connections: AtomicU64::new(0),
+        })
+    }
+}
+
 /// Bounded SQLite connection pool guaranteeing `CONNECTION_INIT_PRAGMAS` on every connection
 /// creation and checkout (`on_acquire`).
 #[derive(Clone)]
@@ -182,18 +205,18 @@ pub struct SqlitePool {
     /// drains background warmup workers before closing the witness and pooled handles.
     warmup_lifecycle: Arc<code_search_warmup::WarmupLifecycle>,
     path_stats_cache: Arc<code_search_store::PathStatsLruCache>,
-    state: Arc<(Mutex<PoolInner>, Condvar)>,
+    state: Arc<PoolSharedState>,
     /// Keeps shared-memory databases alive for the lifetime of the pool even if idle connections drain.
     _anchor: Option<Arc<Mutex<Connection>>>,
 }
 
 struct PoolSlotGuard {
-    state: Arc<(Mutex<PoolInner>, Condvar)>,
+    state: Arc<PoolSharedState>,
     armed: bool,
 }
 
 impl PoolSlotGuard {
-    fn new(state: Arc<(Mutex<PoolInner>, Condvar)>) -> Self {
+    fn new(state: Arc<PoolSharedState>) -> Self {
         Self { state, armed: true }
     }
 
@@ -205,10 +228,11 @@ impl PoolSlotGuard {
 impl Drop for PoolSlotGuard {
     fn drop(&mut self) {
         if self.armed {
-            let (lock, cvar) = &*self.state;
-            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
-            g.total_created = g.total_created.saturating_sub(1);
-            cvar.notify_one();
+            {
+                let mut g = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+                g.total_created = g.total_created.saturating_sub(1);
+            }
+            self.state.cvar.notify_one();
         }
     }
 }
@@ -224,7 +248,7 @@ pub struct PooledConnection {
     warmup_lifecycle: Arc<code_search_warmup::WarmupLifecycle>,
     path_stats_cache: Arc<code_search_store::PathStatsLruCache>,
     conn: Option<Connection>,
-    state: Arc<(Mutex<PoolInner>, Condvar)>,
+    state: Arc<PoolSharedState>,
 }
 
 impl PooledConnection {
@@ -310,9 +334,36 @@ impl DerefMut for PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            // Defensively clear any active SQLite progress handler before returning the handle
-            // to the idle pool so an expired deadline can never poison subsequent checkouts.
+            // Defensively clear any active SQLite progress handler before rollback or return
+            // so an expired deadline can never interrupt cleanup or poison subsequent checkouts.
             conn.progress_handler(0, None::<fn() -> bool>);
+
+            // Roll back any uncommitted transaction left open on drop before reading mutation
+            // counters or returning the handle to the idle pool.
+            if !conn.is_autocommit() {
+                let rollback_res = conn.execute_batch("ROLLBACK;");
+                self.state
+                    .dropped_open_tx_rollbacks
+                    .fetch_add(1, Ordering::Release);
+                if rollback_res.is_err() || !conn.is_autocommit() {
+                    self.state
+                        .dropped_poisoned_connections
+                        .fetch_add(1, Ordering::Release);
+                    if self.track_write_epoch {
+                        self.write_epoch.fetch_add(1, Ordering::Release);
+                    }
+                    // Close the poisoned handle before releasing its pool slot so SQLite drops
+                    // any held transaction lock before a waiting acquirer opens a replacement.
+                    drop(conn);
+                    {
+                        let mut guard = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.total_created = guard.total_created.saturating_sub(1);
+                    }
+                    self.state.cvar.notify_one();
+                    return;
+                }
+            }
+
             let (tc, sv) = if self.track_write_epoch {
                 let (cur_tc, cur_sv) = query_conn_mutation_counters(&conn);
                 if cur_tc != self.checkout_total_changes || cur_sv != self.checkout_schema_version {
@@ -322,13 +373,13 @@ impl Drop for PooledConnection {
             } else {
                 (self.checkout_total_changes, self.checkout_schema_version)
             };
-            let (lock, cvar) = &*self.state;
-            if let Ok(mut guard) = lock.lock() {
+            {
+                let mut guard = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
                 guard
                     .idle
                     .push((self.conn_id, tc, sv, self.file_id, conn));
-                cvar.notify_one();
             }
+            self.state.cvar.notify_one();
         }
     }
 }
@@ -457,99 +508,111 @@ impl SqlitePool {
         Ok(())
     }
 
-    /// Open a file-backed `cortex.sqlite` pool in WAL mode with frozen §4.3 DDL + additive migrations.
-    pub fn open_cortex(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
+    fn ensure_file_parent_dir(path: &Path) -> rusqlite::Result<()> {
         enforce_sqlite_open_allowed(&path.display().to_string())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             let _ = std::fs::create_dir_all(parent);
         }
-        let max_size = max_connections.max(1);
+        Ok(())
+    }
+
+    fn from_parts(
+        target: DbTarget,
+        write_epoch: Arc<AtomicU64>,
+        track_write_epoch: bool,
+        path_stats_cache: Arc<code_search_store::PathStatsLruCache>,
+        idle: Vec<IdlePoolEntry>,
+        max_size: usize,
+        anchor: Option<Connection>,
+    ) -> Self {
+        Self {
+            target,
+            write_epoch,
+            track_write_epoch,
+            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
+            path_stats_cache,
+            state: PoolSharedState::new(idle, max_size),
+            _anchor: anchor.map(|c| Arc::new(Mutex::new(c))),
+        }
+    }
+
+    fn new_default(
+        target: DbTarget,
+        track_write_epoch: bool,
+        idle: Vec<IdlePoolEntry>,
+        max_connections: usize,
+        anchor: Option<Connection>,
+    ) -> Self {
+        Self::from_parts(
+            target,
+            Arc::new(AtomicU64::new(1)),
+            track_write_epoch,
+            Arc::new(code_search_store::PathStatsLruCache::new()),
+            idle,
+            max_connections.max(1),
+            anchor,
+        )
+    }
+
+    fn wrap_connection(
+        &self,
+        conn_id: u64,
+        is_in_memory: bool,
+        file_id: Option<(u64, u64)>,
+        checkout_total_changes: i64,
+        checkout_schema_version: i64,
+        conn: Connection,
+    ) -> PooledConnection {
+        PooledConnection {
+            conn_id,
+            is_in_memory,
+            file_id,
+            checkout_total_changes,
+            checkout_schema_version,
+            track_write_epoch: self.track_write_epoch,
+            write_epoch: Arc::clone(&self.write_epoch),
+            warmup_lifecycle: Arc::clone(&self.warmup_lifecycle),
+            path_stats_cache: Arc::clone(&self.path_stats_cache),
+            conn: Some(conn),
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Open a file-backed `cortex.sqlite` pool in WAL mode with frozen §4.3 DDL + additive migrations.
+    pub fn open_cortex(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
+        Self::ensure_file_parent_dir(path)?;
         let target = DbTarget::File(path.to_path_buf());
         let init_conn = Self::open_raw_connection(&target)?;
         Self::init_cortex_schema(&init_conn, true)?;
-
-        Ok(Self {
-            target,
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: false,
-            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
-            state: Arc::new((
-                Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), 0, 0, None, init_conn)],
-                    total_created: 1,
-                    max_size,
-                }),
-                Condvar::new(),
-            )),
-            _anchor: None,
-        })
+        let idle = vec![(next_pool_conn_id(), 0, 0, None, init_conn)];
+        Ok(Self::new_default(target, false, idle, max_connections, None))
     }
 
     /// Open a strictly read-only file-backed `cortex.sqlite` pool (`SQLITE_OPEN_READ_ONLY |
     /// SQLITE_OPEN_NO_MUTEX` + `PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;`) for
     /// zero-contention concurrent readers.
     pub fn open_cortex_readonly(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
-        let max_size = max_connections.max(1);
         let target = DbTarget::ReadOnlyFile(path.to_path_buf());
         let init_conn = Self::open_raw_connection(&target)?;
-
-        Ok(Self {
-            target,
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: false,
-            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
-            state: Arc::new((
-                Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), 0, 0, None, init_conn)],
-                    total_created: 1,
-                    max_size,
-                }),
-                Condvar::new(),
-            )),
-            _anchor: None,
-        })
+        let idle = vec![(next_pool_conn_id(), 0, 0, None, init_conn)];
+        Ok(Self::new_default(target, false, idle, max_connections, None))
     }
 
     /// Open an isolated shared-memory `cortex.sqlite` pool for fast concurrent unit tests.
     pub fn open_cortex_in_memory(max_connections: usize) -> rusqlite::Result<Self> {
         let id = MEM_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let uri = format!("file:cortex_mem_{id}?mode=memory&cache=shared");
-        let max_size = max_connections.max(1);
-        let target = DbTarget::SharedMemoryUri(uri);
-        let anchor_conn = Self::open_raw_connection(&target)?;
-        Self::init_cortex_schema(&anchor_conn, false)?;
-
-        Ok(Self {
-            target,
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: false,
-            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
-            state: Arc::new((
-                Mutex::new(PoolInner {
-                    idle: Vec::new(),
-                    total_created: 0,
-                    max_size,
-                }),
-                Condvar::new(),
-            )),
-            _anchor: Some(Arc::new(Mutex::new(anchor_conn))),
-        })
+        let target =
+            DbTarget::SharedMemoryUri(format!("file:cortex_mem_{id}?mode=memory&cache=shared"));
+        let anchor = Self::open_raw_connection(&target)?;
+        Self::init_cortex_schema(&anchor, false)?;
+        Ok(Self::new_default(target, false, Vec::new(), max_connections, Some(anchor)))
     }
 
     /// Open a file-backed `cortex_code.sqlite` pool in WAL mode with frozen §4.4 DDL + `scip_symbols_fts`.
     pub fn open_code(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
-        enforce_sqlite_open_allowed(&path.display().to_string())?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let max_size = max_connections.max(1);
+        Self::ensure_file_parent_dir(path)?;
         let target = DbTarget::File(path.to_path_buf());
         let init_conn = Self::open_raw_connection(&target)?;
         Self::init_code_schema(&init_conn, true)?;
@@ -560,50 +623,44 @@ impl SqlitePool {
             path,
             Arc::clone(&write_epoch),
         ));
-
-        Ok(Self {
+        let idle = vec![(next_pool_conn_id(), init_tc, init_sv, init_file_id, init_conn)];
+        Ok(Self::from_parts(
             target,
             write_epoch,
-            track_write_epoch: true,
-            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
+            true,
             path_stats_cache,
-            state: Arc::new((
-                Mutex::new(PoolInner {
-                    idle: vec![(next_pool_conn_id(), init_tc, init_sv, init_file_id, init_conn)],
-                    total_created: 1,
-                    max_size,
-                }),
-                Condvar::new(),
-            )),
-            _anchor: None,
-        })
+            idle,
+            max_connections.max(1),
+            None,
+        ))
     }
 
     /// Open an isolated shared-memory `cortex_code.sqlite` pool for unit tests.
     pub fn open_code_in_memory(max_connections: usize) -> rusqlite::Result<Self> {
         let id = MEM_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let uri = format!("file:cortex_code_mem_{id}?mode=memory&cache=shared");
-        let max_size = max_connections.max(1);
-        let target = DbTarget::SharedMemoryUri(uri);
-        let anchor_conn = Self::open_raw_connection(&target)?;
-        Self::init_code_schema(&anchor_conn, false)?;
+        let target =
+            DbTarget::SharedMemoryUri(format!("file:cortex_code_mem_{id}?mode=memory&cache=shared"));
+        let anchor = Self::open_raw_connection(&target)?;
+        Self::init_code_schema(&anchor, false)?;
+        Ok(Self::new_default(target, true, Vec::new(), max_connections, Some(anchor)))
+    }
 
-        Ok(Self {
-            target,
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: true,
-            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::new()),
-            state: Arc::new((
-                Mutex::new(PoolInner {
-                    idle: Vec::new(),
-                    total_created: 0,
-                    max_size,
-                }),
-                Condvar::new(),
-            )),
-            _anchor: Some(Arc::new(Mutex::new(anchor_conn))),
-        })
+    /// Monotonic count of pooled connections dropped outside autocommit mode
+    /// (`!conn.is_autocommit()`) where `PooledConnection::drop` attempted a cleanup `ROLLBACK`.
+    #[inline]
+    pub fn dropped_open_tx_rollbacks(&self) -> u64 {
+        self.state
+            .dropped_open_tx_rollbacks
+            .load(Ordering::Acquire)
+    }
+
+    /// Monotonic count of pooled connections discarded on drop because cleanup `ROLLBACK`
+    /// returned an error or left the connection outside autocommit mode.
+    #[inline]
+    pub fn dropped_poisoned_connections(&self) -> u64 {
+        self.state
+            .dropped_poisoned_connections
+            .load(Ordering::Acquire)
     }
 
     /// Acquire a connection from the pool, strictly enforcing `CONNECTION_INIT_PRAGMAS` on checkout.
@@ -611,8 +668,7 @@ impl SqlitePool {
     /// pool permits (`M14`).
     pub fn acquire(&self) -> rusqlite::Result<PooledConnection> {
         let is_in_memory = matches!(self.target, DbTarget::SharedMemoryUri(_));
-        let (lock, cvar) = &*self.state;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some((conn_id, tc, sv, file_id, conn)) = guard.idle.pop() {
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
@@ -631,19 +687,7 @@ impl SqlitePool {
                     sv
                 };
                 slot_guard.disarm();
-                return Ok(PooledConnection {
-                    conn_id,
-                    is_in_memory,
-                    file_id,
-                    checkout_total_changes: tc,
-                    checkout_schema_version: checkout_sv,
-                    track_write_epoch: self.track_write_epoch,
-                    write_epoch: Arc::clone(&self.write_epoch),
-                    warmup_lifecycle: Arc::clone(&self.warmup_lifecycle),
-                    path_stats_cache: Arc::clone(&self.path_stats_cache),
-                    conn: Some(conn),
-                    state: Arc::clone(&self.state),
-                });
+                return Ok(self.wrap_connection(conn_id, is_in_memory, file_id, tc, checkout_sv, conn));
             }
             if guard.total_created < guard.max_size {
                 guard.total_created += 1;
@@ -672,21 +716,13 @@ impl SqlitePool {
                 };
                 let conn_id = next_pool_conn_id();
                 slot_guard.disarm();
-                return Ok(PooledConnection {
-                    conn_id,
-                    is_in_memory,
-                    file_id,
-                    checkout_total_changes: tc,
-                    checkout_schema_version: sv,
-                    track_write_epoch: self.track_write_epoch,
-                    write_epoch: Arc::clone(&self.write_epoch),
-                    warmup_lifecycle: Arc::clone(&self.warmup_lifecycle),
-                    path_stats_cache: Arc::clone(&self.path_stats_cache),
-                    conn: Some(conn),
-                    state: Arc::clone(&self.state),
-                });
+                return Ok(self.wrap_connection(conn_id, is_in_memory, file_id, tc, sv, conn));
             }
-            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            guard = self
+                .state
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -763,27 +799,20 @@ mod tests {
         let missing_readonly = dir.join("does_not_exist.sqlite");
 
         // Build a max_size=1 pool pointing at a non-existent ReadOnlyFile so `open_raw_connection` fails.
-        let pool = SqlitePool {
-            target: DbTarget::ReadOnlyFile(missing_readonly),
-            write_epoch: Arc::new(AtomicU64::new(1)),
-            track_write_epoch: false,
-            warmup_lifecycle: Arc::new(code_search_warmup::WarmupLifecycle::new()),
-            path_stats_cache: Arc::new(code_search_store::PathStatsLruCache::default()),
-            state: Arc::new((
-                Mutex::new(PoolInner {
-                    idle: Vec::new(),
-                    total_created: 0,
-                    max_size: 1,
-                }),
-                Condvar::new(),
-            )),
-            _anchor: None,
-        };
+        let pool = SqlitePool::from_parts(
+            DbTarget::ReadOnlyFile(missing_readonly),
+            Arc::new(AtomicU64::new(1)),
+            false,
+            Arc::new(code_search_store::PathStatsLruCache::default()),
+            Vec::new(),
+            1,
+            None,
+        );
 
         // Call acquire() multiple times: if `PoolSlotGuard` leaked on Err, the 2nd call would deadlock!
         for _ in 0..5 {
             assert!(pool.acquire().is_err());
-            let guard = pool.state.0.lock().unwrap();
+            let guard = pool.state.inner.lock().unwrap();
             assert_eq!(guard.total_created, 0, "failed acquire must never leak a pool slot");
         }
 
@@ -851,5 +880,403 @@ mod tests {
         }
         let epoch_a2 = pool_a.acquire().expect("a4").pool_write_epoch();
         assert!(epoch_a2 > epoch_a1, "DDL on pool_a must bump pool_a write epoch");
+    }
+
+    #[test]
+    fn pooled_connection_drop_rolls_back_open_tx_savepoint_and_unwind() {
+        let pool = SqlitePool::open_cortex_in_memory(1).expect("cortex pool");
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 0);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        // Clean autocommit checkout must not increment rollback telemetry.
+        let first_conn_id = {
+            let conn = pool.acquire().expect("clean acquire");
+            let epoch: i64 = conn
+                .query_row("SELECT snapshot_epoch FROM cortex_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .expect("read epoch");
+            assert_eq!(epoch, 0);
+            conn.conn_id()
+        };
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 0);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        // Dropping an uncommitted BEGIN IMMEDIATE transaction rolls it back and reuses the handle.
+        {
+            let conn = pool.acquire().expect("tx acquire");
+            assert_eq!(conn.conn_id(), first_conn_id);
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; UPDATE cortex_meta SET snapshot_epoch = 999 WHERE id = 1;",
+            )
+            .expect("begin and update");
+            assert!(!conn.is_autocommit());
+        }
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 1);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        {
+            let conn = pool.acquire().expect("post-rollback acquire");
+            assert_eq!(conn.conn_id(), first_conn_id);
+            assert!(conn.is_autocommit(), "returned connection must be autocommit");
+            let epoch: i64 = conn
+                .query_row("SELECT snapshot_epoch FROM cortex_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .expect("read rolled-back epoch");
+            assert_eq!(epoch, 0, "uncommitted write must be rolled back on drop");
+
+            // Fresh committed transaction on the recovered handle must succeed cleanly.
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; UPDATE cortex_meta SET snapshot_epoch = 42 WHERE id = 1; COMMIT;",
+            )
+            .expect("commit after recovery");
+            assert!(conn.is_autocommit());
+        }
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 1);
+
+        // Dropping an unclosed top-level SAVEPOINT also rolls back cleanly.
+        {
+            let conn = pool.acquire().expect("savepoint acquire");
+            conn.execute_batch(
+                "SAVEPOINT leaked_sp; UPDATE cortex_meta SET snapshot_epoch = 777 WHERE id = 1;",
+            )
+            .expect("savepoint update");
+            assert!(!conn.is_autocommit());
+        }
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 2);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        // Dropping nested savepoints inside BEGIN IMMEDIATE cancels the entire transaction stack.
+        {
+            let conn = pool.acquire().expect("nested savepoint acquire");
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; \
+                 SAVEPOINT outer_sp; UPDATE cortex_meta SET snapshot_epoch = 701 WHERE id = 1; \
+                 SAVEPOINT inner_sp; UPDATE cortex_meta SET snapshot_epoch = 702 WHERE id = 1;",
+            )
+            .expect("nested savepoints");
+            assert!(!conn.is_autocommit());
+        }
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 3);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        // Unwinding from a panic inside an open transaction rolls back without poisoning the pool.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let conn = pool.acquire().expect("panic tx acquire");
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; UPDATE cortex_meta SET snapshot_epoch = 888 WHERE id = 1;",
+            )
+            .expect("begin before panic");
+            panic!("simulated failure inside open transaction");
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 4);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        let conn = pool.acquire().expect("post-panic acquire");
+        assert_eq!(conn.conn_id(), first_conn_id);
+        assert!(conn.is_autocommit());
+        let epoch: i64 = conn
+            .query_row("SELECT snapshot_epoch FROM cortex_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("read committed epoch");
+        assert_eq!(epoch, 42);
+    }
+
+    #[test]
+    fn pooled_connection_drop_clears_progress_handler_before_rollback() {
+        let pool = SqlitePool::open_cortex_in_memory(1).expect("cortex pool");
+        {
+            let conn = pool.acquire().expect("acquire");
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; UPDATE cortex_meta SET snapshot_epoch = 555 WHERE id = 1;",
+            )
+            .expect("begin and update");
+            // Install an always-interrupting progress handler; if drop failed to clear it first,
+            // cleanup ROLLBACK would fail with SQLITE_INTERRUPT.
+            conn.progress_handler(1, Some(|| true));
+            let interrupted = conn.query_row("SELECT COUNT(*) FROM cortex_meta", [], |r| {
+                r.get::<_, i64>(0)
+            });
+            assert!(
+                matches!(
+                    interrupted,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == rusqlite::ErrorCode::OperationInterrupted
+                ),
+                "expected active progress handler to interrupt query, got {interrupted:?}"
+            );
+            assert!(!conn.is_autocommit());
+        }
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 1);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        let conn = pool.acquire().expect("reacquire after interrupted open tx");
+        assert!(conn.is_autocommit());
+        let epoch: i64 = conn
+            .query_row("SELECT snapshot_epoch FROM cortex_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("query succeeds after progress handler cleared");
+        assert_eq!(epoch, 0);
+    }
+
+    #[test]
+    fn pooled_connection_drop_rolls_back_before_write_epoch_counters() {
+        let pool = SqlitePool::open_code_in_memory(1).expect("code pool");
+        let epoch0 = pool.acquire().expect("initial acquire").pool_write_epoch();
+
+        // Uncommitted DDL must roll back before PRAGMA schema_version is sampled.
+        {
+            let conn = pool.acquire().expect("ddl tx acquire");
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; CREATE TABLE _uncommitted_ddl_table (id INTEGER PRIMARY KEY);",
+            )
+            .expect("begin uncommitted ddl");
+            assert!(!conn.is_autocommit());
+        }
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 1);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        {
+            let conn = pool.acquire().expect("post-ddl acquire");
+            assert!(conn.is_autocommit());
+            assert_eq!(
+                conn.pool_write_epoch(),
+                epoch0,
+                "rolled-back DDL must not leave a stale schema_version or bump write_epoch"
+            );
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_uncommitted_ddl_table'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check rolled-back table");
+            assert_eq!(exists, 0);
+        }
+
+        // Uncommitted DML rolls back row changes and records post-rollback total_changes()
+        // so subsequent clean checkouts do not repeatedly bump write_epoch.
+        {
+            let conn = pool.acquire().expect("dml tx acquire");
+            conn.execute_batch("BEGIN IMMEDIATE;").expect("begin dml tx");
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                "ns-rollback",
+                crate::schema::Sensitivity::Shareable,
+                &crate::schema::ScipSymbol {
+                    file_path: "src/rolled_back.rs".to_string(),
+                    symbol: "app rb/fn_rb().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "fn_rb".to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("insert inside uncommitted tx");
+            assert!(!conn.is_autocommit());
+        }
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 2);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        let epoch_after_dml_rollback = {
+            let conn = pool.acquire().expect("post-dml acquire");
+            assert!(conn.is_autocommit());
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM scip_symbols", [], |r| r.get(0))
+                .expect("count scip_symbols");
+            assert_eq!(count, 0, "uncommitted DML must be rolled back on drop");
+            conn.pool_write_epoch()
+        };
+        assert_eq!(
+            pool.acquire().expect("subsequent clean acquire").pool_write_epoch(),
+            epoch_after_dml_rollback,
+            "subsequent clean checkout must not spuriously bump write_epoch"
+        );
+    }
+
+    #[test]
+    fn pooled_connection_drop_discards_poisoned_handle_and_wakes_waiter() {
+        let pool = SqlitePool::open_code_in_memory(1).expect("code pool");
+        let conn = pool.acquire().expect("acquire initial handle");
+        let poisoned_conn_id = conn.conn_id();
+        let epoch_before = conn.pool_write_epoch();
+
+        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin tx");
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            "ns-poison",
+            crate::schema::Sensitivity::Shareable,
+            &crate::schema::ScipSymbol {
+                file_path: "src/poisoned.rs".to_string(),
+                symbol: "app poison/fn_p().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "fn_p".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("insert inside tx");
+        assert!(!conn.is_autocommit());
+
+        // Deny ROLLBACK via SQLite's authorizer hook so cleanup ROLLBACK fails while
+        // `!conn.is_autocommit()` remains true, exercising the poisoned-handle discard path.
+        conn.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                rusqlite::hooks::AuthAction::Transaction {
+                    operation: rusqlite::hooks::TransactionOperation::Rollback
+                }
+            ) {
+                rusqlite::hooks::Authorization::Deny
+            } else {
+                rusqlite::hooks::Authorization::Allow
+            }
+        }));
+
+        let waiter_pool = pool.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let replacement = waiter_pool
+                .acquire()
+                .expect("waiter must acquire fresh replacement handle");
+            assert!(replacement.is_autocommit());
+            let count: i64 = replacement
+                .query_row("SELECT COUNT(*) FROM scip_symbols", [], |r| r.get(0))
+                .expect("count after poisoned discard");
+            assert_eq!(count, 0, "closing poisoned handle must roll back uncommitted write");
+            replacement
+                .execute_batch("BEGIN IMMEDIATE; COMMIT;")
+                .expect("replacement handle must support fresh transactions");
+            let _ = done_tx.send((replacement.conn_id(), replacement.pool_write_epoch()));
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter thread started");
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Dropping the poisoned handle must discard it, decrement total_created, bump write_epoch,
+        // and notify the blocked waiter without leaking the pool slot.
+        drop(conn);
+
+        let (replacement_conn_id, epoch_after) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter must wake up instead of deadlocking on leaked slot");
+        waiter.join().expect("waiter thread clean exit");
+
+        assert_ne!(
+            replacement_conn_id, poisoned_conn_id,
+            "poisoned connection must be discarded and replaced by a new handle"
+        );
+        assert!(
+            epoch_after > epoch_before,
+            "discarding a poisoned handle on a write-epoch pool must conservatively bump write_epoch"
+        );
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 1);
+        assert_eq!(pool.dropped_poisoned_connections(), 1);
+
+        let guard = pool.state.inner.lock().unwrap();
+        assert_eq!(guard.total_created, 1);
+        assert_eq!(guard.idle.len(), 1);
+    }
+
+    #[test]
+    fn pooled_connection_drop_releases_wal_write_lock_for_sibling_connection() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx_pool_wal_drop_{}_{}",
+            std::process::id(),
+            next_pool_conn_id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex.sqlite");
+
+        let pool = SqlitePool::open_cortex(&db_path, 2).expect("open wal pool");
+        let conn_a = pool.acquire().expect("acquire conn a");
+        let conn_b = pool.acquire().expect("acquire conn b");
+        assert_ne!(conn_a.conn_id(), conn_b.conn_id());
+
+        // Set a tiny busy timeout on conn_b so a leaked WAL write lock fails fast.
+        conn_b
+            .execute_batch("PRAGMA busy_timeout = 50;")
+            .expect("set short busy timeout");
+        conn_a
+            .execute_batch(
+                "BEGIN IMMEDIATE; UPDATE cortex_meta SET snapshot_epoch = 606 WHERE id = 1;",
+            )
+            .expect("conn_a acquires WAL write lock");
+        assert!(
+            conn_b.execute_batch("BEGIN IMMEDIATE;").is_err(),
+            "conn_b must observe WAL write lock while conn_a holds an open write tx"
+        );
+
+        // Dropping conn_a must roll back and release the WAL write lock immediately.
+        drop(conn_a);
+        assert_eq!(pool.dropped_open_tx_rollbacks(), 1);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        conn_b
+            .execute_batch(
+                "BEGIN IMMEDIATE; UPDATE cortex_meta SET snapshot_epoch = 77 WHERE id = 1; COMMIT;",
+            )
+            .expect("conn_b must acquire WAL write lock immediately after conn_a drop");
+        let epoch: i64 = conn_b
+            .query_row("SELECT snapshot_epoch FROM cortex_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("read committed epoch");
+        assert_eq!(epoch, 77);
+
+        drop(conn_b);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pooled_connection_drop_rolls_back_readonly_read_transaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx_pool_ro_drop_{}_{}",
+            std::process::id(),
+            next_pool_conn_id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex.sqlite");
+
+        {
+            let rw_pool = SqlitePool::open_cortex(&db_path, 1).expect("open rw pool");
+            let _ = rw_pool.acquire().expect("rw init");
+        }
+
+        let ro_pool = SqlitePool::open_cortex_readonly(&db_path, 1).expect("open ro pool");
+        let first_ro_id = {
+            let conn = ro_pool.acquire().expect("ro acquire");
+            conn.execute_batch("BEGIN;").expect("begin read tx");
+            let epoch: i64 = conn
+                .query_row("SELECT snapshot_epoch FROM cortex_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .expect("read inside read tx");
+            assert_eq!(epoch, 0);
+            assert!(!conn.is_autocommit());
+            conn.conn_id()
+        };
+        assert_eq!(ro_pool.dropped_open_tx_rollbacks(), 1);
+        assert_eq!(ro_pool.dropped_poisoned_connections(), 0);
+
+        {
+            let conn = ro_pool.acquire().expect("ro reacquire");
+            assert_eq!(conn.conn_id(), first_ro_id);
+            assert!(conn.is_autocommit());
+            conn.execute_batch("BEGIN; COMMIT;")
+                .expect("fresh read transaction after rollback-on-drop");
+        }
+
+        drop(ro_pool);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
