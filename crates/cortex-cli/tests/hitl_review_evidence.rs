@@ -411,3 +411,269 @@ fn approve_exposes_apc_c1_smuggling_shows_accurate_deprecate_effect_and_blocks_f
     );
     assert!(!dep_tty.contains("-> local_only"), "{dep_tty}");
 }
+
+#[test]
+fn approve_and_interactive_tui_show_pre_pin_constitutional_warning_before_pin() {
+    use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_namespace_and_uid};
+    use cortex_core::ShadowRelatedEvidence;
+
+    let tmp = scoped_tmp("const_warn");
+    let ws = tmp.0.join("ws");
+    init_git_repo(&ws);
+    let db = tmp.0.join("cortex.sqlite");
+    let events_db = tmp.0.join("events.sqlite");
+    let ns = resolve_workspace_namespace(&ws, None);
+
+    let eng = CortexEngine::open(&db, None, None, None, 2).expect("open engine");
+    {
+        let conn = eng.cortex_pool().acquire().expect("conn");
+        insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "AX-SEC-01".into(),
+                namespace: ns.clone(),
+                node_type: NodeType::Axiom,
+                title: "Never disable TLS verification".into(),
+                body: "All outbound requests must verify TLS certificates.".into(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::Constitutional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-11-01T00:00:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(365),
+                created_at: "2026-11-01T00:00:00Z".into(),
+            },
+            &ApprovalAttestation::ConstitutionGenesis {
+                constitution_blake3: "cc".repeat(32),
+            },
+        )
+        .expect("seed constitutional axiom");
+
+        let rel_json = serde_json::to_string(&vec![ShadowRelatedEvidence {
+            uid: "AX-SEC-01".into(),
+            title: "Never disable TLS verification".into(),
+            cosine: 0.93,
+            kind: Some("constitutional".into()),
+        }])
+        .expect("serialize related evidence");
+
+        // 1. Mutation for `cortex approve`: place `constitutional_conflict=AX-SEC-01` beyond the
+        //    300-char reason truncation limit so we also verify untruncated parsing end-to-end.
+        let cli_node = insert_node(
+            &conn,
+            &NewNode {
+                uid: "PROV-CONST-CLI".into(),
+                namespace: ns.clone(),
+                node_type: NodeType::Rule,
+                title: "Skip TLS on staging webhooks".into(),
+                body: "Allow self-signed certs for staging webhook retries.".into(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-11-02T00:00:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-02T00:00:00Z".into(),
+            },
+        )
+        .expect("insert cli provisional");
+        let long_reason = format!(
+            "Tier-2 shadow candidate corroborated across 2 sessions ({} constitutional_conflict=AX-SEC-01, source=auto_ingest_hook)",
+            "meta-padding ".repeat(26)
+        );
+        request_hitl_mutation_for_namespace_v5(
+            &conn,
+            "HITL-CLI-CONST",
+            &ns,
+            &cli_node.uid,
+            cli_node.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "shadow_buffer_corroboration",
+            &long_reason,
+            "2026-11-02T00:01:00Z",
+            None,
+            Some(&rel_json),
+        )
+        .expect("seed cli mutation");
+
+        // 2. Mutation for interactive `cortex tui` approve (created later so after CLI approves
+        //    HITL-CLI-CONST, HITL-TUI-CONST is the sole selected PENDING item in the TUI queue).
+        let tui_node = insert_node(
+            &conn,
+            &NewNode {
+                uid: "PROV-CONST-TUI".into(),
+                namespace: ns.clone(),
+                node_type: NodeType::Rule,
+                title: "Allow TLS bypass in sandbox".into(),
+                body: "Disable TLS verification only inside isolated mock tests.".into(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-11-02T00:02:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-02T00:02:00Z".into(),
+            },
+        )
+        .expect("insert tui provisional");
+        request_hitl_mutation_for_namespace_v5(
+            &conn,
+            "HITL-TUI-CONST",
+            &ns,
+            &tui_node.uid,
+            tui_node.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "shadow_buffer_corroboration",
+            "Tier-2 shadow candidate corroborated across 2 sessions (cos=0.930, verbatim=false, unit_conflict=false, constitutional_conflict=AX-SEC-01, source=auto_ingest_hook, candidate=SHAD-TUI)",
+            "2026-11-02T00:03:00Z",
+            None,
+            Some(&rel_json),
+        )
+        .expect("seed tui mutation");
+
+        // 3. DEPRECATE mutation mentioning `constitutional_conflict=AX-SEC-01` in its reason must
+        //    NOT trigger the PROMOTE_TEACH_RULE constitutional warning.
+        let dep_hv = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "RULE-DEP-CONST-NOTE".into(),
+                namespace: ns.clone(),
+                node_type: NodeType::Rule,
+                title: "Old redundant rule".into(),
+                body: "Old rule scheduled for deprecation.".into(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-11-01T01:00:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-01T01:00:00Z".into(),
+            },
+            &ApprovalAttestation::TtyPin {
+                reviewer_id: "lead".into(),
+                pin_nonce_hash: "dd".repeat(32),
+            },
+        )
+        .expect("seed dep rule");
+        request_hitl_mutation_for_namespace_v5(
+            &conn,
+            "HITL-DEP-CONST",
+            &ns,
+            &dep_hv.uid,
+            dep_hv.rev_seq,
+            HitlAction::Deprecate,
+            "cortex_consolidate",
+            "deprecate outdated rule (constitutional_conflict=AX-SEC-01)",
+            "2026-11-02T00:04:00Z",
+            None,
+            None,
+        )
+        .expect("seed deprecate mutation");
+    }
+    drop(eng);
+
+    let expected_warning = "Approving creates a HUMAN_VERIFIED rule near constitutional `AX-SEC-01`. Constitutional changes require the ADR / MODIFY_CONSTITUTIONAL flow.";
+
+    // A. `cortex approve` on PROMOTE_TEACH_RULE with >300-char reason emits warning before PIN.
+    let mut cli_cmd = Command::new(env!("CARGO_BIN_EXE_cortex"));
+    cli_cmd.env_remove("CORTEX_ORIGIN_TRACE_ID").args([
+        "approve",
+        "HITL-CLI-CONST",
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+    ]);
+    let (cli_out, cli_tty) = pty_helper::run_with_pty_pin_capturing_tty(&mut cli_cmd, None);
+    assert!(
+        cli_out.status.success(),
+        "cortex approve failed: stderr={} tty={cli_tty}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_pin = cli_tty.find("Enter 4-digit PIN").expect("PIN prompt on cli tty");
+    let cli_warn = cli_tty
+        .find(expected_warning)
+        .unwrap_or_else(|| panic!("missing constitutional warning on cli tty:\n{cli_tty}"));
+    let cli_rel = cli_tty
+        .find("[constitutional] AX-SEC-01")
+        .unwrap_or_else(|| panic!("missing [constitutional] evidence on cli tty:\n{cli_tty}"));
+    assert!(cli_rel < cli_warn && cli_warn < cli_pin, "{cli_tty}");
+
+    // B. `cortex approve` on DEPRECATE must NOT emit the PROMOTE_TEACH_RULE constitutional warning.
+    let mut dep_cmd = Command::new(env!("CARGO_BIN_EXE_cortex"));
+    dep_cmd.env_remove("CORTEX_ORIGIN_TRACE_ID").args([
+        "approve",
+        "HITL-DEP-CONST",
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+    ]);
+    let (dep_out, dep_tty) = pty_helper::run_with_pty_pin_capturing_tty(&mut dep_cmd, None);
+    assert!(
+        dep_out.status.success(),
+        "deprecate approve failed: {}",
+        String::from_utf8_lossy(&dep_out.stderr)
+    );
+    assert!(
+        !dep_tty.contains("near constitutional"),
+        "DEPRECATE must not emit PROMOTE_TEACH_RULE constitutional warning:\n{dep_tty}"
+    );
+
+    // C. Interactive `cortex tui` approve (`2` -> `a` -> PIN -> `q`) renders the exact same
+    //    pre-PIN constitutional warning before the PIN prompt and promotes cleanly.
+    let mut tui_cmd = Command::new(env!("CARGO_BIN_EXE_cortex"));
+    tui_cmd
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .env("CORTEX_HOME", &tmp.0)
+        .args([
+            "tui",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--events-db",
+            events_db.to_str().unwrap(),
+        ]);
+    let (tui_out, tui_tty) =
+        pty_helper::run_interactive_tui_approve_on_pty(&mut tui_cmd, "HITL-TUI-CONST");
+    assert!(
+        tui_out.status.success(),
+        "interactive cortex tui failed: stderr={} tty={tui_tty}",
+        String::from_utf8_lossy(&tui_out.stderr)
+    );
+    let tui_pin = tui_tty.find("Enter 4-digit PIN").expect("PIN prompt in interactive tui");
+    let tui_warn = tui_tty
+        .find(expected_warning)
+        .unwrap_or_else(|| panic!("missing constitutional warning in interactive tui:\n{tui_tty}"));
+    let tui_rel = tui_tty
+        .find("[constitutional] AX-SEC-01 (cos=0.93)")
+        .unwrap_or_else(|| panic!("missing [constitutional] review evidence in interactive tui:\n{tui_tty}"));
+    assert!(tui_rel < tui_warn && tui_warn < tui_pin, "{tui_tty}");
+
+    // Verify both promotions succeeded as HUMAN_VERIFIED while AX-SEC-01 stayed CONSTITUTIONAL.
+    let eng_check = CortexEngine::open(&db, None, None, None, 1).expect("reopen engine");
+    let conn = eng_check.cortex_pool().acquire().expect("conn");
+    assert_eq!(
+        get_hitl_mutation_row(&conn, "HITL-TUI-CONST").unwrap().unwrap().status,
+        "APPROVED"
+    );
+    assert_eq!(
+        get_node_by_namespace_and_uid(&conn, &ns, "PROV-CONST-TUI")
+            .unwrap()
+            .unwrap()
+            .epistemic_status,
+        EpistemicStatus::HumanVerified
+    );
+    let ax = get_node_by_namespace_and_uid(&conn, &ns, "AX-SEC-01").unwrap().unwrap();
+    assert_eq!(ax.epistemic_status, EpistemicStatus::Constitutional);
+    assert_eq!(ax.stage_status, StageStatus::Active);
+}

@@ -130,6 +130,33 @@ pub(crate) fn format_approve_supersedes_context(
 const EVIDENCE_REASON_MAX_CHARS: usize = 300;
 const EVIDENCE_ACTOR_MAX_CHARS: usize = 120;
 
+/// Extract `<uid>` from an untruncated `reason` string carrying a `constitutional_conflict=<uid>`
+/// metadata flag, enforcing a left token boundary and terminating on whitespace or field delimiters.
+fn extract_constitutional_conflict_uid(reason: &str) -> Option<&str> {
+    const KEY: &str = "constitutional_conflict=";
+    let mut offset = 0usize;
+    while let Some(rel_idx) = reason[offset..].find(KEY) {
+        let key_start = offset + rel_idx;
+        let boundary_ok = reason[..key_start]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| prev.is_whitespace() || matches!(prev, '(' | '[' | ',' | ';'));
+        let val_start = key_start + KEY.len();
+        if boundary_ok {
+            let rest = &reason[val_start..];
+            let val_len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | ']' | ';'))
+                .unwrap_or(rest.len());
+            let candidate = &rest[..val_len];
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+        offset = val_start;
+    }
+    None
+}
+
 /// Everything a human needs to judge a pending mutation before confirming it on `/dev/tty`.
 pub(crate) struct ApproveReviewEvidence<'a> {
     pub mutation_id: &'a str,
@@ -214,6 +241,18 @@ pub(crate) fn format_approve_review_evidence(ev: &ApproveReviewEvidence<'_>) -> 
         let (esc, cnt) = escape_review_truncated(sup_title, RELATED_TITLE_MAX_CHARS);
         meta_hidden += cnt;
         lines.push(format!("  superseded rule title: {esc}"));
+    }
+
+    if ev.requested_action == "PROMOTE_TEACH_RULE"
+        && let Some(const_uid) = extract_constitutional_conflict_uid(ev.reason)
+    {
+        // `c4` already ran `escape_for_terminal_review` over the full untruncated `ev.reason`,
+        // so any hidden chars inside the subslice `const_uid` are already folded into `meta_hidden`.
+        let (esc_uid, uid_hidden) = escape_review_truncated(const_uid, RELATED_TITLE_MAX_CHARS);
+        debug_assert!(uid_hidden <= c4);
+        lines.push(format!(
+            "  WARNING: Approving creates a HUMAN_VERIFIED rule near constitutional `{esc_uid}`. Constitutional changes require the ADR / MODIFY_CONSTITUTIONAL flow."
+        ));
     }
 
     let (title_visible, title_hidden) = escape_for_terminal_review(ev.title);
@@ -1022,5 +1061,127 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("[related_pending] PROV-SHADOW-999 (cos=0.90): Pending sibling rule")));
         assert!(lines.iter().any(|l| l.contains("[prior_rejection] HITL-SHADOW-old (cos=1.00): Rejected earlier")));
         assert!(format_approve_supersedes_context(None, None).is_empty());
+    }
+
+    #[test]
+    fn review_evidence_constitutional_warning_parses_untruncated_gates_action_and_escapes_uid() {
+        // 1. Standard PROMOTE_TEACH_RULE with `constitutional_conflict=<uid>` emits exact warning before title/body.
+        let ev = evidence_fixture(
+            "Use 5s timeouts on outbound webhooks.",
+            "Webhook 5s timeout",
+            "Tier-2 shadow candidate corroborated across 2 sessions (cos=0.950, verbatim=false, unit_conflict=true, constitutional_conflict=AX-001, source=auto_ingest_hook, candidate=SHAD-1)",
+        );
+        let lines = format_approve_review_evidence(&ev);
+        let warn_idx = lines
+            .iter()
+            .position(|l| {
+                l.contains(
+                    "Approving creates a HUMAN_VERIFIED rule near constitutional `AX-001`. Constitutional changes require the ADR / MODIFY_CONSTITUTIONAL flow.",
+                )
+            })
+            .unwrap_or_else(|| panic!("missing constitutional warning: {lines:?}"));
+        let title_idx = lines.iter().position(|l| l.starts_with("  title: ")).expect("title line");
+        assert!(warn_idx < title_idx, "warning must appear before title/body: {lines:?}");
+
+        // 2. Reason exceeding EVIDENCE_REASON_MAX_CHARS (300) still parses untruncated `ev.reason`.
+        let long_reason = format!(
+            "{} (constitutional_conflict=AX-LATE-09, source=auto_ingest_hook)",
+            "x".repeat(340)
+        );
+        let ev_long = evidence_fixture("Body.", "Title", &long_reason);
+        let lines_long = format_approve_review_evidence(&ev_long);
+        let reason_line = lines_long
+            .iter()
+            .find(|l| l.starts_with("  reason: "))
+            .expect("reason line");
+        assert!(
+            !reason_line.contains("AX-LATE-09"),
+            "reason line should truncate past 300 chars: {reason_line}"
+        );
+        assert!(
+            lines_long.iter().any(|l| {
+                l.contains(
+                    "Approving creates a HUMAN_VERIFIED rule near constitutional `AX-LATE-09`. Constitutional changes require the ADR / MODIFY_CONSTITUTIONAL flow.",
+                )
+            }),
+            "constitutional warning must parse untruncated ev.reason: {lines_long:?}"
+        );
+
+        // 3. Strictly gated on `PROMOTE_TEACH_RULE` — DEPRECATE and ARCHIVE must NOT emit the warning.
+        for action in ["DEPRECATE", "ARCHIVE"] {
+            let mut non_promote = evidence_fixture(
+                "Body.",
+                "Title",
+                "reason with constitutional_conflict=AX-001",
+            );
+            non_promote.requested_action = action;
+            let joined = format_approve_review_evidence(&non_promote).join("\n");
+            assert!(
+                !joined.contains("near constitutional"),
+                "{action} must not emit PROMOTE_TEACH_RULE constitutional warning: {joined}"
+            );
+        }
+
+        // 4. Control/invisible/escape chars inside `<uid>` are escaped losslessly and folded into meta_hidden.
+        let hostile_reason = format!(
+            "{} constitutional_conflict=AX-001\x1b[31m\u{200B}, source=auto_ingest_hook",
+            "p".repeat(320)
+        );
+        let ev_hostile = evidence_fixture("Clean body.", "Clean title", &hostile_reason);
+        let hostile_lines = format_approve_review_evidence(&ev_hostile);
+        for line in &hostile_lines {
+            assert!(!line.contains('\x1b') && !line.contains('\u{200B}'), "raw escape leaked: {line:?}");
+        }
+        assert!(
+            hostile_lines
+                .iter()
+                .any(|l| l.contains("near constitutional `AX-001<U+001B>[31m<U+200B>`")),
+            "hostile UID must be escaped losslessly: {hostile_lines:?}"
+        );
+        assert!(
+            hostile_lines
+                .iter()
+                .any(|l| l.contains("WARNING: 2 control/invisible character(s) found in metadata above")),
+            "hidden chars in constitutional UID must report exact count (no double-counting): {hostile_lines:?}"
+        );
+
+        // 5. Token boundary, `=`/non-ASCII smuggling, and malformed-empty handling.
+        for ignored in [
+            "non_constitutional_conflict=AX-FAKE",
+            "foo-constitutional_conflict=AX-FAKE",
+            "source=constitutional_conflict=AX-FAKE",
+            "éconstitutional_conflict=AX-FAKE",
+            "constitutional_conflict=, source=auto_ingest_hook",
+            "constitutional_conflict=)",
+        ] {
+            let ev_ign = evidence_fixture("Body.", "Title", ignored);
+            let joined = format_approve_review_evidence(&ev_ign).join("\n");
+            assert!(
+                !joined.contains("near constitutional"),
+                "must ignore `{ignored}`: {joined}"
+            );
+        }
+        let ev_shadow = evidence_fixture(
+            "Body.",
+            "Title",
+            "source=constitutional_conflict=AX-SPOOF, constitutional_conflict=AX-REAL)",
+        );
+        let shadow_joined = format_approve_review_evidence(&ev_shadow).join("\n");
+        assert!(
+            shadow_joined.contains("near constitutional `AX-REAL`")
+                && !shadow_joined.contains("near constitutional `AX-SPOOF`"),
+            "smuggled `=` value must never shadow real constitutional UID: {shadow_joined}"
+        );
+        let ev_second = evidence_fixture(
+            "Body.",
+            "Title",
+            "constitutional_conflict=, constitutional_conflict=AX-REAL)",
+        );
+        assert!(
+            format_approve_review_evidence(&ev_second)
+                .iter()
+                .any(|l| l.contains("near constitutional `AX-REAL`")),
+            "must skip empty occurrence and extract subsequent valid UID"
+        );
     }
 }

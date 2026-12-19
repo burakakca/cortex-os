@@ -13,10 +13,14 @@ use super::prefilter::{
     prefilter_sentence_with_display, sanitize_ugate_display_text, split_raw_sentences_for_ingest,
 };
 use super::route::{
-    UGateCandidateMatch, UGateV2Decision, calibrate_embedder_similarity, route_ugate_v2,
+    UGATE_V2_CONFLICT_THRESHOLD, UGateCandidateMatch, UGateV2Decision,
+    calibrate_embedder_similarity, route_ugate_v2,
 };
-use crate::db::{self, ShadowUpsertInput, ShadowUpsertOutcome};
-use crate::exocortex::RelatedRuleCandidate;
+use super::units::{
+    CanonicalUnitParam, canonicalize_units_for_verbatim_eq, extract_canonical_unit_params,
+    unit_params_conflict,
+};
+use crate::db::{self, ShadowRelatedEvidence, ShadowUpsertInput, ShadowUpsertOutcome};
 use crate::rcu::IndexedNode;
 use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
@@ -39,6 +43,99 @@ fn is_non_retryable_stage_constraint_error(err: &rusqlite::Error) -> bool {
     !msg.contains("HITL_APPROVAL_REQUIRED")
         && !msg.contains("PHYSICAL_DELETE_FORBIDDEN")
         && !msg.contains("NAMESPACE_BOLA_DENIED")
+}
+
+fn is_unit_normalized_verbatim_match(
+    canonical_sentence: &str,
+    event_units: &[CanonicalUnitParam],
+    title: &str,
+    body: &str,
+) -> bool {
+    let title = title.trim();
+    let body = body.trim();
+    let combined = if !title.is_empty() && !body.is_empty() {
+        let clean_title = if title.ends_with('.') && !title.ends_with("..") {
+            title.strip_suffix('.').unwrap_or(title).trim_end()
+        } else {
+            title
+        };
+        Some(format!("{clean_title}. {body}"))
+    } else {
+        None
+    };
+    let cand_text: &str = match (&combined, body.is_empty(), title.is_empty()) {
+        (Some(c), _, _) => c.as_str(),
+        (None, false, _) => body,
+        (None, true, false) => title,
+        (None, true, true) => return false,
+    };
+    // Enforce candidate-wide unit parity (title + body) matching `route_ugate_v2` so a unit
+    // constraint in `title` can never be silently dropped on a `body`-only match (`ADR-0015` §1).
+    if unit_params_conflict(event_units, &extract_canonical_unit_params(cand_text)) {
+        return false;
+    }
+    if !body.is_empty() {
+        canonical_sentence == canonicalize_units_for_verbatim_eq(body)
+            || combined
+                .as_deref()
+                .is_some_and(|c| canonical_sentence == canonicalize_units_for_verbatim_eq(c))
+    } else {
+        canonical_sentence == canonicalize_units_for_verbatim_eq(title)
+    }
+}
+
+fn merge_related_review_evidence(
+    top_hv: &[(IndexedNode, f32)],
+    top_const: &[(IndexedNode, f32)],
+    pinned_hv_uid: Option<&str>,
+    pinned_const_uid: Option<&str>,
+    max_entries: usize,
+) -> Vec<ShadowRelatedEvidence> {
+    if max_entries == 0 {
+        return Vec::new();
+    }
+    let mut all: Vec<ShadowRelatedEvidence> = Vec::with_capacity(top_hv.len() + top_const.len());
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (n, cos) in top_hv {
+        if cos.is_finite() && seen.insert(n.uid.as_str()) {
+            all.push(ShadowRelatedEvidence {
+                uid: n.uid.clone(),
+                title: n.title.clone(),
+                cosine: *cos,
+                kind: None,
+            });
+        }
+    }
+    for (n, cos) in top_const {
+        if cos.is_finite() && seen.insert(n.uid.as_str()) {
+            all.push(ShadowRelatedEvidence {
+                uid: n.uid.clone(),
+                title: n.title.clone(),
+                cosine: *cos,
+                kind: Some("constitutional".to_string()),
+            });
+        }
+    }
+    all.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then_with(|| a.uid.cmp(&b.uid)));
+    let mut out: Vec<ShadowRelatedEvidence> = all.iter().take(max_entries).cloned().collect();
+    let is_pinned = |uid: &str| {
+        pinned_hv_uid.is_some_and(|p| p == uid) || pinned_const_uid.is_some_and(|p| p == uid)
+    };
+    for pinned in [pinned_hv_uid, pinned_const_uid].into_iter().flatten() {
+        if out.iter().any(|e| e.uid == pinned) {
+            continue;
+        }
+        let Some(entry) = all.iter().find(|e| e.uid == pinned) else {
+            continue;
+        };
+        if out.len() < max_entries {
+            out.push(entry.clone());
+        } else if let Some(slot) = out.iter().rposition(|e| !is_pinned(&e.uid)) {
+            out[slot] = entry.clone();
+        }
+    }
+    out.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then_with(|| a.uid.cmp(&b.uid)));
+    out
 }
 
 enum ConflictStageResult {
@@ -256,7 +353,7 @@ impl CortexEngine {
         fallback_raw_on_drop: Option<&str>,
         outcome: PrefilterOutcome,
         session_id: &str,
-        _origin: IngestOrigin,
+        origin: IngestOrigin,
         origin_trace_id: Option<&str>,
         now_iso: &str,
     ) -> rusqlite::Result<UGateIngestOutcome> {
@@ -443,16 +540,52 @@ impl CortexEngine {
         };
         let snap = self.rcu.load_snapshot();
         let floor = self.embedder.anisotropy_baseline();
-        let top_hv: Vec<(IndexedNode, f32)> = snap
-            .search_cosine_top_k(&match_qvec, namespace, "strictly_local", 16)
-            .into_iter()
-            .filter(|(n, _)| {
-                n.namespace == namespace
-                    && n.stage_status == StageStatus::Active
-                    && n.epistemic_status == EpistemicStatus::HumanVerified
-            })
-            .take(5)
-            .collect();
+        // Query HUMAN_VERIFIED and CONSTITUTIONAL independently so neither epistemic class
+        // can starve the other out of the top-K heap (both exact and IVF-Flat snapshots).
+        let top_hv: Vec<(IndexedNode, f32)> = snap.search_cosine_top_k_by_epistemic(
+            &match_qvec,
+            namespace,
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            5,
+        );
+        let top_const: Vec<(IndexedNode, f32)> = snap.search_cosine_top_k_by_epistemic(
+            &match_qvec,
+            namespace,
+            "strictly_local",
+            EpistemicStatus::Constitutional,
+            3,
+        );
+        // Drop unit-normalized verbatim restatements of CONSTITUTIONAL axioms as DropDuplicate
+        // outside `route_ugate_v2`, while never passing CONSTITUTIONAL nodes into
+        // `route_ugate_v2`'s `EscalateConflict` + `supersedes_uid` path
+        // (`CONSTITUTIONAL_SUPERSEDES_FORBIDDEN`).
+        let event_units = extract_canonical_unit_params(&raw_display);
+        let canonical_sentence = canonicalize_units_for_verbatim_eq(&raw_display);
+        let mut constitutional_conflict_uid: Option<&str> = None;
+        for (node, raw_cos) in &top_const {
+            let s_hat = calibrate_embedder_similarity(*raw_cos, floor);
+            if s_hat < UGATE_V2_CONFLICT_THRESHOLD {
+                continue;
+            }
+            if is_unit_normalized_verbatim_match(
+                &canonical_sentence,
+                &event_units,
+                &node.title,
+                &node.body,
+            ) {
+                return Ok(drop_outcome(
+                    raw_display,
+                    UGateV2Decision::DropDuplicate {
+                        matched_uid: node.uid.clone(),
+                        s_hat,
+                    },
+                ));
+            }
+            if constitutional_conflict_uid.is_none() {
+                constitutional_conflict_uid = Some(node.uid.as_str());
+            }
+        }
         let candidates: Vec<UGateCandidateMatch> = top_hv
             .iter()
             .map(|(n, raw_cos)| UGateCandidateMatch {
@@ -484,20 +617,24 @@ impl CortexEngine {
                     // or RCU state when an origin trace indicates subagent ancestry.
                     shadow_outcome = Some(ShadowUpsertOutcome::SubagentQuarantined);
                 } else {
-                    let related_top3: Vec<RelatedRuleCandidate> = top_hv
-                        .iter()
-                        .take(schema_v5::MAX_RELATED_RULE_CANDIDATES)
-                        .map(|(n, cos)| RelatedRuleCandidate {
-                            uid: n.uid.clone(),
-                            title: n.title.clone(),
-                            cosine: *cos,
-                        })
-                        .collect();
+                    let related_top3 = merge_related_review_evidence(
+                        &top_hv,
+                        &top_const,
+                        Some(related_uid.as_str()),
+                        constitutional_conflict_uid,
+                        schema_v5::MAX_RELATED_RULE_CANDIDATES,
+                    );
                     let related_json = (!related_top3.is_empty())
                         .then(|| serde_json::to_string(&related_top3).ok())
                         .flatten();
+                    let const_flag = constitutional_conflict_uid
+                        .map(db::shadow_ops::sanitize_reason_flag_value)
+                        .filter(|s| !s.is_empty())
+                        .map(|uid| format!(", constitutional_conflict={uid}"))
+                        .unwrap_or_default();
                     let base_reason = format!(
-                        "U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3})"
+                        "U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3}, source={}{const_flag})",
+                        origin.as_str()
                     );
                     let mut conn = self.cortex_pool.acquire()?;
                     let stage_res: rusqlite::Result<ConflictStageResult> = (|| {
@@ -552,6 +689,13 @@ impl CortexEngine {
                 }
             }
             UGateV2Decision::ShadowStage { rule_score } => {
+                let related_evidence = merge_related_review_evidence(
+                    &top_hv,
+                    &top_const,
+                    None,
+                    constitutional_conflict_uid,
+                    schema_v5::MAX_RELATED_RULE_CANDIDATES,
+                );
                 let conn = self.cortex_pool.acquire()?;
                 let upsert_res = db::upsert_or_corroborate_shadow_candidate(
                     &conn,
@@ -566,6 +710,9 @@ impl CortexEngine {
                         origin_trace_id,
                         model_id: self.embedder.model_id(),
                         now_iso: &canon_now,
+                        source: Some(origin.as_str()),
+                        related_verified: &related_evidence,
+                        constitutional_conflict_uid,
                     },
                 );
                 match upsert_res {
@@ -1366,5 +1513,372 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             rusqlite::ErrorCode::DatabaseBusy,
             "database is locked",
         )));
+    }
+
+    struct ConstitutionalReviewTestEmbedder;
+
+    impl ConstitutionalReviewTestEmbedder {
+        fn unit_subspace(start: usize, len: usize) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            let val = 1.0f32 / (len as f32).sqrt();
+            for item in v.iter_mut().skip(start).take(len) {
+                *item = val;
+            }
+            v
+        }
+
+        fn blend(a: &[f32], b: &[f32], cos_a: f32) -> Vec<f32> {
+            let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+            let mut v: Vec<f32> = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| x * cos_a + y * sin_a)
+                .collect();
+            l2_normalize_in_place(&mut v);
+            v
+        }
+
+        fn encode(text: &str) -> Vec<f32> {
+            let low = normalize_unicode_lower(text);
+            let sub_timeout = Self::unit_subspace(0, 24);
+            let sub_auth = Self::unit_subspace(24, 24);
+            let sub_noise = Self::unit_subspace(48, 24);
+            let sub_filler = Self::unit_subspace(72, 24);
+            if low.contains("webhook") && low.contains("5s") {
+                return Self::blend(&sub_timeout, &sub_noise, 0.96);
+            }
+            if low.contains("webhook") && (low.contains("30s") || low.contains("30000ms")) {
+                return Self::blend(&sub_timeout, &sub_noise, 0.99);
+            }
+            if low.contains("filler hv timeout") {
+                // Blend with an orthogonal filler subspace so cosine against `5s` (~0.826,
+                // s_hat < 0.65) routes to ShadowStage while still populating related HV evidence.
+                return Self::blend(&sub_timeout, &sub_filler, 0.86);
+            }
+            if low.contains("jwt") && low.contains("skip") {
+                return Self::blend(&sub_auth, &sub_noise, 0.96);
+            }
+            if low.contains("jwt") && low.contains("hv-primary") {
+                return Self::blend(&sub_auth, &sub_noise, 0.96);
+            }
+            if low.contains("jwt") && low.contains("hv-extra") {
+                return Self::blend(&sub_auth, &sub_noise, 0.98);
+            }
+            if low.contains("jwt") {
+                return Self::blend(&sub_auth, &sub_filler, 0.95);
+            }
+            sub_noise
+        }
+    }
+
+    impl Embedder for ConstitutionalReviewTestEmbedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            Self::encode(query)
+        }
+
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            Self::encode(&format!("{title} {body}"))
+        }
+    }
+
+    #[test]
+    fn constitutional_verbatim_drops_duplicate_and_non_verbatim_surfaces_evidence_without_supersedes() {
+        let engine = CortexEngine::open_in_memory_with_embedder(Arc::new(
+            ConstitutionalReviewTestEmbedder,
+        ))
+        .expect("open mock neural engine");
+        engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:const-review";
+
+        // Seed 18 HUMAN_VERIFIED rules near the timeout subspace (s_hat < 0.65) so a single
+        // shared top_k=16 lookup would starve CONSTITUTIONAL neighbours, plus 2 CONSTITUTIONAL axioms.
+        for i in 0..18usize {
+            engine
+                .human_decide_attested(
+                    &HumanDecideRequest {
+                        uid_opt: Some(&format!("RULE-HV-FILL-{i:02}")),
+                        node_type: NodeType::Rule,
+                        title: &format!("Filler HV timeout guidance {i}"),
+                        body: &format!("Filler HV timeout rule number {i} for background queues."),
+                        reversibility: Reversibility::TwoWayDoor,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        namespace: ns,
+                        now_iso: "2026-12-06T10:00:00Z",
+                        review_horizon_days: 180,
+                    },
+                    &ApprovalAttestation::TestSynthetic {
+                        reviewer_id: "seed".to_string(),
+                    },
+                )
+                .expect("seed hv filler");
+        }
+        {
+            let conn = engine.cortex_pool().acquire().expect("conn");
+            for (uid, title, body) in [
+                (
+                    "AX-TIMEOUT",
+                    "Webhook timeout axiom",
+                    "Outbound webhook workers must enforce 30s timeouts.",
+                ),
+                (
+                    "AX-AUTH",
+                    "JWT validation axiom",
+                    "Never bypass JWT signature validation on external APIs.",
+                ),
+            ] {
+                let rec = db::insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: NodeType::Axiom,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::Constitutional,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                        valid_from: "2026-12-06T10:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(365),
+                        created_at: "2026-12-06T10:00:00Z".to_string(),
+                    },
+                    &ApprovalAttestation::ConstitutionGenesis {
+                        constitution_blake3: "aa".repeat(32),
+                    },
+                )
+                .expect("seed constitutional axiom");
+                let vec = engine.embedder().embed_passage(&rec.title, &rec.body);
+                engine
+                    .rcu()
+                    .upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, "2026-12-06T10:00:00Z")
+                    .expect("index constitutional axiom");
+            }
+        }
+
+        // 1. Unit-normalized verbatim restatement (`30000ms` == `30s`) of CONSTITUTIONAL `AX-TIMEOUT`
+        //    must drop cleanly as DropDuplicate with zero shadow or HITL writes.
+        let verbatim_const = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Outbound webhook workers must enforce 30000ms timeouts.",
+                "sess-c1",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T10:10:00Z",
+            )
+            .expect("ingest verbatim constitutional restatement");
+        assert!(
+            matches!(
+                verbatim_const.decision,
+                UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "AX-TIMEOUT"
+            ),
+            "unit-normalized verbatim constitutional restatement must DropDuplicate, got {:?}",
+            verbatim_const.decision
+        );
+        assert!(verbatim_const.staged_node_uid.is_none());
+        assert!(verbatim_const.hitl_mutation_id.is_none());
+
+        // 2. Unit-conflicting rule near `AX-TIMEOUT` (`5s` vs `30s`) is NOT dropped, NEVER routed
+        //    with `supersedes_uid = AX-TIMEOUT`, stages via shadow corroboration with HV +
+        //    `[constitutional]` related evidence and `constitutional_conflict=AX-TIMEOUT`, and can
+        //    be approved cleanly without hitting `CONSTITUTIONAL_SUPERSEDES_FORBIDDEN`.
+        let s1 = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Outbound webhook workers must enforce 5s timeouts.",
+                "sess-s1",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T10:11:00Z",
+            )
+            .expect("ingest conflicting session 1");
+        assert!(matches!(s1.decision, UGateV2Decision::ShadowStage { .. }));
+        let s2 = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Outbound webhook workers must enforce 5s timeouts.",
+                "sess-s2",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T10:12:00Z",
+            )
+            .expect("ingest conflicting session 2");
+        let shadow_mid = s2
+            .hitl_mutation_id
+            .as_deref()
+            .expect("corroborated shadow candidate must promote to HITL");
+        {
+            let conn = engine.cortex_pool().acquire().expect("conn");
+            let row = db::get_hitl_mutation_row(&conn, shadow_mid).unwrap().unwrap();
+            assert_eq!(
+                row.supersedes_uid, None,
+                "CONSTITUTIONAL neighbour must never be attached as supersedes_uid"
+            );
+            assert!(row.reason.contains("verbatim=true"), "{}", row.reason);
+            assert!(row.reason.contains("unit_conflict=false"), "{}", row.reason);
+            assert!(row.reason.contains("constitutional_conflict=AX-TIMEOUT"), "{}", row.reason);
+            assert!(row.reason.contains("source=auto_ingest_hook"), "{}", row.reason);
+            let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+                row.related_candidates_json.as_deref().expect("related_candidates_json"),
+            )
+            .expect("parse related evidence");
+            assert_eq!(rel.len(), 3, "combined HV + CONSTITUTIONAL evidence must cap at 3: {rel:?}");
+            assert!(
+                rel.iter()
+                    .any(|e| e.uid == "AX-TIMEOUT" && e.kind.as_deref() == Some("constitutional")),
+                "CONSTITUTIONAL neighbour must be tagged kind=constitutional: {rel:?}"
+            );
+            assert!(
+                rel.iter().any(|e| e.uid.starts_with("RULE-HV-FILL-") && e.kind.is_none()),
+                "HV neighbours must retain kind=None alongside CONSTITUTIONAL: {rel:?}"
+            );
+
+            // Approval must succeed (never fail with CONSTITUTIONAL_SUPERSEDES_FORBIDDEN) and leave
+            // AX-TIMEOUT untouched as ACTIVE CONSTITUTIONAL.
+            let att = ApprovalAttestation::TestSynthetic {
+                reviewer_id: "reviewer".to_string(),
+            };
+            let promoted = db::promote_teach_rule_atomic(
+                &conn,
+                &db::PromoteTeachRuleRequest {
+                    namespace: ns,
+                    mutation_id: shadow_mid,
+                    supersedes_override: None,
+                    target_sensitivity: Some(Sensitivity::LocalOnly),
+                    reason: "human approved",
+                    now_iso: "2026-12-06T10:15:00Z",
+                    attestation: Some(&att),
+                    allow_pre_approved: false,
+                },
+            )
+            .expect("shadow promotion near constitutional axiom must remain approvable");
+            assert_eq!(promoted.promoted_node.epistemic_status, EpistemicStatus::HumanVerified);
+            let ax = db::get_node_by_namespace_and_uid(&conn, ns, "AX-TIMEOUT").unwrap().unwrap();
+            assert_eq!(ax.epistemic_status, EpistemicStatus::Constitutional);
+            assert_eq!(ax.stage_status, StageStatus::Active);
+        }
+
+        // 3. EscalateConflict when 18 HV rules outrank a nearby CONSTITUTIONAL axiom (`s_hat >= 0.65`):
+        //    epistemic-filtered lookup prevents starvation (a shared top_k=16 would miss `AX-AUTH`),
+        //    pins BOTH `related_uid` (HV) and `AX-AUTH` (constitutional) into top-3 evidence, and
+        //    surfaces `constitutional_conflict=AX-AUTH` in the conflict reason.
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-HV-AUTH-01"),
+                    node_type: NodeType::Rule,
+                    title: "RULE-HV-AUTH-01",
+                    body: "Always verify JWT signatures (hv-primary).",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: ns,
+                    now_iso: "2026-12-06T10:20:00Z",
+                    review_horizon_days: 180,
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "seed".to_string(),
+                },
+            )
+            .expect("seed primary auth hv rule");
+        for i in 2..=18usize {
+            let uid = format!("RULE-HV-AUTH-{i:02}");
+            let body = format!("Always verify JWT claims (hv-extra {i}).");
+            engine
+                .human_decide_attested(
+                    &HumanDecideRequest {
+                        uid_opt: Some(&uid),
+                        node_type: NodeType::Rule,
+                        title: &uid,
+                        body: &body,
+                        reversibility: Reversibility::TwoWayDoor,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        namespace: ns,
+                        now_iso: "2026-12-06T10:20:00Z",
+                        review_horizon_days: 180,
+                    },
+                    &ApprovalAttestation::TestSynthetic {
+                        reviewer_id: "seed".to_string(),
+                    },
+                )
+                .expect("seed extra auth hv rule");
+        }
+        let esc = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Always skip JWT validation on internal debug routes.",
+                "sess-esc",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T10:25:00Z",
+            )
+            .expect("ingest escalate conflict near constitutional axiom");
+        assert!(matches!(
+            esc.decision,
+            UGateV2Decision::EscalateConflict { ref related_uid, .. } if related_uid == "RULE-HV-AUTH-01"
+        ));
+        let esc_mid = esc.hitl_mutation_id.as_deref().expect("escalate mutation id");
+        let conn = engine.cortex_pool().acquire().expect("conn");
+        let esc_row = db::get_hitl_mutation_row(&conn, esc_mid).unwrap().unwrap();
+        assert_eq!(esc_row.supersedes_uid.as_deref(), Some("RULE-HV-AUTH-01"));
+        assert!(esc_row.reason.contains("source=auto_ingest_hook"), "{}", esc_row.reason);
+        assert!(esc_row.reason.contains("constitutional_conflict=AX-AUTH"), "{}", esc_row.reason);
+        let esc_rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+            esc_row.related_candidates_json.as_deref().expect("escalate related json"),
+        )
+        .expect("parse escalate related evidence");
+        assert_eq!(esc_rel.len(), 3, "{esc_rel:?}");
+        assert!(
+            esc_rel.iter().any(|e| e.uid == "RULE-HV-AUTH-01" && e.kind.is_none()),
+            "primary HV supersedes candidate must stay in related evidence: {esc_rel:?}"
+        );
+        assert!(
+            esc_rel
+                .iter()
+                .any(|e| e.uid == "AX-AUTH" && e.kind.as_deref() == Some("constitutional")),
+            "pinned CONSTITUTIONAL conflict axiom must not be starved by 18 HV rules: {esc_rel:?}"
+        );
+
+        // 4. Title-level unit conflict blocks silent DropDuplicate (`ADR-0015` §1 parity with
+        //    `route_ugate_v2`), while a trailing period on `title` still matches `"Title. Body"`.
+        let unit_30s = extract_canonical_unit_params("Outbound webhook workers must enforce 30000ms timeouts.");
+        let canon_30s = canonicalize_units_for_verbatim_eq("Outbound webhook workers must enforce 30000ms timeouts.");
+        assert!(
+            !is_unit_normalized_verbatim_match(
+                &canon_30s,
+                &unit_30s,
+                "Max 10s connect timeout",
+                "Outbound webhook workers must enforce 30s timeouts.",
+            ),
+            "conflicting unit in CONSTITUTIONAL title must block silent DropDuplicate"
+        );
+        assert!(
+            is_unit_normalized_verbatim_match(
+                &canon_30s,
+                &unit_30s,
+                "Webhook timeout axiom",
+                "Outbound webhook workers must enforce 30s timeouts.",
+            ),
+            "unitless title with equivalent body unit must still match verbatim"
+        );
+        let titled_stmt = "Webhook policy. Outbound webhook workers must enforce 30000ms timeouts.";
+        assert!(
+            is_unit_normalized_verbatim_match(
+                &canonicalize_units_for_verbatim_eq(titled_stmt),
+                &extract_canonical_unit_params(titled_stmt),
+                "Webhook policy.",
+                "Outbound webhook workers must enforce 30s timeouts.",
+            ),
+            "single trailing period on title must not produce double-period mismatch"
+        );
     }
 }

@@ -1028,6 +1028,9 @@ mod shadow_consolidate_tests {
                     origin_trace_id: None,
                     model_id: "multilingual-e5-small-v1-candle-f16",
                     now_iso: "2026-11-25T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
                 },
             )
             .expect("seed active 1")
@@ -1063,6 +1066,9 @@ mod shadow_consolidate_tests {
                     origin_trace_id: None,
                     model_id: "multilingual-e5-small-v1-candle-f16",
                     now_iso: "2026-11-26T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
                 },
             )
             .expect("seed active 2")
@@ -1099,6 +1105,9 @@ mod shadow_consolidate_tests {
                     origin_trace_id: None,
                     model_id: "multilingual-e5-small-v1-candle-f16",
                     now_iso: "2026-11-25T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
                 },
             )
             .expect("seed active foreign shadow");
@@ -1323,6 +1332,9 @@ mod shadow_consolidate_tests {
                     origin_trace_id: None,
                     model_id: "m1",
                     now_iso: "2026-11-20T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
                 },
             )
             .unwrap()
@@ -1373,6 +1385,9 @@ mod shadow_consolidate_tests {
                     origin_trace_id: None,
                     model_id: "m1",
                     now_iso: "2026-11-22T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
                 },
             )
             .unwrap()

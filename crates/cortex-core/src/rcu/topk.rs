@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::rcu::{ActiveSnapshot, IndexedNode};
+use crate::schema::EpistemicStatus;
 use crate::tensor::cosine_similarity;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -145,6 +146,31 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_median(
     (hits, stats.map(|s| s.median))
 }
 
+/// Execute lock-free bounded-heap cosine top-K search restricted strictly to a single
+/// recall-eligible [`EpistemicStatus`] class (`HumanVerified` or `Constitutional`), preventing
+/// mutual top-K starvation across epistemic classes on both exact and IVF-Flat snapshots.
+pub fn search_snapshot_cosine_top_k_by_epistemic(
+    snap: &ActiveSnapshot,
+    query_vec: &[f32],
+    namespace: &str,
+    egress_mode: &str,
+    epistemic: EpistemicStatus,
+    top_k: usize,
+    min_score: f32,
+) -> Vec<(IndexedNode, f32)> {
+    search_snapshot_cosine_top_k_inner(
+        snap,
+        query_vec,
+        namespace,
+        egress_mode,
+        Some(epistemic),
+        top_k,
+        min_score,
+        false,
+    )
+    .0
+}
+
 /// Same as [`search_snapshot_cosine_top_k_with_floor`], also returning robust background
 /// distribution statistics (`median`, `mad`, `q75`) across all live recallable egress-allowed
 /// nodes in `namespace` whenever `snap.ivf` is `None` and at least `6` nodes are scored.
@@ -156,16 +182,48 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_stats(
     top_k: usize,
     min_score: f32,
 ) -> (Vec<(IndexedNode, f32)>, Option<VectorBgStats>) {
-    if top_k == 0 || query_vec.len() != snap.dim {
+    search_snapshot_cosine_top_k_inner(
+        snap,
+        query_vec,
+        namespace,
+        egress_mode,
+        None,
+        top_k,
+        min_score,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_snapshot_cosine_top_k_inner(
+    snap: &ActiveSnapshot,
+    query_vec: &[f32],
+    namespace: &str,
+    egress_mode: &str,
+    epistemic_filter: Option<EpistemicStatus>,
+    top_k: usize,
+    min_score: f32,
+    compute_stats: bool,
+) -> (Vec<(IndexedNode, f32)>, Option<VectorBgStats>) {
+    if top_k == 0
+        || query_vec.len() != snap.dim
+        || epistemic_filter.is_some_and(|e| !e.is_recall_eligible())
+    {
         return (Vec::new(), None);
     }
-    if let Some(ivf) = snap.ivf.as_deref() {
-        let hits = crate::rcu::ivf::search_ivf_cosine_top_k_with_floor(
+    // CONSTITUTIONAL lookups bypass approximate IVF pruning and scan `snap.constitutional_slots`
+    // + `DeltaOverlay` directly in `O(#constitutional + #delta)` so high-density HV clusters can
+    // never crowd out constitutional axioms even when `nprobe < n_clusters`.
+    if epistemic_filter != Some(EpistemicStatus::Constitutional)
+        && let Some(ivf) = snap.ivf.as_deref()
+    {
+        let hits = crate::rcu::ivf::search_ivf_cosine_top_k_with_floor_and_epistemic(
             snap,
             ivf,
             query_vec,
             namespace,
             egress_mode,
+            epistemic_filter,
             top_k,
             min_score,
             None,
@@ -179,7 +237,7 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_stats(
         HashMap::with_capacity(delta_entries.len());
 
     // Walk newest delta entries first and mark every namespace-matching UID as masked so a newer
-    // tombstoned or local_only delta entry cannot fall through to a stale base slot.
+    // tombstoned, local_only, or epistemic-updated delta entry cannot fall through to a stale base slot.
     for entry in delta_entries.iter().rev() {
         let node = &entry.node;
         if node.namespace != namespace {
@@ -189,6 +247,7 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_stats(
             continue;
         }
         if node.is_live_recallable()
+            && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
             && node.sensitivity.is_allowed_for_egress(egress_mode)
             && entry.vector.len() == snap.dim
         {
@@ -199,49 +258,83 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_stats(
 
     let mut heap: BinaryHeap<WorstFirstCandidate<'_>> =
         BinaryHeap::with_capacity(top_k.min(256) + 1);
-    let mut scored_sims: Vec<f32> = Vec::with_capacity(
-        snap.nodes
-            .len()
-            .saturating_add(delta_latest_by_uid.len())
-            .min(512),
-    );
+    let mut scored_sims: Vec<f32> = if compute_stats {
+        Vec::with_capacity(
+            snap.nodes
+                .len()
+                .saturating_add(delta_latest_by_uid.len())
+                .min(512),
+        )
+    } else {
+        Vec::new()
+    };
 
-    for (word_idx, atom_word) in snap.active_word_bitset.iter().enumerate() {
-        let mut word = atom_word.load(AtomicOrdering::Acquire);
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            let slot = word_idx * 64 + bit;
-            if slot < snap.nodes.len() {
-                let node = &snap.nodes[slot];
-                if node.namespace == namespace
-                    && node.is_live_recallable()
-                    && node.sensitivity.is_allowed_for_egress(egress_mode)
-                    && !seen_delta_uids.contains(node.uid.as_str())
-                {
-                    let vec_slice = &snap.vectors[slot * snap.dim..(slot + 1) * snap.dim];
-                    let sim = sanitize_score(cosine_similarity(query_vec, vec_slice));
-                    if sim.is_finite() {
-                        scored_sims.push(sim);
-                    }
-                    if sim >= min_score {
-                        push_bounded(
-                            &mut heap,
-                            top_k,
-                            WorstFirstCandidate {
-                                score: sim,
-                                uid: node.uid.as_str(),
-                                node_ref: CandidateNodeRef::BaseSlot(slot),
-                            },
-                        );
-                    }
+    if epistemic_filter == Some(EpistemicStatus::Constitutional) {
+        for &slot in snap.constitutional_slots.iter() {
+            if !snap.is_slot_active(slot) {
+                continue;
+            }
+            let node = &snap.nodes[slot];
+            if node.namespace == namespace
+                && node.is_live_recallable()
+                && node.epistemic_status == EpistemicStatus::Constitutional
+                && node.sensitivity.is_allowed_for_egress(egress_mode)
+                && !seen_delta_uids.contains(node.uid.as_str())
+            {
+                let vec_slice = &snap.vectors[slot * snap.dim..(slot + 1) * snap.dim];
+                let sim = sanitize_score(cosine_similarity(query_vec, vec_slice));
+                if sim >= min_score {
+                    push_bounded(
+                        &mut heap,
+                        top_k,
+                        WorstFirstCandidate {
+                            score: sim,
+                            uid: node.uid.as_str(),
+                            node_ref: CandidateNodeRef::BaseSlot(slot),
+                        },
+                    );
                 }
             }
-            word &= word - 1;
+        }
+    } else {
+        for (word_idx, atom_word) in snap.active_word_bitset.iter().enumerate() {
+            let mut word = atom_word.load(AtomicOrdering::Acquire);
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let slot = word_idx * 64 + bit;
+                if slot < snap.nodes.len() {
+                    let node = &snap.nodes[slot];
+                    if node.namespace == namespace
+                        && node.is_live_recallable()
+                        && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
+                        && node.sensitivity.is_allowed_for_egress(egress_mode)
+                        && !seen_delta_uids.contains(node.uid.as_str())
+                    {
+                        let vec_slice = &snap.vectors[slot * snap.dim..(slot + 1) * snap.dim];
+                        let sim = sanitize_score(cosine_similarity(query_vec, vec_slice));
+                        if compute_stats && sim.is_finite() {
+                            scored_sims.push(sim);
+                        }
+                        if sim >= min_score {
+                            push_bounded(
+                                &mut heap,
+                                top_k,
+                                WorstFirstCandidate {
+                                    score: sim,
+                                    uid: node.uid.as_str(),
+                                    node_ref: CandidateNodeRef::BaseSlot(slot),
+                                },
+                            );
+                        }
+                    }
+                }
+                word &= word - 1;
+            }
         }
     }
 
     for (&uid, &(node, sim)) in &delta_latest_by_uid {
-        if sim.is_finite() {
+        if compute_stats && sim.is_finite() {
             scored_sims.push(sim);
         }
         if sim >= min_score {
@@ -257,7 +350,7 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_stats(
         }
     }
 
-    let bg_stats = if scored_sims.len() >= 6 {
+    let bg_stats = if compute_stats && scored_sims.len() >= 6 {
         let n = scored_sims.len();
         let mid = (n - 1) / 2;
         let median = {
@@ -465,6 +558,251 @@ mod tests {
         assert!(
             (med - 0.70).abs() < 1e-4,
             "lower-median of [0.50,0.60,0.70,0.80,0.90,0.95] must be 0.70 (idx 2), got {med}"
+        );
+    }
+
+    #[test]
+    fn epistemic_filtered_search_prevents_mutual_starvation_on_exact_and_ivf_and_masks_delta() {
+        use crate::rcu::IvfIndex;
+
+        let mut q = vec![0.0f32; E5_HIDDEN_SIZE];
+        q[0] = 1.0;
+        let vec_cos = |c: f32| {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            v[0] = c;
+            v[1] = (1.0f32 - c * c).max(0.0).sqrt();
+            v
+        };
+
+        // 20 high-cosine HUMAN_VERIFIED rules + 3 CONSTITUTIONAL axioms + 1 HV rule upgraded to
+        // CONSTITUTIONAL in DeltaOverlay. A shared top_k=16 lookup would completely starve the
+        // CONSTITUTIONAL axioms; epistemic-filtered search must return them on both exact and IVF.
+        let mut entries: Vec<(IndexedNode, Vec<f32>)> = Vec::new();
+        for i in 1..=20i64 {
+            let mut n = make_node(i, &format!("HV-{i:02}"));
+            n.epistemic_status = EpistemicStatus::HumanVerified;
+            entries.push((n, vec_cos(0.99 - (i as f32) * 0.0005)));
+        }
+        for i in 1..=3i64 {
+            let mut n = make_node(100 + i, &format!("AX-{i:02}"));
+            n.epistemic_status = EpistemicStatus::Constitutional;
+            entries.push((n, vec_cos(0.91 - (i as f32) * 0.01)));
+        }
+        let mut base_upgraded = make_node(200, "N-UPGRADED");
+        base_upgraded.epistemic_status = EpistemicStatus::HumanVerified;
+        entries.push((base_upgraded, vec_cos(0.999)));
+
+        let delta = Arc::new(DeltaOverlay::new());
+        let mut delta_upgraded = make_node(200, "N-UPGRADED");
+        delta_upgraded.epistemic_status = EpistemicStatus::Constitutional;
+        delta_upgraded.wal_seq = 500;
+        assert!(delta.insert(delta_upgraded, vec_cos(0.94)).expect("insert delta"));
+
+        let mut snap = ActiveSnapshot::build(
+            1,
+            500,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            entries,
+            Vec::new(),
+            delta,
+        );
+
+        let verify_snapshot = |s: &ActiveSnapshot, label: &str| {
+            let const_hits = s.search_cosine_top_k_by_epistemic(
+                &q,
+                "ns",
+                "strictly_local",
+                EpistemicStatus::Constitutional,
+                3,
+            );
+            let const_uids: Vec<&str> = const_hits.iter().map(|(n, _)| n.uid.as_str()).collect();
+            assert_eq!(
+                const_uids,
+                vec!["N-UPGRADED", "AX-01", "AX-02"],
+                "{label}: CONSTITUTIONAL top-3 must not be starved by 20 higher-cosine HV nodes"
+            );
+
+            let hv_hits = s.search_cosine_top_k_by_epistemic(
+                &q,
+                "ns",
+                "strictly_local",
+                EpistemicStatus::HumanVerified,
+                5,
+            );
+            let hv_uids: Vec<&str> = hv_hits.iter().map(|(n, _)| n.uid.as_str()).collect();
+            assert_eq!(hv_uids.len(), 5, "{label}: HV top-5 must return 5 entries");
+            assert!(
+                !hv_uids.contains(&"N-UPGRADED"),
+                "{label}: delta upgrade to CONSTITUTIONAL must mask stale base HV slot: {hv_uids:?}"
+            );
+            assert!(
+                hv_hits.iter().all(|(n, _)| n.epistemic_status == EpistemicStatus::HumanVerified),
+                "{label}: HV search must return only HUMAN_VERIFIED"
+            );
+            assert!(
+                s.search_cosine_top_k_by_epistemic(
+                    &q,
+                    "ns",
+                    "strictly_local",
+                    EpistemicStatus::Provisional,
+                    5,
+                )
+                .is_empty(),
+                "{label}: PROVISIONAL must never be returned by recall lookup"
+            );
+        };
+
+        verify_snapshot(&snap, "exact");
+        let ivf = IvfIndex::build_with_params(&snap.vectors, E5_HIDDEN_SIZE, snap.nodes.len(), 2, 2, 4);
+        snap.ivf = Some(Arc::new(ivf));
+        verify_snapshot(&snap, "ivf");
+
+        // Reverse direction: 20 high-cosine CONSTITUTIONAL rules must never starve 5 HV rules.
+        let mut rev_entries: Vec<(IndexedNode, Vec<f32>)> = Vec::new();
+        for i in 1..=20i64 {
+            let mut n = make_node(i, &format!("AX-MANY-{i:02}"));
+            n.epistemic_status = EpistemicStatus::Constitutional;
+            rev_entries.push((n, vec_cos(0.99 - (i as f32) * 0.0005)));
+        }
+        for i in 1..=5i64 {
+            let mut n = make_node(100 + i, &format!("HV-LOW-{i:02}"));
+            n.epistemic_status = EpistemicStatus::HumanVerified;
+            rev_entries.push((n, vec_cos(0.88 - (i as f32) * 0.005)));
+        }
+        let mut rev_snap = ActiveSnapshot::build(
+            2,
+            25,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            rev_entries,
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        let rev_ivf = IvfIndex::build_with_params(
+            &rev_snap.vectors,
+            E5_HIDDEN_SIZE,
+            rev_snap.nodes.len(),
+            2,
+            2,
+            4,
+        );
+        rev_snap.ivf = Some(Arc::new(rev_ivf));
+        let rev_hv = rev_snap.search_cosine_top_k_by_epistemic(
+            &q,
+            "ns",
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            5,
+        );
+        assert_eq!(rev_hv.len(), 5, "HV top-5 must not be starved by 20 CONSTITUTIONAL rules");
+        assert_eq!(rev_hv[0].0.uid, "HV-LOW-01");
+
+        // Cluster-level IVF truncation regression (`n_clusters = 6, default_nprobe = 1`):
+        // Construct 6 orthogonal cluster directions; place dense pure-HV clusters closest to `q`
+        // and a CONSTITUTIONAL axiom in a lower-ranked mixed cluster -> CONSTITUTIONAL must still
+        // achieve 100% exact recall via `constitutional_slots`.
+        let unit_axis = |axis: usize, cos_q: f32| {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            v[0] = cos_q;
+            v[axis] = (1.0f32 - cos_q * cos_q).max(0.0).sqrt();
+            v
+        };
+        let mut hv_crowds_const: Vec<(IndexedNode, Vec<f32>)> = Vec::new();
+        for cluster in 1..=5usize {
+            for j in 0..4usize {
+                let rowid = (cluster * 10 + j) as i64;
+                let mut n = make_node(rowid, &format!("HV-C{cluster}-{j}"));
+                n.epistemic_status = EpistemicStatus::HumanVerified;
+                hv_crowds_const.push((n, unit_axis(cluster * 10, 0.96 - (cluster as f32) * 0.02)));
+            }
+        }
+        let mut far_ax = make_node(999, "AX-MIXED-FAR");
+        far_ax.epistemic_status = EpistemicStatus::Constitutional;
+        hv_crowds_const.push((far_ax, unit_axis(60, 0.75)));
+        let mut snap_nprobe1 = ActiveSnapshot::build(
+            3,
+            999,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            hv_crowds_const,
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        snap_nprobe1.ivf = Some(Arc::new(IvfIndex::build_with_params(
+            &snap_nprobe1.vectors,
+            E5_HIDDEN_SIZE,
+            snap_nprobe1.nodes.len(),
+            6,
+            1,
+            8,
+        )));
+        let ax_nprobe1 = snap_nprobe1.search_cosine_top_k_by_epistemic(
+            &q,
+            "ns",
+            "strictly_local",
+            EpistemicStatus::Constitutional,
+            3,
+        );
+        assert_eq!(
+            ax_nprobe1.iter().map(|(n, _)| n.uid.as_str()).collect::<Vec<_>>(),
+            vec!["AX-MIXED-FAR"],
+            "CONSTITUTIONAL lookup must bypass IVF nprobe=1 truncation and never starve"
+        );
+
+        // Reverse cluster-level IVF truncation (`n_clusters = 6, default_nprobe = 1`):
+        // Closest clusters to `q` are purely CONSTITUTIONAL; HV nodes live in farther clusters ->
+        // epistemic-filtered IVF must continue probing until matched HV clusters satisfy nprobe & top_k.
+        let mut const_crowds_hv: Vec<(IndexedNode, Vec<f32>)> = Vec::new();
+        for cluster in 1..=4usize {
+            for j in 0..4usize {
+                let rowid = (cluster * 10 + j) as i64;
+                let mut n = make_node(rowid, &format!("AX-C{cluster}-{j}"));
+                n.epistemic_status = EpistemicStatus::Constitutional;
+                const_crowds_hv.push((n, unit_axis(cluster * 10, 0.98 - (cluster as f32) * 0.02)));
+            }
+        }
+        for cluster in 5..=6usize {
+            for j in 0..3usize {
+                let rowid = (cluster * 10 + j) as i64;
+                let mut n = make_node(rowid, &format!("HV-FAR-{cluster}-{j}"));
+                n.epistemic_status = EpistemicStatus::HumanVerified;
+                const_crowds_hv.push((n, unit_axis(cluster * 10, 0.70 - ((cluster - 5) as f32) * 0.05)));
+            }
+        }
+        let mut rev_nprobe1 = ActiveSnapshot::build(
+            4,
+            999,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            const_crowds_hv,
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        rev_nprobe1.ivf = Some(Arc::new(IvfIndex::build_with_params(
+            &rev_nprobe1.vectors,
+            E5_HIDDEN_SIZE,
+            rev_nprobe1.nodes.len(),
+            6,
+            1,
+            8,
+        )));
+        let hv_nprobe1 = rev_nprobe1.search_cosine_top_k_by_epistemic(
+            &q,
+            "ns",
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            5,
+        );
+        assert_eq!(
+            hv_nprobe1.len(),
+            5,
+            "HV lookup on IVF with nprobe=1 must skip pure-CONSTITUTIONAL clusters and find 5 HV nodes"
+        );
+        assert!(
+            hv_nprobe1
+                .iter()
+                .all(|(n, _)| n.epistemic_status == EpistemicStatus::HumanVerified)
         );
     }
 }

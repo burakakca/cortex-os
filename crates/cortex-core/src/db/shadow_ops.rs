@@ -23,6 +23,9 @@ use crate::schema_v5::{
 use crate::tensor::{
     Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, cosine_similarity, dequantize_row_q8_0, quantize_row_q8_0,
 };
+use crate::ugate::units::{
+    canonicalize_units_for_verbatim_eq, extract_canonical_unit_params, unit_params_conflict,
+};
 use crate::util::{
     format_utc_iso8601_from_unix_secs, parse_iso8601_unix_secs_and_nanos,
     truncate_utf8_word_boundary,
@@ -92,6 +95,31 @@ pub struct ShadowCandidateRow {
     pub expires_at: String,
 }
 
+/// Review evidence entry serialized into `pending_hitl_mutations.related_candidates_json`
+/// for shadow-corroborated and conflict-escalated promotions (`ADR-0009` §3.1).
+///
+/// Keeps `RelatedRuleCandidate` source-compatible for existing callers while optionally tagging
+/// non-`HUMAN_VERIFIED` evidence kinds (e.g., `"constitutional"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowRelatedEvidence {
+    pub uid: String,
+    pub title: String,
+    pub cosine: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// Sanitize a single-token metadata flag value embedded inside a promotion `reason` string so
+/// delimiters, key/value separators, control characters, and whitespace cannot corrupt framing.
+pub(crate) fn sanitize_reason_flag_value(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace() && !c.is_control() && !matches!(c, ',' | ')' | ']' | ';' | '=')
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct ShadowUpsertInput<'a> {
     pub namespace: &'a str,
@@ -104,6 +132,14 @@ pub struct ShadowUpsertInput<'a> {
     pub origin_trace_id: Option<&'a str>,
     pub model_id: &'a str,
     pub now_iso: &'a str,
+    /// Optional ingestion provenance label recorded as `source=<label>` in the promotion reason.
+    pub source: Option<&'a str>,
+    /// Nearby live `HUMAN_VERIFIED` (`kind: None`) and `CONSTITUTIONAL` (`kind: Some("constitutional")`)
+    /// rules serialized into `pending_hitl_mutations.related_candidates_json` when promoted.
+    pub related_verified: &'a [ShadowRelatedEvidence],
+    /// Top nearby `CONSTITUTIONAL` neighbour UID (`s_hat >= 0.65`, non-verbatim) surfaced as
+    /// `constitutional_conflict=<uid>` in the promotion reason for pre-PIN reviewer warning.
+    pub constitutional_conflict_uid: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -758,10 +794,41 @@ pub fn upsert_or_corroborate_shadow_candidate(
                 params![matched.candidate_id, ns, new_hit_count, session_id, &canon_now, &expires_at],
             )?;
             if new_hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD && matched.promoted_mutation_id.is_none() {
+                let matched_units = extract_canonical_unit_params(&matched.text);
+                let incoming_units = extract_canonical_unit_params(text);
+                let unit_conflict = unit_params_conflict(&matched_units, &incoming_units);
+                let verbatim = !unit_conflict
+                    && canonicalize_units_for_verbatim_eq(&matched.text)
+                        == canonicalize_units_for_verbatim_eq(text);
+                let source_clean = input
+                    .source
+                    .map(sanitize_reason_flag_value)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "shadow_corroboration".to_string());
+                let const_flag = input
+                    .constitutional_conflict_uid
+                    .map(sanitize_reason_flag_value)
+                    .filter(|s| !s.is_empty())
+                    .map(|uid| format!(", constitutional_conflict={uid}"))
+                    .unwrap_or_default();
                 let reason = format!(
-                    "Tier-2 shadow candidate corroborated across {new_hit_count} sessions (cos={cosine:.3}, candidate={})",
+                    "Tier-2 shadow candidate corroborated across {new_hit_count} sessions (cos={cosine:.3}, verbatim={verbatim}, unit_conflict={unit_conflict}{const_flag}, source={source_clean}, candidate={})",
                     matched.candidate_id
                 );
+                let mut seen_rel_uids: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                let related_filtered: Vec<&ShadowRelatedEvidence> = input
+                    .related_verified
+                    .iter()
+                    .filter(|e| {
+                        let uid = e.uid.trim();
+                        e.cosine.is_finite() && !uid.is_empty() && seen_rel_uids.insert(uid)
+                    })
+                    .take(crate::schema_v5::MAX_RELATED_RULE_CANDIDATES)
+                    .collect();
+                let related_json = (!related_filtered.is_empty())
+                    .then(|| serde_json::to_string(&related_filtered).ok())
+                    .flatten();
                 match stage_shadow_promotion(
                     conn,
                     &ShadowPromotionRequest {
@@ -771,7 +838,7 @@ pub fn upsert_or_corroborate_shadow_candidate(
                         model_id: input.model_id,
                         actor: "shadow_buffer_corroboration",
                         reason: &reason,
-                        related_candidates_json: None,
+                        related_candidates_json: related_json.as_deref(),
                         now_iso: &canon_now,
                     },
                 )? {
@@ -924,6 +991,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "multilingual-e5-small-v1-candle-f16",
                 now_iso: "2026-11-01T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("insert 1");
@@ -945,6 +1015,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "multilingual-e5-small-v1-candle-f16",
                 now_iso: "2026-11-01T10:05:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("same session");
@@ -964,6 +1037,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "multilingual-e5-small-v1-candle-f16",
                 now_iso: "2026-11-02T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("corroborate & promote");
@@ -998,6 +1074,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "multilingual-e5-small-v1-candle-f16",
                 now_iso: "2026-11-03T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("session 3");
@@ -1028,6 +1107,9 @@ mod tests {
                 origin_trace_id: Some("trace-sub-01"),
                 model_id: "m1",
                 now_iso: "2026-11-01T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("sub new");
@@ -1047,6 +1129,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "m1",
                 now_iso: "2026-11-01T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("prim insert");
@@ -1065,6 +1150,9 @@ mod tests {
                 origin_trace_id: Some("trace-sub-02"),
                 model_id: "m1",
                 now_iso: "2026-11-02T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("sub corrob blocked");
@@ -1096,6 +1184,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "m1",
                 now_iso: "2026-11-01T00:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("ns-a insert");
@@ -1112,6 +1203,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "m1",
                 now_iso: "2026-11-01T00:01:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("ns-b insert");
@@ -1153,6 +1247,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "m1",
                 now_iso: "2026-11-02T00:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("257th insert");
@@ -1536,6 +1633,9 @@ mod tests {
                 origin_trace_id: None,
                 model_id: "m1",
                 now_iso: "2026-11-01 00:00:00",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("insert space-sep ts");
@@ -1636,5 +1736,198 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn shadow_promotion_persists_related_evidence_and_metadata_flags_before_generation_suffix() {
+        use crate::db::nodes::reject_hitl_mutation;
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:shadow-ctx";
+        let v1 = basis_vec(4);
+        let v2 = perturbed_high_cos_vec(&v1);
+        let evidence = vec![
+            ShadowRelatedEvidence {
+                uid: "AX-001".to_string(),
+                title: "Never disable TLS".to_string(),
+                cosine: 0.93,
+                kind: Some("constitutional".to_string()),
+            },
+            ShadowRelatedEvidence {
+                uid: "AX-001".to_string(),
+                title: "Duplicate UID must be deduplicated".to_string(),
+                cosine: 0.92,
+                kind: Some("constitutional".to_string()),
+            },
+            ShadowRelatedEvidence {
+                uid: "RULE-HV-1".to_string(),
+                title: "Prefer TLS 1.3".to_string(),
+                cosine: 0.86,
+                kind: None,
+            },
+            ShadowRelatedEvidence {
+                uid: "RULE-NAN".to_string(),
+                title: "Must be filtered".to_string(),
+                cosine: f32::NAN,
+                kind: None,
+            },
+            ShadowRelatedEvidence {
+                uid: "RULE-HV-2".to_string(),
+                title: "Verify cert chains".to_string(),
+                cosine: 0.82,
+                kind: None,
+            },
+            ShadowRelatedEvidence {
+                uid: "RULE-HV-OVERFLOW".to_string(),
+                title: "Fourth unique entry must be capped".to_string(),
+                cosine: 0.80,
+                kind: None,
+            },
+        ];
+
+        // 1. Unit-equivalent restatement (`30s` vs `30000ms`) sets `verbatim=true, unit_conflict=false`.
+        upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-equiv-1",
+                text: "Use 30s timeouts for outbound webhooks.",
+                decision_score: 0.90,
+                embedding_f32: &v1,
+                session_id: "sess-1",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-01T10:00:00Z",
+                source: Some("auto_ingest_hook"),
+                related_verified: &evidence,
+                constitutional_conflict_uid: Some("AX-001"),
+            },
+        )
+        .expect("insert equiv");
+        let prom1 = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-equiv-2",
+                text: "Use 30000ms timeouts for outbound webhooks.",
+                decision_score: 0.91,
+                embedding_f32: &v2,
+                session_id: "sess-2",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-02T10:00:00Z",
+                source: Some("auto_ingest_hook"),
+                related_verified: &evidence,
+                constitutional_conflict_uid: Some("AX-001"),
+            },
+        )
+        .expect("promote equiv");
+        let mid1 = match prom1 {
+            ShadowUpsertOutcome::PromotedToHitl { mutation_id, .. } => mutation_id,
+            other => panic!("expected PromotedToHitl, got {other:?}"),
+        };
+        let row1 = get_hitl_mutation_row(&conn, &mid1).unwrap().unwrap();
+        assert!(row1.reason.contains("verbatim=true"), "{}", row1.reason);
+        assert!(row1.reason.contains("unit_conflict=false"), "{}", row1.reason);
+        assert!(row1.reason.contains("constitutional_conflict=AX-001"), "{}", row1.reason);
+        assert!(row1.reason.contains("source=auto_ingest_hook"), "{}", row1.reason);
+        assert!(
+            !row1.reason.contains("outbound webhooks"),
+            "promotion reason must carry metadata flags only, never raw user text: {}",
+            row1.reason
+        );
+        let parsed_rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+            row1.related_candidates_json.as_deref().expect("related_candidates_json persisted"),
+        )
+        .expect("valid related evidence JSON");
+        assert_eq!(
+            parsed_rel.len(),
+            3,
+            "NaN, duplicate UID, and overflow entries must be filtered/capped at 3: {parsed_rel:?}"
+        );
+        assert_eq!(parsed_rel[0].uid, "AX-001");
+        assert_eq!(parsed_rel[0].kind.as_deref(), Some("constitutional"));
+        assert_eq!(parsed_rel[1].uid, "RULE-HV-1");
+        assert_eq!(parsed_rel[1].kind, None);
+        assert_eq!(parsed_rel[2].uid, "RULE-HV-2");
+        assert_eq!(
+            sanitize_reason_flag_value("foo=constitutional_conflict=AX-FAKE,bar);"),
+            "fooconstitutional_conflictAX-FAKEbar"
+        );
+
+        // 2. Unit-conflicting corroboration after prior rejection places all flags BEFORE
+        //    `[generation=..., prior=...]` so they remain inside 300-char truncated queue rows.
+        assert!(reject_hitl_mutation(&conn, &mid1, "2026-11-03T10:00:00Z", "rejected once").unwrap());
+        upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-equiv-1",
+                text: "Use 30s timeouts for outbound webhooks.",
+                decision_score: 0.90,
+                embedding_f32: &v1,
+                session_id: "sess-3",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-20T10:00:00Z",
+                source: Some("auto_ingest_hook"),
+                related_verified: &evidence,
+                constitutional_conflict_uid: Some("AX-001"),
+            },
+        )
+        .expect("re-insert after TTL");
+        let prom2 = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-conflict-5s",
+                text: "Use 5s timeouts for outbound webhooks.",
+                decision_score: 0.92,
+                embedding_f32: &v2,
+                session_id: "sess-4",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-21T10:00:00Z",
+                source: Some("auto_ingest_hook"),
+                related_verified: &evidence,
+                constitutional_conflict_uid: Some("AX-001"),
+            },
+        )
+        .expect("promote gen 1 with unit conflict");
+        let mid2 = match prom2 {
+            ShadowUpsertOutcome::PromotedToHitl { mutation_id, .. } => mutation_id,
+            other => panic!("expected PromotedToHitl gen 1, got {other:?}"),
+        };
+        let row2 = get_hitl_mutation_row(&conn, &mid2).unwrap().unwrap();
+        let gen_pos = row2
+            .reason
+            .find("[generation=1, prior=")
+            .unwrap_or_else(|| panic!("expected generation suffix in `{}`", row2.reason));
+        let prefix_300 = &row2.reason[..row2.reason.len().min(300)];
+        for flag in [
+            "verbatim=false",
+            "unit_conflict=true",
+            "constitutional_conflict=AX-001",
+            "source=auto_ingest_hook",
+        ] {
+            let pos = row2
+                .reason
+                .find(flag)
+                .unwrap_or_else(|| panic!("missing `{flag}` in `{}`", row2.reason));
+            assert!(
+                pos < gen_pos,
+                "`{flag}` must appear before `[generation=..., prior=...]`: {}",
+                row2.reason
+            );
+            assert!(
+                prefix_300.contains(flag),
+                "`{flag}` must stay visible inside first 300 chars: {prefix_300}"
+            );
+        }
     }
 }

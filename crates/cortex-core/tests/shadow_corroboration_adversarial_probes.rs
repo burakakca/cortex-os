@@ -54,6 +54,9 @@ fn input<'a>(
         origin_trace_id: None,
         model_id: "multilingual-e5-small-probe",
         now_iso: now,
+        source: None,
+        related_verified: &[],
+        constitutional_conflict_uid: None,
     }
 }
 
