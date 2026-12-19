@@ -138,6 +138,44 @@ fn merge_related_review_evidence(
     out
 }
 
+const PROVISIONAL_DEDUP_SCAN_LIMIT: i64 = 4096;
+
+/// Enumerate all deterministic Tier-1 `PROVISIONAL` UIDs that could represent an exact repeat of
+/// `(namespace, dedup_hex)` across conflict generations (`PROV-CONF`, `0..=MAX_SHADOW_GENERATIONS`),
+/// shadow promotion generations (`PROV-SHADOW` under `SHADOW_PROMOTE_DOMAIN`, `0..=MAX_SHADOW_GENERATIONS`),
+/// and the legacy consolidate domain (`SHADOW_CONSOLIDATE_LEGACY_DOMAIN`).
+fn deterministic_provisional_dedup_uids(namespace: &str, dedup_hex: &str) -> Vec<String> {
+    let mut uids = Vec::with_capacity((db::MAX_SHADOW_GENERATIONS as usize + 1) * 2 + 1);
+    uids.push(format!("PROV-CONF-{}", dedup_hex[..12].to_ascii_uppercase()));
+    for generation in 1..=db::MAX_SHADOW_GENERATIONS {
+        let gen_hex = db::shadow_ops::deterministic_shadow_id(
+            &format!("conflict-escalate-v1#g{generation}"),
+            namespace,
+            dedup_hex,
+        );
+        uids.push(format!("PROV-CONF-{}", gen_hex[..12].to_ascii_uppercase()));
+    }
+    let legacy_hex = db::shadow_ops::deterministic_shadow_id(
+        db::SHADOW_CONSOLIDATE_LEGACY_DOMAIN,
+        namespace,
+        dedup_hex,
+    );
+    uids.push(format!(
+        "PROV-SHADOW-{}",
+        legacy_hex[..12].to_ascii_uppercase()
+    ));
+    for generation in 0..=db::MAX_SHADOW_GENERATIONS {
+        let domain = if generation == 0 {
+            db::SHADOW_PROMOTE_DOMAIN.to_string()
+        } else {
+            format!("{}#g{generation}", db::SHADOW_PROMOTE_DOMAIN)
+        };
+        let gen_hex = db::shadow_ops::deterministic_shadow_id(&domain, namespace, dedup_hex);
+        uids.push(format!("PROV-SHADOW-{}", gen_hex[..12].to_ascii_uppercase()));
+    }
+    uids
+}
+
 enum ConflictStageResult {
     Created {
         node: Box<NodeRecord>,
@@ -364,6 +402,7 @@ impl CortexEngine {
             hitl_mutation_id: None,
             shadow_outcome: None,
             stage_error: None,
+            shadow_q8_decode_skips: 0,
         };
         let cleaned = match outcome {
             PrefilterOutcome::Pass { cleaned } => cleaned,
@@ -413,47 +452,54 @@ impl CortexEngine {
         let canon_now = db::canonicalize_shadow_utc_iso(now_iso)?;
         {
             let conn = self.cortex_pool.acquire()?;
-            // O(log N) point lookup for conflict-staged `PROV-CONF-<DEDUP12>` via UNIQUE(namespace, uid).
-            // Exclude PROVISIONAL rows whose promotion mutation was REJECTED/EXPIRED (with no live
-            // PENDING replacement) so re-utterances can proceed to generation re-escalation.
-            let prov_conf_uid = format!("PROV-CONF-{}", dedup_hex[..12].to_ascii_uppercase());
-            let prov_conf_dup: Option<(String, String)> =
-                rusqlite::OptionalExtension::optional(conn.query_row(
-                    "SELECT n.uid, n.body FROM nodes n
-                     WHERE n.namespace = ?1 AND n.uid = ?2 AND n.stage_status = 'ACTIVE'
-                       AND (
-                           n.epistemic_status != 'PROVISIONAL'
-                           OR EXISTS (
-                               SELECT 1 FROM pending_hitl_mutations m
-                               WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
-                                 AND m.target_rev_seq = n.rev_seq
-                                 AND m.requested_action = 'PROMOTE_TEACH_RULE'
-                                 AND m.status = 'PENDING'
-                           )
-                           OR NOT EXISTS (
-                               SELECT 1 FROM pending_hitl_mutations m
-                               WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
-                                 AND m.requested_action = 'PROMOTE_TEACH_RULE'
-                                 AND m.status IN ('REJECTED', 'EXPIRED')
-                           )
+            // O(log N) point lookups across all deterministic conflict & shadow UID families via
+            // UNIQUE(namespace, uid) before falling back to a bounded recency-ordered scan.
+            // Excludes PROVISIONAL rows whose promotion mutation was REJECTED/EXPIRED (with no
+            // live PENDING replacement) so re-utterances can advance to the next generation.
+            let mut det_stmt = conn.prepare(
+                "SELECT n.uid, n.body FROM nodes n
+                 WHERE n.namespace = ?1 AND n.uid = ?2 AND n.stage_status = 'ACTIVE'
+                   AND (
+                       n.epistemic_status != 'PROVISIONAL'
+                       OR EXISTS (
+                           SELECT 1 FROM pending_hitl_mutations m
+                           WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                             AND m.target_rev_seq = n.rev_seq
+                             AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                             AND m.status = 'PENDING'
                        )
-                     LIMIT 1",
-                    rusqlite::params![namespace, &prov_conf_uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                ))?;
-            if let Some((uid, body)) = prov_conf_dup
-                && normalize_unicode_lower(&body) == norm_raw
-            {
-                return Ok(drop_outcome(
-                    raw_display,
-                    UGateV2Decision::DropDuplicate {
-                        matched_uid: uid,
-                        s_hat: 1.0,
-                    },
-                ));
+                       OR NOT EXISTS (
+                           SELECT 1 FROM pending_hitl_mutations m
+                           WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                             AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                             AND m.status IN ('REJECTED', 'EXPIRED')
+                       )
+                   )
+                 LIMIT 1",
+            )?;
+            for det_uid in deterministic_provisional_dedup_uids(namespace, &dedup_hex) {
+                let det_dup: Option<(String, String)> =
+                    det_stmt
+                        .query_row(rusqlite::params![namespace, &det_uid], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .optional()?;
+                if let Some((uid, body)) = det_dup
+                    && normalize_unicode_lower(&body) == norm_raw
+                {
+                    return Ok(drop_outcome(
+                        raw_display,
+                        UGateV2Decision::DropDuplicate {
+                            matched_uid: uid,
+                            s_hat: 1.0,
+                        },
+                    ));
+                }
             }
-            // Indexed lookup restricted strictly to active non-rejected `PROVISIONAL` nodes
-            // (`idx_nodes_ns_stage_sens`), avoiding any scan over `HUMAN_VERIFIED` / `CONSTITUTIONAL` rows.
+            drop(det_stmt);
+            // Bounded recency-ordered lookup restricted strictly to active non-rejected
+            // `PROVISIONAL` nodes (`idx_nodes_ns_stage_sens`), catching custom/taught UIDs without
+            // scanning `HUMAN_VERIFIED` or `CONSTITUTIONAL` rows.
             let mut prov_stmt = conn.prepare(
                 "SELECT n.uid, n.body FROM nodes n
                  WHERE n.namespace = ?1 AND n.stage_status = 'ACTIVE' AND n.epistemic_status = 'PROVISIONAL'
@@ -472,9 +518,11 @@ impl CortexEngine {
                              AND m.status IN ('REJECTED', 'EXPIRED')
                        )
                    )
-                 LIMIT 256",
+                 ORDER BY n.rowid_id DESC
+                 LIMIT ?2",
             )?;
-            let mut prov_rows = prov_stmt.query(rusqlite::params![namespace])?;
+            let mut prov_rows =
+                prov_stmt.query(rusqlite::params![namespace, PROVISIONAL_DEDUP_SCAN_LIMIT])?;
             while let Some(row) = prov_rows.next()? {
                 let (uid, body): (String, String) = (row.get(0)?, row.get(1)?);
                 if normalize_unicode_lower(&body) == norm_raw {
@@ -602,8 +650,13 @@ impl CortexEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some();
-        let (mut staged_node_uid, mut hitl_mutation_id, mut shadow_outcome, mut stage_error) =
-            (None, None, None, None);
+        let (
+            mut staged_node_uid,
+            mut hitl_mutation_id,
+            mut shadow_outcome,
+            mut stage_error,
+            mut shadow_q8_decode_skips,
+        ) = (None, None, None, None, 0usize);
         match &decision {
             UGateV2Decision::DropNoise { .. } | UGateV2Decision::DropDuplicate { .. } => {}
             UGateV2Decision::EscalateConflict {
@@ -697,7 +750,7 @@ impl CortexEngine {
                     schema_v5::MAX_RELATED_RULE_CANDIDATES,
                 );
                 let conn = self.cortex_pool.acquire()?;
-                let upsert_res = db::upsert_or_corroborate_shadow_candidate(
+                let upsert_res = db::upsert_or_corroborate_shadow_candidate_with_stats(
                     &conn,
                     &ShadowUpsertInput {
                         namespace,
@@ -716,7 +769,8 @@ impl CortexEngine {
                     },
                 );
                 match upsert_res {
-                    Ok(out) => {
+                    Ok((out, q8_skips)) => {
+                        shadow_q8_decode_skips = q8_skips;
                         if let ShadowUpsertOutcome::PromotedToHitl {
                             ref node_uid,
                             ref mutation_id,
@@ -742,6 +796,7 @@ impl CortexEngine {
             hitl_mutation_id,
             shadow_outcome,
             stage_error,
+            shadow_q8_decode_skips,
         })
     }
 
@@ -1879,6 +1934,232 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 "Outbound webhook workers must enforce 30s timeouts.",
             ),
             "single trailing period on title must not produce double-period mismatch"
+        );
+    }
+
+    #[test]
+    fn provisional_dedup_covers_all_deterministic_uid_families_and_gt256_custom_and_q8_skips() {
+        let engine = CortexEngine::open_in_memory_with_embedder(Arc::new(RawBodyTestEmbedder))
+            .expect("open mock neural engine");
+        engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:prov-dedup-all";
+
+        let conf_g1_body = "Always enforce mutual TLS across internal gRPC endpoints.";
+        let shad_g1_body = "Never store plaintext API keys inside workspace configuration files.";
+        let shad_leg_body = "Always attach correlation trace headers to outbound webhook calls.";
+        let custom_body = "All database migrations must remain strictly backwards-compatible.";
+
+        let conf_g1_hex = exact_dedup_hash(ns, conf_g1_body);
+        let conf_g0_uid = format!("PROV-CONF-{}", conf_g1_hex[..12].to_ascii_uppercase());
+        let conf_g1_uid = format!(
+            "PROV-CONF-{}",
+            db::shadow_ops::deterministic_shadow_id("conflict-escalate-v1#g1", ns, &conf_g1_hex)
+                [..12]
+                .to_ascii_uppercase()
+        );
+
+        let shad_g1_hex = exact_dedup_hash(ns, shad_g1_body);
+        let shad_g0_uid = format!(
+            "PROV-SHADOW-{}",
+            db::shadow_ops::deterministic_shadow_id(db::SHADOW_PROMOTE_DOMAIN, ns, &shad_g1_hex)
+                [..12]
+                .to_ascii_uppercase()
+        );
+        let shad_g1_uid = format!(
+            "PROV-SHADOW-{}",
+            db::shadow_ops::deterministic_shadow_id(
+                &format!("{}#g1", db::SHADOW_PROMOTE_DOMAIN),
+                ns,
+                &shad_g1_hex
+            )[..12]
+                .to_ascii_uppercase()
+        );
+
+        let shad_leg_hex = exact_dedup_hash(ns, shad_leg_body);
+        let shad_leg_uid = format!(
+            "PROV-SHADOW-{}",
+            db::shadow_ops::deterministic_shadow_id(
+                db::SHADOW_CONSOLIDATE_LEGACY_DOMAIN,
+                ns,
+                &shad_leg_hex
+            )[..12]
+                .to_ascii_uppercase()
+        );
+
+        {
+            let conn = engine.cortex_pool().acquire().expect("conn");
+            let seed_prov = |uid: &str, body: &str| {
+                db::insert_node(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: NodeType::Rule,
+                        title: uid.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::TwoWayDoor,
+                        epistemic_status: EpistemicStatus::Provisional,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::LocalOnly),
+                        model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                        valid_from: "2026-12-06T10:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-12-06T10:00:00Z".to_string(),
+                    },
+                )
+                .expect("seed provisional")
+            };
+
+            // Seed custom PROVISIONAL node FIRST (before 320 fillers) to prove ORDER BY DESC LIMIT 4096 finds >256 rows.
+            let custom_rec = seed_prov("RULE-CUSTOM-EARLY", custom_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-CUSTOM-EARLY",
+                ns,
+                &custom_rec.uid,
+                custom_rec.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "mcp",
+                "taught",
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+
+            // Seed rejected gen-0 + pending gen-1 for PROV-CONF and PROV-SHADOW, plus legacy consolidate domain.
+            let cg0 = seed_prov(&conf_g0_uid, conf_g1_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-CG0",
+                ns,
+                &cg0.uid,
+                cg0.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "ugate",
+                "r0",
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+            db::reject_hitl_mutation(&conn, "HITL-CG0", "2026-12-06T10:01:00Z", "rejected").unwrap();
+            let cg1 = seed_prov(&conf_g1_uid, conf_g1_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-CG1",
+                ns,
+                &cg1.uid,
+                cg1.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "ugate",
+                "r1",
+                "2026-12-06T10:02:00Z",
+            )
+            .unwrap();
+
+            let sg0 = seed_prov(&shad_g0_uid, shad_g1_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-SG0",
+                ns,
+                &sg0.uid,
+                sg0.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "shadow",
+                "s0",
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+            db::reject_hitl_mutation(&conn, "HITL-SG0", "2026-12-06T10:01:00Z", "rejected").unwrap();
+            let sg1 = seed_prov(&shad_g1_uid, shad_g1_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-SG1",
+                ns,
+                &sg1.uid,
+                sg1.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "shadow",
+                "s1",
+                "2026-12-06T10:02:00Z",
+            )
+            .unwrap();
+
+            let sleg = seed_prov(&shad_leg_uid, shad_leg_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-SLEG",
+                ns,
+                &sleg.uid,
+                sleg.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "consolidate",
+                "legacy",
+                "2026-12-06T10:02:00Z",
+            )
+            .unwrap();
+
+            // Seed 320 newer filler PROVISIONAL nodes to push every target past the old 256 limit.
+            for idx in 0..320usize {
+                seed_prov(&format!("PROV-FILL-{idx:04}"), &format!("Filler provisional rule #{idx}."));
+            }
+
+            // Seed a dimension-mismatched 32-dim Q8 row in `shadow_rule_candidates` to verify Q8 decode-skip telemetry.
+            let mut v32 = vec![0.0f32; 32];
+            v32[0] = 1.0;
+            let q8_bad = db::encode_embedding_q8(&v32).unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES ('SHAD-DIM-MISMATCH', ?1, 'bad-dim-hash', 'Old model candidate.',
+                           0.9, ?2, 's0', 's0', 1, NULL,
+                           '2026-12-06T09:00:00Z', '2026-12-06T09:00:00Z', '2026-12-20T09:00:00Z')",
+                params![ns, q8_bad],
+            )
+            .unwrap();
+        }
+
+        for (body, expected_uid) in [
+            (conf_g1_body, conf_g1_uid.as_str()),
+            (shad_g1_body, shad_g1_uid.as_str()),
+            (shad_leg_body, shad_leg_uid.as_str()),
+            (custom_body, "RULE-CUSTOM-EARLY"),
+        ] {
+            let out = engine
+                .ingest_ugate_sentence(
+                    ns,
+                    body,
+                    "sess-check",
+                    IngestOrigin::AutoIngestHook,
+                    None,
+                    "2026-12-06T12:00:00Z",
+                )
+                .expect("ingest dedup check");
+            assert!(
+                matches!(
+                    out.decision,
+                    UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == expected_uid
+                ),
+                "expected DropDuplicate({expected_uid}) with >320 active PROVISIONAL rows, got {:?}",
+                out.decision
+            );
+        }
+
+        // Novel sentence triggers shadow cosine scan -> reports `shadow_q8_decode_skips == 1`.
+        let novel = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Never use `unwrap()` in request handlers.",
+                "sess-q8",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T12:05:00Z",
+            )
+            .expect("ingest novel with dim mismatch");
+        assert!(matches!(novel.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })));
+        assert_eq!(
+            novel.shadow_q8_decode_skips, 1,
+            "mismatched Q8 row must surface shadow_q8_decode_skips on UGateIngestOutcome"
         );
     }
 }

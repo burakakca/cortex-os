@@ -179,7 +179,8 @@ pub use db::{
     promote_teach_rule_in_tx, prune_expired_shadow_candidates, query_connection_pragmas,
     record_hitl_approval, reject_hitl_mutation, request_hitl_mutation_for_namespace_v5,
     restore_pre_v5_backup, run_cortex_gc, run_cortex_migrations,
-    upsert_or_corroborate_shadow_candidate, validate_supersedes_target_in_namespace,
+    upsert_or_corroborate_shadow_candidate, upsert_or_corroborate_shadow_candidate_with_stats,
+    validate_supersedes_target_in_namespace,
 };
 pub use ears_spec::{
     EarsPattern, EarsRequirement, parse_ears_spec_markdown, render_provisional_adr_from_ears,
@@ -503,6 +504,30 @@ use std::sync::Arc;
 /// (`"3.3.0-FINAL"`, `Axis 2` storage & wire schema contract).
 pub const CORTEX_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn sanitize_stderr_label(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UGateIngestOutcome {
     pub sentence: String,
@@ -517,6 +542,10 @@ pub struct UGateIngestOutcome {
     /// ingestion can continue advancing the watermark for subsequent sentences.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_error: Option<String>,
+    /// Number of active `shadow_rule_candidates` rows skipped during Q8 cosine matching due to
+    /// embedding dimension mismatch against the active embedder.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub shadow_q8_decode_skips: usize,
 }
 
 /// High-level crash-consistent hybrid memory & Exocortex engine uniting `cortex.sqlite`,
@@ -532,6 +561,7 @@ pub struct CortexEngine {
     constitution: ArcSwap<Constitution>,
     snapshot_path: Option<PathBuf>,
     snapshot_mac_key: Option<[u8; 32]>,
+    shadow_buffer_purged_on_model_change: usize,
 }
 
 impl CortexEngine {
@@ -574,7 +604,7 @@ impl CortexEngine {
             None => None,
         };
 
-        let rcu = {
+        let (rcu, shadow_buffer_purged_on_model_change) = {
             let conn = cortex_pool.acquire()?;
             let active_model_id = embedder.model_id();
             let meta = db::read_cortex_meta(&conn)?;
@@ -591,15 +621,56 @@ impl CortexEngine {
                 _ => false,
             };
 
+            let mut purged = 0usize;
             if meta_mismatch || snapshot_mismatch {
                 // Reject any stale snapshot cleanly and re-embed all active nodes from `cortex.sqlite`
                 // using the active embedder so vector spaces are never silently mixed (`H14`, `ADR-0006`).
                 let rebuilt = recover_rcu_index_from_wal(&conn, embedder.as_ref(), None, None)?;
                 if meta_mismatch {
-                    conn.execute(
-                        "UPDATE cortex_meta SET model_id = ?1 WHERE id = 1",
-                        rusqlite::params![active_model_id],
-                    )?;
+                    conn.execute_batch("BEGIN IMMEDIATE;")?;
+                    let tx_res = (|| -> rusqlite::Result<(usize, String)> {
+                        // Re-read `cortex_meta.model_id` inside `BEGIN IMMEDIATE` so concurrent
+                        // openers racing on a model upgrade never wipe freshly staged rows written
+                        // under the new neural model.
+                        let live_model_id: String = conn.query_row(
+                            "SELECT model_id FROM cortex_meta WHERE id = 1",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        if live_model_id == active_model_id {
+                            return Ok((0, live_model_id));
+                        }
+                        let deleted = if embedder.is_neural_e5() {
+                            conn.execute("DELETE FROM shadow_rule_candidates", [])?
+                        } else {
+                            0
+                        };
+                        conn.execute(
+                            "UPDATE cortex_meta SET model_id = ?1 WHERE id = 1",
+                            rusqlite::params![active_model_id],
+                        )?;
+                        Ok((deleted, live_model_id))
+                    })();
+                    match tx_res {
+                        Ok((deleted, prev_model_id)) => {
+                            if let Err(err) = conn.execute_batch("COMMIT;") {
+                                let _ = conn.execute_batch("ROLLBACK;");
+                                return Err(err.into());
+                            }
+                            purged = deleted;
+                            if purged > 0 {
+                                eprintln!(
+                                    "cortex-core: purged {purged} shadow_rule_candidates row(s) after neural model_id change ({} -> {})",
+                                    sanitize_stderr_label(&prev_model_id),
+                                    sanitize_stderr_label(active_model_id),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                            return Err(err.into());
+                        }
+                    }
                 }
                 if let (Some(path), Some(key)) = (snapshot_path, mac_key.as_ref()) {
                     let rebuilt_snap = rebuilt.load_snapshot();
@@ -607,9 +678,12 @@ impl CortexEngine {
                         write_verified_snapshot(path, key, &rebuilt_snap)?;
                     }
                 }
-                rebuilt
+                (rebuilt, purged)
             } else {
-                recover_rcu_index_from_wal(&conn, embedder.as_ref(), snapshot_path, mac_key.as_ref())?
+                (
+                    recover_rcu_index_from_wal(&conn, embedder.as_ref(), snapshot_path, mac_key.as_ref())?,
+                    0,
+                )
             }
         };
 
@@ -623,6 +697,7 @@ impl CortexEngine {
             constitution: ArcSwap::from_pointee(Constitution::default_profile()),
             snapshot_path: snapshot_path.map(Path::to_path_buf),
             snapshot_mac_key: mac_key,
+            shadow_buffer_purged_on_model_change,
         })
     }
 
@@ -653,7 +728,15 @@ impl CortexEngine {
             constitution: ArcSwap::from_pointee(Constitution::default_profile()),
             snapshot_path: None,
             snapshot_mac_key: None,
+            shadow_buffer_purged_on_model_change: 0,
         })
+    }
+
+    /// Number of `shadow_rule_candidates` rows atomically purged on open because a neural embedder
+    /// encountered a `cortex_meta.model_id` change (preventing cross-model Q8 cosine mixing).
+    #[inline]
+    pub fn shadow_buffer_purged_on_model_change(&self) -> usize {
+        self.shadow_buffer_purged_on_model_change
     }
 
     pub fn cortex_pool(&self) -> &SqlitePool {
@@ -2084,6 +2167,180 @@ mod h19_engine_tests {
             err.to_string().contains("simulated embedder read I/O error"),
             "unexpected error: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_embedder_atomically_purges_shadow_buffer_only_on_neural_model_change() {
+        struct NamedNeuralEmbedder(&'static str);
+        impl Embedder for NamedNeuralEmbedder {
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn model_id(&self) -> &str {
+                self.0
+            }
+            fn embed_query(&self, _query: &str) -> Vec<f32> {
+                let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+                v[0] = 1.0;
+                v
+            }
+            fn embed_passage(&self, title: &str, _body: &str) -> Vec<f32> {
+                self.embed_query(title)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "cx_model_drift_purge_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex.sqlite");
+
+        // 1. Open with neural model A and seed 3 rows in `shadow_rule_candidates`.
+        let eng_a = CortexEngine::open_with_embedder(
+            &db_path,
+            None,
+            None,
+            None,
+            2,
+            Arc::new(NamedNeuralEmbedder("neural-e5-model-a")),
+        )
+        .expect("open model A");
+        assert_eq!(eng_a.shadow_buffer_purged_on_model_change(), 0);
+        {
+            let conn = eng_a.cortex_pool().acquire().expect("conn");
+            for i in 0..3usize {
+                let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+                v[i] = 1.0;
+                db::upsert_or_corroborate_shadow_candidate(
+                    &conn,
+                    &db::ShadowUpsertInput {
+                        namespace: "ws:drift",
+                        dedup_hash: &format!("h-drift-{i}"),
+                        text: &format!("Standing rule candidate {i}."),
+                        decision_score: 0.9,
+                        embedding_f32: &v,
+                        session_id: "sess-a",
+                        is_subagent: false,
+                        origin_trace_id: None,
+                        model_id: "neural-e5-model-a",
+                        now_iso: "2026-12-01T10:00:00Z",
+                        source: None,
+                        related_verified: &[],
+                        constitutional_conflict_uid: None,
+                    },
+                )
+                .expect("seed shadow row");
+            }
+            assert_eq!(db::list_shadow_candidates(&conn, "ws:drift", None, 10).unwrap().len(), 3);
+        }
+        drop(eng_a);
+
+        // 2. Re-open with same neural model A -> zero purge, all 3 rows survive.
+        let eng_a2 = CortexEngine::open_with_embedder(
+            &db_path,
+            None,
+            None,
+            None,
+            2,
+            Arc::new(NamedNeuralEmbedder("neural-e5-model-a")),
+        )
+        .expect("re-open model A");
+        assert_eq!(eng_a2.shadow_buffer_purged_on_model_change(), 0);
+        {
+            let conn = eng_a2.cortex_pool().acquire().expect("conn");
+            assert_eq!(db::list_shadow_candidates(&conn, "ws:drift", None, 10).unwrap().len(), 3);
+        }
+        drop(eng_a2);
+
+        // 3. Re-open with DeterministicEmbedder -> does NOT purge shadow rows.
+        let eng_det = CortexEngine::open_with_embedder(
+            &db_path,
+            None,
+            None,
+            None,
+            2,
+            Arc::new(DeterministicEmbedder::default()),
+        )
+        .expect("open deterministic");
+        assert_eq!(eng_det.shadow_buffer_purged_on_model_change(), 0);
+        {
+            let conn = eng_det.cortex_pool().acquire().expect("conn");
+            assert_eq!(db::list_shadow_candidates(&conn, "ws:drift", None, 10).unwrap().len(), 3);
+            assert_eq!(db::read_cortex_meta(&conn).unwrap().model_id, MODEL_ID_DETERMINISTIC);
+        }
+        drop(eng_det);
+
+        // 4. Re-open with neural model B -> atomically purges all 3 shadow rows and updates cortex_meta.
+        let eng_b = CortexEngine::open_with_embedder(
+            &db_path,
+            None,
+            None,
+            None,
+            2,
+            Arc::new(NamedNeuralEmbedder("neural-e5-model-b")),
+        )
+        .expect("open model B");
+        assert_eq!(eng_b.shadow_buffer_purged_on_model_change(), 3);
+        {
+            let conn = eng_b.cortex_pool().acquire().expect("conn");
+            assert!(
+                db::list_shadow_candidates(&conn, "ws:drift", None, 10)
+                    .unwrap()
+                    .is_empty(),
+                "neural model change must purge stale shadow_rule_candidates"
+            );
+            assert_eq!(db::read_cortex_meta(&conn).unwrap().model_id, "neural-e5-model-b");
+            // Seed 1 row under model B, then switch directly to neural model C (without deterministic intermediary).
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            v[7] = 1.0;
+            db::upsert_or_corroborate_shadow_candidate(
+                &conn,
+                &db::ShadowUpsertInput {
+                    namespace: "ws:drift",
+                    dedup_hash: "h-drift-b",
+                    text: "Standing rule candidate under model B.",
+                    decision_score: 0.9,
+                    embedding_f32: &v,
+                    session_id: "sess-b",
+                    is_subagent: false,
+                    origin_trace_id: None,
+                    model_id: "neural-e5-model-b",
+                    now_iso: "2026-12-02T10:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
+                },
+            )
+            .expect("seed model B shadow row");
+        }
+        drop(eng_b);
+
+        // 5. Direct neural-B -> neural-C transition atomically purges model-B row and updates cortex_meta.
+        let eng_c = CortexEngine::open_with_embedder(
+            &db_path,
+            None,
+            None,
+            None,
+            2,
+            Arc::new(NamedNeuralEmbedder("neural-e5-model-c")),
+        )
+        .expect("open model C");
+        assert_eq!(eng_c.shadow_buffer_purged_on_model_change(), 1);
+        {
+            let conn = eng_c.cortex_pool().acquire().expect("conn");
+            assert!(db::list_shadow_candidates(&conn, "ws:drift", None, 10).unwrap().is_empty());
+            assert_eq!(db::read_cortex_meta(&conn).unwrap().model_id, "neural-e5-model-c");
+        }
+        drop(eng_c);
+
+        assert_eq!(
+            sanitize_stderr_label("model\x1b[31m\u{202E}\u{2066}\u{2028}ok"),
+            "model?[31m???ok"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

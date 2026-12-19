@@ -18,7 +18,7 @@ use crate::schema::{
 };
 use crate::schema_v5::{
     SHADOW_CORROBORATION_COSINE_THRESHOLD, SHADOW_MAX_ROWS_PER_NAMESPACE,
-    SHADOW_PROMOTE_HIT_THRESHOLD, SHADOW_TTL_DAYS,
+    SHADOW_MAX_UNCORROBORATED_PER_SESSION, SHADOW_PROMOTE_HIT_THRESHOLD, SHADOW_TTL_DAYS,
 };
 use crate::tensor::{
     Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, cosine_similarity, dequantize_row_q8_0, quantize_row_q8_0,
@@ -167,6 +167,9 @@ pub enum ShadowUpsertOutcome {
         node_uid: String,
         mutation_id: String,
     },
+    /// Insert skipped without eviction because either the per-session uncorroborated quota (`32`)
+    /// or the namespace row cap (`256`) is full with protected or higher-ranked candidates.
+    SkippedCapFull,
 }
 
 /// Encode an `f32` embedding (length > 0 and multiple of `32`) into `Q8_0` bytes.
@@ -698,7 +701,7 @@ fn find_exact_or_cosine_match(
     dedup_hash: &str,
     embedding_f32: &[f32],
     now_iso: &str,
-) -> rusqlite::Result<Option<(ShadowCandidateRow, f32)>> {
+) -> rusqlite::Result<(Option<(ShadowCandidateRow, f32)>, usize)> {
     let exact: Option<ShadowCandidateRow> = conn
         .query_row(
             "SELECT candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
@@ -711,13 +714,15 @@ fn find_exact_or_cosine_match(
         )
         .optional()?;
     if let Some(row) = exact {
-        return Ok(Some((row, 1.0f32)));
+        return Ok((Some((row, 1.0f32)), 0));
     }
 
     let active_rows = list_shadow_candidates(conn, namespace, Some(now_iso), SHADOW_MAX_ROWS_PER_NAMESPACE)?;
     let mut best: Option<(ShadowCandidateRow, f32)> = None;
+    let mut q8_decode_skips = 0usize;
     for row in active_rows {
         let Some(decoded) = decode_embedding_q8(&row.embedding_q8, embedding_f32.len()) else {
+            q8_decode_skips = q8_decode_skips.saturating_add(1);
             continue;
         };
         let cos = cosine_similarity(embedding_f32, &decoded);
@@ -727,35 +732,201 @@ fn find_exact_or_cosine_match(
             best = Some((row, cos));
         }
     }
-    Ok(best)
+    Ok((best, q8_decode_skips))
 }
 
-fn enforce_namespace_row_cap(conn: &Connection, namespace: &str) -> rusqlite::Result<()> {
-    let active_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM shadow_rule_candidates WHERE namespace = ?1",
-        params![namespace],
-        |r| r.get(0),
-    )?;
-    let cap = SHADOW_MAX_ROWS_PER_NAMESPACE as i64;
-    if active_count >= cap {
-        conn.execute(
-            "DELETE FROM shadow_rule_candidates
-             WHERE candidate_id IN (
-                 SELECT candidate_id FROM shadow_rule_candidates WHERE namespace = ?1
-                 ORDER BY decision_score ASC, updated_at ASC, candidate_id ASC LIMIT ?2
-             )",
-            params![namespace, active_count - cap + 1],
-        )?;
+fn canonicalize_row_ts_for_cmp(raw: &str) -> String {
+    canonicalize_shadow_utc_iso(raw).unwrap_or_else(|_| raw.to_string())
+}
+
+#[inline]
+fn normalize_score_for_cmp(score: f64) -> f64 {
+    if score.is_nan() {
+        f64::NEG_INFINITY
+    } else if score == 0.0 {
+        0.0
+    } else {
+        score
     }
-    Ok(())
+}
+
+/// Returns `true` iff newcomer `(new_now, new_score)` strictly outranks an existing row's
+/// canonical `(row_canon_updated_at, row_score)` (used by the per-session uncorroborated quota).
+fn newcomer_strictly_outranks_row(
+    new_now: &str,
+    new_score: f64,
+    row_canon_updated_at: &str,
+    row_score: f64,
+) -> bool {
+    match new_now.cmp(row_canon_updated_at) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => new_score.total_cmp(&row_score) == std::cmp::Ordering::Greater,
+    }
+}
+
+/// Returns `true` iff an existing unprotected row's canonical `(row_canon_updated_at, row_score)`
+/// ranks strictly ahead of newcomer `(new_now, new_score)` (used by the namespace 256-row cap).
+fn row_strictly_outranks_newcomer(
+    row_canon_updated_at: &str,
+    row_score: f64,
+    new_now: &str,
+    new_score: f64,
+) -> bool {
+    match row_canon_updated_at.cmp(new_now) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => row_score.total_cmp(&new_score) == std::cmp::Ordering::Greater,
+    }
+}
+
+struct CapRowMeta {
+    candidate_id: String,
+    first_session_id: String,
+    hit_count: i64,
+    has_promoted_mutation: bool,
+    canon_updated_at: String,
+    decision_score: f64,
+}
+
+impl CapRowMeta {
+    #[inline]
+    fn is_protected(&self) -> bool {
+        self.hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD || self.has_promoted_mutation
+    }
+}
+
+/// Enforce the per-session uncorroborated quota (`32`) and namespace row cap (`256`) using a
+/// single namespace scan and canonical UTC timestamp + normalized score ordering (immune to
+/// legacy `.nnnnnnnnnZ` / space-separated ASCII collation drift).
+///
+/// Returns `Ok(true)` when room is available (evicting only after both caps validate: strictly
+/// weaker own rows at the 32-row per-session quota, and unprotected non-strictly-higher-ranked
+/// rows at the 256-row namespace cap), or `Ok(false)` when the insert must be skipped
+/// (`ShadowUpsertOutcome::SkippedCapFull`) with zero rows deleted.
+fn enforce_namespace_row_cap(
+    conn: &Connection,
+    namespace: &str,
+    session_id: &str,
+    canon_now: &str,
+    decision_score: f64,
+) -> rusqlite::Result<bool> {
+    let new_score = normalize_score_for_cmp(decision_score);
+    let mut stmt = conn.prepare(
+        "SELECT candidate_id, first_session_id, hit_count,
+                promoted_mutation_id IS NOT NULL, updated_at, decision_score
+         FROM shadow_rule_candidates
+         WHERE namespace = ?1",
+    )?;
+    let rows: Vec<CapRowMeta> = stmt
+        .query_map(params![namespace], |r| {
+            let updated_at: String = r.get(4)?;
+            let score: f64 = r.get(5)?;
+            Ok(CapRowMeta {
+                candidate_id: r.get(0)?,
+                first_session_id: r.get(1)?,
+                hit_count: r.get(2)?,
+                has_promoted_mutation: r.get(3)?,
+                canon_updated_at: canonicalize_row_ts_for_cmp(&updated_at),
+                decision_score: normalize_score_for_cmp(score),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    let mut evicted = vec![false; rows.len()];
+    let mut evicted_count = 0usize;
+
+    let mut own_indices: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.first_session_id == session_id && r.hit_count == 1 && !r.has_promoted_mutation
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if own_indices.len() >= SHADOW_MAX_UNCORROBORATED_PER_SESSION {
+        own_indices.sort_by(|&a, &b| {
+            let (ra, rb) = (&rows[a], &rows[b]);
+            ra.canon_updated_at
+                .cmp(&rb.canon_updated_at)
+                .then_with(|| ra.decision_score.total_cmp(&rb.decision_score))
+                .then_with(|| ra.candidate_id.cmp(&rb.candidate_id))
+        });
+        let need_own = own_indices.len() - SHADOW_MAX_UNCORROBORATED_PER_SESSION + 1;
+        for &idx in &own_indices[..need_own] {
+            let r = &rows[idx];
+            if !newcomer_strictly_outranks_row(
+                canon_now,
+                new_score,
+                &r.canon_updated_at,
+                r.decision_score,
+            ) {
+                return Ok(false);
+            }
+            evicted[idx] = true;
+            evicted_count += 1;
+        }
+    }
+
+    let remaining_after_own = rows.len().saturating_sub(evicted_count);
+    if remaining_after_own >= SHADOW_MAX_ROWS_PER_NAMESPACE {
+        let mut rem_indices: Vec<usize> = (0..rows.len()).filter(|&i| !evicted[i]).collect();
+        rem_indices.sort_by(|&a, &b| {
+            let (ra, rb) = (&rows[a], &rows[b]);
+            ra.is_protected()
+                .cmp(&rb.is_protected())
+                .then_with(|| ra.canon_updated_at.cmp(&rb.canon_updated_at))
+                .then_with(|| ra.decision_score.total_cmp(&rb.decision_score))
+                .then_with(|| ra.candidate_id.cmp(&rb.candidate_id))
+        });
+        let need_ns = remaining_after_own - SHADOW_MAX_ROWS_PER_NAMESPACE + 1;
+        if rem_indices.len() < need_ns {
+            return Ok(false);
+        }
+        for &idx in &rem_indices[..need_ns] {
+            let r = &rows[idx];
+            if r.is_protected()
+                || row_strictly_outranks_newcomer(
+                    &r.canon_updated_at,
+                    r.decision_score,
+                    canon_now,
+                    new_score,
+                )
+            {
+                return Ok(false);
+            }
+            evicted[idx] = true;
+        }
+    }
+
+    for (idx, r) in rows.iter().enumerate() {
+        if evicted[idx] {
+            conn.execute(
+                "DELETE FROM shadow_rule_candidates WHERE candidate_id = ?1 AND namespace = ?2",
+                params![r.candidate_id, namespace],
+            )?;
+        }
+    }
+    Ok(true)
 }
 
 /// Atomically stage or corroborate a passive rule candidate inside `shadow_rule_candidates`
-/// (`ADR-0009` §2, `AC-06.1` subagent quarantine, `256` rows/ns cap, `14`-day TTL).
+/// (`ADR-0009` §2, `AC-06.1` subagent quarantine, `32` uncorroborated rows/session quota,
+/// `256` rows/ns cap, `14`-day TTL).
 pub fn upsert_or_corroborate_shadow_candidate(
     conn: &Connection,
     input: &ShadowUpsertInput<'_>,
 ) -> rusqlite::Result<ShadowUpsertOutcome> {
+    upsert_or_corroborate_shadow_candidate_with_stats(conn, input).map(|(outcome, _)| outcome)
+}
+
+/// Same as [`upsert_or_corroborate_shadow_candidate`], also returning the number of active
+/// shadow candidates skipped during Q8 cosine matching due to embedding dimension mismatch.
+pub fn upsert_or_corroborate_shadow_candidate_with_stats(
+    conn: &Connection,
+    input: &ShadowUpsertInput<'_>,
+) -> rusqlite::Result<(ShadowUpsertOutcome, usize)> {
     let ns = input.namespace.trim();
     if ns.is_empty() {
         return Err(msg_err_to_sqlite("NAMESPACE_BOLA_DENIED: shadow candidate requires verified non-empty namespace"));
@@ -765,7 +936,7 @@ pub fn upsert_or_corroborate_shadow_candidate(
         return Err(msg_err_to_sqlite("INVALID_SHADOW_CANDIDATE: non-empty dedup_hash/text/session_id and finite score required"));
     }
     if input.is_subagent || input.origin_trace_id.map(str::trim).filter(|s| !s.is_empty()).is_some() {
-        return Ok(ShadowUpsertOutcome::SubagentQuarantined);
+        return Ok((ShadowUpsertOutcome::SubagentQuarantined, 0));
     }
 
     let embedding_q8 = encode_embedding_q8(input.embedding_f32)?;
@@ -774,17 +945,20 @@ pub fn upsert_or_corroborate_shadow_candidate(
     let use_savepoint = !conn.is_autocommit();
     conn.execute_batch(if use_savepoint { "SAVEPOINT cortex_shadow_upsert;" } else { "BEGIN IMMEDIATE;" })?;
 
-    let tx_res = (|| -> rusqlite::Result<ShadowUpsertOutcome> {
+    let tx_res = (|| -> rusqlite::Result<(ShadowUpsertOutcome, usize)> {
         let _ = prune_expired_shadow_candidates(conn, Some(ns), &canon_now)?;
-        if let Some((matched, cosine)) =
-            find_exact_or_cosine_match(conn, ns, dedup_hash, input.embedding_f32, &canon_now)?
-        {
+        let (matched_opt, q8_skips) =
+            find_exact_or_cosine_match(conn, ns, dedup_hash, input.embedding_f32, &canon_now)?;
+        if let Some((matched, cosine)) = matched_opt {
             if matched.last_session_id == session_id {
-                return Ok(ShadowUpsertOutcome::DuplicateSameSession {
-                    candidate_id: matched.candidate_id,
-                    hit_count: matched.hit_count,
-                    cosine,
-                });
+                return Ok((
+                    ShadowUpsertOutcome::DuplicateSameSession {
+                        candidate_id: matched.candidate_id,
+                        hit_count: matched.hit_count,
+                        cosine,
+                    },
+                    q8_skips,
+                ));
             }
             let new_hit_count = matched.hit_count.saturating_add(1);
             conn.execute(
@@ -852,13 +1026,16 @@ pub fn upsert_or_corroborate_shadow_candidate(
                              WHERE candidate_id = ?1 AND namespace = ?2",
                             params![matched.candidate_id, ns, mutation_id, &canon_now],
                         )?;
-                        return Ok(ShadowUpsertOutcome::PromotedToHitl {
-                            candidate_id: matched.candidate_id,
-                            hit_count: new_hit_count,
-                            cosine,
-                            node_uid,
-                            mutation_id,
-                        });
+                        return Ok((
+                            ShadowUpsertOutcome::PromotedToHitl {
+                                candidate_id: matched.candidate_id,
+                                hit_count: new_hit_count,
+                                cosine,
+                                node_uid,
+                                mutation_id,
+                            },
+                            q8_skips,
+                        ));
                     }
                     ShadowPromotionResult::ExistingPending { mutation_id, .. } => {
                         conn.execute(
@@ -866,12 +1043,15 @@ pub fn upsert_or_corroborate_shadow_candidate(
                              WHERE candidate_id = ?1 AND namespace = ?2",
                             params![matched.candidate_id, ns, mutation_id, &canon_now],
                         )?;
-                        return Ok(ShadowUpsertOutcome::Corroborated {
-                            candidate_id: matched.candidate_id,
-                            hit_count: new_hit_count,
-                            cosine,
-                            already_promoted_mutation_id: Some(mutation_id),
-                        });
+                        return Ok((
+                            ShadowUpsertOutcome::Corroborated {
+                                candidate_id: matched.candidate_id,
+                                hit_count: new_hit_count,
+                                cosine,
+                                already_promoted_mutation_id: Some(mutation_id),
+                            },
+                            q8_skips,
+                        ));
                     }
                     ShadowPromotionResult::AlreadyVerified {
                         approved_mutation_id,
@@ -884,32 +1064,43 @@ pub fn upsert_or_corroborate_shadow_candidate(
                                 params![matched.candidate_id, ns, mid, &canon_now],
                             )?;
                         }
-                        return Ok(ShadowUpsertOutcome::Corroborated {
-                            candidate_id: matched.candidate_id,
-                            hit_count: new_hit_count,
-                            cosine,
-                            already_promoted_mutation_id: approved_mutation_id,
-                        });
+                        return Ok((
+                            ShadowUpsertOutcome::Corroborated {
+                                candidate_id: matched.candidate_id,
+                                hit_count: new_hit_count,
+                                cosine,
+                                already_promoted_mutation_id: approved_mutation_id,
+                            },
+                            q8_skips,
+                        ));
                     }
                     ShadowPromotionResult::Exhausted => {
-                        return Ok(ShadowUpsertOutcome::Corroborated {
-                            candidate_id: matched.candidate_id,
-                            hit_count: new_hit_count,
-                            cosine,
-                            already_promoted_mutation_id: None,
-                        });
+                        return Ok((
+                            ShadowUpsertOutcome::Corroborated {
+                                candidate_id: matched.candidate_id,
+                                hit_count: new_hit_count,
+                                cosine,
+                                already_promoted_mutation_id: None,
+                            },
+                            q8_skips,
+                        ));
                     }
                 }
             }
-            return Ok(ShadowUpsertOutcome::Corroborated {
-                candidate_id: matched.candidate_id,
-                hit_count: new_hit_count,
-                cosine,
-                already_promoted_mutation_id: matched.promoted_mutation_id,
-            });
+            return Ok((
+                ShadowUpsertOutcome::Corroborated {
+                    candidate_id: matched.candidate_id,
+                    hit_count: new_hit_count,
+                    cosine,
+                    already_promoted_mutation_id: matched.promoted_mutation_id,
+                },
+                q8_skips,
+            ));
         }
 
-        enforce_namespace_row_cap(conn, ns)?;
+        if !enforce_namespace_row_cap(conn, ns, session_id, &canon_now, input.decision_score)? {
+            return Ok((ShadowUpsertOutcome::SkippedCapFull, q8_skips));
+        }
         let id_hex = deterministic_shadow_id("shadow-candidate-v1", ns, dedup_hash);
         let candidate_id = format!("SHAD-{}", &id_hex[..20]);
         conn.execute(
@@ -920,7 +1111,7 @@ pub fn upsert_or_corroborate_shadow_candidate(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1, NULL, ?8, ?8, ?9)",
             params![candidate_id, ns, dedup_hash, text, input.decision_score, embedding_q8, session_id, &canon_now, &expires_at],
         )?;
-        Ok(ShadowUpsertOutcome::Inserted { candidate_id })
+        Ok((ShadowUpsertOutcome::Inserted { candidate_id }, q8_skips))
     })();
 
     let rollback_sql = if use_savepoint {
@@ -1929,5 +2120,479 @@ mod tests {
                 "`{flag}` must stay visible inside first 300 chars: {prefix_300}"
             );
         }
+    }
+
+    #[test]
+    fn shadow_per_session_quota_256_protection_and_q8_decode_skip_telemetry() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        let make_orth_vec = |dim: usize, idx: usize| {
+            let mut v = vec![0.0f32; dim];
+            v[idx % dim] = 1.0;
+            v
+        };
+
+        // 1. Per-session uncorroborated quota (32): same-second burst skips <= weakest score,
+        //    evicts weakest own row when strictly higher score or newer timestamp arrives, and
+        //    never evicts for older timestamps.
+        let ns_sess = "ws:quota-sess";
+        for i in 0..SHADOW_MAX_UNCORROBORATED_PER_SESSION {
+            let v = make_orth_vec(64, i);
+            let score = if i == 5 { 0.70 } else { 0.85 };
+            let out = upsert_or_corroborate_shadow_candidate(
+                &conn,
+                &ShadowUpsertInput {
+                    namespace: ns_sess,
+                    dedup_hash: &format!("hs-{i:02}"),
+                    text: &format!("Session rule {i}."),
+                    decision_score: score,
+                    embedding_f32: &v,
+                    session_id: "sess-a",
+                    is_subagent: false,
+                    origin_trace_id: None,
+                    model_id: "m1",
+                    now_iso: "2026-11-01T10:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
+                },
+            )
+            .expect("seed 32 own rows");
+            assert!(matches!(out, ShadowUpsertOutcome::Inserted { .. }));
+        }
+        // Same-second weaker (0.60) and equal (0.70) newcomers do not outrank weakest -> SkippedCapFull.
+        for (tag, score, ts) in [
+            ("hs-weaker", 0.60, "2026-11-01T10:00:00Z"),
+            ("hs-tie", 0.70, "2026-11-01T10:00:00Z"),
+            ("hs-older", 0.99, "2026-11-01T09:59:59Z"),
+        ] {
+            let v = make_orth_vec(64, 40);
+            let out = upsert_or_corroborate_shadow_candidate(
+                &conn,
+                &ShadowUpsertInput {
+                    namespace: ns_sess,
+                    dedup_hash: tag,
+                    text: "Should be skipped.",
+                    decision_score: score,
+                    embedding_f32: &v,
+                    session_id: "sess-a",
+                    is_subagent: false,
+                    origin_trace_id: None,
+                    model_id: "m1",
+                    now_iso: ts,
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
+                },
+            )
+            .expect("quota skip");
+            assert_eq!(out, ShadowUpsertOutcome::SkippedCapFull, "{tag}");
+        }
+        assert!(
+            list_shadow_candidates(&conn, ns_sess, None, 100)
+                .unwrap()
+                .iter()
+                .any(|r| r.dedup_hash == "hs-05"),
+            "weakest own row must remain untouched when newcomers do not outrank it"
+        );
+        // Same-second strictly higher score (0.95 > 0.70) evicts hs-05 cleanly.
+        let v_hi = make_orth_vec(64, 41);
+        let out_hi = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_sess,
+                dedup_hash: "hs-higher",
+                text: "High-priority same-second rule.",
+                decision_score: 0.95,
+                embedding_f32: &v_hi,
+                session_id: "sess-a",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-01T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("higher score evicts weakest own");
+        assert!(matches!(out_hi, ShadowUpsertOutcome::Inserted { .. }));
+        let sess_rows = list_shadow_candidates(&conn, ns_sess, None, 100).unwrap();
+        assert_eq!(sess_rows.len(), SHADOW_MAX_UNCORROBORATED_PER_SESSION);
+        assert!(sess_rows.iter().all(|r| r.dedup_hash != "hs-05"));
+        assert!(sess_rows.iter().any(|r| r.dedup_hash == "hs-higher"));
+
+        // 2. 256-row cap with 256 protected (corroborated/promoted) rows -> SkippedCapFull, 0 evictions.
+        let ns_prot = "ws:cap-protected";
+        let q8_32 = encode_embedding_q8(&basis_vec(0)).unwrap();
+        let exp = compute_shadow_expires_at("2026-11-01T00:00:00Z").unwrap();
+        for i in 0..SHADOW_MAX_ROWS_PER_NAMESPACE {
+            let (hits, prom_mid): (i64, Option<String>) = if i % 2 == 0 {
+                (2, None)
+            } else {
+                (1, Some(format!("HITL-SHADOW-{i:012x}")))
+            };
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, 0.50, ?5, 's0', 's1', ?6, ?7,
+                           '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', ?8)",
+                params![
+                    format!("SHAD-PROT-{i:03}"),
+                    ns_prot,
+                    format!("hp-{i:03}"),
+                    format!("Protected rule {i}."),
+                    q8_32,
+                    hits,
+                    prom_mid,
+                    exp
+                ],
+            )
+            .expect("seed protected row");
+        }
+        let mut orth_32 = vec![0.0f32; 32];
+        orth_32[29] = 1.0;
+        let out_prot = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_prot,
+                dedup_hash: "hp-newcomer",
+                text: "Newcomer must not evict protected rows.",
+                decision_score: 0.99,
+                embedding_f32: &orth_32,
+                session_id: "s-fresh",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-05T00:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("protected cap skip");
+        assert_eq!(out_prot, ShadowUpsertOutcome::SkippedCapFull);
+        assert_eq!(
+            list_shadow_candidates(&conn, ns_prot, None, 300).unwrap().len(),
+            SHADOW_MAX_ROWS_PER_NAMESPACE
+        );
+
+        // 3. 256-row cap newcomer-aware check: weakest unprotected row strictly ahead of newcomer
+        //    skips insert without eviction; equal/weaker row is evicted cleanly.
+        let ns_new = "ws:cap-newcomer";
+        for i in 0..SHADOW_MAX_ROWS_PER_NAMESPACE {
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, 0.90, ?5, ?6, ?6, 1, NULL,
+                           '2026-11-05T12:00:00Z', '2026-11-05T12:00:00Z', '2026-11-19T12:00:00Z')",
+                params![
+                    format!("SHAD-NEW-{i:03}"),
+                    ns_new,
+                    format!("hn-{i:03}"),
+                    format!("Unprotected rule {i}."),
+                    q8_32,
+                    format!("s-{}", i / 32),
+                ],
+            )
+            .expect("seed unprotected row");
+        }
+        let skip_lower = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_new,
+                dedup_hash: "hn-weaker-new",
+                text: "Lower score newcomer.",
+                decision_score: 0.70,
+                embedding_f32: &orth_32,
+                session_id: "s-fresh-9",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-05T12:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("skip weaker newcomer at 256 cap");
+        assert_eq!(skip_lower, ShadowUpsertOutcome::SkippedCapFull);
+        assert!(
+            list_shadow_candidates(&conn, ns_new, None, 300)
+                .unwrap()
+                .iter()
+                .all(|r| r.dedup_hash != "hn-weaker-new")
+        );
+        // Older-timestamp newcomer at 256 cap also skips without eviction even with higher score.
+        let skip_older = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_new,
+                dedup_hash: "hn-older-new",
+                text: "Older timestamp newcomer.",
+                decision_score: 0.99,
+                embedding_f32: &orth_32,
+                session_id: "s-fresh-9",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-05T11:59:59Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("skip older newcomer at 256 cap");
+        assert_eq!(skip_older, ShadowUpsertOutcome::SkippedCapFull);
+
+        // Equal-rank tie (same timestamp, same score 0.90) at 256 cap evicts weakest unprotected row.
+        let evict_tie = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_new,
+                dedup_hash: "hn-tie-new",
+                text: "Equal-rank tie newcomer.",
+                decision_score: 0.90,
+                embedding_f32: &orth_32,
+                session_id: "s-fresh-9",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-05T12:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("equal-rank tie evicts at 256 cap");
+        assert!(matches!(evict_tie, ShadowUpsertOutcome::Inserted { .. }));
+        let after_tie = list_shadow_candidates(&conn, ns_new, None, 300).unwrap();
+        assert_eq!(after_tie.len(), SHADOW_MAX_ROWS_PER_NAMESPACE);
+        assert!(after_tie.iter().all(|r| r.candidate_id != "SHAD-NEW-000"));
+        assert!(after_tie.iter().any(|r| r.dedup_hash == "hn-tie-new"));
+
+        // 3b. Mixed legacy non-canonical `.nnnnnnnnnZ` and space-separated timestamps sort identically
+        //     to canonical `Z` rows (never falsely evicting a high-score legacy row or falsely skipping).
+        let ns_legacy_ts = "ws:cap-legacy-ts";
+        conn.execute(
+            "INSERT INTO shadow_rule_candidates (
+                 candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                 first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                 created_at, updated_at, expires_at
+             ) VALUES
+             ('SHAD-LEG-HI', ?1, 'hl-hi', 'Legacy high score.', 0.99, ?2, 's-leg', 's-leg', 1, NULL,
+              '2026-11-01T10:00:00.900000000Z', '2026-11-01T10:00:00.900000000Z', '2026-11-15T10:00:00Z'),
+             ('SHAD-LEG-SPACE', ?1, 'hl-space', 'Legacy space later.', 0.95, ?2, 's-leg', 's-leg', 1, NULL,
+              '2026-11-01 23:00:00Z', '2026-11-01 23:00:00Z', '2026-11-15T23:00:00Z')",
+            params![ns_legacy_ts, q8_32],
+        )
+        .expect("seed legacy timestamp rows");
+        for i in 0..(SHADOW_MAX_UNCORROBORATED_PER_SESSION - 2) {
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, 'Canonical weak row.', 0.50, ?4, 's-leg', 's-leg', 1, NULL,
+                           '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', '2026-11-15T10:00:00Z')",
+                params![format!("SHAD-CAN-{i:02}"), ns_legacy_ts, format!("hc-{i:02}"), q8_32],
+            )
+            .expect("seed canonical weak rows");
+        }
+        let leg_evict = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_legacy_ts,
+                dedup_hash: "hl-new",
+                text: "Newcomer 0.80 must evict canonical 0.50, keeping legacy 0.99 and space-sep 23:00.",
+                decision_score: 0.80,
+                embedding_f32: &orth_32,
+                session_id: "s-leg",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-01T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("canonical comparison evicts weakest 0.50 row");
+        assert!(matches!(leg_evict, ShadowUpsertOutcome::Inserted { .. }));
+        let leg_rows = list_shadow_candidates(&conn, ns_legacy_ts, None, 100).unwrap();
+        assert_eq!(leg_rows.len(), SHADOW_MAX_UNCORROBORATED_PER_SESSION);
+        assert!(
+            leg_rows.iter().any(|r| r.candidate_id == "SHAD-LEG-HI"),
+            "legacy 0.99 row must not be evicted ahead of 0.50 canonical rows"
+        );
+        assert!(
+            leg_rows.iter().any(|r| r.candidate_id == "SHAD-LEG-SPACE"),
+            "space-separated 23:00 row must not sort ahead of 10:00 rows"
+        );
+        assert!(
+            leg_rows.iter().all(|r| r.candidate_id != "SHAD-CAN-00"),
+            "weakest canonical 0.50 row SHAD-CAN-00 must be evicted"
+        );
+
+        // 3c. Combined legacy overflow (`own_count == 32` AND `active_count == 257` with 225
+        //     protected foreign rows): evicts 2 weakest own rows to restore the 256 cap while
+        //     keeping all 225 protected rows intact.
+        let ns_combo = "ws:cap-combo-atomic";
+        for i in 0..SHADOW_MAX_UNCORROBORATED_PER_SESSION {
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, 'Own row.', 0.50, ?4, 's-own', 's-own', 1, NULL,
+                           '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', '2026-11-15T10:00:00Z')",
+                params![format!("SHAD-COWN-{i:02}"), ns_combo, format!("co-{i:02}"), q8_32],
+            )
+            .unwrap();
+        }
+        for i in 0..225usize {
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, 'Protected row.', 0.95, ?4, 's-other', 's-other2', 2, NULL,
+                           '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', '2026-11-15T10:00:00Z')",
+                params![format!("SHAD-CPROT-{i:03}"), ns_combo, format!("cp-{i:03}"), q8_32],
+            )
+            .unwrap();
+        }
+        let combo_inserted = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_combo,
+                dedup_hash: "co-new",
+                text: "Overflow newcomer evicting 2 weakest own rows to restore 256 cap.",
+                decision_score: 0.99,
+                embedding_f32: &orth_32,
+                session_id: "s-own",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-01T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("combined overflow cap check");
+        assert!(matches!(combo_inserted, ShadowUpsertOutcome::Inserted { .. }));
+        // 32 own + 225 protected = 257 -> evicting 2 weakest own rows leaves 255 -> inserting
+        // newcomer restores exact 256-row cap with all 225 protected rows intact.
+        let combo_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM shadow_rule_candidates WHERE namespace = ?1",
+                params![ns_combo],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(combo_after, SHADOW_MAX_ROWS_PER_NAMESPACE as i64);
+
+        // Now push protected rows to 256 alongside 32 own rows (288 total): 256 cap cannot evict
+        // protected rows so it must return SkippedCapFull and delete ZERO own rows!
+        let ns_combo_block = "ws:cap-combo-block";
+        for i in 0..SHADOW_MAX_UNCORROBORATED_PER_SESSION {
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, 'Own row.', 0.50, ?4, 's-own', 's-own', 1, NULL,
+                           '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', '2026-11-15T10:00:00Z')",
+                params![format!("SHAD-CBOWN-{i:02}"), ns_combo_block, format!("cbo-{i:02}"), q8_32],
+            )
+            .unwrap();
+        }
+        for i in 0..SHADOW_MAX_ROWS_PER_NAMESPACE {
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, 'Protected row.', 0.95, ?4, 's-other', 's-other2', 2, NULL,
+                           '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', '2026-11-15T10:00:00Z')",
+                params![format!("SHAD-CBPROT-{i:03}"), ns_combo_block, format!("cbp-{i:03}"), q8_32],
+            )
+            .unwrap();
+        }
+        let blocked = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_combo_block,
+                dedup_hash: "cbo-new",
+                text: "Must skip cleanly without deleting own rows.",
+                decision_score: 0.99,
+                embedding_f32: &orth_32,
+                session_id: "s-own",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-02T10:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("blocked combined overflow");
+        assert_eq!(blocked, ShadowUpsertOutcome::SkippedCapFull);
+        let own_still: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM shadow_rule_candidates WHERE namespace = ?1 AND first_session_id = 's-own'",
+                params![ns_combo_block],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            own_still,
+            SHADOW_MAX_UNCORROBORATED_PER_SESSION as i64,
+            "SkippedCapFull must delete zero own rows when 256-row cap blocks insertion"
+        );
+
+        // 4. Q8 dimension-mismatch decode skip telemetry counts skipped rows accurately.
+        let ns_q8 = "ws:q8-skips";
+        let bad_q8 = encode_embedding_q8(&basis_vec(0)).unwrap(); // 32-dim Q8 blob
+        for idx in 0..2usize {
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, 0.85, ?5, 's0', 's0', 1, NULL,
+                           '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-15T00:00:00Z')",
+                params![format!("SHAD-BADQ8-{idx}"), ns_q8, format!("hb-{idx}"), format!("Legacy {idx}"), bad_q8],
+            )
+            .expect("seed mismatched dim row");
+        }
+        let v64 = make_orth_vec(64, 3);
+        let (out_q8, skips) = upsert_or_corroborate_shadow_candidate_with_stats(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns_q8,
+                dedup_hash: "h-64dim",
+                text: "Fresh 64-dim candidate.",
+                decision_score: 0.90,
+                embedding_f32: &v64,
+                session_id: "s1",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m-64",
+                now_iso: "2026-11-02T00:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .expect("upsert with dim mismatch");
+        assert!(matches!(out_q8, ShadowUpsertOutcome::Inserted { .. }));
+        assert_eq!(skips, 2, "both 32-dim rows must be counted as Q8 decode skips");
     }
 }

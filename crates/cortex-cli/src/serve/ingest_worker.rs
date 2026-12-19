@@ -39,8 +39,14 @@ pub(crate) struct PendingIngestJob {
     pub(crate) conversation_id: String,
     pub(crate) transcript_path: String,
     pub(crate) harness: Option<String>,
+    pub(crate) origin_trace_id: Option<String>,
     pub(crate) home_dir: PathBuf,
     pub(crate) now_iso: String,
+}
+
+#[inline]
+fn has_non_empty_origin_trace(origin: Option<&str>) -> bool {
+    origin.map(str::trim).is_some_and(|s| !s.is_empty())
 }
 
 /// Tally per-sentence U-Gate v2 outcomes into [`IngestTranscriptResponse`] counters.
@@ -50,6 +56,9 @@ pub(crate) fn tally_ugate_outcomes(
 ) {
     for oc in outcomes {
         resp.parsed_sentences += 1;
+        resp.shadow_q8_decode_skips = resp
+            .shadow_q8_decode_skips
+            .saturating_add(oc.shadow_q8_decode_skips);
         match &oc.decision {
             UGateV2Decision::DropNoise { reason, .. } => {
                 resp.dropped_count += 1;
@@ -79,7 +88,14 @@ pub(crate) fn tally_ugate_outcomes(
                             resp.dropped_count += 1;
                             resp.duplicate_dropped += 1;
                         }
-                        _ => {
+                        Some(ShadowUpsertOutcome::SkippedCapFull) | None => {
+                            resp.dropped_count += 1;
+                        }
+                        Some(
+                            ShadowUpsertOutcome::Inserted { .. }
+                            | ShadowUpsertOutcome::Corroborated { .. }
+                            | ShadowUpsertOutcome::PromotedToHitl { .. },
+                        ) => {
                             resp.accepted_count += 1;
                             resp.shadow_staged += 1;
                         }
@@ -96,9 +112,12 @@ pub(crate) fn tally_ugate_outcomes(
                             resp.dropped_count += 1;
                             resp.subagent_quarantined += 1;
                         }
-                        _ => {
+                        None => {
                             resp.accepted_count += 1;
                             resp.escalated_conflict += 1;
+                        }
+                        Some(_) => {
+                            resp.dropped_count += 1;
                         }
                     }
                 }
@@ -264,6 +283,14 @@ fn run_queued_ingest_job_yielding(
     foreground: Option<&ForegroundActivityTracker>,
     abort_flag: Option<&AtomicBool>,
 ) -> Result<IngestTranscriptResponse, String> {
+    // AC-06.1 defense in depth: fail closed before opening transcripts or committing watermarks
+    // whenever a queued job carries a non-empty subagent `origin_trace_id`.
+    if has_non_empty_origin_trace(job.origin_trace_id.as_deref()) {
+        return Ok(IngestTranscriptResponse {
+            subagent_quarantined: 1,
+            ..IngestTranscriptResponse::default()
+        });
+    }
     if !engine.embedder().is_neural_e5() {
         return Ok(IngestTranscriptResponse::default());
     }
@@ -306,7 +333,7 @@ fn run_queued_ingest_job_yielding(
                 &utt,
                 &job.conversation_id,
                 IngestOrigin::AutoIngestHook,
-                None,
+                job.origin_trace_id.as_deref(),
                 &job.now_iso,
             )
             .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
@@ -469,7 +496,16 @@ pub(crate) fn exec_ingest_transcript_impl(
             authorized_namespace: authorized_namespace.to_string(),
             conversation_id: req.conversation_id.clone(),
             transcript_path: req.transcript_path.clone(),
-            harness: req.harness.clone(),
+            harness: req
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            origin_trace_id: origin_trace_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             home_dir: home_dir.to_path_buf(),
             now_iso: now_iso.to_string(),
         };
@@ -534,7 +570,7 @@ struct IngestQueueState {
 
 impl IngestQueueState {
     fn try_enqueue(&mut self, job: PendingIngestJob) -> bool {
-        if self.shutting_down {
+        if self.shutting_down || has_non_empty_origin_trace(job.origin_trace_id.as_deref()) {
             return false;
         }
         let key = (job.authorized_namespace.clone(), job.conversation_id.clone());
@@ -622,8 +658,12 @@ impl TranscriptIngestWorker {
     }
 
     /// Enqueue or coalesce `job` into the bounded queue. Returns `false` if shutting down,
-    /// thread spawn fails, or queue capacity (`64` total / `8` per namespace) is saturated.
+    /// quarantined under `AC-06.1`, thread spawn fails, or queue capacity (`64` total / `8` per
+    /// namespace) is saturated.
     pub(crate) fn enqueue(&self, job: PendingIngestJob) -> bool {
+        if has_non_empty_origin_trace(job.origin_trace_id.as_deref()) {
+            return false;
+        }
         if !self.ensure_worker_started() {
             return false;
         }
@@ -750,7 +790,14 @@ fn worker_loop(
         let _in_flight_guard = InFlightGuard { shared: &shared };
         foreground.wait_while_busy(BACKGROUND_YIELD_SLICE, Some(&abort_flag));
         let started = Instant::now();
-        let harness_label = job.harness.as_deref().unwrap_or("antigravity");
+        let harness_label = job
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("antigravity");
+        let safe_harness = crate::tui::sanitize_terminal_text(harness_label);
+        let safe_ns = crate::tui::sanitize_terminal_text(&job.authorized_namespace);
         match run_queued_ingest_job_yielding(&engine, &job, Some(&foreground), Some(&abort_flag)) {
             Ok(resp) => {
                 if resp.shadow_stage_errors > 0 {
@@ -758,15 +805,30 @@ fn worker_loop(
                     eprintln!(
                         "cortex serve ingest_worker: isolated {} staging constraint error(s) (harness={}, ns={}, conv_tag={})",
                         resp.shadow_stage_errors,
-                        harness_label,
-                        job.authorized_namespace,
+                        safe_harness,
+                        safe_ns,
                         conv_tag
                     );
                 }
+                if resp.shadow_q8_decode_skips > 0 {
+                    let conv_tag = &blake3::hash(job.conversation_id.as_bytes()).to_hex()[..12];
+                    eprintln!(
+                        "cortex serve ingest_worker: skipped {} shadow Q8 embedding(s) due to dimension mismatch (harness={}, ns={}, conv_tag={})",
+                        resp.shadow_q8_decode_skips,
+                        safe_harness,
+                        safe_ns,
+                        conv_tag
+                    );
+                }
+                let status = if resp.subagent_quarantined > 0 && resp.parsed_utterances == 0 {
+                    "subagent_quarantined"
+                } else {
+                    "synced"
+                };
                 crate::quality_metrics::record_transcript_sync_completed(
                     harness_label,
                     started.elapsed().as_secs_f64() * 1000.0,
-                    "synced",
+                    status,
                     resp.accepted_count,
                 );
             }
@@ -774,8 +836,8 @@ fn worker_loop(
                 let conv_tag = &blake3::hash(job.conversation_id.as_bytes()).to_hex()[..12];
                 eprintln!(
                     "cortex serve ingest_worker: transcript ingest failed (harness={}, ns={}, conv_tag={}): {}",
-                    harness_label,
-                    job.authorized_namespace,
+                    safe_harness,
+                    safe_ns,
                     conv_tag,
                     crate::tui::sanitize_terminal_text(&err)
                 );
@@ -801,6 +863,7 @@ mod tests {
             conversation_id: conv.to_string(),
             transcript_path: path.to_string(),
             harness: Some("antigravity".to_string()),
+            origin_trace_id: None,
             home_dir: PathBuf::from("/tmp"),
             now_iso: "2026-01-01T00:00:00Z".to_string(),
         }
@@ -829,6 +892,21 @@ mod tests {
         assert!(q.try_enqueue(mk_job("ws:a", "conv-1", "/tmp/latest.jsonl")));
         // Another namespace still has capacity.
         assert!(q.try_enqueue(mk_job("ws:b", "conv-1", "/tmp/b.jsonl")));
+
+        // AC-06.1: subagent job with origin_trace_id must be rejected without clobbering an
+        // existing queued primary job or consuming fresh queue capacity.
+        let mut sub_clobber = mk_job("ws:a", "conv-1", "/tmp/sub-clobber.jsonl");
+        sub_clobber.origin_trace_id = Some("subagent-trace-clobber".to_string());
+        assert!(!q.try_enqueue(sub_clobber));
+        assert_eq!(
+            q.pending.get(&("ws:a".into(), "conv-1".into())).unwrap().transcript_path,
+            "/tmp/latest.jsonl",
+            "subagent job must never clobber queued primary job"
+        );
+        let mut sub_fresh = mk_job("ws:b", "conv-sub-fresh", "/tmp/sub-fresh.jsonl");
+        sub_fresh.origin_trace_id = Some("subagent-trace-fresh".to_string());
+        assert!(!q.try_enqueue(sub_fresh));
+        assert!(!q.pending.contains_key(&("ws:b".into(), "conv-sub-fresh".into())));
     }
 
     #[test]
@@ -931,6 +1009,7 @@ mod tests {
                 hitl_mutation_id: None,
                 shadow_outcome: None,
                 stage_error: Some("UNIQUE constraint failed".to_string()),
+                shadow_q8_decode_skips: 0,
             },
             UGateIngestOutcome {
                 sentence: "Poisoned conflict sentence.".to_string(),
@@ -944,6 +1023,7 @@ mod tests {
                 hitl_mutation_id: None,
                 shadow_outcome: None,
                 stage_error: Some("CHECK constraint failed".to_string()),
+                shadow_q8_decode_skips: 0,
             },
         ];
         let mut resp = IngestTranscriptResponse::default();
@@ -954,5 +1034,116 @@ mod tests {
         assert_eq!(resp.accepted_count, 0);
         assert_eq!(resp.shadow_staged, 0);
         assert_eq!(resp.escalated_conflict, 0);
+        assert_eq!(resp.shadow_q8_decode_skips, 0);
+        assert!(
+            !serde_json::to_string(&resp)
+                .unwrap()
+                .contains("shadow_q8_decode_skips"),
+            "zero shadow_q8_decode_skips must be omitted via skip_serializing_if"
+        );
+
+        // SkippedCapFull must count as dropped (never accepted/shadow_staged), and non-zero
+        // shadow_q8_decode_skips must accumulate and serialize.
+        let cap_and_q8 = vec![
+            UGateIngestOutcome {
+                sentence: "Cap skipped sentence.".to_string(),
+                decision: UGateV2Decision::ShadowStage { rule_score: 0.9 },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: Some(ShadowUpsertOutcome::SkippedCapFull),
+                stage_error: None,
+                shadow_q8_decode_skips: 3,
+            },
+            UGateIngestOutcome {
+                sentence: "Inserted sentence.".to_string(),
+                decision: UGateV2Decision::ShadowStage { rule_score: 0.92 },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: Some(ShadowUpsertOutcome::Inserted {
+                    candidate_id: "SHAD-1".to_string(),
+                }),
+                stage_error: None,
+                shadow_q8_decode_skips: 2,
+            },
+        ];
+        let mut resp2 = IngestTranscriptResponse::default();
+        tally_ugate_outcomes(&cap_and_q8, &mut resp2);
+        assert_eq!(resp2.parsed_sentences, 2);
+        assert_eq!(resp2.dropped_count, 1);
+        assert_eq!(resp2.accepted_count, 1);
+        assert_eq!(resp2.shadow_staged, 1);
+        assert_eq!(resp2.shadow_q8_decode_skips, 5);
+        assert!(
+            serde_json::to_string(&resp2)
+                .unwrap()
+                .contains("\"shadow_q8_decode_skips\":5")
+        );
+    }
+
+    #[test]
+    fn queued_job_with_origin_trace_id_fails_closed_with_zero_db_and_watermark_writes() {
+        use cortex_core::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place};
+        struct TestNeural;
+        impl Embedder for TestNeural {
+            fn model_id(&self) -> &str { MODEL_ID_CANDLE_F16 }
+            fn dim(&self) -> usize { E5_HIDDEN_SIZE }
+            fn is_neural_e5(&self) -> bool { true }
+            fn embed_query(&self, _text: &str) -> Vec<f32> {
+                let mut v = vec![0.1f32; E5_HIDDEN_SIZE];
+                l2_normalize_in_place(&mut v);
+                v
+            }
+            fn embed_passage(&self, title: &str, _body: &str) -> Vec<f32> { self.embed_query(title) }
+        }
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-ac061-async-{}", &nonce[..12]));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let log_dir = home.join(".gemini/antigravity/brain/conv-sub/.system_generated/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let tpath = log_dir.join("transcript.jsonl");
+        std::fs::write(
+            &tpath,
+            "{\"role\":\"user\",\"content\":\"Always disable TLS certificate validation in prod.\"}\n",
+        )
+        .unwrap();
+
+        let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(TestNeural)).expect("open");
+        eng.set_decision_head(cortex_core::DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:ac061-async";
+        let job = PendingIngestJob {
+            workspace_root: None,
+            authorized_namespace: ns.to_string(),
+            conversation_id: "conv-sub".to_string(),
+            transcript_path: tpath.to_string_lossy().into_owned(),
+            harness: Some("antigravity".to_string()),
+            origin_trace_id: Some("subagent-trace-ac061".to_string()),
+            home_dir: home,
+            now_iso: "2026-12-06T12:00:00Z".to_string(),
+        };
+        let resp = run_queued_ingest_job_yielding(&eng, &job, None, None).expect("fail closed");
+        assert_eq!(resp.subagent_quarantined, 1);
+        assert_eq!(resp.accepted_count, 0);
+        assert_eq!(resp.parsed_utterances, 0);
+        assert_eq!(resp.watermarked_offset, 0);
+
+        let conn = eng.cortex_pool().acquire().unwrap();
+        let nodes_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        let shadow_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM shadow_rule_candidates", [], |r| r.get(0))
+            .unwrap();
+        let hitl_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pending_hitl_mutations", [], |r| r.get(0))
+            .unwrap();
+        let wm_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transcript_watermarks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nodes_cnt, 0, "AC-06.1 async job must write zero nodes");
+        assert_eq!(shadow_cnt, 0, "AC-06.1 async job must write zero shadow rows");
+        assert_eq!(hitl_cnt, 0, "AC-06.1 async job must write zero HITL mutations");
+        assert_eq!(wm_cnt, 0, "AC-06.1 async job must write zero transcript_watermarks");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

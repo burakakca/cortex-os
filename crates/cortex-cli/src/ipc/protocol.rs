@@ -211,6 +211,10 @@ pub struct IngestTranscriptRequest {
     pub async_ack: bool,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestTranscriptResponse {
     pub accepted_count: usize,
@@ -240,6 +244,8 @@ pub struct IngestTranscriptResponse {
     pub escalated_conflict: usize,
     #[serde(default)]
     pub shadow_stage_errors: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub shadow_q8_decode_skips: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

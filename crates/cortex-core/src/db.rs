@@ -80,7 +80,8 @@ pub use shadow_ops::{
     ShadowUpsertInput, ShadowUpsertOutcome, canonicalize_shadow_utc_iso, decode_embedding_q8,
     encode_embedding_q8, get_shadow_candidate_by_namespace_and_id,
     get_unpromoted_active_shadow_candidate_by_id, list_shadow_candidates,
-    prune_expired_shadow_candidates, stage_shadow_promotion, upsert_or_corroborate_shadow_candidate,
+    prune_expired_shadow_candidates, stage_shadow_promotion,
+    upsert_or_corroborate_shadow_candidate, upsert_or_corroborate_shadow_candidate_with_stats,
 };
 
 use crate::schema::{

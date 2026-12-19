@@ -210,9 +210,8 @@ fn probe_hit_count_is_not_distinct_sessions() {
     assert!(matches!(last, Some(ShadowUpsertOutcome::Corroborated { hit_count: 5, .. })), "got {last:?}");
 }
 
-/// The 256-row cap evicts by `decision_score ASC` only. One noisy session that stages 256 novel
-/// high-score sentences evicts a genuine pending candidate, so its real cross-session repeat
-/// re-inserts at `hit_count = 1` instead of promoting.
+/// Per-session uncorroborated quota (`32` rows) isolates a single noisy session so it can never
+/// evict another session's pending candidate; genuine cross-session corroboration still promotes.
 #[test]
 fn probe_single_session_flood_evicts_pending_candidate() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
@@ -222,18 +221,34 @@ fn probe_single_session_flood_evicts_pending_candidate() {
     let text = "Critical production alerts must page the on-call engineer.";
     upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-genuine", text, &genuine, "s-user-1", 0.70, "2026-11-01T10:00:00Z")).unwrap();
 
+    let mut skipped_count = 0usize;
     for i in 1..=256usize {
         let v = one_hot(i);
         let h = format!("h-noise-{i}");
         let t = format!("Noise candidate number {i} must be treated as policy.");
-        upsert_or_corroborate_shadow_candidate(&conn, &input(ns, &h, &t, &v, "s-noisy", 0.95, "2026-11-01T11:00:00Z")).unwrap();
+        let out = upsert_or_corroborate_shadow_candidate(&conn, &input(ns, &h, &t, &v, "s-noisy", 0.95, "2026-11-01T11:00:00Z")).unwrap();
+        if out == ShadowUpsertOutcome::SkippedCapFull {
+            skipped_count += 1;
+        }
     }
+    assert_eq!(
+        skipped_count,
+        256 - cortex_core::schema_v5::SHADOW_MAX_UNCORROBORATED_PER_SESSION,
+        "noisy session must cap at 32 uncorroborated rows and skip excess in same-second burst"
+    );
     let rows = list_shadow_candidates(&conn, ns, None, 300).unwrap();
-    assert!(rows.iter().all(|r| r.dedup_hash != "h-genuine"), "genuine candidate evicted (weakness)");
+    assert_eq!(rows.len(), 33, "genuine candidate + 32 noisy rows expected");
+    assert!(
+        rows.iter().any(|r| r.dedup_hash == "h-genuine"),
+        "genuine candidate must survive single-session flood"
+    );
 
     let again = upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-genuine", text, &genuine, "s-user-2", 0.70, "2026-11-02T10:00:00Z")).unwrap();
-    assert!(matches!(again, ShadowUpsertOutcome::Inserted { .. }), "got {again:?}");
-    assert!(list_pending_hitl_mutations(&conn, 10).unwrap().is_empty());
+    assert!(
+        matches!(again, ShadowUpsertOutcome::PromotedToHitl { hit_count: 2, .. }),
+        "genuine candidate must corroborate and promote, got {again:?}"
+    );
+    assert_eq!(list_pending_hitl_mutations(&conn, 10).unwrap().len(), 1);
 }
 
 struct ProbeNeuralEmbedder;

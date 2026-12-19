@@ -55,13 +55,16 @@ fn count_accepted_ugate_outcomes(outcomes: &[cortex_core::UGateIngestOutcome]) -
         .iter()
         .filter(|o| {
             o.stage_error.is_none()
-                && !o.decision.is_dropped()
-                && !matches!(
-                    o.shadow_outcome,
-                    Some(
-                        cortex_core::db::ShadowUpsertOutcome::SubagentQuarantined
-                            | cortex_core::db::ShadowUpsertOutcome::DuplicateSameSession { .. }
-                    )
+                && matches!(
+                    (&o.decision, &o.shadow_outcome),
+                    (
+                        cortex_core::UGateV2Decision::ShadowStage { .. },
+                        Some(
+                            cortex_core::db::ShadowUpsertOutcome::Inserted { .. }
+                                | cortex_core::db::ShadowUpsertOutcome::Corroborated { .. }
+                                | cortex_core::db::ShadowUpsertOutcome::PromotedToHitl { .. }
+                        ),
+                    ) | (cortex_core::UGateV2Decision::EscalateConflict { .. }, None)
                 )
         })
         .count()
@@ -962,5 +965,62 @@ mod m14_tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn count_accepted_ugate_outcomes_excludes_skipped_cap_full_and_quarantined() {
+        let mk = |shadow_outcome: Option<cortex_core::db::ShadowUpsertOutcome>| {
+            cortex_core::UGateIngestOutcome {
+                sentence: "Always verify TLS certificates.".to_string(),
+                decision: cortex_core::UGateV2Decision::ShadowStage { rule_score: 0.9 },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome,
+                stage_error: None,
+                shadow_q8_decode_skips: 0,
+            }
+        };
+        let outcomes = vec![
+            mk(None),
+            mk(Some(cortex_core::db::ShadowUpsertOutcome::SkippedCapFull)),
+            mk(Some(cortex_core::db::ShadowUpsertOutcome::SubagentQuarantined)),
+            mk(Some(cortex_core::db::ShadowUpsertOutcome::DuplicateSameSession {
+                candidate_id: "SHAD-DUP".to_string(),
+                hit_count: 1,
+                cosine: 1.0,
+            })),
+            mk(Some(cortex_core::db::ShadowUpsertOutcome::Inserted {
+                candidate_id: "SHAD-OK".to_string(),
+            })),
+            cortex_core::UGateIngestOutcome {
+                sentence: "Escalated conflict accepted.".to_string(),
+                decision: cortex_core::UGateV2Decision::EscalateConflict {
+                    related_uid: "RULE-1".to_string(),
+                    s_hat: 0.9,
+                    unit_conflict: false,
+                    rule_score: 0.9,
+                },
+                staged_node_uid: Some("PROV-CONF-1".to_string()),
+                hitl_mutation_id: Some("HITL-CONF-1".to_string()),
+                shadow_outcome: None,
+                stage_error: None,
+                shadow_q8_decode_skips: 0,
+            },
+            cortex_core::UGateIngestOutcome {
+                sentence: "Escalated conflict quarantined.".to_string(),
+                decision: cortex_core::UGateV2Decision::EscalateConflict {
+                    related_uid: "RULE-1".to_string(),
+                    s_hat: 0.9,
+                    unit_conflict: false,
+                    rule_score: 0.9,
+                },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: Some(cortex_core::db::ShadowUpsertOutcome::SubagentQuarantined),
+                stage_error: None,
+                shadow_q8_decode_skips: 0,
+            },
+        ];
+        assert_eq!(count_accepted_ugate_outcomes(&outcomes), 2);
     }
 }
