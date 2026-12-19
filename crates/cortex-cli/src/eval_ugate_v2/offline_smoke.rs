@@ -309,6 +309,7 @@ pub(super) fn run_offline_smoke_suite(
         offline_fail_closed_verified: offline_fc,
         zero_leakage_verified: zero_leak,
         splits_disjoint: true,
+        corroboration_precision: None,
         passed: failures.is_empty(),
     })
 }

@@ -31,7 +31,7 @@ use cortex_core::db::{
     request_hitl_mutation_for_namespace,
 };
 use cortex_core::schema_v5::{SHADOW_MAX_ROWS_PER_NAMESPACE, SHADOW_PROMOTE_HIT_THRESHOLD};
-use cortex_core::util::truncate_utf8_word_boundary;
+use cortex_core::util::{parse_iso8601_unix_secs_and_nanos, truncate_utf8_word_boundary};
 use cortex_core::{
     DeterministicEmbedder, Embedder, EpistemicStatus, HitlAction, NodeRecord, NodeType,
     Reversibility, Sensitivity, StageStatus,
@@ -47,6 +47,34 @@ use std::process::ExitCode;
 pub const DEFAULT_CONSOLIDATE_SIM_THRESHOLD: f64 = 0.85;
 pub const STALE_PROVISIONAL_DAYS: i64 = 30;
 pub const MAX_STAGE_SHADOW_IDS: usize = 16;
+pub const SHADOW_REVIEW_OUTCOMES_WINDOW_DAYS: i64 = 30;
+const SHADOW_REVIEW_OUTCOMES_WINDOW_SECS: i64 = SHADOW_REVIEW_OUTCOMES_WINDOW_DAYS * 86_400;
+pub const SHADOW_REVIEW_OUTCOMES_MIN_RESOLVED: usize = 10;
+pub const SHADOW_CORROBORATION_ACTOR: &str = "shadow_buffer_corroboration";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowReviewOutcomes {
+    pub window_days: i64,
+    pub approved: usize,
+    pub rejected: usize,
+    pub resolved: usize,
+    pub rejection_rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+}
+
+impl Default for ShadowReviewOutcomes {
+    fn default() -> Self {
+        Self {
+            window_days: SHADOW_REVIEW_OUTCOMES_WINDOW_DAYS,
+            approved: 0,
+            rejected: 0,
+            resolved: 0,
+            rejection_rate: 0.0,
+            recommendation: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsolidateCandidate {
@@ -65,6 +93,8 @@ pub struct ConsolidateReport {
     pub scanned_nodes: usize,
     pub shadow_pruned: usize,
     pub shadow_active: usize,
+    #[serde(default)]
+    pub shadow_review_outcomes: ShadowReviewOutcomes,
     pub candidates: Vec<ConsolidateCandidate>,
     pub staged_mutation_ids: Vec<String>,
     pub now_iso: String,
@@ -385,6 +415,105 @@ fn stage_selected_shadow_candidates_in_tx(
     Ok(staged_ids)
 }
 
+fn parse_utc_secs_for_window(ts: &str) -> Option<i64> {
+    let canon = canonicalize_shadow_utc_iso(ts).ok()?;
+    parse_iso8601_unix_secs_and_nanos(&canon).map(|(secs, _)| secs)
+}
+
+/// Summarize 30-day approved/rejected review outcomes for `actor = 'shadow_buffer_corroboration'`
+/// strictly scoped to verified workspace `namespace`. Emits a threshold-tuning recommendation when
+/// resolved count is at least `10` and the rejection rate strictly exceeds `50%`.
+pub fn query_shadow_review_outcomes_30d(
+    conn: &Connection,
+    namespace: &str,
+    now_iso: &str,
+) -> Result<ShadowReviewOutcomes, String> {
+    let ns = namespace.trim();
+    if ns.is_empty() {
+        return Err(
+            "NAMESPACE_BOLA_DENIED: query_shadow_review_outcomes_30d requires verified non-empty namespace"
+                .to_string(),
+        );
+    }
+    let canon_now = canonicalize_shadow_utc_iso(now_iso).map_err(|e| e.to_string())?;
+    let (now_secs, _) = parse_iso8601_unix_secs_and_nanos(&canon_now)
+        .ok_or_else(|| format!("invalid canonical timestamp `{canon_now}`"))?;
+    let cutoff_secs = now_secs
+        .saturating_sub(SHADOW_REVIEW_OUTCOMES_WINDOW_SECS)
+        .max(0);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT status, resolved_at, created_at
+             FROM pending_hitl_mutations
+             WHERE target_namespace = ?1
+               AND actor = ?2
+               AND status IN ('APPROVED', 'REJECTED')",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![ns, SHADOW_CORROBORATION_ACTOR], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let (mut approved, mut rejected) = (0usize, 0usize);
+    for row_res in rows {
+        let (status, resolved_at_opt, created_at) = row_res.map_err(|e| e.to_string())?;
+        let eff_secs = match resolved_at_opt.as_deref().map(str::trim) {
+            Some(ts) if !ts.is_empty() => parse_utc_secs_for_window(ts),
+            _ => parse_utc_secs_for_window(&created_at),
+        };
+        let Some(ts_secs) = eff_secs else {
+            continue;
+        };
+        if ts_secs < cutoff_secs || ts_secs > now_secs {
+            continue;
+        }
+        match status.as_str() {
+            "APPROVED" => approved += 1,
+            "REJECTED" => rejected += 1,
+            _ => {}
+        }
+    }
+
+    let resolved = approved.saturating_add(rejected);
+    let rejection_rate = if resolved == 0 {
+        0.0
+    } else {
+        rejected as f64 / resolved as f64
+    };
+    let recommendation = (resolved >= SHADOW_REVIEW_OUTCOMES_MIN_RESOLVED
+        && rejected.saturating_mul(2) > resolved)
+        .then(|| {
+            format!(
+                "Shadow corroboration rejection rate is {:.1}% ({rejected}/{resolved} resolved in last {SHADOW_REVIEW_OUTCOMES_WINDOW_DAYS}d); consider raising the shadow corroboration cosine threshold.",
+                rejection_rate * 100.0
+            )
+        });
+
+    Ok(ShadowReviewOutcomes {
+        window_days: SHADOW_REVIEW_OUTCOMES_WINDOW_DAYS,
+        approved,
+        rejected,
+        resolved,
+        rejection_rate,
+        recommendation,
+    })
+}
+
+struct ConsolidateTxOutput {
+    shadow_pruned: usize,
+    shadow_active: usize,
+    unpromoted_shadow: Vec<ShadowCandidateRow>,
+    staged_ids: Vec<String>,
+    shadow_review_outcomes: ShadowReviewOutcomes,
+}
+
 fn emit_consolidate_error(emit_json: bool, error_code: Option<&str>, msg: &str) {
     if emit_json {
         if let Some(code) = error_code {
@@ -442,7 +571,7 @@ pub fn execute_consolidate_for_workspace(
 
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| format!("failed starting consolidate tx: {e}"))?;
-    let tx_res: Result<(usize, usize, Vec<ShadowCandidateRow>, Vec<String>), String> = (|| {
+    let tx_res: Result<ConsolidateTxOutput, String> = (|| {
         // Re-select and validate every requested `--stage-shadow` candidate inside the write
         // transaction before pruning or staging so invalid/expired/promoted/foreign IDs fail
         // atomically without committing partial work.
@@ -568,10 +697,25 @@ pub fn execute_consolidate_for_workspace(
             )?);
         }
 
-        Ok((shadow_pruned, shadow_active, unpromoted_shadow, staged_ids))
+        let shadow_review_outcomes =
+            query_shadow_review_outcomes_30d(&conn, &namespace, &canon_now)?;
+
+        Ok(ConsolidateTxOutput {
+            shadow_pruned,
+            shadow_active,
+            unpromoted_shadow,
+            staged_ids,
+            shadow_review_outcomes,
+        })
     })();
 
-    let (shadow_pruned, shadow_active, unpromoted_shadow, staged_ids) = match tx_res {
+    let ConsolidateTxOutput {
+        shadow_pruned,
+        shadow_active,
+        unpromoted_shadow,
+        staged_ids,
+        shadow_review_outcomes,
+    } = match tx_res {
         Ok(res) => {
             if let Err(err) = conn.execute_batch("COMMIT;") {
                 let _ = conn.execute_batch("ROLLBACK;");
@@ -613,6 +757,7 @@ pub fn execute_consolidate_for_workspace(
         scanned_nodes: nodes.len(),
         shadow_pruned,
         shadow_active,
+        shadow_review_outcomes,
         candidates,
         staged_mutation_ids: staged_ids,
         now_iso: canon_now,
@@ -700,7 +845,12 @@ fn run_consolidate_cli_with_context(
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
-    let db_path = db_opt.unwrap_or_else(|| resolve_cortex_home_dir().join("cortex.sqlite"));
+    let db_path = db_opt.unwrap_or_else(|| {
+        ctx.cortex_home_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(resolve_cortex_home_dir)
+            .join("cortex.sqlite")
+    });
     if let Err((code, msg)) = check_db_path_safe(&db_path) {
         emit_consolidate_error(ctx.emit_json, None, &msg);
         return code;
@@ -730,6 +880,9 @@ fn run_consolidate_cli_with_context(
                 );
                 for c in &rep.candidates {
                     println!("  - [{}] {} — {}", c.kind, c.primary_uid, c.reason);
+                }
+                if let Some(ref rec) = rep.shadow_review_outcomes.recommendation {
+                    println!("  recommendation: {rec}");
                 }
             }
             ExitCode::from(EXIT_OK)
@@ -2050,5 +2203,377 @@ mod shadow_consolidate_tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_ex);
         let _ = fs::remove_dir_all(&dir_16);
+    }
+
+    #[test]
+    fn consolidate_emits_30d_shadow_review_outcomes_with_strict_window_actor_and_namespace_isolation()
+    {
+        let (dir, ws, home, db_path, ns) = setup_workspace("shadow-outcomes-30d");
+        let foreign_ns = "ws:foreign-outcomes-isolation";
+        let now_iso = "2026-11-27T12:00:00Z";
+
+        let seed_outcome = |conn: &Connection,
+                            target_ns: &str,
+                            uid: &str,
+                            mid: &str,
+                            actor: &str,
+                            status: &str,
+                            created_at: &str,
+                            resolved_at: Option<&str>| {
+            let rec = insert_node(
+                conn,
+                &NewNode {
+                    uid: uid.to_string(),
+                    namespace: target_ns.to_string(),
+                    node_type: NodeType::Rule,
+                    title: format!("Rule {uid}"),
+                    body: format!("Body for {uid}."),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some("m1".to_string()),
+                    valid_from: created_at.to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: created_at.to_string(),
+                },
+            )
+            .expect("insert outcome node");
+            request_hitl_mutation_for_namespace(
+                conn,
+                mid,
+                target_ns,
+                &rec.uid,
+                rec.rev_seq,
+                HitlAction::PromoteTeachRule,
+                actor,
+                "corroborated candidate",
+                created_at,
+            )
+            .expect("insert outcome mutation");
+            match status {
+                "APPROVED" => {
+                    assert_eq!(
+                        approve_hitl_mutation(conn, mid, resolved_at.unwrap()).unwrap(),
+                        1
+                    );
+                }
+                "REJECTED" => {
+                    assert!(
+                        reject_hitl_mutation(conn, mid, resolved_at.unwrap(), "noisy").unwrap()
+                    );
+                }
+                "EXPIRED" => {
+                    conn.execute(
+                        "UPDATE pending_hitl_mutations SET status = 'EXPIRED', resolved_at = ?2 WHERE mutation_id = ?1",
+                        params![mid, resolved_at],
+                    )
+                    .unwrap();
+                }
+                "PENDING" => {}
+                other => panic!("unexpected status {other}"),
+            }
+        };
+
+        // 1. Empty DB emits zeroes and omits recommendation in JSON; empty namespace fails closed.
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            assert!(
+                query_shadow_review_outcomes_30d(&conn, "   ", now_iso)
+                    .expect_err("empty namespace must fail closed")
+                    .contains("NAMESPACE_BOLA_DENIED")
+            );
+        }
+        let empty_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("empty consolidate");
+        assert_eq!(empty_rep.shadow_review_outcomes.window_days, 30);
+        assert_eq!(empty_rep.shadow_review_outcomes.approved, 0);
+        assert_eq!(empty_rep.shadow_review_outcomes.rejected, 0);
+        assert_eq!(empty_rep.shadow_review_outcomes.resolved, 0);
+        assert_eq!(empty_rep.shadow_review_outcomes.rejection_rate, 0.0);
+        assert_eq!(empty_rep.shadow_review_outcomes.recommendation, None);
+        let empty_json = serde_json::to_value(&empty_rep).unwrap();
+        assert_eq!(empty_json["shadow_review_outcomes"]["approved"], 0);
+        assert_eq!(empty_json["shadow_review_outcomes"]["rejected"], 0);
+        assert!(empty_json["shadow_review_outcomes"].get("recommendation").is_none());
+
+        // 2. Seed exclusions (foreign namespace, other actors, >30d old, future, PENDING/EXPIRED)
+        //    plus 9 rejected in-window items (< 10 resolved -> no recommendation yet).
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            for i in 0..12 {
+                seed_outcome(
+                    &conn,
+                    foreign_ns,
+                    &format!("PROV-FOR-{i:02}"),
+                    &format!("HITL-FOR-{i:02}"),
+                    SHADOW_CORROBORATION_ACTOR,
+                    "REJECTED",
+                    "2026-11-10T00:00:00Z",
+                    Some("2026-11-12T00:00:00Z"),
+                );
+            }
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-OLD-01",
+                "HITL-OLD-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-10-20T00:00:00Z",
+                Some("2026-10-28T11:59:59Z"), // 30d + 1s before now_iso -> excluded
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-FUT-01",
+                "HITL-FUT-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-11-27T00:00:00Z",
+                Some("2026-11-27T12:00:01Z"), // 1s after now_iso -> excluded
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-PEND-01",
+                "HITL-PEND-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "PENDING",
+                "2026-11-20T00:00:00Z",
+                None,
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-EXP-01",
+                "HITL-EXP-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "EXPIRED",
+                "2026-11-10T00:00:00Z",
+                Some("2026-11-20T00:00:00Z"),
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-MANUAL-01",
+                "HITL-MANUAL-01",
+                "cortex_consolidate_shadow",
+                "REJECTED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-21T00:00:00Z"),
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-TEACH-01",
+                "HITL-TEACH-01",
+                "cortex_teach_rule",
+                "REJECTED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-21T00:00:00Z"),
+            );
+            // Malformed non-empty `resolved_at` must be skipped cleanly without falling back to `created_at`.
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-MALFORMED-01",
+                "HITL-MALFORMED-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-21T00:00:00Z"),
+            );
+            conn.execute(
+                "UPDATE pending_hitl_mutations SET resolved_at = 'not-a-timestamp' WHERE mutation_id = 'HITL-MALFORMED-01'",
+                [],
+            )
+            .unwrap();
+            // `resolved_at = NULL` with in-window `created_at` falls back to `created_at` and is counted.
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-NULL-RES-01",
+                "HITL-NULL-RES-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "APPROVED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-21T00:00:00Z"),
+            );
+            conn.execute(
+                "UPDATE pending_hitl_mutations SET resolved_at = NULL WHERE mutation_id = 'HITL-NULL-RES-01'",
+                [],
+            )
+            .unwrap();
+            // 5 rejected + 3 regular approved (+ 1 NULL-resolved approved = 4 approved; total 9 < 10),
+            // including exact 30d boundary with fractional nanos.
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-BOUND-REJ",
+                "HITL-BOUND-REJ",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-10-28T00:00:00Z",
+                Some("2026-10-28T12:00:00.500000000Z"),
+            );
+            for i in 0..4 {
+                seed_outcome(
+                    &conn,
+                    &ns,
+                    &format!("PROV-REJ-{i:02}"),
+                    &format!("HITL-REJ-{i:02}"),
+                    SHADOW_CORROBORATION_ACTOR,
+                    "REJECTED",
+                    "2026-11-10T00:00:00Z",
+                    Some("2026-11-15T00:00:00Z"),
+                );
+            }
+            for i in 0..3 {
+                seed_outcome(
+                    &conn,
+                    &ns,
+                    &format!("PROV-APP-{i:02}"),
+                    &format!("HITL-APP-{i:02}"),
+                    SHADOW_CORROBORATION_ACTOR,
+                    "APPROVED",
+                    "2026-11-10T00:00:00Z",
+                    Some("2026-11-15T00:00:00Z"),
+                );
+            }
+        }
+        let nine_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("9 resolved consolidate");
+        assert_eq!(nine_rep.shadow_review_outcomes.approved, 4);
+        assert_eq!(nine_rep.shadow_review_outcomes.rejected, 5);
+        assert_eq!(nine_rep.shadow_review_outcomes.resolved, 9);
+        assert_eq!(
+            nine_rep.shadow_review_outcomes.recommendation, None,
+            "fewer than 10 resolved items must not emit recommendation"
+        );
+
+        // 3. Add 1 more approved -> 5/10 = exact 50.0% -> STILL no recommendation (must be strictly > 50%).
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-APP-04",
+                "HITL-APP-04",
+                SHADOW_CORROBORATION_ACTOR,
+                "APPROVED",
+                "2026-11-16T00:00:00Z",
+                Some("2026-11-18T00:00:00Z"),
+            );
+        }
+        let tie_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("exact 50% consolidate");
+        assert_eq!(tie_rep.shadow_review_outcomes.approved, 5);
+        assert_eq!(tie_rep.shadow_review_outcomes.rejected, 5);
+        assert_eq!(tie_rep.shadow_review_outcomes.resolved, 10);
+        assert!((tie_rep.shadow_review_outcomes.rejection_rate - 0.5).abs() < 1e-9);
+        assert_eq!(
+            tie_rep.shadow_review_outcomes.recommendation, None,
+            "exact 50% rejection rate must not trigger strictly >50% recommendation"
+        );
+
+        // 4. Add 1 more rejected -> 6/11 (54.5% > 50%, >= 10 resolved) -> emits recommendation in struct & JSON.
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-REJ-05",
+                "HITL-REJ-05",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-26T00:00:00Z"),
+            );
+        }
+        let high_rej_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("high rejection consolidate");
+        assert_eq!(high_rej_rep.shadow_review_outcomes.approved, 5);
+        assert_eq!(high_rej_rep.shadow_review_outcomes.rejected, 6);
+        assert_eq!(high_rej_rep.shadow_review_outcomes.resolved, 11);
+        assert!(high_rej_rep.shadow_review_outcomes.rejection_rate > 0.5);
+        let rec = high_rej_rep
+            .shadow_review_outcomes
+            .recommendation
+            .as_deref()
+            .expect("expected threshold recommendation when >50% rejected with >=10 resolved");
+        assert!(rec.contains("6/11"), "{rec}");
+        assert!(rec.contains("cosine threshold"), "{rec}");
+        let high_json = serde_json::to_value(&high_rej_rep).unwrap();
+        assert_eq!(high_json["shadow_review_outcomes"]["approved"], 5);
+        assert_eq!(high_json["shadow_review_outcomes"]["rejected"], 6);
+        assert_eq!(high_json["shadow_review_outcomes"]["resolved"], 11);
+        assert_eq!(
+            high_json["shadow_review_outcomes"]["recommendation"].as_str(),
+            Some(rec)
+        );
+
+        // 5. CLI context with `db_opt: None` resolves default `cortex.sqlite` from `cortex_home_override`.
+        let override_home = dir.join("override_home");
+        fs::create_dir_all(&override_home).unwrap();
+        let override_db = override_home.join("cortex.sqlite");
+        {
+            let _pool = SqlitePool::open_cortex(&override_db, 1).unwrap();
+        }
+        assert_eq!(
+            run_consolidate_cli_with_context(
+                Some(ws.clone()),
+                None,
+                Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+                false,
+                &[],
+                ConsolidateCliContext {
+                    cortex_home_override: Some(&override_home),
+                    origin_trace_opt: None,
+                    now_iso,
+                    emit_json: true,
+                },
+            ),
+            ExitCode::from(EXIT_OK)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
