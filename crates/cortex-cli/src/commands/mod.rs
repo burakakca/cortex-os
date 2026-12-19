@@ -13,6 +13,7 @@ pub(crate) mod adr_sync_guard;
 pub mod audit_pack_cmd;
 pub mod common;
 pub mod consolidate_cmd;
+pub(crate) mod consolidate_shadow;
 pub mod daemon;
 pub mod governance;
 pub mod hooks;

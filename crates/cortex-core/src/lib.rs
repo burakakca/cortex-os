@@ -47,6 +47,7 @@ pub mod ci_ast_diff;
 pub mod critic;
 pub mod db;
 pub mod ears_spec;
+mod engine_init;
 pub mod exocortex;
 pub mod exocortex_calibrate;
 pub(crate) mod exocortex_cognitive;
@@ -508,26 +509,6 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-fn sanitize_stderr_label(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200E}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-            {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UGateIngestOutcome {
     pub sentence: String,
@@ -627,50 +608,11 @@ impl CortexEngine {
                 // using the active embedder so vector spaces are never silently mixed (`H14`, `ADR-0006`).
                 let rebuilt = recover_rcu_index_from_wal(&conn, embedder.as_ref(), None, None)?;
                 if meta_mismatch {
-                    conn.execute_batch("BEGIN IMMEDIATE;")?;
-                    let tx_res = (|| -> rusqlite::Result<(usize, String)> {
-                        // Re-read `cortex_meta.model_id` inside `BEGIN IMMEDIATE` so concurrent
-                        // openers racing on a model upgrade never wipe freshly staged rows written
-                        // under the new neural model.
-                        let live_model_id: String = conn.query_row(
-                            "SELECT model_id FROM cortex_meta WHERE id = 1",
-                            [],
-                            |r| r.get(0),
-                        )?;
-                        if live_model_id == active_model_id {
-                            return Ok((0, live_model_id));
-                        }
-                        let deleted = if embedder.is_neural_e5() {
-                            conn.execute("DELETE FROM shadow_rule_candidates", [])?
-                        } else {
-                            0
-                        };
-                        conn.execute(
-                            "UPDATE cortex_meta SET model_id = ?1 WHERE id = 1",
-                            rusqlite::params![active_model_id],
-                        )?;
-                        Ok((deleted, live_model_id))
-                    })();
-                    match tx_res {
-                        Ok((deleted, prev_model_id)) => {
-                            if let Err(err) = conn.execute_batch("COMMIT;") {
-                                let _ = conn.execute_batch("ROLLBACK;");
-                                return Err(err.into());
-                            }
-                            purged = deleted;
-                            if purged > 0 {
-                                eprintln!(
-                                    "cortex-core: purged {purged} shadow_rule_candidates row(s) after neural model_id change ({} -> {})",
-                                    sanitize_stderr_label(&prev_model_id),
-                                    sanitize_stderr_label(active_model_id),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            let _ = conn.execute_batch("ROLLBACK;");
-                            return Err(err.into());
-                        }
-                    }
+                    purged = engine_init::reconcile_model_id_and_purge_shadow_on_drift(
+                        &conn,
+                        active_model_id,
+                        embedder.is_neural_e5(),
+                    )?;
                 }
                 if let (Some(path), Some(key)) = (snapshot_path, mac_key.as_ref()) {
                     let rebuilt_snap = rebuilt.load_snapshot();
@@ -1462,119 +1404,13 @@ impl CortexEngine {
         )
     }
 
-    // ========================================================================
-    // Phase 6 (`v3.4` Gemini CLI Native Support) Incremental Transcript Sync
-    // ========================================================================
-
-    /// Incrementally extract newly appended conversational turns from a Gemini CLI transcript
-    /// (`session-*.json` or `.jsonl`), route every new `User` utterance through U-Gate v2
-    /// (`IngestOrigin::AutoIngestHook`), and commit `transcript_watermarks` ONLY after routing succeeds.
-    #[allow(clippy::too_many_arguments)]
-    pub fn ingest_gemini_transcript_incremental(
-        &self,
-        transcript_path: &Path,
-        home_dir_opt: Option<&Path>,
-        session_id_override: Option<&str>,
-        namespace: &str,
-        _event_sensitivity: Sensitivity,
-        origin_trace_id: Option<&str>,
-        now_iso: &str,
-    ) -> anyhow::Result<(GeminiTranscriptDelta, Vec<UGateIngestOutcome>)> {
-        let is_subagent = origin_trace_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some();
-        if !self.embedder.is_neural_e5() || is_subagent {
-            // Verify transcript path BOLA confinement first so forged/symlink paths still fail
-            // closed, then short-circuit with zero file-body reads, zero parsing, and zero writes.
-            let _verified = match home_dir_opt {
-                Some(home) => open_verified_gemini_transcript(transcript_path, home),
-                None => open_verified_transcript_file_nofollow(transcript_path),
-            }
-            .map_err(|e| anyhow::anyhow!("open Gemini transcript failed: {e}"))?;
-            let sid = session_id_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    transcript_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("gemini-session")
-                        .to_string()
-                });
-            let saved = {
-                let conn = self.cortex_pool.acquire()?;
-                db::get_transcript_watermark(&conn, &sid, namespace)?
-                    .unwrap_or(0)
-                    .max(0) as u64
-            };
-            let format = if transcript_path
-                .extension()
-                .and_then(|e| e.to_str())
-                == Some("jsonl")
-            {
-                GeminiTranscriptFormat::JsonLines
-            } else {
-                GeminiTranscriptFormat::SessionJson
-            };
-            return Ok((
-                GeminiTranscriptDelta {
-                    session_id: sid,
-                    format,
-                    previous_watermark: saved,
-                    next_watermark: saved,
-                    was_reset: false,
-                    turns: Vec::new(),
-                    utterances: Vec::new(),
-                },
-                Vec::new(),
-            ));
-        }
-
-        let delta = {
-            let conn = self.cortex_pool.acquire()?;
-            peek_gemini_transcript_delta_with_watermark(
-                &conn,
-                transcript_path,
-                home_dir_opt,
-                session_id_override,
-                namespace,
-            )
-            .map_err(anyhow::Error::msg)?
-        };
-
-        let mut outcomes = Vec::new();
-        for turn in &delta.turns {
-            if !is_ingestible_transcript_turn(&turn.role) {
-                continue;
-            }
-            let mut batch = self.ingest_ugate_text_block(
-                namespace,
-                &turn.content,
-                &delta.session_id,
-                IngestOrigin::AutoIngestHook,
-                origin_trace_id,
-                now_iso,
-            )?;
-            outcomes.append(&mut batch);
-        }
-
-        {
-            let conn = self.cortex_pool.acquire()?;
-            commit_gemini_transcript_watermark(&conn, transcript_path, &delta, namespace, now_iso)
-                .map_err(anyhow::Error::msg)?;
-        }
-
-        Ok((delta, outcomes))
-    }
+    // (`ingest_gemini_transcript_incremental` lives in `ugate::ingest_gemini`)
 }
 
 #[cfg(test)]
 mod h19_engine_tests {
     use super::*;
+    use crate::engine_init::sanitize_stderr_label;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Test-only mock neural E5 embedder (`is_neural_e5() -> true`, `anisotropy_baseline = 0.72`)
