@@ -520,6 +520,38 @@ pub fn request_hitl_mutation_for_namespace_v5(
     Ok(())
 }
 
+/// Insert a namespace-scoped `PENDING` HITL mutation request idempotently via
+/// `ON CONFLICT(mutation_id) DO NOTHING`. Returns `true` if a new row was inserted and `false`
+/// when `mutation_id` already exists. Target-node validation triggers still execute before
+/// conflict resolution.
+#[allow(clippy::too_many_arguments)]
+pub fn request_hitl_mutation_for_namespace_v5_if_absent(
+    conn: &Connection,
+    mutation_id: &str,
+    target_namespace: &str,
+    target_uid: &str,
+    target_rev_seq: i64,
+    action: HitlAction,
+    actor: &str,
+    reason: &str,
+    created_at: &str,
+    supersedes_uid: Option<&str>,
+    related_candidates_json: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "INSERT INTO pending_hitl_mutations (
+            mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
+            status, actor, reason, created_at, supersedes_uid, related_candidates_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT(mutation_id) DO NOTHING",
+        params![
+            mutation_id, target_namespace, target_uid, target_rev_seq, action.as_str(),
+            actor, reason, created_at, supersedes_uid, related_candidates_json,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
 /// Record a namespace-scoped `PENDING` HITL mutation request in `pending_hitl_mutations` (`C4`).
 #[allow(clippy::too_many_arguments)]
 pub fn request_hitl_mutation_for_namespace(

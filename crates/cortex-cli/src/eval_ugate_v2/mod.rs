@@ -5,14 +5,23 @@
 
 mod calibrate;
 mod offline_smoke;
+pub mod precision;
 pub mod schema;
 
+pub use precision::{
+    evaluate_corroboration_precision_suite, evaluate_corroboration_precision_with_embedder,
+};
 pub use schema::{
-    BlindHoldoutSuite, CorroborationHoldoutScenario, DEFAULT_UGATE_V2_BENCHMARK_FILENAME,
-    DecisionHeadProvenance, DecisionHeadProvenanceMetrics, LabeledUtterance, MemoryRuleSeed,
-    PassiveHoldoutCase, RoutingHoldoutScenario, UGateV2BenchmarkFile, UGateV2BenchmarkSummary,
-    UGateV2Thresholds, UnseenLanguageHoldoutSuite, canonical_train_val_splits_blake3,
+    BlindHoldoutSuite, CorroborationHoldoutScenario, CorroborationPrecisionBenchmarkFile,
+    CorroborationPrecisionReport, DEFAULT_UGATE_V2_BENCHMARK_FILENAME,
+    DEFAULT_UGATE_V2_CORROBORATION_PRECISION_FILENAME, DecisionHeadProvenance,
+    DecisionHeadProvenanceMetrics, LabeledUtterance, MemoryRuleSeed, NegativeCorroborationKind,
+    NegativeCorroborationScenario, PassiveHoldoutCase, PositiveCorroborationScenario,
+    REQUIRED_PRECISION_LANGUAGES, RoutingHoldoutScenario, UGateV2BenchmarkFile,
+    UGateV2BenchmarkSummary, UGateV2Thresholds, UnseenLanguageHoldoutSuite,
+    canonical_train_val_splits_blake3, load_corroboration_precision_benchmark,
     load_ugate_v2_benchmark, validate_benchmark_integrity,
+    validate_corroboration_precision_integrity,
 };
 
 use cortex_core::db::ShadowUpsertOutcome;
@@ -57,7 +66,7 @@ pub(super) fn benchmark_decision_head_latency_ms(head: &DecisionHead, sample_vec
     (started.elapsed().as_secs_f64() * 1000.0) / (iters as f64)
 }
 
-fn seed_memory_graph(
+pub(super) fn seed_memory_graph(
     engine: &CortexEngine,
     namespace: &str,
     rules: &[MemoryRuleSeed],
@@ -115,11 +124,30 @@ pub fn run_ugate_v2_benchmark_with_embedder(
 ) -> Result<(UGateV2BenchmarkSummary, Vec<String>), String> {
     let (bench, raw_json) = load_ugate_v2_benchmark(benchmark_path)?;
     let mut failures = validate_benchmark_integrity(&bench, &raw_json);
+    let sibling_precision_path = benchmark_path
+        .parent()
+        .unwrap_or_else(|| Path::new("eval"))
+        .join(DEFAULT_UGATE_V2_CORROBORATION_PRECISION_FILENAME);
+    let sibling_precision = if sibling_precision_path.is_file() {
+        let (prec_bench, prec_raw) = load_corroboration_precision_benchmark(&sibling_precision_path)?;
+        failures.extend(validate_corroboration_precision_integrity(
+            &prec_bench,
+            &prec_raw,
+            Some(&bench),
+        ));
+        let prec_blake3 = blake3::hash(prec_raw.as_bytes()).to_hex().to_string();
+        Some((prec_bench, prec_blake3))
+    } else {
+        None
+    };
     let splits_disjoint = failures.is_empty();
     let head = DecisionHead::default();
     if !embedder.is_neural_e5() {
         let mut summary = run_offline_smoke_suite(&bench, embedder, &head, &mut failures)?;
         summary.splits_disjoint = splits_disjoint;
+        summary.corroboration_precision = sibling_precision
+            .as_ref()
+            .map(|(prec, _)| precision::build_offline_smoke_precision_report(prec));
         summary.passed = failures.is_empty();
         return Ok((summary, failures));
     }
@@ -454,6 +482,17 @@ pub fn run_ugate_v2_benchmark_with_embedder(
         ));
     }
 
+    // Report-only corroboration precision telemetry (never pushes blocking CI gate failures).
+    let corroboration_precision = match sibling_precision {
+        Some((ref prec, ref prec_blake3)) => Some(precision::evaluate_corroboration_precision_suite(
+            prec,
+            prec_blake3,
+            Arc::clone(&embedder),
+            None,
+        )?),
+        None => None,
+    };
+
     Ok((
         UGateV2BenchmarkSummary {
             benchmark_id: bench.benchmark_id,
@@ -500,6 +539,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
             offline_fail_closed_verified: true,
             zero_leakage_verified: zero_leak,
             splits_disjoint,
+            corroboration_precision,
             passed: failures.is_empty(),
         },
         failures,
@@ -554,6 +594,14 @@ mod tests {
         assert!(summary.zero_leakage_verified);
         assert_eq!(summary.subagent_block_rate, 1.0);
         assert_eq!(summary.corroboration_accuracy, 1.0);
+        let prec = summary
+            .corroboration_precision
+            .as_ref()
+            .expect("sibling corroboration_precision report populated");
+        assert!(prec.report_only);
+        assert!(prec.positive_total >= 16);
+        assert!(prec.topic_neighbour_total >= 64);
+        assert_eq!(prec.false_promotion_rate_by_lang.len(), 8);
     }
 
     #[test]

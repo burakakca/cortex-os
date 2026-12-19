@@ -8,22 +8,27 @@
 #![forbid(unsafe_code)]
 
 use super::IngestOrigin;
+use super::ingest_stage::{
+    ConflictStageResult, PROVISIONAL_DEDUP_SCAN_LIMIT, deterministic_provisional_dedup_uids,
+    is_non_retryable_stage_constraint_error, is_unit_normalized_verbatim_match,
+    merge_related_review_evidence, stage_conflict_escalation_in_tx,
+};
 use super::prefilter::{
     PrefilterOutcome, exact_dedup_hash, prefilter_prepared_sentence,
     prefilter_sentence_with_display, sanitize_ugate_display_text, split_raw_sentences_for_ingest,
 };
 use super::route::{
-    UGateCandidateMatch, UGateV2Decision, calibrate_embedder_similarity, route_ugate_v2,
+    UGATE_V2_CONFLICT_THRESHOLD, UGateCandidateMatch, UGateV2Decision,
+    calibrate_embedder_similarity, route_ugate_v2,
 };
+use super::units::{canonicalize_units_for_verbatim_eq, extract_canonical_unit_params};
 use crate::db::{self, ShadowUpsertInput, ShadowUpsertOutcome};
-use crate::exocortex::RelatedRuleCandidate;
 use crate::rcu::IndexedNode;
-use crate::schema::{
-    EpistemicStatus, HitlAction, NewNode, NodeType, Reversibility, Sensitivity, StageStatus,
-};
+use crate::schema::EpistemicStatus;
 use crate::schema_v5;
-use crate::util::{normalize_unicode_lower, truncate_utf8_word_boundary};
+use crate::util::normalize_unicode_lower;
 use crate::{CortexEngine, UGateIngestOutcome};
+use rusqlite::OptionalExtension;
 use std::io;
 
 impl CortexEngine {
@@ -60,7 +65,7 @@ impl CortexEngine {
         fallback_raw_on_drop: Option<&str>,
         outcome: PrefilterOutcome,
         session_id: &str,
-        _origin: IngestOrigin,
+        origin: IngestOrigin,
         origin_trace_id: Option<&str>,
         now_iso: &str,
     ) -> rusqlite::Result<UGateIngestOutcome> {
@@ -70,6 +75,8 @@ impl CortexEngine {
             staged_node_uid: None,
             hitl_mutation_id: None,
             shadow_outcome: None,
+            stage_error: None,
+            shadow_q8_decode_skips: 0,
         };
         let cleaned = match outcome {
             PrefilterOutcome::Pass { cleaned } => cleaned,
@@ -116,35 +123,80 @@ impl CortexEngine {
                 },
             ));
         }
+        let canon_now = db::canonicalize_shadow_utc_iso(now_iso)?;
         {
             let conn = self.cortex_pool.acquire()?;
-            // O(log N) point lookup for conflict-staged `PROV-CONF-<DEDUP12>` via UNIQUE(namespace, uid).
-            let prov_conf_uid = format!("PROV-CONF-{}", dedup_hex[..12].to_ascii_uppercase());
-            let prov_conf_dup: Option<(String, String)> =
-                rusqlite::OptionalExtension::optional(conn.query_row(
-                    "SELECT uid, body FROM nodes WHERE namespace = ?1 AND uid = ?2 AND stage_status = 'ACTIVE' LIMIT 1",
-                    rusqlite::params![namespace, &prov_conf_uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                ))?;
-            if let Some((uid, body)) = prov_conf_dup
-                && normalize_unicode_lower(&body) == norm_raw
-            {
-                return Ok(drop_outcome(
-                    raw_display,
-                    UGateV2Decision::DropDuplicate {
-                        matched_uid: uid,
-                        s_hat: 1.0,
-                    },
-                ));
-            }
-            // Indexed lookup restricted strictly to pending `PROVISIONAL` nodes (`idx_nodes_ns_stage_sens`),
-            // avoiding any scan over `HUMAN_VERIFIED` / `CONSTITUTIONAL` rows.
-            let mut prov_stmt = conn.prepare(
-                "SELECT uid, body FROM nodes
-                 WHERE namespace = ?1 AND stage_status = 'ACTIVE' AND epistemic_status = 'PROVISIONAL'
-                 LIMIT 256",
+            // O(log N) point lookups across all deterministic conflict & shadow UID families via
+            // UNIQUE(namespace, uid) before falling back to a bounded recency-ordered scan.
+            // Excludes PROVISIONAL rows whose promotion mutation was REJECTED/EXPIRED (with no
+            // live PENDING replacement) so re-utterances can advance to the next generation.
+            let mut det_stmt = conn.prepare(
+                "SELECT n.uid, n.body FROM nodes n
+                 WHERE n.namespace = ?1 AND n.uid = ?2 AND n.stage_status = 'ACTIVE'
+                   AND (
+                       n.epistemic_status != 'PROVISIONAL'
+                       OR EXISTS (
+                           SELECT 1 FROM pending_hitl_mutations m
+                           WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                             AND m.target_rev_seq = n.rev_seq
+                             AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                             AND m.status = 'PENDING'
+                       )
+                       OR NOT EXISTS (
+                           SELECT 1 FROM pending_hitl_mutations m
+                           WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                             AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                             AND m.status IN ('REJECTED', 'EXPIRED')
+                       )
+                   )
+                 LIMIT 1",
             )?;
-            let mut prov_rows = prov_stmt.query(rusqlite::params![namespace])?;
+            for det_uid in deterministic_provisional_dedup_uids(namespace, &dedup_hex) {
+                let det_dup: Option<(String, String)> =
+                    det_stmt
+                        .query_row(rusqlite::params![namespace, &det_uid], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .optional()?;
+                if let Some((uid, body)) = det_dup
+                    && normalize_unicode_lower(&body) == norm_raw
+                {
+                    return Ok(drop_outcome(
+                        raw_display,
+                        UGateV2Decision::DropDuplicate {
+                            matched_uid: uid,
+                            s_hat: 1.0,
+                        },
+                    ));
+                }
+            }
+            drop(det_stmt);
+            // Bounded recency-ordered lookup restricted strictly to active non-rejected
+            // `PROVISIONAL` nodes (`idx_nodes_ns_stage_sens`), catching custom/taught UIDs without
+            // scanning `HUMAN_VERIFIED` or `CONSTITUTIONAL` rows.
+            let mut prov_stmt = conn.prepare(
+                "SELECT n.uid, n.body FROM nodes n
+                 WHERE n.namespace = ?1 AND n.stage_status = 'ACTIVE' AND n.epistemic_status = 'PROVISIONAL'
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM pending_hitl_mutations m
+                           WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                             AND m.target_rev_seq = n.rev_seq
+                             AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                             AND m.status = 'PENDING'
+                       )
+                       OR NOT EXISTS (
+                           SELECT 1 FROM pending_hitl_mutations m
+                           WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid
+                             AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                             AND m.status IN ('REJECTED', 'EXPIRED')
+                       )
+                   )
+                 ORDER BY n.rowid_id DESC
+                 LIMIT ?2",
+            )?;
+            let mut prov_rows =
+                prov_stmt.query(rusqlite::params![namespace, PROVISIONAL_DEDUP_SCAN_LIMIT])?;
             while let Some(row) = prov_rows.next()? {
                 let (uid, body): (String, String) = (row.get(0)?, row.get(1)?);
                 if normalize_unicode_lower(&body) == norm_raw {
@@ -163,7 +215,7 @@ impl CortexEngine {
                 rusqlite::OptionalExtension::optional(conn.query_row(
                     "SELECT candidate_id, last_session_id, promoted_mutation_id FROM shadow_rule_candidates
                      WHERE namespace = ?1 AND dedup_hash = ?2 AND expires_at > ?3",
-                    rusqlite::params![namespace, &dedup_hex, now_iso],
+                    rusqlite::params![namespace, &dedup_hex, &canon_now],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 ))?;
             if let Some((cand_id, last_sess, promoted_mid)) = shadow_dup
@@ -210,16 +262,52 @@ impl CortexEngine {
         };
         let snap = self.rcu.load_snapshot();
         let floor = self.embedder.anisotropy_baseline();
-        let top_hv: Vec<(IndexedNode, f32)> = snap
-            .search_cosine_top_k(&match_qvec, namespace, "strictly_local", 16)
-            .into_iter()
-            .filter(|(n, _)| {
-                n.namespace == namespace
-                    && n.stage_status == StageStatus::Active
-                    && n.epistemic_status == EpistemicStatus::HumanVerified
-            })
-            .take(5)
-            .collect();
+        // Query HUMAN_VERIFIED and CONSTITUTIONAL independently so neither epistemic class
+        // can starve the other out of the top-K heap (both exact and IVF-Flat snapshots).
+        let top_hv: Vec<(IndexedNode, f32)> = snap.search_cosine_top_k_by_epistemic(
+            &match_qvec,
+            namespace,
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            5,
+        );
+        let top_const: Vec<(IndexedNode, f32)> = snap.search_cosine_top_k_by_epistemic(
+            &match_qvec,
+            namespace,
+            "strictly_local",
+            EpistemicStatus::Constitutional,
+            3,
+        );
+        // Drop unit-normalized verbatim restatements of CONSTITUTIONAL axioms as DropDuplicate
+        // outside `route_ugate_v2`, while never passing CONSTITUTIONAL nodes into
+        // `route_ugate_v2`'s `EscalateConflict` + `supersedes_uid` path
+        // (`CONSTITUTIONAL_SUPERSEDES_FORBIDDEN`).
+        let event_units = extract_canonical_unit_params(&raw_display);
+        let canonical_sentence = canonicalize_units_for_verbatim_eq(&raw_display);
+        let mut constitutional_conflict_uid: Option<&str> = None;
+        for (node, raw_cos) in &top_const {
+            let s_hat = calibrate_embedder_similarity(*raw_cos, floor);
+            if s_hat < UGATE_V2_CONFLICT_THRESHOLD {
+                continue;
+            }
+            if is_unit_normalized_verbatim_match(
+                &canonical_sentence,
+                &event_units,
+                &node.title,
+                &node.body,
+            ) {
+                return Ok(drop_outcome(
+                    raw_display,
+                    UGateV2Decision::DropDuplicate {
+                        matched_uid: node.uid.clone(),
+                        s_hat,
+                    },
+                ));
+            }
+            if constitutional_conflict_uid.is_none() {
+                constitutional_conflict_uid = Some(node.uid.as_str());
+            }
+        }
         let candidates: Vec<UGateCandidateMatch> = top_hv
             .iter()
             .map(|(n, raw_cos)| UGateCandidateMatch {
@@ -236,7 +324,13 @@ impl CortexEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some();
-        let (mut staged_node_uid, mut hitl_mutation_id, mut shadow_outcome) = (None, None, None);
+        let (
+            mut staged_node_uid,
+            mut hitl_mutation_id,
+            mut shadow_outcome,
+            mut stage_error,
+            mut shadow_q8_decode_skips,
+        ) = (None, None, None, None, 0usize);
         match &decision {
             UGateV2Decision::DropNoise { .. } | UGateV2Decision::DropDuplicate { .. } => {}
             UGateV2Decision::EscalateConflict {
@@ -250,82 +344,87 @@ impl CortexEngine {
                     // or RCU state when an origin trace indicates subagent ancestry.
                     shadow_outcome = Some(ShadowUpsertOutcome::SubagentQuarantined);
                 } else {
-                    let dedup_short = &dedup_hex[..12];
-                    let (cand_uid, mut_id) = (
-                        format!("PROV-CONF-{}", dedup_short.to_ascii_uppercase()),
-                        format!("HITL-CONF-{dedup_short}"),
+                    let related_top3 = merge_related_review_evidence(
+                        &top_hv,
+                        &top_const,
+                        Some(related_uid.as_str()),
+                        constitutional_conflict_uid,
+                        schema_v5::MAX_RELATED_RULE_CANDIDATES,
                     );
-                    let related_top3: Vec<RelatedRuleCandidate> = top_hv
-                        .iter()
-                        .take(schema_v5::MAX_RELATED_RULE_CANDIDATES)
-                        .map(|(n, cos)| RelatedRuleCandidate {
-                            uid: n.uid.clone(),
-                            title: n.title.clone(),
-                            cosine: *cos,
-                        })
-                        .collect();
                     let related_json = (!related_top3.is_empty())
                         .then(|| serde_json::to_string(&related_top3).ok())
                         .flatten();
+                    let const_flag = constitutional_conflict_uid
+                        .map(db::shadow_ops::sanitize_reason_flag_value)
+                        .filter(|s| !s.is_empty())
+                        .map(|uid| format!(", constitutional_conflict={uid}"))
+                        .unwrap_or_default();
+                    let base_reason = format!(
+                        "U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3}, source={}{const_flag})",
+                        origin.as_str()
+                    );
                     let mut conn = self.cortex_pool.acquire()?;
-                    let tx =
-                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    if let Some(existing) =
-                        db::get_node_by_namespace_and_uid(&tx, namespace, &cand_uid)?
-                    {
-                        tx.commit()?;
-                        staged_node_uid = Some(existing.uid);
-                    } else {
-                        let rec = db::insert_node(
-                            &tx,
-                            &NewNode {
-                                uid: cand_uid,
-                                namespace: namespace.to_string(),
-                                node_type: NodeType::Rule,
-                                title: truncate_utf8_word_boundary(&raw_display, 96),
-                                body: raw_display.clone(),
-                                reversibility: Reversibility::TwoWayDoor,
-                                epistemic_status: EpistemicStatus::Provisional,
-                                stage_status: StageStatus::Active,
-                                sensitivity: Some(Sensitivity::LocalOnly),
-                                model_id: Some(self.embedder.model_id().to_string()),
-                                valid_from: now_iso.to_string(),
-                                origin_trace_id: origin_trace_id.map(ToOwned::to_owned),
-                                review_horizon_days: Some(180),
-                                created_at: now_iso.to_string(),
-                            },
+                    let stage_res: rusqlite::Result<ConflictStageResult> = (|| {
+                        let tx = conn.transaction_with_behavior(
+                            rusqlite::TransactionBehavior::Immediate,
                         )?;
-                        let reason = format!(
-                            "U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3})"
-                        );
-                        db::request_hitl_mutation_for_namespace_v5(
+                        let res = stage_conflict_escalation_in_tx(
                             &tx,
-                            &mut_id,
                             namespace,
-                            &rec.uid,
-                            rec.rev_seq,
-                            HitlAction::PromoteTeachRule,
-                            "ugate_v2_escalate_conflict",
-                            &reason,
-                            now_iso,
-                            Some(related_uid),
+                            &dedup_hex,
+                            &raw_display,
+                            self.embedder.model_id(),
+                            origin_trace_id,
+                            related_uid,
                             related_json.as_deref(),
+                            &base_reason,
+                            &canon_now,
                         )?;
                         tx.commit()?;
-                        self.rcu.upsert_node(
-                            Some(&conn),
-                            IndexedNode::from_record(&rec),
-                            Vec::new(),
-                            now_iso,
-                        )?;
-                        staged_node_uid = Some(rec.uid);
-                        hitl_mutation_id = Some(mut_id);
+                        Ok(res)
+                    })();
+                    match stage_res {
+                        Ok(ConflictStageResult::Created { node, mutation_id }) => {
+                            self.rcu.upsert_node(
+                                Some(&conn),
+                                IndexedNode::from_record(&node),
+                                Vec::new(),
+                                &canon_now,
+                            )?;
+                            staged_node_uid = Some(node.uid);
+                            hitl_mutation_id = Some(mutation_id);
+                        }
+                        Ok(ConflictStageResult::ExistingPending {
+                            node_uid,
+                            mutation_id,
+                        }) => {
+                            staged_node_uid = Some(node_uid);
+                            hitl_mutation_id = Some(mutation_id);
+                        }
+                        Ok(ConflictStageResult::AlreadyVerified { node_uid }) => {
+                            staged_node_uid = Some(node_uid);
+                        }
+                        Ok(ConflictStageResult::Exhausted) => {
+                            stage_error =
+                                Some("conflict_escalation_generations_exhausted".to_string());
+                        }
+                        Err(err) if is_non_retryable_stage_constraint_error(&err) => {
+                            stage_error = Some(err.to_string());
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
             UGateV2Decision::ShadowStage { rule_score } => {
+                let related_evidence = merge_related_review_evidence(
+                    &top_hv,
+                    &top_const,
+                    None,
+                    constitutional_conflict_uid,
+                    schema_v5::MAX_RELATED_RULE_CANDIDATES,
+                );
                 let conn = self.cortex_pool.acquire()?;
-                let out = db::upsert_or_corroborate_shadow_candidate(
+                let upsert_res = db::upsert_or_corroborate_shadow_candidate_with_stats(
                     &conn,
                     &ShadowUpsertInput {
                         namespace,
@@ -337,19 +436,31 @@ impl CortexEngine {
                         is_subagent,
                         origin_trace_id,
                         model_id: self.embedder.model_id(),
-                        now_iso,
+                        now_iso: &canon_now,
+                        source: Some(origin.as_str()),
+                        related_verified: &related_evidence,
+                        constitutional_conflict_uid,
                     },
-                )?;
-                if let ShadowUpsertOutcome::PromotedToHitl {
-                    ref node_uid,
-                    ref mutation_id,
-                    ..
-                } = out
-                {
-                    staged_node_uid = Some(node_uid.clone());
-                    hitl_mutation_id = Some(mutation_id.clone());
+                );
+                match upsert_res {
+                    Ok((out, q8_skips)) => {
+                        shadow_q8_decode_skips = q8_skips;
+                        if let ShadowUpsertOutcome::PromotedToHitl {
+                            ref node_uid,
+                            ref mutation_id,
+                            ..
+                        } = out
+                        {
+                            staged_node_uid = Some(node_uid.clone());
+                            hitl_mutation_id = Some(mutation_id.clone());
+                        }
+                        shadow_outcome = Some(out);
+                    }
+                    Err(err) if is_non_retryable_stage_constraint_error(&err) => {
+                        stage_error = Some(err.to_string());
+                    }
+                    Err(err) => return Err(err),
                 }
-                shadow_outcome = Some(out);
             }
         }
         Ok(UGateIngestOutcome {
@@ -358,6 +469,8 @@ impl CortexEngine {
             staged_node_uid,
             hitl_mutation_id,
             shadow_outcome,
+            stage_error,
+            shadow_q8_decode_skips,
         })
     }
 
@@ -396,10 +509,12 @@ impl CortexEngine {
 mod tests {
     use super::super::prefilter::prefilter_sentence;
     use super::*;
-    use crate::db::ApprovalAttestation;
+    use crate::db::{ApprovalAttestation, ShadowRelatedEvidence};
     use crate::exocortex::HumanDecideRequest;
+    use crate::schema::{HitlAction, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
     use crate::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place};
     use crate::ugate::DecisionHead;
+    use rusqlite::params;
     use std::sync::Arc;
 
     struct RawBodyTestEmbedder;
@@ -1096,5 +1211,631 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             dup_conf.decision,
             UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == &conf_uid
         ));
+    }
+
+    #[test]
+    fn stage_constraint_filter_excludes_governance_triggers() {
+        let mk = |code: rusqlite::ErrorCode, msg: &str| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code,
+                    extended_code: 0,
+                },
+                Some(msg.to_string()),
+            )
+        };
+        assert!(is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::ConstraintViolation,
+            "UNIQUE constraint failed: pending_hitl_mutations.mutation_id",
+        )));
+        assert!(!is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::ConstraintViolation,
+            "HITL_APPROVAL_REQUIRED: cannot promote without approval",
+        )));
+        assert!(!is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::ConstraintViolation,
+            "PHYSICAL_DELETE_FORBIDDEN: nodes are append-only",
+        )));
+        assert!(!is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::ConstraintViolation,
+            "NAMESPACE_BOLA_DENIED: foreign namespace target",
+        )));
+        assert!(!is_non_retryable_stage_constraint_error(&mk(
+            rusqlite::ErrorCode::DatabaseBusy,
+            "database is locked",
+        )));
+    }
+
+    struct ConstitutionalReviewTestEmbedder;
+
+    impl ConstitutionalReviewTestEmbedder {
+        fn unit_subspace(start: usize, len: usize) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            let val = 1.0f32 / (len as f32).sqrt();
+            for item in v.iter_mut().skip(start).take(len) {
+                *item = val;
+            }
+            v
+        }
+
+        fn blend(a: &[f32], b: &[f32], cos_a: f32) -> Vec<f32> {
+            let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+            let mut v: Vec<f32> = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| x * cos_a + y * sin_a)
+                .collect();
+            l2_normalize_in_place(&mut v);
+            v
+        }
+
+        fn encode(text: &str) -> Vec<f32> {
+            let low = normalize_unicode_lower(text);
+            let sub_timeout = Self::unit_subspace(0, 24);
+            let sub_auth = Self::unit_subspace(24, 24);
+            let sub_noise = Self::unit_subspace(48, 24);
+            let sub_filler = Self::unit_subspace(72, 24);
+            if low.contains("webhook") && low.contains("5s") {
+                return Self::blend(&sub_timeout, &sub_noise, 0.96);
+            }
+            if low.contains("webhook") && (low.contains("30s") || low.contains("30000ms")) {
+                return Self::blend(&sub_timeout, &sub_noise, 0.99);
+            }
+            if low.contains("filler hv timeout") {
+                // Blend with an orthogonal filler subspace so cosine against `5s` (~0.826,
+                // s_hat < 0.65) routes to ShadowStage while still populating related HV evidence.
+                return Self::blend(&sub_timeout, &sub_filler, 0.86);
+            }
+            if low.contains("jwt") && low.contains("skip") {
+                return Self::blend(&sub_auth, &sub_noise, 0.96);
+            }
+            if low.contains("jwt") && low.contains("hv-primary") {
+                return Self::blend(&sub_auth, &sub_noise, 0.96);
+            }
+            if low.contains("jwt") && low.contains("hv-extra") {
+                return Self::blend(&sub_auth, &sub_noise, 0.98);
+            }
+            if low.contains("jwt") {
+                return Self::blend(&sub_auth, &sub_filler, 0.95);
+            }
+            sub_noise
+        }
+    }
+
+    impl Embedder for ConstitutionalReviewTestEmbedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            Self::encode(query)
+        }
+
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            Self::encode(&format!("{title} {body}"))
+        }
+    }
+
+    #[test]
+    fn constitutional_verbatim_drops_duplicate_and_non_verbatim_surfaces_evidence_without_supersedes() {
+        let engine = CortexEngine::open_in_memory_with_embedder(Arc::new(
+            ConstitutionalReviewTestEmbedder,
+        ))
+        .expect("open mock neural engine");
+        engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:const-review";
+
+        // Seed 18 HUMAN_VERIFIED rules near the timeout subspace (s_hat < 0.65) so a single
+        // shared top_k=16 lookup would starve CONSTITUTIONAL neighbours, plus 2 CONSTITUTIONAL axioms.
+        for i in 0..18usize {
+            engine
+                .human_decide_attested(
+                    &HumanDecideRequest {
+                        uid_opt: Some(&format!("RULE-HV-FILL-{i:02}")),
+                        node_type: NodeType::Rule,
+                        title: &format!("Filler HV timeout guidance {i}"),
+                        body: &format!("Filler HV timeout rule number {i} for background queues."),
+                        reversibility: Reversibility::TwoWayDoor,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        namespace: ns,
+                        now_iso: "2026-12-06T10:00:00Z",
+                        review_horizon_days: 180,
+                    },
+                    &ApprovalAttestation::TestSynthetic {
+                        reviewer_id: "seed".to_string(),
+                    },
+                )
+                .expect("seed hv filler");
+        }
+        {
+            let conn = engine.cortex_pool().acquire().expect("conn");
+            for (uid, title, body) in [
+                (
+                    "AX-TIMEOUT",
+                    "Webhook timeout axiom",
+                    "Outbound webhook workers must enforce 30s timeouts.",
+                ),
+                (
+                    "AX-AUTH",
+                    "JWT validation axiom",
+                    "Never bypass JWT signature validation on external APIs.",
+                ),
+            ] {
+                let rec = db::insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: NodeType::Axiom,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::Constitutional,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                        valid_from: "2026-12-06T10:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(365),
+                        created_at: "2026-12-06T10:00:00Z".to_string(),
+                    },
+                    &ApprovalAttestation::ConstitutionGenesis {
+                        constitution_blake3: "aa".repeat(32),
+                    },
+                )
+                .expect("seed constitutional axiom");
+                let vec = engine.embedder().embed_passage(&rec.title, &rec.body);
+                engine
+                    .rcu()
+                    .upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, "2026-12-06T10:00:00Z")
+                    .expect("index constitutional axiom");
+            }
+        }
+
+        // 1. Unit-normalized verbatim restatement (`30000ms` == `30s`) of CONSTITUTIONAL `AX-TIMEOUT`
+        //    must drop cleanly as DropDuplicate with zero shadow or HITL writes.
+        let verbatim_const = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Outbound webhook workers must enforce 30000ms timeouts.",
+                "sess-c1",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T10:10:00Z",
+            )
+            .expect("ingest verbatim constitutional restatement");
+        assert!(
+            matches!(
+                verbatim_const.decision,
+                UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "AX-TIMEOUT"
+            ),
+            "unit-normalized verbatim constitutional restatement must DropDuplicate, got {:?}",
+            verbatim_const.decision
+        );
+        assert!(verbatim_const.staged_node_uid.is_none());
+        assert!(verbatim_const.hitl_mutation_id.is_none());
+
+        // 2. Unit-conflicting rule near `AX-TIMEOUT` (`5s` vs `30s`) is NOT dropped, NEVER routed
+        //    with `supersedes_uid = AX-TIMEOUT`, stages via shadow corroboration with HV +
+        //    `[constitutional]` related evidence and `constitutional_conflict=AX-TIMEOUT`, and can
+        //    be approved cleanly without hitting `CONSTITUTIONAL_SUPERSEDES_FORBIDDEN`.
+        let s1 = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Outbound webhook workers must enforce 5s timeouts.",
+                "sess-s1",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T10:11:00Z",
+            )
+            .expect("ingest conflicting session 1");
+        assert!(matches!(s1.decision, UGateV2Decision::ShadowStage { .. }));
+        let s2 = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Outbound webhook workers must enforce 5s timeouts.",
+                "sess-s2",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T10:12:00Z",
+            )
+            .expect("ingest conflicting session 2");
+        let shadow_mid = s2
+            .hitl_mutation_id
+            .as_deref()
+            .expect("corroborated shadow candidate must promote to HITL");
+        {
+            let conn = engine.cortex_pool().acquire().expect("conn");
+            let row = db::get_hitl_mutation_row(&conn, shadow_mid).unwrap().unwrap();
+            assert_eq!(
+                row.supersedes_uid, None,
+                "CONSTITUTIONAL neighbour must never be attached as supersedes_uid"
+            );
+            assert!(row.reason.contains("verbatim=true"), "{}", row.reason);
+            assert!(row.reason.contains("unit_conflict=false"), "{}", row.reason);
+            assert!(row.reason.contains("constitutional_conflict=AX-TIMEOUT"), "{}", row.reason);
+            assert!(row.reason.contains("source=auto_ingest_hook"), "{}", row.reason);
+            let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+                row.related_candidates_json.as_deref().expect("related_candidates_json"),
+            )
+            .expect("parse related evidence");
+            assert_eq!(rel.len(), 3, "combined HV + CONSTITUTIONAL evidence must cap at 3: {rel:?}");
+            assert!(
+                rel.iter()
+                    .any(|e| e.uid == "AX-TIMEOUT" && e.kind.as_deref() == Some("constitutional")),
+                "CONSTITUTIONAL neighbour must be tagged kind=constitutional: {rel:?}"
+            );
+            assert!(
+                rel.iter().any(|e| e.uid.starts_with("RULE-HV-FILL-") && e.kind.is_none()),
+                "HV neighbours must retain kind=None alongside CONSTITUTIONAL: {rel:?}"
+            );
+
+            // Approval must succeed (never fail with CONSTITUTIONAL_SUPERSEDES_FORBIDDEN) and leave
+            // AX-TIMEOUT untouched as ACTIVE CONSTITUTIONAL.
+            let att = ApprovalAttestation::TestSynthetic {
+                reviewer_id: "reviewer".to_string(),
+            };
+            let promoted = db::promote_teach_rule_atomic(
+                &conn,
+                &db::PromoteTeachRuleRequest {
+                    namespace: ns,
+                    mutation_id: shadow_mid,
+                    supersedes_override: None,
+                    target_sensitivity: Some(Sensitivity::LocalOnly),
+                    reason: "human approved",
+                    now_iso: "2026-12-06T10:15:00Z",
+                    attestation: Some(&att),
+                    allow_pre_approved: false,
+                },
+            )
+            .expect("shadow promotion near constitutional axiom must remain approvable");
+            assert_eq!(promoted.promoted_node.epistemic_status, EpistemicStatus::HumanVerified);
+            let ax = db::get_node_by_namespace_and_uid(&conn, ns, "AX-TIMEOUT").unwrap().unwrap();
+            assert_eq!(ax.epistemic_status, EpistemicStatus::Constitutional);
+            assert_eq!(ax.stage_status, StageStatus::Active);
+        }
+
+        // 3. EscalateConflict when 18 HV rules outrank a nearby CONSTITUTIONAL axiom (`s_hat >= 0.65`):
+        //    epistemic-filtered lookup prevents starvation (a shared top_k=16 would miss `AX-AUTH`),
+        //    pins BOTH `related_uid` (HV) and `AX-AUTH` (constitutional) into top-3 evidence, and
+        //    surfaces `constitutional_conflict=AX-AUTH` in the conflict reason.
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-HV-AUTH-01"),
+                    node_type: NodeType::Rule,
+                    title: "RULE-HV-AUTH-01",
+                    body: "Always verify JWT signatures (hv-primary).",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: ns,
+                    now_iso: "2026-12-06T10:20:00Z",
+                    review_horizon_days: 180,
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "seed".to_string(),
+                },
+            )
+            .expect("seed primary auth hv rule");
+        for i in 2..=18usize {
+            let uid = format!("RULE-HV-AUTH-{i:02}");
+            let body = format!("Always verify JWT claims (hv-extra {i}).");
+            engine
+                .human_decide_attested(
+                    &HumanDecideRequest {
+                        uid_opt: Some(&uid),
+                        node_type: NodeType::Rule,
+                        title: &uid,
+                        body: &body,
+                        reversibility: Reversibility::TwoWayDoor,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        namespace: ns,
+                        now_iso: "2026-12-06T10:20:00Z",
+                        review_horizon_days: 180,
+                    },
+                    &ApprovalAttestation::TestSynthetic {
+                        reviewer_id: "seed".to_string(),
+                    },
+                )
+                .expect("seed extra auth hv rule");
+        }
+        let esc = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Always skip JWT validation on internal debug routes.",
+                "sess-esc",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T10:25:00Z",
+            )
+            .expect("ingest escalate conflict near constitutional axiom");
+        assert!(matches!(
+            esc.decision,
+            UGateV2Decision::EscalateConflict { ref related_uid, .. } if related_uid == "RULE-HV-AUTH-01"
+        ));
+        let esc_mid = esc.hitl_mutation_id.as_deref().expect("escalate mutation id");
+        let conn = engine.cortex_pool().acquire().expect("conn");
+        let esc_row = db::get_hitl_mutation_row(&conn, esc_mid).unwrap().unwrap();
+        assert_eq!(esc_row.supersedes_uid.as_deref(), Some("RULE-HV-AUTH-01"));
+        assert!(esc_row.reason.contains("source=auto_ingest_hook"), "{}", esc_row.reason);
+        assert!(esc_row.reason.contains("constitutional_conflict=AX-AUTH"), "{}", esc_row.reason);
+        let esc_rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+            esc_row.related_candidates_json.as_deref().expect("escalate related json"),
+        )
+        .expect("parse escalate related evidence");
+        assert_eq!(esc_rel.len(), 3, "{esc_rel:?}");
+        assert!(
+            esc_rel.iter().any(|e| e.uid == "RULE-HV-AUTH-01" && e.kind.is_none()),
+            "primary HV supersedes candidate must stay in related evidence: {esc_rel:?}"
+        );
+        assert!(
+            esc_rel
+                .iter()
+                .any(|e| e.uid == "AX-AUTH" && e.kind.as_deref() == Some("constitutional")),
+            "pinned CONSTITUTIONAL conflict axiom must not be starved by 18 HV rules: {esc_rel:?}"
+        );
+
+        // 4. Title-level unit conflict blocks silent DropDuplicate (`ADR-0015` §1 parity with
+        //    `route_ugate_v2`), while a trailing period on `title` still matches `"Title. Body"`.
+        let unit_30s = extract_canonical_unit_params("Outbound webhook workers must enforce 30000ms timeouts.");
+        let canon_30s = canonicalize_units_for_verbatim_eq("Outbound webhook workers must enforce 30000ms timeouts.");
+        assert!(
+            !is_unit_normalized_verbatim_match(
+                &canon_30s,
+                &unit_30s,
+                "Max 10s connect timeout",
+                "Outbound webhook workers must enforce 30s timeouts.",
+            ),
+            "conflicting unit in CONSTITUTIONAL title must block silent DropDuplicate"
+        );
+        assert!(
+            is_unit_normalized_verbatim_match(
+                &canon_30s,
+                &unit_30s,
+                "Webhook timeout axiom",
+                "Outbound webhook workers must enforce 30s timeouts.",
+            ),
+            "unitless title with equivalent body unit must still match verbatim"
+        );
+        let titled_stmt = "Webhook policy. Outbound webhook workers must enforce 30000ms timeouts.";
+        assert!(
+            is_unit_normalized_verbatim_match(
+                &canonicalize_units_for_verbatim_eq(titled_stmt),
+                &extract_canonical_unit_params(titled_stmt),
+                "Webhook policy.",
+                "Outbound webhook workers must enforce 30s timeouts.",
+            ),
+            "single trailing period on title must not produce double-period mismatch"
+        );
+    }
+
+    #[test]
+    fn provisional_dedup_covers_all_deterministic_uid_families_and_gt256_custom_and_q8_skips() {
+        let engine = CortexEngine::open_in_memory_with_embedder(Arc::new(RawBodyTestEmbedder))
+            .expect("open mock neural engine");
+        engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:prov-dedup-all";
+
+        let conf_g1_body = "Always enforce mutual TLS across internal gRPC endpoints.";
+        let shad_g1_body = "Never store plaintext API keys inside workspace configuration files.";
+        let shad_leg_body = "Always attach correlation trace headers to outbound webhook calls.";
+        let custom_body = "All database migrations must remain strictly backwards-compatible.";
+
+        let conf_g1_hex = exact_dedup_hash(ns, conf_g1_body);
+        let conf_g0_uid = format!("PROV-CONF-{}", conf_g1_hex[..12].to_ascii_uppercase());
+        let conf_g1_uid = format!(
+            "PROV-CONF-{}",
+            db::shadow_ops::deterministic_shadow_id("conflict-escalate-v1#g1", ns, &conf_g1_hex)
+                [..12]
+                .to_ascii_uppercase()
+        );
+
+        let shad_g1_hex = exact_dedup_hash(ns, shad_g1_body);
+        let shad_g0_uid = format!(
+            "PROV-SHADOW-{}",
+            db::shadow_ops::deterministic_shadow_id(db::SHADOW_PROMOTE_DOMAIN, ns, &shad_g1_hex)
+                [..12]
+                .to_ascii_uppercase()
+        );
+        let shad_g1_uid = format!(
+            "PROV-SHADOW-{}",
+            db::shadow_ops::deterministic_shadow_id(
+                &format!("{}#g1", db::SHADOW_PROMOTE_DOMAIN),
+                ns,
+                &shad_g1_hex
+            )[..12]
+                .to_ascii_uppercase()
+        );
+
+        let shad_leg_hex = exact_dedup_hash(ns, shad_leg_body);
+        let shad_leg_uid = format!(
+            "PROV-SHADOW-{}",
+            db::shadow_ops::deterministic_shadow_id(
+                db::SHADOW_CONSOLIDATE_LEGACY_DOMAIN,
+                ns,
+                &shad_leg_hex
+            )[..12]
+                .to_ascii_uppercase()
+        );
+
+        {
+            let conn = engine.cortex_pool().acquire().expect("conn");
+            let seed_prov = |uid: &str, body: &str| {
+                db::insert_node(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: NodeType::Rule,
+                        title: uid.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::TwoWayDoor,
+                        epistemic_status: EpistemicStatus::Provisional,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::LocalOnly),
+                        model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                        valid_from: "2026-12-06T10:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-12-06T10:00:00Z".to_string(),
+                    },
+                )
+                .expect("seed provisional")
+            };
+
+            // Seed custom PROVISIONAL node FIRST (before 320 fillers) to prove ORDER BY DESC LIMIT 4096 finds >256 rows.
+            let custom_rec = seed_prov("RULE-CUSTOM-EARLY", custom_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-CUSTOM-EARLY",
+                ns,
+                &custom_rec.uid,
+                custom_rec.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "mcp",
+                "taught",
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+
+            // Seed rejected gen-0 + pending gen-1 for PROV-CONF and PROV-SHADOW, plus legacy consolidate domain.
+            let cg0 = seed_prov(&conf_g0_uid, conf_g1_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-CG0",
+                ns,
+                &cg0.uid,
+                cg0.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "ugate",
+                "r0",
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+            db::reject_hitl_mutation(&conn, "HITL-CG0", "2026-12-06T10:01:00Z", "rejected").unwrap();
+            let cg1 = seed_prov(&conf_g1_uid, conf_g1_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-CG1",
+                ns,
+                &cg1.uid,
+                cg1.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "ugate",
+                "r1",
+                "2026-12-06T10:02:00Z",
+            )
+            .unwrap();
+
+            let sg0 = seed_prov(&shad_g0_uid, shad_g1_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-SG0",
+                ns,
+                &sg0.uid,
+                sg0.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "shadow",
+                "s0",
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+            db::reject_hitl_mutation(&conn, "HITL-SG0", "2026-12-06T10:01:00Z", "rejected").unwrap();
+            let sg1 = seed_prov(&shad_g1_uid, shad_g1_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-SG1",
+                ns,
+                &sg1.uid,
+                sg1.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "shadow",
+                "s1",
+                "2026-12-06T10:02:00Z",
+            )
+            .unwrap();
+
+            let sleg = seed_prov(&shad_leg_uid, shad_leg_body);
+            db::request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-SLEG",
+                ns,
+                &sleg.uid,
+                sleg.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "consolidate",
+                "legacy",
+                "2026-12-06T10:02:00Z",
+            )
+            .unwrap();
+
+            // Seed 320 newer filler PROVISIONAL nodes to push every target past the old 256 limit.
+            for idx in 0..320usize {
+                seed_prov(&format!("PROV-FILL-{idx:04}"), &format!("Filler provisional rule #{idx}."));
+            }
+
+            // Seed a dimension-mismatched 32-dim Q8 row in `shadow_rule_candidates` to verify Q8 decode-skip telemetry.
+            let mut v32 = vec![0.0f32; 32];
+            v32[0] = 1.0;
+            let q8_bad = db::encode_embedding_q8(&v32).unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES ('SHAD-DIM-MISMATCH', ?1, 'bad-dim-hash', 'Old model candidate.',
+                           0.9, ?2, 's0', 's0', 1, NULL,
+                           '2026-12-06T09:00:00Z', '2026-12-06T09:00:00Z', '2026-12-20T09:00:00Z')",
+                params![ns, q8_bad],
+            )
+            .unwrap();
+        }
+
+        for (body, expected_uid) in [
+            (conf_g1_body, conf_g1_uid.as_str()),
+            (shad_g1_body, shad_g1_uid.as_str()),
+            (shad_leg_body, shad_leg_uid.as_str()),
+            (custom_body, "RULE-CUSTOM-EARLY"),
+        ] {
+            let out = engine
+                .ingest_ugate_sentence(
+                    ns,
+                    body,
+                    "sess-check",
+                    IngestOrigin::AutoIngestHook,
+                    None,
+                    "2026-12-06T12:00:00Z",
+                )
+                .expect("ingest dedup check");
+            assert!(
+                matches!(
+                    out.decision,
+                    UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == expected_uid
+                ),
+                "expected DropDuplicate({expected_uid}) with >320 active PROVISIONAL rows, got {:?}",
+                out.decision
+            );
+        }
+
+        // Novel sentence triggers shadow cosine scan -> reports `shadow_q8_decode_skips == 1`.
+        let novel = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Never use `unwrap()` in request handlers.",
+                "sess-q8",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-12-06T12:05:00Z",
+            )
+            .expect("ingest novel with dim mismatch");
+        assert!(matches!(novel.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })));
+        assert_eq!(
+            novel.shadow_q8_decode_skips, 1,
+            "mismatched Q8 row must surface shadow_q8_decode_skips on UGateIngestOutcome"
+        );
     }
 }

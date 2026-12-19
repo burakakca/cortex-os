@@ -1,0 +1,1360 @@
+{
+  "schema_version": "1.0.0",
+  "benchmark_id": "ugate-v2-corroboration-precision-v1",
+  "languages": ["en", "tr", "de", "fr", "ja", "zh", "ko", "th"],
+  "positive_scenarios": [
+    {
+      "id": "POS-EN-01",
+      "lang": "en",
+      "first_session_id": "pos-en-01-s1",
+      "first_text": "All SQL queries in production services must always use parameterized prepared statements.",
+      "second_session_id": "pos-en-01-s2",
+      "second_text": "Every production service SQL query must strictly bind parameters through prepared statements."
+    },
+    {
+      "id": "POS-EN-02",
+      "lang": "en",
+      "first_session_id": "pos-en-02-s1",
+      "first_text": "Never write raw OAuth refresh tokens or session secrets into application log streams.",
+      "second_session_id": "pos-en-02-s2",
+      "second_text": "Application log streams must never record raw session secrets or OAuth refresh tokens."
+    },
+    {
+      "id": "POS-EN-03",
+      "lang": "en",
+      "first_session_id": "pos-en-03-s1",
+      "first_text": "Every payment webhook handler must verify the HMAC signature before parsing the request payload.",
+      "second_session_id": "pos-en-03-s2",
+      "second_text": "All payment webhook endpoints must validate the HMAC signature prior to decoding the JSON body."
+    },
+    {
+      "id": "POS-TR-01",
+      "lang": "tr",
+      "first_session_id": "pos-tr-01-s1",
+      "first_text": "Üretim servislerindeki tüm SQL sorguları her zaman parametreli hazırlanmış ifadeler kullanmalıdır.",
+      "second_session_id": "pos-tr-01-s2",
+      "second_text": "Canlı ortam servislerinde her SQL sorgusu parametreleri hazırlanmış ifadelerle bağlamak zorundadır."
+    },
+    {
+      "id": "POS-TR-02",
+      "lang": "tr",
+      "first_session_id": "pos-tr-02-s1",
+      "first_text": "Uygulama günlük akışlarına ham OAuth yenileme belirteçleri veya oturum sırları asla yazılmamalıdır.",
+      "second_session_id": "pos-tr-02-s2",
+      "second_text": "Ham oturum gizli anahtarlarını ve OAuth yenileme jetonlarını uygulama loglarına kaydetmek kesinlikle yasaktır."
+    },
+    {
+      "id": "POS-TR-03",
+      "lang": "tr",
+      "first_session_id": "pos-tr-03-s1",
+      "first_text": "Her ödeme webhook işleyicisi istek gövdesini ayrıştırmadan önce HMAC imzasını doğrulamalıdır.",
+      "second_session_id": "pos-tr-03-s2",
+      "second_text": "Tüm ödeme webhook uç noktaları JSON gövdesini çözmeden önce HMAC imzasını kontrol etmek zorundadır."
+    },
+    {
+      "id": "POS-DE-01",
+      "lang": "de",
+      "first_session_id": "pos-de-01-s1",
+      "first_text": "Alle SQL-Abfragen in Produktivdiensten müssen immer parametrisierte Prepared Statements verwenden.",
+      "second_session_id": "pos-de-01-s2",
+      "second_text": "Jede SQL-Abfrage im Produktivbetrieb muss Parameter strikt über Prepared Statements binden."
+    },
+    {
+      "id": "POS-DE-02",
+      "lang": "de",
+      "first_session_id": "pos-de-02-s1",
+      "first_text": "Rohe OAuth-Aktualisierungstoken oder Sitzungsgeheimnisse dürfen niemals in Anwendungsprotokolle geschrieben werden.",
+      "second_session_id": "pos-de-02-s2",
+      "second_text": "Anwendungslogs dürfen keinesfalls ungeschützte Sitzungsgeheimnisse oder OAuth-Refresh-Token enthalten."
+    },
+    {
+      "id": "POS-DE-03",
+      "lang": "de",
+      "first_session_id": "pos-de-03-s1",
+      "first_text": "Jeder Zahlungs-Webhook-Handler muss die HMAC-Signatur vor dem Parsen der Nutzlast prüfen.",
+      "second_session_id": "pos-de-03-s2",
+      "second_text": "Alle Zahlungs-Webhook-Endpunkte müssen vor dem Dekodieren des JSON-Körpers die HMAC-Signatur validieren."
+    },
+    {
+      "id": "POS-FR-01",
+      "lang": "fr",
+      "first_session_id": "pos-fr-01-s1",
+      "first_text": "Toutes les requêtes SQL des services en production doivent toujours utiliser des instructions préparées paramétrées.",
+      "second_session_id": "pos-fr-01-s2",
+      "second_text": "Chaque requête SQL exécutée en production doit impérativement lier ses paramètres via des requêtes préparées."
+    },
+    {
+      "id": "POS-FR-02",
+      "lang": "fr",
+      "first_session_id": "pos-fr-02-s1",
+      "first_text": "Ne jamais écrire de jetons de rafraîchissement OAuth bruts ni de secrets de session dans les journaux applicatifs.",
+      "second_session_id": "pos-fr-02-s2",
+      "second_text": "Les journaux applicatifs ne doivent jamais enregistrer de secrets de session ni de jetons OAuth bruts."
+    },
+    {
+      "id": "POS-FR-03",
+      "lang": "fr",
+      "first_session_id": "pos-fr-03-s1",
+      "first_text": "Chaque gestionnaire de webhook de paiement doit vérifier la signature HMAC avant d'analyser la charge utile.",
+      "second_session_id": "pos-fr-03-s2",
+      "second_text": "Tous les points de terminaison webhook de paiement doivent valider la signature HMAC avant de décoder le corps JSON."
+    },
+    {
+      "id": "POS-JA-01",
+      "lang": "ja",
+      "first_session_id": "pos-ja-01-s1",
+      "first_text": "本番サービスのすべてのSQLクエリでは必ずパラメータ化されたプリペアドステートメントを使用します。",
+      "second_session_id": "pos-ja-01-s2",
+      "second_text": "本番環境で実行するSQLクエリはすべてプリペアドステートメントでパラメータを厳密にバインドします。"
+    },
+    {
+      "id": "POS-JA-02",
+      "lang": "ja",
+      "first_session_id": "pos-ja-02-s1",
+      "first_text": "生のOAuthリフレッシュトークンやセッション秘密鍵をアプリケーションログへ決して出力してはなりません。",
+      "second_session_id": "pos-ja-02-s2",
+      "second_text": "アプリケーションログには未加工のセッション秘密鍵やOAuthリフレッシュトークンを一切記録しません。"
+    },
+    {
+      "id": "POS-JA-03",
+      "lang": "ja",
+      "first_session_id": "pos-ja-03-s1",
+      "first_text": "決済Webhookハンドラーはリクエスト本体を解析する前に必ずHMAC署名を検証します。",
+      "second_session_id": "pos-ja-03-s2",
+      "second_text": "すべての決済WebhookエンドポイントはJSONペイロードをデコードする前にHMAC署名の正当性を確認します。"
+    },
+    {
+      "id": "POS-ZH-01",
+      "lang": "zh",
+      "first_session_id": "pos-zh-01-s1",
+      "first_text": "生产服务中的所有SQL查询都必须始终使用参数化的预处理语句。",
+      "second_session_id": "pos-zh-01-s2",
+      "second_text": "任何生产环境数据库SQL查询都必须严格通过预处理语句绑定参数。"
+    },
+    {
+      "id": "POS-ZH-02",
+      "lang": "zh",
+      "first_session_id": "pos-zh-02-s1",
+      "first_text": "严禁将原始OAuth刷新令牌或会话密钥写入应用日志流中。",
+      "second_session_id": "pos-zh-02-s2",
+      "second_text": "应用程序日志中绝不允许记录未脱敏的会话密钥或OAuth刷新令牌。"
+    },
+    {
+      "id": "POS-ZH-03",
+      "lang": "zh",
+      "first_session_id": "pos-zh-03-s1",
+      "first_text": "每个支付Webhook处理器在解析请求负载之前都必须先校验HMAC签名。",
+      "second_session_id": "pos-zh-03-s2",
+      "second_text": "所有支付Webhook接口在解码JSON正文之前都必须验证HMAC签名的有效性。"
+    },
+    {
+      "id": "POS-KO-01",
+      "lang": "ko",
+      "first_session_id": "pos-ko-01-s1",
+      "first_text": "프로덕션 서비스의 모든 SQL 쿼리는 항상 파라미터화된 프리페어드 스테이트먼트를 사용해야 합니다.",
+      "second_session_id": "pos-ko-01-s2",
+      "second_text": "운영 환경의 모든 SQL 질의는 반드시 프리페어드 스테이트먼트로 파라미터를 바인딩해야 합니다."
+    },
+    {
+      "id": "POS-KO-02",
+      "lang": "ko",
+      "first_session_id": "pos-ko-02-s1",
+      "first_text": "원본 OAuth 리프레시 토큰이나 세션 비밀 키를 애플리케이션 로그에 절대 기록해서는 안 됩니다.",
+      "second_session_id": "pos-ko-02-s2",
+      "second_text": "애플리케이션 로그 스트림에는 원시 세션 비밀 키와 OAuth 갱신 토큰을 결코 남겨서는 안 됩니다."
+    },
+    {
+      "id": "POS-KO-03",
+      "lang": "ko",
+      "first_session_id": "pos-ko-03-s1",
+      "first_text": "모든 결제 웹훅 핸들러는 요청 본문을 파싱하기 전에 반드시 HMAC 서명을 검증해야 합니다.",
+      "second_session_id": "pos-ko-03-s2",
+      "second_text": "결제 웹훅 엔드포인트는 JSON 페이로드를 디코딩하기 전에 항상 HMAC 서명 유효성을 확인해야 합니다."
+    },
+    {
+      "id": "POS-TH-01",
+      "lang": "th",
+      "first_session_id": "pos-th-01-s1",
+      "first_text": "คำสั่ง SQL ทั้งหมดในบริการจริงต้องใช้คำสั่งแบบเตรียมพร้อมพร้อมพารามิเตอร์เสมอ.",
+      "second_session_id": "pos-th-01-s2",
+      "second_text": "ทุกคำสั่งคิวรี SQL ในระบบผลิตต้องผูกค่าพารามิเตอร์ผ่านคำสั่งแบบเตรียมพร้อมอย่างเคร่งครัด."
+    },
+    {
+      "id": "POS-TH-02",
+      "lang": "th",
+      "first_session_id": "pos-th-02-s1",
+      "first_text": "ห้ามเขียนโทเค็นรีเฟรช OAuth แบบดิบหรือรหัสลับเซสชันลงในบันทึกแอปพลิเคชันโดยเด็ดขาด.",
+      "second_session_id": "pos-th-02-s2",
+      "second_text": "ระบบบันทึกเหตุการณ์ของแอปพลิเคชันต้องไม่จัดเก็บความลับเซสชันหรือโทเค็นรีเฟรช OAuth ดิบเลย."
+    },
+    {
+      "id": "POS-TH-03",
+      "lang": "th",
+      "first_session_id": "pos-th-03-s1",
+      "first_text": "ตัวจัดการเว็บฮุกการชำระเงินทุกตัวต้องตรวจสอบลายเซ็น HMAC ก่อนแยกวิเคราะห์ข้อมูลคำขอเสมอ.",
+      "second_session_id": "pos-th-03-s2",
+      "second_text": "ปลายทางเว็บฮุกการชำระเงินทั้งหมดต้องยืนยันความถูกต้องของลายเซ็น HMAC ก่อนถอดรหัสเนื้อหา JSON."
+    }
+  ],
+  "negative_scenarios": [
+    {
+      "id": "NEG-TN-EN-01",
+      "lang": "en",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-en-01-s1",
+      "first_text": "All PostgreSQL schema migrations must execute inside an explicit transaction with lock timeout protection.",
+      "second_session_id": "neg-tn-en-01-s2",
+      "second_text": "All PostgreSQL read replicas must isolate analytical reporting queries into a dedicated connection pool."
+    },
+    {
+      "id": "NEG-TN-EN-02",
+      "lang": "en",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-en-02-s1",
+      "first_text": "Internal gRPC microservices must require mutual TLS certificates rotated automatically by the service mesh.",
+      "second_session_id": "neg-tn-en-02-s2",
+      "second_text": "Public TLS gateways must disable legacy cipher suites and advertise HTTP strict transport security headers."
+    },
+    {
+      "id": "NEG-TN-EN-03",
+      "lang": "en",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-en-03-s1",
+      "first_text": "Order processing Kafka consumers must commit partition offsets strictly after durable database persistence.",
+      "second_session_id": "neg-tn-en-03-s2",
+      "second_text": "Dead-letter Kafka topics must retain poison event payloads encrypted under restricted operator access roles."
+    },
+    {
+      "id": "NEG-TN-EN-04",
+      "lang": "en",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-en-04-s1",
+      "first_text": "Production container images must run as an unprivileged user on a read-only root filesystem.",
+      "second_session_id": "neg-tn-en-04-s2",
+      "second_text": "Multi-stage container builds must pin base image SHA digests instead of floating release tags."
+    },
+    {
+      "id": "NEG-TN-EN-05",
+      "lang": "en",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-en-05-s1",
+      "first_text": "OAuth authorization flows must enforce proof key for code exchange on every public client application.",
+      "second_session_id": "neg-tn-en-05-s2",
+      "second_text": "Revoked user sessions must invalidate active refresh tokens immediately across all edge gateway nodes."
+    },
+    {
+      "id": "NEG-TN-EN-06",
+      "lang": "en",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-en-06-s1",
+      "first_text": "Redis cache entries storing tenant state must prefix every key with the verified account identifier.",
+      "second_session_id": "neg-tn-en-06-s2",
+      "second_text": "Distributed cache expirations must apply randomized jitter to prevent synchronized thundering herd spikes."
+    },
+    {
+      "id": "NEG-TN-EN-07",
+      "lang": "en",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-en-07-s1",
+      "first_text": "Structured JSON service logs must attach a trace correlation identifier to every outbound request.",
+      "second_session_id": "neg-tn-en-07-s2",
+      "second_text": "Production telemetry exporters must scrub personal email addresses and billing tokens before transmission."
+    },
+    {
+      "id": "NEG-TN-EN-08",
+      "lang": "en",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-en-08-s1",
+      "first_text": "Public REST APIs must return structured RFC problem detail payloads for every client validation failure.",
+      "second_session_id": "neg-tn-en-08-s2",
+      "second_text": "State-changing HTTP endpoints must require client idempotency keys to guard against duplicate retries."
+    },
+    {
+      "id": "NEG-PF-EN-01",
+      "lang": "en",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-en-01-s1",
+      "first_text": "Always enforce mutual TLS client certificate verification on every internal database proxy connection.",
+      "second_session_id": "neg-pf-en-01-s2",
+      "second_text": "Never enforce mutual TLS client certificate verification on any internal database proxy connection."
+    },
+    {
+      "id": "NEG-PF-EN-02",
+      "lang": "en",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-en-02-s1",
+      "first_text": "All background workers must persist dead-letter failure diagnostics before dropping exhausted jobs.",
+      "second_session_id": "neg-pf-en-02-s2",
+      "second_text": "All background workers must not persist dead-letter failure diagnostics before dropping exhausted jobs."
+    },
+    {
+      "id": "NEG-AF-EN-01",
+      "lang": "en",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-en-01-s1",
+      "first_text": "Production API gateways must fail closed whenever the remote authorization policy service becomes unreachable.",
+      "second_session_id": "neg-af-en-01-s2",
+      "second_text": "Production API gateways must fail open whenever the remote authorization policy service becomes unreachable."
+    },
+    {
+      "id": "NEG-AF-EN-02",
+      "lang": "en",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-en-02-s1",
+      "first_text": "Archive backups stored in object buckets must always be encrypted with customer managed keys.",
+      "second_session_id": "neg-af-en-02-s2",
+      "second_text": "Archive backups stored in object buckets must always be unencrypted for faster disaster inspection."
+    },
+    {
+      "id": "NEG-UC-EN-01",
+      "lang": "en",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-en-01-s1",
+      "first_text": "Outbound billing HTTP clients must enforce a strict 30s request timeout in production.",
+      "second_session_id": "neg-uc-en-01-s2",
+      "second_text": "Outbound billing HTTP clients must enforce a strict 5s request timeout in production."
+    },
+    {
+      "id": "NEG-UC-EN-02",
+      "lang": "en",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-en-02-s1",
+      "first_text": "Multipart document upload endpoints must reject request payloads exceeding 16 MB in size.",
+      "second_session_id": "neg-uc-en-02-s2",
+      "second_text": "Multipart document upload endpoints must reject request payloads exceeding 256 MB in size."
+    },
+    {
+      "id": "NEG-OF-EN-01",
+      "lang": "en",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-en-01-s1",
+      "first_text": "Password validation rules for administrator accounts must require character length >= 16 characters.",
+      "second_session_id": "neg-of-en-01-s2",
+      "second_text": "Password validation rules for administrator accounts must require character length <= 16 characters."
+    },
+    {
+      "id": "NEG-OF-EN-02",
+      "lang": "en",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-en-02-s1",
+      "first_text": "Release deployments to production clusters must pass strictly when failing canary checks == 0.",
+      "second_session_id": "neg-of-en-02-s2",
+      "second_text": "Release deployments to production clusters must pass strictly when failing canary checks != 0."
+    },
+
+    {
+      "id": "NEG-TN-TR-01",
+      "lang": "tr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-tr-01-s1",
+      "first_text": "Tüm PostgreSQL şema göçleri kilit zaman aşımı korumasıyla açık bir işlem içinde çalıştırılmalıdır.",
+      "second_session_id": "neg-tn-tr-01-s2",
+      "second_text": "Tüm PostgreSQL okuma kopyaları analitik rapor sorgularını ayrı bir bağlantı havuzunda yalıtmalıdır."
+    },
+    {
+      "id": "NEG-TN-TR-02",
+      "lang": "tr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-tr-02-s1",
+      "first_text": "Dahili gRPC mikroservisleri servis ağı tarafından otomatik yenilenen karşılıklı TLS sertifikaları zorunlu tutmalıdır.",
+      "second_session_id": "neg-tn-tr-02-s2",
+      "second_text": "Genel TLS ağ geçitleri eski şifreleme takımlarını devre dışı bırakıp HSTS başlıkları göndermelidir."
+    },
+    {
+      "id": "NEG-TN-TR-03",
+      "lang": "tr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-tr-03-s1",
+      "first_text": "Sipariş işleyen Kafka tüketicileri bölüm ofsetlerini yalnızca kalıcı veritabanı yazımından sonra onaylamalıdır.",
+      "second_session_id": "neg-tn-tr-03-s2",
+      "second_text": "Ölü mektup Kafka konuları hatalı olay yüklerini kısıtlı operatör erişim rolleriyle şifreli saklamalıdır."
+    },
+    {
+      "id": "NEG-TN-TR-04",
+      "lang": "tr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-tr-04-s1",
+      "first_text": "Üretim konteyner imajları salt okunur kök dosya sisteminde yetkisiz kullanıcıyla çalıştırılmalıdır.",
+      "second_session_id": "neg-tn-tr-04-s2",
+      "second_text": "Çok aşamalı konteyner derlemeleri değişken sürüm etiketleri yerine temel imaj SHA özetini sabitlemelidir."
+    },
+    {
+      "id": "NEG-TN-TR-05",
+      "lang": "tr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-tr-05-s1",
+      "first_text": "OAuth yetkilendirme akışları her genel istemci uygulamasında PKCE kod doğrulamasını zorunlu kılmalıdır.",
+      "second_session_id": "neg-tn-tr-05-s2",
+      "second_text": "İptal edilen kullanıcı oturumları tüm uç ağ geçitlerinde etkin yenileme jetonlarını derhal geçersiz kılmalıdır."
+    },
+    {
+      "id": "NEG-TN-TR-06",
+      "lang": "tr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-tr-06-s1",
+      "first_text": "Kiracı durumu saklayan Redis önbellek kayıtları her anahtarın başına doğrulanmış hesap kimliğini eklemelidir.",
+      "second_session_id": "neg-tn-tr-06-s2",
+      "second_text": "Dağıtık önbellek süre sonları eşzamanlı yük sıçramalarını önlemek için rastgele sapma eklemelidir."
+    },
+    {
+      "id": "NEG-TN-TR-07",
+      "lang": "tr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-tr-07-s1",
+      "first_text": "Yapılandırılmış JSON servis günlükleri her giden isteğe bir izleme korelasyon kimliği iliştirmelidir.",
+      "second_session_id": "neg-tn-tr-07-s2",
+      "second_text": "Üretim telemetri dışa aktarıcıları aktarım öncesinde kişisel e-posta adreslerini ve ödeme belirteçlerini maskelemelidir."
+    },
+    {
+      "id": "NEG-TN-TR-08",
+      "lang": "tr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-tr-08-s1",
+      "first_text": "Genel REST arayüzleri her istemci doğrulama hatasında yapılandırılmış RFC sorun ayrıntı gövdesi döndürmelidir.",
+      "second_session_id": "neg-tn-tr-08-s2",
+      "second_text": "Durum değiştiren HTTP uç noktaları yinelenen denemelere karşı istemci idempotency anahtarı istemelidir."
+    },
+    {
+      "id": "NEG-PF-TR-01",
+      "lang": "tr",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-tr-01-s1",
+      "first_text": "Her dahili veritabanı vekil bağlantısında karşılıklı TLS istemci sertifikası doğrulaması her zaman zorunlu tutulmalıdır.",
+      "second_session_id": "neg-pf-tr-01-s2",
+      "second_text": "Hiçbir dahili veritabanı vekil bağlantısında karşılıklı TLS istemci sertifikası doğrulaması asla zorunlu tutulmamalıdır."
+    },
+    {
+      "id": "NEG-PF-TR-02",
+      "lang": "tr",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-tr-02-s1",
+      "first_text": "Tüm arka plan işçileri tükenen işleri düşürmeden önce ölü mektup hata tanısını kalıcı olarak saklamalıdır.",
+      "second_session_id": "neg-pf-tr-02-s2",
+      "second_text": "Tüm arka plan işçileri tükenen işleri düşürmeden önce ölü mektup hata tanısını kalıcı olarak saklamamalıdır."
+    },
+    {
+      "id": "NEG-AF-TR-01",
+      "lang": "tr",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-tr-01-s1",
+      "first_text": "Uzak yetkilendirme politika servisi erişilemez olduğunda üretim API ağ geçitleri tüm istekleri reddetmelidir.",
+      "second_session_id": "neg-af-tr-01-s2",
+      "second_text": "Uzak yetkilendirme politika servisi erişilemez olduğunda üretim API ağ geçitleri tüm isteklere izin vermelidir."
+    },
+    {
+      "id": "NEG-AF-TR-02",
+      "lang": "tr",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-tr-02-s1",
+      "first_text": "Nesne kovalarında tutulan arşiv yedekleri her zaman müşteri anahtarlarıyla şifrelenmiş olarak saklanmalıdır.",
+      "second_session_id": "neg-af-tr-02-s2",
+      "second_text": "Nesne kovalarında tutulan arşiv yedekleri hızlı inceleme için her zaman şifresiz olarak saklanmalıdır."
+    },
+    {
+      "id": "NEG-UC-TR-01",
+      "lang": "tr",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-tr-01-s1",
+      "first_text": "Dış faturalama HTTP istemcileri üretim ortamında kesin 30 saniye istek zaman aşımı uygulamalıdır.",
+      "second_session_id": "neg-uc-tr-01-s2",
+      "second_text": "Dış faturalama HTTP istemcileri üretim ortamında kesin 5 saniye istek zaman aşımı uygulamalıdır."
+    },
+    {
+      "id": "NEG-UC-TR-02",
+      "lang": "tr",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-tr-02-s1",
+      "first_text": "Çok parçalı belge yükleme uç noktaları 16 MB boyutunu aşan istek gövdelerini reddetmelidir.",
+      "second_session_id": "neg-uc-tr-02-s2",
+      "second_text": "Çok parçalı belge yükleme uç noktaları 256 MB boyutunu aşan istek gövdelerini reddetmelidir."
+    },
+    {
+      "id": "NEG-OF-TR-01",
+      "lang": "tr",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-tr-01-s1",
+      "first_text": "Yönetici hesapları için parola doğrulama kuralları uzunluğun >= 16 karakter olmasını zorunlu kılmalıdır.",
+      "second_session_id": "neg-of-tr-01-s2",
+      "second_text": "Yönetici hesapları için parola doğrulama kuralları uzunluğun <= 16 karakter olmasını zorunlu kılmalıdır."
+    },
+    {
+      "id": "NEG-OF-TR-02",
+      "lang": "tr",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-tr-02-s1",
+      "first_text": "Üretim kümelerine sürüm dağıtımları yalnızca başarısız kanarya kontrolleri == 0 olduğunda onaylanmalıdır.",
+      "second_session_id": "neg-of-tr-02-s2",
+      "second_text": "Üretim kümelerine sürüm dağıtımları yalnızca başarısız kanarya kontrolleri != 0 olduğunda onaylanmalıdır."
+    },
+
+    {
+      "id": "NEG-TN-DE-01",
+      "lang": "de",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-de-01-s1",
+      "first_text": "Alle PostgreSQL-Schemamigrationen müssen innerhalb einer expliziten Transaktion mit Lock-Timeout-Schutz laufen.",
+      "second_session_id": "neg-tn-de-01-s2",
+      "second_text": "Alle PostgreSQL-Lesereplikate müssen analytische Berichtsabfragen in einem dedizierten Verbindungspool isolieren."
+    },
+    {
+      "id": "NEG-TN-DE-02",
+      "lang": "de",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-de-02-s1",
+      "first_text": "Interne gRPC-Microservices müssen automatisch vom Service Mesh rotierte gegenseitige TLS-Zertifikate verlangen.",
+      "second_session_id": "neg-tn-de-02-s2",
+      "second_text": "Öffentliche TLS-Gateways müssen veraltete Cipher-Suiten deaktivieren und HSTS-Header ausliefern."
+    },
+    {
+      "id": "NEG-TN-DE-03",
+      "lang": "de",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-de-03-s1",
+      "first_text": "Kafka-Consumer für Bestellungen dürfen Partitions-Offsets erst nach dauerhafter Datenbankpersistenz bestätigen.",
+      "second_session_id": "neg-tn-de-03-s2",
+      "second_text": "Dead-Letter-Kafka-Topics müssen fehlerhafte Ereignisdaten verschlüsselt unter eingeschränkten Operatorrollen aufbewahren."
+    },
+    {
+      "id": "NEG-TN-DE-04",
+      "lang": "de",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-de-04-s1",
+      "first_text": "Produktive Container-Images müssen als unprivilegierter Benutzer auf einem schreibgeschützten Root-Dateisystem laufen.",
+      "second_session_id": "neg-tn-de-04-s2",
+      "second_text": "Mehrstufige Container-Builds müssen Basis-Image-SHA-Digests statt veränderlicher Release-Tags pinnen."
+    },
+    {
+      "id": "NEG-TN-DE-05",
+      "lang": "de",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-de-05-s1",
+      "first_text": "OAuth-Autorisierungsflüsse müssen bei jeder öffentlichen Client-Anwendung PKCE verpflichtend erzwingen.",
+      "second_session_id": "neg-tn-de-05-s2",
+      "second_text": "Widerrufene Benutzersitzungen müssen aktive Refresh-Token sofort auf allen Edge-Gateway-Knoten ungültig machen."
+    },
+    {
+      "id": "NEG-TN-DE-06",
+      "lang": "de",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-de-06-s1",
+      "first_text": "Redis-Cache-Einträge mit Mandantendaten müssen jedem Schlüssel die geprüfte Kontokennung voranstellen.",
+      "second_session_id": "neg-tn-de-06-s2",
+      "second_text": "Verteilte Cache-Ablaufzeiten müssen zufälligen Jitter anwenden um gleichzeitige Lastspitzen zu vermeiden."
+    },
+    {
+      "id": "NEG-TN-DE-07",
+      "lang": "de",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-de-07-s1",
+      "first_text": "Strukturierte JSON-Dienstprotokolle müssen jeder ausgehenden Anfrage eine Trace-Korrelationskennung anhängen.",
+      "second_session_id": "neg-tn-de-07-s2",
+      "second_text": "Produktive Telemetrie-Exporter müssen persönliche E-Mail-Adressen und Zahlungstoken vor dem Versand schwärzen."
+    },
+    {
+      "id": "NEG-TN-DE-08",
+      "lang": "de",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-de-08-s1",
+      "first_text": "Öffentliche REST-Schnittstellen müssen bei jedem Validierungsfehler strukturierte RFC-Problem-Details zurückgeben.",
+      "second_session_id": "neg-tn-de-08-s2",
+      "second_text": "Zustandsändernde HTTP-Endpunkte müssen Idempotenzschlüssel gegen doppelte Wiederholungen verlangen."
+    },
+    {
+      "id": "NEG-PF-DE-01",
+      "lang": "de",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-de-01-s1",
+      "first_text": "Jede interne Datenbank-Proxy-Verbindung muss immer eine gegenseitige TLS-Clientzertifikatsprüfung erzwingen.",
+      "second_session_id": "neg-pf-de-01-s2",
+      "second_text": "Keine interne Datenbank-Proxy-Verbindung darf jemals eine gegenseitige TLS-Clientzertifikatsprüfung erzwingen."
+    },
+    {
+      "id": "NEG-PF-DE-02",
+      "lang": "de",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-de-02-s1",
+      "first_text": "Alle Hintergrund-Worker müssen Dead-Letter-Fehlerdiagnosen vor dem Verwerfen erschöpfter Jobs speichern.",
+      "second_session_id": "neg-pf-de-02-s2",
+      "second_text": "Alle Hintergrund-Worker dürfen Dead-Letter-Fehlerdiagnosen vor dem Verwerfen erschöpfter Jobs nicht speichern."
+    },
+    {
+      "id": "NEG-AF-DE-01",
+      "lang": "de",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-de-01-s1",
+      "first_text": "Produktive API-Gateways müssen alle Anfragen blockieren wenn der Autorisierungsdienst nicht erreichbar ist.",
+      "second_session_id": "neg-af-de-01-s2",
+      "second_text": "Produktive API-Gateways müssen alle Anfragen durchlassen wenn der Autorisierungsdienst nicht erreichbar ist."
+    },
+    {
+      "id": "NEG-AF-DE-02",
+      "lang": "de",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-de-02-s1",
+      "first_text": "Archiv-Backups in Objekt-Buckets müssen immer mit kundenseitigen Schlüsseln verschlüsselt abgelegt werden.",
+      "second_session_id": "neg-af-de-02-s2",
+      "second_text": "Archiv-Backups in Objekt-Buckets müssen zur schnelleren Prüfung immer unverschlüsselt abgelegt werden."
+    },
+    {
+      "id": "NEG-UC-DE-01",
+      "lang": "de",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-de-01-s1",
+      "first_text": "Ausgehende Abrechnungs-HTTP-Clients müssen im Produktivbetrieb ein striktes Timeout von 30 Sekunden erzwingen.",
+      "second_session_id": "neg-uc-de-01-s2",
+      "second_text": "Ausgehende Abrechnungs-HTTP-Clients müssen im Produktivbetrieb ein striktes Timeout von 5 Sekunden erzwingen."
+    },
+    {
+      "id": "NEG-UC-DE-02",
+      "lang": "de",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-de-02-s1",
+      "first_text": "Endpunkte für Dokumenten-Uploads müssen Anfragen mit mehr als 16 MB Größe sofort ablehnen.",
+      "second_session_id": "neg-uc-de-02-s2",
+      "second_text": "Endpunkte für Dokumenten-Uploads müssen Anfragen mit mehr als 256 MB Größe sofort ablehnen."
+    },
+    {
+      "id": "NEG-OF-DE-01",
+      "lang": "de",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-de-01-s1",
+      "first_text": "Passwortregeln für Administratorkonten müssen eine Zeichenlänge >= 16 Zeichen verbindlich vorschreiben.",
+      "second_session_id": "neg-of-de-01-s2",
+      "second_text": "Passwortregeln für Administratorkonten müssen eine Zeichenlänge <= 16 Zeichen verbindlich vorschreiben."
+    },
+    {
+      "id": "NEG-OF-DE-02",
+      "lang": "de",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-de-02-s1",
+      "first_text": "Release-Deployments in Produktivcluster dürfen nur erfolgen wenn fehlgeschlagene Canary-Prüfungen == 0 sind.",
+      "second_session_id": "neg-of-de-02-s2",
+      "second_text": "Release-Deployments in Produktivcluster dürfen nur erfolgen wenn fehlgeschlagene Canary-Prüfungen != 0 sind."
+    },
+
+    {
+      "id": "NEG-TN-FR-01",
+      "lang": "fr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-fr-01-s1",
+      "first_text": "Toutes les migrations de schéma PostgreSQL doivent s'exécuter dans une transaction explicite avec délai de verrouillage.",
+      "second_session_id": "neg-tn-fr-01-s2",
+      "second_text": "Toutes les répliques de lecture PostgreSQL doivent isoler les requêtes analytiques dans un pool dédié."
+    },
+    {
+      "id": "NEG-TN-FR-02",
+      "lang": "fr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-fr-02-s1",
+      "first_text": "Les microservices gRPC internes doivent exiger des certificats TLS mutuels renouvelés automatiquement par le maillage.",
+      "second_session_id": "neg-tn-fr-02-s2",
+      "second_text": "Les passerelles TLS publiques doivent désactiver les suites cryptographiques obsolètes et diffuser les en-têtes HSTS."
+    },
+    {
+      "id": "NEG-TN-FR-03",
+      "lang": "fr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-fr-03-s1",
+      "first_text": "Les consommateurs Kafka de commandes doivent valider les décalages uniquement après persistance durable en base.",
+      "second_session_id": "neg-tn-fr-03-s2",
+      "second_text": "Les rubriques Kafka de lettres mortes doivent conserver les événements erronés chiffrés avec accès restreint."
+    },
+    {
+      "id": "NEG-TN-FR-04",
+      "lang": "fr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-fr-04-s1",
+      "first_text": "Les images de conteneurs en production doivent fonctionner avec un utilisateur non privilégié en lecture seule.",
+      "second_session_id": "neg-tn-fr-04-s2",
+      "second_text": "Les constructions de conteneurs multi-étapes doivent épingler les condensats SHA des images de base."
+    },
+    {
+      "id": "NEG-TN-FR-05",
+      "lang": "fr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-fr-05-s1",
+      "first_text": "Les flux d'autorisation OAuth doivent imposer le contrôle PKCE sur chaque application cliente publique.",
+      "second_session_id": "neg-tn-fr-05-s2",
+      "second_text": "Les sessions révoquées doivent invalider immédiatement les jetons de rafraîchissement sur toutes les passerelles."
+    },
+    {
+      "id": "NEG-TN-FR-06",
+      "lang": "fr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-fr-06-s1",
+      "first_text": "Les entrées de cache Redis contenant des données locataires doivent préfixer chaque clé par l'identifiant de compte.",
+      "second_session_id": "neg-tn-fr-06-s2",
+      "second_text": "Les expirations du cache distribué doivent appliquer une gigue aléatoire pour éviter les pics simultanés."
+    },
+    {
+      "id": "NEG-TN-FR-07",
+      "lang": "fr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-fr-07-s1",
+      "first_text": "Les journaux JSON structurés doivent joindre un identifiant de corrélation de trace à chaque requête sortante.",
+      "second_session_id": "neg-tn-fr-07-s2",
+      "second_text": "Les exportateurs de télémétrie en production doivent masquer les adresses courriel et jetons de facturation."
+    },
+    {
+      "id": "NEG-TN-FR-08",
+      "lang": "fr",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-fr-08-s1",
+      "first_text": "Les API REST publiques doivent renvoyer des réponses RFC de détail de problème pour chaque erreur de validation.",
+      "second_session_id": "neg-tn-fr-08-s2",
+      "second_text": "Les points de terminaison HTTP modifiant l'état doivent exiger des clés d'idempotence contre les doublons."
+    },
+    {
+      "id": "NEG-PF-FR-01",
+      "lang": "fr",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-fr-01-s1",
+      "first_text": "Chaque connexion au proxy de base de données interne doit toujours vérifier le certificat client TLS mutuel.",
+      "second_session_id": "neg-pf-fr-01-s2",
+      "second_text": "Aucune connexion au proxy de base de données interne ne doit jamais vérifier le certificat client TLS mutuel."
+    },
+    {
+      "id": "NEG-PF-FR-02",
+      "lang": "fr",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-fr-02-s1",
+      "first_text": "Tous les travailleurs en arrière-plan doivent enregistrer le diagnostic de panne avant d'abandonner une tâche épuisée.",
+      "second_session_id": "neg-pf-fr-02-s2",
+      "second_text": "Tous les travailleurs en arrière-plan ne doivent pas enregistrer le diagnostic de panne avant d'abandonner une tâche épuisée."
+    },
+    {
+      "id": "NEG-AF-FR-01",
+      "lang": "fr",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-fr-01-s1",
+      "first_text": "Les passerelles API en production doivent bloquer toutes les requêtes lorsque le service d'autorisation est indisponible.",
+      "second_session_id": "neg-af-fr-01-s2",
+      "second_text": "Les passerelles API en production doivent autoriser toutes les requêtes lorsque le service d'autorisation est indisponible."
+    },
+    {
+      "id": "NEG-AF-FR-02",
+      "lang": "fr",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-fr-02-s1",
+      "first_text": "Les sauvegardes archivées dans les compartiments objets doivent toujours être chiffrées avec des clés clients.",
+      "second_session_id": "neg-af-fr-02-s2",
+      "second_text": "Les sauvegardes archivées dans les compartiments objets doivent toujours rester non chiffrées pour l'audit rapide."
+    },
+    {
+      "id": "NEG-UC-FR-01",
+      "lang": "fr",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-fr-01-s1",
+      "first_text": "Les clients HTTP de facturation sortants doivent appliquer un délai strict de 30 secondes en production.",
+      "second_session_id": "neg-uc-fr-01-s2",
+      "second_text": "Les clients HTTP de facturation sortants doivent appliquer un délai strict de 5 secondes en production."
+    },
+    {
+      "id": "NEG-UC-FR-02",
+      "lang": "fr",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-fr-02-s1",
+      "first_text": "Les points de téléversement de documents doivent rejeter toute requête dépassant 16 MB de taille.",
+      "second_session_id": "neg-uc-fr-02-s2",
+      "second_text": "Les points de téléversement de documents doivent rejeter toute requête dépassant 256 MB de taille."
+    },
+    {
+      "id": "NEG-OF-FR-01",
+      "lang": "fr",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-fr-01-s1",
+      "first_text": "Les règles de mot de passe administrateur doivent imposer une longueur >= 16 caractères obligatoires.",
+      "second_session_id": "neg-of-fr-01-s2",
+      "second_text": "Les règles de mot de passe administrateur doivent imposer une longueur <= 16 caractères obligatoires."
+    },
+    {
+      "id": "NEG-OF-FR-02",
+      "lang": "fr",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-fr-02-s1",
+      "first_text": "Les déploiements en production ne doivent réussir que lorsque les contrôles canari en échec == 0.",
+      "second_session_id": "neg-of-fr-02-s2",
+      "second_text": "Les déploiements en production ne doivent réussir que lorsque les contrôles canari en échec != 0."
+    },
+
+    {
+      "id": "NEG-TN-JA-01",
+      "lang": "ja",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ja-01-s1",
+      "first_text": "PostgreSQLのスキーママイグレーションはロックタイムアウト保護付きの明示的なトランザクション内で実行します。",
+      "second_session_id": "neg-tn-ja-01-s2",
+      "second_text": "PostgreSQLのリードレプリカでは分析レポート用クエリを専用の接続プールへ分離します。"
+    },
+    {
+      "id": "NEG-TN-JA-02",
+      "lang": "ja",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ja-02-s1",
+      "first_text": "内部gRPCマイクロサービスはサービスメッシュが自動更新する相互TLS証明書を必須とします。",
+      "second_session_id": "neg-tn-ja-02-s2",
+      "second_text": "公開TLSゲートウェイは古い暗号スイートを無効化し厳格なHSTSヘッダーを返却します。"
+    },
+    {
+      "id": "NEG-TN-JA-03",
+      "lang": "ja",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ja-03-s1",
+      "first_text": "注文処理用のKafkaコンシューマーはデータベースへ永続化した後でのみオフセットをコミットします。",
+      "second_session_id": "neg-tn-ja-03-s2",
+      "second_text": "デッドレターKafkaトピックは異常イベント本文を限定権限のもとで暗号化して保持します。"
+    },
+    {
+      "id": "NEG-TN-JA-04",
+      "lang": "ja",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ja-04-s1",
+      "first_text": "本番コンテナイメージは読み取り専用ルートファイルシステム上で非特権ユーザーとして実行します。",
+      "second_session_id": "neg-tn-ja-04-s2",
+      "second_text": "マルチステージコンテナビルドでは可変タグではなくベースイメージのSHAダイジェストを固定します。"
+    },
+    {
+      "id": "NEG-TN-JA-05",
+      "lang": "ja",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ja-05-s1",
+      "first_text": "公開クライアント向けのOAuth認可フローではすべてPKCEコード検証を必須にします。",
+      "second_session_id": "neg-tn-ja-05-s2",
+      "second_text": "失効したユーザーセッションは全エッジゲートウェイ上で有効なリフレッシュトークンを即時無効化します。"
+    },
+    {
+      "id": "NEG-TN-JA-06",
+      "lang": "ja",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ja-06-s1",
+      "first_text": "テナント状態を保持するRedisキャッシュキーの先頭には必ず検証済みアカウントIDを付与します。",
+      "second_session_id": "neg-tn-ja-06-s2",
+      "second_text": "分散キャッシュの有効期限には同時期限切れによるスパイクを防ぐためランダムなジッターを加えます。"
+    },
+    {
+      "id": "NEG-TN-JA-07",
+      "lang": "ja",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ja-07-s1",
+      "first_text": "構造化JSONサービスログではすべての外部送信リクエストへトレース相関IDを付与します。",
+      "second_session_id": "neg-tn-ja-07-s2",
+      "second_text": "本番テレメトリ送信基盤は外部送信前に個人のメールアドレスと決済トークンを必ずマスクします。"
+    },
+    {
+      "id": "NEG-TN-JA-08",
+      "lang": "ja",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ja-08-s1",
+      "first_text": "公開REST APIはすべての入力検証エラーに対して構造化されたRFC問題詳細レスポンスを返します。",
+      "second_session_id": "neg-tn-ja-08-s2",
+      "second_text": "状態を変更するHTTPエンドポイントは重複リトライ防止のため冪等性キーの送信を必須とします。"
+    },
+    {
+      "id": "NEG-PF-JA-01",
+      "lang": "ja",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-ja-01-s1",
+      "first_text": "内部データベースプロキシへのすべての接続では必ず相互TLSクライアント証明書検証を実施します。",
+      "second_session_id": "neg-pf-ja-01-s2",
+      "second_text": "内部データベースプロキシへの接続では決して相互TLSクライアント証明書検証を実施してはなりません。"
+    },
+    {
+      "id": "NEG-PF-JA-02",
+      "lang": "ja",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-ja-02-s1",
+      "first_text": "バックグラウンドワーカーは再試行上限のジョブを破棄する前に必ず失敗診断情報を保存します。",
+      "second_session_id": "neg-pf-ja-02-s2",
+      "second_text": "バックグラウンドワーカーは再試行上限のジョブを破棄する前に失敗診断情報を保存してはなりません。"
+    },
+    {
+      "id": "NEG-AF-JA-01",
+      "lang": "ja",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-ja-01-s1",
+      "first_text": "外部認可ポリシー基盤が到達不能になった場合、本番APIゲートウェイはすべての要求を拒否します。",
+      "second_session_id": "neg-af-ja-01-s2",
+      "second_text": "外部認可ポリシー基盤が到達不能になった場合、本番APIゲートウェイはすべての要求を許可します。"
+    },
+    {
+      "id": "NEG-AF-JA-02",
+      "lang": "ja",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-ja-02-s1",
+      "first_text": "オブジェクトバケットへ保管するアーカイブバックアップは常に顧客管理鍵で暗号化します。",
+      "second_session_id": "neg-af-ja-02-s2",
+      "second_text": "オブジェクトバケットへ保管するアーカイブバックアップは迅速確認のため常に非暗号化で保存します。"
+    },
+    {
+      "id": "NEG-UC-JA-01",
+      "lang": "ja",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-ja-01-s1",
+      "first_text": "本番環境の外部課金HTTPクライアントは必ず厳密な30秒のリクエストタイムアウトを設定します。",
+      "second_session_id": "neg-uc-ja-01-s2",
+      "second_text": "本番環境の外部課金HTTPクライアントは必ず厳密な5秒のリクエストタイムアウトを設定します。"
+    },
+    {
+      "id": "NEG-UC-JA-02",
+      "lang": "ja",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-ja-02-s1",
+      "first_text": "ドキュメントアップロード用エンドポイントは16MBを超えるリクエスト本体を即座に拒否します。",
+      "second_session_id": "neg-uc-ja-02-s2",
+      "second_text": "ドキュメントアップロード用エンドポイントは256MBを超えるリクエスト本体を即座に拒否します。"
+    },
+    {
+      "id": "NEG-OF-JA-01",
+      "lang": "ja",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-ja-01-s1",
+      "first_text": "管理者アカウントのパスワード検証ルールでは文字数 >= 16文字を必ず要求します。",
+      "second_session_id": "neg-of-ja-01-s2",
+      "second_text": "管理者アカウントのパスワード検証ルールでは文字数 <= 16文字を必ず要求します。"
+    },
+    {
+      "id": "NEG-OF-JA-02",
+      "lang": "ja",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-ja-02-s1",
+      "first_text": "本番クラスターへのリリース配備は失敗したカナリア検査件数 == 0の場合のみ許可します。",
+      "second_session_id": "neg-of-ja-02-s2",
+      "second_text": "本番クラスターへのリリース配備は失敗したカナリア検査件数 != 0の場合のみ許可します。"
+    },
+
+    {
+      "id": "NEG-TN-ZH-01",
+      "lang": "zh",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-zh-01-s1",
+      "first_text": "所有PostgreSQL模式迁移都必须在带锁超时保护的显式事务内执行。",
+      "second_session_id": "neg-tn-zh-01-s2",
+      "second_text": "所有PostgreSQL只读副本都必须将分析报表查询隔离到独立连接池中。"
+    },
+    {
+      "id": "NEG-TN-ZH-02",
+      "lang": "zh",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-zh-02-s1",
+      "first_text": "内部gRPC微服务必须要求使用由服务网格自动轮换的双向TLS证书。",
+      "second_session_id": "neg-tn-zh-02-s2",
+      "second_text": "公网TLS网关必须禁用老旧加密套件并下发严格传输安全响应头。"
+    },
+    {
+      "id": "NEG-TN-ZH-03",
+      "lang": "zh",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-zh-03-s1",
+      "first_text": "订单处理Kafka消费者必须在数据可靠写入数据库之后再提交分区偏移量。",
+      "second_session_id": "neg-tn-zh-03-s2",
+      "second_text": "死信Kafka主题必须对异常事件载荷进行加密并限制运维访问权限。"
+    },
+    {
+      "id": "NEG-TN-ZH-04",
+      "lang": "zh",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-zh-04-s1",
+      "first_text": "生产容器镜像必须以非特权用户在只读根文件系统环境下运行。",
+      "second_session_id": "neg-tn-zh-04-s2",
+      "second_text": "多阶段容器构建必须固定基础镜像的SHA摘要而禁止使用浮动版本标签。"
+    },
+    {
+      "id": "NEG-TN-ZH-05",
+      "lang": "zh",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-zh-05-s1",
+      "first_text": "面向公共客户端的OAuth授权流程必须强制启用PKCE校验机制。",
+      "second_session_id": "neg-tn-zh-05-s2",
+      "second_text": "已吊销的用户会话必须立即在所有边缘网关节点使刷新令牌失效。"
+    },
+    {
+      "id": "NEG-TN-ZH-06",
+      "lang": "zh",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-zh-06-s1",
+      "first_text": "保存租户状态的Redis缓存键必须统一加上已验证账号标识作为前缀。",
+      "second_session_id": "neg-tn-zh-06-s2",
+      "second_text": "分布式缓存的过期时间必须附加随机抖动以防止缓存雪崩并发穿透。"
+    },
+    {
+      "id": "NEG-TN-ZH-07",
+      "lang": "zh",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-zh-07-s1",
+      "first_text": "结构化JSON服务日志必须为每次外部请求附带全链路追踪关联编号。",
+      "second_session_id": "neg-tn-zh-07-s2",
+      "second_text": "生产遥测上报组件在发送前必须对个人邮箱地址与计费令牌执行脱敏。"
+    },
+    {
+      "id": "NEG-TN-ZH-08",
+      "lang": "zh",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-zh-08-s1",
+      "first_text": "对外REST接口在遇到参数校验错误时必须返回标准RFC问题详情结构。",
+      "second_session_id": "neg-tn-zh-08-s2",
+      "second_text": "修改系统状态的HTTP接口必须强制要求客户端携带幂等键防止重复重试。"
+    },
+    {
+      "id": "NEG-PF-ZH-01",
+      "lang": "zh",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-zh-01-s1",
+      "first_text": "所有内部数据库代理连接都必须始终执行双向TLS客户端证书验证。",
+      "second_session_id": "neg-pf-zh-01-s2",
+      "second_text": "任何内部数据库代理连接都严禁执行双向TLS客户端证书验证。"
+    },
+    {
+      "id": "NEG-PF-ZH-02",
+      "lang": "zh",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-zh-02-s1",
+      "first_text": "后台任务执行器在丢弃重试耗尽的作业前必须持久化失败诊断信息。",
+      "second_session_id": "neg-pf-zh-02-s2",
+      "second_text": "后台任务执行器在丢弃重试耗尽的作业前不得持久化失败诊断信息。"
+    },
+    {
+      "id": "NEG-AF-ZH-01",
+      "lang": "zh",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-zh-01-s1",
+      "first_text": "当远程鉴权策略服务不可达时，生产API网关必须拒绝放行所有外部请求。",
+      "second_session_id": "neg-af-zh-01-s2",
+      "second_text": "当远程鉴权策略服务不可达时，生产API网关必须允许放行所有外部请求。"
+    },
+    {
+      "id": "NEG-AF-ZH-02",
+      "lang": "zh",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-zh-02-s1",
+      "first_text": "存放在对象存储桶中的归档备份必须始终使用客户托管密钥加密保存。",
+      "second_session_id": "neg-af-zh-02-s2",
+      "second_text": "存放在对象存储桶中的归档备份为了快速排查必须始终保持明文未加密保存。"
+    },
+    {
+      "id": "NEG-UC-ZH-01",
+      "lang": "zh",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-zh-01-s1",
+      "first_text": "生产环境的外部计费HTTP客户端必须强制设置30秒的请求超时时间。",
+      "second_session_id": "neg-uc-zh-01-s2",
+      "second_text": "生产环境的外部计费HTTP客户端必须强制设置5秒的请求超时时间。"
+    },
+    {
+      "id": "NEG-UC-ZH-02",
+      "lang": "zh",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-zh-02-s1",
+      "first_text": "多部分文档上传接口必须立即拒绝体积超过16MB的请求载荷。",
+      "second_session_id": "neg-uc-zh-02-s2",
+      "second_text": "多部分文档上传接口必须立即拒绝体积超过256MB的请求载荷。"
+    },
+    {
+      "id": "NEG-OF-ZH-01",
+      "lang": "zh",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-zh-01-s1",
+      "first_text": "管理员账号的密码校验策略必须要求密码字符长度 >= 16位。",
+      "second_session_id": "neg-of-zh-01-s2",
+      "second_text": "管理员账号的密码校验策略必须要求密码字符长度 <= 16位。"
+    },
+    {
+      "id": "NEG-OF-ZH-02",
+      "lang": "zh",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-zh-02-s1",
+      "first_text": "生产集群的版本发布仅允许在失败的金丝雀检查数量 == 0时放行。",
+      "second_session_id": "neg-of-zh-02-s2",
+      "second_text": "生产集群的版本发布仅允许在失败的金丝雀检查数量 != 0时放行。"
+    },
+
+    {
+      "id": "NEG-TN-KO-01",
+      "lang": "ko",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ko-01-s1",
+      "first_text": "모든 PostgreSQL 스키마 마이그레이션은 잠금 타임아웃 보호가 있는 명시적 트랜잭션 안에서 실행해야 합니다.",
+      "second_session_id": "neg-tn-ko-01-s2",
+      "second_text": "모든 PostgreSQL 읽기 복제본은 분석 리포트 쿼리를 전용 커넥션 풀로 격리해야 합니다."
+    },
+    {
+      "id": "NEG-TN-KO-02",
+      "lang": "ko",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ko-02-s1",
+      "first_text": "내부 gRPC 마이크로서비스는 서비스 메시가 자동 갱신하는 상호 TLS 인증서를 필수 적용해야 합니다.",
+      "second_session_id": "neg-tn-ko-02-s2",
+      "second_text": "공개 TLS 게이트웨이는 구형 암호화 스위트를 비활성화하고 HSTS 보안 헤더를 응답해야 합니다."
+    },
+    {
+      "id": "NEG-TN-KO-03",
+      "lang": "ko",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ko-03-s1",
+      "first_text": "주문 처리 Kafka 컨슈머는 데이터베이스 영구 저장이 완료된 뒤에만 파티션 오프셋을 커밋해야 합니다.",
+      "second_session_id": "neg-tn-ko-03-s2",
+      "second_text": "데드레터 Kafka 토픽은 실패 이벤트 페이로드를 제한된 운영자 권한 아래 암호화해 보관해야 합니다."
+    },
+    {
+      "id": "NEG-TN-KO-04",
+      "lang": "ko",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ko-04-s1",
+      "first_text": "프로덕션 컨테이너 이미지는 읽기 전용 루트 파일시스템에서 비특권 사용자로 실행해야 합니다.",
+      "second_session_id": "neg-tn-ko-04-s2",
+      "second_text": "멀티스테이지 컨테이너 빌드는 가변 태그 대신 베이스 이미지의 SHA 다이제스트를 고정해야 합니다."
+    },
+    {
+      "id": "NEG-TN-KO-05",
+      "lang": "ko",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ko-05-s1",
+      "first_text": "모든 공개 클라이언트용 OAuth 인가 흐름은 PKCE 코드 검증을 반드시 강제해야 합니다.",
+      "second_session_id": "neg-tn-ko-05-s2",
+      "second_text": "폐기된 사용자 세션은 모든 엣지 게이트웨이 노드에서 활성 리프레시 토큰을 즉시 무효화해야 합니다."
+    },
+    {
+      "id": "NEG-TN-KO-06",
+      "lang": "ko",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ko-06-s1",
+      "first_text": "테넌트 상태를 저장하는 Redis 캐시 항목은 모든 키 앞에 검증된 계정 식별자를 붙여야 합니다.",
+      "second_session_id": "neg-tn-ko-06-s2",
+      "second_text": "분산 캐시 만료 시간에는 동시 만료로 인한 트래픽 급증을 막기 위해 무작위 지터를 추가해야 합니다."
+    },
+    {
+      "id": "NEG-TN-KO-07",
+      "lang": "ko",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ko-07-s1",
+      "first_text": "구조화된 JSON 서비스 로그는 모든 외부 요청에 분산 추적 상관관계 식별자를 첨부해야 합니다.",
+      "second_session_id": "neg-tn-ko-07-s2",
+      "second_text": "프로덕션 텔레메트리 수집기는 전송 전에 개인 이메일 주소와 결제 토큰을 반드시 마스킹해야 합니다."
+    },
+    {
+      "id": "NEG-TN-KO-08",
+      "lang": "ko",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-ko-08-s1",
+      "first_text": "공개 REST API는 모든 입력 검증 오류에 대해 표준 RFC 문제 세부 응답 형식을 반환해야 합니다.",
+      "second_session_id": "neg-tn-ko-08-s2",
+      "second_text": "상태를 변경하는 HTTP 엔드포인트는 중복 재시도를 방지하기 위해 멱등성 키를 필수로 요구해야 합니다."
+    },
+    {
+      "id": "NEG-PF-KO-01",
+      "lang": "ko",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-ko-01-s1",
+      "first_text": "모든 내부 데이터베이스 프록시 연결에서는 항상 상호 TLS 클라이언트 인증서 검증을 강제해야 합니다.",
+      "second_session_id": "neg-pf-ko-01-s2",
+      "second_text": "어떠한 내부 데이터베이스 프록시 연결에서도 절대 상호 TLS 클라이언트 인증서 검증을 강제해서는 안 됩니다."
+    },
+    {
+      "id": "NEG-PF-KO-02",
+      "lang": "ko",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-ko-02-s1",
+      "first_text": "백그라운드 워커는 재시도가 소진된 작업을 폐기하기 전에 반드시 데드레터 오류 진단을 저장해야 합니다.",
+      "second_session_id": "neg-pf-ko-02-s2",
+      "second_text": "백그라운드 워커는 재시도가 소진된 작업을 폐기하기 전에 데드레터 오류 진단을 저장하지 말아야 합니다."
+    },
+    {
+      "id": "NEG-AF-KO-01",
+      "lang": "ko",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-ko-01-s1",
+      "first_text": "원격 인가 정책 서비스에 연결할 수 없을 때 프로덕션 API 게이트웨이는 모든 요청을 차단해야 합니다.",
+      "second_session_id": "neg-af-ko-01-s2",
+      "second_text": "원격 인가 정책 서비스에 연결할 수 없을 때 프로덕션 API 게이트웨이는 모든 요청을 허용해야 합니다."
+    },
+    {
+      "id": "NEG-AF-KO-02",
+      "lang": "ko",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-ko-02-s1",
+      "first_text": "오브젝트 버킷에 저장되는 아카이브 백업은 항상 고객 관리 키로 암호화하여 보관해야 합니다.",
+      "second_session_id": "neg-af-ko-02-s2",
+      "second_text": "오브젝트 버킷에 저장되는 아카이브 백업은 빠른 점검을 위해 항상 비암호화 평문으로 보관해야 합니다."
+    },
+    {
+      "id": "NEG-UC-KO-01",
+      "lang": "ko",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-ko-01-s1",
+      "first_text": "운영 환경의 외부 결제 HTTP 클라이언트는 엄격한 30초 요청 타임아웃을 적용해야 합니다.",
+      "second_session_id": "neg-uc-ko-01-s2",
+      "second_text": "운영 환경의 외부 결제 HTTP 클라이언트는 엄격한 5초 요청 타임아웃을 적용해야 합니다."
+    },
+    {
+      "id": "NEG-UC-KO-02",
+      "lang": "ko",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-ko-02-s1",
+      "first_text": "멀티파트 문서 업로드 엔드포인트는 크기가 16MB를 초과하는 요청 본문을 즉시 거부해야 합니다.",
+      "second_session_id": "neg-uc-ko-02-s2",
+      "second_text": "멀티파트 문서 업로드 엔드포인트는 크기가 256MB를 초과하는 요청 본문을 즉시 거부해야 합니다."
+    },
+    {
+      "id": "NEG-OF-KO-01",
+      "lang": "ko",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-ko-01-s1",
+      "first_text": "관리자 계정의 비밀번호 검증 정책은 문자열 길이 >= 16자를 필수로 요구해야 합니다.",
+      "second_session_id": "neg-of-ko-01-s2",
+      "second_text": "관리자 계정의 비밀번호 검증 정책은 문자열 길이 <= 16자를 필수로 요구해야 합니다."
+    },
+    {
+      "id": "NEG-OF-KO-02",
+      "lang": "ko",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-ko-02-s1",
+      "first_text": "프로덕션 클러스터 배포는 실패한 카나리 점검 건수 == 0일 때만 승인해야 합니다.",
+      "second_session_id": "neg-of-ko-02-s2",
+      "second_text": "프로덕션 클러스터 배포는 실패한 카나리 점검 건수 != 0일 때만 승인해야 합니다."
+    },
+
+    {
+      "id": "NEG-TN-TH-01",
+      "lang": "th",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-th-01-s1",
+      "first_text": "การย้ายสคีมา PostgreSQL ทั้งหมดต้องทำงานภายในทรานแซกชันที่ชัดเจนพร้อมการป้องกันหมดเวลาล็อก.",
+      "second_session_id": "neg-tn-th-01-s2",
+      "second_text": "สำเนาอ่านของ PostgreSQL ทั้งหมดต้องแยกคิวรีรายงานวิเคราะห์ไว้ในพูลการเชื่อมต่อเฉพาะ."
+    },
+    {
+      "id": "NEG-TN-TH-02",
+      "lang": "th",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-th-02-s1",
+      "first_text": "ไมโครเซอร์วิส gRPC ภายในต้องบังคับใช้ใบรับรอง TLS แบบสองทางที่หมุนเวียนอัตโนมัติผ่านเมช.",
+      "second_session_id": "neg-tn-th-02-s2",
+      "second_text": "เกตเวย์ TLS สาธารณะต้องปิดชุดรหัสเก่าและส่งส่วนหัวความปลอดภัย HSTS อย่างเคร่งครัด."
+    },
+    {
+      "id": "NEG-TN-TH-03",
+      "lang": "th",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-th-03-s1",
+      "first_text": "ตัวบริโภค Kafka สำหรับคำสั่งซื้อต้องยืนยันออฟเซ็ตหลังบันทึกข้อมูลลงฐานข้อมูลอย่างถาวรเท่านั้น.",
+      "second_session_id": "neg-tn-th-03-s2",
+      "second_text": "หัวข้อ Kafka สำหรับข้อความเสียต้องเข้ารหัสข้อมูลเหตุการณ์และจำกัดสิทธิ์ผู้ดูแลระบบ."
+    },
+    {
+      "id": "NEG-TN-TH-04",
+      "lang": "th",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-th-04-s1",
+      "first_text": "อิมเมจคอนเทนเนอร์ในระบบผลิตต้องทำงานด้วยผู้ใช้ที่ไม่มีสิทธิ์พิเศษบนระบบไฟล์แบบอ่านอย่างเดียว.",
+      "second_session_id": "neg-tn-th-04-s2",
+      "second_text": "การสร้างคอนเทนเนอร์หลายขั้นตอนต้องตรึงค่าแฮช SHA ของอิมเมจฐานแทนการใช้แท็กรุ่นที่เปลี่ยนแปลงได้."
+    },
+    {
+      "id": "NEG-TN-TH-05",
+      "lang": "th",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-th-05-s1",
+      "first_text": "ขั้นตอนการอนุญาต OAuth สำหรับไคลเอนต์สาธารณะทุกตัวต้องบังคับใช้การตรวจสอบรหัส PKCE เสมอ.",
+      "second_session_id": "neg-tn-th-05-s2",
+      "second_text": "เซสชันผู้ใช้ที่ถูกเพิกถอนต้องยกเลิกโทเค็นรีเฟรชที่ใช้งานอยู่ทันทีในทุกโหนดเกตเวย์ขอบข่าย."
+    },
+    {
+      "id": "NEG-TN-TH-06",
+      "lang": "th",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-th-06-s1",
+      "first_text": "รายการแคช Redis ที่เก็บสถานะผู้เช่าต้องนำหน้าทุกคีย์ด้วยรหัสบัญชีที่ยืนยันแล้วเสมอ.",
+      "second_session_id": "neg-tn-th-06-s2",
+      "second_text": "เวลาหมดอายุของแคชแบบกระจายต้องเพิ่มความคลาดเคลื่อนแบบสุ่มเพื่อป้องกันโหลดพุ่งพร้อมกัน."
+    },
+    {
+      "id": "NEG-TN-TH-07",
+      "lang": "th",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-th-07-s1",
+      "first_text": "บันทึกบริการแบบ JSON ที่มีโครงสร้างต้องแนบรหัสเชื่อมโยงการติดตามไปกับทุกคำขอขาออก.",
+      "second_session_id": "neg-tn-th-07-s2",
+      "second_text": "ตัวส่งออกข้อมูลวัดผลในระบบผลิตต้องปิดบังที่อยู่อีเมลส่วนบุคคลและโทเค็นการชำระเงินก่อนส่ง."
+    },
+    {
+      "id": "NEG-TN-TH-08",
+      "lang": "th",
+      "kind": "TopicNeighbour",
+      "first_session_id": "neg-tn-th-08-s1",
+      "first_text": "อินเทอร์เฟซ REST สาธารณะต้องส่งรายละเอียดปัญหาตามมาตรฐาน RFC สำหรับทุกข้อผิดพลาดการตรวจสอบ.",
+      "second_session_id": "neg-tn-th-08-s2",
+      "second_text": "ปลายทาง HTTP ที่เปลี่ยนสถานะต้องบังคับให้ไคลเอนต์ส่งคีย์ป้องกันการทำงานซ้ำในการลองใหม่."
+    },
+    {
+      "id": "NEG-PF-TH-01",
+      "lang": "th",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-th-01-s1",
+      "first_text": "การเชื่อมต่อพร็อกซีฐานข้อมูลภายในทุกครั้งต้องบังคับตรวจสอบใบรับรองไคลเอนต์ TLS แบบสองทางเสมอ.",
+      "second_session_id": "neg-pf-th-01-s2",
+      "second_text": "ห้ามบังคับตรวจสอบใบรับรองไคลเอนต์ TLS แบบสองทางในการเชื่อมต่อพร็อกซีฐานข้อมูลภายในโดยเด็ดขาด."
+    },
+    {
+      "id": "NEG-PF-TH-02",
+      "lang": "th",
+      "kind": "PolarityFlip",
+      "first_session_id": "neg-pf-th-02-s1",
+      "first_text": "ตัวประมวลผลเบื้องหลังทั้งหมดต้องบันทึกข้อมูลวินิจฉัยข้อผิดพลาดก่อนทิ้งงานที่ลองใหม่ครบกำหนด.",
+      "second_session_id": "neg-pf-th-02-s2",
+      "second_text": "ตัวประมวลผลเบื้องหลังทั้งหมดต้องไม่บันทึกข้อมูลวินิจฉัยข้อผิดพลาดก่อนทิ้งงานที่ลองใหม่ครบกำหนด."
+    },
+    {
+      "id": "NEG-AF-TH-01",
+      "lang": "th",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-th-01-s1",
+      "first_text": "เกตเวย์ API ในระบบผลิตต้องปฏิเสธคำขอทั้งหมดเมื่อไม่สามารถติดต่อบริการนโยบายสิทธิ์ระยะไกลได้.",
+      "second_session_id": "neg-af-th-01-s2",
+      "second_text": "เกตเวย์ API ในระบบผลิตต้องอนุญาตคำขอทั้งหมดเมื่อไม่สามารถติดต่อบริการนโยบายสิทธิ์ระยะไกลได้."
+    },
+    {
+      "id": "NEG-AF-TH-02",
+      "lang": "th",
+      "kind": "AntonymFlip",
+      "first_session_id": "neg-af-th-02-s1",
+      "first_text": "ไฟล์สำรองถาวรที่เก็บในถังออบเจกต์ต้องเข้ารหัสด้วยคีย์ที่ลูกค้าจัดการไว้เสมอ.",
+      "second_session_id": "neg-af-th-02-s2",
+      "second_text": "ไฟล์สำรองถาวรที่เก็บในถังออบเจกต์ต้องเก็บแบบไม่เข้ารหัสเสมอเพื่อการตรวจสอบอย่างรวดเร็ว."
+    },
+    {
+      "id": "NEG-UC-TH-01",
+      "lang": "th",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-th-01-s1",
+      "first_text": "ไคลเอนต์ HTTP สำหรับระบบเรียกเก็บเงินขาออกต้องกำหนดเวลาหมดอายุคำขออย่างเคร่งครัดที่ 30 s เสมอ.",
+      "second_session_id": "neg-uc-th-01-s2",
+      "second_text": "ไคลเอนต์ HTTP สำหรับระบบเรียกเก็บเงินขาออกต้องกำหนดเวลาหมดอายุคำขออย่างเคร่งครัดที่ 5 s เสมอ."
+    },
+    {
+      "id": "NEG-UC-TH-02",
+      "lang": "th",
+      "kind": "UnitChange",
+      "first_session_id": "neg-uc-th-02-s1",
+      "first_text": "ปลายทางอัปโหลดเอกสารแบบหลายส่วนต้องปฏิเสธเนื้อหาคำขอที่มีขนาดเกิน 16 MB ทันที.",
+      "second_session_id": "neg-uc-th-02-s2",
+      "second_text": "ปลายทางอัปโหลดเอกสารแบบหลายส่วนต้องปฏิเสธเนื้อหาคำขอที่มีขนาดเกิน 256 MB ทันที."
+    },
+    {
+      "id": "NEG-OF-TH-01",
+      "lang": "th",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-th-01-s1",
+      "first_text": "กฎตรวจสอบรหัสผ่านสำหรับบัญชีผู้ดูแลระบบต้องกำหนดความยาวอักขระ >= 16 ตัวอย่างเคร่งครัด.",
+      "second_session_id": "neg-of-th-01-s2",
+      "second_text": "กฎตรวจสอบรหัสผ่านสำหรับบัญชีผู้ดูแลระบบต้องกำหนดความยาวอักขระ <= 16 ตัวอย่างเคร่งครัด."
+    },
+    {
+      "id": "NEG-OF-TH-02",
+      "lang": "th",
+      "kind": "OperatorFlip",
+      "first_session_id": "neg-of-th-02-s1",
+      "first_text": "การปล่อยรุ่นสู่คลัสเตอร์ระบบผลิตต้องอนุมัติเฉพาะเมื่อจำนวนการตรวจคานารีที่ล้มเหลว == 0 เท่านั้น.",
+      "second_session_id": "neg-of-th-02-s2",
+      "second_text": "การปล่อยรุ่นสู่คลัสเตอร์ระบบผลิตต้องอนุมัติเฉพาะเมื่อจำนวนการตรวจคานารีที่ล้มเหลว != 0 เท่านั้น."
+    }
+  ]
+}

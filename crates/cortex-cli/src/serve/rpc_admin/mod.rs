@@ -1213,4 +1213,138 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn redacts_shadow_related_evidence_preserving_shareable_constitutional_kind() {
+        use cortex_core::db::nodes::{
+            insert_node, insert_node_attested, request_hitl_mutation_for_namespace_v5,
+        };
+        use cortex_core::{
+            ApprovalAttestation, EpistemicStatus, HitlAction, NewNode, NodeType,
+            ShadowRelatedEvidence, StageStatus,
+        };
+
+        let dir = create_private_sshsig_tmp_dir("cx_rpc_shadow_rel").expect("tmp");
+        let db_path = dir.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open");
+        let ns = "ws:shadow-rel-redaction";
+
+        {
+            let conn = engine.cortex_pool().acquire().expect("conn");
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "AX-PUBLIC-1".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Axiom,
+                    title: "Public constitutional axiom".into(),
+                    body: "Never bypass TLS verification.".into(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::Constitutional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2026-11-01T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(365),
+                    created_at: "2026-11-01T00:00:00Z".into(),
+                },
+                &ApprovalAttestation::ConstitutionGenesis {
+                    constitution_blake3: "aa".repeat(32),
+                },
+            )
+            .expect("seed public constitutional");
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "AX-LOCAL-SECRET".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Axiom,
+                    title: "LOCAL_ONLY_CONSTITUTIONAL_SECRET".into(),
+                    body: "Internal secret axiom.".into(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::Constitutional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-11-01T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(365),
+                    created_at: "2026-11-01T00:00:00Z".into(),
+                },
+                &ApprovalAttestation::ConstitutionGenesis {
+                    constitution_blake3: "bb".repeat(32),
+                },
+            )
+            .expect("seed local constitutional");
+            let share_target = insert_node(
+                &conn,
+                &NewNode {
+                    uid: "PROV-SHARE-TARGET".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Rule,
+                    title: "Shareable candidate near axioms".into(),
+                    body: "Enforce strict TLS 1.3.".into(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-11-02T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-02T00:00:00Z".into(),
+                },
+            )
+            .expect("seed share target");
+            let rel_json = serde_json::to_string(&vec![
+                ShadowRelatedEvidence {
+                    uid: "AX-PUBLIC-1".into(),
+                    title: "Public constitutional axiom".into(),
+                    cosine: 0.93,
+                    kind: Some("constitutional".into()),
+                },
+                ShadowRelatedEvidence {
+                    uid: "AX-LOCAL-SECRET".into(),
+                    title: "LOCAL_ONLY_CONSTITUTIONAL_SECRET".into(),
+                    cosine: 0.91,
+                    kind: Some("constitutional".into()),
+                },
+            ])
+            .expect("serialize shadow evidence");
+            request_hitl_mutation_for_namespace_v5(
+                &conn,
+                "HITL-SHAD-REL-1",
+                ns,
+                &share_target.uid,
+                share_target.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "shadow_buffer_corroboration",
+                "corroborated (constitutional_conflict=AX-PUBLIC-1)",
+                "2026-11-02T00:01:00Z",
+                None,
+                Some(&rel_json),
+            )
+            .expect("seed mutation");
+        }
+
+        let store = AdminReadStore::open(&db_path, None, None).expect("open store");
+        let mut items = store
+            .list_pending_hitl_for_namespace(Some(ns), 10)
+            .expect("list pending");
+        redact_local_only_pending_hitl_items(&store, &mut items);
+        let scrubbed_raw = items[0]
+            .related_candidates_json
+            .as_deref()
+            .expect("public constitutional evidence must survive redaction");
+        assert!(!scrubbed_raw.contains("LOCAL_ONLY_CONSTITUTIONAL_SECRET"));
+        assert!(!scrubbed_raw.contains("AX-LOCAL-SECRET"));
+        let parsed: Vec<ShadowRelatedEvidence> =
+            serde_json::from_str(scrubbed_raw).expect("valid scrubbed shadow evidence");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].uid, "AX-PUBLIC-1");
+        assert_eq!(parsed[0].kind.as_deref(), Some("constitutional"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

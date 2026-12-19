@@ -5,6 +5,9 @@
 #![forbid(unsafe_code)]
 
 use super::advisory::maybe_emit_local_only_cloud_advisory;
+pub(crate) use super::approve_evidence::{
+    ApproveReviewEvidence, format_approve_review_evidence, format_approve_supersedes_context,
+};
 use super::approve_tx::{
     compute_review_binding_hash, execute_approve_tx, ApproveTxOutcome, ApproveTxParams,
 };
@@ -29,214 +32,13 @@ use crate::tui::{escape_for_terminal_review, sanitize_terminal_text};
 use cortex_core::db::apply_promotion_outcome_to_rcu;
 use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_namespace_and_uid};
 use cortex_core::db::SqlitePool;
-use cortex_core::util::truncate_utf8_word_boundary;
 use cortex_core::{MaintainersRegistry, Sensitivity};
-use serde::Deserialize;
 use serde_json::json;
 use std::fs;
 use std::io::ErrorKind;
 use std::process::ExitCode;
 
 const CANONICAL_LOCAL_TTY_REVIEWER: &str = "local_human_tty";
-
-const RELATED_CANDIDATES_MAX: usize = 8;
-const RELATED_KIND_MAX_CHARS: usize = 40;
-const RELATED_TITLE_MAX_CHARS: usize = 160;
-const RELATED_RAW_FALLBACK_MAX_CHARS: usize = 300;
-
-#[derive(Deserialize)]
-struct DisplayRelatedEntry {
-    uid: String,
-    title: String,
-    cosine: f32,
-    #[serde(default)]
-    kind: Option<String>,
-}
-
-fn escape_review_truncated(raw: &str, max_chars: usize) -> (String, usize) {
-    let (escaped, count) = escape_for_terminal_review(raw);
-    (truncate_utf8_word_boundary(&escaped, max_chars), count)
-}
-
-fn format_approve_supersedes_context_counted(
-    supersedes_uid: Option<&str>,
-    related_candidates_json: Option<&str>,
-) -> (Vec<String>, usize) {
-    let mut lines = Vec::new();
-    let mut hidden_total = 0usize;
-    if let Some(sup) = supersedes_uid.map(str::trim).filter(|s| !s.is_empty()) {
-        let (esc, cnt) = escape_review_truncated(sup, RELATED_TITLE_MAX_CHARS);
-        hidden_total += cnt;
-        lines.push(format!("  supersedes: {esc}"));
-    }
-    if let Some(raw) = related_candidates_json
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Ok(candidates) = serde_json::from_str::<Vec<DisplayRelatedEntry>>(raw) {
-            if !candidates.is_empty() {
-                let total = candidates.len();
-                let mut verified = Vec::new();
-                let mut other_evidence = Vec::new();
-                for c in candidates.into_iter().take(RELATED_CANDIDATES_MAX) {
-                    let kind = c
-                        .kind
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|k| !k.is_empty() && *k != "verified")
-                        .map(|k| {
-                            let (esc, cnt) = escape_review_truncated(k, RELATED_KIND_MAX_CHARS);
-                            hidden_total += cnt;
-                            esc
-                        });
-                    let (uid, uid_cnt) = escape_review_truncated(&c.uid, RELATED_TITLE_MAX_CHARS);
-                    let (title, title_cnt) =
-                        escape_review_truncated(&c.title, RELATED_TITLE_MAX_CHARS);
-                    hidden_total += uid_cnt + title_cnt;
-                    match kind {
-                        None => verified.push(format!("    - {uid} (cos={:.2}): {title}", c.cosine)),
-                        Some(k) => other_evidence
-                            .push(format!("    - [{k}] {uid} (cos={:.2}): {title}", c.cosine)),
-                    }
-                }
-                if !verified.is_empty() {
-                    lines.push("  related verified rules:".to_string());
-                    lines.extend(verified);
-                }
-                if !other_evidence.is_empty() {
-                    lines.push("  related review evidence:".to_string());
-                    lines.extend(other_evidence);
-                }
-                if total > RELATED_CANDIDATES_MAX {
-                    lines.push(format!("    (+{} more)", total - RELATED_CANDIDATES_MAX));
-                }
-            }
-        } else {
-            let (esc, cnt) = escape_review_truncated(raw, RELATED_RAW_FALLBACK_MAX_CHARS);
-            hidden_total += cnt;
-            lines.push(format!("  related_candidates_json: {esc}"));
-        }
-    }
-    (lines, hidden_total)
-}
-
-pub(crate) fn format_approve_supersedes_context(
-    supersedes_uid: Option<&str>,
-    related_candidates_json: Option<&str>,
-) -> Vec<String> {
-    format_approve_supersedes_context_counted(supersedes_uid, related_candidates_json).0
-}
-
-const EVIDENCE_REASON_MAX_CHARS: usize = 300;
-const EVIDENCE_ACTOR_MAX_CHARS: usize = 120;
-
-/// Everything a human needs to judge a pending mutation before confirming it on `/dev/tty`.
-pub(crate) struct ApproveReviewEvidence<'a> {
-    pub mutation_id: &'a str,
-    pub requested_action: &'a str,
-    pub status: &'a str,
-    pub actor: &'a str,
-    pub reason: &'a str,
-    pub target_namespace: &'a str,
-    pub target_uid: &'a str,
-    pub target_rev_seq: i64,
-    pub epistemic_status: &'a str,
-    pub stage_status: &'a str,
-    pub reversibility: &'a str,
-    pub sensitivity: &'a str,
-    pub approval_sensitivity: &'a str,
-    pub title: &'a str,
-    pub body: &'a str,
-    pub supersedes_uid: Option<&'a str>,
-    pub supersedes_title: Option<&'a str>,
-    pub related_candidates_json: Option<&'a str>,
-}
-
-/// Render the review evidence block shown on `/dev/tty` before the approval PIN prompt.
-///
-/// Every untrusted field passes through lossless [`escape_for_terminal_review`] so escape
-/// sequences (`ESC _`, `ESC ]`, C1 controls, CSI) can neither execute nor silently erase trailing
-/// payload text, and every control/bidi/invisible character is shown as `<U+XXXX>` with a warning.
-/// The title and body are rendered in full and last, directly above the PIN prompt, so nothing
-/// that becomes verified is hidden or scrolled away.
-pub(crate) fn format_approve_review_evidence(ev: &ApproveReviewEvidence<'_>) -> Vec<String> {
-    let (mut_id, c0) = escape_for_terminal_review(ev.mutation_id);
-    let (action, c1) = escape_for_terminal_review(ev.requested_action);
-    let (status, c2) = escape_for_terminal_review(ev.status);
-    let (actor, c3) = escape_review_truncated(ev.actor, EVIDENCE_ACTOR_MAX_CHARS);
-    let (reason, c4) = escape_review_truncated(ev.reason, EVIDENCE_REASON_MAX_CHARS);
-    let (target_uid, c5) = escape_for_terminal_review(ev.target_uid);
-    let (target_ns, c6) = escape_for_terminal_review(ev.target_namespace);
-    let (epistemic, c7) = escape_for_terminal_review(ev.epistemic_status);
-    let (stage, c8) = escape_for_terminal_review(ev.stage_status);
-    let (reversibility, c9) = escape_for_terminal_review(ev.reversibility);
-    let (cur_sens, c10) = escape_for_terminal_review(ev.sensitivity);
-    let (new_sens, c11) = escape_for_terminal_review(ev.approval_sensitivity);
-
-    let mut meta_hidden = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11;
-
-    let effect_line = if ev.status == "APPROVED" {
-        format!("  effect: idempotent replay (already APPROVED; sensitivity remains {cur_sens})")
-    } else {
-        match ev.requested_action {
-            "PROMOTE_TEACH_RULE" => format!(
-                "  effect: epistemic {epistemic} -> HUMAN_VERIFIED | sensitivity: {cur_sens} now -> {new_sens} after approval"
-            ),
-            "DEPRECATE" => {
-                format!("  effect: stage_status {stage} -> DEPRECATED (sensitivity unchanged: {cur_sens})")
-            }
-            "ARCHIVE" => {
-                format!("  effect: stage_status {stage} -> ARCHIVED (sensitivity unchanged: {cur_sens})")
-            }
-            _ => format!("  effect: {action} (sensitivity: {cur_sens})"),
-        }
-    };
-
-    let mut lines = vec![
-        "---- Review before approving ----".to_string(),
-        format!("  mutation: {mut_id} | action: {action} | status: {status}"),
-        format!("  requested by: {actor}"),
-        format!("  reason: {reason}"),
-        format!(
-            "  target: {target_uid} (rev {}) in {target_ns} | {epistemic} / {stage} | {reversibility}",
-            ev.target_rev_seq,
-        ),
-        effect_line,
-    ];
-    let (rel_lines, rel_hidden) = format_approve_supersedes_context_counted(
-        ev.supersedes_uid,
-        ev.related_candidates_json,
-    );
-    meta_hidden += rel_hidden;
-    lines.extend(rel_lines);
-
-    if let Some(sup_title) = ev.supersedes_title {
-        let (esc, cnt) = escape_review_truncated(sup_title, RELATED_TITLE_MAX_CHARS);
-        meta_hidden += cnt;
-        lines.push(format!("  superseded rule title: {esc}"));
-    }
-
-    let (title_visible, title_hidden) = escape_for_terminal_review(ev.title);
-    let (body_visible, body_hidden) = escape_for_terminal_review(ev.body);
-    let title_body_hidden = title_hidden + body_hidden;
-    match (title_body_hidden, meta_hidden) {
-        (0, 0) => {}
-        (tb, 0) => lines.push(format!(
-            "  WARNING: {tb} control/invisible character(s) found in title/body below (shown as <U+XXXX>); verify no hidden instructions are present"
-        )),
-        (0, m) => lines.push(format!(
-            "  WARNING: {m} control/invisible character(s) found in metadata above (shown as <U+XXXX>; metadata may be truncated); verify no hidden instructions are present"
-        )),
-        (tb, m) => lines.push(format!(
-            "  WARNING: {} control/invisible character(s) found ({tb} in title/body below, {m} in metadata above; shown as <U+XXXX>; metadata may be truncated); verify no hidden instructions are present",
-            tb + m
-        )),
-    }
-    lines.push(format!("  title: {title_visible}"));
-    lines.push(format!("  body: {body_visible}"));
-    lines.push("---------------------------------".to_string());
-    lines
-}
 
 pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<usize>) -> ExitCode {
     let tty_target = match args
@@ -1022,5 +824,127 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("[related_pending] PROV-SHADOW-999 (cos=0.90): Pending sibling rule")));
         assert!(lines.iter().any(|l| l.contains("[prior_rejection] HITL-SHADOW-old (cos=1.00): Rejected earlier")));
         assert!(format_approve_supersedes_context(None, None).is_empty());
+    }
+
+    #[test]
+    fn review_evidence_constitutional_warning_parses_untruncated_gates_action_and_escapes_uid() {
+        // 1. Standard PROMOTE_TEACH_RULE with `constitutional_conflict=<uid>` emits exact warning before title/body.
+        let ev = evidence_fixture(
+            "Use 5s timeouts on outbound webhooks.",
+            "Webhook 5s timeout",
+            "Tier-2 shadow candidate corroborated across 2 sessions (cos=0.950, verbatim=false, unit_conflict=true, constitutional_conflict=AX-001, source=auto_ingest_hook, candidate=SHAD-1)",
+        );
+        let lines = format_approve_review_evidence(&ev);
+        let warn_idx = lines
+            .iter()
+            .position(|l| {
+                l.contains(
+                    "Approving creates a HUMAN_VERIFIED rule near constitutional `AX-001`. Constitutional changes require the ADR / MODIFY_CONSTITUTIONAL flow.",
+                )
+            })
+            .unwrap_or_else(|| panic!("missing constitutional warning: {lines:?}"));
+        let title_idx = lines.iter().position(|l| l.starts_with("  title: ")).expect("title line");
+        assert!(warn_idx < title_idx, "warning must appear before title/body: {lines:?}");
+
+        // 2. Reason exceeding EVIDENCE_REASON_MAX_CHARS (300) still parses untruncated `ev.reason`.
+        let long_reason = format!(
+            "{} (constitutional_conflict=AX-LATE-09, source=auto_ingest_hook)",
+            "x".repeat(340)
+        );
+        let ev_long = evidence_fixture("Body.", "Title", &long_reason);
+        let lines_long = format_approve_review_evidence(&ev_long);
+        let reason_line = lines_long
+            .iter()
+            .find(|l| l.starts_with("  reason: "))
+            .expect("reason line");
+        assert!(
+            !reason_line.contains("AX-LATE-09"),
+            "reason line should truncate past 300 chars: {reason_line}"
+        );
+        assert!(
+            lines_long.iter().any(|l| {
+                l.contains(
+                    "Approving creates a HUMAN_VERIFIED rule near constitutional `AX-LATE-09`. Constitutional changes require the ADR / MODIFY_CONSTITUTIONAL flow.",
+                )
+            }),
+            "constitutional warning must parse untruncated ev.reason: {lines_long:?}"
+        );
+
+        // 3. Strictly gated on `PROMOTE_TEACH_RULE` — DEPRECATE and ARCHIVE must NOT emit the warning.
+        for action in ["DEPRECATE", "ARCHIVE"] {
+            let mut non_promote = evidence_fixture(
+                "Body.",
+                "Title",
+                "reason with constitutional_conflict=AX-001",
+            );
+            non_promote.requested_action = action;
+            let joined = format_approve_review_evidence(&non_promote).join("\n");
+            assert!(
+                !joined.contains("near constitutional"),
+                "{action} must not emit PROMOTE_TEACH_RULE constitutional warning: {joined}"
+            );
+        }
+
+        // 4. Control/invisible/escape chars inside `<uid>` are escaped losslessly and folded into meta_hidden.
+        let hostile_reason = format!(
+            "{} constitutional_conflict=AX-001\x1b[31m\u{200B}, source=auto_ingest_hook",
+            "p".repeat(320)
+        );
+        let ev_hostile = evidence_fixture("Clean body.", "Clean title", &hostile_reason);
+        let hostile_lines = format_approve_review_evidence(&ev_hostile);
+        for line in &hostile_lines {
+            assert!(!line.contains('\x1b') && !line.contains('\u{200B}'), "raw escape leaked: {line:?}");
+        }
+        assert!(
+            hostile_lines
+                .iter()
+                .any(|l| l.contains("near constitutional `AX-001<U+001B>[31m<U+200B>`")),
+            "hostile UID must be escaped losslessly: {hostile_lines:?}"
+        );
+        assert!(
+            hostile_lines
+                .iter()
+                .any(|l| l.contains("WARNING: 2 control/invisible character(s) found in metadata above")),
+            "hidden chars in constitutional UID must report exact count (no double-counting): {hostile_lines:?}"
+        );
+
+        // 5. Token boundary, `=`/non-ASCII smuggling, and malformed-empty handling.
+        for ignored in [
+            "non_constitutional_conflict=AX-FAKE",
+            "foo-constitutional_conflict=AX-FAKE",
+            "source=constitutional_conflict=AX-FAKE",
+            "éconstitutional_conflict=AX-FAKE",
+            "constitutional_conflict=, source=auto_ingest_hook",
+            "constitutional_conflict=)",
+        ] {
+            let ev_ign = evidence_fixture("Body.", "Title", ignored);
+            let joined = format_approve_review_evidence(&ev_ign).join("\n");
+            assert!(
+                !joined.contains("near constitutional"),
+                "must ignore `{ignored}`: {joined}"
+            );
+        }
+        let ev_shadow = evidence_fixture(
+            "Body.",
+            "Title",
+            "source=constitutional_conflict=AX-SPOOF, constitutional_conflict=AX-REAL)",
+        );
+        let shadow_joined = format_approve_review_evidence(&ev_shadow).join("\n");
+        assert!(
+            shadow_joined.contains("near constitutional `AX-REAL`")
+                && !shadow_joined.contains("near constitutional `AX-SPOOF`"),
+            "smuggled `=` value must never shadow real constitutional UID: {shadow_joined}"
+        );
+        let ev_second = evidence_fixture(
+            "Body.",
+            "Title",
+            "constitutional_conflict=, constitutional_conflict=AX-REAL)",
+        );
+        assert!(
+            format_approve_review_evidence(&ev_second)
+                .iter()
+                .any(|l| l.contains("near constitutional `AX-REAL`")),
+            "must skip empty occurrence and extract subsequent valid UID"
+        );
     }
 }

@@ -13,6 +13,7 @@ pub(crate) mod adr_sync_guard;
 pub mod audit_pack_cmd;
 pub mod common;
 pub mod consolidate_cmd;
+pub(crate) mod consolidate_shadow;
 pub mod daemon;
 pub mod governance;
 pub mod hooks;
@@ -376,6 +377,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                 args.db,
                 args.threshold,
                 args.stage,
+                args.stage_shadow,
                 args.json,
             )
         }

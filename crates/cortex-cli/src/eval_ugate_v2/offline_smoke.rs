@@ -197,6 +197,9 @@ pub(super) fn run_offline_smoke_suite(
             origin_trace_id: None,
             model_id: embedder.model_id(),
             now_iso: "2026-11-27T12:00:00Z",
+            source: None,
+            related_verified: &[],
+            constitutional_conflict_uid: None,
         },
     )
     .map_err(|e| format!("shadow s1: {e}"))?;
@@ -213,6 +216,9 @@ pub(super) fn run_offline_smoke_suite(
             origin_trace_id: Some("trace-sub-offline"),
             model_id: embedder.model_id(),
             now_iso: "2026-11-27T12:01:00Z",
+            source: None,
+            related_verified: &[],
+            constitutional_conflict_uid: None,
         },
     )
     .map_err(|e| format!("shadow sub: {e}"))?;
@@ -229,6 +235,9 @@ pub(super) fn run_offline_smoke_suite(
             origin_trace_id: None,
             model_id: embedder.model_id(),
             now_iso: "2026-11-27T12:02:00Z",
+            source: None,
+            related_verified: &[],
+            constitutional_conflict_uid: None,
         },
     )
     .map_err(|e| format!("shadow s2: {e}"))?;
@@ -309,6 +318,7 @@ pub(super) fn run_offline_smoke_suite(
         offline_fail_closed_verified: offline_fc,
         zero_leakage_verified: zero_leak,
         splits_disjoint: true,
+        corroboration_precision: None,
         passed: failures.is_empty(),
     })
 }

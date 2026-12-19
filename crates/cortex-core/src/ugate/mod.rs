@@ -5,6 +5,8 @@
 pub mod decision_head;
 mod decision_head_codec;
 mod ingest;
+mod ingest_gemini;
+mod ingest_stage;
 pub mod prefilter;
 mod prefilter_spans;
 pub mod route;
@@ -39,4 +41,13 @@ use serde::{Deserialize, Serialize};
 pub enum IngestOrigin {
     #[default]
     AutoIngestHook,
+}
+
+impl IngestOrigin {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoIngestHook => "auto_ingest_hook",
+        }
+    }
 }

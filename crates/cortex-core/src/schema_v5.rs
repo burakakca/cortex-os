@@ -10,6 +10,10 @@
 /// Maximum active rows retained per verified namespace in `shadow_rule_candidates` (`ADR-0009` §2).
 pub const SHADOW_MAX_ROWS_PER_NAMESPACE: usize = 256;
 
+/// Maximum uncorroborated (`hit_count = 1`, unpromoted) rows a single session may hold in
+/// `shadow_rule_candidates` per namespace before newcomer-aware eviction or cap skipping applies.
+pub const SHADOW_MAX_UNCORROBORATED_PER_SESSION: usize = 32;
+
 /// Retention TTL in days for unpromoted rows in `shadow_rule_candidates` (`ADR-0009` §2).
 pub const SHADOW_TTL_DAYS: i64 = 14;
 

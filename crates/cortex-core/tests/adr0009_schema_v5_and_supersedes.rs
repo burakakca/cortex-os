@@ -477,6 +477,9 @@ fn adr0009_legacy_promote_provisional_helper_and_shadow_promotion_wire_through_p
             origin_trace_id: None,
             model_id: "m1",
             now_iso: "2026-11-02T00:00:00Z",
+            source: None,
+            related_verified: &[],
+            constitutional_conflict_uid: None,
         },
     )
     .expect("shadow 1");
@@ -493,6 +496,9 @@ fn adr0009_legacy_promote_provisional_helper_and_shadow_promotion_wire_through_p
             origin_trace_id: None,
             model_id: "m1",
             now_iso: "2026-11-03T00:00:00Z",
+            source: None,
+            related_verified: &[],
+            constitutional_conflict_uid: None,
         },
     )
     .expect("shadow 2");

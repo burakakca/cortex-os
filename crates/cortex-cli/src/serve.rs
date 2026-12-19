@@ -7,6 +7,7 @@ mod backend_ops;
 mod backend_ops_policy;
 mod backend_ops_scip;
 mod bootstrap_recall;
+mod ingest_queue;
 pub(crate) mod ingest_worker;
 pub mod lifecycle;
 pub mod rpc_admin;

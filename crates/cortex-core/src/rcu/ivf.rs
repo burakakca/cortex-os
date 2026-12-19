@@ -9,9 +9,10 @@
 
 use crate::rcu::topk::{CandidateNodeRef, WorstFirstCandidate, push_bounded, sanitize_score};
 use crate::rcu::{ActiveSnapshot, IndexedNode};
+use crate::schema::EpistemicStatus;
 use crate::tensor::cosine_similarity;
 use rayon::prelude::*;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Node count threshold at which `ActiveSnapshot::build` automatically constructs an [`IvfIndex`].
 pub const IVF_ACTIVATION_THRESHOLD: usize = 10_000;
@@ -334,18 +335,59 @@ pub fn search_ivf_cosine_top_k_with_floor(
     min_score: f32,
     nprobe_opt: Option<usize>,
 ) -> Vec<(IndexedNode, f32)> {
-    if top_k == 0 || query_vec.len() != snap.dim || ivf.dim != snap.dim {
+    search_ivf_cosine_top_k_with_floor_and_epistemic(
+        snap,
+        ivf,
+        query_vec,
+        namespace,
+        effective_egress,
+        None,
+        top_k,
+        min_score,
+        nprobe_opt,
+    )
+}
+
+/// Lock-free IVF-Flat top-K cosine search over `ActiveSnapshot` + exact `DeltaOverlay` scan,
+/// optionally restricted to a single recall-eligible [`EpistemicStatus`] class so neither
+/// `HUMAN_VERIFIED` nor `CONSTITUTIONAL` nodes can starve the other inside the top-K heap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
+    snap: &ActiveSnapshot,
+    ivf: &IvfIndex,
+    query_vec: &[f32],
+    namespace: &str,
+    effective_egress: &str,
+    epistemic_filter: Option<EpistemicStatus>,
+    top_k: usize,
+    min_score: f32,
+    nprobe_opt: Option<usize>,
+) -> Vec<(IndexedNode, f32)> {
+    if top_k == 0
+        || query_vec.len() != snap.dim
+        || ivf.dim != snap.dim
+        || epistemic_filter.is_some_and(|e| !e.is_recall_eligible())
+    {
         return Vec::new();
     }
 
     let delta_entries = snap.delta.iter_active();
+    let mut seen_delta_uids: HashSet<&str> = HashSet::with_capacity(delta_entries.len());
     let mut delta_latest_by_uid: HashMap<&str, (&IndexedNode, f32)> =
         HashMap::with_capacity(delta_entries.len());
 
-    for entry in delta_entries {
+    // Walk newest delta entries first and mask every namespace-matching UID so a newer delta
+    // update (sensitivity downgrade or epistemic transition) never falls through to a stale base slot.
+    for entry in delta_entries.iter().rev() {
         let node = &entry.node;
-        if node.namespace == namespace
-            && node.is_live_recallable()
+        if node.namespace != namespace {
+            continue;
+        }
+        if !seen_delta_uids.insert(node.uid.as_str()) {
+            continue;
+        }
+        if node.is_live_recallable()
+            && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
             && node.sensitivity.is_allowed_for_egress(effective_egress)
             && entry.vector.len() == snap.dim
         {
@@ -356,6 +398,20 @@ pub fn search_ivf_cosine_top_k_with_floor(
 
     let mut heap: BinaryHeap<WorstFirstCandidate<'_>> =
         BinaryHeap::with_capacity(top_k.min(256) + 1);
+
+    for (&uid, &(node, sim)) in &delta_latest_by_uid {
+        if sim >= min_score {
+            push_bounded(
+                &mut heap,
+                top_k,
+                WorstFirstCandidate {
+                    score: sim,
+                    uid,
+                    node_ref: CandidateNodeRef::DeltaNode(node),
+                },
+            );
+        }
+    }
 
     if ivf.n_clusters > 0 {
         let nprobe = nprobe_opt
@@ -369,7 +425,7 @@ pub fn search_ivf_cosine_top_k_with_floor(
             centroid_scores.push((c, score));
         }
 
-        if nprobe < centroid_scores.len() {
+        if epistemic_filter.is_none() && nprobe < centroid_scores.len() {
             centroid_scores.select_nth_unstable_by(nprobe - 1, |a, b| {
                 b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
             });
@@ -377,7 +433,9 @@ pub fn search_ivf_cosine_top_k_with_floor(
         }
         centroid_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+        let mut matched_clusters = 0usize;
         for &(cluster_id, _) in &centroid_scores {
+            let mut cluster_had_match = false;
             for &slot_u32 in &ivf.postings[cluster_id] {
                 let slot = slot_u32 as usize;
                 if !snap.is_slot_active(slot) {
@@ -386,9 +444,11 @@ pub fn search_ivf_cosine_top_k_with_floor(
                 let node = &snap.nodes[slot];
                 if node.namespace == namespace
                     && node.is_live_recallable()
+                    && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
                     && node.sensitivity.is_allowed_for_egress(effective_egress)
-                    && !delta_latest_by_uid.contains_key(node.uid.as_str())
+                    && !seen_delta_uids.contains(node.uid.as_str())
                 {
+                    cluster_had_match = true;
                     let vec_slice = &snap.vectors[slot * snap.dim..(slot + 1) * snap.dim];
                     let sim = sanitize_score(cosine_similarity(query_vec, vec_slice));
                     if sim >= min_score {
@@ -404,20 +464,14 @@ pub fn search_ivf_cosine_top_k_with_floor(
                     }
                 }
             }
-        }
-    }
-
-    for (&uid, &(node, sim)) in &delta_latest_by_uid {
-        if sim >= min_score {
-            push_bounded(
-                &mut heap,
-                top_k,
-                WorstFirstCandidate {
-                    score: sim,
-                    uid,
-                    node_ref: CandidateNodeRef::DeltaNode(node),
-                },
-            );
+            if epistemic_filter.is_some() {
+                if cluster_had_match {
+                    matched_clusters += 1;
+                }
+                if matched_clusters >= nprobe && heap.len() >= top_k {
+                    break;
+                }
+            }
         }
     }
 

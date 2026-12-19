@@ -3,38 +3,49 @@
 //!
 //! - Always prunes expired Tier-2 `shadow_rule_candidates` (> 14-day TTL) scoped strictly to the
 //!   verified workspace `namespace` (`AX-002`) and reports `shadow_pruned` + `shadow_active`.
-//! - Dry-run by default (`stage_hitl == false`): performs zero `nodes`/`pending_hitl_mutations` writes.
+//! - Dry-run by default (`!stage_hitl && stage_shadow_ids.is_empty()`): performs zero
+//!   `nodes`/`pending_hitl_mutations` writes.
 //! - Detects semantic duplicate pairs (`cosine >= sim_threshold`, default `0.85`), expired
 //!   `review_horizon_days`, stale `PROVISIONAL` nodes (`> 30` days), and unpromoted shadow candidates.
-//! - `--stage` queues `PENDING` review items in `pending_hitl_mutations` (including staging eligible
-//!   unpromoted shadow candidates into `PROVISIONAL` + `local_only` nodes with zero `outbox_queue`
-//!   writes; never auto-promotes `HUMAN_VERIFIED`, and blocks subagents via `CORTEX_ORIGIN_TRACE_ID`).
+//! - `--stage` queues `PENDING` review items in `pending_hitl_mutations` for duplicate,
+//!   expired-horizon, and stale-provisional candidates only (stages `0` shadow candidates).
+//! - `--stage-shadow <CANDIDATE_ID>...` explicitly stages up to `16` selected active unpromoted
+//!   shadow candidates per run via [`cortex_core::db::shadow_ops::stage_shadow_promotion`]
+//!   (`PROVISIONAL` + `local_only` nodes, zero `outbox_queue` writes, zero cosine clustering,
+//!   never auto-promotes `HUMAN_VERIFIED`, and blocks subagents via `CORTEX_ORIGIN_TRACE_ID`).
 
 #![forbid(unsafe_code)]
 
 use super::common::{resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd};
+use super::consolidate_shadow::{
+    fetch_stageable_shadow_candidate_in_tx, stage_selected_shadow_candidates_in_tx,
+};
+pub use super::consolidate_shadow::{
+    MAX_STAGE_SHADOW_IDS, SHADOW_CORROBORATION_ACTOR, SHADOW_REVIEW_OUTCOMES_MIN_RESOLVED,
+    SHADOW_REVIEW_OUTCOMES_WINDOW_DAYS, ShadowReviewOutcomes, query_shadow_review_outcomes_30d,
+    validate_stage_shadow_ids,
+};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::db::shadow_ops::{
-    ShadowCandidateRow, decode_embedding_q8, list_shadow_candidates,
+    ShadowCandidateRow, canonicalize_shadow_utc_iso, list_shadow_candidates,
     prune_expired_shadow_candidates,
 };
 use cortex_core::db::{
     SqlitePool, get_node_by_namespace_and_uid, has_pending_hitl_mutation_for_namespace,
-    insert_node, request_hitl_mutation_for_namespace,
+    request_hitl_mutation_for_namespace,
 };
-use cortex_core::schema_v5::{SHADOW_CORROBORATION_COSINE_THRESHOLD, SHADOW_MAX_ROWS_PER_NAMESPACE};
-use cortex_core::tensor::{Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, cosine_similarity};
+use cortex_core::schema_v5::SHADOW_MAX_ROWS_PER_NAMESPACE;
 use cortex_core::util::truncate_utf8_word_boundary;
 use cortex_core::{
-    DeterministicEmbedder, Embedder, EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType,
+    DeterministicEmbedder, Embedder, EpistemicStatus, HitlAction, NodeRecord, NodeType,
     Reversibility, Sensitivity, StageStatus,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -59,6 +70,8 @@ pub struct ConsolidateReport {
     pub scanned_nodes: usize,
     pub shadow_pruned: usize,
     pub shadow_active: usize,
+    #[serde(default)]
+    pub shadow_review_outcomes: ShadowReviewOutcomes,
     pub candidates: Vec<ConsolidateCandidate>,
     pub staged_mutation_ids: Vec<String>,
     pub now_iso: String,
@@ -267,132 +280,23 @@ fn check_db_path_safe(db_path: &Path) -> Result<(), (ExitCode, String)> {
     }
 }
 
-fn decode_shadow_embedding(blob: &[u8]) -> Option<Vec<f32>> {
-    if blob.is_empty() || !blob.len().is_multiple_of(Q8_0_BLOCK_BYTES) {
-        return None;
-    }
-    decode_embedding_q8(blob, (blob.len() / Q8_0_BLOCK_BYTES) * Q8_0_BLOCK_ELEMS)
+struct ConsolidateTxOutput {
+    shadow_pruned: usize,
+    shadow_active: usize,
+    unpromoted_shadow: Vec<ShadowCandidateRow>,
+    staged_ids: Vec<String>,
+    shadow_review_outcomes: ShadowReviewOutcomes,
 }
 
-fn stage_unpromoted_shadow_candidates(
-    conn: &Connection,
-    namespace: &str,
-    unpromoted: &[&ShadowCandidateRow],
-    model_id: &str,
-    now_iso: &str,
-) -> Result<Vec<String>, String> {
-    if unpromoted.is_empty() {
-        return Ok(Vec::new());
-    }
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| format!("failed starting shadow consolidate tx: {e}"))?;
-    let tx_res: Result<Vec<String>, String> = (|| {
-        let mut staged_ids = Vec::new();
-        let mut staged_reps: Vec<(Vec<f32>, String)> = Vec::new();
-        for row in unpromoted {
-            let decoded = decode_shadow_embedding(&row.embedding_q8);
-            if let Some(ref vec) = decoded
-                && let Some((_, rep_mid)) = staged_reps.iter().find(|(rv, _)| {
-                    rv.len() == vec.len()
-                        && cosine_similarity(rv, vec) >= SHADOW_CORROBORATION_COSINE_THRESHOLD
-                })
-            {
-                conn.execute(
-                    "UPDATE shadow_rule_candidates SET promoted_mutation_id = ?3, updated_at = ?4
-                     WHERE candidate_id = ?1 AND namespace = ?2 AND promoted_mutation_id IS NULL",
-                    params![row.candidate_id, namespace, rep_mid, now_iso],
-                )
-                .map_err(|e| e.to_string())?;
-                continue;
-            }
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"shadow-consolidate-stage-v1\0");
-            hasher.update(namespace.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(row.dedup_hash.as_bytes());
-            let hex = hasher.finalize().to_hex().to_string();
-            let short = &hex[..12];
-            let node_uid = format!("PROV-SHADOW-{}", short.to_ascii_uppercase());
-            let default_mut_id = format!("HITL-CONSOL-SHAD-{short}");
-            let rec = match get_node_by_namespace_and_uid(conn, namespace, &node_uid)
-                .map_err(|e| e.to_string())?
-            {
-                Some(existing) => existing,
-                None => insert_node(
-                    conn,
-                    &NewNode {
-                        uid: node_uid,
-                        namespace: namespace.to_string(),
-                        node_type: NodeType::Rule,
-                        title: truncate_utf8_word_boundary(&row.text, 96),
-                        body: row.text.clone(),
-                        reversibility: Reversibility::TwoWayDoor,
-                        epistemic_status: EpistemicStatus::Provisional,
-                        stage_status: StageStatus::Active,
-                        sensitivity: Some(Sensitivity::LocalOnly),
-                        model_id: Some(model_id.to_string()),
-                        valid_from: now_iso.to_string(),
-                        origin_trace_id: None,
-                        review_horizon_days: Some(180),
-                        created_at: now_iso.to_string(),
-                    },
-                )
-                .map_err(|e| e.to_string())?,
-            };
-            let existing_pending: Option<String> = conn
-                .query_row(
-                    "SELECT mutation_id FROM pending_hitl_mutations
-                     WHERE target_namespace = ?1 AND target_uid = ?2
-                       AND requested_action = 'PROMOTE_TEACH_RULE' AND status = 'PENDING'
-                     ORDER BY created_at ASC LIMIT 1",
-                    params![namespace, rec.uid],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            let eff_mut_id = if let Some(mid) = existing_pending {
-                mid
-            } else {
-                let reason = format!(
-                    "[consolidation:shadow_candidate] Staged Tier-2 shadow candidate {} (hits={}, score={:.2})",
-                    row.candidate_id, row.hit_count, row.decision_score
-                );
-                request_hitl_mutation_for_namespace(
-                    conn,
-                    &default_mut_id,
-                    namespace,
-                    &rec.uid,
-                    rec.rev_seq,
-                    HitlAction::PromoteTeachRule,
-                    "cortex_consolidate_shadow",
-                    &reason,
-                    now_iso,
-                )
-                .map_err(|e| e.to_string())?;
-                staged_ids.push(default_mut_id.clone());
-                default_mut_id
-            };
-            conn.execute(
-                "UPDATE shadow_rule_candidates SET promoted_mutation_id = ?3, updated_at = ?4
-                 WHERE candidate_id = ?1 AND namespace = ?2 AND promoted_mutation_id IS NULL",
-                params![row.candidate_id, namespace, eff_mut_id, now_iso],
-            )
-            .map_err(|e| e.to_string())?;
-            if let Some(vec) = decoded {
-                staged_reps.push((vec, eff_mut_id));
-            }
+fn emit_consolidate_error(emit_json: bool, error_code: Option<&str>, msg: &str) {
+    if emit_json {
+        if let Some(code) = error_code {
+            println!("{}", json!({ "ok": false, "error": code, "message": msg }));
+        } else {
+            println!("{}", json!({ "ok": false, "message": msg }));
         }
-        Ok(staged_ids)
-    })();
-    match tx_res {
-        Ok(ids) => {
-            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
-            Ok(ids)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
+    } else {
+        eprintln!("{msg}");
     }
 }
 
@@ -402,24 +306,20 @@ pub fn execute_consolidate_for_workspace(
     cortex_home_override: Option<&Path>,
     threshold: f64,
     stage_hitl: bool,
+    stage_shadow_ids: &[String],
     now_iso: &str,
 ) -> Result<ConsolidateReport, String> {
-    let embedder_mode = crate::neural_embed::resolve_embedder_selection_mode(None)?;
-    let namespace = resolve_workspace_namespace(workspace, None);
-    let pool = SqlitePool::open_cortex(db_path, 1).map_err(|e| e.to_string())?;
-    let conn = pool.acquire().map_err(|e| e.to_string())?;
-    let shadow_pruned =
-        prune_expired_shadow_candidates(&conn, Some(&namespace), now_iso).map_err(|e| e.to_string())?;
-    let active_shadow =
-        list_shadow_candidates(&conn, &namespace, Some(now_iso), SHADOW_MAX_ROWS_PER_NAMESPACE)
-            .map_err(|e| e.to_string())?;
-    let shadow_active = active_shadow.len();
-    let unpromoted_shadow: Vec<&ShadowCandidateRow> = active_shadow
-        .iter()
-        .filter(|r| r.promoted_mutation_id.is_none())
-        .collect();
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(format!(
+            "invalid similarity_threshold `{threshold}` (expected 0.0..=1.0)"
+        ));
+    }
+    let requested_shadow_ids = validate_stage_shadow_ids(stage_shadow_ids)?;
+    let canon_now = canonicalize_shadow_utc_iso(now_iso).map_err(|e| e.to_string())?;
 
-    let nodes = read_active_nodes_from_conn(&conn, &namespace).map_err(|e| e.to_string())?;
+    // Resolve embedder before opening any write transaction so slow model loading or errors
+    // never hold a SQLite write lock or partially mutate state.
+    let embedder_mode = crate::neural_embed::resolve_embedder_selection_mode(None)?;
     let cortex_home = cortex_home_override
         .map(Path::to_path_buf)
         .unwrap_or_else(resolve_cortex_home_dir);
@@ -429,12 +329,180 @@ pub fn execute_consolidate_for_workspace(
     );
     emb_opts.db_parent_dir = db_path.parent().map(Path::to_path_buf);
     let embedder = crate::neural_embed::resolve_workspace_embedder(&emb_opts)?;
+
+    let namespace = resolve_workspace_namespace(workspace, None);
+    let pool = SqlitePool::open_cortex(db_path, 1).map_err(|e| e.to_string())?;
+    let conn = pool.acquire().map_err(|e| e.to_string())?;
+
+    // Compute CPU-bound pairwise duplicate analysis outside the write transaction.
+    let nodes = read_active_nodes_from_conn(&conn, &namespace).map_err(|e| e.to_string())?;
     let mut candidates = analyze_consolidation_candidates_with_embedder(
         &nodes,
         embedder.as_ref(),
-        now_iso,
+        &canon_now,
         threshold,
     );
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("failed starting consolidate tx: {e}"))?;
+    let tx_res: Result<ConsolidateTxOutput, String> = (|| {
+        // Re-select and validate every requested `--stage-shadow` candidate inside the write
+        // transaction before pruning or staging so invalid/expired/promoted/foreign IDs fail
+        // atomically without committing partial work.
+        let mut selected_shadow_rows: Vec<ShadowCandidateRow> =
+            Vec::with_capacity(requested_shadow_ids.len());
+        for cand_id in &requested_shadow_ids {
+            selected_shadow_rows.push(fetch_stageable_shadow_candidate_in_tx(
+                &conn,
+                &namespace,
+                cand_id,
+                &canon_now,
+            )?);
+        }
+
+        let shadow_pruned = prune_expired_shadow_candidates(&conn, Some(&namespace), &canon_now)
+            .map_err(|e| e.to_string())?;
+        let active_shadow = list_shadow_candidates(
+            &conn,
+            &namespace,
+            Some(&canon_now),
+            SHADOW_MAX_ROWS_PER_NAMESPACE,
+        )
+        .map_err(|e| e.to_string())?;
+        let shadow_active = active_shadow.len();
+        let unpromoted_shadow: Vec<ShadowCandidateRow> = active_shadow
+            .into_iter()
+            .filter(|r| r.promoted_mutation_id.is_none())
+            .collect();
+
+        let mut staged_ids = Vec::new();
+        if stage_hitl {
+            let mut staged_in_run: HashSet<(String, String)> = HashSet::new();
+            for cand in &candidates {
+                let (target_uid, action, require_provisional, pair_primary_uid) =
+                    match cand.kind.as_str() {
+                        "duplicate_pair" => (
+                            cand.secondary_uid.as_deref().unwrap_or(&cand.primary_uid),
+                            HitlAction::Deprecate,
+                            false,
+                            cand.secondary_uid
+                                .as_deref()
+                                .map(|_| cand.primary_uid.as_str()),
+                        ),
+                        "expired_review_horizon" => {
+                            (cand.primary_uid.as_str(), HitlAction::Deprecate, false, None)
+                        }
+                        "stale_provisional" => {
+                            (cand.primary_uid.as_str(), HitlAction::Archive, true, None)
+                        }
+                        _ => continue,
+                    };
+                let dedup_key = (target_uid.to_string(), action.as_str().to_string());
+                if staged_in_run.contains(&dedup_key) {
+                    continue;
+                }
+                if has_pending_hitl_mutation_for_namespace(&conn, &namespace, target_uid, action)
+                    .map_err(|e| e.to_string())?
+                {
+                    staged_in_run.insert(dedup_key);
+                    continue;
+                }
+                if let Some(primary_uid) = pair_primary_uid {
+                    let primary_active =
+                        get_node_by_namespace_and_uid(&conn, &namespace, primary_uid)
+                            .map_err(|e| e.to_string())?
+                            .is_some_and(|n| {
+                                n.stage_status == StageStatus::Active
+                                    && matches!(
+                                        n.epistemic_status,
+                                        EpistemicStatus::HumanVerified
+                                            | EpistemicStatus::Constitutional
+                                    )
+                            });
+                    if !primary_active {
+                        continue;
+                    }
+                }
+                let Some(live_node) =
+                    get_node_by_namespace_and_uid(&conn, &namespace, target_uid)
+                        .map_err(|e| e.to_string())?
+                        .filter(|n| {
+                            n.stage_status == StageStatus::Active
+                                && if require_provisional {
+                                    n.epistemic_status == EpistemicStatus::Provisional
+                                } else {
+                                    matches!(
+                                        n.epistemic_status,
+                                        EpistemicStatus::HumanVerified
+                                            | EpistemicStatus::Constitutional
+                                    )
+                                }
+                        })
+                else {
+                    continue;
+                };
+                let nonce = generate_csprng_nonce_128()
+                    .unwrap_or_else(|_| format!("{:032x}", staged_ids.len() + 1));
+                let mut_id = format!("MUT-CONSOL-{}", &nonce[..12]);
+                let reason = format!("[consolidation:{}] {}", cand.kind, cand.reason);
+                request_hitl_mutation_for_namespace(
+                    &conn,
+                    &mut_id,
+                    &namespace,
+                    target_uid,
+                    live_node.rev_seq,
+                    action,
+                    "cortex_consolidate",
+                    &reason,
+                    &canon_now,
+                )
+                .map_err(|e| e.to_string())?;
+                staged_in_run.insert(dedup_key);
+                staged_ids.push(mut_id);
+            }
+        }
+        if !selected_shadow_rows.is_empty() {
+            staged_ids.extend(stage_selected_shadow_candidates_in_tx(
+                &conn,
+                &namespace,
+                &selected_shadow_rows,
+                embedder.model_id(),
+                &canon_now,
+            )?);
+        }
+
+        let shadow_review_outcomes =
+            query_shadow_review_outcomes_30d(&conn, &namespace, &canon_now)?;
+
+        Ok(ConsolidateTxOutput {
+            shadow_pruned,
+            shadow_active,
+            unpromoted_shadow,
+            staged_ids,
+            shadow_review_outcomes,
+        })
+    })();
+
+    let ConsolidateTxOutput {
+        shadow_pruned,
+        shadow_active,
+        unpromoted_shadow,
+        staged_ids,
+        shadow_review_outcomes,
+    } = match tx_res {
+        Ok(res) => {
+            if let Err(err) = conn.execute_batch("COMMIT;") {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(format!("failed committing consolidate tx: {err}"));
+            }
+            res
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(err);
+        }
+    };
+
     for row in &unpromoted_shadow {
         candidates.push(ConsolidateCandidate {
             kind: "shadow_candidate".to_string(),
@@ -451,75 +519,22 @@ pub fn execute_consolidate_for_workspace(
         });
     }
 
-    let mut staged_ids = Vec::new();
-    if stage_hitl {
-        let rev_by_uid: HashMap<&str, i64> =
-            nodes.iter().map(|n| (n.uid.as_str(), n.rev_seq)).collect();
-        let mut staged_in_run: HashSet<(String, String)> = HashSet::new();
-        for cand in &candidates {
-            let (target_uid, action) = match cand.kind.as_str() {
-                "duplicate_pair" => (
-                    cand.secondary_uid.as_deref().unwrap_or(&cand.primary_uid),
-                    HitlAction::Deprecate,
-                ),
-                "stale_provisional" => (cand.primary_uid.as_str(), HitlAction::Archive),
-                "shadow_candidate" => continue,
-                _ => (cand.primary_uid.as_str(), HitlAction::Deprecate),
-            };
-            let dedup_key = (target_uid.to_string(), action.as_str().to_string());
-            if staged_in_run.contains(&dedup_key) {
-                continue;
-            }
-            if has_pending_hitl_mutation_for_namespace(&conn, &namespace, target_uid, action)
-                .map_err(|e| e.to_string())?
-            {
-                staged_in_run.insert(dedup_key);
-                continue;
-            }
-            let Some(&target_rev_seq) = rev_by_uid.get(target_uid) else {
-                continue;
-            };
-            let nonce = generate_csprng_nonce_128()
-                .unwrap_or_else(|_| format!("{:032x}", staged_ids.len() + 1));
-            let mut_id = format!("MUT-CONSOL-{}", &nonce[..12]);
-            let reason = format!("[consolidation:{}] {}", cand.kind, cand.reason);
-            request_hitl_mutation_for_namespace(
-                &conn,
-                &mut_id,
-                &namespace,
-                target_uid,
-                target_rev_seq,
-                action,
-                "cortex_consolidate",
-                &reason,
-                now_iso,
-            )
-            .map_err(|e| e.to_string())?;
-            staged_in_run.insert(dedup_key);
-            staged_ids.push(mut_id);
-        }
-        staged_ids.extend(stage_unpromoted_shadow_candidates(
-            &conn,
-            &namespace,
-            &unpromoted_shadow,
-            embedder.model_id(),
-            now_iso,
-        )?);
-    }
-    if stage_hitl || shadow_pruned > 0 {
+    let is_staging = stage_hitl || !requested_shadow_ids.is_empty();
+    if is_staging || shadow_pruned > 0 {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
 
     Ok(ConsolidateReport {
         ok: true,
-        dry_run: !stage_hitl,
+        dry_run: !is_staging,
         similarity_threshold: threshold,
         scanned_nodes: nodes.len(),
         shadow_pruned,
         shadow_active,
+        shadow_review_outcomes,
         candidates,
         staged_mutation_ids: staged_ids,
-        now_iso: now_iso.to_string(),
+        now_iso: canon_now,
     })
 }
 
@@ -528,6 +543,7 @@ pub fn run_consolidate_cli_impl(
     db_opt: Option<PathBuf>,
     similarity_threshold: Option<f64>,
     stage_hitl: bool,
+    stage_shadow_ids: Vec<String>,
     emit_json: bool,
 ) -> ExitCode {
     let origin_env = crate::ipc::peer_process::inspect_current_process_origin_trace();
@@ -536,64 +552,95 @@ pub fn run_consolidate_cli_impl(
         db_opt,
         similarity_threshold,
         stage_hitl,
+        &stage_shadow_ids,
         origin_env.as_deref(),
         emit_json,
     )
 }
 
-pub fn run_consolidate_cli_with_origin(
+#[derive(Debug, Clone, Copy)]
+struct ConsolidateCliContext<'a> {
+    cortex_home_override: Option<&'a Path>,
+    origin_trace_opt: Option<&'a str>,
+    now_iso: &'a str,
+    emit_json: bool,
+}
+
+fn run_consolidate_cli_with_context(
     workspace_opt: Option<PathBuf>,
     db_opt: Option<PathBuf>,
     similarity_threshold: Option<f64>,
     stage_hitl: bool,
-    origin_trace_opt: Option<&str>,
-    emit_json: bool,
+    stage_shadow_ids: &[String],
+    ctx: ConsolidateCliContext<'_>,
 ) -> ExitCode {
-    if stage_hitl && origin_trace_opt.is_some_and(|v| !v.trim().is_empty()) {
+    if (stage_hitl || !stage_shadow_ids.is_empty())
+        && ctx.origin_trace_opt.is_some_and(|v| !v.trim().is_empty())
+    {
         let msg = "SelfCorroborationForbidden: subagent sessions cannot stage HITL consolidation mutations.";
-        if emit_json {
-            println!("{}", json!({ "ok": false, "error": "POLICY_TAMPER_DETECTED", "message": msg }));
-        } else {
-            eprintln!("{msg}");
-        }
+        emit_consolidate_error(ctx.emit_json, Some("POLICY_TAMPER_DETECTED"), msg);
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
     let threshold = similarity_threshold.unwrap_or(DEFAULT_CONSOLIDATE_SIM_THRESHOLD);
     if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
-        eprintln!("invalid similarity_threshold `{threshold}` (expected 0.0..=1.0)");
+        let msg = format!("invalid similarity_threshold `{threshold}` (expected 0.0..=1.0)");
+        emit_consolidate_error(ctx.emit_json, None, &msg);
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
-    if let Err(e) = crate::neural_embed::resolve_embedder_selection_mode(None) {
-        if emit_json {
-            println!("{}", json!({ "ok": false, "message": e }));
-        } else {
-            eprintln!("cortex consolidate error: {e}");
+    let validated_shadow_ids = match validate_stage_shadow_ids(stage_shadow_ids) {
+        Ok(ids) => ids,
+        Err(e) => {
+            emit_consolidate_error(
+                ctx.emit_json,
+                None,
+                &format!("cortex consolidate error: {e}"),
+            );
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
+    };
+    if let Err(e) = crate::neural_embed::resolve_embedder_selection_mode(None) {
+        emit_consolidate_error(
+            ctx.emit_json,
+            None,
+            &format!("cortex consolidate error: {e}"),
+        );
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
     let ws = match resolve_workspace_or_cwd(workspace_opt) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("cortex consolidate error: {e}");
+            emit_consolidate_error(
+                ctx.emit_json,
+                None,
+                &format!("cortex consolidate error: {e}"),
+            );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
-    let db_path = db_opt.unwrap_or_else(|| resolve_cortex_home_dir().join("cortex.sqlite"));
+    let db_path = db_opt.unwrap_or_else(|| {
+        ctx.cortex_home_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(resolve_cortex_home_dir)
+            .join("cortex.sqlite")
+    });
     if let Err((code, msg)) = check_db_path_safe(&db_path) {
-        if emit_json {
-            println!("{}", json!({ "ok": false, "message": msg }));
-        } else {
-            eprintln!("{msg}");
-        }
+        emit_consolidate_error(ctx.emit_json, None, &msg);
         return code;
     }
 
-    let now_iso = monotonic_iso8601_utc();
-    match execute_consolidate_for_workspace(&ws, &db_path, None, threshold, stage_hitl, &now_iso) {
+    match execute_consolidate_for_workspace(
+        &ws,
+        &db_path,
+        ctx.cortex_home_override,
+        threshold,
+        stage_hitl,
+        &validated_shadow_ids,
+        ctx.now_iso,
+    ) {
         Ok(rep) => {
-            if emit_json {
+            if ctx.emit_json {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
             } else {
                 println!(
@@ -608,22 +655,65 @@ pub fn run_consolidate_cli_with_origin(
                 for c in &rep.candidates {
                     println!("  - [{}] {} — {}", c.kind, c.primary_uid, c.reason);
                 }
+                if let Some(ref rec) = rep.shadow_review_outcomes.recommendation {
+                    println!("  recommendation: {rec}");
+                }
             }
             ExitCode::from(EXIT_OK)
         }
         Err(e) => {
-            eprintln!("cortex consolidate failed: {e}");
+            emit_consolidate_error(
+                ctx.emit_json,
+                None,
+                &format!("cortex consolidate failed: {e}"),
+            );
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
     }
 }
 
+pub fn run_consolidate_cli_with_origin(
+    workspace_opt: Option<PathBuf>,
+    db_opt: Option<PathBuf>,
+    similarity_threshold: Option<f64>,
+    stage_hitl: bool,
+    stage_shadow_ids: &[String],
+    origin_trace_opt: Option<&str>,
+    emit_json: bool,
+) -> ExitCode {
+    let now_iso = monotonic_iso8601_utc();
+    run_consolidate_cli_with_context(
+        workspace_opt,
+        db_opt,
+        similarity_threshold,
+        stage_hitl,
+        stage_shadow_ids,
+        ConsolidateCliContext {
+            cortex_home_override: None,
+            origin_trace_opt,
+            now_iso: &now_iso,
+            emit_json,
+        },
+    )
+}
+
 #[cfg(test)]
 mod shadow_consolidate_tests {
     use super::*;
-    use cortex_core::db::shadow_ops::{ShadowUpsertInput, upsert_or_corroborate_shadow_candidate};
-    use cortex_core::db::{get_hitl_mutation_row, list_pending_hitl_mutations};
+    use cortex_core::db::nodes::deprecate_node_in_namespace;
+    use cortex_core::db::shadow_ops::{
+        MAX_SHADOW_GENERATIONS, SHADOW_CONSOLIDATE_LEGACY_DOMAIN, SHADOW_PROMOTE_DOMAIN,
+        ShadowPromotionRequest, ShadowPromotionResult, ShadowUpsertInput, encode_embedding_q8,
+        get_shadow_candidate_by_namespace_and_id, stage_shadow_promotion,
+        upsert_or_corroborate_shadow_candidate,
+    };
+    use cortex_core::db::{
+        approve_hitl_mutation, get_hitl_mutation_row, insert_node, insert_node_attested,
+        list_pending_hitl_mutations, promote_provisional_teach_rule_in_namespace,
+        reject_hitl_mutation,
+    };
     use cortex_core::tensor::l2_normalize_in_place;
+    use cortex_core::{ApprovalAttestation, NewNode};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -643,26 +733,65 @@ mod shadow_consolidate_tests {
         v
     }
 
-    #[test]
-    fn consolidate_prunes_expired_shadow_strictly_scoped_and_stages_provisional_local_only() {
+    fn deterministic_hex(domain: &str, namespace: &str, dedup_hash: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(domain.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(namespace.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(dedup_hash.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn setup_workspace(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, String) {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("cx-consol-shadow-{}-{seq}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cx-consol-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
+        let cortex_home = dir.join("cortex_home");
         fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cortex_home).unwrap();
         let db_path = dir.join("cortex.sqlite");
         let ns = resolve_workspace_namespace(&ws, None);
+        (dir, ws, cortex_home, db_path, ns)
+    }
+
+    #[test]
+    fn consolidate_prunes_expired_shadow_keeps_stage_zero_shadow_and_stages_explicit_ids_only() {
+        let (dir, ws, test_cortex_home, db_path, ns) = setup_workspace("shadow-explicit");
         let foreign_ns = "ws:foreign-tenant-isolation";
 
         let v_a = basis_vec(3);
         let v_a_dup = perturbed_near_dup(&v_a);
         let v_b = basis_vec(17);
 
-        {
+        let (sql_id, tls_id) = {
             let pool = SqlitePool::open_cortex(&db_path, 1).expect("open db");
             let conn = pool.acquire().expect("conn");
-            // 1. Seed active unpromoted shadow candidates in verified namespace (2 near-dups + 1 distinct).
-            upsert_or_corroborate_shadow_candidate(
+            // Seed a stale PROVISIONAL node so `--stage` has non-shadow work to stage.
+            insert_node(
+                &conn,
+                &NewNode {
+                    uid: "PROV-STALE-01".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Stale provisional note".to_string(),
+                    body: "Pending provisional rule older than thirty days.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(90),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+            )
+            .expect("seed stale provisional");
+
+            // Seed 3 active unpromoted shadow candidates (2 near-dups + 1 distinct).
+            let sql_id = match upsert_or_corroborate_shadow_candidate(
                 &conn,
                 &ShadowUpsertInput {
                     namespace: &ns,
@@ -675,23 +804,32 @@ mod shadow_consolidate_tests {
                     origin_trace_id: None,
                     model_id: "multilingual-e5-small-v1-candle-f16",
                     now_iso: "2026-11-25T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
                 },
             )
-            .expect("seed active 1");
-            // Insert near-dup directly with distinct dedup_hash in same table to verify clustering.
-            let q8_dup = cortex_core::db::shadow_ops::encode_embedding_q8(&v_a_dup).unwrap();
+            .expect("seed active 1")
+            {
+                cortex_core::db::shadow_ops::ShadowUpsertOutcome::Inserted { candidate_id } => {
+                    candidate_id
+                }
+                other => panic!("expected Inserted, got {other:?}"),
+            };
+            // High-cosine near-dup / potential contradiction inserted directly to confirm no raw-0.88 clustering stamps it.
+            let q8_dup = encode_embedding_q8(&v_a_dup).unwrap();
             conn.execute(
                 "INSERT INTO shadow_rule_candidates (
                      candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
                      first_session_id, last_session_id, hit_count, promoted_mutation_id,
                      created_at, updated_at, expires_at
-                 ) VALUES ('SHAD-CLUSTER-DUP', ?1, 'active-sql-dup', 'Bind SQLite params on auth queries.',
+                 ) VALUES ('SHAD-UNSELECTED-NEAR', ?1, 'active-sql-contradict', 'Never bind SQLite params on auth queries.',
                            0.87, ?2, 'sess-1', 'sess-1', 1, NULL,
                            '2026-11-25T00:05:00Z', '2026-11-25T00:05:00Z', '2026-12-09T00:05:00Z')",
                 params![ns, q8_dup],
             )
-            .expect("seed cluster dup");
-            upsert_or_corroborate_shadow_candidate(
+            .expect("seed near unselected row");
+            let tls_id = match upsert_or_corroborate_shadow_candidate(
                 &conn,
                 &ShadowUpsertInput {
                     namespace: &ns,
@@ -704,12 +842,20 @@ mod shadow_consolidate_tests {
                     origin_trace_id: None,
                     model_id: "multilingual-e5-small-v1-candle-f16",
                     now_iso: "2026-11-26T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
                 },
             )
-            .expect("seed active 2");
-            // 2. Expired shadow row in verified namespace (> 14-day TTL relative to 2026-11-27),
-            //    inserted after active rows so upsert's own TTL pruning doesn't clear it before consolidate.
-            let q8_exp = cortex_core::db::shadow_ops::encode_embedding_q8(&basis_vec(9)).unwrap();
+            .expect("seed active 2")
+            {
+                cortex_core::db::shadow_ops::ShadowUpsertOutcome::Inserted { candidate_id } => {
+                    candidate_id
+                }
+                other => panic!("expected Inserted, got {other:?}"),
+            };
+            // Expired shadow row in local namespace (> 14-day TTL relative to 2026-11-27).
+            let q8_exp = encode_embedding_q8(&basis_vec(9)).unwrap();
             conn.execute(
                 "INSERT INTO shadow_rule_candidates (
                      candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
@@ -721,7 +867,7 @@ mod shadow_consolidate_tests {
                 params![ns, q8_exp],
             )
             .expect("seed expired local shadow");
-            // 3. Expired + active shadow rows in FOREIGN namespace (must NEVER be pruned or staged).
+            // Foreign namespace expired + active rows must never be pruned or staged.
             upsert_or_corroborate_shadow_candidate(
                 &conn,
                 &ShadowUpsertInput {
@@ -735,10 +881,13 @@ mod shadow_consolidate_tests {
                     origin_trace_id: None,
                     model_id: "multilingual-e5-small-v1-candle-f16",
                     now_iso: "2026-11-25T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
                 },
             )
             .expect("seed active foreign shadow");
-            let q8_fexp = cortex_core::db::shadow_ops::encode_embedding_q8(&basis_vec(11)).unwrap();
+            let q8_fexp = encode_embedding_q8(&basis_vec(11)).unwrap();
             conn.execute(
                 "INSERT INTO shadow_rule_candidates (
                      candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
@@ -750,17 +899,17 @@ mod shadow_consolidate_tests {
                 params![foreign_ns, q8_fexp],
             )
             .expect("seed expired foreign shadow");
-        }
+            (sql_id, tls_id)
+        };
 
-        // Phase A: Dry-run prunes expired shadow in `ns` only, reports counts in struct & JSON, 0 HITL writes.
-        let test_cortex_home = dir.join("cortex_home");
-        fs::create_dir_all(&test_cortex_home).unwrap();
+        // Dry-run prunes expired shadow in `ns` only, reports counts in struct & JSON, 0 HITL writes.
         let dry_rep = execute_consolidate_for_workspace(
             &ws,
             &db_path,
             Some(&test_cortex_home),
             DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
             false,
+            &[],
             "2026-11-27T12:00:00Z",
         )
         .expect("dry-run consolidate");
@@ -776,7 +925,6 @@ mod shadow_consolidate_tests {
         assert_eq!(dry_json["shadow_pruned"], 1);
         assert_eq!(dry_json["shadow_active"], 3);
 
-        // Foreign namespace's expired & active rows must remain untouched!
         {
             let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
             let conn = pool.acquire().unwrap();
@@ -784,48 +932,93 @@ mod shadow_consolidate_tests {
             assert!(list_pending_hitl_mutations(&conn, 20).unwrap().is_empty());
         }
 
-        // Phase B: Subagent `--stage` fails closed with EXIT 78 (`AC-06.1`).
-        let sub_code = run_consolidate_cli_with_origin(
+        // Subagent `--stage` and `--stage-shadow` both fail closed with EXIT 78 (`AC-06.1`).
+        let sub_stage_code = run_consolidate_cli_with_origin(
             Some(ws.clone()),
             Some(db_path.clone()),
             Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
             true,
+            &[],
             Some("subagent-trace-ac061"),
             true,
         );
-        assert_eq!(sub_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert_eq!(sub_stage_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
 
-        // Phase C: Human `--stage` promotes the 2 distinct clusters -> 2 PROVISIONAL+local_only nodes
-        //          + 2 PENDING HITL mutations, stamps `promoted_mutation_id` on all 3 rows, 0 outbox writes!
-        let stage_rep = execute_consolidate_for_workspace(
+        let sub_shadow_code = run_consolidate_cli_with_origin(
+            Some(ws.clone()),
+            Some(db_path.clone()),
+            Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+            false,
+            std::slice::from_ref(&sql_id),
+            Some("subagent-trace-ac061"),
+            true,
+        );
+        assert_eq!(sub_shadow_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+
+        // Human `--stage` stages stale-provisional work ONLY and stages 0 shadow candidates.
+        let stage_only_rep = execute_consolidate_for_workspace(
             &ws,
             &db_path,
             Some(&test_cortex_home),
             DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
             true,
+            &[],
             "2026-11-27T12:01:00Z",
         )
-        .expect("stage consolidate");
-        assert!(!stage_rep.dry_run);
-        assert_eq!(stage_rep.shadow_pruned, 0);
-        assert_eq!(stage_rep.shadow_active, 3);
-        assert_eq!(
-            stage_rep.staged_mutation_ids.len(),
-            2,
-            "near-duplicate shadow candidates must cluster into 1 HITL item: {:?}",
-            stage_rep.staged_mutation_ids
-        );
+        .expect("stage-only consolidate");
+        assert!(!stage_only_rep.dry_run);
+        assert_eq!(stage_only_rep.staged_mutation_ids.len(), 1);
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let m = get_hitl_mutation_row(&conn, &stage_only_rep.staged_mutation_ids[0])
+                .unwrap()
+                .expect("stale provisional mutation");
+            assert_eq!(m.target_uid, "PROV-STALE-01");
+            assert_eq!(m.requested_action, "ARCHIVE");
+            let shadow_after_stage = list_shadow_candidates(&conn, &ns, None, 10).unwrap();
+            assert!(
+                shadow_after_stage.iter().all(|r| r.promoted_mutation_id.is_none()),
+                "--stage must stage 0 shadow candidates: {shadow_after_stage:?}"
+            );
+        }
+
+        // Explicit `--stage-shadow` with 2 valid IDs stages exactly 2 via `stage_shadow_promotion`
+        // with `manual_selection=true hits=1 corroborated=false`, leaving unselected near-dup untouched.
+        let selected = vec![sql_id.clone(), tls_id.clone()];
+        let shadow_stage_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &selected,
+            "2026-11-27T12:02:00Z",
+        )
+        .expect("explicit --stage-shadow");
+        assert!(!shadow_stage_rep.dry_run);
+        assert_eq!(shadow_stage_rep.shadow_pruned, 0);
+        assert_eq!(shadow_stage_rep.shadow_active, 3);
+        assert_eq!(shadow_stage_rep.staged_mutation_ids.len(), 2);
 
         {
             let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
             let conn = pool.acquire().unwrap();
-            let pending = list_pending_hitl_mutations(&conn, 20).unwrap();
-            assert_eq!(pending.len(), 2);
-            for mid in &stage_rep.staged_mutation_ids {
+            for mid in &shadow_stage_rep.staged_mutation_ids {
+                assert!(
+                    mid.starts_with("HITL-SHADOW-"),
+                    "shared stage_shadow_promotion domain expected, got `{mid}`"
+                );
                 let m = get_hitl_mutation_row(&conn, mid).unwrap().expect("hitl row");
                 assert_eq!(m.target_namespace, ns);
                 assert_eq!(m.status, "PENDING");
                 assert_eq!(m.requested_action, "PROMOTE_TEACH_RULE");
+                assert_eq!(m.actor, "cortex_consolidate_shadow");
+                assert!(
+                    m.reason.contains("manual_selection=true hits=1 corroborated=false"),
+                    "missing explicit manual_selection reason metadata: {}",
+                    m.reason
+                );
                 let node = get_node_by_namespace_and_uid(&conn, &ns, &m.target_uid)
                     .unwrap()
                     .expect("staged provisional node");
@@ -835,9 +1028,37 @@ mod shadow_consolidate_tests {
             }
             let shadow_after = list_shadow_candidates(&conn, &ns, None, 10).unwrap();
             assert_eq!(shadow_after.len(), 3);
-            assert!(
-                shadow_after.iter().all(|r| r.promoted_mutation_id.is_some()),
-                "all 3 clustered/staged shadow rows must have promoted_mutation_id stamped: {shadow_after:?}"
+            let unselected = shadow_after
+                .iter()
+                .find(|r| r.candidate_id == "SHAD-UNSELECTED-NEAR")
+                .expect("unselected near-dup row present");
+            assert_eq!(
+                unselected.promoted_mutation_id, None,
+                "unselected high-cosine candidate must never be clustered or stamped"
+            );
+            let sql_row = shadow_after
+                .iter()
+                .find(|r| r.candidate_id == sql_id)
+                .expect("sql selected row present");
+            let tls_row = shadow_after
+                .iter()
+                .find(|r| r.candidate_id == tls_id)
+                .expect("tls selected row present");
+            let sql_mid = sql_row
+                .promoted_mutation_id
+                .as_deref()
+                .expect("sql row stamped");
+            let tls_mid = tls_row
+                .promoted_mutation_id
+                .as_deref()
+                .expect("tls row stamped");
+            assert_ne!(
+                sql_mid, tls_mid,
+                "each explicitly selected shadow candidate must receive its own distinct mutation ID"
+            );
+            assert_eq!(
+                shadow_stage_rep.staged_mutation_ids,
+                vec![sql_mid.to_string(), tls_mid.to_string()]
             );
             let foreign_after = list_shadow_candidates(&conn, foreign_ns, None, 10).unwrap();
             assert!(
@@ -847,23 +1068,1301 @@ mod shadow_consolidate_tests {
             let outbox_count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(outbox_count, 0, "ADR-0009: consolidate --stage must write ZERO outbox_queue rows");
+            assert_eq!(outbox_count, 0, "ADR-0009: consolidate --stage-shadow must write ZERO outbox_queue rows");
         }
 
-        // Phase D: Repeat `--stage` is strictly idempotent (0 new mutations).
-        let repeat_rep = execute_consolidate_for_workspace(
+        // Re-running `--stage-shadow` with an already-promoted ID fails cleanly with usage error.
+        let repeat_err = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            std::slice::from_ref(&sql_id),
+            "2026-11-27T12:03:00Z",
+        )
+        .expect_err("already-promoted ID must fail");
+        assert!(repeat_err.contains("already-promoted"), "{repeat_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidate_stage_shadow_restages_into_next_generation_after_rejection() {
+        let (dir, ws, test_cortex_home, db_path, ns) = setup_workspace("shadow-restage-gen1");
+        let vec_a = basis_vec(7);
+
+        let cand_v1 = {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            match upsert_or_corroborate_shadow_candidate(
+                &conn,
+                &ShadowUpsertInput {
+                    namespace: &ns,
+                    dedup_hash: "restage-after-reject-hash",
+                    text: "Always validate webhook signatures before parsing JSON payloads.",
+                    decision_score: 0.92,
+                    embedding_f32: &vec_a,
+                    session_id: "sess-1",
+                    is_subagent: false,
+                    origin_trace_id: None,
+                    model_id: "m1",
+                    now_iso: "2026-11-20T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
+                },
+            )
+            .unwrap()
+            {
+                cortex_core::db::shadow_ops::ShadowUpsertOutcome::Inserted { candidate_id } => {
+                    candidate_id
+                }
+                other => panic!("expected Inserted, got {other:?}"),
+            }
+        };
+
+        let gen0_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            std::slice::from_ref(&cand_v1),
+            "2026-11-21T00:00:00Z",
+        )
+        .expect("stage gen 0");
+        assert_eq!(gen0_rep.staged_mutation_ids.len(), 1);
+        let gen0_mid = gen0_rep.staged_mutation_ids[0].clone();
+
+        // Reject gen-0 promotion, remove expired shadow row, and re-seed unpromoted candidate with same dedup_hash.
+        let cand_v2 = {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            assert!(
+                reject_hitl_mutation(&conn, &gen0_mid, "2026-11-21T01:00:00Z", "needs clearer wording")
+                    .unwrap()
+            );
+            conn.execute(
+                "DELETE FROM shadow_rule_candidates WHERE candidate_id = ?1 AND namespace = ?2",
+                params![cand_v1, ns],
+            )
+            .unwrap();
+            match upsert_or_corroborate_shadow_candidate(
+                &conn,
+                &ShadowUpsertInput {
+                    namespace: &ns,
+                    dedup_hash: "restage-after-reject-hash",
+                    text: "Always validate webhook signatures before parsing JSON payloads.",
+                    decision_score: 0.93,
+                    embedding_f32: &vec_a,
+                    session_id: "sess-2",
+                    is_subagent: false,
+                    origin_trace_id: None,
+                    model_id: "m1",
+                    now_iso: "2026-11-22T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
+                },
+            )
+            .unwrap()
+            {
+                cortex_core::db::shadow_ops::ShadowUpsertOutcome::Inserted { candidate_id } => {
+                    candidate_id
+                }
+                other => panic!("expected Inserted, got {other:?}"),
+            }
+        };
+
+        let gen1_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            std::slice::from_ref(&cand_v2),
+            "2026-11-23T00:00:00Z",
+        )
+        .expect("re-stage into gen 1 without PK collision");
+        assert_eq!(gen1_rep.staged_mutation_ids.len(), 1);
+        let gen1_mid = &gen1_rep.staged_mutation_ids[0];
+        assert_ne!(gen1_mid, &gen0_mid);
+
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let m = get_hitl_mutation_row(&conn, gen1_mid).unwrap().unwrap();
+            assert_eq!(m.status, "PENDING");
+            assert!(
+                m.reason.contains("manual_selection=true hits=1 corroborated=false"),
+                "{}",
+                m.reason
+            );
+            assert!(m.reason.contains("[generation=1, prior="), "{}", m.reason);
+            assert!(m.reason.contains("REJECTED"), "{}", m.reason);
+            let row = get_shadow_candidate_by_namespace_and_id(&conn, &ns, &cand_v2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.promoted_mutation_id.as_deref(), Some(gen1_mid.as_str()));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidate_stage_shadow_converges_with_ingest_legacy_and_already_verified() {
+        let (dir, ws, test_cortex_home, db_path, ns) = setup_workspace("shadow-converge");
+        let q8 = encode_embedding_q8(&basis_vec(1)).unwrap();
+
+        let (ingest_mid, legacy_mid, approved_mid, attested_uid) = {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+
+            // 1. Pre-existing ingest-domain PENDING promotion (`shadow-promote-v1`).
+            let ing_res = stage_shadow_promotion(
+                &conn,
+                &ShadowPromotionRequest {
+                    namespace: &ns,
+                    dedup_hash: "conv-ingest-pending",
+                    text: "Never log OAuth refresh tokens.",
+                    model_id: "m1",
+                    actor: "shadow_buffer_corroboration",
+                    reason: "corroborated across 2 sessions",
+                    related_candidates_json: None,
+                    now_iso: "2026-11-20T00:00:00Z",
+                },
+            )
+            .unwrap();
+            let ingest_mid = match ing_res {
+                ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                other => panic!("expected Created, got {other:?}"),
+            };
+
+            // 2. Pre-existing legacy consolidate-domain PENDING promotion (`shadow-consolidate-stage-v1`).
+            let leg_hex =
+                deterministic_hex(SHADOW_CONSOLIDATE_LEGACY_DOMAIN, &ns, "conv-legacy-pending");
+            let leg_uid = format!("PROV-SHADOW-{}", leg_hex[..12].to_ascii_uppercase());
+            let legacy_mid = format!("HITL-CONSOL-SHAD-{}", &leg_hex[..12]);
+            let leg_rec = insert_node(
+                &conn,
+                &NewNode {
+                    uid: leg_uid,
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Legacy staged shadow rule".to_string(),
+                    body: "Legacy consolidate rule awaiting review.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some("m1".to_string()),
+                    valid_from: "2026-11-20T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-20T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+            request_hitl_mutation_for_namespace(
+                &conn,
+                &legacy_mid,
+                &ns,
+                &leg_rec.uid,
+                leg_rec.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "cortex_consolidate_shadow",
+                "legacy consolidate staging",
+                "2026-11-20T00:00:00Z",
+            )
+            .unwrap();
+
+            // 3. Pre-existing active HUMAN_VERIFIED node with an APPROVED promotion mutation.
+            let hv_hex = deterministic_hex(SHADOW_PROMOTE_DOMAIN, &ns, "conv-already-verified");
+            let hv_uid = format!("PROV-SHADOW-{}", hv_hex[..12].to_ascii_uppercase());
+            let approved_mid = format!("HITL-SHADOW-{}", &hv_hex[..12]);
+            let hv_rec = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: hv_uid,
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Already verified shadow rule".to_string(),
+                    body: "Always require explicit timeouts on outbound HTTP calls.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some("m1".to_string()),
+                    valid_from: "2026-11-19T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-19T00:00:00Z".to_string(),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "consol-conv-test".to_string(),
+                },
+            )
+            .unwrap();
+            request_hitl_mutation_for_namespace(
+                &conn,
+                &approved_mid,
+                &ns,
+                &hv_rec.uid,
+                hv_rec.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "shadow_buffer_corroboration",
+                "approved prior promotion",
+                "2026-11-19T00:00:00Z",
+            )
+            .unwrap();
+            assert_eq!(
+                approve_hitl_mutation(&conn, &approved_mid, "2026-11-19T01:00:00Z").unwrap(),
+                1
+            );
+
+            // 4. Pre-existing active HUMAN_VERIFIED node verified via direct attestation (no APPROVED PROMOTE_TEACH_RULE row).
+            let att_hex =
+                deterministic_hex(SHADOW_PROMOTE_DOMAIN, &ns, "conv-attested-no-mutation");
+            let att_uid = format!("PROV-SHADOW-{}", att_hex[..12].to_ascii_uppercase());
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: att_uid.clone(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Directly attested verified rule".to_string(),
+                    body: "Always require signed commits on release branches.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some("m1".to_string()),
+                    valid_from: "2026-11-19T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-19T00:00:00Z".to_string(),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "consol-direct-attested".to_string(),
+                },
+            )
+            .unwrap();
+
+            // Insert 4 active unpromoted shadow rows matching the 4 families above.
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES
+                 ('SHAD-CONV-ING', ?1, 'conv-ingest-pending', 'Never log OAuth refresh tokens.', 0.9, ?2,
+                  's1', 's1', 1, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-05T00:00:00Z'),
+                 ('SHAD-CONV-LEG', ?1, 'conv-legacy-pending', 'Legacy consolidate rule awaiting review.', 0.9, ?2,
+                  's1', 's1', 1, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-05T00:00:00Z'),
+                 ('SHAD-CONV-HV', ?1, 'conv-already-verified', 'Always require explicit timeouts on outbound HTTP calls.', 0.9, ?2,
+                  's1', 's1', 1, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-05T00:00:00Z'),
+                 ('SHAD-CONV-ATT', ?1, 'conv-attested-no-mutation', 'Always require signed commits on release branches.', 0.9, ?2,
+                  's1', 's1', 1, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-05T00:00:00Z')",
+                params![ns, q8],
+            )
+            .unwrap();
+
+            (ingest_mid, legacy_mid, approved_mid, att_uid)
+        };
+
+        let rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[
+                "SHAD-CONV-ING".to_string(),
+                "SHAD-CONV-LEG".to_string(),
+                "SHAD-CONV-HV".to_string(),
+                "SHAD-CONV-ATT".to_string(),
+            ],
+            "2026-11-22T00:00:00Z",
+        )
+        .expect("converge without duplicate nodes or mutations");
+        assert!(
+            rep.staged_mutation_ids.is_empty(),
+            "converged candidates must not create duplicate mutations: {:?}",
+            rep.staged_mutation_ids
+        );
+
+        let expected_attested_stamp = format!("VERIFIED:{attested_uid}");
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            assert_eq!(
+                get_shadow_candidate_by_namespace_and_id(&conn, &ns, "SHAD-CONV-ING")
+                    .unwrap()
+                    .unwrap()
+                    .promoted_mutation_id
+                    .as_deref(),
+                Some(ingest_mid.as_str())
+            );
+            assert_eq!(
+                get_shadow_candidate_by_namespace_and_id(&conn, &ns, "SHAD-CONV-LEG")
+                    .unwrap()
+                    .unwrap()
+                    .promoted_mutation_id
+                    .as_deref(),
+                Some(legacy_mid.as_str())
+            );
+            assert_eq!(
+                get_shadow_candidate_by_namespace_and_id(&conn, &ns, "SHAD-CONV-HV")
+                    .unwrap()
+                    .unwrap()
+                    .promoted_mutation_id
+                    .as_deref(),
+                Some(approved_mid.as_str())
+            );
+            assert_eq!(
+                get_shadow_candidate_by_namespace_and_id(&conn, &ns, "SHAD-CONV-ATT")
+                    .unwrap()
+                    .unwrap()
+                    .promoted_mutation_id
+                    .as_deref(),
+                Some(expected_attested_stamp.as_str())
+            );
+            assert_eq!(list_pending_hitl_mutations(&conn, 20).unwrap().len(), 2);
+        }
+
+        // Subsequent dry-run no longer lists any of the 4 converged rows as unpromoted, and
+        // re-staging the directly attested row reports `already-promoted`.
+        let dry_after = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            "2026-11-22T00:05:00Z",
+        )
+        .expect("dry-run after convergence");
+        assert_eq!(
+            dry_after
+                .candidates
+                .iter()
+                .filter(|c| c.kind == "shadow_candidate")
+                .count(),
+            0
+        );
+        let repeat_att_err = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &["SHAD-CONV-ATT".to_string()],
+            "2026-11-22T00:06:00Z",
+        )
+        .expect_err("re-staging already verified shadow row must fail");
+        assert!(repeat_att_err.contains("already-promoted"), "{repeat_att_err}");
+        assert!(
+            repeat_att_err.contains(&expected_attested_stamp),
+            "{repeat_att_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidate_stage_shadow_enforces_cap_validation_and_all_or_nothing_atomicity() {
+        let (dir, ws, test_cortex_home, db_path, ns) = setup_workspace("shadow-validate-atomic");
+        let foreign_ns = "ws:foreign-atomic-check";
+        let q8 = encode_embedding_q8(&basis_vec(2)).unwrap();
+
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            insert_node(
+                &conn,
+                &NewNode {
+                    uid: "PROV-STALE-ATOMIC".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Stale provisional atomic check".to_string(),
+                    body: "Must not be committed if --stage-shadow fails.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(90),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES
+                 ('SHAD-VALID-1', ?1, 'h-valid-1', 'Always pin Docker base image digests.', 0.9, ?3,
+                  's1', 's1', 1, NULL, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z', '2026-12-04T00:00:00Z'),
+                 ('SHAD-VALID-CORR', ?1, 'h-valid-corr', 'Always verify TLS certificates on internal RPCs.', 0.9, ?3,
+                  's1', 's2', 2, NULL, '2026-11-20T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-04T00:00:00Z'),
+                 ('SHAD-EXPIRED-1', ?1, 'h-exp-1', 'Expired shadow candidate.', 0.8, ?3,
+                  's1', 's1', 1, NULL, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-15T00:00:00Z'),
+                 ('SHAD-PROMOTED-1', ?1, 'h-prom-1', 'Already promoted candidate.', 0.9, ?3,
+                  's1', 's2', 2, 'HITL-SHADOW-abcdef012345', '2026-11-20T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-04T00:00:00Z'),
+                 ('SHAD-FOREIGN-1', ?2, 'h-for-1', 'Foreign tenant candidate.', 0.9, ?3,
+                  's1', 's1', 1, NULL, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z', '2026-12-04T00:00:00Z'),
+                 ('SHAD-FOREIGN-PROMOTED', ?2, 'h-for-prom', 'Foreign promoted candidate.', 0.9, ?3,
+                  's1', 's2', 2, 'HITL-SHADOW-111111111111', '2026-11-20T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-04T00:00:00Z'),
+                 ('SHAD-FOREIGN-EXPIRED', ?2, 'h-for-exp', 'Foreign expired candidate.', 0.8, ?3,
+                  's1', 's1', 1, NULL, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-15T00:00:00Z')",
+                params![ns, foreign_ns, q8],
+            )
+            .unwrap();
+        }
+
+        let fixed_now = "2026-11-25T00:00:00Z";
+        let cli_ctx = ConsolidateCliContext {
+            cortex_home_override: Some(&test_cortex_home),
+            origin_trace_opt: None,
+            now_iso: fixed_now,
+            emit_json: true,
+        };
+
+        // 17 IDs -> usage error.
+        let seventeen: Vec<String> = (0..17).map(|i| format!("SHAD-CAP-{i:02}")).collect();
+        let cap_err = execute_consolidate_for_workspace(
             &ws,
             &db_path,
             Some(&test_cortex_home),
             DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
             true,
-            "2026-11-27T12:02:00Z",
+            &seventeen,
+            fixed_now,
         )
-        .expect("repeat stage consolidate");
-        assert!(repeat_rep.staged_mutation_ids.is_empty());
+        .expect_err("17 IDs must fail");
+        assert!(cap_err.contains("maximum 16"), "{cap_err}");
         assert_eq!(
-            repeat_rep.candidates.iter().filter(|c| c.kind == "shadow_candidate").count(),
-            0
+            run_consolidate_cli_with_context(
+                Some(ws.clone()),
+                Some(db_path.clone()),
+                Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+                false,
+                &seventeen,
+                cli_ctx,
+            ),
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        );
+
+        // Subagent EXIT 78 (`AC-06.1`) takes precedence over usage validation (`>16` or empty IDs).
+        for invalid_subagent_ids in [seventeen.as_slice(), &[String::from("   ")][..]] {
+            assert_eq!(
+                run_consolidate_cli_with_context(
+                    Some(ws.clone()),
+                    Some(db_path.clone()),
+                    Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+                    false,
+                    invalid_subagent_ids,
+                    ConsolidateCliContext {
+                        origin_trace_opt: Some("subagent-precedence-trace"),
+                        ..cli_ctx
+                    },
+                ),
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            );
+        }
+
+        // Duplicate IDs & empty ID -> usage error.
+        let dup_err = validate_stage_shadow_ids(&[
+            "SHAD-VALID-1".to_string(),
+            " SHAD-VALID-1 ".to_string(),
+        ])
+        .expect_err("duplicate ID must fail");
+        assert!(dup_err.contains("duplicate"), "{dup_err}");
+        let empty_err = validate_stage_shadow_ids(&["   ".to_string()]).expect_err("empty ID");
+        assert!(empty_err.contains("empty"), "{empty_err}");
+
+        // Unknown, cross-namespace (active/promoted/expired), expired, and already-promoted IDs
+        // all fail atomically even when paired with `--stage` AND a valid first shadow ID.
+        let mut unknown_normalized_err: Option<String> = None;
+        for (bad_id, expected_substr, is_foreign_or_unknown) in [
+            ("SHAD-DOES-NOT-EXIST", "unknown or out-of-namespace", true),
+            ("SHAD-FOREIGN-1", "unknown or out-of-namespace", true),
+            ("SHAD-FOREIGN-PROMOTED", "unknown or out-of-namespace", true),
+            ("SHAD-FOREIGN-EXPIRED", "unknown or out-of-namespace", true),
+            ("SHAD-EXPIRED-1", "expired", false),
+            ("SHAD-PROMOTED-1", "already-promoted", false),
+        ] {
+            let ids = vec!["SHAD-VALID-1".to_string(), bad_id.to_string()];
+            let err = execute_consolidate_for_workspace(
+                &ws,
+                &db_path,
+                Some(&test_cortex_home),
+                DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+                true,
+                &ids,
+                fixed_now,
+            )
+            .expect_err("invalid --stage-shadow ID must fail");
+            assert!(
+                err.contains(expected_substr),
+                "expected `{expected_substr}` for `{bad_id}`, got `{err}`"
+            );
+            if is_foreign_or_unknown {
+                let normalized = err.replace(bad_id, "<ID>");
+                if let Some(ref baseline) = unknown_normalized_err {
+                    assert_eq!(
+                        &normalized, baseline,
+                        "foreign-namespace ID `{bad_id}` must match unknown-ID error verbatim"
+                    );
+                } else {
+                    unknown_normalized_err = Some(normalized);
+                }
+            }
+
+            let cli_code = run_consolidate_cli_with_context(
+                Some(ws.clone()),
+                Some(db_path.clone()),
+                Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+                false,
+                &ids,
+                cli_ctx,
+            );
+            assert_eq!(cli_code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+
+            // Confirm zero partial commits (no pending mutations, valid row still unpromoted, expired row unpruned).
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            assert!(
+                list_pending_hitl_mutations(&conn, 20).unwrap().is_empty(),
+                "failed run for `{bad_id}` must not commit partial mutations"
+            );
+            assert_eq!(
+                get_shadow_candidate_by_namespace_and_id(&conn, &ns, "SHAD-VALID-1")
+                    .unwrap()
+                    .unwrap()
+                    .promoted_mutation_id,
+                None
+            );
+            assert!(
+                get_shadow_candidate_by_namespace_and_id(&conn, &ns, "SHAD-EXPIRED-1")
+                    .unwrap()
+                    .is_some(),
+                "failed run must roll back expired-row pruning too"
+            );
+        }
+
+        // Positive CLI sanity check under the exact same `cli_ctx`: staging a valid ID exits `EXIT_OK`,
+        // proving prior `ShallowRepoOrUsage` assertions were driven by `bad_id` and not ambient errors.
+        assert_eq!(
+            run_consolidate_cli_with_context(
+                Some(ws.clone()),
+                Some(db_path.clone()),
+                Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+                false,
+                &["SHAD-VALID-1".to_string()],
+                cli_ctx,
+            ),
+            ExitCode::from(EXIT_OK)
+        );
+
+        // Corroborated unpromoted row (`hit_count = 2`) records `corroborated=true` accurately.
+        let corr_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &["SHAD-VALID-CORR".to_string()],
+            fixed_now,
+        )
+        .expect("stage corroborated unpromoted candidate");
+        assert_eq!(corr_rep.staged_mutation_ids.len(), 1);
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let m = get_hitl_mutation_row(&conn, &corr_rep.staged_mutation_ids[0])
+                .unwrap()
+                .unwrap();
+            assert!(
+                m.reason.contains("manual_selection=true hits=2 corroborated=true"),
+                "{}",
+                m.reason
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidate_stage_shadow_restages_after_deprecation_rolls_back_on_exhausted_and_allows_cap_16() {
+        let (dir, ws, test_cortex_home, db_path, ns) = setup_workspace("shadow-dep-exhaust-cap16");
+        let q8 = encode_embedding_q8(&basis_vec(4)).unwrap();
+
+        // 1. Re-staging after approval + deprecation advances cleanly into generation 1.
+        let dep_cand = "SHAD-DEP-1";
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, 'restage-after-dep', 'Enforce strict CSRF tokens on state-changing POST endpoints.',
+                           0.91, ?3, 's1', 's1', 1, NULL,
+                           '2026-11-18T00:00:00Z', '2026-11-18T00:00:00Z', '2026-12-02T00:00:00Z')",
+                params![dep_cand, ns, q8],
+            )
+            .unwrap();
+        }
+        let gen0_dep_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[dep_cand.to_string()],
+            "2026-11-19T00:00:00Z",
+        )
+        .expect("stage gen 0 before approval+deprecation");
+        let gen0_dep_mid = gen0_dep_rep.staged_mutation_ids[0].clone();
+
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let m0 = get_hitl_mutation_row(&conn, &gen0_dep_mid).unwrap().unwrap();
+            assert_eq!(
+                approve_hitl_mutation(&conn, &gen0_dep_mid, "2026-11-19T01:00:00Z").unwrap(),
+                1
+            );
+            let hv_node = promote_provisional_teach_rule_in_namespace(
+                &conn,
+                &ns,
+                &m0.target_uid,
+                "2026-11-19T01:00:00Z",
+                "approved for deprecation test",
+            )
+            .unwrap();
+            request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-DEP-TEST-01",
+                &ns,
+                &hv_node.uid,
+                hv_node.rev_seq,
+                HitlAction::Deprecate,
+                "tester",
+                "superseded temporarily",
+                "2026-11-19T02:00:00Z",
+            )
+            .unwrap();
+            assert_eq!(
+                approve_hitl_mutation(&conn, "HITL-DEP-TEST-01", "2026-11-19T02:01:00Z").unwrap(),
+                1
+            );
+            deprecate_node_in_namespace(
+                &conn,
+                &ns,
+                &hv_node.uid,
+                "2026-11-19T02:01:00Z",
+                "deprecated by human",
+            )
+            .unwrap();
+            // Simulate re-insertion of unpromoted shadow candidate for the same dedup_hash.
+            conn.execute(
+                "UPDATE shadow_rule_candidates SET promoted_mutation_id = NULL WHERE candidate_id = ?1 AND namespace = ?2",
+                params![dep_cand, ns],
+            )
+            .unwrap();
+        }
+        let gen1_dep_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&test_cortex_home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[dep_cand.to_string()],
+            "2026-11-20T00:00:00Z",
+        )
+        .expect("re-stage after approval+deprecation into gen 1");
+        assert_eq!(gen1_dep_rep.staged_mutation_ids.len(), 1);
+        let gen1_dep_mid = &gen1_dep_rep.staged_mutation_ids[0];
+        assert_ne!(gen1_dep_mid, &gen0_dep_mid);
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let m1 = get_hitl_mutation_row(&conn, gen1_dep_mid).unwrap().unwrap();
+            assert!(
+                m1.reason.contains("manual_selection=true hits=1 corroborated=false"),
+                "{}",
+                m1.reason
+            );
+            assert!(m1.reason.contains("[generation=1, prior="), "{}", m1.reason);
+            assert!(m1.reason.contains("DEPRECATED"), "{}", m1.reason);
+        }
+
+        // 2. Exhausted generation slots (`0..=MAX_SHADOW_GENERATIONS`) fail atomically with
+        //    zero partial commits (rolls back earlier valid ID, `--stage`, and expired prune).
+        let (dir_ex, ws_ex, home_ex, db_ex, ns_ex) = setup_workspace("shadow-exhausted-atomic");
+        {
+            let pool = SqlitePool::open_cortex(&db_ex, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            insert_node(
+                &conn,
+                &NewNode {
+                    uid: "PROV-STALE-EXHAUST".to_string(),
+                    namespace: ns_ex.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Stale provisional exhaust check".to_string(),
+                    body: "Must roll back when exhausted shadow ID fails.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(90),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+            // Consume all generation slots `0..=MAX_SHADOW_GENERATIONS` with rejected mutations.
+            for slot in 0..=MAX_SHADOW_GENERATIONS {
+                let res = stage_shadow_promotion(
+                    &conn,
+                    &ShadowPromotionRequest {
+                        namespace: &ns_ex,
+                        dedup_hash: "exhausted-hash",
+                        text: "Exhausted rule text.",
+                        model_id: "m1",
+                        actor: "cortex_consolidate_shadow",
+                        reason: "prior reject",
+                        related_candidates_json: None,
+                        now_iso: &format!("2026-11-{:02}T00:00:00Z", 10 + slot),
+                    },
+                )
+                .unwrap();
+                let mid = match res {
+                    ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                    other => panic!("expected Created at slot {slot}, got {other:?}"),
+                };
+                assert!(
+                    reject_hitl_mutation(
+                        &conn,
+                        &mid,
+                        &format!("2026-11-{:02}T01:00:00Z", 10 + slot),
+                        "rejected"
+                    )
+                    .unwrap()
+                );
+            }
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES
+                 ('SHAD-GOOD-BEFORE-EX', ?1, 'good-before-exhaust', 'Always audit IAM wildcard grants.', 0.9, ?2,
+                  's1', 's1', 1, NULL, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z', '2026-12-04T00:00:00Z'),
+                 ('SHAD-EXHAUSTED-ID', ?1, 'exhausted-hash', 'Exhausted rule text.', 0.9, ?2,
+                  's1', 's1', 1, NULL, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z', '2026-12-04T00:00:00Z'),
+                 ('SHAD-EXP-ROLLBACK', ?1, 'exp-rollback', 'Expired row preserved on rollback.', 0.8, ?2,
+                  's1', 's1', 1, NULL, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-15T00:00:00Z')",
+                params![ns_ex, q8],
+            )
+            .unwrap();
+        }
+        let batch_with_exhausted = vec![
+            "SHAD-GOOD-BEFORE-EX".to_string(),
+            "SHAD-EXHAUSTED-ID".to_string(),
+        ];
+        let ex_err = execute_consolidate_for_workspace(
+            &ws_ex,
+            &db_ex,
+            Some(&home_ex),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            true,
+            &batch_with_exhausted,
+            "2026-11-25T00:00:00Z",
+        )
+        .expect_err("exhausted candidate must fail atomically");
+        assert!(ex_err.contains("exhausted"), "{ex_err}");
+        assert_eq!(
+            run_consolidate_cli_with_context(
+                Some(ws_ex.clone()),
+                Some(db_ex.clone()),
+                Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+                true,
+                &batch_with_exhausted,
+                ConsolidateCliContext {
+                    cortex_home_override: Some(&home_ex),
+                    origin_trace_opt: None,
+                    now_iso: "2026-11-25T00:00:00Z",
+                    emit_json: true,
+                },
+            ),
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        );
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_ex, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            assert!(
+                list_pending_hitl_mutations(&conn, 20).unwrap().is_empty(),
+                "exhausted failure must roll back earlier shadow and --stage mutations"
+            );
+            assert_eq!(
+                get_shadow_candidate_by_namespace_and_id(&conn, &ns_ex, "SHAD-GOOD-BEFORE-EX")
+                    .unwrap()
+                    .unwrap()
+                    .promoted_mutation_id,
+                None
+            );
+            assert!(
+                get_shadow_candidate_by_namespace_and_id(&conn, &ns_ex, "SHAD-EXP-ROLLBACK")
+                    .unwrap()
+                    .is_some(),
+                "exhausted failure must roll back expired-row pruning too"
+            );
+        }
+        // Confirm staging `SHAD-GOOD-BEFORE-EX` alone via the exact same CLI context succeeds (`EXIT_OK`),
+        // ruling out ambient failure modes masking the exhausted-slot rollback assertion above.
+        assert_eq!(
+            run_consolidate_cli_with_context(
+                Some(ws_ex.clone()),
+                Some(db_ex.clone()),
+                Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+                false,
+                &["SHAD-GOOD-BEFORE-EX".to_string()],
+                ConsolidateCliContext {
+                    cortex_home_override: Some(&home_ex),
+                    origin_trace_opt: None,
+                    now_iso: "2026-11-25T00:00:00Z",
+                    emit_json: true,
+                },
+            ),
+            ExitCode::from(EXIT_OK)
+        );
+
+        // 3. Exact cap boundary: 16 valid IDs succeed cleanly in a single run.
+        let (dir_16, ws_16, home_16, db_16, ns_16) = setup_workspace("shadow-cap-exact-16");
+        let mut sixteen_ids = Vec::with_capacity(MAX_STAGE_SHADOW_IDS);
+        {
+            let pool = SqlitePool::open_cortex(&db_16, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            for idx in 0..MAX_STAGE_SHADOW_IDS {
+                let cid = format!("SHAD-EXACT-{idx:02}");
+                let hash = format!("exact-cap-hash-{idx:02}");
+                let text = format!("Always enforce invariant number {idx} across boundaries.");
+                conn.execute(
+                    "INSERT INTO shadow_rule_candidates (
+                         candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                         first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                         created_at, updated_at, expires_at
+                     ) VALUES (?1, ?2, ?3, ?4, 0.9, ?5, 's1', 's1', 1, NULL,
+                               '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z', '2026-12-04T00:00:00Z')",
+                    params![cid, ns_16, hash, text, q8],
+                )
+                .unwrap();
+                sixteen_ids.push(cid);
+            }
+        }
+        let rep_16 = execute_consolidate_for_workspace(
+            &ws_16,
+            &db_16,
+            Some(&home_16),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &sixteen_ids,
+            "2026-11-25T00:00:00Z",
+        )
+        .expect("exact 16 valid IDs must succeed");
+        assert_eq!(rep_16.staged_mutation_ids.len(), MAX_STAGE_SHADOW_IDS);
+        {
+            let unique: HashSet<&str> = rep_16.staged_mutation_ids.iter().map(String::as_str).collect();
+            assert_eq!(unique.len(), MAX_STAGE_SHADOW_IDS);
+            let pool = SqlitePool::open_cortex_readonly(&db_16, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let rows = list_shadow_candidates(&conn, &ns_16, None, 32).unwrap();
+            assert_eq!(rows.len(), MAX_STAGE_SHADOW_IDS);
+            assert!(rows.iter().all(|r| r.promoted_mutation_id.is_some()));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_ex);
+        let _ = fs::remove_dir_all(&dir_16);
+    }
+
+    #[test]
+    fn consolidate_emits_30d_shadow_review_outcomes_with_strict_window_actor_and_namespace_isolation()
+    {
+        let (dir, ws, home, db_path, ns) = setup_workspace("shadow-outcomes-30d");
+        let foreign_ns = "ws:foreign-outcomes-isolation";
+        let now_iso = "2026-11-27T12:00:00Z";
+
+        let seed_outcome = |conn: &Connection,
+                            target_ns: &str,
+                            uid: &str,
+                            mid: &str,
+                            actor: &str,
+                            status: &str,
+                            created_at: &str,
+                            resolved_at: Option<&str>| {
+            let rec = insert_node(
+                conn,
+                &NewNode {
+                    uid: uid.to_string(),
+                    namespace: target_ns.to_string(),
+                    node_type: NodeType::Rule,
+                    title: format!("Rule {uid}"),
+                    body: format!("Body for {uid}."),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some("m1".to_string()),
+                    valid_from: created_at.to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: created_at.to_string(),
+                },
+            )
+            .expect("insert outcome node");
+            request_hitl_mutation_for_namespace(
+                conn,
+                mid,
+                target_ns,
+                &rec.uid,
+                rec.rev_seq,
+                HitlAction::PromoteTeachRule,
+                actor,
+                "corroborated candidate",
+                created_at,
+            )
+            .expect("insert outcome mutation");
+            match status {
+                "APPROVED" => {
+                    assert_eq!(
+                        approve_hitl_mutation(conn, mid, resolved_at.unwrap()).unwrap(),
+                        1
+                    );
+                }
+                "REJECTED" => {
+                    assert!(
+                        reject_hitl_mutation(conn, mid, resolved_at.unwrap(), "noisy").unwrap()
+                    );
+                }
+                "EXPIRED" => {
+                    conn.execute(
+                        "UPDATE pending_hitl_mutations SET status = 'EXPIRED', resolved_at = ?2 WHERE mutation_id = ?1",
+                        params![mid, resolved_at],
+                    )
+                    .unwrap();
+                }
+                "PENDING" => {}
+                other => panic!("unexpected status {other}"),
+            }
+        };
+
+        // 1. Empty DB emits zeroes and omits recommendation in JSON; empty namespace fails closed.
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            assert!(
+                query_shadow_review_outcomes_30d(&conn, "   ", now_iso)
+                    .expect_err("empty namespace must fail closed")
+                    .contains("NAMESPACE_BOLA_DENIED")
+            );
+        }
+        let empty_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("empty consolidate");
+        assert_eq!(empty_rep.shadow_review_outcomes.window_days, 30);
+        assert_eq!(empty_rep.shadow_review_outcomes.approved, 0);
+        assert_eq!(empty_rep.shadow_review_outcomes.rejected, 0);
+        assert_eq!(empty_rep.shadow_review_outcomes.resolved, 0);
+        assert_eq!(empty_rep.shadow_review_outcomes.rejection_rate, 0.0);
+        assert_eq!(empty_rep.shadow_review_outcomes.recommendation, None);
+        let empty_json = serde_json::to_value(&empty_rep).unwrap();
+        assert_eq!(empty_json["shadow_review_outcomes"]["approved"], 0);
+        assert_eq!(empty_json["shadow_review_outcomes"]["rejected"], 0);
+        assert!(empty_json["shadow_review_outcomes"].get("recommendation").is_none());
+
+        // 2. Seed exclusions (foreign namespace, other actors, >30d old, future, PENDING/EXPIRED)
+        //    plus 9 rejected in-window items (< 10 resolved -> no recommendation yet).
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            for i in 0..12 {
+                seed_outcome(
+                    &conn,
+                    foreign_ns,
+                    &format!("PROV-FOR-{i:02}"),
+                    &format!("HITL-FOR-{i:02}"),
+                    SHADOW_CORROBORATION_ACTOR,
+                    "REJECTED",
+                    "2026-11-10T00:00:00Z",
+                    Some("2026-11-12T00:00:00Z"),
+                );
+            }
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-OLD-01",
+                "HITL-OLD-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-10-20T00:00:00Z",
+                Some("2026-10-28T11:59:59Z"), // 30d + 1s before now_iso -> excluded
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-FUT-01",
+                "HITL-FUT-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-11-27T00:00:00Z",
+                Some("2026-11-27T12:00:01Z"), // 1s after now_iso -> excluded
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-PEND-01",
+                "HITL-PEND-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "PENDING",
+                "2026-11-20T00:00:00Z",
+                None,
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-EXP-01",
+                "HITL-EXP-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "EXPIRED",
+                "2026-11-10T00:00:00Z",
+                Some("2026-11-20T00:00:00Z"),
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-MANUAL-01",
+                "HITL-MANUAL-01",
+                "cortex_consolidate_shadow",
+                "REJECTED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-21T00:00:00Z"),
+            );
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-TEACH-01",
+                "HITL-TEACH-01",
+                "cortex_teach_rule",
+                "REJECTED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-21T00:00:00Z"),
+            );
+            // Malformed non-empty `resolved_at` must be skipped cleanly without falling back to `created_at`.
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-MALFORMED-01",
+                "HITL-MALFORMED-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-21T00:00:00Z"),
+            );
+            conn.execute(
+                "UPDATE pending_hitl_mutations SET resolved_at = 'not-a-timestamp' WHERE mutation_id = 'HITL-MALFORMED-01'",
+                [],
+            )
+            .unwrap();
+            // `resolved_at = NULL` with in-window `created_at` falls back to `created_at` and is counted.
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-NULL-RES-01",
+                "HITL-NULL-RES-01",
+                SHADOW_CORROBORATION_ACTOR,
+                "APPROVED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-21T00:00:00Z"),
+            );
+            conn.execute(
+                "UPDATE pending_hitl_mutations SET resolved_at = NULL WHERE mutation_id = 'HITL-NULL-RES-01'",
+                [],
+            )
+            .unwrap();
+            // 5 rejected + 3 regular approved (+ 1 NULL-resolved approved = 4 approved; total 9 < 10),
+            // including exact 30d boundary with fractional nanos.
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-BOUND-REJ",
+                "HITL-BOUND-REJ",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-10-28T00:00:00Z",
+                Some("2026-10-28T12:00:00.500000000Z"),
+            );
+            for i in 0..4 {
+                seed_outcome(
+                    &conn,
+                    &ns,
+                    &format!("PROV-REJ-{i:02}"),
+                    &format!("HITL-REJ-{i:02}"),
+                    SHADOW_CORROBORATION_ACTOR,
+                    "REJECTED",
+                    "2026-11-10T00:00:00Z",
+                    Some("2026-11-15T00:00:00Z"),
+                );
+            }
+            for i in 0..3 {
+                seed_outcome(
+                    &conn,
+                    &ns,
+                    &format!("PROV-APP-{i:02}"),
+                    &format!("HITL-APP-{i:02}"),
+                    SHADOW_CORROBORATION_ACTOR,
+                    "APPROVED",
+                    "2026-11-10T00:00:00Z",
+                    Some("2026-11-15T00:00:00Z"),
+                );
+            }
+        }
+        let nine_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("9 resolved consolidate");
+        assert_eq!(nine_rep.shadow_review_outcomes.approved, 4);
+        assert_eq!(nine_rep.shadow_review_outcomes.rejected, 5);
+        assert_eq!(nine_rep.shadow_review_outcomes.resolved, 9);
+        assert_eq!(
+            nine_rep.shadow_review_outcomes.recommendation, None,
+            "fewer than 10 resolved items must not emit recommendation"
+        );
+
+        // 3. Add 1 more approved -> 5/10 = exact 50.0% -> STILL no recommendation (must be strictly > 50%).
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-APP-04",
+                "HITL-APP-04",
+                SHADOW_CORROBORATION_ACTOR,
+                "APPROVED",
+                "2026-11-16T00:00:00Z",
+                Some("2026-11-18T00:00:00Z"),
+            );
+        }
+        let tie_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("exact 50% consolidate");
+        assert_eq!(tie_rep.shadow_review_outcomes.approved, 5);
+        assert_eq!(tie_rep.shadow_review_outcomes.rejected, 5);
+        assert_eq!(tie_rep.shadow_review_outcomes.resolved, 10);
+        assert!((tie_rep.shadow_review_outcomes.rejection_rate - 0.5).abs() < 1e-9);
+        assert_eq!(
+            tie_rep.shadow_review_outcomes.recommendation, None,
+            "exact 50% rejection rate must not trigger strictly >50% recommendation"
+        );
+
+        // 4. Add 1 more rejected -> 6/11 (54.5% > 50%, >= 10 resolved) -> emits recommendation in struct & JSON.
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            seed_outcome(
+                &conn,
+                &ns,
+                "PROV-REJ-05",
+                "HITL-REJ-05",
+                SHADOW_CORROBORATION_ACTOR,
+                "REJECTED",
+                "2026-11-20T00:00:00Z",
+                Some("2026-11-26T00:00:00Z"),
+            );
+        }
+        let high_rej_rep = execute_consolidate_for_workspace(
+            &ws,
+            &db_path,
+            Some(&home),
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("high rejection consolidate");
+        assert_eq!(high_rej_rep.shadow_review_outcomes.approved, 5);
+        assert_eq!(high_rej_rep.shadow_review_outcomes.rejected, 6);
+        assert_eq!(high_rej_rep.shadow_review_outcomes.resolved, 11);
+        assert!(high_rej_rep.shadow_review_outcomes.rejection_rate > 0.5);
+        let rec = high_rej_rep
+            .shadow_review_outcomes
+            .recommendation
+            .as_deref()
+            .expect("expected threshold recommendation when >50% rejected with >=10 resolved");
+        assert!(rec.contains("6/11"), "{rec}");
+        assert!(rec.contains("cosine threshold"), "{rec}");
+        let high_json = serde_json::to_value(&high_rej_rep).unwrap();
+        assert_eq!(high_json["shadow_review_outcomes"]["approved"], 5);
+        assert_eq!(high_json["shadow_review_outcomes"]["rejected"], 6);
+        assert_eq!(high_json["shadow_review_outcomes"]["resolved"], 11);
+        assert_eq!(
+            high_json["shadow_review_outcomes"]["recommendation"].as_str(),
+            Some(rec)
+        );
+
+        // 5. CLI context with `db_opt: None` resolves default `cortex.sqlite` from `cortex_home_override`.
+        let override_home = dir.join("override_home");
+        fs::create_dir_all(&override_home).unwrap();
+        let override_db = override_home.join("cortex.sqlite");
+        {
+            let _pool = SqlitePool::open_cortex(&override_db, 1).unwrap();
+        }
+        assert_eq!(
+            run_consolidate_cli_with_context(
+                Some(ws.clone()),
+                None,
+                Some(DEFAULT_CONSOLIDATE_SIM_THRESHOLD),
+                false,
+                &[],
+                ConsolidateCliContext {
+                    cortex_home_override: Some(&override_home),
+                    origin_trace_opt: None,
+                    now_iso,
+                    emit_json: true,
+                },
+            ),
+            ExitCode::from(EXIT_OK)
         );
 
         let _ = fs::remove_dir_all(&dir);

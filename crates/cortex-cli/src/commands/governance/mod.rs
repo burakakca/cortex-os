@@ -5,6 +5,7 @@
 
 pub mod advisory;
 pub mod approve;
+mod approve_evidence;
 mod approve_tx;
 pub mod calibrate_cmd;
 pub mod decide;

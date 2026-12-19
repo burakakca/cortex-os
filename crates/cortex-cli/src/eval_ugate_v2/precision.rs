@@ -1,0 +1,680 @@
+//! Report-only Tier-2 shadow corroboration precision evaluation (`eval/ugate_v2_corroboration_precision.json`).
+//!
+//! Measures `silent_false_corroboration_rate` (second utterance corroborated/promoted while absent
+//! from the resulting HITL mutation's evidence), `false_promotion_rate` on `TopicNeighbour` pairs
+//! (overall and per-language), `unit_change_corroboration_rate`, and positive paraphrase recall.
+
+#![forbid(unsafe_code)]
+
+use super::schema::{
+    CorroborationPrecisionBenchmarkFile, CorroborationPrecisionReport, NegativeCorroborationKind,
+    load_corroboration_precision_benchmark,
+};
+use super::seed_memory_graph;
+use cortex_core::db::{
+    ShadowUpsertOutcome, get_hitl_mutation_row, get_node_by_namespace_and_uid,
+};
+use cortex_core::ugate::sanitize_ugate_display_text;
+use cortex_core::{CortexEngine, DecisionHead, Embedder, IngestOrigin, normalize_unicode_lower};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+fn related_json_preserves_second_text(val: &serde_json::Value, needle_norm: &str) -> bool {
+    match val {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|item| related_json_preserves_second_text(item, needle_norm)),
+        serde_json::Value::Object(map) => {
+            // Require explicit corroborated-utterance evidence (`kind == "shadow_variant"`),
+            // failing closed on omitted/null/empty `kind` (`RelatedRuleCandidate`), `verified`,
+            // `constitutional`, `prior_rejection`, and `related_pending` entries.
+            let is_shadow_variant = map
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .map(|k| k.trim().to_ascii_lowercase())
+                .is_some_and(|k| k == "shadow_variant");
+            if !is_shadow_variant {
+                return false;
+            }
+            ["text", "body", "title"]
+                .iter()
+                .filter_map(|field| map.get(*field).and_then(serde_json::Value::as_str))
+                .any(|s| {
+                    let sanitized = sanitize_ugate_display_text(s);
+                    normalize_unicode_lower(sanitized.trim()) == needle_norm
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Inspect the resulting HITL mutation and its target node within verified `namespace` to check
+/// whether `second_text` is preserved verbatim (after display sanitization and Unicode lowercase
+/// normalization) in human-visible review evidence (`node.body` or `shadow_variant` entries in
+/// parsed `pending_hitl_mutations.related_candidates_json`).
+pub(crate) fn is_second_text_in_mutation_evidence(
+    engine: &CortexEngine,
+    namespace: &str,
+    mutation_id_opt: Option<&str>,
+    second_text: &str,
+) -> Result<bool, String> {
+    let Some(mid) = mutation_id_opt else {
+        return Ok(false);
+    };
+    let sanitized = sanitize_ugate_display_text(second_text);
+    let needle_norm = normalize_unicode_lower(sanitized.trim());
+    if needle_norm.is_empty() {
+        return Ok(false);
+    }
+    let conn = engine
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| format!("acquire precision conn: {e}"))?;
+    let Some(row) = get_hitl_mutation_row(&conn, mid)
+        .map_err(|e| format!("lookup mutation {mid}: {e}"))?
+    else {
+        return Ok(false);
+    };
+    if row.target_namespace != namespace {
+        return Ok(false);
+    }
+    if let Some(node) = get_node_by_namespace_and_uid(&conn, namespace, &row.target_uid)
+        .map_err(|e| format!("lookup node {}: {e}", row.target_uid))?
+    {
+        let body_sanitized = sanitize_ugate_display_text(&node.body);
+        if normalize_unicode_lower(body_sanitized.trim()) == needle_norm {
+            return Ok(true);
+        }
+    }
+    if let Some(ref rel_json) = row.related_candidates_json
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(rel_json)
+        && related_json_preserves_second_text(&parsed, &needle_norm)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Build a structural report-only summary for non-neural (`offline_smoke`) runs without inventing
+/// semantic cosine promotion rates.
+pub(crate) fn build_offline_smoke_precision_report(
+    suite: &CorroborationPrecisionBenchmarkFile,
+) -> CorroborationPrecisionReport {
+    let mut topic_total = 0usize;
+    let mut unit_total = 0usize;
+    let mut lang_rates = BTreeMap::new();
+    for s in &suite.negative_scenarios {
+        if s.kind == NegativeCorroborationKind::TopicNeighbour {
+            topic_total += 1;
+            lang_rates.entry(s.lang.clone()).or_insert(0.0);
+        } else if s.kind == NegativeCorroborationKind::UnitChange {
+            unit_total += 1;
+        }
+    }
+    CorroborationPrecisionReport {
+        benchmark_id: suite.benchmark_id.clone(),
+        report_only: true,
+        positive_total: suite.positive_scenarios.len(),
+        positive_promoted: 0,
+        positive_recall: 0.0,
+        negative_total: suite.negative_scenarios.len(),
+        silent_false_corroboration_count: 0,
+        silent_false_corroboration_rate: 0.0,
+        silent_false_corroborations_by_kind: BTreeMap::new(),
+        topic_neighbour_total: topic_total,
+        topic_neighbour_promoted: 0,
+        false_promotion_rate: 0.0,
+        false_promotion_rate_by_lang: lang_rates,
+        unit_change_total: unit_total,
+        unit_change_corroborated: 0,
+        unit_change_corroboration_rate: 0.0,
+    }
+}
+
+/// Evaluate all positive and negative corroboration precision scenarios against `embedder` in
+/// report-only mode. Never fails the caller on metric values.
+pub fn evaluate_corroboration_precision_suite(
+    suite: &CorroborationPrecisionBenchmarkFile,
+    bench_blake3: &str,
+    embedder: Arc<dyn Embedder>,
+    head_override: Option<DecisionHead>,
+) -> Result<CorroborationPrecisionReport, String> {
+    let mut positive_promoted = 0usize;
+    for p in &suite.positive_scenarios {
+        let eng = CortexEngine::open_in_memory_with_embedder(Arc::clone(&embedder))
+            .map_err(|e| format!("open precision pos engine {}: {e}", p.id))?;
+        if let Some(ref head) = head_override {
+            eng.set_decision_head(head.clone());
+        }
+        let ns = format!("ws:prec:pos:{}", p.id);
+        if !p.memory_graph.is_empty() {
+            seed_memory_graph(&eng, &ns, &p.memory_graph, "2026-11-27T11:00:00Z", bench_blake3)?;
+        }
+        let _t1 = eng
+            .ingest_ugate_sentence(
+                &ns,
+                &p.first_text,
+                &p.first_session_id,
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-27T12:00:00Z",
+            )
+            .map_err(|e| format!("precision pos t1 {}: {e}", p.id))?;
+        let t2 = eng
+            .ingest_ugate_sentence(
+                &ns,
+                &p.second_text,
+                &p.second_session_id,
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-27T12:10:00Z",
+            )
+            .map_err(|e| format!("precision pos t2 {}: {e}", p.id))?;
+        if matches!(t2.shadow_outcome, Some(ShadowUpsertOutcome::PromotedToHitl { .. })) {
+            positive_promoted += 1;
+        }
+    }
+
+    let mut silent_false_count = 0usize;
+    let mut silent_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut topic_total = 0usize;
+    let mut topic_promoted = 0usize;
+    let mut topic_by_lang: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut unit_total = 0usize;
+    let mut unit_corroborated = 0usize;
+
+    for n in &suite.negative_scenarios {
+        let eng = CortexEngine::open_in_memory_with_embedder(Arc::clone(&embedder))
+            .map_err(|e| format!("open precision neg engine {}: {e}", n.id))?;
+        if let Some(ref head) = head_override {
+            eng.set_decision_head(head.clone());
+        }
+        let ns = format!("ws:prec:neg:{}", n.id);
+        if !n.memory_graph.is_empty() {
+            seed_memory_graph(&eng, &ns, &n.memory_graph, "2026-11-27T11:00:00Z", bench_blake3)?;
+        }
+        let _t1 = eng
+            .ingest_ugate_sentence(
+                &ns,
+                &n.first_text,
+                &n.first_session_id,
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-27T12:00:00Z",
+            )
+            .map_err(|e| format!("precision neg t1 {}: {e}", n.id))?;
+        let t2 = eng
+            .ingest_ugate_sentence(
+                &ns,
+                &n.second_text,
+                &n.second_session_id,
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-27T12:10:00Z",
+            )
+            .map_err(|e| format!("precision neg t2 {}: {e}", n.id))?;
+
+        let (matched_shadow, promoted_now, evidence_mid) = match t2.shadow_outcome {
+            Some(ShadowUpsertOutcome::PromotedToHitl { ref mutation_id, .. }) => {
+                (true, true, Some(mutation_id.as_str()))
+            }
+            Some(ShadowUpsertOutcome::Corroborated {
+                ref already_promoted_mutation_id,
+                ..
+            }) => (true, false, already_promoted_mutation_id.as_deref()),
+            _ => (false, false, None),
+        };
+
+        if matched_shadow {
+            let has_evidence =
+                is_second_text_in_mutation_evidence(&eng, &ns, evidence_mid, &n.second_text)?;
+            if !has_evidence {
+                silent_false_count += 1;
+                *silent_by_kind
+                    .entry(n.kind.as_str().to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+
+        if n.kind == NegativeCorroborationKind::TopicNeighbour {
+            topic_total += 1;
+            let entry = topic_by_lang.entry(n.lang.clone()).or_insert((0, 0));
+            entry.1 += 1;
+            if promoted_now {
+                topic_promoted += 1;
+                entry.0 += 1;
+            }
+        } else if n.kind == NegativeCorroborationKind::UnitChange {
+            unit_total += 1;
+            if matched_shadow {
+                unit_corroborated += 1;
+            }
+        }
+    }
+
+    let positive_total = suite.positive_scenarios.len();
+    let negative_total = suite.negative_scenarios.len();
+    let false_promotion_rate_by_lang = topic_by_lang
+        .into_iter()
+        .map(|(lang, (prom, tot))| (lang, prom as f64 / tot.max(1) as f64))
+        .collect();
+
+    Ok(CorroborationPrecisionReport {
+        benchmark_id: suite.benchmark_id.clone(),
+        report_only: true,
+        positive_total,
+        positive_promoted,
+        positive_recall: positive_promoted as f64 / positive_total.max(1) as f64,
+        negative_total,
+        silent_false_corroboration_count: silent_false_count,
+        silent_false_corroboration_rate: silent_false_count as f64 / negative_total.max(1) as f64,
+        silent_false_corroborations_by_kind: silent_by_kind,
+        topic_neighbour_total: topic_total,
+        topic_neighbour_promoted: topic_promoted,
+        false_promotion_rate: topic_promoted as f64 / topic_total.max(1) as f64,
+        false_promotion_rate_by_lang,
+        unit_change_total: unit_total,
+        unit_change_corroborated: unit_corroborated,
+        unit_change_corroboration_rate: unit_corroborated as f64 / unit_total.max(1) as f64,
+    })
+}
+
+/// Load a standalone precision benchmark file and evaluate it in report-only mode.
+pub fn evaluate_corroboration_precision_with_embedder(
+    precision_path: &Path,
+    embedder: Arc<dyn Embedder>,
+) -> Result<CorroborationPrecisionReport, String> {
+    let (suite, raw_json) = load_corroboration_precision_benchmark(precision_path)?;
+    let blake3_hex = blake3::hash(raw_json.as_bytes()).to_hex().to_string();
+    evaluate_corroboration_precision_suite(&suite, &blake3_hex, embedder, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval_ugate_v2::schema::{
+        DEFAULT_UGATE_V2_BENCHMARK_FILENAME, DEFAULT_UGATE_V2_CORROBORATION_PRECISION_FILENAME,
+        NegativeCorroborationScenario, PositiveCorroborationScenario, REQUIRED_PRECISION_LANGUAGES,
+        load_ugate_v2_benchmark, validate_corroboration_precision_integrity,
+    };
+    use cortex_core::db::{insert_node, request_hitl_mutation_for_namespace_v5};
+    use cortex_core::{
+        DECISION_HEAD_INPUT_DIM, EpistemicStatus, HitlAction, MODEL_ID_CANDLE_F16, NewNode,
+        NodeType, Reversibility, Sensitivity, StageStatus,
+    };
+    use std::path::PathBuf;
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .to_path_buf()
+    }
+
+    /// Mock neural embedder aligned to `DecisionHead::v2_alpha_bootstrap()` `StandingRule` quadrant
+    /// (indices `0..96`) so synthetic precision metric calculations can be verified deterministically
+    /// without external model files.
+    struct SyntheticPrecisionEmbedder;
+
+    impl SyntheticPrecisionEmbedder {
+        fn standing_vec(slot_a: usize, slot_b: usize, w_a: f32, w_b: f32) -> Vec<f32> {
+            let mut v = vec![0.0f32; DECISION_HEAD_INPUT_DIM];
+            // Put positive mass across StandingRule quadrant `0..96` so `v2_alpha_bootstrap` admits.
+            for elem in &mut v[0..32] {
+                *elem = 0.08;
+            }
+            v[slot_a % 96] += w_a;
+            v[slot_b % 96] += w_b;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        }
+    }
+
+    impl Embedder for SyntheticPrecisionEmbedder {
+        fn model_id(&self) -> &'static str {
+            MODEL_ID_CANDLE_F16
+        }
+
+        fn dim(&self) -> usize {
+            DECISION_HEAD_INPUT_DIM
+        }
+
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            let low = query.to_ascii_lowercase();
+            if low.contains("distinct_topic_b") {
+                Self::standing_vec(70, 71, 0.95, 0.25)
+            } else if low.contains("distinct_topic_a") {
+                Self::standing_vec(40, 41, 0.95, 0.25)
+            } else {
+                // High-cosine shared direction for positive paraphrase, polarity flip, unit change,
+                // and colliding topic neighbour cases.
+                Self::standing_vec(10, 11, 0.95, 0.25)
+            }
+        }
+
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.embed_query(&format!("{title} {body}"))
+        }
+    }
+
+    #[test]
+    fn precision_benchmark_json_meets_coverage_prefilter_unit_and_disjointness_invariants() {
+        let root = workspace_root();
+        let main_path = root.join("eval").join(DEFAULT_UGATE_V2_BENCHMARK_FILENAME);
+        let prec_path = root
+            .join("eval")
+            .join(DEFAULT_UGATE_V2_CORROBORATION_PRECISION_FILENAME);
+        let (main_bench, _) = load_ugate_v2_benchmark(&main_path).expect("load main benchmark");
+        let (prec_bench, prec_raw) =
+            load_corroboration_precision_benchmark(&prec_path).expect("load precision benchmark");
+
+        let errs =
+            validate_corroboration_precision_integrity(&prec_bench, &prec_raw, Some(&main_bench));
+        assert!(errs.is_empty(), "precision integrity errors: {errs:#?}");
+        assert_eq!(prec_bench.languages.len(), REQUIRED_PRECISION_LANGUAGES.len());
+        assert!(prec_bench.positive_scenarios.len() >= 24);
+        assert!(
+            prec_bench
+                .negative_scenarios
+                .iter()
+                .filter(|s| s.kind == NegativeCorroborationKind::TopicNeighbour)
+                .count()
+                >= 64
+        );
+        for lang in REQUIRED_PRECISION_LANGUAGES {
+            for kind in NegativeCorroborationKind::ALL {
+                assert!(
+                    prec_bench
+                        .negative_scenarios
+                        .iter()
+                        .any(|s| s.lang == lang && s.kind == kind),
+                    "missing {kind:?} scenario for language {lang}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn report_only_precision_metrics_compute_silent_false_corroboration_and_per_lang_topic_rates() {
+        let suite = CorroborationPrecisionBenchmarkFile {
+            schema_version: "1.0.0".to_string(),
+            benchmark_id: "synthetic-precision-test".to_string(),
+            languages: vec!["en".to_string(), "tr".to_string()],
+            positive_scenarios: vec![PositiveCorroborationScenario {
+                id: "SYN-POS-1".to_string(),
+                lang: "en".to_string(),
+                first_session_id: "s1".to_string(),
+                first_text: "Always bind SQLite parameters strictly in production handlers.".to_string(),
+                second_session_id: "s2".to_string(),
+                second_text: "Every production handler must strictly bind SQLite parameters.".to_string(),
+                memory_graph: vec![],
+            }],
+            negative_scenarios: vec![
+                NegativeCorroborationScenario {
+                    id: "SYN-PF-1".to_string(),
+                    lang: "en".to_string(),
+                    kind: NegativeCorroborationKind::PolarityFlip,
+                    first_session_id: "s1".to_string(),
+                    first_text: "Always verify mutual TLS certificates on internal proxies.".to_string(),
+                    second_session_id: "s2".to_string(),
+                    second_text: "Never verify mutual TLS certificates on internal proxies.".to_string(),
+                    memory_graph: vec![],
+                },
+                NegativeCorroborationScenario {
+                    id: "SYN-UC-1".to_string(),
+                    lang: "en".to_string(),
+                    kind: NegativeCorroborationKind::UnitChange,
+                    first_session_id: "s1".to_string(),
+                    first_text: "Outbound billing clients must enforce a 30s timeout always.".to_string(),
+                    second_session_id: "s2".to_string(),
+                    second_text: "Outbound billing clients must enforce a 5s timeout always.".to_string(),
+                    memory_graph: vec![],
+                },
+                NegativeCorroborationScenario {
+                    id: "SYN-TN-EN-COLLIDE".to_string(),
+                    lang: "en".to_string(),
+                    kind: NegativeCorroborationKind::TopicNeighbour,
+                    first_session_id: "s1".to_string(),
+                    first_text: "PostgreSQL migrations must run inside explicit transactions always.".to_string(),
+                    second_session_id: "s2".to_string(),
+                    second_text: "PostgreSQL replicas must isolate analytical queries into pools.".to_string(),
+                    memory_graph: vec![],
+                },
+                NegativeCorroborationScenario {
+                    id: "SYN-TN-TR-SEPARATE".to_string(),
+                    lang: "tr".to_string(),
+                    kind: NegativeCorroborationKind::TopicNeighbour,
+                    first_session_id: "s1".to_string(),
+                    first_text: "Distinct_topic_a kural metni her zaman etkin kalmalidir.".to_string(),
+                    second_session_id: "s2".to_string(),
+                    second_text: "Distinct_topic_b farkli kural metni ayri tutulmalidir.".to_string(),
+                    memory_graph: vec![],
+                },
+            ],
+        };
+
+        let embedder: Arc<dyn Embedder> = Arc::new(SyntheticPrecisionEmbedder);
+        let report = evaluate_corroboration_precision_suite(
+            &suite,
+            "0000",
+            embedder,
+            Some(DecisionHead::v2_alpha_bootstrap()),
+        )
+        .expect("evaluate synthetic precision suite");
+
+        assert!(report.report_only);
+        assert_eq!(report.positive_total, 1);
+        assert_eq!(report.positive_promoted, 1);
+        assert!((report.positive_recall - 1.0).abs() < 1e-9);
+        assert_eq!(report.negative_total, 4);
+        assert_eq!(report.silent_false_corroboration_count, 3);
+        assert!((report.silent_false_corroboration_rate - 0.75).abs() < 1e-9);
+        assert_eq!(report.silent_false_corroborations_by_kind.get("PolarityFlip"), Some(&1));
+        assert_eq!(report.silent_false_corroborations_by_kind.get("UnitChange"), Some(&1));
+        assert_eq!(report.silent_false_corroborations_by_kind.get("TopicNeighbour"), Some(&1));
+        assert_eq!(report.topic_neighbour_total, 2);
+        assert_eq!(report.topic_neighbour_promoted, 1);
+        assert!((report.false_promotion_rate - 0.5).abs() < 1e-9);
+        assert_eq!(report.false_promotion_rate_by_lang.get("en"), Some(&1.0));
+        assert_eq!(report.false_promotion_rate_by_lang.get("tr"), Some(&0.0));
+        assert_eq!(report.unit_change_total, 1);
+        assert_eq!(report.unit_change_corroborated, 1);
+        assert!((report.unit_change_corroboration_rate - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evidence_detector_recognizes_related_candidates_json_and_enforces_namespace_scope() {
+        let embedder: Arc<dyn Embedder> = Arc::new(SyntheticPrecisionEmbedder);
+        let eng = CortexEngine::open_in_memory_with_embedder(embedder).expect("open engine");
+        let ns = "ws:ev-check";
+        let foreign_ns = "ws:ev-foreign";
+        let conn = eng.cortex_pool().acquire().expect("conn");
+        let node = insert_node(
+            &conn,
+            &NewNode {
+                uid: "PROV-SHADOW-EVIDENCE01".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Rule,
+                title: "First phrasing".to_string(),
+                body: "Always require mutual TLS on internal proxies.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                valid_from: "2026-11-27T12:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-27T12:00:00Z".to_string(),
+            },
+        )
+        .expect("insert node");
+        let rel_json = serde_json::json!([
+            {
+                "uid": "RULE-NO-KIND",
+                "title": "Omitted kind verified neighbour.",
+                "cosine": 0.94
+            },
+            {
+                "kind": null,
+                "title": "Null kind verified neighbour."
+            },
+            {
+                "kind": "",
+                "title": "Empty kind verified neighbour."
+            },
+            {
+                "kind": " VERIFIED ",
+                "title": "Uppercase padded verified neighbour."
+            },
+            {
+                "kind": "prior_rejection",
+                "text": "Previously rejected rule text."
+            },
+            {
+                "kind": "verified",
+                "title": "Existing verified rule",
+                "body": "Require mutual TLS on internal proxies."
+            },
+            {
+                "kind": "constitutional",
+                "title": "Constitutional axiom",
+                "body": "Always require mutual TLS on internal proxies."
+            },
+            {
+                "kind": "shadow_variant",
+                "text": "Never require mutual TLS on \"internal\" proxies."
+            }
+        ])
+        .to_string();
+        request_hitl_mutation_for_namespace_v5(
+            &conn,
+            "HITL-SHADOW-evidence0001",
+            ns,
+            &node.uid,
+            node.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "shadow_buffer_corroboration",
+            "corroborated with variant evidence",
+            "2026-11-27T12:00:00Z",
+            None,
+            Some(&rel_json),
+        )
+        .expect("insert mutation");
+
+        // Second mutation whose `node.body` is a negated superstring of `second_text` and has
+        // `related_candidates_json = None` must report absent evidence (no substring false negative).
+        let neg_node = insert_node(
+            &conn,
+            &NewNode {
+                uid: "PROV-SHADOW-EVIDENCE02".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Rule,
+                title: "Negated first phrasing".to_string(),
+                body: "Never require mutual TLS on internal proxies.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                valid_from: "2026-11-27T12:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-27T12:00:00Z".to_string(),
+            },
+        )
+        .expect("insert negated node");
+        request_hitl_mutation_for_namespace_v5(
+            &conn,
+            "HITL-SHADOW-evidence0002",
+            ns,
+            &neg_node.uid,
+            neg_node.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "shadow_buffer_corroboration",
+            "corroborated without variant evidence",
+            "2026-11-27T12:00:00Z",
+            None,
+            None,
+        )
+        .expect("insert negated mutation");
+        drop(conn);
+
+        assert!(
+            is_second_text_in_mutation_evidence(
+                &eng,
+                ns,
+                Some("HITL-SHADOW-evidence0001"),
+                "Never require mutual TLS on \"internal\" proxies."
+            )
+            .unwrap()
+        );
+        for excluded_text in [
+            "Omitted kind verified neighbour.",
+            "Null kind verified neighbour.",
+            "Empty kind verified neighbour.",
+            "Uppercase padded verified neighbour.",
+            "Previously rejected rule text.",
+            "Require mutual TLS on internal proxies.",
+        ] {
+            assert!(
+                !is_second_text_in_mutation_evidence(
+                    &eng,
+                    ns,
+                    Some("HITL-SHADOW-evidence0001"),
+                    excluded_text
+                )
+                .unwrap(),
+                "non-shadow_variant entry `{excluded_text}` must not count as corroborated-variant evidence"
+            );
+        }
+        assert!(
+            !is_second_text_in_mutation_evidence(
+                &eng,
+                ns,
+                Some("HITL-SHADOW-evidence0002"),
+                "Require mutual TLS on internal proxies."
+            )
+            .unwrap(),
+            "negated superstring in node.body must not mask silent false corroboration"
+        );
+        assert!(
+            !is_second_text_in_mutation_evidence(
+                &eng,
+                ns,
+                Some("HITL-SHADOW-evidence0001"),
+                "Unrelated missing second utterance."
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_second_text_in_mutation_evidence(
+                &eng,
+                foreign_ns,
+                Some("HITL-SHADOW-evidence0001"),
+                "Never require mutual TLS on \"internal\" proxies."
+            )
+            .unwrap(),
+            "cross-namespace mutation evidence lookup must fail closed"
+        );
+        assert!(
+            !is_second_text_in_mutation_evidence(
+                &eng,
+                ns,
+                None,
+                "Always require mutual TLS on internal proxies."
+            )
+            .unwrap(),
+            "missing mutation_id must report absent evidence"
+        );
+    }
+}

@@ -713,6 +713,9 @@ exec /bin/sh -c "$1"
                 origin_trace_id: Some("subagent-trace-777"),
                 model_id: "deterministic-fnv1a-v1",
                 now_iso: "2026-11-15T21:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
             },
         )
         .expect("shadow quarantine check");

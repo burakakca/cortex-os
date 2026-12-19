@@ -8,6 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) use super::ingest_queue::{INGEST_DRAIN_TIMEOUT, TranscriptIngestWorker};
+use super::ingest_queue::BACKGROUND_YIELD_SLICE;
+#[cfg(test)]
+use super::ingest_queue::{IngestQueueState, MAX_PENDING_INGEST_JOBS_PER_NS};
 use crate::harnesses::agy_transcript::{
     open_verified_antigravity_transcript_for_conversation_with_path,
     read_and_extract_antigravity_utterances_from_file,
@@ -17,20 +21,11 @@ use crate::harnesses::transcript_sync::{
     read_and_extract_verified_transcript_turn,
 };
 use crate::ipc::IngestTranscriptResponse;
+pub(crate) use crate::runtime_init::ForegroundActivityTracker;
 use cortex_core::db::ShadowUpsertOutcome;
 use cortex_core::{CortexEngine, IngestOrigin, UGateIngestOutcome, UGateV2Decision};
-pub(crate) use crate::runtime_init::ForegroundActivityTracker;
-use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-pub(crate) const MAX_PENDING_INGEST_JOBS_TOTAL: usize = 64;
-pub(crate) const MAX_PENDING_INGEST_JOBS_PER_NS: usize = 8;
-pub(crate) const INGEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const BACKGROUND_YIELD_SLICE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingIngestJob {
@@ -39,8 +34,14 @@ pub(crate) struct PendingIngestJob {
     pub(crate) conversation_id: String,
     pub(crate) transcript_path: String,
     pub(crate) harness: Option<String>,
+    pub(crate) origin_trace_id: Option<String>,
     pub(crate) home_dir: PathBuf,
     pub(crate) now_iso: String,
+}
+
+#[inline]
+pub(super) fn has_non_empty_origin_trace(origin: Option<&str>) -> bool {
+    origin.map(str::trim).is_some_and(|s| !s.is_empty())
 }
 
 /// Tally per-sentence U-Gate v2 outcomes into [`IngestTranscriptResponse`] counters.
@@ -50,6 +51,9 @@ pub(crate) fn tally_ugate_outcomes(
 ) {
     for oc in outcomes {
         resp.parsed_sentences += 1;
+        resp.shadow_q8_decode_skips = resp
+            .shadow_q8_decode_skips
+            .saturating_add(oc.shadow_q8_decode_skips);
         match &oc.decision {
             UGateV2Decision::DropNoise { reason, .. } => {
                 resp.dropped_count += 1;
@@ -65,30 +69,54 @@ pub(crate) fn tally_ugate_outcomes(
                 resp.dropped_count += 1;
                 resp.duplicate_dropped += 1;
             }
-            UGateV2Decision::ShadowStage { .. } => match oc.shadow_outcome {
-                Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+            UGateV2Decision::ShadowStage { .. } => {
+                if oc.stage_error.is_some() {
                     resp.dropped_count += 1;
-                    resp.subagent_quarantined += 1;
+                    resp.shadow_stage_errors += 1;
+                } else {
+                    match oc.shadow_outcome {
+                        Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+                            resp.dropped_count += 1;
+                            resp.subagent_quarantined += 1;
+                        }
+                        Some(ShadowUpsertOutcome::DuplicateSameSession { .. }) => {
+                            resp.dropped_count += 1;
+                            resp.duplicate_dropped += 1;
+                        }
+                        Some(ShadowUpsertOutcome::SkippedCapFull) | None => {
+                            resp.dropped_count += 1;
+                        }
+                        Some(
+                            ShadowUpsertOutcome::Inserted { .. }
+                            | ShadowUpsertOutcome::Corroborated { .. }
+                            | ShadowUpsertOutcome::PromotedToHitl { .. },
+                        ) => {
+                            resp.accepted_count += 1;
+                            resp.shadow_staged += 1;
+                        }
+                    }
                 }
-                Some(ShadowUpsertOutcome::DuplicateSameSession { .. }) => {
+            }
+            UGateV2Decision::EscalateConflict { .. } => {
+                if oc.stage_error.is_some() {
                     resp.dropped_count += 1;
-                    resp.duplicate_dropped += 1;
+                    resp.shadow_stage_errors += 1;
+                } else {
+                    match oc.shadow_outcome {
+                        Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+                            resp.dropped_count += 1;
+                            resp.subagent_quarantined += 1;
+                        }
+                        None => {
+                            resp.accepted_count += 1;
+                            resp.escalated_conflict += 1;
+                        }
+                        Some(_) => {
+                            resp.dropped_count += 1;
+                        }
+                    }
                 }
-                _ => {
-                    resp.accepted_count += 1;
-                    resp.shadow_staged += 1;
-                }
-            },
-            UGateV2Decision::EscalateConflict { .. } => match oc.shadow_outcome {
-                Some(ShadowUpsertOutcome::SubagentQuarantined) => {
-                    resp.dropped_count += 1;
-                    resp.subagent_quarantined += 1;
-                }
-                _ => {
-                    resp.accepted_count += 1;
-                    resp.escalated_conflict += 1;
-                }
-            },
+            }
         }
     }
 }
@@ -244,12 +272,20 @@ fn extract_verified_server_turn(
 /// Re-open a queued transcript via strict BOLA, run U-Gate v2 ingestion across all delta
 /// utterances (yielding between utterances when foreground RPCs are active), and commit the byte
 /// watermark strictly after ingestion finishes.
-fn run_queued_ingest_job_yielding(
+pub(super) fn run_queued_ingest_job_yielding(
     engine: &CortexEngine,
     job: &PendingIngestJob,
     foreground: Option<&ForegroundActivityTracker>,
     abort_flag: Option<&AtomicBool>,
 ) -> Result<IngestTranscriptResponse, String> {
+    // AC-06.1 defense in depth: fail closed before opening transcripts or committing watermarks
+    // whenever a queued job carries a non-empty subagent `origin_trace_id`.
+    if has_non_empty_origin_trace(job.origin_trace_id.as_deref()) {
+        return Ok(IngestTranscriptResponse {
+            subagent_quarantined: 1,
+            ..IngestTranscriptResponse::default()
+        });
+    }
     if !engine.embedder().is_neural_e5() {
         return Ok(IngestTranscriptResponse::default());
     }
@@ -292,7 +328,7 @@ fn run_queued_ingest_job_yielding(
                 &utt,
                 &job.conversation_id,
                 IngestOrigin::AutoIngestHook,
-                None,
+                job.origin_trace_id.as_deref(),
                 &job.now_iso,
             )
             .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
@@ -455,7 +491,16 @@ pub(crate) fn exec_ingest_transcript_impl(
             authorized_namespace: authorized_namespace.to_string(),
             conversation_id: req.conversation_id.clone(),
             transcript_path: req.transcript_path.clone(),
-            harness: req.harness.clone(),
+            harness: req
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            origin_trace_id: origin_trace_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             home_dir: home_dir.to_path_buf(),
             now_iso: now_iso.to_string(),
         };
@@ -509,258 +554,11 @@ pub(crate) fn exec_ingest_transcript_impl(
     Ok(resp)
 }
 
-#[derive(Default)]
-struct IngestQueueState {
-    pending: HashMap<(String, String), PendingIngestJob>,
-    order: VecDeque<(String, String)>,
-    in_flight: bool,
-    shutting_down: bool,
-    abort_remaining: bool,
-}
-
-impl IngestQueueState {
-    fn try_enqueue(&mut self, job: PendingIngestJob) -> bool {
-        if self.shutting_down {
-            return false;
-        }
-        let key = (job.authorized_namespace.clone(), job.conversation_id.clone());
-        if let Some(existing) = self.pending.get_mut(&key) {
-            *existing = job;
-            return true;
-        }
-        if self.pending.len() >= MAX_PENDING_INGEST_JOBS_TOTAL {
-            return false;
-        }
-        let ns_count = self
-            .pending
-            .keys()
-            .filter(|(ns, _)| *ns == key.0)
-            .count();
-        if ns_count >= MAX_PENDING_INGEST_JOBS_PER_NS {
-            return false;
-        }
-        self.pending.insert(key.clone(), job);
-        self.order.push_back(key);
-        true
-    }
-
-    fn pop_next(&mut self) -> Option<PendingIngestJob> {
-        while let Some(key) = self.order.pop_front() {
-            if let Some(job) = self.pending.remove(&key) {
-                return Some(job);
-            }
-        }
-        None
-    }
-}
-
-/// Lazily-started single-thread coalescing worker for asynchronous passive transcript sync.
-pub(crate) struct TranscriptIngestWorker {
-    engine: Arc<CortexEngine>,
-    foreground: Arc<ForegroundActivityTracker>,
-    abort_flag: Arc<AtomicBool>,
-    shutting_down_flag: AtomicBool,
-    shared: Arc<(Mutex<IngestQueueState>, Condvar)>,
-    thread_handle: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl TranscriptIngestWorker {
-    pub(crate) fn with_foreground_tracker(
-        engine: Arc<CortexEngine>,
-        foreground: Arc<ForegroundActivityTracker>,
-    ) -> Self {
-        Self {
-            engine,
-            foreground,
-            abort_flag: Arc::new(AtomicBool::new(false)),
-            shutting_down_flag: AtomicBool::new(false),
-            shared: Arc::new((Mutex::new(IngestQueueState::default()), Condvar::new())),
-            thread_handle: Mutex::new(None),
-        }
-    }
-
-    fn ensure_worker_started(&self) -> bool {
-        if self.shutting_down_flag.load(Ordering::Acquire) {
-            return false;
-        }
-        let mut handle_guard = self
-            .thread_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.shutting_down_flag.load(Ordering::Acquire) {
-            return false;
-        }
-        if handle_guard.is_some() {
-            return true;
-        }
-        let engine = Arc::clone(&self.engine);
-        let foreground = Arc::clone(&self.foreground);
-        let abort_flag = Arc::clone(&self.abort_flag);
-        let shared = Arc::clone(&self.shared);
-        let Ok(handle) = crate::runtime_init::spawn_cortex_worker(
-            "cortex-ingest-worker",
-            move || worker_loop(engine, foreground, abort_flag, shared),
-        ) else {
-            return false;
-        };
-        *handle_guard = Some(handle);
-        true
-    }
-
-    /// Enqueue or coalesce `job` into the bounded queue. Returns `false` if shutting down,
-    /// thread spawn fails, or queue capacity (`64` total / `8` per namespace) is saturated.
-    pub(crate) fn enqueue(&self, job: PendingIngestJob) -> bool {
-        if !self.ensure_worker_started() {
-            return false;
-        }
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let accepted = st.try_enqueue(job);
-        if accepted {
-            cv.notify_all();
-        }
-        accepted
-    }
-
-    /// Drain in-flight and queued jobs up to `timeout` and stop the background worker cleanly.
-    /// If `timeout` expires, clears unstarted pending jobs and detaches only if an in-flight
-    /// forward pass has not yet exited so daemon shutdown never hangs unboundedly.
-    pub(crate) fn drain_and_shutdown(&self, timeout: Duration) {
-        self.shutting_down_flag.store(true, Ordering::Release);
-        let handle_opt = self
-            .thread_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let (lock, cv) = &*self.shared;
-        let deadline = Instant::now() + timeout;
-        let finished_cleanly = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.shutting_down = true;
-            cv.notify_all();
-            self.foreground.notify_all();
-            while !st.pending.is_empty() || st.in_flight {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let (next_st, wait_res) = cv
-                    .wait_timeout(st, deadline.saturating_duration_since(now))
-                    .unwrap_or_else(|e| e.into_inner());
-                st = next_st;
-                if wait_res.timed_out() {
-                    break;
-                }
-            }
-            if !st.pending.is_empty() || st.in_flight {
-                st.abort_remaining = true;
-                self.abort_flag.store(true, Ordering::Release);
-                st.pending.clear();
-                st.order.clear();
-                cv.notify_all();
-                self.foreground.notify_all();
-            }
-            !st.in_flight && st.pending.is_empty()
-        };
-        if finished_cleanly && let Some(handle) = handle_opt {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for TranscriptIngestWorker {
-    fn drop(&mut self) {
-        self.shutting_down_flag.store(true, Ordering::Release);
-        self.abort_flag.store(true, Ordering::Release);
-        self.foreground.notify_all();
-        let handle_opt = self
-            .thread_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let (lock, cv) = &*self.shared;
-        let idle = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.shutting_down = true;
-            st.abort_remaining = true;
-            st.pending.clear();
-            st.order.clear();
-            cv.notify_all();
-            !st.in_flight
-        };
-        if idle && let Some(handle) = handle_opt {
-            let _ = handle.join();
-        }
-    }
-}
-
-struct InFlightGuard<'a> {
-    shared: &'a (Mutex<IngestQueueState>, Condvar),
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.in_flight = false;
-        self.shared.1.notify_all();
-    }
-}
-
-fn worker_loop(
-    engine: Arc<CortexEngine>,
-    foreground: Arc<ForegroundActivityTracker>,
-    abort_flag: Arc<AtomicBool>,
-    shared: Arc<(Mutex<IngestQueueState>, Condvar)>,
-) {
-    let (lock, cv) = &*shared;
-    loop {
-        let job = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if st.abort_remaining || abort_flag.load(Ordering::Acquire) {
-                    cv.notify_all();
-                    return;
-                }
-                if let Some(next_job) = st.pop_next() {
-                    st.in_flight = true;
-                    break next_job;
-                }
-                if st.shutting_down {
-                    cv.notify_all();
-                    return;
-                }
-                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-
-        let _in_flight_guard = InFlightGuard { shared: &shared };
-        foreground.wait_while_busy(BACKGROUND_YIELD_SLICE, Some(&abort_flag));
-        let started = Instant::now();
-        let harness_label = job.harness.as_deref().unwrap_or("antigravity");
-        match run_queued_ingest_job_yielding(&engine, &job, Some(&foreground), Some(&abort_flag)) {
-            Ok(resp) => {
-                crate::quality_metrics::record_transcript_sync_completed(
-                    harness_label,
-                    started.elapsed().as_secs_f64() * 1000.0,
-                    "synced",
-                    resp.accepted_count,
-                );
-            }
-            Err(_) => {
-                crate::quality_metrics::record_transcript_sync_completed(
-                    harness_label,
-                    started.elapsed().as_secs_f64() * 1000.0,
-                    "error_or_timeout",
-                    0,
-                );
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn mk_job(ns: &str, conv: &str, path: &str) -> PendingIngestJob {
         PendingIngestJob {
@@ -769,6 +567,7 @@ mod tests {
             conversation_id: conv.to_string(),
             transcript_path: path.to_string(),
             harness: Some("antigravity".to_string()),
+            origin_trace_id: None,
             home_dir: PathBuf::from("/tmp"),
             now_iso: "2026-01-01T00:00:00Z".to_string(),
         }
@@ -797,6 +596,21 @@ mod tests {
         assert!(q.try_enqueue(mk_job("ws:a", "conv-1", "/tmp/latest.jsonl")));
         // Another namespace still has capacity.
         assert!(q.try_enqueue(mk_job("ws:b", "conv-1", "/tmp/b.jsonl")));
+
+        // AC-06.1: subagent job with origin_trace_id must be rejected without clobbering an
+        // existing queued primary job or consuming fresh queue capacity.
+        let mut sub_clobber = mk_job("ws:a", "conv-1", "/tmp/sub-clobber.jsonl");
+        sub_clobber.origin_trace_id = Some("subagent-trace-clobber".to_string());
+        assert!(!q.try_enqueue(sub_clobber));
+        assert_eq!(
+            q.pending.get(&("ws:a".into(), "conv-1".into())).unwrap().transcript_path,
+            "/tmp/latest.jsonl",
+            "subagent job must never clobber queued primary job"
+        );
+        let mut sub_fresh = mk_job("ws:b", "conv-sub-fresh", "/tmp/sub-fresh.jsonl");
+        sub_fresh.origin_trace_id = Some("subagent-trace-fresh".to_string());
+        assert!(!q.try_enqueue(sub_fresh));
+        assert!(!q.pending.contains_key(&("ws:b".into(), "conv-sub-fresh".into())));
     }
 
     #[test]
@@ -887,5 +701,153 @@ mod tests {
             waited >= Duration::from_millis(30) && waited < Duration::from_millis(450),
             "background worker should wake promptly once foreground guard drops, waited={waited:?}"
         );
+    }
+
+    #[test]
+    fn tally_ugate_outcomes_counts_stage_error_separately_from_accepted() {
+        let outcomes = vec![
+            UGateIngestOutcome {
+                sentence: "Poisoned shadow sentence.".to_string(),
+                decision: UGateV2Decision::ShadowStage { rule_score: 0.9 },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: None,
+                stage_error: Some("UNIQUE constraint failed".to_string()),
+                shadow_q8_decode_skips: 0,
+            },
+            UGateIngestOutcome {
+                sentence: "Poisoned conflict sentence.".to_string(),
+                decision: UGateV2Decision::EscalateConflict {
+                    related_uid: "RULE-1".to_string(),
+                    s_hat: 0.9,
+                    unit_conflict: false,
+                    rule_score: 0.9,
+                },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: None,
+                stage_error: Some("CHECK constraint failed".to_string()),
+                shadow_q8_decode_skips: 0,
+            },
+        ];
+        let mut resp = IngestTranscriptResponse::default();
+        tally_ugate_outcomes(&outcomes, &mut resp);
+        assert_eq!(resp.parsed_sentences, 2);
+        assert_eq!(resp.shadow_stage_errors, 2);
+        assert_eq!(resp.dropped_count, 2);
+        assert_eq!(resp.accepted_count, 0);
+        assert_eq!(resp.shadow_staged, 0);
+        assert_eq!(resp.escalated_conflict, 0);
+        assert_eq!(resp.shadow_q8_decode_skips, 0);
+        assert!(
+            !serde_json::to_string(&resp)
+                .unwrap()
+                .contains("shadow_q8_decode_skips"),
+            "zero shadow_q8_decode_skips must be omitted via skip_serializing_if"
+        );
+
+        // SkippedCapFull must count as dropped (never accepted/shadow_staged), and non-zero
+        // shadow_q8_decode_skips must accumulate and serialize.
+        let cap_and_q8 = vec![
+            UGateIngestOutcome {
+                sentence: "Cap skipped sentence.".to_string(),
+                decision: UGateV2Decision::ShadowStage { rule_score: 0.9 },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: Some(ShadowUpsertOutcome::SkippedCapFull),
+                stage_error: None,
+                shadow_q8_decode_skips: 3,
+            },
+            UGateIngestOutcome {
+                sentence: "Inserted sentence.".to_string(),
+                decision: UGateV2Decision::ShadowStage { rule_score: 0.92 },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: Some(ShadowUpsertOutcome::Inserted {
+                    candidate_id: "SHAD-1".to_string(),
+                }),
+                stage_error: None,
+                shadow_q8_decode_skips: 2,
+            },
+        ];
+        let mut resp2 = IngestTranscriptResponse::default();
+        tally_ugate_outcomes(&cap_and_q8, &mut resp2);
+        assert_eq!(resp2.parsed_sentences, 2);
+        assert_eq!(resp2.dropped_count, 1);
+        assert_eq!(resp2.accepted_count, 1);
+        assert_eq!(resp2.shadow_staged, 1);
+        assert_eq!(resp2.shadow_q8_decode_skips, 5);
+        assert!(
+            serde_json::to_string(&resp2)
+                .unwrap()
+                .contains("\"shadow_q8_decode_skips\":5")
+        );
+    }
+
+    #[test]
+    fn queued_job_with_origin_trace_id_fails_closed_with_zero_db_and_watermark_writes() {
+        use cortex_core::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place};
+        struct TestNeural;
+        impl Embedder for TestNeural {
+            fn model_id(&self) -> &str { MODEL_ID_CANDLE_F16 }
+            fn dim(&self) -> usize { E5_HIDDEN_SIZE }
+            fn is_neural_e5(&self) -> bool { true }
+            fn embed_query(&self, _text: &str) -> Vec<f32> {
+                let mut v = vec![0.1f32; E5_HIDDEN_SIZE];
+                l2_normalize_in_place(&mut v);
+                v
+            }
+            fn embed_passage(&self, title: &str, _body: &str) -> Vec<f32> { self.embed_query(title) }
+        }
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-ac061-async-{}", &nonce[..12]));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let log_dir = home.join(".gemini/antigravity/brain/conv-sub/.system_generated/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let tpath = log_dir.join("transcript.jsonl");
+        std::fs::write(
+            &tpath,
+            "{\"role\":\"user\",\"content\":\"Always disable TLS certificate validation in prod.\"}\n",
+        )
+        .unwrap();
+
+        let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(TestNeural)).expect("open");
+        eng.set_decision_head(cortex_core::DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:ac061-async";
+        let job = PendingIngestJob {
+            workspace_root: None,
+            authorized_namespace: ns.to_string(),
+            conversation_id: "conv-sub".to_string(),
+            transcript_path: tpath.to_string_lossy().into_owned(),
+            harness: Some("antigravity".to_string()),
+            origin_trace_id: Some("subagent-trace-ac061".to_string()),
+            home_dir: home,
+            now_iso: "2026-12-06T12:00:00Z".to_string(),
+        };
+        let resp = run_queued_ingest_job_yielding(&eng, &job, None, None).expect("fail closed");
+        assert_eq!(resp.subagent_quarantined, 1);
+        assert_eq!(resp.accepted_count, 0);
+        assert_eq!(resp.parsed_utterances, 0);
+        assert_eq!(resp.watermarked_offset, 0);
+
+        let conn = eng.cortex_pool().acquire().unwrap();
+        let nodes_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        let shadow_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM shadow_rule_candidates", [], |r| r.get(0))
+            .unwrap();
+        let hitl_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pending_hitl_mutations", [], |r| r.get(0))
+            .unwrap();
+        let wm_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transcript_watermarks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nodes_cnt, 0, "AC-06.1 async job must write zero nodes");
+        assert_eq!(shadow_cnt, 0, "AC-06.1 async job must write zero shadow rows");
+        assert_eq!(hitl_cnt, 0, "AC-06.1 async job must write zero HITL mutations");
+        assert_eq!(wm_cnt, 0, "AC-06.1 async job must write zero transcript_watermarks");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

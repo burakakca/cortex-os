@@ -1360,4 +1360,110 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn consolidate_stage_shadow_flag_parses_multi_comma_repeated_without_aliases() {
+        use clap::CommandFactory;
+
+        for argv in [
+            &["cortex", "consolidate", "--stage-shadow", "SHAD-1", "SHAD-2"][..],
+            &["cortex", "consolidate", "--stage-shadow", "SHAD-1,SHAD-2"][..],
+            &[
+                "cortex",
+                "consolidate",
+                "--stage-shadow",
+                "SHAD-1",
+                "--stage-shadow",
+                "SHAD-2",
+            ][..],
+            &["cortex", "consolidate", "--stage-shadow=SHAD-1,SHAD-2", "--json"][..],
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("expected parse success for {argv:?}: {e}"));
+            let cmd = parsed.command.expect("command present");
+            assert_eq!(cmd.init_policy(), CommandInitPolicy::LazyStatefulAllowed);
+            match cmd {
+                Commands::Consolidate(a) => {
+                    assert_eq!(
+                        a.stage_shadow,
+                        vec!["SHAD-1".to_string(), "SHAD-2".to_string()],
+                        "unexpected stage_shadow for {argv:?}"
+                    );
+                }
+                other => panic!("expected Consolidate, got {other:?}"),
+            }
+        }
+
+        let both = Cli::try_parse_from([
+            "cortex",
+            "consolidate",
+            "--stage",
+            "--stage-shadow",
+            "SHAD-1",
+            "--json",
+        ])
+        .expect("parse --stage + --stage-shadow");
+        match both.command {
+            Some(Commands::Consolidate(a)) => {
+                assert!(a.stage);
+                assert!(a.json);
+                assert_eq!(a.stage_shadow, vec!["SHAD-1".to_string()]);
+            }
+            other => panic!("expected Consolidate, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["cortex", "consolidate", "--stage-shadow"]).is_err(),
+            "--stage-shadow without candidate IDs must fail Clap parse"
+        );
+        assert!(
+            Cli::try_parse_from(["cortex", "consolidate", "--stage-shadow", "--json"]).is_err(),
+            "--stage-shadow followed immediately by another flag must fail Clap parse"
+        );
+
+        // Empty or trailing-comma arguments must reach validation as empty elements rather than
+        // silently collapsing to an empty Vec (dry-run).
+        for (argv, expected) in [
+            (
+                &["cortex", "consolidate", "--stage-shadow", ""][..],
+                vec!["".to_string()],
+            ),
+            (
+                &["cortex", "consolidate", "--stage-shadow="][..],
+                vec!["".to_string()],
+            ),
+            (
+                &["cortex", "consolidate", "--stage-shadow", "SHAD-1,"][..],
+                vec!["SHAD-1".to_string(), "".to_string()],
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("expected Clap parse for {argv:?}: {e}"));
+            match parsed.command {
+                Some(Commands::Consolidate(a)) => {
+                    assert_eq!(a.stage_shadow, expected, "unexpected parse for {argv:?}");
+                    assert!(
+                        crate::commands::consolidate_cmd::validate_stage_shadow_ids(
+                            &a.stage_shadow
+                        )
+                        .is_err(),
+                        "empty element from {argv:?} must fail validation"
+                    );
+                }
+                other => panic!("expected Consolidate, got {other:?}"),
+            }
+        }
+
+        let root = Cli::command();
+        let cons = root
+            .get_subcommands()
+            .find(|s| s.get_name() == "consolidate")
+            .expect("consolidate subcommand");
+        let flag = cons
+            .get_arguments()
+            .find(|a| a.get_long() == Some("stage-shadow"))
+            .expect("--stage-shadow arg present");
+        assert!(flag.get_action().takes_values());
+        assert!(flag.get_all_aliases().is_none_or(|a| a.is_empty()));
+    }
 }

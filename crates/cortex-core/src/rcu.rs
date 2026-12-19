@@ -19,7 +19,9 @@ pub use snapshot_codec::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot_codec::write_legacy_cxsnap33_snapshot;
-pub use topk::search_snapshot_cosine_top_k_with_floor;
+pub use topk::{
+    search_snapshot_cosine_top_k_by_epistemic, search_snapshot_cosine_top_k_with_floor,
+};
 
 use crate::db::{
     clear_pending_compaction_ops, list_active_edges, list_active_recall_nodes,
@@ -257,6 +259,9 @@ pub struct ActiveSnapshot {
     pub rowid_to_slot: Arc<HashMap<i64, usize>>,
     /// Exact normalized `(namespace, body)` BLAKE3 dedup index mapping `exact_dedup_hash` -> base slots.
     pub exact_dedup_slots: Arc<HashMap<String, Vec<usize>>>,
+    /// Compact index of base slots holding live `CONSTITUTIONAL` axioms for exact `O(#constitutional)`
+    /// lookups immune to IVF cluster crowding.
+    pub constitutional_slots: Arc<[usize]>,
     pub ivf: Option<Arc<IvfIndex>>,
     pub edges_by_id: HashMap<String, IndexedEdge>,
     pub adj_out: HashMap<String, Vec<IndexedEdge>>,
@@ -278,6 +283,7 @@ impl ActiveSnapshot {
             ns_uid_to_slot: Arc::new(HashMap::new()),
             rowid_to_slot: Arc::new(HashMap::new()),
             exact_dedup_slots: Arc::new(HashMap::new()),
+            constitutional_slots: Arc::from(Vec::new()),
             ivf: None,
             edges_by_id: HashMap::new(),
             adj_out: HashMap::new(),
@@ -310,6 +316,7 @@ impl ActiveSnapshot {
         let mut ns_uid_to_slot = HashMap::with_capacity(n);
         let mut rowid_to_slot = HashMap::with_capacity(n);
         let mut exact_dedup_slots: HashMap<String, Vec<usize>> = HashMap::with_capacity(n);
+        let mut constitutional_slots: Vec<usize> = Vec::new();
 
         for (slot, (node, vec)) in live_entries.into_iter().enumerate() {
             raw_words[slot / 64] |= 1u64 << (slot % 64);
@@ -318,6 +325,9 @@ impl ActiveSnapshot {
             rowid_to_slot.insert(node.rowid_id, slot);
             let dedup_key = crate::ugate::exact_dedup_hash(&node.namespace, &node.body);
             exact_dedup_slots.entry(dedup_key).or_default().push(slot);
+            if node.epistemic_status == EpistemicStatus::Constitutional {
+                constitutional_slots.push(slot);
+            }
             nodes.push(node);
             vectors.extend_from_slice(&vec);
         }
@@ -355,6 +365,7 @@ impl ActiveSnapshot {
             ns_uid_to_slot: Arc::new(ns_uid_to_slot),
             rowid_to_slot: Arc::new(rowid_to_slot),
             exact_dedup_slots: Arc::new(exact_dedup_slots),
+            constitutional_slots: Arc::from(constitutional_slots),
             ivf,
             edges_by_id,
             adj_out,
@@ -553,6 +564,29 @@ impl ActiveSnapshot {
             min_score,
         )
     }
+
+    /// Lock-free bounded min-heap cosine top-K search restricted strictly to a single
+    /// recall-eligible [`EpistemicStatus`] class (`HumanVerified` or `Constitutional`),
+    /// preventing mutual top-K starvation across epistemic classes on both exact and IVF snapshots.
+    #[inline]
+    pub fn search_cosine_top_k_by_epistemic(
+        &self,
+        query_vec: &[f32],
+        namespace: &str,
+        egress_mode: &str,
+        epistemic: EpistemicStatus,
+        top_k: usize,
+    ) -> Vec<(IndexedNode, f32)> {
+        search_snapshot_cosine_top_k_by_epistemic(
+            self,
+            query_vec,
+            namespace,
+            egress_mode,
+            epistemic,
+            top_k,
+            -1.0,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -679,6 +713,7 @@ impl RcuIndex {
             ns_uid_to_slot: Arc::clone(&snap.ns_uid_to_slot),
             rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
             exact_dedup_slots: Arc::clone(&snap.exact_dedup_slots),
+            constitutional_slots: Arc::clone(&snap.constitutional_slots),
             ivf: snap.ivf.as_ref().map(Arc::clone),
             edges_by_id,
             adj_out,

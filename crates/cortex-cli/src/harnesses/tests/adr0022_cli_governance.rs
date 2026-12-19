@@ -266,6 +266,25 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
         ));
     }
 
+    // `consolidate --stage-shadow` is strictly value-taking with zero aliases and stays `MutatingForbidden`.
+    let consolidate_node =
+        find_clap_node(&root, &["consolidate"]).expect("missing Clap node for `consolidate`");
+    let stage_shadow_arg = consolidate_node
+        .get_arguments()
+        .find(|a| a.get_long() == Some("stage-shadow"))
+        .expect("missing `--stage-shadow` on `consolidate`");
+    assert!(stage_shadow_arg.get_action().takes_values());
+    assert!(
+        stage_shadow_arg
+            .get_all_aliases()
+            .is_none_or(|a| a.is_empty()),
+        "`--stage-shadow` on `consolidate` must not declare aliases"
+    );
+    assert!(matches!(
+        classify_cortex_cli_tokens(&["consolidate", "--stage-shadow", "SHAD-01"]),
+        CortexCliClass::MutatingForbidden(_)
+    ));
+
     // Exhaustive: every Clap DFS leaf is classified, and zero stale entries exist.
     let union: BTreeSet<Vec<String>> = ro_set.union(&mut_set).cloned().collect();
     let unclassified: Vec<&Vec<String>> = clap_leaf_set.difference(&union).collect();
