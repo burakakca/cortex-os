@@ -193,8 +193,9 @@ fn probe_repromotion_after_ttl_collides_on_mutation_primary_key() {
     assert!(row1.reason.contains(&mid0) && row1.reason.contains("REJECTED"), "{}", row1.reason);
 }
 
-/// Same-session suppression compares only `last_session_id`, so A -> B -> A -> B ping-pong keeps
-/// incrementing `hit_count` although only two distinct sessions ever spoke.
+/// Two-slot distinctness (`first_session_id`, `last_session_id`) prevents two sessions alternating
+/// A -> B -> A -> B -> A from inflating `hit_count` beyond `2`, while a genuinely distinct third
+/// session advances `hit_count` to `3`.
 #[test]
 fn probe_hit_count_is_not_distinct_sessions() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
@@ -207,7 +208,20 @@ fn probe_hit_count_is_not_distinct_sessions() {
         let now = format!("2026-11-0{}T10:00:00Z", i + 1);
         last = Some(upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-sign", t, &v, s, 0.9, &now)).unwrap());
     }
-    assert!(matches!(last, Some(ShadowUpsertOutcome::Corroborated { hit_count: 5, .. })), "got {last:?}");
+    assert!(
+        matches!(last, Some(ShadowUpsertOutcome::DuplicateSameSession { hit_count: 2, .. })),
+        "two-slot distinctness must cap A->B->A->B->A ping-pong at hit_count=2, got {last:?}"
+    );
+    // A genuinely distinct third session `sC` advances `hit_count` to 3.
+    let third = upsert_or_corroborate_shadow_candidate(
+        &conn,
+        &input(ns, "h-sign", t, &v, "sC", 0.9, "2026-11-06T10:00:00Z"),
+    )
+    .unwrap();
+    assert!(
+        matches!(third, ShadowUpsertOutcome::Corroborated { hit_count: 3, .. }),
+        "distinct third session must advance hit_count to 3, got {third:?}"
+    );
 }
 
 /// Per-session uncorroborated quota (`32` rows) isolates a single noisy session so it can never
@@ -321,10 +335,10 @@ fn ingest_deprecated_rule_reutterance_repromotes_cleanly() {
     let ns = "ws:repromote-dep";
     let rule = "Always require idempotency keys on billing endpoints.";
 
-    eng.ingest_ugate_sentence(ns, rule, "s1", IngestOrigin::AutoIngestHook, None, "2026-11-01T10:00:00Z")
+    eng.ingest_ugate_sentence(ns, rule, "s1", IngestOrigin::Eval, None, "2026-11-01T10:00:00Z")
         .unwrap();
     let p0 = eng
-        .ingest_ugate_sentence(ns, rule, "s2", IngestOrigin::AutoIngestHook, None, "2026-11-02T10:00:00Z")
+        .ingest_ugate_sentence(ns, rule, "s2", IngestOrigin::Eval, None, "2026-11-02T10:00:00Z")
         .unwrap();
     let uid0 = p0.staged_node_uid.clone().expect("gen-0 uid");
     let mid0 = p0.hitl_mutation_id.clone().expect("gen-0 mid");
@@ -373,10 +387,10 @@ fn ingest_deprecated_rule_reutterance_repromotes_cleanly() {
     }
 
     // Past 14d TTL: re-utter across 2 sessions -> allocates gen 1 cleanly, zero wedge!
-    eng.ingest_ugate_sentence(ns, rule, "s3", IngestOrigin::AutoIngestHook, None, "2026-11-20T10:00:00Z")
+    eng.ingest_ugate_sentence(ns, rule, "s3", IngestOrigin::Eval, None, "2026-11-20T10:00:00Z")
         .unwrap();
     let p1 = eng
-        .ingest_ugate_sentence(ns, rule, "s4", IngestOrigin::AutoIngestHook, None, "2026-11-21T10:00:00Z")
+        .ingest_ugate_sentence(ns, rule, "s4", IngestOrigin::Eval, None, "2026-11-21T10:00:00Z")
         .unwrap();
     assert!(p1.stage_error.is_none());
     let uid1 = p1.staged_node_uid.expect("gen-1 uid");
@@ -397,10 +411,10 @@ fn ingest_gt256_provisional_reutterance_does_not_wedge() {
     let rule = "Always validate webhook signatures before parsing JSON.";
 
     // Promote gen 0 first, then flood >256 ACTIVE PROVISIONAL nodes so ingest's 256-row scan misses it.
-    eng.ingest_ugate_sentence(ns, rule, "s1", IngestOrigin::AutoIngestHook, None, "2026-11-01T10:00:00Z")
+    eng.ingest_ugate_sentence(ns, rule, "s1", IngestOrigin::Eval, None, "2026-11-01T10:00:00Z")
         .unwrap();
     let p0 = eng
-        .ingest_ugate_sentence(ns, rule, "s2", IngestOrigin::AutoIngestHook, None, "2026-11-02T10:00:00Z")
+        .ingest_ugate_sentence(ns, rule, "s2", IngestOrigin::Eval, None, "2026-11-02T10:00:00Z")
         .unwrap();
     let mid0 = p0.hitl_mutation_id.expect("gen-0 mid");
 
@@ -431,10 +445,10 @@ fn ingest_gt256_provisional_reutterance_does_not_wedge() {
     }
 
     // Past 14d TTL: re-utter in 2 sessions -> never crashes even if scan misses, reuses PENDING mid0.
-    eng.ingest_ugate_sentence(ns, rule, "s3", IngestOrigin::AutoIngestHook, None, "2026-11-20T10:00:00Z")
+    eng.ingest_ugate_sentence(ns, rule, "s3", IngestOrigin::Eval, None, "2026-11-20T10:00:00Z")
         .unwrap();
     let out = eng
-        .ingest_ugate_sentence(ns, rule, "s4", IngestOrigin::AutoIngestHook, None, "2026-11-21T10:00:00Z")
+        .ingest_ugate_sentence(ns, rule, "s4", IngestOrigin::Eval, None, "2026-11-21T10:00:00Z")
         .unwrap();
     assert!(out.stage_error.is_none(), "must not wedge: {out:?}");
     let conn = eng.cortex_pool().acquire().unwrap();
@@ -473,7 +487,7 @@ fn conflict_path_archived_prov_conf_re_escalates() {
 
     let conflict_rule = "Use 5s timeouts for webhook workers.";
     let c0 = eng
-        .ingest_ugate_sentence(ns, conflict_rule, "s1", IngestOrigin::AutoIngestHook, None, "2026-11-02T10:00:00Z")
+        .ingest_ugate_sentence(ns, conflict_rule, "s1", IngestOrigin::Eval, None, "2026-11-02T10:00:00Z")
         .unwrap();
     assert!(matches!(c0.decision, UGateV2Decision::EscalateConflict { .. }), "{c0:?}");
     let uid0 = c0.staged_node_uid.expect("conf uid0");
@@ -492,7 +506,7 @@ fn conflict_path_archived_prov_conf_re_escalates() {
 
     // Re-ingesting the same conflict must NOT be swallowed; it mints gen 1 with a new PENDING mutation.
     let c1 = eng
-        .ingest_ugate_sentence(ns, conflict_rule, "s2", IngestOrigin::AutoIngestHook, None, "2026-11-04T10:00:00Z")
+        .ingest_ugate_sentence(ns, conflict_rule, "s2", IngestOrigin::Eval, None, "2026-11-04T10:00:00Z")
         .unwrap();
     assert!(c1.stage_error.is_none());
     let uid1 = c1.staged_node_uid.expect("conf uid1");
@@ -530,7 +544,7 @@ fn ingest_constraint_fault_isolated_per_sentence() {
 
     let block = "Always reject poisoned payloads in ingress middleware. Always ensure the next rule survives staging cleanly.";
     let outcomes = eng
-        .ingest_ugate_text_block(ns, block, "s1", IngestOrigin::AutoIngestHook, None, "2026-11-01T10:00:00Z")
+        .ingest_ugate_text_block(ns, block, "s1", IngestOrigin::Eval, None, "2026-11-01T10:00:00Z")
         .expect("constraint failure on one sentence must not abort the block");
     assert_eq!(outcomes.len(), 2, "{outcomes:?}");
     assert!(
@@ -582,7 +596,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             ns,
             conflict_rule,
             "s1",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-02T10:00:00Z",
         )
@@ -596,7 +610,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             ns,
             conflict_rule,
             "s1b",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-02T11:00:00Z",
         )
@@ -618,7 +632,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             ns,
             conflict_rule,
             "s2",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             " 2026-11-04 10:00:00 ",
         )
@@ -650,7 +664,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
                 ns,
                 conflict_rule,
                 &format!("s-ex-{generation}"),
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 &format!("2026-11-{:02}T10:00:00Z", 4 + generation),
             )
@@ -665,7 +679,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             ns,
             conflict_rule,
             "s-ex-over",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-19T10:00:00Z",
         )
@@ -684,7 +698,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
         ns,
         shadow_rule,
         "sh-1",
-        IngestOrigin::AutoIngestHook,
+        IngestOrigin::Eval,
         None,
         "2026-11-01T10:00:00Z",
     )
@@ -694,7 +708,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             ns,
             shadow_rule,
             "sh-2",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-02T10:00:00Z",
         )
@@ -712,7 +726,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             ns,
             shadow_rule,
             "sh-3",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-20T10:00:00Z",
         )
@@ -726,7 +740,7 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             ns,
             shadow_rule,
             "sh-4",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-21T10:00:00Z",
         )

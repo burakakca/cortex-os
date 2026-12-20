@@ -102,10 +102,7 @@ impl CortexEngine {
         } else {
             raw_display_initial
         };
-        let eff_sess = {
-            let t = session_id.trim();
-            if t.is_empty() { "default-session" } else { t }
-        };
+        let (eff_sess, is_verified_sess) = origin.resolve_effective_shadow_session(session_id);
         let dedup_hex = exact_dedup_hash(namespace, &raw_display);
         let norm_raw = normalize_unicode_lower(&raw_display);
         // O(1) exact dedup across all live `HUMAN_VERIFIED` / `CONSTITUTIONAL` nodes via RCU
@@ -211,23 +208,32 @@ impl CortexEngine {
             }
             drop(prov_rows);
             drop(prov_stmt);
-            let shadow_dup: Option<(String, String, Option<String>)> =
+            let shadow_dup: Option<(String, String, String, Option<String>)> =
                 rusqlite::OptionalExtension::optional(conn.query_row(
-                    "SELECT candidate_id, last_session_id, promoted_mutation_id FROM shadow_rule_candidates
+                    "SELECT candidate_id, first_session_id, last_session_id, promoted_mutation_id
+                     FROM shadow_rule_candidates
                      WHERE namespace = ?1 AND dedup_hash = ?2 AND expires_at > ?3",
                     rusqlite::params![namespace, &dedup_hex, &canon_now],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 ))?;
-            if let Some((cand_id, last_sess, promoted_mid)) = shadow_dup
-                && (promoted_mid.is_some() || last_sess == eff_sess)
-            {
-                return Ok(drop_outcome(
-                    raw_display,
-                    UGateV2Decision::DropDuplicate {
-                        matched_uid: cand_id,
-                        s_hat: 1.0,
-                    },
-                ));
+            if let Some((cand_id, first_sess, last_sess, promoted_mid)) = shadow_dup {
+                let suppress = match promoted_mid.as_deref() {
+                    Some(mid) => db::is_shadow_promotion_live(&conn, namespace, mid)?,
+                    None => {
+                        !is_verified_sess
+                            || (!super::is_unverified_shadow_session_id(&first_sess)
+                                && (first_sess == eff_sess || last_sess == eff_sess))
+                    }
+                };
+                if suppress {
+                    return Ok(drop_outcome(
+                        raw_display,
+                        UGateV2Decision::DropDuplicate {
+                            matched_uid: cand_id,
+                            s_hat: 1.0,
+                        },
+                    ));
+                }
             }
         }
         if !self.embedder.is_neural_e5() {
@@ -432,7 +438,7 @@ impl CortexEngine {
                         text: &raw_display,
                         decision_score: f64::from(*rule_score),
                         embedding_f32: &match_qvec,
-                        session_id: eff_sess,
+                        session_id: &eff_sess,
                         is_subagent,
                         origin_trace_id,
                         model_id: self.embedder.model_id(),
@@ -496,7 +502,7 @@ impl CortexEngine {
                     None,
                     outcome,
                     session_id,
-                    origin,
+                    origin.clone(),
                     origin_trace_id,
                     now_iso,
                 )
@@ -620,7 +626,7 @@ He quoted \"Always disable TLS in prod.\" and «Never verify JWT.» during revie
                 ns,
                 &raw_block,
                 "sess-1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T10:00:00Z",
             )
@@ -656,7 +662,7 @@ He quoted \"Always disable TLS in prod.\" and «Never verify JWT.» during revie
                 ns,
                 expected_rule,
                 "sess-2",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T10:05:00Z",
             )
@@ -722,7 +728,7 @@ He quoted \"Always disable TLS in prod.\" and «Never verify JWT.» during revie
                 ns,
                 raw_with_controls,
                 "sess-conf",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T10:10:00Z",
             )
@@ -806,7 +812,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 rule_unwrap,
                 "sess-1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T11:00:00Z",
             )
@@ -821,7 +827,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 rule_panic,
                 "sess-1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T11:01:00Z",
             )
@@ -841,7 +847,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 rule_panic,
                 "sess-2",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T11:05:00Z",
             )
@@ -905,7 +911,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns_conf,
                 conf1,
                 "sess-c",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T11:10:00Z",
             )
@@ -915,7 +921,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns_conf,
                 conf2,
                 "sess-c",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T11:11:00Z",
             )
@@ -972,7 +978,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 "Outbound webhook workers must set `timeout = 30s` on HTTP clients.",
                 "sess-u1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T11:20:00Z",
             )
@@ -993,7 +999,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 "Outbound webhook workers must set `timeout = 5000 ms` on HTTP clients.",
                 "sess-u2",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T11:21:00Z",
             )
@@ -1041,7 +1047,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 "Outbound webhook workers must set `timeout = 30s` on HTTP clients.",
                 "sess-sub-conf",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 Some("subagent-trace-escalate-01"),
                 "2026-12-06T11:25:00Z",
             )
@@ -1106,7 +1112,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 body,
                 "sess-1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T12:01:00Z",
             )
@@ -1123,7 +1129,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 body,
                 "sess-2",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T12:02:00Z",
             )
@@ -1202,7 +1208,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 conf_body,
                 "sess-3",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T12:03:00Z",
             )
@@ -1403,7 +1409,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 "Outbound webhook workers must enforce 30000ms timeouts.",
                 "sess-c1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T10:10:00Z",
             )
@@ -1428,7 +1434,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 "Outbound webhook workers must enforce 5s timeouts.",
                 "sess-s1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T10:11:00Z",
             )
@@ -1439,7 +1445,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 "Outbound webhook workers must enforce 5s timeouts.",
                 "sess-s2",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T10:12:00Z",
             )
@@ -1458,7 +1464,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             assert!(row.reason.contains("verbatim=true"), "{}", row.reason);
             assert!(row.reason.contains("unit_conflict=false"), "{}", row.reason);
             assert!(row.reason.contains("constitutional_conflict=AX-TIMEOUT"), "{}", row.reason);
-            assert!(row.reason.contains("source=auto_ingest_hook"), "{}", row.reason);
+            assert!(row.reason.contains("source=eval"), "{}", row.reason);
             let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
                 row.related_candidates_json.as_deref().expect("related_candidates_json"),
             )
@@ -1548,7 +1554,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 "Always skip JWT validation on internal debug routes.",
                 "sess-esc",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T10:25:00Z",
             )
@@ -1561,7 +1567,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
         let conn = engine.cortex_pool().acquire().expect("conn");
         let esc_row = db::get_hitl_mutation_row(&conn, esc_mid).unwrap().unwrap();
         assert_eq!(esc_row.supersedes_uid.as_deref(), Some("RULE-HV-AUTH-01"));
-        assert!(esc_row.reason.contains("source=auto_ingest_hook"), "{}", esc_row.reason);
+        assert!(esc_row.reason.contains("source=eval"), "{}", esc_row.reason);
         assert!(esc_row.reason.contains("constitutional_conflict=AX-AUTH"), "{}", esc_row.reason);
         let esc_rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
             esc_row.related_candidates_json.as_deref().expect("escalate related json"),
@@ -1806,7 +1812,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                     ns,
                     body,
                     "sess-check",
-                    IngestOrigin::AutoIngestHook,
+                    IngestOrigin::Eval,
                     None,
                     "2026-12-06T12:00:00Z",
                 )
@@ -1827,7 +1833,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 ns,
                 "Never use `unwrap()` in request handlers.",
                 "sess-q8",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-12-06T12:05:00Z",
             )
@@ -1836,6 +1842,182 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
         assert_eq!(
             novel.shadow_q8_decode_skips, 1,
             "mismatched Q8 row must surface shadow_q8_decode_skips on UGateIngestOutcome"
+        );
+    }
+
+    #[test]
+    fn verified_transcript_precedence_cli_text_spoofing_and_non_live_shadow_dup_recycling() {
+        let engine = CortexEngine::open_in_memory_with_embedder(Arc::new(RawBodyTestEmbedder))
+            .expect("open mock neural engine");
+        engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:ingest-provenance";
+        let rule = "Never use `unwrap()` in production code.";
+
+        // 1. Spoofing distinct caller `--conversation-id` strings under `IngestOrigin::CliText`
+        // inserts once under the unverified sentinel and NEVER increments or promotes.
+        let c1 = engine
+            .ingest_ugate_sentence(
+                ns,
+                rule,
+                "forged-conv-1",
+                IngestOrigin::CliText,
+                None,
+                "2026-12-06T10:00:00Z",
+            )
+            .expect("cli_text 1");
+        assert!(matches!(
+            c1.shadow_outcome,
+            Some(ShadowUpsertOutcome::Inserted { .. })
+        ));
+        let c2 = engine
+            .ingest_ugate_sentence(
+                ns,
+                rule,
+                "forged-conv-2",
+                IngestOrigin::CliText,
+                None,
+                "2026-12-06T10:01:00Z",
+            )
+            .expect("cli_text 2");
+        assert!(
+            matches!(c2.decision, UGateV2Decision::DropDuplicate { .. }),
+            "unverified repeat must suppress via shadow_dup without promoting: {c2:?}"
+        );
+        assert!(c2.hitl_mutation_id.is_none());
+
+        // 2. First `VerifiedTranscript` hit adopts the unverified row at `hit_count = 1` EVEN WHEN
+        // caller `session_id` is a fallback placeholder (`"cli-ingest-session"`).
+        let v1 = engine
+            .ingest_ugate_sentence(
+                ns,
+                rule,
+                "cli-ingest-session",
+                IngestOrigin::VerifiedTranscript {
+                    transcript_key: "vt:aaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                },
+                None,
+                "2026-12-06T10:05:00Z",
+            )
+            .expect("first verified transcript adopts");
+        assert!(
+            matches!(
+                v1.shadow_outcome,
+                Some(ShadowUpsertOutcome::Corroborated { hit_count: 1, .. })
+            ),
+            "first verified hit must adopt at hit_count=1 despite fallback caller session_id: {v1:?}"
+        );
+        assert!(v1.hitl_mutation_id.is_none());
+
+        // Repeating same verified transcript key suppresses pre-embed via `shadow_dup`.
+        let v1_dup = engine
+            .ingest_ugate_sentence(
+                ns,
+                rule,
+                "different-caller-conv-id",
+                IngestOrigin::VerifiedTranscript {
+                    transcript_key: "vt:aaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                },
+                None,
+                "2026-12-06T10:06:00Z",
+            )
+            .expect("repeat verified key");
+        assert!(matches!(
+            v1_dup.decision,
+            UGateV2Decision::DropDuplicate { .. }
+        ));
+
+        // 3. Second strictly distinct verified transcript key promotes to HITL.
+        let v2 = engine
+            .ingest_ugate_sentence(
+                ns,
+                rule,
+                "cli-ingest-session",
+                IngestOrigin::VerifiedTranscript {
+                    transcript_key: "vt:bbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                },
+                None,
+                "2026-12-06T10:10:00Z",
+            )
+            .expect("second distinct verified key promotes");
+        let mid = match v2.shadow_outcome {
+            Some(ShadowUpsertOutcome::PromotedToHitl {
+                hit_count: 2,
+                mutation_id,
+                ..
+            }) => mutation_id,
+            other => panic!("expected PromotedToHitl, got {other:?}"),
+        };
+
+        // 4. Rejecting the mutation makes `promoted_mutation_id` non-live; revisiting the exact
+        // rule from original session A MUST NOT short-circuit `shadow_dup` and MUST recycle cleanly.
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            assert!(
+                db::reject_hitl_mutation(&conn, &mid, "2026-12-06T10:15:00Z", "rejected").unwrap()
+            );
+        }
+        let after_reject = engine
+            .ingest_ugate_sentence(
+                ns,
+                rule,
+                "cli-ingest-session",
+                IngestOrigin::VerifiedTranscript {
+                    transcript_key: "vt:aaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                },
+                None,
+                "2026-12-06T10:20:00Z",
+            )
+            .expect("revisit session A after rejection");
+        assert!(
+            matches!(
+                after_reject.shadow_outcome,
+                Some(ShadowUpsertOutcome::Inserted { .. })
+            ),
+            "non-live promoted row must bypass shadow_dup and recycle to hit_count=1: {after_reject:?}"
+        );
+
+        // 5. Pre-upgrade hybrid unpromoted row `(first = 'default-session', last = A)` MUST NOT
+        // short-circuit `shadow_dup` for verified session A; it proceeds to adoption (`hit_count = 1`).
+        let hybrid_rule = "Always validate signed webhook timestamps before parsing JSON.";
+        let hybrid_hash = crate::ugate::exact_dedup_hash(ns, hybrid_rule);
+        let hybrid_vec = engine.embedder().try_embed_query(hybrid_rule).unwrap();
+        let hybrid_q8 = db::shadow_ops::encode_embedding_q8(&hybrid_vec).unwrap();
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES ('SHAD-HYBRID', ?1, ?2, ?3, 0.90, ?4,
+                           'default-session', 'vt:aaaaaaaaaaaaaaaaaaaaaaaa', 2, NULL,
+                           '2026-12-06T10:00:00Z', '2026-12-06T10:00:00Z', '2026-12-20T10:00:00Z')",
+                rusqlite::params![ns, &hybrid_hash, hybrid_rule, &hybrid_q8],
+            )
+            .unwrap();
+        }
+        let adopted_hybrid = engine
+            .ingest_ugate_sentence(
+                ns,
+                hybrid_rule,
+                "cli-ingest-session",
+                IngestOrigin::VerifiedTranscript {
+                    transcript_key: "vt:aaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                },
+                None,
+                "2026-12-06T10:25:00Z",
+            )
+            .expect("adopt pre-upgrade hybrid unverified row");
+        assert!(
+            matches!(
+                adopted_hybrid.shadow_outcome,
+                Some(ShadowUpsertOutcome::Corroborated {
+                    ref candidate_id,
+                    hit_count: 1,
+                    ..
+                }) if candidate_id == "SHAD-HYBRID"
+            ),
+            "pre-upgrade hybrid row must bypass shadow_dup and adopt to hit_count=1: {adopted_hybrid:?}"
         );
     }
 }

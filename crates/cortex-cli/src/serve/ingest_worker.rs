@@ -18,7 +18,7 @@ use crate::harnesses::agy_transcript::{
 };
 use crate::harnesses::transcript_sync::{
     open_verified_harness_transcript, parse_harness_discriminator,
-    read_and_extract_verified_transcript_turn,
+    read_and_extract_verified_transcript_turn, verified_origin_for_harness,
 };
 use crate::ipc::IngestTranscriptResponse;
 pub(crate) use crate::runtime_init::ForegroundActivityTracker;
@@ -138,14 +138,9 @@ fn resolve_effective_watermark_for_path(
         Some((stored_path, off)) => {
             if !stored_path.is_empty()
                 && !canonical_path.is_empty()
-                && stored_path != canonical_path
+                && !cortex_core::platform_canonical_paths_equal(&stored_path, canonical_path)
             {
-                let stored_canon = std::fs::canonicalize(&stored_path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(stored_path);
-                if stored_canon != canonical_path {
-                    return Ok(0);
-                }
+                return Ok(0);
             }
             Ok(off.max(0) as u64)
         }
@@ -159,11 +154,16 @@ struct ExtractedServerTurn {
     next_watermark: u64,
     canonical_path: String,
     oversized_lines_skipped: usize,
+    ingest_origin: IngestOrigin,
 }
 
 enum ServerTranscriptSource {
     Harness(crate::harnesses::transcript_sync::VerifiedTranscriptHandle),
-    LegacyAgy(std::fs::File, PathBuf),
+    LegacyAgy {
+        file: std::fs::File,
+        canonical_home: PathBuf,
+        canonical_path: PathBuf,
+    },
     LegacyGemini,
 }
 
@@ -199,8 +199,15 @@ fn open_verified_server_transcript(
         home_dir,
         conversation_id,
     ) {
-        Ok((file, canon)) => Ok(ServerTranscriptSource::LegacyAgy(file, canon)),
-        Err(agy_err) if allow_legacy_gemini => {
+        Ok((file, canonical_home, canonical_path)) => Ok(ServerTranscriptSource::LegacyAgy {
+            file,
+            canonical_home,
+            canonical_path,
+        }),
+        Err(agy_err)
+            if allow_legacy_gemini
+                && !cortex_core::is_antigravity_transcript_surface_path(raw_tp, home_dir) =>
+        {
             cortex_core::open_verified_gemini_transcript(raw_tp, home_dir).map_err(|gem_err| {
                 format!(
                     "PermissionDenied: verified server transcript open/ingest failed (agy: {agy_err}; gemini: {gem_err})"
@@ -235,16 +242,27 @@ fn extract_verified_server_turn(
                 saved_offset,
                 workspace_root,
             )?;
+            let ingest_origin = verified_origin_for_harness(
+                handle.harness,
+                &handle.canonical_home,
+                &handle.canonical_path,
+                &turn.opencode_embedded_session,
+            );
             Ok(ExtractedServerTurn {
                 utterances: turn.utterances,
                 saved_offset,
                 next_watermark: turn.next_watermark,
                 canonical_path: canon,
                 oversized_lines_skipped: turn.oversized_lines_skipped,
+                ingest_origin,
             })
         }
-        ServerTranscriptSource::LegacyAgy(mut file, canon_path) => {
-            let canon = canon_path.to_string_lossy().into_owned();
+        ServerTranscriptSource::LegacyAgy {
+            mut file,
+            canonical_home,
+            canonical_path,
+        } => {
+            let canon = canonical_path.to_string_lossy().into_owned();
             let saved_offset = resolve_effective_watermark_for_path(
                 engine,
                 conversation_id,
@@ -254,12 +272,19 @@ fn extract_verified_server_turn(
             let (utterances, next_watermark, oversized_lines_skipped) =
                 read_and_extract_antigravity_utterances_from_file(&mut file, saved_offset)
                     .map_err(|e| format!("bounded server transcript read failed: {e}"))?;
+            let ingest_origin = verified_origin_for_harness(
+                crate::harnesses::HarnessId::Antigravity,
+                &canonical_home,
+                &canonical_path,
+                &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+            );
             Ok(ExtractedServerTurn {
                 utterances,
                 saved_offset,
                 next_watermark,
                 canonical_path: canon,
                 oversized_lines_skipped,
+                ingest_origin,
             })
         }
         ServerTranscriptSource::LegacyGemini => Err(
@@ -327,7 +352,7 @@ pub(super) fn run_queued_ingest_job_yielding(
                 &job.authorized_namespace,
                 &utt,
                 &job.conversation_id,
-                IngestOrigin::AutoIngestHook,
+                turn.ingest_origin.clone(),
                 job.origin_trace_id.as_deref(),
                 &job.now_iso,
             )
@@ -418,7 +443,9 @@ pub(crate) fn exec_ingest_transcript_impl(
     if !engine.embedder().is_neural_e5() || is_subagent {
         let canon_str = match &source {
             ServerTranscriptSource::Harness(h) => h.canonical_path.to_string_lossy().into_owned(),
-            ServerTranscriptSource::LegacyAgy(_, p) => p.to_string_lossy().into_owned(),
+            ServerTranscriptSource::LegacyAgy { canonical_path, .. } => {
+                canonical_path.to_string_lossy().into_owned()
+            }
             ServerTranscriptSource::LegacyGemini => String::new(),
         };
         let saved_offset = resolve_effective_watermark_for_path(
@@ -448,6 +475,7 @@ pub(crate) fn exec_ingest_transcript_impl(
     let saved_offset = turn.saved_offset;
     let next_offset = turn.next_watermark;
     let canonical_path_str = turn.canonical_path;
+    let ingest_origin = turn.ingest_origin;
     let oversized_lines_skipped = turn.oversized_lines_skipped;
 
     let parsed_utterances = utterances.len();
@@ -531,7 +559,7 @@ pub(crate) fn exec_ingest_transcript_impl(
                 authorized_namespace,
                 &utt,
                 &req.conversation_id,
-                IngestOrigin::AutoIngestHook,
+                ingest_origin.clone(),
                 origin_trace_id,
                 now_iso,
             )
@@ -847,6 +875,181 @@ mod tests {
         assert_eq!(shadow_cnt, 0, "AC-06.1 async job must write zero shadow rows");
         assert_eq!(hitl_cnt, 0, "AC-06.1 async job must write zero HITL mutations");
         assert_eq!(wm_cnt, 0, "AC-06.1 async job must write zero transcript_watermarks");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_rejected_path_never_falls_through_to_legacy_gemini_and_opencode_part_key_derivation() {
+        let root = std::env::temp_dir().join(format!(
+            "cx_ingest_worker_prov_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+        let ws_str = ws_canon.to_string_lossy().to_string();
+
+        // 1. Foreign Antigravity path rejected on mismatched `conversation_id` MUST NOT fall
+        // through to `LegacyGemini` even when `allow_legacy_gemini == true`.
+        let agy_log = home
+            .join(".gemini/antigravity/brain/conv-victim/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(agy_log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agy_log,
+            "{\"role\":\"user\",\"content\":\"Always enforce mTLS.\"}\n",
+        )
+        .unwrap();
+        let err = open_verified_server_transcript(
+            &agy_log,
+            None,
+            &home,
+            Some(&ws),
+            "conv-attacker",
+            true,
+        )
+        .err()
+        .expect("foreign Antigravity path must never fall through to LegacyGemini");
+        assert!(
+            err.contains("antigravity"),
+            "rejection must fail closed on antigravity opener without trying gemini: {err}"
+        );
+
+        // Control characters in an Antigravity filename MUST ALSO never fall through to `LegacyGemini`.
+        let agy_ctrl_log = home.join(
+            ".gemini/antigravity/brain/conv-victim/.system_generated/logs/t\x07.jsonl",
+        );
+        std::fs::write(
+            &agy_ctrl_log,
+            "{\"role\":\"user\",\"content\":\"Always enforce mTLS.\"}\n",
+        )
+        .unwrap();
+        let ctrl_err = open_verified_server_transcript(
+            &agy_ctrl_log,
+            None,
+            &home,
+            Some(&ws),
+            "conv-attacker",
+            true,
+        )
+        .err()
+        .expect("control-char Antigravity path must never fall through to LegacyGemini");
+        assert!(
+            ctrl_err.contains("antigravity") && !ctrl_err.contains("gemini:"),
+            "control-char Antigravity rejection must fail closed without calling gemini: {ctrl_err}"
+        );
+
+        let canon_home = std::fs::canonicalize(&home).unwrap();
+
+        // 2. Deprecated `HarnessId::GeminiLegacy` always degrades to unverified `CliText`.
+        let gem_path = canon_home.join(".gemini/tmp/proj/chats/session-1.json");
+        assert_eq!(
+            verified_origin_for_harness(
+                crate::harnesses::HarnessId::GeminiLegacy,
+                &canon_home,
+                &gem_path,
+                &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+            ),
+            IngestOrigin::CliText
+        );
+
+        // 3. Antigravity multi-log-file turns share one canonical `VerifiedTranscript` key.
+        let agy_log_2 = home.join(
+            ".gemini/antigravity/brain/conv-victim/.system_generated/logs/transcript_full.jsonl",
+        );
+        std::fs::write(&agy_log_2, "{\"role\":\"user\",\"content\":\"Turn 2.\"}\n").unwrap();
+        let agy_log_canon = canon_home.join(
+            ".gemini/antigravity/brain/conv-victim/.system_generated/logs/transcript.jsonl",
+        );
+        let agy_log_2_canon = canon_home.join(
+            ".gemini/antigravity/brain/conv-victim/.system_generated/logs/transcript_full.jsonl",
+        );
+        let k1 = verified_origin_for_harness(
+            crate::harnesses::HarnessId::Antigravity,
+            &canon_home,
+            &agy_log_canon,
+            &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+        );
+        let k2 = verified_origin_for_harness(
+            crate::harnesses::HarnessId::Antigravity,
+            &canon_home,
+            &agy_log_2_canon,
+            &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+        );
+        assert!(matches!(k1, IngestOrigin::VerifiedTranscript { .. }));
+        assert_eq!(k1, k2);
+
+        // 4. OpenCode `storage/part/<msg_id>/<part_id>.json` extracts verified embedded `sessionID`
+        // matching `storage/session/<ses_id>.json`, and fails closed to `CliText` when absent
+        // (including when attacker nests fake inner `.local/share/opencode/storage/session/` or
+        // `.gemini/antigravity/` subdirectories inside `storage/part/**`).
+        let oc_part_ok = home.join(".local/share/opencode/storage/part/msg_1/prt_1.json");
+        std::fs::create_dir_all(oc_part_ok.parent().unwrap()).unwrap();
+        std::fs::write(
+            &oc_part_ok,
+            format!(
+                "{{\"directory\":\"{ws_str}\",\"sessionID\":\"ses_99\",\"role\":\"user\",\"content\":\"Always pin lockfile digests.\"}}"
+            ),
+        )
+        .unwrap();
+        let eng = CortexEngine::open_in_memory().unwrap();
+        let src_ok = open_verified_server_transcript(
+            &oc_part_ok,
+            Some("opencode"),
+            &home,
+            Some(&ws),
+            "conv-ignored",
+            false,
+        )
+        .expect("open opencode part ok");
+        let turn_ok =
+            extract_verified_server_turn(&eng, src_ok, Some(&ws), "conv-ignored", "ws:oc")
+                .expect("extract opencode part ok");
+        let expected_oc_origin = verified_origin_for_harness(
+            crate::harnesses::HarnessId::OpenCode,
+            &canon_home,
+            &canon_home.join(".local/share/opencode/storage/session/ses_99.json"),
+            &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+        );
+        assert_eq!(turn_ok.ingest_origin, expected_oc_origin);
+        assert!(matches!(
+            turn_ok.ingest_origin,
+            IngestOrigin::VerifiedTranscript { .. }
+        ));
+
+        for nested_rel in [
+            ".local/share/opencode/storage/part/msg_2/prt_2.json",
+            ".local/share/opencode/storage/part/msg_3/.local/share/opencode/storage/session/fake.json",
+            ".local/share/opencode/storage/part/msg_4/.gemini/antigravity/brain/conv-fake/.system_generated/logs/x.jsonl",
+        ] {
+            let p = home.join(nested_rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(
+                &p,
+                format!(
+                    "{{\"directory\":\"{ws_str}\",\"role\":\"user\",\"content\":\"Always pin lockfile digests.\"}}\n"
+                ),
+            )
+            .unwrap();
+            let src = open_verified_server_transcript(
+                &p,
+                Some("opencode"),
+                &home,
+                Some(&ws),
+                "conv-ignored",
+                false,
+            )
+            .expect("open nested opencode part");
+            let turn = extract_verified_server_turn(&eng, src, Some(&ws), "conv-ignored", "ws:oc")
+                .expect("extract nested opencode part");
+            assert_eq!(
+                turn.ingest_origin,
+                IngestOrigin::CliText,
+                "OpenCode storage/part `{nested_rel}` without embedded sessionID must fail closed to CliText"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

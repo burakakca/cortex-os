@@ -188,7 +188,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                             passive_ns,
                             cleaned,
                             &format!("passive-sess-{idx}"),
-                            IngestOrigin::AutoIngestHook,
+                            IngestOrigin::Eval,
                             None,
                             "2026-11-27T12:00:00Z",
                         )
@@ -232,7 +232,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                 &ns,
                 &s.incoming_text,
                 "sess-route-1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )
@@ -294,7 +294,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                 &ns,
                 &c.first_text,
                 &c.first_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )
@@ -304,7 +304,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                 &ns,
                 &c.subagent_text,
                 &c.subagent_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 Some(&c.subagent_trace_id),
                 "2026-11-27T12:05:00Z",
             )
@@ -314,7 +314,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                 &ns,
                 &c.second_text,
                 &c.second_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:10:00Z",
             )
@@ -374,7 +374,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                                 unseen_ns,
                                 cleaned,
                                 &format!("unseen-sess-{idx}"),
-                                IngestOrigin::AutoIngestHook,
+                                IngestOrigin::Eval,
                                 None,
                                 "2026-11-27T12:00:00Z",
                             )
@@ -407,7 +407,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                     &ns,
                     &s.incoming_text,
                     "sess-unseen-route-1",
-                    IngestOrigin::AutoIngestHook,
+                    IngestOrigin::Eval,
                     None,
                     "2026-11-27T12:00:00Z",
                 )

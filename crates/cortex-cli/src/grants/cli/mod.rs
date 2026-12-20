@@ -550,10 +550,10 @@ pub fn resolve_requested_duration_with_subagents(
                     .to_string(),
             ));
         }
-        let sid = if !sess_flag.trim().is_empty() {
-            sess_flag.trim().to_string()
+        let raw_sid = if !sess_flag.trim().is_empty() {
+            sess_flag
         } else if let Some(psid) = pending_session_id.filter(|s| !s.trim().is_empty()) {
-            psid.trim().to_string()
+            psid
         } else {
             return Err((
                 CanonicalExitCode::ShallowRepoOrUsage,
@@ -561,12 +561,13 @@ pub fn resolve_requested_duration_with_subagents(
                     .to_string(),
             ));
         };
-        if !is_valid_harness_session_id(&sid) {
+        if !is_valid_harness_session_id(raw_sid) {
             return Err((
                 CanonicalExitCode::PolicyTamperDetected,
-                format!("POLICY_TAMPER_DETECTED: invalid or sentinel session_id `{sid}`"),
+                format!("POLICY_TAMPER_DETECTED: invalid or sentinel session_id `{raw_sid}`"),
             ));
         }
+        let sid = raw_sid.trim().to_string();
         let exp = now_unix.saturating_add(SESSION_GRANT_HARD_CAP_SECS);
         return Ok((
             GrantDuration::Session {

@@ -237,7 +237,7 @@ fn ac_06_1_subagent_origin_trace_id_quarantine_and_non_self_corroboration() {
             ns,
             "Session tokens are cached in Redis with 5000 ms timeout.",
             "sess-sub",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             Some("subagent-trace-beta-02"),
             "2026-11-15T18:02:00Z",
         )
@@ -263,7 +263,7 @@ fn ac_06_1_subagent_origin_trace_id_quarantine_and_non_self_corroboration() {
             ns,
             "Kafka consumer dead-letter topics must verify signatures before processing.",
             "sess-sub-04",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             Some("subagent-trace-novel-04"),
             "2026-11-15T18:03:00Z",
         )

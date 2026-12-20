@@ -152,7 +152,7 @@ pub(super) fn run_offline_smoke_suite(
             "ws:offline-fc",
             "All Vault dynamic database leases must automatically revoke within 4 hours.",
             "s1",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-27T12:00:00Z",
         )

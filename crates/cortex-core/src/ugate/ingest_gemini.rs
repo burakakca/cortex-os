@@ -14,9 +14,10 @@ use crate::{CortexEngine, UGateIngestOutcome};
 use std::path::Path;
 
 impl CortexEngine {
-    /// Incrementally extract newly appended conversational turns from a Gemini CLI transcript
-    /// (`session-*.json` or `.jsonl`), route every new `User` utterance through U-Gate v2
-    /// (`IngestOrigin::AutoIngestHook`), and commit `transcript_watermarks` ONLY after routing succeeds.
+    /// Incrementally extract newly appended conversational turns from a legacy Gemini CLI transcript
+    /// (`session-*.json` or `.jsonl`), route every new `User` utterance through U-Gate v2 under
+    /// unverified insert-only provenance (`IngestOrigin::CliText`), and commit `transcript_watermarks`
+    /// ONLY after routing succeeds.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_gemini_transcript_incremental(
         &self,
@@ -103,7 +104,7 @@ impl CortexEngine {
                 namespace,
                 &turn.content,
                 &delta.session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::CliText,
                 origin_trace_id,
                 now_iso,
             )?;
@@ -117,5 +118,105 @@ impl CortexEngine {
         }
 
         Ok((delta, outcomes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{list_pending_hitl_mutations, list_shadow_candidates};
+    use crate::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16};
+    use crate::ugate::{DecisionHead, UNVERIFIED_CLI_TEXT_SESSION_ID};
+    use std::sync::Arc;
+
+    struct LegacyGeminiMockNeuralEmbedder;
+
+    impl Embedder for LegacyGeminiMockNeuralEmbedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+
+        fn embed_query(&self, _query: &str) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            let val = 1.0f32 / (24.0f32).sqrt();
+            for item in v.iter_mut().take(24) {
+                *item = val;
+            }
+            v
+        }
+
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.embed_query(&format!("{title} {body}"))
+        }
+    }
+
+    #[test]
+    fn legacy_gemini_incremental_ingest_fails_closed_to_unverified_insert_only() {
+        let root = std::env::temp_dir().join(format!(
+            "cx_legacy_gem_insert_only_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let chats = home.join(".gemini/tmp/proj-a/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let f1 = chats.join("session-1.json");
+        let f2 = chats.join("session-2.json");
+        let rule = "Always parameterize SQL queries across auth boundaries.";
+        std::fs::write(
+            &f1,
+            format!("{{\"sessionId\":\"gem-s1\",\"messages\":[{{\"type\":\"user\",\"content\":\"{rule}\"}}]}}"),
+        )
+        .unwrap();
+        std::fs::write(
+            &f2,
+            format!("{{\"sessionId\":\"gem-s2\",\"messages\":[{{\"type\":\"user\",\"content\":\"{rule}\"}}]}}"),
+        )
+        .unwrap();
+
+        let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(LegacyGeminiMockNeuralEmbedder))
+            .expect("open mock neural engine");
+        eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:legacy-gem-unverified";
+
+        let (_, out1) = eng
+            .ingest_gemini_transcript_incremental(
+                &f1,
+                Some(&home),
+                None,
+                ns,
+                Sensitivity::LocalOnly,
+                None,
+                "2026-12-06T10:00:00Z",
+            )
+            .expect("ingest legacy gemini 1");
+        assert_eq!(out1.len(), 1);
+        let (_, out2) = eng
+            .ingest_gemini_transcript_incremental(
+                &f2,
+                Some(&home),
+                None,
+                ns,
+                Sensitivity::LocalOnly,
+                None,
+                "2026-12-06T10:05:00Z",
+            )
+            .expect("ingest legacy gemini 2");
+        assert_eq!(out2.len(), 1);
+        assert!(out2[0].hitl_mutation_id.is_none());
+
+        let conn = eng.cortex_pool().acquire().unwrap();
+        let rows = list_shadow_candidates(&conn, ns, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].first_session_id, UNVERIFIED_CLI_TEXT_SESSION_ID);
+        assert_eq!(rows[0].last_session_id, UNVERIFIED_CLI_TEXT_SESSION_ID);
+        assert_eq!(rows[0].hit_count, 1, "two legacy gemini sessions must never corroborate");
+        assert!(list_pending_hitl_mutations(&conn, 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

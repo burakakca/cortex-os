@@ -932,7 +932,7 @@ mod h19_tests {
                 &ns,
                 "All payment webhooks must verify BLAKE3 HMAC signatures with Redis replay cache.",
                 "sess-h19",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-26T17:59:00Z",
             )

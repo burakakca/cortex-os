@@ -156,7 +156,7 @@ pub fn evaluate_corroboration_precision_suite(
                 &ns,
                 &p.first_text,
                 &p.first_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )
@@ -166,7 +166,7 @@ pub fn evaluate_corroboration_precision_suite(
                 &ns,
                 &p.second_text,
                 &p.second_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:10:00Z",
             )
@@ -199,7 +199,7 @@ pub fn evaluate_corroboration_precision_suite(
                 &ns,
                 &n.first_text,
                 &n.first_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )
@@ -209,7 +209,7 @@ pub fn evaluate_corroboration_precision_suite(
                 &ns,
                 &n.second_text,
                 &n.second_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:10:00Z",
             )

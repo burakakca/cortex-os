@@ -14,6 +14,7 @@ use crate::harnesses::agy_transcript::{
 };
 use crate::harnesses::transcript_sync::{
     open_verified_harness_transcript, read_and_extract_verified_transcript_turn,
+    verified_origin_for_harness,
 };
 use crate::harnesses::HarnessId;
 use crate::hook_gemini::open_verified_gemini_transcript;
@@ -46,7 +47,11 @@ pub(crate) enum TranscriptSyncOutcome {
 
 enum VerifiedClientOpen {
     SingleHarness(crate::harnesses::transcript_sync::VerifiedTranscriptHandle),
-    LegacyAgy(std::fs::File, PathBuf),
+    LegacyAgy {
+        file: std::fs::File,
+        canonical_home: PathBuf,
+        canonical_path: PathBuf,
+    },
     LegacyGemini,
 }
 
@@ -84,10 +89,10 @@ fn resolve_local_watermark_for_path(
         .map_err(|e| format!("watermark lookup failed: {e}"))?
     {
         Some((stored_path, off)) => {
-            let stored_canon = std::fs::canonicalize(&stored_path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(stored_path);
-            if !stored_canon.is_empty() && stored_canon != canon_str {
+            if !stored_path.is_empty()
+                && !canon_str.is_empty()
+                && !cortex_core::platform_canonical_paths_equal(&stored_path, canon_str)
+            {
                 Ok(0)
             } else {
                 Ok(off.max(0) as u64)
@@ -131,7 +136,21 @@ pub(crate) fn sync_verified_transcript_turn_classified(
             home_dir,
             conversation_id,
         ) {
-            Ok((f, canon)) => VerifiedClientOpen::LegacyAgy(f, canon),
+            Ok((file, canonical_home, canonical_path)) => VerifiedClientOpen::LegacyAgy {
+                file,
+                canonical_home,
+                canonical_path,
+            },
+            Err(agy_err)
+                if cortex_core::is_antigravity_transcript_surface_path(
+                    transcript_path,
+                    home_dir,
+                ) =>
+            {
+                return TranscriptSyncOutcome::ErrorOrTimeout(format!(
+                    "PermissionDenied: antigravity transcript verification failed: {agy_err}"
+                ));
+            }
             Err(agy_err) => match open_verified_gemini_transcript(transcript_path, home_dir) {
                 Ok(_f) => VerifiedClientOpen::LegacyGemini,
                 Err(gem_err) => {
@@ -308,6 +327,12 @@ fn sync_verified_transcript_local_db(
                 saved_offset,
                 Some(workspace),
             )?;
+            let ingest_origin = verified_origin_for_harness(
+                handle.harness,
+                &handle.canonical_home,
+                &handle.canonical_path,
+                &turn.opencode_embedded_session,
+            );
             let mut accepted = 0usize;
             for utt in turn.utterances {
                 let outcomes = engine
@@ -315,7 +340,7 @@ fn sync_verified_transcript_local_db(
                         &ns,
                         &utt,
                         conversation_id,
-                        IngestOrigin::AutoIngestHook,
+                        ingest_origin.clone(),
                         origin_trace_id.as_deref(),
                         &now_iso,
                     )
@@ -360,8 +385,12 @@ fn sync_verified_transcript_local_db(
             let _ = engine.persist_snapshot();
             Ok((accepted, delta.next_watermark))
         }
-        VerifiedClientOpen::LegacyAgy(mut file, canon_path) => {
-            let canon_str = canon_path.to_string_lossy().into_owned();
+        VerifiedClientOpen::LegacyAgy {
+            mut file,
+            canonical_home,
+            canonical_path,
+        } => {
+            let canon_str = canonical_path.to_string_lossy().into_owned();
             let saved_offset =
                 resolve_local_watermark_for_path(&engine, conversation_id, &ns, &canon_str)?;
             if !engine.embedder().is_neural_e5() || is_subagent {
@@ -370,6 +399,12 @@ fn sync_verified_transcript_local_db(
             let (utterances, next_offset, _) =
                 read_and_extract_antigravity_utterances_from_file(&mut file, saved_offset)
                     .map_err(|e| format!("bounded transcript read failed: {e}"))?;
+            let ingest_origin = verified_origin_for_harness(
+                HarnessId::Antigravity,
+                &canonical_home,
+                &canonical_path,
+                &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+            );
 
             let mut accepted = 0usize;
             for utt in utterances {
@@ -378,7 +413,7 @@ fn sync_verified_transcript_local_db(
                         &ns,
                         &utt,
                         conversation_id,
-                        IngestOrigin::AutoIngestHook,
+                        ingest_origin.clone(),
                         origin_trace_id.as_deref(),
                         &now_iso,
                     )
@@ -587,7 +622,7 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
             &ns,
             text,
             session_id,
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::CliText,
             effective_origin_trace_id.as_deref(),
             &now_iso,
         ) {
@@ -1022,5 +1057,87 @@ mod m14_tests {
             },
         ];
         assert_eq!(count_accepted_ugate_outcomes(&outcomes), 2);
+    }
+
+    #[test]
+    fn memory_rejects_foreign_antigravity_without_legacy_gemini_and_preserves_case_variant_watermark() {
+        let root = std::env::temp_dir().join(format!(
+            "cx_memory_prov_wm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let ws = root.join("repo");
+        fs::create_dir_all(&ws).unwrap();
+
+        let agy_log = home
+            .join(".gemini/antigravity/brain/conv-victim/.system_generated/logs/Transcript.jsonl");
+        fs::create_dir_all(agy_log.parent().unwrap()).unwrap();
+        fs::write(
+            &agy_log,
+            "{\"role\":\"user\",\"content\":\"Always validate TLS certs.\"}\n",
+        )
+        .unwrap();
+
+        // 1. Omitted-harness foreign Antigravity path must fail closed on antigravity verifier
+        // without falling through to LegacyGemini.
+        let outcome = sync_verified_transcript_turn_classified(
+            &ws,
+            &home,
+            &agy_log,
+            "conv-attacker",
+            None,
+            false,
+            Some(root.join("missing.sock")),
+            None,
+            None,
+        );
+        match outcome {
+            TranscriptSyncOutcome::ErrorOrTimeout(msg) => {
+                assert!(
+                    msg.contains("antigravity") && !msg.contains("gemini:"),
+                    "rejected Antigravity path must not fall through to LegacyGemini: {msg}"
+                );
+            }
+            other => panic!("expected ErrorOrTimeout, got {other:?}"),
+        }
+
+        // 2. Watermark resolver preserves offset across `/private/var` <-> `/var` and
+        // macOS/Windows case/NFC variants without calling `fs::canonicalize` or resetting to 0.
+        let eng = cortex_core::CortexEngine::open_in_memory().unwrap();
+        let ns = "ws:wm-case";
+        let stored_path = "/private/var/tmp/home/.gemini/antigravity/brain/conv-1/.system_generated/logs/Transcript.jsonl";
+        {
+            let conn = eng.cortex_pool().acquire().unwrap();
+            cortex_core::db::upsert_transcript_watermark(
+                &conn,
+                "conv-1",
+                ns,
+                stored_path,
+                512,
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+        }
+        let queried_same_alias = "/var/tmp/home/.gemini/antigravity/brain/conv-1/.system_generated/logs/Transcript.jsonl";
+        assert_eq!(
+            resolve_local_watermark_for_path(&eng, "conv-1", ns, queried_same_alias).unwrap(),
+            512
+        );
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            let queried_lower = "/var/tmp/home/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl";
+            assert_eq!(
+                resolve_local_watermark_for_path(&eng, "conv-1", ns, queried_lower).unwrap(),
+                512,
+                "case-insensitive filesystem must preserve watermark across casing variants"
+            );
+        }
+        let different_file = "/var/tmp/home/.gemini/antigravity/brain/conv-1/.system_generated/logs/other.jsonl";
+        assert_eq!(
+            resolve_local_watermark_for_path(&eng, "conv-1", ns, different_file).unwrap(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

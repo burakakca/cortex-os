@@ -171,29 +171,34 @@ pub fn normalize_unicode_nfc_path(path: &str) -> String {
 // Strict Target & Session-ID Validation (`TM-05`, `TM-10`, `TM-12`, `TM-21`, `TM-26`)
 // ============================================================================
 
-/// Reject empty, wildcard, or sentinel default session IDs (`TM-21`).
+/// Reject empty, oversized, wildcard/path-separator, forbidden-control, or sentinel default
+/// session IDs (SSOT across grants, hooks, harnesses, and shadow corroboration).
 pub fn is_valid_harness_session_id(session_id: &str) -> bool {
+    if contains_forbidden_terminal_chars(session_id) || session_id.chars().any(char::is_control) {
+        return false;
+    }
     let trimmed = session_id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 256
-        || contains_forbidden_terminal_chars(trimmed)
-        || trimmed.contains('*')
+        || matches!(trimmed, "." | "..")
+        || trimmed.chars().any(|c| matches!(c, '*' | '?' | '/' | '\\'))
     {
         return false;
     }
     let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("unverified:") || low.ends_with("-default-session") {
+        return false;
+    }
     !matches!(
         low.as_str(),
-        "agy-default-session"
-            | "gemini-default-session"
-            | "claude-default-session"
-            | "cursor-default-session"
-            | "opencode-default-session"
-            | "pi-default-session"
-            | "default-session"
+        "default-session"
             | "default"
+            | "cli-ingest-text"
+            | "cli-ingest-session"
+            | "gemini-session"
             | "none"
             | "null"
+            | "undefined"
             | "unknown"
     )
 }

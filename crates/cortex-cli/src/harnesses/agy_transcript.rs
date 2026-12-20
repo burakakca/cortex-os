@@ -55,7 +55,7 @@ pub fn is_verified_antigravity_artifact_target(
 /// Open an Antigravity `.jsonl` transcript under `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-acp}/`
 /// with `O_NOFOLLOW | O_NONBLOCK` + EUID verification.
 pub fn open_verified_antigravity_transcript(raw_path: &Path, home_dir: &Path) -> io::Result<File> {
-    open_verified_antigravity_transcript_inner(raw_path, home_dir, None).map(|(f, _)| f)
+    open_verified_antigravity_transcript_inner(raw_path, home_dir, None).map(|(f, _, _)| f)
 }
 
 /// Open an Antigravity `.jsonl` transcript with `O_NOFOLLOW | O_NONBLOCK`, EUID verification,
@@ -71,16 +71,16 @@ pub fn open_verified_antigravity_transcript_for_conversation(
         home_dir,
         expected_conversation_id,
     )
-    .map(|(f, _)| f)
+    .map(|(f, _, _)| f)
 }
 
 /// Open a verified Antigravity `.jsonl` transcript with mandatory `conversation_id` path binding,
-/// returning both the `O_NOFOLLOW` descriptor and its verified canonical path.
+/// returning the `O_NOFOLLOW` descriptor, canonical `$HOME`, and verified canonical path.
 pub(crate) fn open_verified_antigravity_transcript_for_conversation_with_path(
     raw_path: &Path,
     home_dir: &Path,
     expected_conversation_id: &str,
-) -> io::Result<(File, PathBuf)> {
+) -> io::Result<(File, PathBuf, PathBuf)> {
     open_verified_antigravity_transcript_inner(raw_path, home_dir, Some(expected_conversation_id))
 }
 
@@ -88,7 +88,7 @@ fn open_verified_antigravity_transcript_inner(
     raw_path: &Path,
     home_dir: &Path,
     expected_conversation_id: Option<&str>,
-) -> io::Result<(File, PathBuf)> {
+) -> io::Result<(File, PathBuf, PathBuf)> {
     if raw_path
         .components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
@@ -154,7 +154,7 @@ fn open_verified_antigravity_transcript_inner(
     };
     if let Some(raw_cid) = expected_conversation_id {
         let expected_cid = raw_cid.trim();
-        if !is_valid_harness_session_id(expected_cid) || conv_dir.to_str() != Some(expected_cid) {
+        if !is_valid_harness_session_id(raw_cid) || conv_dir.to_str() != Some(expected_cid) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Antigravity transcript conversation directory does not match verified conversation_id",
@@ -198,14 +198,17 @@ fn open_verified_antigravity_transcript_inner(
             "transcript descriptor is not a regular file owned by current EUID",
         ));
     }
-    let canon_leaf = fs::canonicalize(&leaf)?;
+    // Derive canonical path from `canon_home.join(&rel)` without a second TOCTOU open: every
+    // ancestor segment in `rel` was verified non-symlink/EUID above and `leaf` was opened with
+    // `O_NOFOLLOW | O_NONBLOCK`.
+    let canon_leaf = canon_home.join(&rel);
     if !canon_leaf.starts_with(&canon_home) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "canonical transcript path escaped home directory",
         ));
     }
-    Ok((file, canon_leaf))
+    Ok((file, canon_home, canon_leaf))
 }
 
 /// Stream complete newline-terminated JSONL lines starting at `saved_offset` (skipping lines

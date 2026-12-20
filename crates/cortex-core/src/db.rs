@@ -79,7 +79,7 @@ pub use shadow_ops::{
     ShadowCandidateRow, ShadowPromotionRequest, ShadowPromotionResult, ShadowRelatedEvidence,
     ShadowUpsertInput, ShadowUpsertOutcome, canonicalize_shadow_utc_iso, decode_embedding_q8,
     encode_embedding_q8, get_shadow_candidate_by_namespace_and_id,
-    get_unpromoted_active_shadow_candidate_by_id, list_shadow_candidates,
+    get_unpromoted_active_shadow_candidate_by_id, is_shadow_promotion_live, list_shadow_candidates,
     prune_expired_shadow_candidates, stage_shadow_promotion,
     upsert_or_corroborate_shadow_candidate, upsert_or_corroborate_shadow_candidate_with_stats,
 };

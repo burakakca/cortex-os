@@ -8,6 +8,7 @@ use crate::schema_v5::{
     SHADOW_MAX_ROWS_PER_NAMESPACE, SHADOW_MAX_UNCORROBORATED_PER_SESSION,
     SHADOW_PROMOTE_HIT_THRESHOLD,
 };
+use crate::ugate::session_provenance::is_unverified_shadow_session_id;
 use rusqlite::{Connection, params};
 
 fn canonicalize_row_ts_for_cmp(raw: &str) -> String {
@@ -75,6 +76,11 @@ impl CapRowMeta {
 /// single namespace scan and canonical UTC timestamp + normalized score ordering (immune to
 /// legacy `.nnnnnnnnnZ` / space-separated ASCII collation drift).
 ///
+/// When `recycling_candidate_id` is `Some(id)`, that existing row will be overwritten in place
+/// (zero net increase against the 256-row namespace cap) while still enforcing the 32-row
+/// per-session uncorroborated quota for `session_id` (grouping all unverified sentinel rows
+/// together under the shared unverified quota).
+///
 /// Returns `Ok(true)` when room is available (evicting only after both caps validate: strictly
 /// weaker own rows at the 32-row per-session quota, and unprotected non-strictly-higher-ranked
 /// rows at the 256-row namespace cap), or `Ok(false)` when the insert must be skipped
@@ -85,8 +91,10 @@ pub(super) fn enforce_namespace_row_cap(
     session_id: &str,
     canon_now: &str,
     decision_score: f64,
+    recycling_candidate_id: Option<&str>,
 ) -> rusqlite::Result<bool> {
     let new_score = normalize_score_for_cmp(decision_score);
+    let session_is_unverified = is_unverified_shadow_session_id(session_id);
     let mut stmt = conn.prepare(
         "SELECT candidate_id, first_session_id, hit_count,
                 promoted_mutation_id IS NOT NULL, updated_at, decision_score
@@ -116,7 +124,14 @@ pub(super) fn enforce_namespace_row_cap(
         .iter()
         .enumerate()
         .filter(|(_, r)| {
-            r.first_session_id == session_id && r.hit_count == 1 && !r.has_promoted_mutation
+            recycling_candidate_id != Some(r.candidate_id.as_str())
+                && r.hit_count == 1
+                && !r.has_promoted_mutation
+                && if session_is_unverified {
+                    is_unverified_shadow_session_id(&r.first_session_id)
+                } else {
+                    r.first_session_id == session_id
+                }
         })
         .map(|(i, _)| i)
         .collect();
@@ -144,9 +159,16 @@ pub(super) fn enforce_namespace_row_cap(
         }
     }
 
-    let remaining_after_own = rows.len().saturating_sub(evicted_count);
+    let recycling_in_table = recycling_candidate_id
+        .is_some_and(|rid| rows.iter().any(|r| r.candidate_id == rid));
+    let remaining_after_own = rows
+        .len()
+        .saturating_sub(evicted_count)
+        .saturating_sub(usize::from(recycling_in_table));
     if remaining_after_own >= SHADOW_MAX_ROWS_PER_NAMESPACE {
-        let mut rem_indices: Vec<usize> = (0..rows.len()).filter(|&i| !evicted[i]).collect();
+        let mut rem_indices: Vec<usize> = (0..rows.len())
+            .filter(|&i| !evicted[i] && recycling_candidate_id != Some(rows[i].candidate_id.as_str()))
+            .collect();
         rem_indices.sort_by(|&a, &b| {
             let (ra, rb) = (&rows[a], &rows[b]);
             ra.is_protected()
