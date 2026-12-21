@@ -1,5 +1,5 @@
 //! OS service stop/start/refresh/preflight coordination for `cortex upgrade --restart-service`
-//! and `--refresh-service-unit` (`DF-12`, `ADR-0001`, `Wave 2` Phase 5).
+//! and `--refresh-service-unit` (`ADR-0001`).
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +7,7 @@ use super::service_cmd::{ServicePlatform, build_service_units, inspect_service_s
 use super::service_lifecycle::{
     ServiceHelloProbe, inspect_installed_service_bin, probe_daemon_hello_mismatch,
     service_unit_bin_differs_from_current, start_installed_service_verified,
-    verify_service_units_regular,
+    verify_service_units_regular, verify_socket_path_safe,
 };
 use crate::exit_codes::CanonicalExitCode;
 use crate::harnesses::io_safe::{
@@ -260,12 +260,7 @@ pub fn inspect_upgrade_restart_plan_with_refresh(
     current_bin: Option<&Path>,
     refresh_service_unit: bool,
 ) -> Result<UpgradeRestartPlan, String> {
-    if fs::symlink_metadata(socket_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlinked daemon socket path `{}`",
-            socket_path.display()
-        ));
-    }
+    verify_socket_path_safe(socket_path)?;
     let status = inspect_service_status(platform, home_dir, cortex_home, socket_path);
     verify_service_units_regular(&status.unit_paths)?;
     let installed_bin = inspect_installed_service_bin(platform, &status.unit_paths)?;
@@ -434,14 +429,31 @@ pub(super) fn maybe_restart_service_after_success(
         socket_path,
         uid,
     ) {
-        Ok((detail, listening)) => Some(json!({
-            "attempted": true,
-            "started": true,
-            "daemon_listening": listening,
-            "detail": detail,
-            "unit_refreshed": unit_refreshed,
-            "refreshed_bin": refreshed_bin,
-        })),
+        Ok((detail, listening)) => {
+            if !listening {
+                let log_hint = match rp.platform {
+                    ServicePlatform::MacOsLaunchd => format!(
+                        "inspect `{}`",
+                        cortex_home.join("run/serve.stderr.log").display()
+                    ),
+                    ServicePlatform::LinuxSystemd => {
+                        "inspect `journalctl --user -u cortex-serve.service`".to_string()
+                    }
+                };
+                eprintln!(
+                    "warning: upgrade succeeded, but cortex service did not become ready on `{}` ({log_hint}); run `cortex service status`",
+                    socket_path.display()
+                );
+            }
+            Some(json!({
+                "attempted": true,
+                "started": listening,
+                "daemon_listening": listening,
+                "detail": detail,
+                "unit_refreshed": unit_refreshed,
+                "refreshed_bin": refreshed_bin,
+            }))
+        }
         Err(msg) => {
             eprintln!(
                 "warning: upgrade succeeded, but restarting cortex service failed: {msg}; run `cortex service start` manually"
@@ -458,7 +470,7 @@ pub(super) fn maybe_restart_service_after_success(
 }
 
 /// Fail-fast pre-TTY check verifying no live `cortex serve` daemon is listening on
-/// `opts.effective_socket_path()` before prompting for the 4-digit `/dev/tty` PIN (`DF-12`).
+/// `opts.effective_socket_path()` before prompting for the 4-digit `/dev/tty` PIN.
 pub fn preflight_daemon_not_listening_before_tty(
     opts: &UpgradeOptions,
 ) -> Result<(), UpgradeError> {

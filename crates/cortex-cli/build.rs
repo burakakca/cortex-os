@@ -46,6 +46,129 @@ fn main() {
     println!("cargo:rustc-env=CORTEX_GIT_SHA={git_sha}");
     println!("cargo:rustc-env=CORTEX_GIT_DESCRIBE={git_describe}");
     println!("cargo:rustc-env=CORTEX_BUILD_VERSION={build_version}");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        emit_macos_embedded_info_plist(&pkg_version, &build_version);
+    }
+}
+
+/// Generate and link a minimal Mach-O `__TEXT,__info_plist` section into the `cortex` binary on
+/// macOS targets so TCC receives a stable bundle identifier (`com.cortex.serve`) and clear
+/// folder-usage explanations rather than a bare path-only executable prompt. Note that ad-hoc
+/// signatures still pin `CDHash` per build; binding the embedded plist stabilizes TCC tracking
+/// across restarts of the same binary and prepares the binary for Developer ID certificate signing.
+fn emit_macos_embedded_info_plist(pkg_version: &str, build_version: &str) {
+    let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
+        panic!("OUT_DIR must be set by Cargo when building macOS Info.plist");
+    };
+    let plist_path = out_dir.join("cortex-macos-Info.plist");
+    let plist_path_str = plist_path
+        .to_str()
+        .expect("OUT_DIR path must be valid UTF-8 for macOS __info_plist linking");
+    assert!(
+        !plist_path_str.chars().any(char::is_control),
+        "OUT_DIR path must not contain control characters"
+    );
+
+    let plist_xml = render_macos_info_plist(pkg_version, build_version);
+    let needs_write = fs::read_to_string(&plist_path)
+        .map(|existing| existing != plist_xml)
+        .unwrap_or(true);
+    if needs_write {
+        fs::write(&plist_path, plist_xml.as_bytes())
+            .expect("failed writing generated macOS Info.plist into OUT_DIR");
+    }
+
+    // Track the generated file so Cargo regenerates it if `OUT_DIR` is ever pruned.
+    println!("cargo:rerun-if-changed={plist_path_str}");
+
+    // Use `-Xlinker` rather than `-Wl,` so paths containing commas are forwarded verbatim as a
+    // single linker argument token, and pass `-adhoc_codesign` so both arm64 and x86_64 macOS
+    // binaries emit consistent ad-hoc Mach-O signatures. Scoped strictly to `--bin cortex`.
+    println!("cargo:rustc-link-arg-bin=cortex=-Xlinker");
+    println!("cargo:rustc-link-arg-bin=cortex=-sectcreate");
+    println!("cargo:rustc-link-arg-bin=cortex=-Xlinker");
+    println!("cargo:rustc-link-arg-bin=cortex=__TEXT");
+    println!("cargo:rustc-link-arg-bin=cortex=-Xlinker");
+    println!("cargo:rustc-link-arg-bin=cortex=__info_plist");
+    println!("cargo:rustc-link-arg-bin=cortex=-Xlinker");
+    println!("cargo:rustc-link-arg-bin=cortex={plist_path_str}");
+    println!("cargo:rustc-link-arg-bin=cortex=-Xlinker");
+    println!("cargo:rustc-link-arg-bin=cortex=-adhoc_codesign");
+}
+
+/// Extract a strict Apple `CFBundleVersion` / `CFBundleShortVersionString` numeric tuple
+/// (`MAJOR.MINOR.PATCH`, 1-3 non-negative dot-separated integers, <= 18 chars) from `pkg_version`.
+fn apple_numeric_bundle_version(pkg_version: &str) -> String {
+    let core = pkg_version
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("0.0.0")
+        .trim();
+    let valid = !core.is_empty()
+        && core.len() <= 18
+        && core.split('.').count() <= 3
+        && core
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        core.to_string()
+    } else {
+        "0.0.0".to_string()
+    }
+}
+
+fn render_macos_info_plist(pkg_version: &str, build_version: &str) -> String {
+    let numeric_ver = xml_escape(&apple_numeric_bundle_version(pkg_version));
+    let full_ver = xml_escape(build_version);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>CORTEX-OS</string>
+    <key>CFBundleExecutable</key>
+    <string>cortex</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.cortex.serve</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>CORTEX-OS</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{numeric_ver}</string>
+    <key>CFBundleVersion</key>
+    <string>{numeric_ver}</string>
+    <key>CortexBuildVersion</key>
+    <string>{full_ver}</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>CORTEX-OS reads repository governance files (constitution, ADRs, policy lockfiles, and SCIP indexes) in your Documents folder to enforce workspace guardrails.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>CORTEX-OS reads repository governance files (constitution, ADRs, policy lockfiles, and SCIP indexes) on your Desktop to enforce workspace guardrails.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>CORTEX-OS reads repository governance files (constitution, ADRs, policy lockfiles, and SCIP indexes) in your Downloads folder to enforce workspace guardrails.</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn emit_git_rerun_directives(repo_root: &Path) {

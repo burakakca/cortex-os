@@ -15,6 +15,7 @@ pub mod common;
 pub mod consolidate_cmd;
 pub(crate) mod consolidate_shadow;
 pub mod daemon;
+pub mod daemon_detach;
 pub mod governance;
 pub mod hooks;
 pub(crate) mod hooks_common;
@@ -398,6 +399,10 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             scip_eval::run_eval_cli(args)
         }
         Commands::Serve(args) => {
+            if args.detach || args.stop || args.replace || args.json {
+                debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+                return daemon_detach::run_serve_detach_or_stop_cli(args);
+            }
             let compute_threads =
                 crate::runtime_init::resolve_compute_thread_budget(args.compute_threads);
             if let Err(e) = heavy_gate.get_or_try_init(|| init_cortex_runtimes(compute_threads)) {

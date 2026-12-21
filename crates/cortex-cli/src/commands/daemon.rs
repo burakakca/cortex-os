@@ -120,7 +120,12 @@ pub fn run_mcp_stdio_cli(args: McpStdioArgs, heavy_gate: &SubcommandLazyResource
 }
 
 pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
-    let rt = match build_tokio_runtime(args.workers) {
+    let workers = args.workers.unwrap_or(2);
+    if workers == 0 {
+        eprintln!("cortex serve error: `--workers` must be >= 1");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    let rt = match build_tokio_runtime(workers) {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("failed to build tokio runtime: {e}");
@@ -161,7 +166,7 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
         Some(&code_db_path),
         Some(&snapshot_path),
         Some(&snapshot_key_path),
-        args.workers.max(4),
+        workers.max(4),
     ) {
         Ok(eng) => Arc::new(eng),
         Err(e) => {

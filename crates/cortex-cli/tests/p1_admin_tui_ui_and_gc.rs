@@ -697,8 +697,19 @@ fn tui_snapshot_and_interactive_frames_strip_ansi_escapes_and_bidi_controls() {
     let store = AdminReadStore::open(&cortex_db, None, Some(&ws)).expect("open store");
     let ascii = run_tui_snapshot(&store, 30, false).expect("ascii snapshot");
     assert!(!ascii.as_bytes().contains(&0x1b), "snapshot ASCII MUST contain 0 ESC bytes: {ascii:?}");
-    assert!(!ascii.contains('\u{202E}'), "snapshot ASCII must strip Bidi RLO");
-    assert!(!ascii.contains("evil-osc"), "snapshot ASCII must strip OSC payload");
+    assert!(!ascii.as_bytes().contains(&0x07), "snapshot ASCII MUST contain 0 BEL bytes: {ascii:?}");
+    assert!(!ascii.contains('\u{202E}'), "snapshot ASCII must neutralize Bidi RLO");
+    // HITL Queue uses lossless terminal review escaping so attackers cannot hide text inside OSC/CSI payloads.
+    assert!(
+        ascii.contains("<U+001B>]0;evil-osc<U+0007>"),
+        "snapshot ASCII HITL queue must render OSC controls visibly without raw ESC/BEL: {ascii:?}"
+    );
+    assert!(
+        ascii.contains("<U+202E>RLO"),
+        "snapshot ASCII HITL queue must reveal Bidi RLO visibly: {ascii:?}"
+    );
+    // Rules & ADRs tab still strips APC/CSI escape payloads via `sanitize_terminal_text`.
+    assert!(!ascii.contains("apc"), "snapshot ASCII Rules tab must strip APC payload");
     assert!(ascii.contains("[1] Overview"));
     assert!(ascii.contains("[2] HITL Queue"));
     assert!(ascii.contains("[3] Rules & ADRs"));
@@ -718,9 +729,18 @@ fn tui_snapshot_and_interactive_frames_strip_ansi_escapes_and_bidi_controls() {
         100,
         30,
     );
-    assert!(!frame_hitl.contains("\x1b[31m"), "interactive frame must strip injected CSI");
-    assert!(!frame_hitl.contains("evil-osc"), "interactive frame must strip injected OSC");
-    assert!(!frame_hitl.contains('\u{202E}'), "interactive frame must strip Bidi RLO");
+    assert!(!frame_hitl.contains("\x1b[31m"), "interactive frame must neutralize injected CSI");
+    assert!(!frame_hitl.contains("\x1b]0;evil-osc"), "interactive frame must neutralize injected OSC");
+    assert!(!frame_hitl.as_bytes().contains(&0x07), "interactive frame must contain 0 BEL bytes");
+    assert!(
+        frame_hitl.contains("<U+001B>]0;evil-osc<U+0007>"),
+        "interactive HITL frame must render OSC controls visibly as <U+XXXX>: {frame_hitl:?}"
+    );
+    assert!(!frame_hitl.contains('\u{202E}'), "interactive frame must neutralize Bidi RLO");
+    assert!(
+        frame_hitl.contains("<U+202E>RLO"),
+        "interactive HITL frame must reveal Bidi RLO visibly: {frame_hitl:?}"
+    );
 
     let frame_rules = render_interactive_frame(
         &TuiAppState {
@@ -733,6 +753,7 @@ fn tui_snapshot_and_interactive_frames_strip_ansi_escapes_and_bidi_controls() {
         30,
     );
     assert!(!frame_rules.contains("\x1b[32m"), "interactive rules frame must strip injected CSI");
+    assert!(!frame_rules.contains("apc"), "interactive rules frame must strip injected APC");
 
     let exit = run_tui_cli_impl(Some(ws), Some(cortex_db), None, true, 30, true);
     assert_eq!(exit, std::process::ExitCode::from(0));

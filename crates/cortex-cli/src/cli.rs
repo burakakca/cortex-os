@@ -151,8 +151,8 @@ impl Commands {
     /// Enforce the 3-tier runtime capability policy (`ADR-0006` §2, `M2`):
     /// - `StatelessZeroDb`: strictly 0 `SqlitePool` opens AND 0 ML model loads (`ci-check`,
     ///   `synthesize-rule`, `doctor`, `calibrate`, `rules lint`, `rules pack list|verify|install|uninstall|sign`,
-    ///   `toolchain`, `spec`, `devcontainer`, `service`, `adr lint`/`audit`/`add`/`stamp` without `--db`,
-    ///   and all tool/prompt/`--self-test` hooks).
+    ///   `toolchain`, `spec`, `devcontainer`, `service`, `serve --detach|--stop`,
+    ///   `adr lint`/`audit`/`add`/`stamp` without `--db`, and all tool/prompt/`--self-test` hooks).
     /// - `SqliteOnlyZeroModel`: SQLite read/write allowed, strictly 0 ML model loads (`upgrade`,
     ///   `grant`, `audit`, `stats`, `tui --snapshot|--json`, `adr site`, `mcp-stdio`).
     /// - `LazyStatefulAllowed`: full SQLite + lazy single-load neural embedding runtime (`serve`,
@@ -300,8 +300,14 @@ impl Commands {
                     CommandInitPolicy::LazyStatefulAllowed
                 }
             }
-            Self::Serve(_)
-            | Self::Recall(_)
+            Self::Serve(args) => {
+                if args.detach || args.stop || args.replace || args.json {
+                    CommandInitPolicy::StatelessZeroDb
+                } else {
+                    CommandInitPolicy::LazyStatefulAllowed
+                }
+            }
+            Self::Recall(_)
             | Self::Status(_)
             | Self::Init(_)
             | Self::Bootstrap(_)
@@ -465,6 +471,19 @@ mod tests {
             serve.command.unwrap().init_policy(),
             CommandInitPolicy::LazyStatefulAllowed
         );
+        for stateless_serve in [
+            &["cortex", "serve", "--detach"][..],
+            &["cortex", "serve", "--detach", "--replace", "--json"][..],
+            &["cortex", "serve", "--stop"][..],
+            &["cortex", "serve", "--stop", "--json"][..],
+        ] {
+            let parsed = Cli::try_parse_from(stateless_serve).unwrap();
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::StatelessZeroDb,
+                "expected StatelessZeroDb for {stateless_serve:?}"
+            );
+        }
     }
 
     #[test]
