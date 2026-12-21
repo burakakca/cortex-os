@@ -23,9 +23,12 @@ use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_core::db::list_hitl_approvals_for_mutation;
 use cortex_core::db::nodes::{
-    get_hitl_mutation_row, get_node_by_namespace_and_uid, reject_hitl_mutation,
+    get_hitl_mutation_row, get_node_by_namespace_and_uid, reconstruct_node_at_revision_for_hitl,
+    reject_hitl_mutation_in_namespace, PendingHitlMutationRow,
 };
-use cortex_core::{AuditLedgerInput, AuditLedgerStore, MaintainersRegistry, PolicyLockfile};
+use cortex_core::{
+    AuditLedgerInput, AuditLedgerStore, MaintainersRegistry, NodeRecord, PolicyLockfile,
+};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::json;
 use sig_verify::{
@@ -172,6 +175,21 @@ fn upsert_hitl_veto_row(
     Ok(())
 }
 
+fn resolve_reject_target_node(
+    conn: &Connection,
+    row: &PendingHitlMutationRow,
+    live_node: NodeRecord,
+) -> rusqlite::Result<NodeRecord> {
+    if row.status == "REJECTED"
+        && live_node.rev_seq > row.target_rev_seq
+        && let Some(archived) =
+            reconstruct_node_at_revision_for_hitl(conn, &live_node, row.target_rev_seq)?
+    {
+        return Ok(archived);
+    }
+    Ok(live_node)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_reject_with_governance(
     conn: &mut Connection,
@@ -194,14 +212,17 @@ pub(crate) fn execute_reject_with_governance(
                 "cortex reject: mutation_id '{mutation_id}' or its target node not found"
             )));
         };
-        let Some(node) = get_node_by_namespace_and_uid(conn, &row.target_namespace, &row.target_uid)
-            .ok()
-            .flatten()
+        let Some(live_node) =
+            get_node_by_namespace_and_uid(conn, &row.target_namespace, &row.target_uid)
+                .ok()
+                .flatten()
         else {
             return Err(usage(format!(
                 "cortex reject: mutation_id '{mutation_id}' or its target node not found"
             )));
         };
+        let node = resolve_reject_target_node(conn, &row, live_node)
+            .map_err(|e| usage(format!("cortex reject: revision lookup failed: {e}")))?;
         (row, node)
     };
 
@@ -318,7 +339,10 @@ pub(crate) fn execute_reject_with_governance(
         let row = get_hitl_mutation_row(&tx, mutation_id)
             .map_err(|e| usage(e.to_string()))?
             .ok_or_else(|| usage(format!("cortex reject: mutation_id '{mutation_id}' not found")))?;
-        let current_node =
+        if let Err(msg) = ensure_target_within_workspace(ws, &row.target_namespace) {
+            return Err(tamper(msg));
+        }
+        let live_current_node =
             get_node_by_namespace_and_uid(&tx, &row.target_namespace, &row.target_uid)
                 .map_err(|e| usage(e.to_string()))?
                 .ok_or_else(|| {
@@ -327,6 +351,8 @@ pub(crate) fn execute_reject_with_governance(
                         row.target_uid
                     ))
                 })?;
+        let current_node = resolve_reject_target_node(&tx, &row, live_current_node)
+            .map_err(|e| usage(format!("cortex reject: revision lookup failed: {e}")))?;
         if hitl_node_content_blake3(&current_node) != content_blake3 {
             return Err(usage(format!(
                 "cortex reject: target node '{}' changed concurrently while verifying veto signature",
@@ -396,8 +422,14 @@ pub(crate) fn execute_reject_with_governance(
         )
         .map_err(|e| usage(format!("failed recording signed veto in hitl_approvals: {e}")))?;
 
-        let changed = reject_hitl_mutation(&tx, mutation_id, trust_utc, reason)
-            .map_err(|e| usage(format!("cortex reject failed: {e}")))?;
+        let changed = reject_hitl_mutation_in_namespace(
+            &tx,
+            &row.target_namespace,
+            mutation_id,
+            trust_utc,
+            reason,
+        )
+        .map_err(|e| usage(format!("cortex reject failed: {e}")))?;
         if !changed {
             return Err(usage(format!(
                 "cortex reject: mutation_id '{mutation_id}' not found or not PENDING"
@@ -427,8 +459,14 @@ pub(crate) fn execute_reject_with_governance(
         )));
     }
 
-    let changed = reject_hitl_mutation(conn, mutation_id, trust_utc, reason)
-        .map_err(|e| usage(format!("cortex reject failed: {e}")))?;
+    let changed = reject_hitl_mutation_in_namespace(
+        conn,
+        &pre_row.target_namespace,
+        mutation_id,
+        trust_utc,
+        reason,
+    )
+    .map_err(|e| usage(format!("cortex reject failed: {e}")))?;
     if !changed {
         return Err(usage(format!(
             "cortex reject: mutation_id '{mutation_id}' not found or not PENDING"
@@ -739,7 +777,29 @@ mod tests {
         assert_eq!(v_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
         assert!(v_msg.contains("UNAUTHORIZED_VETOER"), "{v_msg}");
 
-        // 4. Valid `cortex-hitl-reject-v1` sig from `alice-sec` (role=security) -> REJECTED atomically!
+        // Pre-sign the `cortex-hitl-reject-v1` SSHSIG BEFORE rejection archives the node (and
+        // verify non-NULL `valid_until` on the target node so `node_revisions.valid_until` cannot
+        // silently corrupt the pre-rejection content hash on replay).
+        conn.execute(
+            "UPDATE nodes SET valid_until = '2027-11-20T00:00:00Z' WHERE namespace = ?1 AND uid = ?2",
+            params![&ws_ns, &node.uid],
+        )
+        .expect("set valid_until");
+        let pre_reject_node =
+            get_node_by_namespace_and_uid(&conn, &ws_ns, &node.uid).unwrap().unwrap();
+        let pre_content_blake3 = hitl_node_content_blake3(&pre_reject_node);
+        let pre_signed_sig = cortex_core::maintainers::sign_hitl_reject_sshsig(
+            &priv_sec,
+            "MUT-REJ-1",
+            &node.uid,
+            &pre_content_blake3,
+            "alice-sec",
+        )
+        .expect("pre-sign veto sig");
+        let pre_signed_sig_file = dir.join("alice_veto.sig");
+        fs::write(&pre_signed_sig_file, &pre_signed_sig).expect("write sig file");
+
+        // 4. Valid pre-signed `cortex-hitl-reject-v1` sig from `alice-sec` -> REJECTED + ARCHIVED atomically!
         let res = execute_reject_with_governance(
             &mut conn,
             &ws,
@@ -751,7 +811,7 @@ mod tests {
             Some(&reg),
             &RejectSigningOptions {
                 signer: Some("alice-sec".into()),
-                sign_key: Some(priv_sec.clone()),
+                sig: Some(pre_signed_sig.clone()),
                 ..Default::default()
             },
             trust_utc,
@@ -763,30 +823,54 @@ mod tests {
 
         let mut_row = get_hitl_mutation_row(&conn, "MUT-REJ-1").expect("row").expect("exists");
         assert_eq!(mut_row.status, "REJECTED");
+        let archived_node =
+            get_node_by_namespace_and_uid(&conn, &ws_ns, &node.uid).unwrap().unwrap();
+        assert_eq!(archived_node.stage_status, StageStatus::Archived);
+        assert_eq!(archived_node.rev_seq, pre_reject_node.rev_seq + 1);
+        assert!(archived_node.valid_from.as_str() > pre_reject_node.valid_from.as_str());
+        assert_eq!(
+            archived_node.valid_until.as_deref(),
+            Some("2027-11-20T00:00:00Z")
+        );
         let rows = list_hitl_approvals_for_mutation(&conn, "MUT-REJ-1").expect("approvals");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].reviewer_id, "alice-sec");
         assert_eq!(rows[0].channel, MAINTAINER_VETO_SSHSIG_CHANNEL);
 
-        // 5. Idempotent retry by `alice-sec` succeeds cleanly!
-        let replay = execute_reject_with_governance(
-            &mut conn,
-            &ws,
-            "MUT-REJ-1",
-            "local_human_cli",
-            "CSRF bypass forbidden",
-            "tty_pin_verified",
-            None,
-            Some(&reg),
-            &RejectSigningOptions {
+        // 5. Idempotent replay with the EXACT pre-signed `--sig` AND `--sig-file` (and `--sign-key`)
+        //    AFTER archival succeeds cleanly via pre-tx + in-tx `node_revisions` overlay!
+        for replay_opts in [
+            RejectSigningOptions {
+                signer: Some("alice-sec".into()),
+                sig: Some(pre_signed_sig),
+                ..Default::default()
+            },
+            RejectSigningOptions {
+                signer: Some("alice-sec".into()),
+                sig_file: Some(pre_signed_sig_file),
+                ..Default::default()
+            },
+            RejectSigningOptions {
                 signer: Some("alice-sec".into()),
                 sign_key: Some(priv_sec),
                 ..Default::default()
             },
-            trust_utc,
-        )
-        .expect("idempotent retry succeeds");
-        assert!(replay.idempotent_replay);
+        ] {
+            let replay = execute_reject_with_governance(
+                &mut conn,
+                &ws,
+                "MUT-REJ-1",
+                "local_human_cli",
+                "CSRF bypass forbidden",
+                "tty_pin_verified",
+                None,
+                Some(&reg),
+                &replay_opts,
+                trust_utc,
+            )
+            .expect("idempotent retry after archival succeeds");
+            assert!(replay.idempotent_replay);
+        }
 
         // 6. Solo dev (`maintainers.toml` absent) with `policy.lock.json` floor=2 -> refused!
         let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);

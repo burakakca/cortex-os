@@ -9,6 +9,9 @@ pub mod precision;
 pub mod schema;
 
 pub use precision::{
+    MAX_SILENT_FALSE_CORROBORATION_RATE, MAX_TOPIC_NEIGHBOUR_FALSE_PROMOTION_RATE,
+    MAX_TOPIC_NEIGHBOUR_FALSE_PROMOTION_RATE_PER_LANG, MAX_UNIT_CHANGE_CORROBORATION_RATE,
+    MIN_CORROBORATION_PRECISION_POSITIVE_RECALL, check_corroboration_precision_gates,
     evaluate_corroboration_precision_suite, evaluate_corroboration_precision_with_embedder,
 };
 pub use schema::{
@@ -188,7 +191,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                             passive_ns,
                             cleaned,
                             &format!("passive-sess-{idx}"),
-                            IngestOrigin::AutoIngestHook,
+                            IngestOrigin::Eval,
                             None,
                             "2026-11-27T12:00:00Z",
                         )
@@ -232,7 +235,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                 &ns,
                 &s.incoming_text,
                 "sess-route-1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )
@@ -294,7 +297,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                 &ns,
                 &c.first_text,
                 &c.first_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )
@@ -304,7 +307,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                 &ns,
                 &c.subagent_text,
                 &c.subagent_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 Some(&c.subagent_trace_id),
                 "2026-11-27T12:05:00Z",
             )
@@ -314,7 +317,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                 &ns,
                 &c.second_text,
                 &c.second_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:10:00Z",
             )
@@ -374,7 +377,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                                 unseen_ns,
                                 cleaned,
                                 &format!("unseen-sess-{idx}"),
-                                IngestOrigin::AutoIngestHook,
+                                IngestOrigin::Eval,
                                 None,
                                 "2026-11-27T12:00:00Z",
                             )
@@ -407,7 +410,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
                     &ns,
                     &s.incoming_text,
                     "sess-unseen-route-1",
-                    IngestOrigin::AutoIngestHook,
+                    IngestOrigin::Eval,
                     None,
                     "2026-11-27T12:00:00Z",
                 )
@@ -482,15 +485,27 @@ pub fn run_ugate_v2_benchmark_with_embedder(
         ));
     }
 
-    // Report-only corroboration precision telemetry (never pushes blocking CI gate failures).
+    // Blocking `neural_semantic` corroboration precision gate (`ADR-20261219-DF5688` §4):
+    // fail closed if `eval/ugate_v2_corroboration_precision.json` is absent, invalid, or violates
+    // any hard invariant or statistical threshold.
     let corroboration_precision = match sibling_precision {
-        Some((ref prec, ref prec_blake3)) => Some(precision::evaluate_corroboration_precision_suite(
-            prec,
-            prec_blake3,
-            Arc::clone(&embedder),
-            None,
-        )?),
-        None => None,
+        Some((ref prec, ref prec_blake3)) => {
+            let prec_report = precision::evaluate_corroboration_precision_suite(
+                prec,
+                prec_blake3,
+                Arc::clone(&embedder),
+                None,
+            )?;
+            failures.extend(precision::check_corroboration_precision_gates(&prec_report));
+            Some(prec_report)
+        }
+        None => {
+            failures.push(format!(
+                "missing required corroboration precision benchmark under neural_semantic: {}",
+                sibling_precision_path.display()
+            ));
+            None
+        }
     };
 
     Ok((
@@ -630,5 +645,89 @@ mod tests {
         );
         assert_eq!(prov.train_count, bench.train.len());
         assert_eq!(prov.val_count, bench.val.len());
+    }
+
+    #[test]
+    fn neural_semantic_fails_closed_when_precision_benchmark_is_missing_or_violated() {
+        struct MockNeuralEvalEmbedder;
+        impl Embedder for MockNeuralEvalEmbedder {
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn model_id(&self) -> &str {
+                cortex_core::MODEL_ID_CANDLE_F16
+            }
+            fn dim(&self) -> usize {
+                DECISION_HEAD_INPUT_DIM
+            }
+            fn embed_query(&self, _query: &str) -> Vec<f32> {
+                let mut v = vec![0.0f32; DECISION_HEAD_INPUT_DIM];
+                v[0] = 1.0;
+                v
+            }
+            fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+                self.embed_query(&format!("{title} {body}"))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cx_ugate_v2_prec_gate_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src_main = workspace_root()
+            .join("eval")
+            .join(DEFAULT_UGATE_V2_BENCHMARK_FILENAME);
+        let dst_main = tmp.join(DEFAULT_UGATE_V2_BENCHMARK_FILENAME);
+        fs::copy(&src_main, &dst_main).unwrap();
+
+        // 1. Missing sibling `ugate_v2_corroboration_precision.json` MUST fail closed under `neural_semantic`.
+        let embedder: Arc<dyn Embedder> = Arc::new(MockNeuralEvalEmbedder);
+        let (sum_missing, fail_missing) =
+            run_ugate_v2_benchmark_with_embedder(&dst_main, Arc::clone(&embedder))
+                .expect("runs and records missing precision failure");
+        assert_eq!(sum_missing.gate_profile, "neural_semantic");
+        assert!(!sum_missing.passed);
+        assert!(sum_missing.corroboration_precision.is_none());
+        assert!(
+            fail_missing
+                .iter()
+                .any(|f| f.contains("missing required corroboration precision benchmark")),
+            "expected fail-closed missing precision failure, got {fail_missing:?}"
+        );
+
+        // 2. Malformed sibling JSON MUST fail closed with `Err`.
+        let dst_prec = tmp.join(DEFAULT_UGATE_V2_CORROBORATION_PRECISION_FILENAME);
+        fs::write(&dst_prec, "{not valid json").unwrap();
+        assert!(
+            run_ugate_v2_benchmark_with_embedder(&dst_main, Arc::clone(&embedder)).is_err(),
+            "malformed precision JSON must fail closed"
+        );
+
+        // 3. Present precision suite under `neural_semantic` emits `report_only: false` and
+        //    pushes blocking precision gate failures into `failures` when thresholds fail.
+        let src_prec = workspace_root()
+            .join("eval")
+            .join(DEFAULT_UGATE_V2_CORROBORATION_PRECISION_FILENAME);
+        fs::copy(&src_prec, &dst_prec).unwrap();
+        let (sum_present, fail_present) =
+            run_ugate_v2_benchmark_with_embedder(&dst_main, embedder)
+                .expect("runs with precision suite");
+        let prec = sum_present
+            .corroboration_precision
+            .as_ref()
+            .expect("precision report populated");
+        assert!(!prec.report_only);
+        assert!(!sum_present.passed);
+        assert!(
+            fail_present
+                .iter()
+                .any(|f| f.contains("corroboration precision")),
+            "expected blocking corroboration precision failures: {fail_present:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

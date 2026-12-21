@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
-pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
+fn extract_raw_hook_session_id(payload: &Value) -> Option<&str> {
     [
         "conversationId",
         "conversation_id",
@@ -26,36 +26,25 @@ pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
         payload
             .get(k)
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
     })
-    .map(ToOwned::to_owned)
+}
+
+pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
+    extract_raw_hook_session_id(payload).map(|s| s.trim().to_string())
 }
 
 pub(crate) fn is_verified_session_id(s: &str) -> bool {
-    if s.is_empty() || s.len() > 512 {
-        return false;
-    }
-    if s.chars().any(|c| c.is_control() || matches!(c, '*' | '?' | '/' | '\\')) {
-        return false;
-    }
-    let low = s.to_ascii_lowercase();
-    !matches!(
-        low.as_str(),
-        "agy-default-session"
-            | "gemini-default-session"
-            | "default-session"
-            | "default"
-            | "null"
-            | "undefined"
-            | "none"
-    ) && !low.ends_with("-default-session")
+    cortex_core::grants::is_valid_harness_session_id(s)
 }
 
 /// Extract a verified top-level harness `session_id` / `conversation_id`,
-/// rejecting empty strings, control/wildcard characters, and sentinel defaults (`TM-21`).
+/// rejecting empty strings, control/wildcard characters (including leading/trailing control
+/// characters prior to trimming), and sentinel defaults (`TM-21`).
 pub fn extract_verified_hook_session_id(payload: &Value) -> Option<String> {
-    extract_hook_session_id(payload).filter(|s| is_verified_session_id(s))
+    extract_raw_hook_session_id(payload)
+        .filter(|raw| is_verified_session_id(raw))
+        .map(|raw| raw.trim().to_string())
 }
 
 fn parse_nonzero_epoch_value(v: &Value) -> Option<String> {
@@ -572,5 +561,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn extract_verified_hook_session_id_rejects_leading_and_trailing_control_chars() {
+        assert_eq!(
+            extract_verified_hook_session_id(&json!({ "conversationId": "conv-1\n" })),
+            None
+        );
+        assert_eq!(
+            extract_verified_hook_session_id(&json!({ "session_id": "\tconv-1\u{0085}" })),
+            None
+        );
+        assert_eq!(
+            extract_verified_hook_session_id(&json!({ "conversationId": "  conv-ok-1  " }))
+                .as_deref(),
+            Some("conv-ok-1")
+        );
     }
 }

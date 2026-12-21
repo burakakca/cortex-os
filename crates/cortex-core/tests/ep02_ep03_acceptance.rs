@@ -217,7 +217,7 @@ fn ac_02_1_language_agnostic_prefilter_decision_head_and_is_neural_e5_fail_close
             "ws:det",
             "Always enforce mTLS between internal gRPC services.",
             "sess-1",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-27T10:00:00Z",
         )
@@ -291,7 +291,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
             "ws-ugate",
             "Session tokens are stored in Redis cache with 5000 ms timeout",
             "sess-1",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-15T12:01:00Z",
         )
@@ -305,7 +305,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
             "ws-ugate",
             "near_verbatim session tokens never stay in Redis cache with 5000 ms timeout.",
             "sess-1",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-15T12:01:30Z",
         )
@@ -322,7 +322,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
             "ws-ugate",
             "Session tokens are stored in Memcached instead of Redis with 5 sn timeout.",
             "sess-1",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-15T12:02:00Z",
         )
@@ -347,7 +347,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
             "ws-ugate",
             "All background workers must enforce idempotent webhook handling.",
             "sess-1",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-15T12:03:00Z",
         )
@@ -358,7 +358,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
             "ws-ugate",
             "All background workers must enforce idempotent webhook handling.",
             "sess-2",
-            IngestOrigin::AutoIngestHook,
+            IngestOrigin::Eval,
             None,
             "2026-11-15T12:04:00Z",
         )

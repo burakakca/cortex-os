@@ -18,7 +18,8 @@
 
 use super::common::{resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd};
 use super::consolidate_shadow::{
-    fetch_stageable_shadow_candidate_in_tx, stage_selected_shadow_candidates_in_tx,
+    fetch_stageable_shadow_candidate_in_tx, precompute_stage_shadow_semantic_rejections_out_of_lock,
+    stage_selected_shadow_candidates_in_tx,
 };
 pub use super::consolidate_shadow::{
     MAX_STAGE_SHADOW_IDS, SHADOW_CORROBORATION_ACTOR, SHADOW_REVIEW_OUTCOMES_MIN_RESOLVED,
@@ -329,36 +330,79 @@ pub fn execute_consolidate_for_workspace(
     );
     emb_opts.db_parent_dir = db_path.parent().map(Path::to_path_buf);
     let embedder = crate::neural_embed::resolve_workspace_embedder(&emb_opts)?;
+    execute_consolidate_for_workspace_with_embedder(
+        workspace,
+        db_path,
+        embedder.as_ref(),
+        threshold,
+        stage_hitl,
+        &requested_shadow_ids,
+        &canon_now,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_consolidate_for_workspace_with_embedder(
+    workspace: &Path,
+    db_path: &Path,
+    embedder: &dyn Embedder,
+    threshold: f64,
+    stage_hitl: bool,
+    requested_shadow_ids: &[String],
+    canon_now: &str,
+) -> Result<ConsolidateReport, String> {
+    let requested_shadow_ids = validate_stage_shadow_ids(requested_shadow_ids)?;
+    let canon_now = canonicalize_shadow_utc_iso(canon_now).map_err(|e| e.to_string())?;
     let namespace = resolve_workspace_namespace(workspace, None);
     let pool = SqlitePool::open_cortex(db_path, 1).map_err(|e| e.to_string())?;
     let conn = pool.acquire().map_err(|e| e.to_string())?;
 
-    // Compute CPU-bound pairwise duplicate analysis outside the write transaction.
+    // Compute CPU-bound pairwise duplicate analysis and `--stage-shadow` prior-rejection neural
+    // scans strictly outside the SQLite write transaction (`BEGIN IMMEDIATE`).
     let nodes = read_active_nodes_from_conn(&conn, &namespace).map_err(|e| e.to_string())?;
     let mut candidates = analyze_consolidation_candidates_with_embedder(
         &nodes,
-        embedder.as_ref(),
+        embedder,
         &canon_now,
         threshold,
     );
+    let mut tx_output: Option<ConsolidateTxOutput> = None;
+    for _attempt in 0..2 {
+        let precomputed = precompute_stage_shadow_semantic_rejections_out_of_lock(
+            &conn,
+            &namespace,
+            &requested_shadow_ids,
+            &canon_now,
+            embedder,
+        )?;
 
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| format!("failed starting consolidate tx: {e}"))?;
-    let tx_res: Result<ConsolidateTxOutput, String> = (|| {
-        // Re-select and validate every requested `--stage-shadow` candidate inside the write
-        // transaction before pruning or staging so invalid/expired/promoted/foreign IDs fail
-        // atomically without committing partial work.
-        let mut selected_shadow_rows: Vec<ShadowCandidateRow> =
-            Vec::with_capacity(requested_shadow_ids.len());
-        for cand_id in &requested_shadow_ids {
-            selected_shadow_rows.push(fetch_stageable_shadow_candidate_in_tx(
-                &conn,
-                &namespace,
-                cand_id,
-                &canon_now,
-            )?);
-        }
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("failed starting consolidate tx: {e}"))?;
+        let tx_res: Result<Option<ConsolidateTxOutput>, String> = (|| {
+            // Re-select and validate every requested `--stage-shadow` candidate inside the write
+            // transaction before pruning or staging so invalid/expired/promoted/foreign IDs fail
+            // atomically without committing partial work.
+            let mut selected_shadow_rows: Vec<ShadowCandidateRow> =
+                Vec::with_capacity(requested_shadow_ids.len());
+            for cand_id in &requested_shadow_ids {
+                selected_shadow_rows.push(fetch_stageable_shadow_candidate_in_tx(
+                    &conn,
+                    &namespace,
+                    cand_id,
+                    &canon_now,
+                )?);
+            }
+            if embedder.is_neural_e5()
+                && selected_shadow_rows.iter().any(|r| {
+                    precomputed
+                        .scanned_texts
+                        .get(&r.candidate_id)
+                        .map(String::as_str)
+                        != Some(r.text.as_str())
+                })
+            {
+                return Ok(None);
+            }
 
         let shadow_pruned = prune_expired_shadow_candidates(&conn, Some(&namespace), &canon_now)
             .map_err(|e| e.to_string())?;
@@ -466,6 +510,7 @@ pub fn execute_consolidate_for_workspace(
                 &conn,
                 &namespace,
                 &selected_shadow_rows,
+                &precomputed.semantic_rejections,
                 embedder.model_id(),
                 &canon_now,
             )?);
@@ -474,14 +519,33 @@ pub fn execute_consolidate_for_workspace(
         let shadow_review_outcomes =
             query_shadow_review_outcomes_30d(&conn, &namespace, &canon_now)?;
 
-        Ok(ConsolidateTxOutput {
+        Ok(Some(ConsolidateTxOutput {
             shadow_pruned,
             shadow_active,
             unpromoted_shadow,
             staged_ids,
             shadow_review_outcomes,
-        })
-    })();
+        }))
+        })();
+
+        match tx_res {
+            Ok(Some(res)) => {
+                if let Err(err) = conn.execute_batch("COMMIT;") {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(format!("failed committing consolidate tx: {err}"));
+                }
+                tx_output = Some(res);
+                break;
+            }
+            Ok(None) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+    }
 
     let ConsolidateTxOutput {
         shadow_pruned,
@@ -489,19 +553,10 @@ pub fn execute_consolidate_for_workspace(
         unpromoted_shadow,
         staged_ids,
         shadow_review_outcomes,
-    } = match tx_res {
-        Ok(res) => {
-            if let Err(err) = conn.execute_batch("COMMIT;") {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(format!("failed committing consolidate tx: {err}"));
-            }
-            res
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            return Err(err);
-        }
-    };
+    } = tx_output.ok_or_else(|| {
+        "concurrent --stage-shadow candidate change detected before commit; retry command"
+            .to_string()
+    })?;
 
     for row in &unpromoted_shadow {
         candidates.push(ConsolidateCandidate {
@@ -1201,6 +1256,16 @@ mod shadow_consolidate_tests {
             );
             assert!(m.reason.contains("[generation=1, prior="), "{}", m.reason);
             assert!(m.reason.contains("REJECTED"), "{}", m.reason);
+            let rel: Vec<cortex_core::db::ShadowRelatedEvidence> = serde_json::from_str(
+                m.related_candidates_json
+                    .as_deref()
+                    .expect("manual --stage-shadow after exact rejection must attach prior_rejection evidence"),
+            )
+            .expect("valid related_candidates_json");
+            assert_eq!(rel.len(), 1);
+            assert_eq!(rel[0].kind.as_deref(), Some("prior_rejection"));
+            assert_eq!(rel[0].mutation_id.as_deref(), Some(gen0_mid.as_str()));
+            assert!(rel[0].title.contains("needs clearer wording"), "{:?}", rel[0]);
             let row = get_shadow_candidate_by_namespace_and_id(&conn, &ns, &cand_v2)
                 .unwrap()
                 .unwrap();
@@ -2364,6 +2429,213 @@ mod shadow_consolidate_tests {
             ),
             ExitCode::from(EXIT_OK)
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidate_stage_shadow_attaches_semantic_prior_rejection_with_local_cache_and_skips_non_neural() {
+        use cortex_core::db::nodes::insert_node;
+        use cortex_core::db::shadow_ops::{
+            ShadowRelatedEvidence, encode_embedding_q8, stage_shadow_promotion,
+            ShadowPromotionRequest, ShadowPromotionResult,
+        };
+        use cortex_core::tensor::{E5_HIDDEN_SIZE, MODEL_ID_CANDLE_F16};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingConsolidateNeuralEmbedder {
+            rej_body_queries: AtomicUsize,
+            passage_calls: AtomicUsize,
+        }
+
+        impl Embedder for CountingConsolidateNeuralEmbedder {
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+
+            fn model_id(&self) -> &str {
+                MODEL_ID_CANDLE_F16
+            }
+
+            fn embed_query(&self, query: &str) -> Vec<f32> {
+                if query.contains("Rejected mTLS policy") {
+                    self.rej_body_queries.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+                v[0] = 1.0;
+                v
+            }
+
+            fn embed_passage(&self, _title: &str, _body: &str) -> Vec<f32> {
+                self.passage_calls.fetch_add(1, Ordering::SeqCst);
+                let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+                v[1] = 1.0;
+                v
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("cx_consolidate_stage_rej_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let db_path = dir.join("cortex.sqlite");
+        let ns = resolve_workspace_namespace(&ws, None);
+
+        let rej_mid = {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            // Seed a rejected PROVISIONAL rule (archived by reject_hitl_mutation) plus a
+            // unit-conflicting rejected rule (`5s` vs `30s`) that must not match.
+            let mid = match stage_shadow_promotion(
+                &conn,
+                &ShadowPromotionRequest {
+                    namespace: &ns,
+                    dedup_hash: "rej-mtls-orig",
+                    text: "Rejected mTLS policy with 30000ms timeouts for internal RPCs.",
+                    model_id: MODEL_ID_CANDLE_F16,
+                    actor: "shadow_buffer_corroboration",
+                    reason: "orig",
+                    related_candidates_json: None,
+                    now_iso: "2026-11-20T00:00:00Z",
+                },
+            )
+            .unwrap()
+            {
+                ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                other => panic!("expected Created, got {other:?}"),
+            };
+            assert!(
+                reject_hitl_mutation(&conn, &mid, "2026-11-20T01:00:00Z", "not ready yet")
+                    .unwrap()
+            );
+            let unit_rej = insert_node(
+                &conn,
+                &NewNode {
+                    uid: "PROV-UNIT-REJ".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "Webhook 5s timeout".to_string(),
+                    body: "Use 5s timeouts.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                    valid_from: "2026-11-20T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-20T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+            request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-UNIT-REJ",
+                &ns,
+                &unit_rej.uid,
+                unit_rej.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "shadow_buffer_corroboration",
+                "unit",
+                "2026-11-20T00:00:00Z",
+            )
+            .unwrap();
+            assert!(
+                reject_hitl_mutation(&conn, "HITL-UNIT-REJ", "2026-11-20T01:00:00Z", "too short")
+                    .unwrap()
+            );
+
+            let mut emb = vec![0.0f32; E5_HIDDEN_SIZE];
+            emb[0] = 1.0;
+            let q8 = encode_embedding_q8(&emb).unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES
+                 ('SHAD-PARA-1', ?1, 'para-hash-1', 'Always enforce mTLS on internal RPC endpoints with 30s timeouts.', 0.9, ?2,
+                  's1', 's1', 1, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-05T00:00:00Z'),
+                 ('SHAD-PARA-2', ?1, 'para-hash-2', 'Internal RPC calls must require mTLS and 30s timeouts.', 0.9, ?2,
+                  's2', 's2', 1, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-05T00:00:00Z'),
+                 ('SHAD-DET-ONLY', ?1, 'para-hash-3', 'Require mTLS for internal RPC traffic with 30s timeouts.', 0.9, ?2,
+                  's3', 's3', 1, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z', '2026-12-05T00:00:00Z')",
+                params![ns, q8],
+            )
+            .unwrap();
+            mid
+        };
+
+        // 1. Under neural E5: manual `--stage-shadow` with 2 paraphrase IDs succeeds only 2 days
+        //    after rejection (unblocked by passive 30d cooldown), embeds the rejected body ONCE
+        //    across both requested IDs (local cache), skips the 5s unit-conflicting rejection, and
+        //    attaches `kind: "prior_rejection"` on both staged mutations.
+        let neural = CountingConsolidateNeuralEmbedder {
+            rej_body_queries: AtomicUsize::new(0),
+            passage_calls: AtomicUsize::new(0),
+        };
+        let ids = vec!["SHAD-PARA-1".to_string(), "SHAD-PARA-2".to_string()];
+        let rep = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &neural,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &ids,
+            "2026-11-22T00:00:00Z",
+        )
+        .expect("neural manual --stage-shadow succeeds unblocked");
+        assert_eq!(rep.staged_mutation_ids.len(), 2);
+        assert_eq!(
+            neural.rej_body_queries.load(Ordering::SeqCst),
+            1,
+            "rejected node body must be embedded at most once across all requested IDs"
+        );
+        assert_eq!(neural.passage_calls.load(Ordering::SeqCst), 0);
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            for mid in &rep.staged_mutation_ids {
+                let row = get_hitl_mutation_row(&conn, mid).unwrap().unwrap();
+                let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+                    row.related_candidates_json
+                        .as_deref()
+                        .expect("semantic prior_rejection must be attached"),
+                )
+                .unwrap();
+                assert_eq!(rel.len(), 1);
+                assert_eq!(rel[0].kind.as_deref(), Some("prior_rejection"));
+                assert_eq!(rel[0].mutation_id.as_deref(), Some(rej_mid.as_str()));
+                assert!(rel[0].title.contains("not ready yet"), "{:?}", rel[0]);
+            }
+        }
+
+        // 2. Under DeterministicEmbedder (`!is_neural_e5()`): skips semantic paraphrase checks
+        //    cleanly (`related_candidates_json` is None for distinct-hash paraphrase).
+        let det = DeterministicEmbedder::default();
+        let det_rep = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &det,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &["SHAD-DET-ONLY".to_string()],
+            "2026-11-22T00:00:00Z",
+        )
+        .expect("non-neural manual --stage-shadow succeeds");
+        assert_eq!(det_rep.staged_mutation_ids.len(), 1);
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let row = get_hitl_mutation_row(&conn, &det_rep.staged_mutation_ids[0])
+                .unwrap()
+                .unwrap();
+            assert!(
+                row.related_candidates_json.is_none(),
+                "non-neural embedder must skip semantic paraphrase checks: {:?}",
+                row.related_candidates_json
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -43,7 +43,26 @@ pub struct VerifiedTranscriptHandle {
     pub harness: HarnessId,
     pub format: TranscriptFormat,
     pub file: File,
+    pub canonical_home: PathBuf,
     pub canonical_path: PathBuf,
+}
+
+/// Extracted OpenCode embedded `sessionID` state from an already-opened transcript document.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OpenCodeEmbeddedSession {
+    /// No embedded `sessionID`/`sessionId`/`session_id` key appeared in the document.
+    #[default]
+    Absent,
+    /// All present embedded session IDs were valid and canonically identical under NFC + platform
+    /// case-folding. `all_user_utterances_tagged` is `true` iff every emitted user utterance
+    /// carried (or inherited from a root object) that session ID.
+    Valid {
+        session_id: String,
+        all_user_utterances_tagged: bool,
+    },
+    /// At least one embedded session ID was invalid/sentinel or two present session IDs
+    /// disagreed; callers MUST fail closed to `IngestOrigin::CliText`.
+    InvalidOrConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +70,49 @@ pub struct ExtractedTranscriptTurn {
     pub utterances: Vec<String>,
     pub next_watermark: u64,
     pub oversized_lines_skipped: usize,
+    pub opencode_embedded_session: OpenCodeEmbeddedSession,
+}
+
+/// Derive the [`cortex_core::IngestOrigin`] for an already-opened, BOLA-verified harness
+/// transcript turn (shared by daemon `ingest_worker` and local CLI `memory` sync), strictly
+/// anchored to `harness` and `canonical_home` (`ADR-20261219-BF757B` §1).
+pub fn verified_origin_for_harness(
+    harness: HarnessId,
+    canonical_home: &Path,
+    canonical_path: &Path,
+    opencode_embedded: &OpenCodeEmbeddedSession,
+) -> cortex_core::IngestOrigin {
+    let verified_harness = match harness {
+        HarnessId::Antigravity => cortex_core::VerifiedTranscriptHarness::Antigravity,
+        HarnessId::Claude => cortex_core::VerifiedTranscriptHarness::Claude,
+        HarnessId::Cursor => cortex_core::VerifiedTranscriptHarness::Cursor,
+        HarnessId::OpenCode => cortex_core::VerifiedTranscriptHarness::OpenCode,
+        HarnessId::Pi => cortex_core::VerifiedTranscriptHarness::Pi,
+        HarnessId::GeminiLegacy => return cortex_core::IngestOrigin::CliText,
+    };
+    let (embedded_opt, all_user_utterances_tagged) = if harness == HarnessId::OpenCode {
+        match opencode_embedded {
+            OpenCodeEmbeddedSession::InvalidOrConflict => {
+                return cortex_core::IngestOrigin::CliText;
+            }
+            OpenCodeEmbeddedSession::Absent => (None, false),
+            OpenCodeEmbeddedSession::Valid {
+                session_id,
+                all_user_utterances_tagged,
+            } => (Some(session_id.as_str()), *all_user_utterances_tagged),
+        }
+    } else {
+        (None, true)
+    };
+    cortex_core::derive_verified_transcript_key_for_harness(
+        verified_harness,
+        canonical_home,
+        canonical_path,
+        embedded_opt,
+        all_user_utterances_tagged,
+    )
+    .map(|transcript_key| cortex_core::IngestOrigin::VerifiedTranscript { transcript_key })
+    .unwrap_or(cortex_core::IngestOrigin::CliText)
 }
 
 /// Strictly parse an IPC `IngestTranscriptRequest.harness` discriminator into [`HarnessId`].
@@ -66,29 +128,10 @@ pub fn parse_harness_discriminator(raw: &str) -> Option<HarnessId> {
     }
 }
 
-/// Return `true` iff `s` is a valid non-sentinel harness session/conversation identifier (`ADR-0016` §3).
+/// Return `true` iff `s` is a valid non-sentinel harness session/conversation identifier (`ADR-0016` §3,
+/// `ADR-20261219-BF757B` §2; delegates to the single `cortex-core` SSOT validator).
 pub fn is_valid_harness_session_id(s: &str) -> bool {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 {
-        return false;
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '*' | '?' | '/' | '\\'))
-    {
-        return false;
-    }
-    let low = trimmed.to_ascii_lowercase();
-    !matches!(
-        low.as_str(),
-        "agy-default-session"
-            | "gemini-default-session"
-            | "default-session"
-            | "default"
-            | "null"
-            | "undefined"
-            | "none"
-    ) && !low.ends_with("-default-session")
+    cortex_core::grants::is_valid_harness_session_id(s)
 }
 
 /// Collect normalized raw + canonical workspace path strings (accounting for macOS `/var`↔`/private/var`,
@@ -210,7 +253,7 @@ fn open_confined_home_file(
     raw_path: &Path,
     home_dir: &Path,
     allowed_exts: &[&str],
-) -> io::Result<(File, Vec<String>, PathBuf)> {
+) -> io::Result<(File, Vec<String>, PathBuf, PathBuf)> {
     if raw_path
         .components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
@@ -304,14 +347,17 @@ fn open_confined_home_file(
             "transcript descriptor is not a regular file owned by current EUID",
         ));
     }
-    let canon_leaf = fs::canonicalize(&leaf)?;
+    // Derive the verified canonical path from `canon_home.join(&rel)` without a second TOCTOU open:
+    // every ancestor component of `rel` was verified non-symlink/EUID above and `leaf` was opened
+    // strictly with `O_NOFOLLOW | O_NONBLOCK`.
+    let canon_leaf = canon_home.join(&rel);
     if !canon_leaf.starts_with(&canon_home) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "canonical transcript path escaped home directory",
         ));
     }
-    Ok((file, segs, canon_leaf))
+    Ok((file, segs, canon_home, canon_leaf))
 }
 
 /// Strictly open and verify a transcript path for ONE explicit [`HarnessId`] with `$HOME` root
@@ -327,7 +373,7 @@ pub fn open_verified_harness_transcript(
 
     match harness {
         HarnessId::Antigravity => {
-            let (file, segs, canon_leaf) =
+            let (file, segs, canon_home, canon_leaf) =
                 open_confined_home_file(raw_path, home_dir, &["jsonl"])?;
             // Strict ADR-0016 §2 layout:
             // `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-acp}/brain/<convId>/.system_generated/logs/<file>.jsonl`
@@ -353,11 +399,12 @@ pub fn open_verified_harness_transcript(
                 harness,
                 format: TranscriptFormat::Jsonl,
                 file,
+                canonical_home: canon_home,
                 canonical_path: canon_leaf,
             })
         }
         HarnessId::GeminiLegacy => {
-            let (file, segs, canon_leaf) =
+            let (file, segs, canon_home, canon_leaf) =
                 open_confined_home_file(raw_path, home_dir, &["json", "jsonl"])?;
             if segs.len() < 5
                 || segs[0] != ".gemini"
@@ -387,11 +434,12 @@ pub fn open_verified_harness_transcript(
                 harness,
                 format,
                 file,
+                canonical_home: canon_home,
                 canonical_path: canon_leaf,
             })
         }
         HarnessId::Claude => {
-            let (file, segs, canon_leaf) =
+            let (file, segs, canon_home, canon_leaf) =
                 open_confined_home_file(raw_path, home_dir, &["jsonl"])?;
             if segs.len() != 4 || segs[0] != ".claude" || segs[1] != "projects" {
                 return Err(io::Error::new(
@@ -409,11 +457,12 @@ pub fn open_verified_harness_transcript(
                 harness,
                 format: TranscriptFormat::Jsonl,
                 file,
+                canonical_home: canon_home,
                 canonical_path: canon_leaf,
             })
         }
         HarnessId::Cursor => {
-            let (file, segs, canon_leaf) =
+            let (file, segs, canon_home, canon_leaf) =
                 open_confined_home_file(raw_path, home_dir, &["jsonl", "json"])?;
             if segs.len() < 5
                 || segs[0] != ".cursor"
@@ -443,11 +492,12 @@ pub fn open_verified_harness_transcript(
                 harness,
                 format,
                 file,
+                canonical_home: canon_home,
                 canonical_path: canon_leaf,
             })
         }
         HarnessId::Pi => {
-            let (file, segs, canon_leaf) =
+            let (file, segs, canon_home, canon_leaf) =
                 open_confined_home_file(raw_path, home_dir, &["jsonl"])?;
             if segs.len() != 5
                 || segs[0] != ".pi"
@@ -469,11 +519,12 @@ pub fn open_verified_harness_transcript(
                 harness,
                 format: TranscriptFormat::Jsonl,
                 file,
+                canonical_home: canon_home,
                 canonical_path: canon_leaf,
             })
         }
         HarnessId::OpenCode => {
-            let (file, segs, canon_leaf) =
+            let (file, segs, canon_home, canon_leaf) =
                 open_confined_home_file(raw_path, home_dir, &["json", "jsonl"])?;
             if segs.len() < 5
                 || segs[0] != ".local"
@@ -504,6 +555,7 @@ pub fn open_verified_harness_transcript(
                 harness,
                 format,
                 file,
+                canonical_home: canon_home,
                 canonical_path: canon_leaf,
             })
         }

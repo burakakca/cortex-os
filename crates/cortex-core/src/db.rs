@@ -17,6 +17,7 @@ pub mod migration_v5;
 pub mod migrations;
 pub mod nodes;
 pub mod promote_tx;
+pub mod reject_tx;
 pub mod revoked;
 pub mod runtime_guard;
 pub mod shadow_ops;
@@ -59,8 +60,9 @@ pub use nodes::{
     has_pending_hitl_mutation_for_namespace, has_verified_hitl_lineage_for_uid, insert_node,
     insert_node_attested, list_active_recall_nodes, list_nodes_since_wal_seq,
     list_pending_hitl_mutations, list_revoked_decisions, promote_provisional_teach_rule,
-    promote_provisional_teach_rule_in_namespace, read_cortex_meta, reject_hitl_mutation,
-    request_hitl_mutation, request_hitl_mutation_for_namespace,
+    promote_provisional_teach_rule_in_namespace, read_cortex_meta,
+    reconstruct_node_at_revision_for_hitl, reject_hitl_mutation,
+    reject_hitl_mutation_in_namespace, request_hitl_mutation, request_hitl_mutation_for_namespace,
     request_hitl_mutation_for_namespace_v5, request_hitl_mutation_for_namespace_v5_if_absent,
     search_revoked_decisions_relevant,
     search_revoked_decisions_strict, set_snapshot_epoch,
@@ -75,13 +77,18 @@ pub use runtime_guard::{
     process_runtime_capability, set_process_runtime_capability,
 };
 pub use shadow_ops::{
-    MAX_SHADOW_GENERATIONS, SHADOW_CONSOLIDATE_LEGACY_DOMAIN, SHADOW_PROMOTE_DOMAIN,
-    ShadowCandidateRow, ShadowPromotionRequest, ShadowPromotionResult, ShadowRelatedEvidence,
-    ShadowUpsertInput, ShadowUpsertOutcome, canonicalize_shadow_utc_iso, decode_embedding_q8,
-    encode_embedding_q8, get_shadow_candidate_by_namespace_and_id,
-    get_unpromoted_active_shadow_candidate_by_id, list_shadow_candidates,
-    prune_expired_shadow_candidates, stage_shadow_promotion,
-    upsert_or_corroborate_shadow_candidate, upsert_or_corroborate_shadow_candidate_with_stats,
+    MAX_SHADOW_GENERATIONS, PriorLifecycleVerdict, RecentRejectedProvisionalNode, RejectedBodyEmbeddingCache,
+    SHADOW_CONSOLIDATE_LEGACY_DOMAIN, SHADOW_PROMOTE_DOMAIN, SHADOW_RECENT_REJECTED_SCAN_LIMIT,
+    SHADOW_REJECTION_COOLDOWN_DAYS, SHADOW_REJECTION_COOLDOWN_SECS, SemanticRejectedMatch, ShadowCandidateRow,
+    ShadowPromotionRequest, ShadowPromotionResult, ShadowRelatedEvidence, ShadowSemanticScanState,
+    ShadowUpsertCheckedOutcome, ShadowUpsertInput, ShadowUpsertOutcome, UGateIngestGuard,
+    canonicalize_shadow_utc_iso, decode_embedding_q8, deterministic_lifecycle_uids, encode_embedding_q8,
+    get_shadow_candidate_by_namespace_and_id, get_unpromoted_active_shadow_candidate_by_id,
+    is_shadow_cooldown_scan_deferred_error, is_shadow_promotion_live, list_recent_rejected_provisional_nodes,
+    list_shadow_candidates, preview_shadow_promotion_candidate, prune_expired_shadow_candidates,
+    resolve_prior_lifecycle_in_tx, scan_semantic_rejected_matches_out_of_lock, stage_shadow_promotion,
+    upsert_or_corroborate_shadow_candidate, upsert_or_corroborate_shadow_candidate_checked,
+    upsert_or_corroborate_shadow_candidate_with_stats,
 };
 
 use crate::schema::{

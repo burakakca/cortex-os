@@ -29,6 +29,7 @@ pub(super) fn is_non_retryable_stage_constraint_error(err: &rusqlite::Error) -> 
     !msg.contains("HITL_APPROVAL_REQUIRED")
         && !msg.contains("PHYSICAL_DELETE_FORBIDDEN")
         && !msg.contains("NAMESPACE_BOLA_DENIED")
+        && !msg.contains("SHADOW_COOLDOWN_SCAN_DEFERRED")
 }
 
 pub(super) fn is_unit_normalized_verbatim_match(
@@ -89,6 +90,7 @@ pub(super) fn merge_related_review_evidence(
                 title: n.title.clone(),
                 cosine: *cos,
                 kind: None,
+                mutation_id: None,
             });
         }
     }
@@ -99,6 +101,7 @@ pub(super) fn merge_related_review_evidence(
                 title: n.title.clone(),
                 cosine: *cos,
                 kind: Some("constitutional".to_string()),
+                mutation_id: None,
             });
         }
     }
@@ -129,35 +132,7 @@ pub(super) fn merge_related_review_evidence(
 /// shadow promotion generations (`PROV-SHADOW` under `SHADOW_PROMOTE_DOMAIN`, `0..=MAX_SHADOW_GENERATIONS`),
 /// and the legacy consolidate domain (`SHADOW_CONSOLIDATE_LEGACY_DOMAIN`).
 pub(super) fn deterministic_provisional_dedup_uids(namespace: &str, dedup_hex: &str) -> Vec<String> {
-    let mut uids = Vec::with_capacity((db::MAX_SHADOW_GENERATIONS as usize + 1) * 2 + 1);
-    uids.push(format!("PROV-CONF-{}", dedup_hex[..12].to_ascii_uppercase()));
-    for generation in 1..=db::MAX_SHADOW_GENERATIONS {
-        let gen_hex = db::shadow_ops::deterministic_shadow_id(
-            &format!("conflict-escalate-v1#g{generation}"),
-            namespace,
-            dedup_hex,
-        );
-        uids.push(format!("PROV-CONF-{}", gen_hex[..12].to_ascii_uppercase()));
-    }
-    let legacy_hex = db::shadow_ops::deterministic_shadow_id(
-        db::SHADOW_CONSOLIDATE_LEGACY_DOMAIN,
-        namespace,
-        dedup_hex,
-    );
-    uids.push(format!(
-        "PROV-SHADOW-{}",
-        legacy_hex[..12].to_ascii_uppercase()
-    ));
-    for generation in 0..=db::MAX_SHADOW_GENERATIONS {
-        let domain = if generation == 0 {
-            db::SHADOW_PROMOTE_DOMAIN.to_string()
-        } else {
-            format!("{}#g{generation}", db::SHADOW_PROMOTE_DOMAIN)
-        };
-        let gen_hex = db::shadow_ops::deterministic_shadow_id(&domain, namespace, dedup_hex);
-        uids.push(format!("PROV-SHADOW-{}", gen_hex[..12].to_ascii_uppercase()));
-    }
-    uids
+    db::shadow_ops::deterministic_lifecycle_uids(namespace, dedup_hex)
 }
 
 pub(super) enum ConflictStageResult {

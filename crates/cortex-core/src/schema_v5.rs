@@ -14,11 +14,14 @@ pub const SHADOW_MAX_ROWS_PER_NAMESPACE: usize = 256;
 /// `shadow_rule_candidates` per namespace before newcomer-aware eviction or cap skipping applies.
 pub const SHADOW_MAX_UNCORROBORATED_PER_SESSION: usize = 32;
 
-/// Retention TTL in days for unpromoted rows in `shadow_rule_candidates` (`ADR-0009` §2).
+/// Retention TTL in days for unpromoted and terminal promoted rows in `shadow_rule_candidates`
+/// (`ADR-0009` §2, `ADR-20261219-DF5688` §3); live-`PENDING` promoted rows refresh `expires_at`
+/// to `now + SHADOW_TTL_DAYS` during pruning.
 pub const SHADOW_TTL_DAYS: i64 = 14;
 
-/// Minimum Q8 cosine similarity required for cross-session corroboration in `shadow_rule_candidates`.
-pub const SHADOW_CORROBORATION_COSINE_THRESHOLD: f32 = 0.88;
+/// Minimum calibrated query-to-query Q8 cosine similarity required for cross-session corroboration
+/// in `shadow_rule_candidates` (`ADR-20261219-DF5688` §1).
+pub const SHADOW_CORROBORATION_COSINE_THRESHOLD: f32 = 0.93;
 
 /// Cross-session corroboration threshold (`hit_count >= 2`) to promote a shadow candidate to HITL.
 pub const SHADOW_PROMOTE_HIT_THRESHOLD: i64 = 2;

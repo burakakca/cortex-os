@@ -736,14 +736,10 @@ pub fn list_pending_hitl_mutations(conn: &Connection, limit: usize) -> rusqlite:
     rows.collect()
 }
 
-pub fn reject_hitl_mutation(conn: &Connection, mutation_id: &str, resolved_at: &str, reason: &str) -> rusqlite::Result<bool> {
-    let updated = conn.execute(
-        "UPDATE pending_hitl_mutations SET status = 'REJECTED', resolved_at = ?2, reason = ?3
-         WHERE mutation_id = ?1 AND status = 'PENDING'",
-        params![mutation_id, resolved_at, reason],
-    )?;
-    Ok(updated > 0)
-}
+pub use super::reject_tx::{
+    reconstruct_node_at_revision_for_hitl, reject_hitl_mutation,
+    reject_hitl_mutation_in_namespace,
+};
 
 fn resolve_unique_namespace_for_uid(conn: &Connection, uid: &str) -> rusqlite::Result<String> {
     let mut stmt = conn.prepare("SELECT namespace FROM nodes WHERE uid = ?1 ORDER BY rowid_id ASC LIMIT 2")?;

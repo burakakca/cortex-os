@@ -3,16 +3,20 @@
 
 #![forbid(unsafe_code)]
 
+use cortex_core::Embedder;
 use cortex_core::db::shadow_ops::{
-    MAX_SHADOW_GENERATIONS, ShadowCandidateRow, ShadowPromotionRequest, ShadowPromotionResult,
-    canonicalize_shadow_utc_iso, get_shadow_candidate_by_namespace_and_id,
-    get_unpromoted_active_shadow_candidate_by_id, stage_shadow_promotion,
+    MAX_SHADOW_GENERATIONS, PriorLifecycleVerdict, RejectedBodyEmbeddingCache,
+    SHADOW_RECENT_REJECTED_SCAN_LIMIT, SemanticRejectedMatch, ShadowCandidateRow,
+    ShadowPromotionRequest, ShadowPromotionResult, UGateIngestGuard, canonicalize_shadow_utc_iso,
+    get_shadow_candidate_by_namespace_and_id, get_unpromoted_active_shadow_candidate_by_id,
+    list_recent_rejected_provisional_nodes, resolve_prior_lifecycle_in_tx,
+    scan_semantic_rejected_matches_out_of_lock, stage_shadow_promotion,
 };
 use cortex_core::schema_v5::SHADOW_PROMOTE_HIT_THRESHOLD;
 use cortex_core::util::parse_iso8601_unix_secs_and_nanos;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_STAGE_SHADOW_IDS: usize = 16;
 pub const SHADOW_REVIEW_OUTCOMES_WINDOW_DAYS: i64 = 30;
@@ -101,10 +105,79 @@ pub(super) fn fetch_stageable_shadow_candidate_in_tx(
     }
 }
 
+pub(super) struct StageShadowPrecomputed {
+    pub(super) semantic_rejections: HashMap<String, Vec<SemanticRejectedMatch>>,
+    pub(super) scanned_texts: HashMap<String, String>,
+}
+
+/// Pre-read stageable `--stage-shadow` candidate rows and up to 64 recent distinct rejected
+/// `PROVISIONAL` nodes strictly BEFORE opening `BEGIN IMMEDIATE`, caching each rejected node's
+/// `try_embed_query(&node.body)` embedding once across all requested IDs (`ADR-20261219-FAACBC` §3).
+/// Skips uncalibrated semantic paraphrase checks cleanly whenever `!embedder.is_neural_e5()`.
+pub(super) fn precompute_stage_shadow_semantic_rejections_out_of_lock(
+    conn: &Connection,
+    namespace: &str,
+    requested_ids: &[String],
+    canon_now: &str,
+    embedder: &dyn Embedder,
+) -> Result<StageShadowPrecomputed, String> {
+    let mut out = StageShadowPrecomputed {
+        semantic_rejections: HashMap::new(),
+        scanned_texts: HashMap::new(),
+    };
+    if requested_ids.is_empty() || !embedder.is_neural_e5() {
+        return Ok(out);
+    }
+
+    let mut preview_rows: Vec<ShadowCandidateRow> = Vec::with_capacity(requested_ids.len());
+    for cand_id in requested_ids {
+        if let Some(row) =
+            get_unpromoted_active_shadow_candidate_by_id(conn, namespace, cand_id, canon_now)
+                .map_err(|e| e.to_string())?
+        {
+            out.scanned_texts
+                .insert(row.candidate_id.clone(), row.text.clone());
+            preview_rows.push(row);
+        }
+    }
+    if preview_rows.is_empty() {
+        return Ok(out);
+    }
+
+    let recent_rejected =
+        list_recent_rejected_provisional_nodes(conn, namespace, SHADOW_RECENT_REJECTED_SCAN_LIMIT)
+            .map_err(|e| e.to_string())?;
+    if recent_rejected.is_empty() {
+        return Ok(out);
+    }
+
+    let local_cache = RejectedBodyEmbeddingCache::default();
+    let guard = UGateIngestGuard::default();
+    for row in &preview_rows {
+        let cand_vec = embedder
+            .try_embed_query(&row.text)
+            .map_err(|e| format!("failed embedding --stage-shadow candidate `{}`: {e}", row.candidate_id))?;
+        let matches = scan_semantic_rejected_matches_out_of_lock(
+            &recent_rejected,
+            &[row.text.as_str()],
+            &[cand_vec.as_slice()],
+            embedder,
+            &local_cache,
+            &guard,
+        )?;
+        if !matches.is_empty() {
+            out.semantic_rejections
+                .insert(row.candidate_id.clone(), matches);
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn stage_selected_shadow_candidates_in_tx(
     conn: &Connection,
     namespace: &str,
     selected: &[ShadowCandidateRow],
+    precomputed_semantic_rejections: &HashMap<String, Vec<SemanticRejectedMatch>>,
     model_id: &str,
     canon_now: &str,
 ) -> Result<Vec<String>, String> {
@@ -115,6 +188,28 @@ pub(super) fn stage_selected_shadow_candidates_in_tx(
             "[consolidation:shadow_candidate] Staged Tier-2 shadow candidate {} (manual_selection=true hits={} corroborated={} score={:.2})",
             row.candidate_id, row.hit_count, corroborated, row.decision_score
         );
+        // Explicit human `--stage-shadow` is NEVER blocked by the passive 30-day cooldown, but
+        // still surfaces cap-exempt `prior_rejection` / `prior_deprecation` context for review.
+        let lifecycle = resolve_prior_lifecycle_in_tx(
+            conn,
+            namespace,
+            &row.dedup_hash,
+            None,
+            precomputed_semantic_rejections
+                .get(&row.candidate_id)
+                .map(Vec::as_slice),
+            canon_now,
+        )
+        .map_err(|e| e.to_string())?;
+        let prior_evidence = match lifecycle {
+            PriorLifecycleVerdict::CooldownBlocked { evidence, .. }
+            | PriorLifecycleVerdict::PriorRejectionElapsed { evidence }
+            | PriorLifecycleVerdict::PriorDeprecation { evidence } => Some(evidence),
+            PriorLifecycleVerdict::None => None,
+        };
+        let related_json = prior_evidence
+            .as_ref()
+            .and_then(|ev| serde_json::to_string(std::slice::from_ref(ev)).ok());
         let eff_mut_id = match stage_shadow_promotion(
             conn,
             &ShadowPromotionRequest {
@@ -124,7 +219,7 @@ pub(super) fn stage_selected_shadow_candidates_in_tx(
                 model_id,
                 actor: "cortex_consolidate_shadow",
                 reason: &reason,
-                related_candidates_json: None,
+                related_candidates_json: related_json.as_deref(),
                 now_iso: canon_now,
             },
         )

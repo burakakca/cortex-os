@@ -265,8 +265,8 @@ pub(crate) fn extract_before_read_file_meta_from_reader<R: Read>(
                 }
                 let val = s
                     .read_opt_bounded_string(MAX_META_STR_BYTES)?
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| is_verified_session_id(v));
+                    .filter(|v| is_verified_session_id(v))
+                    .map(|v| v.trim().to_string());
                 sid_slots[slot] = Some(val);
             }
             _ => s.skip_value(1)?,

@@ -10,6 +10,7 @@ mod ingest_stage;
 pub mod prefilter;
 mod prefilter_spans;
 pub mod route;
+pub mod session_provenance;
 pub mod units;
 
 #[cfg(test)]
@@ -33,21 +34,13 @@ pub use route::{
     UGateV2Decision, calibrate_embedder_similarity, normalize_e5_anisotropic_cosine,
     route_ugate_v2,
 };
+pub use session_provenance::{
+    ALLOWED_ANTIGRAVITY_TRANSCRIPT_SURFACES, IngestOrigin, UNVERIFIED_CLI_TEXT_SESSION_ID,
+    VERIFIED_TRANSCRIPT_KEY_DOMAIN, VerifiedTranscriptHarness, canonical_session_ids_equal,
+    derive_verified_transcript_key, derive_verified_transcript_key_for_harness,
+    derive_verified_transcript_key_for_harness_with_case_fold,
+    derive_verified_transcript_key_with_case_fold, is_antigravity_transcript_surface_path,
+    is_unverified_shadow_session_id, platform_canonical_paths_equal,
+    platform_canonical_paths_equal_with_case_fold,
+};
 pub use units::{CanonicalUnitParam, canonicalize_units_for_verbatim_eq, extract_canonical_unit_params, unit_params_conflict};
-
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum IngestOrigin {
-    #[default]
-    AutoIngestHook,
-}
-
-impl IngestOrigin {
-    #[inline]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AutoIngestHook => "auto_ingest_hook",
-        }
-    }
-}

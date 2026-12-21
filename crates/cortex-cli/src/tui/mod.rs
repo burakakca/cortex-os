@@ -25,7 +25,7 @@ use cortex_core::db::nodes::{
 use cortex_core::db::{
     apply_promotion_outcome_to_rcu, approve_hitl_mutation, count_hitl_approvals_for_mutation,
     list_hitl_approvals_for_mutation, promote_teach_rule_in_tx, record_hitl_approval,
-    reject_hitl_mutation, validate_supersedes_target_in_namespace, PromoteTeachRuleRequest,
+    reject_hitl_mutation_in_namespace, validate_supersedes_target_in_namespace, PromoteTeachRuleRequest,
 };
 use cortex_core::{
     GovernanceVerdict, MaintainersRegistry, NodeRecord, PolicyLockfile, Sensitivity,
@@ -518,8 +518,14 @@ fn handle_interactive_hitl_reject(
         .acquire()
         .map_err(|e| format!("sqlite acquire failed: {e}"))?;
     let now_iso = monotonic_iso8601_utc();
-    let changed = reject_hitl_mutation(&conn, mutation_id, &now_iso, "rejected in cortex tui")
-        .map_err(|e| e.to_string())?;
+    let changed = reject_hitl_mutation_in_namespace(
+        &conn,
+        &target_ns,
+        mutation_id,
+        &now_iso,
+        "rejected in cortex tui",
+    )
+    .map_err(|e| e.to_string())?;
     if changed {
         let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
         crate::commands::governance::append_governance_audit_entry(

@@ -18,14 +18,22 @@ use crate::harnesses::agy_transcript::{
 };
 use crate::harnesses::transcript_sync::{
     open_verified_harness_transcript, parse_harness_discriminator,
-    read_and_extract_verified_transcript_turn,
+    read_and_extract_verified_transcript_turn, verified_origin_for_harness,
 };
 use crate::ipc::IngestTranscriptResponse;
 pub(crate) use crate::runtime_init::ForegroundActivityTracker;
-use cortex_core::db::ShadowUpsertOutcome;
+use cortex_core::db::{
+    ShadowUpsertOutcome, UGateIngestGuard, is_shadow_cooldown_scan_deferred_error,
+};
 use cortex_core::{CortexEngine, IngestOrigin, UGateIngestOutcome, UGateV2Decision};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Bounded latency budget for synchronous `Stop`-hook fallback shadow cooldown scans (leaving
+/// headroom beneath the 2s Stop-hook IPC client timeout). Exceeding the budget fails closed
+/// without promoting or advancing the transcript watermark while keeping cached embeddings warm.
+const SYNC_INGEST_COOLDOWN_SCAN_BUDGET: Duration = Duration::from_millis(1200);
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingIngestJob {
@@ -138,14 +146,9 @@ fn resolve_effective_watermark_for_path(
         Some((stored_path, off)) => {
             if !stored_path.is_empty()
                 && !canonical_path.is_empty()
-                && stored_path != canonical_path
+                && !cortex_core::platform_canonical_paths_equal(&stored_path, canonical_path)
             {
-                let stored_canon = std::fs::canonicalize(&stored_path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(stored_path);
-                if stored_canon != canonical_path {
-                    return Ok(0);
-                }
+                return Ok(0);
             }
             Ok(off.max(0) as u64)
         }
@@ -159,11 +162,16 @@ struct ExtractedServerTurn {
     next_watermark: u64,
     canonical_path: String,
     oversized_lines_skipped: usize,
+    ingest_origin: IngestOrigin,
 }
 
 enum ServerTranscriptSource {
     Harness(crate::harnesses::transcript_sync::VerifiedTranscriptHandle),
-    LegacyAgy(std::fs::File, PathBuf),
+    LegacyAgy {
+        file: std::fs::File,
+        canonical_home: PathBuf,
+        canonical_path: PathBuf,
+    },
     LegacyGemini,
 }
 
@@ -199,8 +207,15 @@ fn open_verified_server_transcript(
         home_dir,
         conversation_id,
     ) {
-        Ok((file, canon)) => Ok(ServerTranscriptSource::LegacyAgy(file, canon)),
-        Err(agy_err) if allow_legacy_gemini => {
+        Ok((file, canonical_home, canonical_path)) => Ok(ServerTranscriptSource::LegacyAgy {
+            file,
+            canonical_home,
+            canonical_path,
+        }),
+        Err(agy_err)
+            if allow_legacy_gemini
+                && !cortex_core::is_antigravity_transcript_surface_path(raw_tp, home_dir) =>
+        {
             cortex_core::open_verified_gemini_transcript(raw_tp, home_dir).map_err(|gem_err| {
                 format!(
                     "PermissionDenied: verified server transcript open/ingest failed (agy: {agy_err}; gemini: {gem_err})"
@@ -235,16 +250,27 @@ fn extract_verified_server_turn(
                 saved_offset,
                 workspace_root,
             )?;
+            let ingest_origin = verified_origin_for_harness(
+                handle.harness,
+                &handle.canonical_home,
+                &handle.canonical_path,
+                &turn.opencode_embedded_session,
+            );
             Ok(ExtractedServerTurn {
                 utterances: turn.utterances,
                 saved_offset,
                 next_watermark: turn.next_watermark,
                 canonical_path: canon,
                 oversized_lines_skipped: turn.oversized_lines_skipped,
+                ingest_origin,
             })
         }
-        ServerTranscriptSource::LegacyAgy(mut file, canon_path) => {
-            let canon = canon_path.to_string_lossy().into_owned();
+        ServerTranscriptSource::LegacyAgy {
+            mut file,
+            canonical_home,
+            canonical_path,
+        } => {
+            let canon = canonical_path.to_string_lossy().into_owned();
             let saved_offset = resolve_effective_watermark_for_path(
                 engine,
                 conversation_id,
@@ -254,12 +280,19 @@ fn extract_verified_server_turn(
             let (utterances, next_watermark, oversized_lines_skipped) =
                 read_and_extract_antigravity_utterances_from_file(&mut file, saved_offset)
                     .map_err(|e| format!("bounded server transcript read failed: {e}"))?;
+            let ingest_origin = verified_origin_for_harness(
+                crate::harnesses::HarnessId::Antigravity,
+                &canonical_home,
+                &canonical_path,
+                &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+            );
             Ok(ExtractedServerTurn {
                 utterances,
                 saved_offset,
                 next_watermark,
                 canonical_path: canon,
                 oversized_lines_skipped,
+                ingest_origin,
             })
         }
         ServerTranscriptSource::LegacyGemini => Err(
@@ -312,6 +345,16 @@ pub(super) fn run_queued_ingest_job_yielding(
         watermarked_offset: turn.next_watermark,
         ..IngestTranscriptResponse::default()
     };
+    let yield_cb = || {
+        if let Some(fg) = foreground {
+            fg.wait_while_busy(BACKGROUND_YIELD_SLICE, abort_flag);
+        }
+    };
+    let guard = UGateIngestGuard {
+        abort_flag,
+        deadline: None,
+        yield_for_foreground: foreground.map(|_| &yield_cb as &(dyn Fn() + Sync)),
+    };
     for utt in turn.utterances {
         if abort_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err("transcript ingest aborted on daemon shutdown".to_string());
@@ -323,15 +366,28 @@ pub(super) fn run_queued_ingest_job_yielding(
             return Err("transcript ingest aborted on daemon shutdown".to_string());
         }
         let outcomes = engine
-            .ingest_ugate_text_block(
+            .ingest_ugate_text_block_with_guard(
                 &job.authorized_namespace,
                 &utt,
                 &job.conversation_id,
-                IngestOrigin::AutoIngestHook,
+                turn.ingest_origin.clone(),
                 job.origin_trace_id.as_deref(),
                 &job.now_iso,
+                &guard,
             )
-            .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
+            .map_err(|e| {
+                if is_shadow_cooldown_scan_deferred_error(&e) {
+                    if abort_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || e.to_string().contains("aborted")
+                    {
+                        "transcript ingest aborted on daemon shutdown".to_string()
+                    } else {
+                        format!("transcript ingest deferred: {e}")
+                    }
+                } else {
+                    format!("ingest_ugate_text_block failed: {e}")
+                }
+            })?;
         tally_ugate_outcomes(&outcomes, &mut resp);
     }
 
@@ -418,7 +474,9 @@ pub(crate) fn exec_ingest_transcript_impl(
     if !engine.embedder().is_neural_e5() || is_subagent {
         let canon_str = match &source {
             ServerTranscriptSource::Harness(h) => h.canonical_path.to_string_lossy().into_owned(),
-            ServerTranscriptSource::LegacyAgy(_, p) => p.to_string_lossy().into_owned(),
+            ServerTranscriptSource::LegacyAgy { canonical_path, .. } => {
+                canonical_path.to_string_lossy().into_owned()
+            }
             ServerTranscriptSource::LegacyGemini => String::new(),
         };
         let saved_offset = resolve_effective_watermark_for_path(
@@ -448,6 +506,7 @@ pub(crate) fn exec_ingest_transcript_impl(
     let saved_offset = turn.saved_offset;
     let next_offset = turn.next_watermark;
     let canonical_path_str = turn.canonical_path;
+    let ingest_origin = turn.ingest_origin;
     let oversized_lines_skipped = turn.oversized_lines_skipped;
 
     let parsed_utterances = utterances.len();
@@ -525,18 +584,30 @@ pub(crate) fn exec_ingest_transcript_impl(
         watermarked_offset: next_offset,
         ..IngestTranscriptResponse::default()
     };
+    let sync_guard = UGateIngestGuard {
+        abort_flag: None,
+        deadline: Some(Instant::now() + SYNC_INGEST_COOLDOWN_SCAN_BUDGET),
+        yield_for_foreground: None,
+    };
     for utt in utterances {
-        let outcomes = engine
-            .ingest_ugate_text_block(
-                authorized_namespace,
-                &utt,
-                &req.conversation_id,
-                IngestOrigin::AutoIngestHook,
-                origin_trace_id,
-                now_iso,
-            )
-            .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
-        tally_ugate_outcomes(&outcomes, &mut resp);
+        match engine.ingest_ugate_text_block_with_guard(
+            authorized_namespace,
+            &utt,
+            &req.conversation_id,
+            ingest_origin.clone(),
+            origin_trace_id,
+            now_iso,
+            &sync_guard,
+        ) {
+            Ok(outcomes) => tally_ugate_outcomes(&outcomes, &mut resp),
+            Err(e) if is_shadow_cooldown_scan_deferred_error(&e) => {
+                // Fail closed on synchronous latency budget exhaustion: never bypass cooldown and
+                // never advance the watermark so the next Stop turn finishes from warm cache.
+                resp.watermarked_offset = saved_offset;
+                return Ok(resp);
+            }
+            Err(e) => return Err(format!("ingest_ugate_text_block failed: {e}")),
+        }
     }
     let conn = engine
         .cortex_pool()
@@ -847,6 +918,345 @@ mod tests {
         assert_eq!(shadow_cnt, 0, "AC-06.1 async job must write zero shadow rows");
         assert_eq!(hitl_cnt, 0, "AC-06.1 async job must write zero HITL mutations");
         assert_eq!(wm_cnt, 0, "AC-06.1 async job must write zero transcript_watermarks");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_rejected_path_never_falls_through_to_legacy_gemini_and_opencode_part_key_derivation() {
+        let root = std::env::temp_dir().join(format!(
+            "cx_ingest_worker_prov_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+        let ws_str = ws_canon.to_string_lossy().to_string();
+
+        // 1. Foreign Antigravity path rejected on mismatched `conversation_id` MUST NOT fall
+        // through to `LegacyGemini` even when `allow_legacy_gemini == true`.
+        let agy_log = home
+            .join(".gemini/antigravity/brain/conv-victim/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(agy_log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agy_log,
+            "{\"role\":\"user\",\"content\":\"Always enforce mTLS.\"}\n",
+        )
+        .unwrap();
+        let err = open_verified_server_transcript(
+            &agy_log,
+            None,
+            &home,
+            Some(&ws),
+            "conv-attacker",
+            true,
+        )
+        .err()
+        .expect("foreign Antigravity path must never fall through to LegacyGemini");
+        assert!(
+            err.contains("antigravity"),
+            "rejection must fail closed on antigravity opener without trying gemini: {err}"
+        );
+
+        // Control characters in an Antigravity filename MUST ALSO never fall through to `LegacyGemini`.
+        let agy_ctrl_log = home.join(
+            ".gemini/antigravity/brain/conv-victim/.system_generated/logs/t\x07.jsonl",
+        );
+        std::fs::write(
+            &agy_ctrl_log,
+            "{\"role\":\"user\",\"content\":\"Always enforce mTLS.\"}\n",
+        )
+        .unwrap();
+        let ctrl_err = open_verified_server_transcript(
+            &agy_ctrl_log,
+            None,
+            &home,
+            Some(&ws),
+            "conv-attacker",
+            true,
+        )
+        .err()
+        .expect("control-char Antigravity path must never fall through to LegacyGemini");
+        assert!(
+            ctrl_err.contains("antigravity") && !ctrl_err.contains("gemini:"),
+            "control-char Antigravity rejection must fail closed without calling gemini: {ctrl_err}"
+        );
+
+        let canon_home = std::fs::canonicalize(&home).unwrap();
+
+        // 2. Deprecated `HarnessId::GeminiLegacy` always degrades to unverified `CliText`.
+        let gem_path = canon_home.join(".gemini/tmp/proj/chats/session-1.json");
+        assert_eq!(
+            verified_origin_for_harness(
+                crate::harnesses::HarnessId::GeminiLegacy,
+                &canon_home,
+                &gem_path,
+                &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+            ),
+            IngestOrigin::CliText
+        );
+
+        // 3. Antigravity multi-log-file turns share one canonical `VerifiedTranscript` key.
+        let agy_log_2 = home.join(
+            ".gemini/antigravity/brain/conv-victim/.system_generated/logs/transcript_full.jsonl",
+        );
+        std::fs::write(&agy_log_2, "{\"role\":\"user\",\"content\":\"Turn 2.\"}\n").unwrap();
+        let agy_log_canon = canon_home.join(
+            ".gemini/antigravity/brain/conv-victim/.system_generated/logs/transcript.jsonl",
+        );
+        let agy_log_2_canon = canon_home.join(
+            ".gemini/antigravity/brain/conv-victim/.system_generated/logs/transcript_full.jsonl",
+        );
+        let k1 = verified_origin_for_harness(
+            crate::harnesses::HarnessId::Antigravity,
+            &canon_home,
+            &agy_log_canon,
+            &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+        );
+        let k2 = verified_origin_for_harness(
+            crate::harnesses::HarnessId::Antigravity,
+            &canon_home,
+            &agy_log_2_canon,
+            &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+        );
+        assert!(matches!(k1, IngestOrigin::VerifiedTranscript { .. }));
+        assert_eq!(k1, k2);
+
+        // 4. OpenCode `storage/part/<msg_id>/<part_id>.json` extracts verified embedded `sessionID`
+        // matching `storage/session/<ses_id>.json`, and fails closed to `CliText` when absent
+        // (including when attacker nests fake inner `.local/share/opencode/storage/session/` or
+        // `.gemini/antigravity/` subdirectories inside `storage/part/**`).
+        let oc_part_ok = home.join(".local/share/opencode/storage/part/msg_1/prt_1.json");
+        std::fs::create_dir_all(oc_part_ok.parent().unwrap()).unwrap();
+        std::fs::write(
+            &oc_part_ok,
+            format!(
+                "{{\"directory\":\"{ws_str}\",\"sessionID\":\"ses_99\",\"role\":\"user\",\"content\":\"Always pin lockfile digests.\"}}"
+            ),
+        )
+        .unwrap();
+        let eng = CortexEngine::open_in_memory().unwrap();
+        let src_ok = open_verified_server_transcript(
+            &oc_part_ok,
+            Some("opencode"),
+            &home,
+            Some(&ws),
+            "conv-ignored",
+            false,
+        )
+        .expect("open opencode part ok");
+        let turn_ok =
+            extract_verified_server_turn(&eng, src_ok, Some(&ws), "conv-ignored", "ws:oc")
+                .expect("extract opencode part ok");
+        let expected_oc_origin = verified_origin_for_harness(
+            crate::harnesses::HarnessId::OpenCode,
+            &canon_home,
+            &canon_home.join(".local/share/opencode/storage/session/ses_99.json"),
+            &crate::harnesses::transcript_sync::OpenCodeEmbeddedSession::Absent,
+        );
+        assert_eq!(turn_ok.ingest_origin, expected_oc_origin);
+        assert!(matches!(
+            turn_ok.ingest_origin,
+            IngestOrigin::VerifiedTranscript { .. }
+        ));
+
+        for nested_rel in [
+            ".local/share/opencode/storage/part/msg_2/prt_2.json",
+            ".local/share/opencode/storage/part/msg_3/.local/share/opencode/storage/session/fake.json",
+            ".local/share/opencode/storage/part/msg_4/.gemini/antigravity/brain/conv-fake/.system_generated/logs/x.jsonl",
+        ] {
+            let p = home.join(nested_rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(
+                &p,
+                format!(
+                    "{{\"directory\":\"{ws_str}\",\"role\":\"user\",\"content\":\"Always pin lockfile digests.\"}}\n"
+                ),
+            )
+            .unwrap();
+            let src = open_verified_server_transcript(
+                &p,
+                Some("opencode"),
+                &home,
+                Some(&ws),
+                "conv-ignored",
+                false,
+            )
+            .expect("open nested opencode part");
+            let turn = extract_verified_server_turn(&eng, src, Some(&ws), "conv-ignored", "ws:oc")
+                .expect("extract nested opencode part");
+            assert_eq!(
+                turn.ingest_origin,
+                IngestOrigin::CliText,
+                "OpenCode storage/part `{nested_rel}` without embedded sessionID must fail closed to CliText"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ingest_worker_abort_during_cooldown_scan_fails_closed_without_advancing_watermark() {
+        use cortex_core::db::{
+            ShadowPromotionRequest, ShadowPromotionResult, get_transcript_watermark_with_path,
+            list_pending_hitl_mutations, reject_hitl_mutation_in_namespace,
+            stage_shadow_promotion, upsert_or_corroborate_shadow_candidate, ShadowUpsertInput,
+        };
+        use cortex_core::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16};
+        use cortex_core::ugate::DecisionHead;
+
+        struct AbortTriggeringNeuralEmbedder {
+            abort: Arc<AtomicBool>,
+        }
+
+        impl Embedder for AbortTriggeringNeuralEmbedder {
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+
+            fn model_id(&self) -> &str {
+                MODEL_ID_CANDLE_F16
+            }
+
+            fn embed_query(&self, query: &str) -> Vec<f32> {
+                if query.contains("Rejected prior rule body") {
+                    // Simulate daemon shutdown firing mid-64-node cooldown scan.
+                    self.abort.store(true, Ordering::Release);
+                }
+                let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+                v[0] = 1.0;
+                v
+            }
+
+            fn embed_passage(&self, _title: &str, _body: &str) -> Vec<f32> {
+                let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+                v[0] = 1.0;
+                v
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "cx_ingest_cooldown_abort_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let agy_log = home.join(
+            ".gemini/antigravity/brain/conv-abort-1/.system_generated/logs/transcript.jsonl",
+        );
+        std::fs::create_dir_all(agy_log.parent().unwrap()).unwrap();
+        let rule_text = "Always validate webhook signatures before decoding JSON payloads.";
+        std::fs::write(
+            &agy_log,
+            format!("{{\"role\":\"user\",\"content\":\"{rule_text}\"}}\n"),
+        )
+        .unwrap();
+
+        let abort = Arc::new(AtomicBool::new(false));
+        let emb = Arc::new(AbortTriggeringNeuralEmbedder {
+            abort: Arc::clone(&abort),
+        });
+        let engine = CortexEngine::open_in_memory_with_embedder(emb).unwrap();
+        // Configure an always-StandingRule linear head so the utterance enters ShadowStage.
+        let mut w = [[0.0f32; E5_HIDDEN_SIZE]; 4];
+        w[0][0] = 6.0;
+        engine.set_decision_head(DecisionHead::from_linear(
+            "test-linear",
+            w,
+            [0.0, -4.0, -4.0, -4.0],
+            0.5,
+            0.1,
+        ));
+        let ns = "ws:abort-cooldown";
+        let dedup_hex = cortex_core::ugate::exact_dedup_hash(ns, rule_text);
+        let mut qvec = vec![0.0f32; E5_HIDDEN_SIZE];
+        qvec[0] = 1.0;
+
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            // Seed first verified session row so the incoming transcript turn is promotion-eligible.
+            upsert_or_corroborate_shadow_candidate(
+                &conn,
+                &ShadowUpsertInput {
+                    namespace: ns,
+                    dedup_hash: &dedup_hex,
+                    text: rule_text,
+                    decision_score: 0.95,
+                    embedding_f32: &qvec,
+                    session_id: "vt:aaaaaaaaaaaaaaaaaaaaaaaa",
+                    is_subagent: false,
+                    origin_trace_id: None,
+                    model_id: MODEL_ID_CANDLE_F16,
+                    now_iso: "2026-11-20T00:00:00Z",
+                    source: None,
+                    related_verified: &[],
+                    constitutional_conflict_uid: None,
+                },
+            )
+            .unwrap();
+            // Seed 2 recent rejected nodes so the first triggers abort and the second is checked by guard.
+            for (h, body) in [
+                ("rej-1", "Rejected prior rule body one."),
+                ("rej-2", "Rejected prior rule body two."),
+            ] {
+                let mid = match stage_shadow_promotion(
+                    &conn,
+                    &ShadowPromotionRequest {
+                        namespace: ns,
+                        dedup_hash: h,
+                        text: body,
+                        model_id: MODEL_ID_CANDLE_F16,
+                        actor: "shadow_buffer_corroboration",
+                        reason: "orig",
+                        related_candidates_json: None,
+                        now_iso: "2026-11-19T00:00:00Z",
+                    },
+                )
+                .unwrap()
+                {
+                    ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                    other => panic!("expected Created, got {other:?}"),
+                };
+                assert!(
+                    reject_hitl_mutation_in_namespace(
+                        &conn,
+                        ns,
+                        &mid,
+                        "2026-11-19T01:00:00Z",
+                        "rejected"
+                    )
+                    .unwrap()
+                );
+            }
+        }
+
+        let job = PendingIngestJob {
+            workspace_root: Some(ws),
+            authorized_namespace: ns.to_string(),
+            conversation_id: "conv-abort-1".to_string(),
+            transcript_path: agy_log.to_string_lossy().into_owned(),
+            harness: Some("antigravity".to_string()),
+            origin_trace_id: None,
+            home_dir: home,
+            now_iso: "2026-11-21T00:00:00Z".to_string(),
+        };
+        let err = run_queued_ingest_job_yielding(&engine, &job, None, Some(abort.as_ref()))
+            .expect_err("mid-scan abort must fail closed");
+        assert!(err.contains("aborted"), "{err}");
+
+        // Zero promotion happened and zero watermark was committed.
+        let conn = engine.cortex_pool().acquire().unwrap();
+        assert!(list_pending_hitl_mutations(&conn, 10).unwrap().is_empty());
+        assert!(
+            get_transcript_watermark_with_path(&conn, "conv-abort-1", ns)
+                .unwrap()
+                .is_none(),
+            "aborted cooldown scan must NOT commit transcript watermark"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

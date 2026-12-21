@@ -167,21 +167,29 @@ pub use db::{
     ApprovalAttestation, CodeContextSymbolHit, ConnectionPragmaState,
     DEFAULT_EVENTS_RETENTION_DAYS, DEFAULT_REVOKED_DECISIONS_LIMIT, EventsStore,
     GcMaintenanceReport, GovernanceEventRecord, HitlApprovalRecord, PendingHitlMutationRow,
-    PendingMigrationInfo, PooledConnection, PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
-    QueuedEventEnvelope, SchemaMigrationRecord, ShadowCandidateRow, ShadowRelatedEvidence,
-    ShadowUpsertInput, ShadowUpsertOutcome, SqlitePool, TokenStatsSummary, TokenSurfaceBreakdown,
-    TokenUsageEventRecord, append_event_jsonl_line, apply_connection_init_hook,
-    apply_pending_migrations, apply_promotion_outcome_to_rcu, backup_sqlite_pre_v5,
-    batch_insert_nodes_immediate, batch_insert_nodes_immediate_attested,
-    count_hitl_approvals_for_mutation, decode_embedding_q8, encode_embedding_q8,
-    ensure_scip_symbols_fts, get_hitl_mutation_row, grant_audit_action, insert_node_attested,
-    list_applied_migrations, list_hitl_approvals_for_mutation, list_pending_hitl_mutations,
-    list_shadow_candidates, pending_migrations, promote_teach_rule_atomic,
-    promote_teach_rule_in_tx, prune_expired_shadow_candidates, query_connection_pragmas,
-    record_hitl_approval, reject_hitl_mutation, request_hitl_mutation_for_namespace_v5,
-    restore_pre_v5_backup, run_cortex_gc, run_cortex_migrations,
-    upsert_or_corroborate_shadow_candidate, upsert_or_corroborate_shadow_candidate_with_stats,
-    validate_supersedes_target_in_namespace,
+    PendingMigrationInfo, PooledConnection, PriorLifecycleVerdict, PromoteTeachRuleOutcome,
+    PromoteTeachRuleRequest, QueuedEventEnvelope, RecentRejectedProvisionalNode,
+    RejectedBodyEmbeddingCache, SHADOW_RECENT_REJECTED_SCAN_LIMIT,
+    SHADOW_REJECTION_COOLDOWN_DAYS, SHADOW_REJECTION_COOLDOWN_SECS, SchemaMigrationRecord,
+    SemanticRejectedMatch, ShadowCandidateRow, ShadowRelatedEvidence, ShadowSemanticScanState,
+    ShadowUpsertCheckedOutcome, ShadowUpsertInput, ShadowUpsertOutcome, SqlitePool,
+    TokenStatsSummary, TokenSurfaceBreakdown, TokenUsageEventRecord, UGateIngestGuard,
+    append_event_jsonl_line, apply_connection_init_hook, apply_pending_migrations,
+    apply_promotion_outcome_to_rcu, backup_sqlite_pre_v5, batch_insert_nodes_immediate,
+    batch_insert_nodes_immediate_attested, count_hitl_approvals_for_mutation, decode_embedding_q8,
+    deterministic_lifecycle_uids, encode_embedding_q8, ensure_scip_symbols_fts,
+    get_hitl_mutation_row, grant_audit_action, insert_node_attested,
+    is_shadow_cooldown_scan_deferred_error, is_shadow_promotion_live, list_applied_migrations,
+    list_hitl_approvals_for_mutation, list_pending_hitl_mutations,
+    list_recent_rejected_provisional_nodes, list_shadow_candidates, pending_migrations,
+    preview_shadow_promotion_candidate, promote_teach_rule_atomic, promote_teach_rule_in_tx,
+    prune_expired_shadow_candidates, query_connection_pragmas, record_hitl_approval,
+    reconstruct_node_at_revision_for_hitl, reject_hitl_mutation,
+    reject_hitl_mutation_in_namespace, request_hitl_mutation_for_namespace_v5,
+    resolve_prior_lifecycle_in_tx, restore_pre_v5_backup, run_cortex_gc, run_cortex_migrations,
+    scan_semantic_rejected_matches_out_of_lock, upsert_or_corroborate_shadow_candidate,
+    upsert_or_corroborate_shadow_candidate_checked,
+    upsert_or_corroborate_shadow_candidate_with_stats, validate_supersedes_target_in_namespace,
 };
 pub use ears_spec::{
     EarsPattern, EarsRequirement, parse_ears_spec_markdown, render_provisional_adr_from_ears,
@@ -477,15 +485,23 @@ pub use tensor::{
 #[cfg(any(test, feature = "test-support"))]
 pub use tensor::{HfXlmrReferenceTokenizer, QuantParityEngine, TargetQuantBackend};
 pub use ugate::{
-    CanonicalUnitParam, DECISION_HEAD_INPUT_DIM, DECISION_HEAD_MLP_HIDDEN,
-    DECISION_HEAD_NUM_CLASSES, DecisionHead, DecisionHeadModel, DecisionHeadScore, IngestOrigin,
-    IntentClass, PROTOTYPE_LOGIT_SCALE_DEFAULT, PrefilterOutcome, T_MARGIN_DEFAULT, T_RULE_DEFAULT,
-    UGATE_V2_CONFLICT_THRESHOLD, UGATE_V2_NEAR_VERBATIM_THRESHOLD, UGateCandidateMatch,
-    UGateV2Decision, V2_ALPHA_BOOTSTRAP_PROTOTYPES, calibrate_embedder_similarity,
-    count_prefilter_surviving_sentences, exact_dedup_hash, extract_canonical_unit_params,
-    is_ingestible_transcript_turn, is_user_transcript_turn, normalize_e5_anisotropic_cosine,
-    prefilter_sentence, provisional_sentence_dedup_hash, route_ugate_v2,
-    split_sentences_for_ingest, strip_structural_non_prose, unit_params_conflict,
+    ALLOWED_ANTIGRAVITY_TRANSCRIPT_SURFACES, CanonicalUnitParam, DECISION_HEAD_INPUT_DIM,
+    DECISION_HEAD_MLP_HIDDEN, DECISION_HEAD_NUM_CLASSES, DecisionHead, DecisionHeadModel,
+    DecisionHeadScore, IngestOrigin, IntentClass, PROTOTYPE_LOGIT_SCALE_DEFAULT, PrefilterOutcome,
+    T_MARGIN_DEFAULT, T_RULE_DEFAULT, UGATE_V2_CONFLICT_THRESHOLD,
+    UGATE_V2_NEAR_VERBATIM_THRESHOLD, UGateCandidateMatch, UGateV2Decision,
+    UNVERIFIED_CLI_TEXT_SESSION_ID, V2_ALPHA_BOOTSTRAP_PROTOTYPES,
+    VERIFIED_TRANSCRIPT_KEY_DOMAIN, VerifiedTranscriptHarness, calibrate_embedder_similarity,
+    canonical_session_ids_equal, count_prefilter_surviving_sentences,
+    derive_verified_transcript_key, derive_verified_transcript_key_for_harness,
+    derive_verified_transcript_key_for_harness_with_case_fold,
+    derive_verified_transcript_key_with_case_fold, exact_dedup_hash,
+    extract_canonical_unit_params, is_antigravity_transcript_surface_path,
+    is_ingestible_transcript_turn, is_unverified_shadow_session_id, is_user_transcript_turn,
+    normalize_e5_anisotropic_cosine, platform_canonical_paths_equal,
+    platform_canonical_paths_equal_with_case_fold, prefilter_sentence,
+    provisional_sentence_dedup_hash, route_ugate_v2, split_sentences_for_ingest,
+    strip_structural_non_prose, unit_params_conflict,
 };
 pub use util::{
     is_http_tchar, next_monotonic_iso, normalize_unicode_lower, strip_file_uri_prefix,
@@ -539,6 +555,7 @@ pub struct CortexEngine {
     embedder: Arc<dyn Embedder>,
     decision_head: ArcSwap<DecisionHead>,
     cache: QueryLruCache,
+    rejected_body_embed_cache: Arc<RejectedBodyEmbeddingCache>,
     constitution: ArcSwap<Constitution>,
     snapshot_path: Option<PathBuf>,
     snapshot_mac_key: Option<[u8; 32]>,
@@ -636,6 +653,7 @@ impl CortexEngine {
             embedder,
             decision_head: ArcSwap::from_pointee(DecisionHead::default()),
             cache: QueryLruCache::default(),
+            rejected_body_embed_cache: Arc::new(RejectedBodyEmbeddingCache::default()),
             constitution: ArcSwap::from_pointee(Constitution::default_profile()),
             snapshot_path: snapshot_path.map(Path::to_path_buf),
             snapshot_mac_key: mac_key,
@@ -667,6 +685,7 @@ impl CortexEngine {
             embedder,
             decision_head: ArcSwap::from_pointee(DecisionHead::default()),
             cache: QueryLruCache::default(),
+            rejected_body_embed_cache: Arc::new(RejectedBodyEmbeddingCache::default()),
             constitution: ArcSwap::from_pointee(Constitution::default_profile()),
             snapshot_path: None,
             snapshot_mac_key: None,
@@ -1493,7 +1512,7 @@ mod h19_engine_tests {
 
         // 1. Structural prefilter drops questions & short acks with 0 BERT calls and 0 DB writes.
         let q_drop = engine
-            .ingest_ugate_sentence(ns, "Should all gRPC services enforce mTLS?", "s1", IngestOrigin::AutoIngestHook, None, "2026-11-26T19:00:00Z")
+            .ingest_ugate_sentence(ns, "Should all gRPC services enforce mTLS?", "s1", IngestOrigin::Eval, None, "2026-11-26T19:00:00Z")
             .expect("question drop");
         assert!(matches!(q_drop.decision, UGateV2Decision::DropNoise { reason: "question_punctuation", .. }));
         assert_eq!(mock.query_calls.load(Ordering::Relaxed), 0, "prefilter must run BEFORE BERT");
@@ -1504,7 +1523,7 @@ mod h19_engine_tests {
                 ns,
                 "All gRPC microservices must enforce mTLS client certificates.",
                 "sess-1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-26T19:00:01Z",
             )
@@ -1521,7 +1540,7 @@ mod h19_engine_tests {
                 ns,
                 "  ALL gRPC microservices must enforce mTLS client certificates. ",
                 "sess-1",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-26T19:00:02Z",
             )
@@ -1535,7 +1554,7 @@ mod h19_engine_tests {
                 ns,
                 "All gRPC microservices must enforce mTLS client certificates.",
                 "sess-sub",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 Some("subagent-trace-99"),
                 "2026-11-26T19:00:03Z",
             )
@@ -1549,7 +1568,7 @@ mod h19_engine_tests {
                 ns,
                 "All gRPC microservices must enforce mTLS client certificates.",
                 "sess-2",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-26T19:00:04Z",
             )
@@ -1581,7 +1600,7 @@ mod h19_engine_tests {
                 ns,
                 "Session tokens are stored in Redis cache with 5 s timeout.",
                 "sess-3",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-26T19:01:30Z",
             )
@@ -1594,7 +1613,7 @@ mod h19_engine_tests {
                 ns,
                 "near_verbatim_redis tokens never stay cached in Redis with 5 s timeout.",
                 "sess-3",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-26T19:01:45Z",
             )
@@ -1610,7 +1629,7 @@ mod h19_engine_tests {
                 ns,
                 "Session tokens are stored in Memcached instead of Redis cache with 5000 ms timeout.",
                 "sess-3",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-26T19:02:00Z",
             )
@@ -1629,7 +1648,7 @@ mod h19_engine_tests {
                 ns,
                 "Session tokens are stored in Redis cache with 30s timeout.",
                 "sess-3",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-26T19:02:30Z",
             )
@@ -1880,7 +1899,7 @@ mod h19_engine_tests {
                 "ns:h19",
                 "Always enforce parameterized SQLite queries in every production service.",
                 "sess-det",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T08:00:00Z",
             )
@@ -1929,7 +1948,7 @@ mod h19_engine_tests {
                 "ns:h19",
                 "Never use raw SQL queries inside reporting batch workers.",
                 "sess-neural",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T08:00:00Z",
             )
@@ -1994,7 +2013,7 @@ mod h19_engine_tests {
                 "ns:ug06",
                 "Never allow raw SQL queries in production services.",
                 "sess-ug06",
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )

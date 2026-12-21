@@ -10,8 +10,9 @@ use crate::harnesses::agy_transcript::{
     sanitize_transcript_utterance_text,
 };
 use crate::harnesses::transcript_sync::{
-    ExtractedTranscriptTurn, MAX_JSON_TRANSCRIPT_BYTES, MAX_UTTERANCES_PER_SYNC, TranscriptFormat,
-    VerifiedTranscriptHandle, path_matches_workspace_variants, workspace_path_variants,
+    ExtractedTranscriptTurn, MAX_JSON_TRANSCRIPT_BYTES, MAX_UTTERANCES_PER_SYNC,
+    OpenCodeEmbeddedSession, TranscriptFormat, VerifiedTranscriptHandle,
+    path_matches_workspace_variants, workspace_path_variants,
 };
 use serde_json::Value;
 use std::fs::File;
@@ -350,7 +351,6 @@ fn extract_generic_jsonl_utterances(
     ws_variants: &[String],
 ) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
-    let mut saw_ws_meta = false;
     for line in delta.lines() {
         if out.len() >= MAX_UTTERANCES_PER_SYNC {
             break;
@@ -362,7 +362,7 @@ fn extract_generic_jsonl_utterances(
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        saw_ws_meta |= check_embedded_workspace_field(
+        let _ = check_embedded_workspace_field(
             &obj,
             &["directory", "worktree", "cwd", "projectRoot"],
             ws_variants,
@@ -373,13 +373,82 @@ fn extract_generic_jsonl_utterances(
             out.push(txt);
         }
     }
-    if harness == HarnessId::OpenCode && !delta.trim().is_empty() && !saw_ws_meta {
-        return Err(
-            "PermissionDenied: OpenCode JSONL transcript missing directory/worktree workspace metadata (BOLA)"
-                .to_string(),
-        );
-    }
     Ok(out)
+}
+
+fn observe_opencode_session_value(val: &Value, state: &mut OpenCodeEmbeddedSession) -> bool {
+    let Some(raw) = val.as_str() else {
+        *state = OpenCodeEmbeddedSession::InvalidOrConflict;
+        return false;
+    };
+    if !cortex_core::grants::is_valid_harness_session_id(raw) {
+        *state = OpenCodeEmbeddedSession::InvalidOrConflict;
+        return false;
+    }
+    let trimmed = raw.trim();
+    match state {
+        OpenCodeEmbeddedSession::Absent => {
+            *state = OpenCodeEmbeddedSession::Valid {
+                session_id: trimmed.to_string(),
+                all_user_utterances_tagged: true,
+            };
+            true
+        }
+        OpenCodeEmbeddedSession::Valid { session_id, .. } => {
+            if cortex_core::canonical_session_ids_equal(session_id, trimmed) {
+                true
+            } else {
+                *state = OpenCodeEmbeddedSession::InvalidOrConflict;
+                false
+            }
+        }
+        OpenCodeEmbeddedSession::InvalidOrConflict => false,
+    }
+}
+
+/// Inspect all session-ID keys (`sessionID`, `sessionId`, `session_id`, plus nested `session`
+/// and `metadata` containers) in `obj`, updating `state` fail-closed on any invalid/sentinel
+/// value or cross-alias/cross-record mismatch. Returns `true` iff `obj` carried at least one
+/// consistent valid session ID.
+fn observe_opencode_session_obj(
+    obj: &serde_json::Map<String, Value>,
+    state: &mut OpenCodeEmbeddedSession,
+) -> bool {
+    let mut saw_valid = false;
+    for key in ["sessionID", "sessionId", "session_id"] {
+        if let Some(val) = obj.get(key) {
+            if observe_opencode_session_value(val, state) {
+                saw_valid = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    if let Some(sess) = obj.get("session").and_then(Value::as_object) {
+        for key in ["id", "sessionID", "sessionId", "session_id"] {
+            if let Some(val) = sess.get(key) {
+                if observe_opencode_session_value(val, state) {
+                    saw_valid = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    for container in ["metadata", "message"] {
+        if let Some(sub) = obj.get(container).and_then(Value::as_object) {
+            for key in ["sessionID", "sessionId", "session_id"] {
+                if let Some(val) = sub.get(key) {
+                    if observe_opencode_session_value(val, state) {
+                        saw_valid = true;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    saw_valid
 }
 
 fn read_and_extract_rewritten_json(
@@ -410,12 +479,18 @@ fn read_and_extract_rewritten_json(
         serde_json::from_str(&raw).map_err(|e| format!("invalid JSON transcript: {e}"))?;
 
     let mut saw_ws_meta = false;
+    let mut opencode_embedded_session = OpenCodeEmbeddedSession::Absent;
+    let mut root_has_opencode_sid = false;
     if let Some(root) = val.as_object() {
         saw_ws_meta |= check_embedded_workspace_field(
             root,
             &["directory", "worktree", "cwd", "projectRoot"],
             ws_variants,
         )?;
+        if harness == HarnessId::OpenCode {
+            root_has_opencode_sid =
+                observe_opencode_session_obj(root, &mut opencode_embedded_session);
+        }
         if let Some(sess) = root.get("session").and_then(Value::as_object) {
             saw_ws_meta |= check_embedded_workspace_field(
                 sess,
@@ -459,6 +534,7 @@ fn read_and_extract_rewritten_json(
             utterances,
             next_watermark: consumed as u64,
             oversized_lines_skipped: 0,
+            opencode_embedded_session: OpenCodeEmbeddedSession::Absent,
         });
     }
 
@@ -482,10 +558,19 @@ fn read_and_extract_rewritten_json(
         Vec::new()
     };
 
+    if harness == HarnessId::OpenCode {
+        for msg in &messages_slice {
+            if let Some(obj) = msg.as_object() {
+                let _ = observe_opencode_session_obj(obj, &mut opencode_embedded_session);
+            }
+        }
+    }
+
     let total = messages_slice.len() as u64;
     let start = if saved_msg_idx > total { 0 } else { saved_msg_idx as usize };
     let mut utterances = Vec::new();
     let mut consumed = start;
+    let mut any_untagged_user_msg = false;
     for msg in &messages_slice[start..] {
         if utterances.len() >= MAX_UTTERANCES_PER_SYNC {
             break;
@@ -498,14 +583,29 @@ fn read_and_extract_rewritten_json(
                 ws_variants,
             )?;
             if let Some(txt) = extract_user_text_from_message_obj(obj, false) {
+                if harness == HarnessId::OpenCode
+                    && !root_has_opencode_sid
+                    && !observe_opencode_session_obj(obj, &mut opencode_embedded_session)
+                {
+                    any_untagged_user_msg = true;
+                }
                 utterances.push(txt);
             }
         }
+    }
+    if any_untagged_user_msg
+        && let OpenCodeEmbeddedSession::Valid {
+            ref mut all_user_utterances_tagged,
+            ..
+        } = opencode_embedded_session
+    {
+        *all_user_utterances_tagged = false;
     }
     Ok(ExtractedTranscriptTurn {
         utterances,
         next_watermark: consumed as u64,
         oversized_lines_skipped: 0,
+        opencode_embedded_session,
     })
 }
 
@@ -526,6 +626,8 @@ pub fn read_and_extract_verified_transcript_turn(
             let mut utterances = Vec::new();
             let mut saw_any_non_empty_line = false;
             let mut saw_opencode_ws_meta = false;
+            let mut opencode_embedded_session = OpenCodeEmbeddedSession::Absent;
+            let mut any_untagged_opencode_user_line = false;
             let mut bola_error: Option<String> = None;
 
             let stream_out = cortex_core::stream_jsonl_lines_bounded(
@@ -555,9 +657,16 @@ pub fn read_and_extract_verified_transcript_turn(
                                 ) {
                                     Ok(matched) => {
                                         saw_opencode_ws_meta |= matched;
-                                        Ok(extract_user_text_from_message_obj(&obj, false)
-                                            .into_iter()
-                                            .collect())
+                                        let line_tagged = observe_opencode_session_obj(
+                                            &obj,
+                                            &mut opencode_embedded_session,
+                                        );
+                                        let maybe_txt =
+                                            extract_user_text_from_message_obj(&obj, false);
+                                        if maybe_txt.is_some() && !line_tagged {
+                                            any_untagged_opencode_user_line = true;
+                                        }
+                                        Ok(maybe_txt.into_iter().collect())
                                     }
                                     Err(e) => Err(e),
                                 }
@@ -596,10 +705,19 @@ pub fn read_and_extract_verified_transcript_turn(
                         .to_string(),
                 );
             }
+            if any_untagged_opencode_user_line
+                && let OpenCodeEmbeddedSession::Valid {
+                    ref mut all_user_utterances_tagged,
+                    ..
+                } = opencode_embedded_session
+            {
+                *all_user_utterances_tagged = false;
+            }
             Ok(ExtractedTranscriptTurn {
                 utterances,
                 next_watermark: stream_out.next_watermark,
                 oversized_lines_skipped: stream_out.oversized_lines_skipped,
+                opencode_embedded_session,
             })
         }
         TranscriptFormat::Json => read_and_extract_rewritten_json(
@@ -608,5 +726,208 @@ pub fn read_and_extract_verified_transcript_turn(
             handle.harness,
             &ws_variants,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harnesses::transcript_sync::{
+        open_verified_harness_transcript, verified_origin_for_harness,
+    };
+    use cortex_core::IngestOrigin;
+
+    #[test]
+    fn opencode_embedded_session_id_handles_conflicts_untagged_lines_aliases_and_case_folding() {
+        let root = std::env::temp_dir().join(format!(
+            "cx_tparsers_oc_sid_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+        let ws_str = ws_canon.to_string_lossy().to_string();
+
+        // 1. OpenCode JSONL under `storage/message/<ses_id>/**` with conflicting embedded
+        // `sessionID`s MUST fail closed to `InvalidOrConflict` -> `IngestOrigin::CliText`.
+        let msg_conflict =
+            home.join(".local/share/opencode/storage/message/ses_1/msg_conflict.jsonl");
+        std::fs::create_dir_all(msg_conflict.parent().unwrap()).unwrap();
+        std::fs::write(
+            &msg_conflict,
+            format!(
+                "{{\"directory\":\"{ws_str}\",\"sessionID\":\"ses_1\",\"role\":\"user\",\"content\":\"Turn 1.\"}}\n\
+                 {{\"directory\":\"{ws_str}\",\"sessionID\":\"ses_2\",\"role\":\"user\",\"content\":\"Turn 2.\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mut h = open_verified_harness_transcript(
+            HarnessId::OpenCode,
+            &msg_conflict,
+            &home,
+            Some(&ws),
+            "c",
+        )
+        .unwrap();
+        let t = read_and_extract_verified_transcript_turn(&mut h, 0, Some(&ws)).unwrap();
+        assert_eq!(
+            t.opencode_embedded_session,
+            OpenCodeEmbeddedSession::InvalidOrConflict
+        );
+        assert_eq!(
+            verified_origin_for_harness(
+                HarnessId::OpenCode,
+                &h.canonical_home,
+                &h.canonical_path,
+                &t.opencode_embedded_session,
+            ),
+            IngestOrigin::CliText
+        );
+
+        // 2. OpenCode JSONL under `storage/part/**` where an assistant line carries `sessionID`
+        // but a user utterance line omits it MUST fail closed to `CliText` (no session inheritance).
+        let part_untagged = home.join(".local/share/opencode/storage/part/msg_1/prt_untagged.jsonl");
+        std::fs::create_dir_all(part_untagged.parent().unwrap()).unwrap();
+        std::fs::write(
+            &part_untagged,
+            format!(
+                "{{\"directory\":\"{ws_str}\",\"sessionID\":\"ses_A\",\"role\":\"assistant\",\"content\":\"Hi.\"}}\n\
+                 {{\"directory\":\"{ws_str}\",\"role\":\"user\",\"content\":\"Always sign commits.\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mut h2 = open_verified_harness_transcript(
+            HarnessId::OpenCode,
+            &part_untagged,
+            &home,
+            Some(&ws),
+            "c",
+        )
+        .unwrap();
+        let t2 = read_and_extract_verified_transcript_turn(&mut h2, 0, Some(&ws)).unwrap();
+        assert_eq!(
+            t2.opencode_embedded_session,
+            OpenCodeEmbeddedSession::Valid {
+                session_id: "ses_A".to_string(),
+                all_user_utterances_tagged: false,
+            }
+        );
+        assert_eq!(
+            verified_origin_for_harness(
+                HarnessId::OpenCode,
+                &h2.canonical_home,
+                &h2.canonical_path,
+                &t2.opencode_embedded_session,
+            ),
+            IngestOrigin::CliText
+        );
+
+        // 3. OpenCode JSONL NFC/case-variant `sessionID` on macOS/Windows remains Valid (no false conflict).
+        let part_nfc = home.join(".local/share/opencode/storage/part/msg_2/prt_nfc.jsonl");
+        std::fs::create_dir_all(part_nfc.parent().unwrap()).unwrap();
+        std::fs::write(
+            &part_nfc,
+            format!(
+                "{{\"directory\":\"{ws_str}\",\"sessionID\":\"Ses_Caf\u{00E9}\",\"role\":\"user\",\"content\":\"Turn 1.\"}}\n\
+                 {{\"directory\":\"{ws_str}\",\"sessionID\":\"ses_cafe\u{0301}\",\"role\":\"user\",\"content\":\"Turn 2.\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mut h3 = open_verified_harness_transcript(
+            HarnessId::OpenCode,
+            &part_nfc,
+            &home,
+            Some(&ws),
+            "c",
+        )
+        .unwrap();
+        let t3 = read_and_extract_verified_transcript_turn(&mut h3, 0, Some(&ws)).unwrap();
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert!(matches!(
+                t3.opencode_embedded_session,
+                OpenCodeEmbeddedSession::Valid {
+                    all_user_utterances_tagged: true,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                verified_origin_for_harness(
+                    HarnessId::OpenCode,
+                    &h3.canonical_home,
+                    &h3.canonical_path,
+                    &t3.opencode_embedded_session,
+                ),
+                IngestOrigin::VerifiedTranscript { .. }
+            ));
+        }
+
+        // 4. OpenCode JSON intra-object alias conflict (`sessionID` vs `session_id`) and
+        // `messages[]` cross-message conflict BOTH fail closed to `InvalidOrConflict`.
+        let alias_conflict = home.join(".local/share/opencode/storage/session/ses_1.json");
+        std::fs::create_dir_all(alias_conflict.parent().unwrap()).unwrap();
+        std::fs::write(
+            &alias_conflict,
+            format!(
+                "{{\"directory\":\"{ws_str}\",\"sessionID\":\"ses_1\",\"session_id\":\"ses_2\",\"messages\":[{{\"role\":\"user\",\"content\":\"Rule.\"}}]}}"
+            ),
+        )
+        .unwrap();
+        let mut h4 = open_verified_harness_transcript(
+            HarnessId::OpenCode,
+            &alias_conflict,
+            &home,
+            Some(&ws),
+            "c",
+        )
+        .unwrap();
+        let t4 = read_and_extract_verified_transcript_turn(&mut h4, 0, Some(&ws)).unwrap();
+        assert_eq!(
+            t4.opencode_embedded_session,
+            OpenCodeEmbeddedSession::InvalidOrConflict
+        );
+        assert_eq!(
+            verified_origin_for_harness(
+                HarnessId::OpenCode,
+                &h4.canonical_home,
+                &h4.canonical_path,
+                &t4.opencode_embedded_session,
+            ),
+            IngestOrigin::CliText
+        );
+
+        let msgs_conflict = home.join(".local/share/opencode/storage/session/ses_3.json");
+        std::fs::write(
+            &msgs_conflict,
+            format!(
+                "{{\"directory\":\"{ws_str}\",\"messages\":[{{\"sessionID\":\"ses_3\",\"role\":\"user\",\"content\":\"A.\"}},{{\"sessionID\":\"ses_4\",\"role\":\"user\",\"content\":\"B.\"}}]}}"
+            ),
+        )
+        .unwrap();
+        let mut h5 = open_verified_harness_transcript(
+            HarnessId::OpenCode,
+            &msgs_conflict,
+            &home,
+            Some(&ws),
+            "c",
+        )
+        .unwrap();
+        let t5 = read_and_extract_verified_transcript_turn(&mut h5, 0, Some(&ws)).unwrap();
+        assert_eq!(
+            t5.opencode_embedded_session,
+            OpenCodeEmbeddedSession::InvalidOrConflict
+        );
+        assert_eq!(
+            verified_origin_for_harness(
+                HarnessId::OpenCode,
+                &h5.canonical_home,
+                &h5.canonical_path,
+                &t5.opencode_embedded_session,
+            ),
+            IngestOrigin::CliText
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

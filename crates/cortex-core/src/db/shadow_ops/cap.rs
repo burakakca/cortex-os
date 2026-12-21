@@ -1,13 +1,15 @@
 //! Per-session uncorroborated quota (`32`) and namespace row-cap (`256`) eviction logic for
-//! `shadow_rule_candidates` (`ADR-0009` §2).
+//! `shadow_rule_candidates` (`ADR-0009` §2, `ADR-20261219-DF5688` §1 & §3).
 
 #![forbid(unsafe_code)]
 
+use super::live::is_shadow_promotion_live;
 use crate::db::shadow_ops::canonicalize_shadow_utc_iso;
 use crate::schema_v5::{
     SHADOW_MAX_ROWS_PER_NAMESPACE, SHADOW_MAX_UNCORROBORATED_PER_SESSION,
     SHADOW_PROMOTE_HIT_THRESHOLD,
 };
+use crate::ugate::session_provenance::is_unverified_shadow_session_id;
 use rusqlite::{Connection, params};
 
 fn canonicalize_row_ts_for_cmp(raw: &str) -> String {
@@ -55,25 +57,34 @@ fn row_strictly_outranks_newcomer(
     }
 }
 
+/// Namespace 256-row cap eviction tier (lower tier is evicted first):
+/// - `NonLivePromoted` (0): terminal/stale/absent promoted tombstone — unprotected and bypasses
+///   `row_strictly_outranks_newcomer` so dead tombstones never block live newcomers.
+/// - `Unpromoted` (1): live unpromoted candidate — evictable only when not strictly ahead of newcomer.
+/// - `Protected` (2): live promoted row or verified corroborated (`hit_count >= 2`) unpromoted row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EvictionTier {
+    NonLivePromoted = 0,
+    Unpromoted = 1,
+    Protected = 2,
+}
+
 struct CapRowMeta {
     candidate_id: String,
     first_session_id: String,
-    hit_count: i64,
-    has_promoted_mutation: bool,
+    eviction_tier: EvictionTier,
     canon_updated_at: String,
     decision_score: f64,
-}
-
-impl CapRowMeta {
-    #[inline]
-    fn is_protected(&self) -> bool {
-        self.hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD || self.has_promoted_mutation
-    }
 }
 
 /// Enforce the per-session uncorroborated quota (`32`) and namespace row cap (`256`) using a
 /// single namespace scan and canonical UTC timestamp + normalized score ordering (immune to
 /// legacy `.nnnnnnnnnZ` / space-separated ASCII collation drift).
+///
+/// When `recycling_candidate_id` is `Some(id)`, that existing row will be overwritten in place
+/// (zero net increase against the 256-row namespace cap) while still enforcing the 32-row
+/// per-session uncorroborated quota for `session_id` (grouping all unverified sentinel rows
+/// together under the shared unverified quota).
 ///
 /// Returns `Ok(true)` when room is available (evicting only after both caps validate: strictly
 /// weaker own rows at the 32-row per-session quota, and unprotected non-strictly-higher-ranked
@@ -85,29 +96,58 @@ pub(super) fn enforce_namespace_row_cap(
     session_id: &str,
     canon_now: &str,
     decision_score: f64,
+    recycling_candidate_id: Option<&str>,
 ) -> rusqlite::Result<bool> {
     let new_score = normalize_score_for_cmp(decision_score);
+    let session_is_unverified = is_unverified_shadow_session_id(session_id);
     let mut stmt = conn.prepare(
         "SELECT candidate_id, first_session_id, hit_count,
-                promoted_mutation_id IS NOT NULL, updated_at, decision_score
+                promoted_mutation_id, updated_at, decision_score
          FROM shadow_rule_candidates
          WHERE namespace = ?1",
     )?;
-    let rows: Vec<CapRowMeta> = stmt
+    let raw_rows: Vec<(String, String, i64, Option<String>, String, f64)> = stmt
         .query_map(params![namespace], |r| {
-            let updated_at: String = r.get(4)?;
-            let score: f64 = r.get(5)?;
-            Ok(CapRowMeta {
-                candidate_id: r.get(0)?,
-                first_session_id: r.get(1)?,
-                hit_count: r.get(2)?,
-                has_promoted_mutation: r.get(3)?,
-                canon_updated_at: canonicalize_row_ts_for_cmp(&updated_at),
-                decision_score: normalize_score_for_cmp(score),
-            })
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
+
+    let mut rows: Vec<CapRowMeta> = Vec::with_capacity(raw_rows.len());
+    for (candidate_id, first_session_id, hit_count, promoted_mid, updated_at, score) in raw_rows {
+        let eviction_tier = match promoted_mid.as_deref() {
+            Some(mid) => {
+                if is_shadow_promotion_live(conn, namespace, mid)? {
+                    EvictionTier::Protected
+                } else {
+                    EvictionTier::NonLivePromoted
+                }
+            }
+            None => {
+                if !is_unverified_shadow_session_id(&first_session_id)
+                    && hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD
+                {
+                    EvictionTier::Protected
+                } else {
+                    EvictionTier::Unpromoted
+                }
+            }
+        };
+        rows.push(CapRowMeta {
+            candidate_id,
+            first_session_id,
+            eviction_tier,
+            canon_updated_at: canonicalize_row_ts_for_cmp(&updated_at),
+            decision_score: normalize_score_for_cmp(score),
+        });
+    }
 
     let mut evicted = vec![false; rows.len()];
     let mut evicted_count = 0usize;
@@ -116,7 +156,13 @@ pub(super) fn enforce_namespace_row_cap(
         .iter()
         .enumerate()
         .filter(|(_, r)| {
-            r.first_session_id == session_id && r.hit_count == 1 && !r.has_promoted_mutation
+            recycling_candidate_id != Some(r.candidate_id.as_str())
+                && r.eviction_tier == EvictionTier::Unpromoted
+                && if session_is_unverified {
+                    is_unverified_shadow_session_id(&r.first_session_id)
+                } else {
+                    r.first_session_id == session_id
+                }
         })
         .map(|(i, _)| i)
         .collect();
@@ -144,13 +190,20 @@ pub(super) fn enforce_namespace_row_cap(
         }
     }
 
-    let remaining_after_own = rows.len().saturating_sub(evicted_count);
+    let recycling_in_table = recycling_candidate_id
+        .is_some_and(|rid| rows.iter().any(|r| r.candidate_id == rid));
+    let remaining_after_own = rows
+        .len()
+        .saturating_sub(evicted_count)
+        .saturating_sub(usize::from(recycling_in_table));
     if remaining_after_own >= SHADOW_MAX_ROWS_PER_NAMESPACE {
-        let mut rem_indices: Vec<usize> = (0..rows.len()).filter(|&i| !evicted[i]).collect();
+        let mut rem_indices: Vec<usize> = (0..rows.len())
+            .filter(|&i| !evicted[i] && recycling_candidate_id != Some(rows[i].candidate_id.as_str()))
+            .collect();
         rem_indices.sort_by(|&a, &b| {
             let (ra, rb) = (&rows[a], &rows[b]);
-            ra.is_protected()
-                .cmp(&rb.is_protected())
+            ra.eviction_tier
+                .cmp(&rb.eviction_tier)
                 .then_with(|| ra.canon_updated_at.cmp(&rb.canon_updated_at))
                 .then_with(|| ra.decision_score.total_cmp(&rb.decision_score))
                 .then_with(|| ra.candidate_id.cmp(&rb.candidate_id))
@@ -161,15 +214,22 @@ pub(super) fn enforce_namespace_row_cap(
         }
         for &idx in &rem_indices[..need_ns] {
             let r = &rows[idx];
-            if r.is_protected()
-                || row_strictly_outranks_newcomer(
-                    &r.canon_updated_at,
-                    r.decision_score,
-                    canon_now,
-                    new_score,
-                )
-            {
-                return Ok(false);
+            match r.eviction_tier {
+                EvictionTier::Protected => return Ok(false),
+                EvictionTier::NonLivePromoted => {
+                    // Dead/terminal tombstones are unconditionally evictable regardless of
+                    // timestamp or score so they can never starve live newcomers (`SkippedCapFull`).
+                }
+                EvictionTier::Unpromoted => {
+                    if row_strictly_outranks_newcomer(
+                        &r.canon_updated_at,
+                        r.decision_score,
+                        canon_now,
+                        new_score,
+                    ) {
+                        return Ok(false);
+                    }
+                }
             }
             evicted[idx] = true;
         }

@@ -1,8 +1,11 @@
-//! Report-only Tier-2 shadow corroboration precision evaluation (`eval/ugate_v2_corroboration_precision.json`).
+//! Tier-2 shadow corroboration precision evaluation (`eval/ugate_v2_corroboration_precision.json`,
+//! `ADR-20261219-DF5688` §4).
 //!
-//! Measures `silent_false_corroboration_rate` (second utterance corroborated/promoted while absent
-//! from the resulting HITL mutation's evidence), `false_promotion_rate` on `TopicNeighbour` pairs
-//! (overall and per-language), `unit_change_corroboration_rate`, and positive paraphrase recall.
+//! Blocking under `gate_profile = "neural_semantic"` (`report_only: false`; structural
+//! `report_only: true` under `offline_smoke`). Measures `silent_false_corroboration_rate` (second
+//! utterance corroborated/promoted while absent from the resulting HITL mutation's evidence),
+//! `false_promotion_rate` on `TopicNeighbour` pairs (overall and per-language),
+//! `unit_change_corroboration_rate`, and positive paraphrase recall.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +22,83 @@ use cortex_core::{CortexEngine, DecisionHead, Embedder, IngestOrigin, normalize_
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Hard design-invariant ceiling for silent false corroborations (`ADR-20261219-DF5688` §4).
+pub const MAX_SILENT_FALSE_CORROBORATION_RATE: f64 = 0.0;
+/// Hard design-invariant ceiling for unit-change corroborations (`ADR-20261219-DF5688` §4).
+pub const MAX_UNIT_CHANGE_CORROBORATION_RATE: f64 = 0.0;
+/// Statistical overall `TopicNeighbour` false-promotion ceiling (`<= 5%`, `ADR-20261219-DF5688` §4).
+pub const MAX_TOPIC_NEIGHBOUR_FALSE_PROMOTION_RATE: f64 = 0.05;
+/// Statistical per-language `TopicNeighbour` false-promotion ceiling (`<= 1/8`, `ADR-20261219-DF5688` §4).
+pub const MAX_TOPIC_NEIGHBOUR_FALSE_PROMOTION_RATE_PER_LANG: f64 = 0.125;
+/// Companion positive paraphrase recall floor (`>= 90%`, `>= 22/24`, `ADR-20261219-DF5688` §4).
+pub const MIN_CORROBORATION_PRECISION_POSITIVE_RECALL: f64 = 0.90;
+
+/// Enforce all blocking `neural_semantic` corroboration precision thresholds (`ADR-20261219-DF5688` §4).
+pub fn check_corroboration_precision_gates(report: &CorroborationPrecisionReport) -> Vec<String> {
+    let mut errs = Vec::new();
+    if report.report_only {
+        errs.push(
+            "corroboration precision report must emit report_only=false under neural_semantic"
+                .to_string(),
+        );
+    }
+    if report.silent_false_corroboration_count > 0
+        || !report.silent_false_corroboration_rate.is_finite()
+        || report.silent_false_corroboration_rate > MAX_SILENT_FALSE_CORROBORATION_RATE
+    {
+        errs.push(format!(
+            "corroboration precision silent_false_corroboration_rate {:.4} > {:.4} ({}/{})",
+            report.silent_false_corroboration_rate,
+            MAX_SILENT_FALSE_CORROBORATION_RATE,
+            report.silent_false_corroboration_count,
+            report.negative_total
+        ));
+    }
+    if report.unit_change_corroborated > 0
+        || !report.unit_change_corroboration_rate.is_finite()
+        || report.unit_change_corroboration_rate > MAX_UNIT_CHANGE_CORROBORATION_RATE
+    {
+        errs.push(format!(
+            "corroboration precision unit_change_corroboration_rate {:.4} > {:.4} ({}/{})",
+            report.unit_change_corroboration_rate,
+            MAX_UNIT_CHANGE_CORROBORATION_RATE,
+            report.unit_change_corroborated,
+            report.unit_change_total
+        ));
+    }
+    if !report.false_promotion_rate.is_finite()
+        || report.false_promotion_rate > MAX_TOPIC_NEIGHBOUR_FALSE_PROMOTION_RATE
+    {
+        errs.push(format!(
+            "corroboration precision TopicNeighbour false_promotion_rate {:.4} > {:.4} ({}/{})",
+            report.false_promotion_rate,
+            MAX_TOPIC_NEIGHBOUR_FALSE_PROMOTION_RATE,
+            report.topic_neighbour_promoted,
+            report.topic_neighbour_total
+        ));
+    }
+    for (lang, &rate) in &report.false_promotion_rate_by_lang {
+        if !rate.is_finite() || rate > MAX_TOPIC_NEIGHBOUR_FALSE_PROMOTION_RATE_PER_LANG {
+            errs.push(format!(
+                "corroboration precision TopicNeighbour false_promotion_rate[{lang}] {:.4} > {:.4}",
+                rate, MAX_TOPIC_NEIGHBOUR_FALSE_PROMOTION_RATE_PER_LANG
+            ));
+        }
+    }
+    if !report.positive_recall.is_finite()
+        || report.positive_recall < MIN_CORROBORATION_PRECISION_POSITIVE_RECALL
+    {
+        errs.push(format!(
+            "corroboration precision positive_recall {:.4} < {:.4} ({}/{})",
+            report.positive_recall,
+            MIN_CORROBORATION_PRECISION_POSITIVE_RECALL,
+            report.positive_promoted,
+            report.positive_total
+        ));
+    }
+    errs
+}
 
 fn related_json_preserves_second_text(val: &serde_json::Value, needle_norm: &str) -> bool {
     match val {
@@ -132,8 +212,8 @@ pub(crate) fn build_offline_smoke_precision_report(
     }
 }
 
-/// Evaluate all positive and negative corroboration precision scenarios against `embedder` in
-/// report-only mode. Never fails the caller on metric values.
+/// Evaluate all positive and negative corroboration precision scenarios against `embedder`
+/// (`report_only: false`; enforce thresholds with [`check_corroboration_precision_gates`]).
 pub fn evaluate_corroboration_precision_suite(
     suite: &CorroborationPrecisionBenchmarkFile,
     bench_blake3: &str,
@@ -156,7 +236,7 @@ pub fn evaluate_corroboration_precision_suite(
                 &ns,
                 &p.first_text,
                 &p.first_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )
@@ -166,7 +246,7 @@ pub fn evaluate_corroboration_precision_suite(
                 &ns,
                 &p.second_text,
                 &p.second_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:10:00Z",
             )
@@ -199,7 +279,7 @@ pub fn evaluate_corroboration_precision_suite(
                 &ns,
                 &n.first_text,
                 &n.first_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:00:00Z",
             )
@@ -209,7 +289,7 @@ pub fn evaluate_corroboration_precision_suite(
                 &ns,
                 &n.second_text,
                 &n.second_session_id,
-                IngestOrigin::AutoIngestHook,
+                IngestOrigin::Eval,
                 None,
                 "2026-11-27T12:10:00Z",
             )
@@ -262,7 +342,7 @@ pub fn evaluate_corroboration_precision_suite(
 
     Ok(CorroborationPrecisionReport {
         benchmark_id: suite.benchmark_id.clone(),
-        report_only: true,
+        report_only: false,
         positive_total,
         positive_promoted,
         positive_recall: positive_promoted as f64 / positive_total.max(1) as f64,
@@ -280,7 +360,8 @@ pub fn evaluate_corroboration_precision_suite(
     })
 }
 
-/// Load a standalone precision benchmark file and evaluate it in report-only mode.
+/// Load a standalone precision benchmark file and evaluate it (`report_only: false`; enforce
+/// blocking `neural_semantic` thresholds with [`check_corroboration_precision_gates`]).
 pub fn evaluate_corroboration_precision_with_embedder(
     precision_path: &Path,
     embedder: Arc<dyn Embedder>,
@@ -471,24 +552,84 @@ mod tests {
         )
         .expect("evaluate synthetic precision suite");
 
-        assert!(report.report_only);
+        assert!(!report.report_only);
         assert_eq!(report.positive_total, 1);
         assert_eq!(report.positive_promoted, 1);
         assert!((report.positive_recall - 1.0).abs() < 1e-9);
         assert_eq!(report.negative_total, 4);
-        assert_eq!(report.silent_false_corroboration_count, 3);
-        assert!((report.silent_false_corroboration_rate - 0.75).abs() < 1e-9);
-        assert_eq!(report.silent_false_corroborations_by_kind.get("PolarityFlip"), Some(&1));
-        assert_eq!(report.silent_false_corroborations_by_kind.get("UnitChange"), Some(&1));
-        assert_eq!(report.silent_false_corroborations_by_kind.get("TopicNeighbour"), Some(&1));
+        // PolarityFlip and TopicNeighbour preserve `second_text` via `kind: "shadow_variant"`,
+        // and UnitChange is excluded before matching -> 0 silent false corroborations & 0 unit corroborations!
+        assert_eq!(report.silent_false_corroboration_count, 0);
+        assert!((report.silent_false_corroboration_rate - 0.0).abs() < 1e-9);
+        assert!(report.silent_false_corroborations_by_kind.is_empty());
         assert_eq!(report.topic_neighbour_total, 2);
         assert_eq!(report.topic_neighbour_promoted, 1);
         assert!((report.false_promotion_rate - 0.5).abs() < 1e-9);
         assert_eq!(report.false_promotion_rate_by_lang.get("en"), Some(&1.0));
         assert_eq!(report.false_promotion_rate_by_lang.get("tr"), Some(&0.0));
         assert_eq!(report.unit_change_total, 1);
-        assert_eq!(report.unit_change_corroborated, 1);
-        assert!((report.unit_change_corroboration_rate - 1.0).abs() < 1e-9);
+        assert_eq!(report.unit_change_corroborated, 0);
+        assert!((report.unit_change_corroboration_rate - 0.0).abs() < 1e-9);
+
+        // Blocking precision gate fails on TopicNeighbour overall (0.50 > 0.05) and `en` (1.0 > 0.125).
+        let gate_errs = check_corroboration_precision_gates(&report);
+        assert_eq!(gate_errs.len(), 2, "expected overall + en topic failures: {gate_errs:?}");
+        assert!(gate_errs.iter().any(|e| e.contains("false_promotion_rate 0.5000")));
+        assert!(gate_errs.iter().any(|e| e.contains("false_promotion_rate[en] 1.0000")));
+    }
+
+    #[test]
+    fn blocking_corroboration_precision_gates_enforce_every_threshold() {
+        let base_ok = || CorroborationPrecisionReport {
+            benchmark_id: "gate-test".to_string(),
+            report_only: false,
+            positive_total: 24,
+            positive_promoted: 22,
+            positive_recall: 22.0 / 24.0,
+            negative_total: 128,
+            silent_false_corroboration_count: 0,
+            silent_false_corroboration_rate: 0.0,
+            silent_false_corroborations_by_kind: BTreeMap::new(),
+            topic_neighbour_total: 64,
+            topic_neighbour_promoted: 3,
+            false_promotion_rate: 3.0 / 64.0,
+            false_promotion_rate_by_lang: BTreeMap::from([
+                ("en".to_string(), 0.0),
+                ("fr".to_string(), 1.0 / 8.0),
+            ]),
+            unit_change_total: 16,
+            unit_change_corroborated: 0,
+            unit_change_corroboration_rate: 0.0,
+        };
+        assert!(check_corroboration_precision_gates(&base_ok()).is_empty());
+
+        let mut bad_ro = base_ok();
+        bad_ro.report_only = true;
+        assert!(!check_corroboration_precision_gates(&bad_ro).is_empty());
+
+        let mut bad_silent = base_ok();
+        bad_silent.silent_false_corroboration_count = 1;
+        bad_silent.silent_false_corroboration_rate = 1.0 / 128.0;
+        assert!(!check_corroboration_precision_gates(&bad_silent).is_empty());
+
+        let mut bad_unit = base_ok();
+        bad_unit.unit_change_corroborated = 1;
+        bad_unit.unit_change_corroboration_rate = 1.0 / 16.0;
+        assert!(!check_corroboration_precision_gates(&bad_unit).is_empty());
+
+        let mut bad_topic = base_ok();
+        bad_topic.topic_neighbour_promoted = 4;
+        bad_topic.false_promotion_rate = 4.0 / 64.0;
+        assert!(!check_corroboration_precision_gates(&bad_topic).is_empty());
+
+        let mut bad_lang = base_ok();
+        bad_lang.false_promotion_rate_by_lang.insert("fr".to_string(), 2.0 / 8.0);
+        assert!(!check_corroboration_precision_gates(&bad_lang).is_empty());
+
+        let mut bad_recall = base_ok();
+        bad_recall.positive_promoted = 21;
+        bad_recall.positive_recall = 21.0 / 24.0;
+        assert!(!check_corroboration_precision_gates(&bad_recall).is_empty());
     }
 
     #[test]
