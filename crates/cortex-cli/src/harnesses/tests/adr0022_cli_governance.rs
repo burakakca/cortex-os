@@ -285,6 +285,25 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
         CortexCliClass::MutatingForbidden(_)
     ));
 
+    // `serve --detach/--stop/--replace/--json` are strictly boolean with zero aliases and stay `MutatingForbidden`.
+    let serve_node = find_clap_node(&root, &["serve"]).expect("missing Clap node for `serve`");
+    for flag_name in ["detach", "stop", "replace", "json"] {
+        let arg = serve_node
+            .get_arguments()
+            .find(|a| a.get_long() == Some(flag_name))
+            .unwrap_or_else(|| panic!("missing `--{flag_name}` on `serve`"));
+        assert!(!arg.get_action().takes_values());
+        assert!(
+            arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+            "`--{flag_name}` on `serve` must not declare aliases"
+        );
+        let long_flag = format!("--{flag_name}");
+        assert!(matches!(
+            classify_cortex_cli_tokens(&["serve", &long_flag]),
+            CortexCliClass::MutatingForbidden(_)
+        ));
+    }
+
     // Exhaustive: every Clap DFS leaf is classified, and zero stale entries exist.
     let union: BTreeSet<Vec<String>> = ro_set.union(&mut_set).cloned().collect();
     let unclassified: Vec<&Vec<String>> = clap_leaf_set.difference(&union).collect();
@@ -491,6 +510,9 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "cortex grant reauth-session --help",
         "cortex grant approve GRQ-12345678 --ttl 1h --allow-subagents",
         "cortex grant add --path docs/ref --mode read --ttl 1h --allow-subagents",
+        "cortex serve --detach",
+        "cortex serve --detach --replace",
+        "cortex serve --stop",
         "cortex ci-check --sarif-out /tmp/x.sarif",
         "cortex ci-check --sarif-out=/tmp/x.sarif",
         "cortex ci-check --policy-approved",

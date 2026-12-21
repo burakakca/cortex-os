@@ -27,9 +27,9 @@ pub struct ServeArgs {
     #[arg(long = "code-db")]
     pub code_db: Option<PathBuf>,
 
-    /// Tokio async worker thread budget (`2 MiB` stack per thread).
-    #[arg(long, default_value_t = 2)]
-    pub workers: usize,
+    /// Tokio async worker thread budget (`2 MiB` stack per thread, defaults to `2`).
+    #[arg(long)]
+    pub workers: Option<usize>,
 
     /// Rayon compute thread budget for neural/index operations (defaults to `RAYON_NUM_THREADS` or host cores clamped to `1..=8`).
     #[arg(long = "compute-threads")]
@@ -38,6 +38,26 @@ pub struct ServeArgs {
     /// Mark local LLM endpoint verified (allows `strictly_local` when requested; default false = fail-closed `cloud_llm`).
     #[arg(long = "verify-local-endpoint")]
     pub verify_local_endpoint: bool,
+
+    /// Spawn `cortex serve` detached into a new POSIX session (`setsid`) with a scrubbed
+    /// environment, `0700` dirs, and `0600` log files (human `/dev/tty` only; blocks agent shells
+    /// with `EXIT 78`). Preserves interactive Terminal/IDE TCC lineage on macOS without `launchd`.
+    #[arg(long)]
+    pub detach: bool,
+
+    /// Gracefully stop a running standalone/detached `cortex serve` daemon listening on `--socket`
+    /// (human `/dev/tty` only; refuses if an OS service unit is actively managing the socket).
+    #[arg(long)]
+    pub stop: bool,
+
+    /// Paired with `--detach`: gracefully stop any running standalone/detached daemon on `--socket`
+    /// (including stale binaries returning `BUILD_HASH_MISMATCH`) before spawning the new binary.
+    #[arg(long)]
+    pub replace: bool,
+
+    /// Emit structured JSON output (valid only with `--detach` or `--stop`).
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]

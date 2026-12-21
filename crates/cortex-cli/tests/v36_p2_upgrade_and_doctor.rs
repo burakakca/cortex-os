@@ -1730,9 +1730,9 @@ fn df11_service_start_stop_restart_dry_run_subagent_and_tty_gates() {
                     assert!(cmds[0].as_str().unwrap().contains("com.cortex.serve.plist"));
                 }
                 "restart" => {
-                    assert_eq!(cmds.len(), 2);
-                    assert!(cmds[0].as_str().unwrap().contains("launchctl bootout gui/"));
-                    assert!(cmds[1].as_str().unwrap().contains("launchctl bootstrap gui/"));
+                    assert_eq!(cmds.len(), 1);
+                    assert!(cmds[0].as_str().unwrap().contains("launchctl kickstart -kp gui/"));
+                    assert!(cmds[0].as_str().unwrap().contains("com.cortex.serve"));
                 }
                 _ => unreachable!(),
             }

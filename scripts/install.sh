@@ -275,8 +275,66 @@ if [ -f "$DEST_BIN" ]; then
     WAS_INSTALLED=1
 fi
 
+SOURCE_BIN="$EXTRACTED_BIN"
+case "$TARGET" in
+    *-apple-darwin)
+        # On macOS hosts with Command Line Tools available, bind embedded Mach-O
+        # __TEXT,__info_plist into the CodeDirectory on linker-signed/unsigned binaries using
+        # SIP-protected /usr/bin/codesign (never via untrusted PATH, and never touching
+        # certificate-signed or already-bound binaries). Sign and verify an isolated scratch copy
+        # before promoting so any signing failure falls back safely to the verified binary.
+        has_clt=0
+        if [ -x /usr/bin/xcode-select ] && [ ! -L /usr/bin/xcode-select ] && /usr/bin/xcode-select -p >/dev/null 2>&1; then
+            has_clt=1
+        fi
+        if [ "$has_clt" -eq 1 ] \
+            && [ -x /usr/bin/codesign ] && [ ! -L /usr/bin/codesign ] \
+            && [ -x /usr/bin/otool ] && [ ! -L /usr/bin/otool ]; then
+            PLIST_OUT="$(/usr/bin/otool -P "$EXTRACTED_BIN" 2>/dev/null || true)"
+            HAS_EMBEDDED_PLIST="$(printf '%s\n' "$PLIST_OUT" | LC_ALL=C awk '
+                /<key>CFBundleIdentifier<\/key>/ { has_key = 1 }
+                /<string>com\.cortex\.serve<\/string>/ { has_id = 1 }
+                END { print (has_key && has_id) ? "1" : "0" }
+            ')"
+            if [ "$HAS_EMBEDDED_PLIST" = "1" ]; then
+                CS_INFO="$(LC_ALL=C /usr/bin/codesign -dvvv "$EXTRACTED_BIN" 2>&1 || true)"
+                SHOULD_BIND="$(printf '%s\n' "$CS_INFO" | LC_ALL=C awk '
+                    /^Authority=/ { has_cert = 1 }
+                    /^TeamIdentifier=/ && $0 != "TeamIdentifier=not set" { has_cert = 1 }
+                    /^Info\.plist entries=/ { already_bound = 1 }
+                    /^Signature=adhoc$/ { is_adhoc = 1 }
+                    /^Info\.plist=not bound$/ { not_bound = 1 }
+                    /code object is not signed at all$/ { is_unsigned = 1 }
+                    END {
+                        if (has_cert || already_bound) {
+                            print "0"
+                        } else if ((is_adhoc && not_bound) || is_unsigned) {
+                            print "1"
+                        } else {
+                            print "0"
+                        }
+                    }
+                ')"
+                if [ "$SHOULD_BIND" = "1" ]; then
+                    SIGN_BIN="${TMP_DIR}/cortex.signed"
+                    cp "$EXTRACTED_BIN" "$SIGN_BIN"
+                    chmod 0755 "$SIGN_BIN"
+                    if /usr/bin/codesign --force --sign - "$SIGN_BIN" >/dev/null 2>&1 \
+                        && /usr/bin/codesign --verify --strict "$SIGN_BIN" >/dev/null 2>&1 \
+                        && "$SIGN_BIN" --version >/dev/null 2>&1; then
+                        SOURCE_BIN="$SIGN_BIN"
+                    else
+                        rm -f "$SIGN_BIN"
+                        printf 'install.sh: warning: skipped optional macOS Info.plist ad-hoc binding; keeping verified extracted binary\n' >&2
+                    fi
+                fi
+            fi
+        fi
+        ;;
+esac
+
 STAGE_BIN="$(mktemp "${INSTALL_DIR}/.cortex.install.XXXXXX")"
-cp "$EXTRACTED_BIN" "$STAGE_BIN"
+cp "$SOURCE_BIN" "$STAGE_BIN"
 chmod 0755 "$STAGE_BIN"
 if [ -L "$DEST_BIN" ] || [ -d "$DEST_BIN" ] || { [ -e "$DEST_BIN" ] && [ ! -f "$DEST_BIN" ]; }; then
     die "refusing to overwrite non-regular or symlinked install target: ${DEST_BIN}"

@@ -9,12 +9,13 @@
 use super::common::{resolve_cortex_home_dir, resolve_home_dir_opt};
 use super::service_lifecycle::{
     is_socket_listening, restart_installed_service_verified, start_installed_service_verified,
-    stop_installed_service_verified, verify_service_units_regular,
+    stop_installed_service_verified, verify_service_units_regular, verify_socket_path_safe,
 };
 pub use super::service_lifecycle::try_graceful_uds_shutdown;
 use crate::cli::{ServiceArgs, ServiceSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
-use crate::harnesses::io_safe::{ensure_real_dir, write_regular_nofollow};
+use crate::harnesses::io_safe::write_regular_nofollow;
+use cortex_core::fs_safe::create_dir_0700_nofollow;
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use serde::{Deserialize, Serialize};
@@ -443,16 +444,14 @@ pub fn build_service_lifecycle_commands(
                     program: "launchctl".to_string(),
                     args: vec!["bootout".to_string(), domain, plist],
                 }],
-                ServiceLifecycleAction::Restart => vec![
-                    PlannedServiceCommand {
-                        program: "launchctl".to_string(),
-                        args: vec!["bootout".to_string(), domain.clone(), plist.clone()],
-                    },
-                    PlannedServiceCommand {
-                        program: "launchctl".to_string(),
-                        args: vec!["bootstrap".to_string(), domain, plist],
-                    },
-                ],
+                ServiceLifecycleAction::Restart => vec![PlannedServiceCommand {
+                    program: "launchctl".to_string(),
+                    args: vec![
+                        "kickstart".to_string(),
+                        "-kp".to_string(),
+                        format!("{domain}/{MACOS_LAUNCHD_LABEL}"),
+                    ],
+                }],
             }
         }
         ServicePlatform::LinuxSystemd => {
@@ -498,6 +497,18 @@ pub fn plan_service_lifecycle(
     }
 }
 
+/// Return `true` when `daemon_listening` satisfies the postcondition of `action`.
+#[inline]
+pub(crate) const fn service_lifecycle_postcondition_ok(
+    action: ServiceLifecycleAction,
+    daemon_listening: bool,
+) -> bool {
+    match action {
+        ServiceLifecycleAction::Stop => !daemon_listening,
+        ServiceLifecycleAction::Start | ServiceLifecycleAction::Restart => daemon_listening,
+    }
+}
+
 fn run_service_lifecycle_action(
     action: ServiceLifecycleAction,
     dry_run: bool,
@@ -510,6 +521,11 @@ fn run_service_lifecycle_action(
     let cortex_home = cortex_home.unwrap_or_else(resolve_cortex_home_dir);
     let socket_path = socket.unwrap_or_else(|| cortex_home.join("run/daemon.sock"));
     let uid = crate::ipc::current_euid();
+
+    if let Err(msg) = verify_socket_path_safe(&socket_path) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
 
     if dry_run {
         let plan =
@@ -532,6 +548,12 @@ fn run_service_lifecycle_action(
             }
             for cmd in &plan.planned_commands {
                 println!("  would run: {cmd}");
+            }
+            if platform == ServicePlatform::MacOsLaunchd && action == ServiceLifecycleAction::Restart
+            {
+                println!(
+                    "  note: falls back to `launchctl bootstrap` if the LaunchAgent is currently unloaded"
+                );
             }
             if !plan.installed {
                 println!(
@@ -593,10 +615,11 @@ fn run_service_lifecycle_action(
 
     match exec_result {
         Ok((detail, daemon_listening)) => {
-            let exit_code = if action == ServiceLifecycleAction::Stop && daemon_listening {
-                CanonicalExitCode::IpcProtocolError.code()
-            } else {
+            let postcondition_ok = service_lifecycle_postcondition_ok(action, daemon_listening);
+            let exit_code = if postcondition_ok {
                 EXIT_OK
+            } else {
+                CanonicalExitCode::IpcProtocolError.code()
             };
             if json {
                 if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({
@@ -615,7 +638,7 @@ fn run_service_lifecycle_action(
                 println!(
                     "cortex service {}: {} (platform={}, daemon_listening={}, socket={}, detail={})",
                     action.as_str(),
-                    if exit_code == EXIT_OK { "OK" } else { "WARN" },
+                    if postcondition_ok { "OK" } else { "FAILED" },
                     platform.as_str(),
                     daemon_listening,
                     socket_path.display(),
@@ -624,6 +647,21 @@ fn run_service_lifecycle_action(
                 if action == ServiceLifecycleAction::Stop && daemon_listening {
                     eprintln!(
                         "cortex service stop: daemon socket `{}` is still listening (another foreground `cortex serve` process may still be running)",
+                        socket_path.display()
+                    );
+                } else if !postcondition_ok {
+                    let log_hint = match platform {
+                        ServicePlatform::MacOsLaunchd => format!(
+                            "inspect `{}`",
+                            cortex_home.join("run/serve.stderr.log").display()
+                        ),
+                        ServicePlatform::LinuxSystemd => {
+                            format!("inspect `journalctl --user -u {LINUX_SYSTEMD_SERVICE_NAME}`")
+                        }
+                    };
+                    eprintln!(
+                        "cortex service {}: daemon did not become ready on `{}` ({log_hint} and ensure no standalone `cortex serve` process is already holding the socket)",
+                        action.as_str(),
                         socket_path.display()
                     );
                 }
@@ -712,8 +750,8 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
 
-            if let Err(e) = ensure_real_dir(&cortex_home.join("run")) {
-                eprintln!("cortex service install failed creating run dir: {e}");
+            if let Err(e) = create_dir_0700_nofollow(&cortex_home.join("run")) {
+                eprintln!("cortex service install failed creating 0700 run dir: {e}");
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
 
@@ -1042,10 +1080,7 @@ mod tests {
         );
         assert_eq!(
             mac_restart.planned_commands,
-            vec![
-                format!("launchctl bootout gui/501 {}", plist_path.display()),
-                format!("launchctl bootstrap gui/501 {}", plist_path.display()),
-            ]
+            vec![format!("launchctl kickstart -kp gui/501/{MACOS_LAUNCHD_LABEL}")]
         );
 
         // Zero side effects: neither LaunchAgents nor systemd directories created.
@@ -1088,6 +1123,14 @@ mod tests {
                 "expected governance_bypass to block `{cmd}`"
             );
         }
+
+        // Lifecycle postcondition must reject failed start/restart and unstopped daemon.
+        assert!(service_lifecycle_postcondition_ok(ServiceLifecycleAction::Start, true));
+        assert!(!service_lifecycle_postcondition_ok(ServiceLifecycleAction::Start, false));
+        assert!(service_lifecycle_postcondition_ok(ServiceLifecycleAction::Restart, true));
+        assert!(!service_lifecycle_postcondition_ok(ServiceLifecycleAction::Restart, false));
+        assert!(service_lifecycle_postcondition_ok(ServiceLifecycleAction::Stop, false));
+        assert!(!service_lifecycle_postcondition_ok(ServiceLifecycleAction::Stop, true));
 
         let _ = fs::remove_dir_all(&root);
     }

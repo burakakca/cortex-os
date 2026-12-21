@@ -50,9 +50,13 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --no-self-update
-          if ! rustup target list --toolchain "${RUST_TOOLCHAIN}" --installed | grep -qx "x86_64-unknown-linux-gnu"; then
-            rustup target add --toolchain "${RUST_TOOLCHAIN}" x86_64-unknown-linux-gnu
-          fi
+          INSTALLED_TARGETS="$(rustup target list --toolchain "${RUST_TOOLCHAIN}" --installed)"
+          case $'\n'"${INSTALLED_TARGETS}"$'\n' in
+            *$'\n'x86_64-unknown-linux-gnu$'\n'*) ;;
+            *)
+              rustup target add --toolchain "${RUST_TOOLCHAIN}" x86_64-unknown-linux-gnu
+              ;;
+          esac
           rustc --version
           cargo --version
 
@@ -116,7 +120,7 @@ jobs:
     name: "Build Release (macOS arm64 + x86_64)"
     if: github.event_name != 'workflow_dispatch' || inputs.skip_binaries != true
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
@@ -135,10 +139,14 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --no-self-update
+          INSTALLED_TARGETS="$(rustup target list --toolchain "${RUST_TOOLCHAIN}" --installed)"
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            if ! rustup target list --toolchain "${RUST_TOOLCHAIN}" --installed | grep -qx "${target}"; then
-              rustup target add --toolchain "${RUST_TOOLCHAIN}" "${target}"
-            fi
+            case $'\n'"${INSTALLED_TARGETS}"$'\n' in
+              *$'\n'"${target}"$'\n'*) ;;
+              *)
+                rustup target add --toolchain "${RUST_TOOLCHAIN}" "${target}"
+                ;;
+            esac
           done
           SDK_PATH="$(xcrun -sdk macosx --show-sdk-path)"
           echo "SDKROOT=${SDK_PATH}" >> "${GITHUB_ENV}"
@@ -152,7 +160,7 @@ jobs:
           env-vars: "MACOSX_DEPLOYMENT_TARGET CFLAGS_x86_64_apple_darwin CXXFLAGS_x86_64_apple_darwin"
           cache-on-failure: false
 
-      - name: Build, verify arch, and package both macOS targets (--profile dist)
+      - name: Build and verify macOS binaries (--profile dist, zero signing secrets in env)
         shell: bash
         run: |
           set -euo pipefail
@@ -163,10 +171,6 @@ jobs:
               echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${WS_VER}" >&2
               exit 1
             fi
-          fi
-          VERSION_TAG="${GITHUB_REF_NAME}"
-          if [[ "${VERSION_TAG}" != v* ]]; then
-            VERSION_TAG="sha-${GITHUB_SHA:0:12}"
           fi
 
           # 1. Native Apple Silicon (aarch64-apple-darwin)
@@ -195,11 +199,543 @@ jobs:
           fi
 
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            BAD_DYLIBS="$(otool -L "target/${target}/dist/cortex" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' || true)"
+            BAD_DYLIBS="$(/usr/bin/otool -L "target/${target}/dist/cortex" | tail -n +2 | /usr/bin/awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' || true)"
             if [ -n "${BAD_DYLIBS}" ]; then
               echo "::error::Unexpected non-system macOS dylib link(s) in ${target}: ${BAD_DYLIBS}" >&2
               exit 1
             fi
+            PLIST_OUT="$(/usr/bin/otool -P "target/${target}/dist/cortex")"
+            HAS_EMBEDDED_PLIST="$(printf '%s\n' "${PLIST_OUT}" | LC_ALL=C /usr/bin/awk '
+              /<key>CFBundleIdentifier<\/key>/ { has_key = 1 }
+              /<string>com\.cortex\.serve<\/string>/ { has_id = 1 }
+              END { print (has_key && has_id) ? "1" : "0" }
+            ')"
+            if [ "${HAS_EMBEDDED_PLIST}" != "1" ]; then
+              echo "::error::Missing embedded __TEXT,__info_plist CFBundleIdentifier com.cortex.serve in ${target}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Sign and notarize macOS binaries (Developer ID or ad-hoc Info.plist binding)
+        id: macos_signing
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_B64 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          CORTEX_MACOS_REQUIRE_SIGNING: ${{ vars.CORTEX_MACOS_REQUIRE_SIGNING }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          REQUIRE_SIGNING_RAW="$(/usr/bin/python3 -c 'import os; print(os.environ.get("CORTEX_MACOS_REQUIRE_SIGNING", "").strip().lower())')"
+          if [ -n "${REQUIRE_SIGNING_RAW}" ] && [ "${REQUIRE_SIGNING_RAW}" != "true" ] && [ "${REQUIRE_SIGNING_RAW}" != "false" ]; then
+            echo "::error::Invalid vars.CORTEX_MACOS_REQUIRE_SIGNING value (expected 'true', 'false', or unset)" >&2
+            exit 1
+          fi
+
+          REQUIRED_SECRET_NAMES=(
+            APPLE_DEVELOPER_ID_CERT_P12_B64
+            APPLE_DEVELOPER_ID_CERT_PASSWORD
+            APPLE_SIGNING_IDENTITY
+            APPLE_NOTARY_KEY_P8_B64
+            APPLE_NOTARY_KEY_ID
+            APPLE_NOTARY_ISSUER_ID
+          )
+          PRESENT_COUNT=0
+          MISSING_NAMES=()
+          for secret_name in "${REQUIRED_SECRET_NAMES[@]}"; do
+            if [ -n "${!secret_name:-}" ]; then
+              PRESENT_COUNT=$((PRESENT_COUNT + 1))
+            else
+              MISSING_NAMES+=("${secret_name}")
+            fi
+          done
+
+          if [ "${PRESENT_COUNT}" -gt 0 ] && [ "${PRESENT_COUNT}" -lt "${#REQUIRED_SECRET_NAMES[@]}" ]; then
+            echo "::error::Partial Apple signing/notarization configuration detected (${PRESENT_COUNT}/${#REQUIRED_SECRET_NAMES[@]} set). Refusing to publish half-configured macOS binaries. Missing: ${MISSING_NAMES[*]}" >&2
+            exit 1
+          fi
+
+          if [ "${PRESENT_COUNT}" -eq 0 ] && [ "${REQUIRE_SIGNING_RAW}" = "true" ]; then
+            echo "::error::vars.CORTEX_MACOS_REQUIRE_SIGNING is true, but none of the 6 required Apple signing/notarization secrets are configured: ${REQUIRED_SECRET_NAMES[*]}" >&2
+            exit 1
+          fi
+
+          verify_codesign_metadata() {
+            local target="$1"
+            local mode="$2"
+            local bin="target/${target}/dist/cortex"
+            /usr/bin/codesign --verify --strict --verbose=2 "${bin}"
+            local cs_info
+            cs_info="$(LC_ALL=C /usr/bin/codesign -dvvv "${bin}" 2>&1)"
+            local verdict
+            verdict="$(printf '%s\n' "${cs_info}" | LC_ALL=C /usr/bin/awk -v mode="${mode}" '
+              /^Identifier=com\.cortex\.serve$/ { has_id = 1 }
+              /^Info\.plist entries=[1-9][0-9]*$/ { has_plist = 1 }
+              /^Info\.plist=not bound$/ { not_bound = 1 }
+              /^Signature=adhoc$/ { is_adhoc = 1 }
+              /^Authority=Developer ID Application:/ { has_dev_id = 1 }
+              /^TeamIdentifier=[A-Za-z0-9]+$/ && $0 != "TeamIdentifier=not set" { has_team = 1 }
+              /^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)/ { has_runtime = 1 }
+              /^Timestamp=.+$/ && $0 != "Timestamp=none" { has_timestamp = 1 }
+              END {
+                if (!has_id || !has_plist || not_bound) {
+                  print "missing_identity_or_plist"
+                } else if (mode == "developer_id") {
+                  if (is_adhoc || !has_dev_id || !has_team || !has_runtime || !has_timestamp) {
+                    print "invalid_developer_id_metadata"
+                  } else {
+                    print "ok"
+                  }
+                } else if (mode == "adhoc") {
+                  if (!is_adhoc) {
+                    print "expected_adhoc_signature"
+                  } else {
+                    print "ok"
+                  }
+                } else {
+                  print "unknown_mode"
+                }
+              }
+            ')"
+            if [ "${verdict}" != "ok" ]; then
+              echo "::error::codesign metadata verification failed for ${target} (mode=${mode}, reason=${verdict})" >&2
+              exit 1
+            fi
+          }
+
+          if [ "${PRESENT_COUNT}" -eq 0 ]; then
+            for target in aarch64-apple-darwin x86_64-apple-darwin; do
+              /usr/bin/codesign --force --sign - "target/${target}/dist/cortex"
+              verify_codesign_metadata "${target}" "adhoc"
+            done
+            echo "signing_mode=adhoc_info_plist_bound" >> "${GITHUB_OUTPUT}"
+            echo "::notice::Apple Developer ID secrets are not configured; macOS release binaries were pre-bound with ad-hoc Info.plist signatures (Identifier=com.cortex.serve)."
+            {
+              echo "### macOS Code Signing & Notarization"
+              echo ""
+              echo "- **Status:** Ad-hoc \`__TEXT,__info_plist\` bound (\`Identifier=com.cortex.serve\`; not Developer ID signed or Apple notarized)."
+              echo "- **Enable Developer ID + Notarization:** Configure all 6 secrets (\`APPLE_DEVELOPER_ID_CERT_P12_B64\`, \`APPLE_DEVELOPER_ID_CERT_PASSWORD\`, \`APPLE_SIGNING_IDENTITY\`, \`APPLE_NOTARY_KEY_P8_B64\`, \`APPLE_NOTARY_KEY_ID\`, \`APPLE_NOTARY_ISSUER_ID\`) and optionally set \`vars.CORTEX_MACOS_REQUIRE_SIGNING=true\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          # Developer ID signing + Apple Notarization mode (all 6 secrets present).
+          SIGN_WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/cortex-macos-sign.XXXXXX")"
+          chmod 0700 "${SIGN_WORK_DIR}"
+          KEYCHAIN_PATH="${SIGN_WORK_DIR}/cortex-signing.keychain-db"
+          P12_PATH="${SIGN_WORK_DIR}/developer-id.p12"
+          P8_PATH="${SIGN_WORK_DIR}/notary-key.p8"
+          NOTARY_STAGE="${SIGN_WORK_DIR}/notary-stage"
+          NOTARY_ZIP="${SIGN_WORK_DIR}/cortex-macos-notarize.zip"
+          NOTARY_SUBMIT_JSON="${SIGN_WORK_DIR}/notary-submit.json"
+          NOTARY_LOG_JSON="${SIGN_WORK_DIR}/notary-log.json"
+          KEYCHAIN_CREATED=0
+          KEYCHAIN_LIST_MODIFIED=0
+          CLEANED_UP=0
+
+          ORIG_KEYCHAINS=()
+
+          cleanup_signing() {
+            if [ "${CLEANED_UP}" -eq 1 ]; then
+              return 0
+            fi
+            CLEANED_UP=1
+            if [ "${KEYCHAIN_LIST_MODIFIED}" -eq 1 ] && [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+              /usr/bin/security list-keychains -d user -s ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"} >/dev/null 2>&1 || true
+              KEYCHAIN_LIST_MODIFIED=0
+            fi
+            if [ "${KEYCHAIN_CREATED}" -eq 1 ]; then
+              /usr/bin/security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+              KEYCHAIN_CREATED=0
+            fi
+            rm -rf "${SIGN_WORK_DIR}" >/dev/null 2>&1 || true
+          }
+          trap cleanup_signing EXIT
+          trap 'cleanup_signing; exit 129' HUP
+          trap 'cleanup_signing; exit 130' INT
+          trap 'cleanup_signing; exit 143' TERM
+
+          # Validate metadata secret shapes and decode .p12 / .p8 atomically with 0600 O_NOFOLLOW.
+          /usr/bin/python3 - "${P12_PATH}" "${P8_PATH}" <<'PY'
+          import base64
+          import os
+          import re
+          import sys
+
+          p12_path, p8_path = sys.argv[1], sys.argv[2]
+
+          identity = os.environ.get("APPLE_SIGNING_IDENTITY", "").strip()
+          key_id = os.environ.get("APPLE_NOTARY_KEY_ID", "").strip()
+          issuer_id = os.environ.get("APPLE_NOTARY_ISSUER_ID", "").strip()
+
+          valid_identity = (
+              bool(identity)
+              and not identity.startswith("-")
+              and not any(ord(ch) < 32 or ord(ch) == 127 for ch in identity)
+              and (
+                  (
+                      identity.startswith("Developer ID Application:")
+                      and bool(identity[len("Developer ID Application:"):].strip())
+                  )
+                  or bool(re.fullmatch(r"[0-9a-fA-F]{40}", identity))
+              )
+          )
+          if not valid_identity:
+              sys.stderr.write("::error::Invalid APPLE_SIGNING_IDENTITY (expected 'Developer ID Application: ...' name or 40-hex SHA-1 fingerprint without control characters)\n")
+              sys.exit(1)
+          if not re.fullmatch(r"[A-Za-z0-9]{6,20}", key_id):
+              sys.stderr.write("::error::Invalid APPLE_NOTARY_KEY_ID format (expected 6-20 alphanumeric characters)\n")
+              sys.exit(1)
+          if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", issuer_id):
+              sys.stderr.write("::error::Invalid APPLE_NOTARY_ISSUER_ID format (expected UUID)\n")
+              sys.exit(1)
+
+          def decode_secret_to_private_file(env_name: str, dest: str, require_pem: bool) -> None:
+              raw = "".join(os.environ.get(env_name, "").split())
+              try:
+                  decoded = base64.b64decode(raw, validate=True)
+              except Exception:
+                  sys.stderr.write(f"::error::Failed decoding base64 secret {env_name}\n")
+                  sys.exit(1)
+              if not decoded:
+                  sys.stderr.write(f"::error::Decoded secret {env_name} is empty\n")
+                  sys.exit(1)
+              if require_pem and b"-----BEGIN PRIVATE KEY-----" not in decoded:
+                  sys.stderr.write(f"::error::Decoded secret {env_name} does not contain a PKCS#8 PEM private key\n")
+                  sys.exit(1)
+              flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+              fd = os.open(dest, flags, 0o600)
+              with os.fdopen(fd, "wb") as fh:
+                  fh.write(decoded)
+
+          decode_secret_to_private_file("APPLE_DEVELOPER_ID_CERT_P12_B64", p12_path, require_pem=False)
+          decode_secret_to_private_file("APPLE_NOTARY_KEY_P8_B64", p8_path, require_pem=True)
+          PY
+
+          unset APPLE_DEVELOPER_ID_CERT_P12_B64 APPLE_NOTARY_KEY_P8_B64
+          SIGNING_IDENTITY_TRIMMED="$(/usr/bin/python3 -c 'import os; print(os.environ.get("APPLE_SIGNING_IDENTITY", "").strip())')"
+          NOTARY_KEY_ID_TRIMMED="$(/usr/bin/python3 -c 'import os; print(os.environ.get("APPLE_NOTARY_KEY_ID", "").strip())')"
+          NOTARY_ISSUER_ID_TRIMMED="$(/usr/bin/python3 -c 'import os; print(os.environ.get("APPLE_NOTARY_ISSUER_ID", "").strip())')"
+          printf '::add-mask::%s\n' "${SIGNING_IDENTITY_TRIMMED}"
+          printf '::add-mask::%s\n' "${NOTARY_KEY_ID_TRIMMED}"
+          printf '::add-mask::%s\n' "${NOTARY_ISSUER_ID_TRIMMED}"
+
+          while IFS= read -r kc_line; do
+            kc_clean="$(printf '%s' "${kc_line}" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            if [ -n "${kc_clean}" ]; then
+              ORIG_KEYCHAINS+=("${kc_clean}")
+            fi
+          done < <(/usr/bin/security list-keychains -d user)
+
+          KEYCHAIN_PASS="$(/usr/bin/python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          printf '::add-mask::%s\n' "${KEYCHAIN_PASS}"
+
+          /usr/bin/security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          KEYCHAIN_CREATED=1
+          /usr/bin/security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          /usr/bin/security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+          /usr/bin/security import "${P12_PATH}" \
+            -k "${KEYCHAIN_PATH}" \
+            -P "${APPLE_DEVELOPER_ID_CERT_PASSWORD}" \
+            -f pkcs12 \
+            -T /usr/bin/codesign
+          rm -f "${P12_PATH}"
+          unset APPLE_DEVELOPER_ID_CERT_PASSWORD
+
+          /usr/bin/security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "${KEYCHAIN_PASS}" \
+            "${KEYCHAIN_PATH}" >/dev/null
+          unset KEYCHAIN_PASS
+
+          /usr/bin/security list-keychains -d user -s "${KEYCHAIN_PATH}" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
+          KEYCHAIN_LIST_MODIFIED=1
+
+          FIND_ID_OUT="$(/usr/bin/security find-identity -v -p codesigning "${KEYCHAIN_PATH}")"
+          case "${FIND_ID_OUT}" in
+            *"Developer ID Application:"*) ;;
+            *)
+              echo "::error::Imported PKCS#12 bundle contains no valid 'Developer ID Application' codesigning identity (ensure the .p12 includes the Developer ID Certification Authority G2 intermediate certificate chain)" >&2
+              exit 1
+              ;;
+          esac
+
+          ARM64_CDHASH=""
+          X64_CDHASH=""
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            /usr/bin/codesign \
+              --force \
+              --sign "${SIGNING_IDENTITY_TRIMMED}" \
+              --keychain "${KEYCHAIN_PATH}" \
+              --options runtime \
+              --timestamp \
+              --identifier "com.cortex.serve" \
+              "target/${target}/dist/cortex"
+            verify_codesign_metadata "${target}" "developer_id"
+            CS_CDHASH_OUT="$(LC_ALL=C /usr/bin/codesign -dvvv "target/${target}/dist/cortex" 2>&1)"
+            CDHASH_VAL="$(printf '%s\n' "${CS_CDHASH_OUT}" | LC_ALL=C /usr/bin/awk -F= '/^CDHash=[0-9a-fA-F]{40,}$/ && !seen { seen = 1; print tolower($2) }')"
+            if [ -z "${CDHASH_VAL}" ]; then
+              echo "::error::Failed extracting signed CDHash for ${target}" >&2
+              exit 1
+            fi
+            if [ "${target}" = "aarch64-apple-darwin" ]; then
+              ARM64_CDHASH="${CDHASH_VAL}"
+            else
+              X64_CDHASH="${CDHASH_VAL}"
+            fi
+          done
+
+          # Destroy temporary signing keychain immediately before contacting Apple Notary Service.
+          if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+            /usr/bin/security list-keychains -d user -s ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"} >/dev/null 2>&1 || true
+          fi
+          KEYCHAIN_LIST_MODIFIED=0
+          /usr/bin/security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+          KEYCHAIN_CREATED=0
+          unset APPLE_SIGNING_IDENTITY SIGNING_IDENTITY_TRIMMED
+
+          # Package both signed bare Mach-O binaries into one zip so Apple registers both CDHashes.
+          mkdir -p "${NOTARY_STAGE}/aarch64-apple-darwin" "${NOTARY_STAGE}/x86_64-apple-darwin"
+          cp "target/aarch64-apple-darwin/dist/cortex" "${NOTARY_STAGE}/aarch64-apple-darwin/cortex"
+          cp "target/x86_64-apple-darwin/dist/cortex" "${NOTARY_STAGE}/x86_64-apple-darwin/cortex"
+          /usr/bin/ditto -c -k --keepParent "${NOTARY_STAGE}" "${NOTARY_ZIP}"
+          rm -rf "${NOTARY_STAGE}"
+
+          set +e
+          /usr/bin/xcrun notarytool submit "${NOTARY_ZIP}" \
+            --key "${P8_PATH}" \
+            --key-id "${NOTARY_KEY_ID_TRIMMED}" \
+            --issuer "${NOTARY_ISSUER_ID_TRIMMED}" \
+            --wait \
+            --timeout 15m \
+            --output-format json > "${NOTARY_SUBMIT_JSON}"
+          NOTARY_RC=$?
+          set -e
+
+          SUBMISSION_ID="$(/usr/bin/python3 - "${NOTARY_SUBMIT_JSON}" <<'PY'
+          import json, re, sys
+          try:
+              data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          except Exception:
+              print("")
+              sys.exit(0)
+          if not isinstance(data, dict):
+              print("")
+              sys.exit(0)
+          sid = str(data.get("id", "")).strip()
+          print(sid if re.fullmatch(r"[0-9a-fA-F-]+", sid) else "")
+          PY
+          )"
+          NOTARY_STATUS="$(/usr/bin/python3 - "${NOTARY_SUBMIT_JSON}" <<'PY'
+          import json, sys
+          try:
+              data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          except Exception:
+              print("PARSE_ERROR")
+              sys.exit(0)
+          if not isinstance(data, dict):
+              print("PARSE_ERROR")
+              sys.exit(0)
+          print(str(data.get("status", "")).strip())
+          PY
+          )"
+
+          if [ -n "${SUBMISSION_ID}" ]; then
+            NOTARY_LOG_TMP="${NOTARY_LOG_JSON}.tmp"
+            for attempt in 1 2 3 4 5; do
+              rm -f "${NOTARY_LOG_TMP}"
+              if /usr/bin/xcrun notarytool log "${SUBMISSION_ID}" \
+                --key "${P8_PATH}" \
+                --key-id "${NOTARY_KEY_ID_TRIMMED}" \
+                --issuer "${NOTARY_ISSUER_ID_TRIMMED}" \
+                "${NOTARY_LOG_TMP}" >/dev/null 2>&1 \
+                && [ -s "${NOTARY_LOG_TMP}" ] \
+                && /usr/bin/python3 -c 'import json, sys; d = json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.exit(0 if isinstance(d, dict) else 1)' "${NOTARY_LOG_TMP}" >/dev/null 2>&1; then
+                mv -f "${NOTARY_LOG_TMP}" "${NOTARY_LOG_JSON}"
+                break
+              fi
+              rm -f "${NOTARY_LOG_TMP}"
+              if [ "${attempt}" -lt 5 ]; then
+                sleep $((attempt * 3))
+              fi
+            done
+          fi
+
+          rm -f "${P8_PATH}" "${NOTARY_ZIP}"
+          unset APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID NOTARY_KEY_ID_TRIMMED NOTARY_ISSUER_ID_TRIMMED
+
+          if [ "${NOTARY_RC}" -ne 0 ] || [ "${NOTARY_STATUS}" != "Accepted" ]; then
+            echo "::error::Apple notarization failed (rc=${NOTARY_RC}, status=${NOTARY_STATUS}, id=${SUBMISSION_ID:-unknown})" >&2
+            if [ -s "${NOTARY_LOG_JSON}" ]; then
+              /usr/bin/python3 - "${NOTARY_LOG_JSON}" <<'PY' >&2
+          import json, sys
+          try:
+              log = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          except Exception:
+              sys.exit(0)
+          if not isinstance(log, dict):
+              sys.exit(0)
+          summary = {
+              "status": log.get("status"),
+              "statusSummary": log.get("statusSummary"),
+              "issues": log.get("issues"),
+          }
+          print(json.dumps(summary, indent=2))
+          PY
+            elif [ -s "${NOTARY_SUBMIT_JSON}" ]; then
+              /usr/bin/python3 - "${NOTARY_SUBMIT_JSON}" <<'PY' >&2
+          import json, sys
+          try:
+              submit = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          except Exception:
+              sys.exit(0)
+          if not isinstance(submit, dict):
+              sys.exit(0)
+          summary = {
+              "id": submit.get("id"),
+              "status": submit.get("status"),
+              "message": submit.get("message"),
+          }
+          print(json.dumps(summary, indent=2))
+          PY
+            fi
+            exit 1
+          fi
+
+          # Fail closed unless Apple's notarization log confirms matching CDHash tickets for both arches.
+          if [ ! -s "${NOTARY_LOG_JSON}" ]; then
+            echo "::error::Apple notarization returned Accepted (id=${SUBMISSION_ID:-unknown}), but notarytool log could not be fetched after 5 attempts to verify arm64 and x86_64 ticketContents" >&2
+            exit 1
+          fi
+          /usr/bin/python3 - "${NOTARY_LOG_JSON}" "${ARM64_CDHASH}" "${X64_CDHASH}" <<'PY'
+          import json, re, sys
+          try:
+              log = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          except Exception as exc:
+              sys.stderr.write(f"::error::Failed parsing Apple notarization log JSON: {exc}\n")
+              sys.exit(1)
+          if not isinstance(log, dict):
+              sys.stderr.write("::error::Apple notarization log JSON root is not an object\n")
+              sys.exit(1)
+          if log.get("status") != "Accepted":
+              sys.stderr.write(f"::error::Notary log status mismatch: {log.get('status')}\n")
+              sys.exit(1)
+          expected = {
+              ("aarch64-apple-darwin/cortex", "arm64"): sys.argv[2].strip().lower(),
+              ("x86_64-apple-darwin/cortex", "x86_64"): sys.argv[3].strip().lower(),
+          }
+          for (suffix, exp_arch), exp_hash in expected.items():
+              if not re.fullmatch(r"[0-9a-f]{40,}", exp_hash):
+                  sys.stderr.write(f"::error::Invalid local signed CDHash for {suffix} ({exp_arch})\n")
+                  sys.exit(1)
+          tickets = log.get("ticketContents")
+          if not isinstance(tickets, list):
+              tickets = []
+          matched = set()
+          for item in tickets:
+              if not isinstance(item, dict):
+                  continue
+              path = str(item.get("path", ""))
+              arch = str(item.get("arch", ""))
+              cdhash = str(item.get("cdhash", "")).strip().lower()
+              if not re.fullmatch(r"[0-9a-f]{40,}", cdhash):
+                  continue
+              for (suffix, exp_arch), exp_hash in expected.items():
+                  if arch == exp_arch and (path == suffix or path.endswith("/" + suffix)):
+                      if cdhash == exp_hash or cdhash.startswith(exp_hash) or exp_hash.startswith(cdhash):
+                          matched.add((suffix, exp_arch))
+          missing = sorted(f"{s} ({a})" for (s, a) in expected if (s, a) not in matched)
+          if missing:
+              sys.stderr.write(f"::error::Notary ticketContents missing verified CDHash tickets for: {', '.join(missing)}\n")
+              sys.exit(1)
+          PY
+
+          cleanup_signing
+          trap - EXIT HUP INT TERM
+
+          echo "signing_mode=developer_id_notarized" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### macOS Code Signing & Notarization"
+            echo ""
+            echo "- **Status:** Developer ID Application signed (\`--options runtime --timestamp --identifier com.cortex.serve\`) and Apple notarized (\`Accepted\`)."
+            echo "- **Notarization Tickets:** Verified in Apple notarization log (\`ticketContents\` \`CDHash\` matched for both \`aarch64-apple-darwin\` and \`x86_64-apple-darwin\` bare Mach-O binaries; bare Mach-O executables do not use \`stapler\`)."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Verify signatures, smoke-test signed arm64 binary, and package macOS archives
+        shell: bash
+        env:
+          SIGNING_MODE: ${{ steps.macos_signing.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          case "${SIGNING_MODE:-}" in
+            developer_id_notarized|adhoc_info_plist_bound) ;;
+            *)
+              echo "::error::Unexpected or empty SIGNING_MODE: '${SIGNING_MODE:-}'" >&2
+              exit 1
+              ;;
+          esac
+
+          VERSION_TAG="${GITHUB_REF_NAME}"
+          if [[ "${VERSION_TAG}" != v* ]]; then
+            VERSION_TAG="sha-${GITHUB_SHA:0:12}"
+          fi
+
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            /usr/bin/codesign --verify --strict --verbose=2 "target/${target}/dist/cortex"
+            CS_INFO="$(LC_ALL=C /usr/bin/codesign -dvvv "target/${target}/dist/cortex" 2>&1)"
+            VERDICT="$(printf '%s\n' "${CS_INFO}" | LC_ALL=C /usr/bin/awk -v mode="${SIGNING_MODE}" '
+              /^Identifier=com\.cortex\.serve$/ { has_id = 1 }
+              /^Info\.plist entries=[1-9][0-9]*$/ { has_plist = 1 }
+              /^Info\.plist=not bound$/ { not_bound = 1 }
+              /^Signature=adhoc$/ { is_adhoc = 1 }
+              /^Authority=Developer ID Application:/ { has_dev_id = 1 }
+              /^TeamIdentifier=[A-Za-z0-9]+$/ && $0 != "TeamIdentifier=not set" { has_team = 1 }
+              /^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)/ { has_runtime = 1 }
+              /^Timestamp=.+$/ && $0 != "Timestamp=none" { has_timestamp = 1 }
+              END {
+                if (!has_id || !has_plist || not_bound) {
+                  print "missing_identity_or_plist"
+                } else if (mode == "developer_id_notarized") {
+                  if (is_adhoc || !has_dev_id || !has_team || !has_runtime || !has_timestamp) {
+                    print "missing_developer_id_attributes"
+                  } else {
+                    print "ok"
+                  }
+                } else if (mode == "adhoc_info_plist_bound") {
+                  if (!is_adhoc) {
+                    print "expected_adhoc_signature"
+                  } else {
+                    print "ok"
+                  }
+                } else {
+                  print "unknown_mode"
+                }
+              }
+            ')"
+            if [ "${VERDICT}" != "ok" ]; then
+              echo "::error::Post-sign verification failed for ${target} (mode=${SIGNING_MODE}, reason=${VERDICT})" >&2
+              exit 1
+            fi
+          done
+
+          # Execute the signed arm64 binary in a zero-secret step to confirm Hardened Runtime compatibility.
+          SIGNED_VERSION_OUT="$(./target/aarch64-apple-darwin/dist/cortex --version --ast-grep)"
+          echo "Post-sign arm64 smoke test: ${SIGNED_VERSION_OUT}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_VER="${GITHUB_REF_NAME#v}"
+            if [[ "${SIGNED_VERSION_OUT}" != "cortex ${EXPECTED_VER} "* ]] || [[ "${SIGNED_VERSION_OUT}" != *"build=${EXPECTED_VER},"* ]] || [[ "${SIGNED_VERSION_OUT}" == *".dirty"* ]]; then
+              echo "::error::Post-sign tagged macOS arm64 binary version/provenance mismatch: ${SIGNED_VERSION_OUT}" >&2
+              exit 1
+            fi
+          fi
+
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
             STAGE_DIR="dist/cortex-${VERSION_TAG}-${target}"
             mkdir -p "${STAGE_DIR}"
             cp "target/${target}/dist/cortex" "${STAGE_DIR}/cortex"
