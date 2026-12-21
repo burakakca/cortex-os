@@ -27,6 +27,8 @@ struct DisplayRelatedEntry {
     cosine: f32,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    mutation_id: Option<String>,
 }
 
 fn sanitize_for_queue(raw: &str, max_chars: usize) -> String {
@@ -47,15 +49,22 @@ fn format_hitl_related_summary(related_candidates_json: Option<&str>) -> Option<
                 .map(|c| {
                     let uid = sanitize_for_queue(&c.uid, TUI_RELATED_TITLE_MAX_CHARS);
                     let title = sanitize_for_queue(&c.title, TUI_RELATED_TITLE_MAX_CHARS);
-                    match c.kind.as_deref().map(str::trim).filter(|k| !k.is_empty() && *k != "verified") {
+                    let mut_prefix = c
+                        .mutation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(|m| format!("mutation={}, ", sanitize_for_queue(m, TUI_ID_MAX_CHARS)))
+                        .unwrap_or_default();
+                    match c.kind.as_deref().map(str::trim).filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("verified")) {
                         Some(kind) => format!(
-                            "[{}] {} ({:.2}: {})",
+                            "[{}] {} ({mut_prefix}{:.2}: {})",
                             sanitize_for_queue(kind, TUI_RELATED_KIND_MAX_CHARS),
                             uid,
                             c.cosine,
                             title
                         ),
-                        None => format!("{uid} ({:.2}: {title})", c.cosine),
+                        None => format!("{uid} ({mut_prefix}{:.2}: {title})", c.cosine),
                     }
                 })
                 .collect();

@@ -22,6 +22,22 @@ struct DisplayRelatedEntry {
     cosine: f32,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    mutation_id: Option<String>,
+}
+
+fn is_governance_critical_kind(kind: Option<&str>) -> bool {
+    kind.map(str::trim).is_some_and(|k| {
+        k.eq_ignore_ascii_case("shadow_variant")
+            || k.eq_ignore_ascii_case("prior_rejection")
+            || k.eq_ignore_ascii_case("prior_deprecation")
+            || k.eq_ignore_ascii_case("related_pending")
+    })
+}
+
+fn is_shadow_variant_kind(kind: Option<&str>) -> bool {
+    kind.map(str::trim)
+        .is_some_and(|k| k.eq_ignore_ascii_case("shadow_variant"))
 }
 
 fn escape_review_truncated(raw: &str, max_chars: usize) -> (String, usize) {
@@ -46,28 +62,57 @@ fn format_approve_supersedes_context_counted(
     {
         if let Ok(candidates) = serde_json::from_str::<Vec<DisplayRelatedEntry>>(raw) {
             if !candidates.is_empty() {
-                let total = candidates.len();
+                let (gov_critical, non_critical): (Vec<_>, Vec<_>) = candidates
+                    .into_iter()
+                    .partition(|c| is_governance_critical_kind(c.kind.as_deref()));
+                let omitted_non_critical = non_critical.len().saturating_sub(RELATED_CANDIDATES_MAX);
                 let mut verified = Vec::new();
                 let mut other_evidence = Vec::new();
-                for c in candidates.into_iter().take(RELATED_CANDIDATES_MAX) {
+                for c in gov_critical
+                    .into_iter()
+                    .chain(non_critical.into_iter().take(RELATED_CANDIDATES_MAX))
+                {
+                    let is_shadow_variant = is_shadow_variant_kind(c.kind.as_deref());
                     let kind = c
                         .kind
                         .as_deref()
                         .map(str::trim)
-                        .filter(|k| !k.is_empty() && *k != "verified")
+                        .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("verified"))
                         .map(|k| {
                             let (esc, cnt) = escape_review_truncated(k, RELATED_KIND_MAX_CHARS);
                             hidden_total += cnt;
                             esc
                         });
                     let (uid, uid_cnt) = escape_review_truncated(&c.uid, RELATED_TITLE_MAX_CHARS);
-                    let (title, title_cnt) =
-                        escape_review_truncated(&c.title, RELATED_TITLE_MAX_CHARS);
+                    // Render `shadow_variant` untruncated via `escape_for_terminal_review`
+                    // (matching `ev.body`) so trailing negations or exceptions are never clipped
+                    // prior to PIN confirmation (`ADR-20261219-DF5688` §1).
+                    let (title, title_cnt) = if is_shadow_variant {
+                        escape_for_terminal_review(&c.title)
+                    } else {
+                        escape_review_truncated(&c.title, RELATED_TITLE_MAX_CHARS)
+                    };
                     hidden_total += uid_cnt + title_cnt;
+                    let mut_prefix = c
+                        .mutation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(|m| {
+                            let (esc_m, m_cnt) = escape_review_truncated(m, RELATED_TITLE_MAX_CHARS);
+                            hidden_total += m_cnt;
+                            format!("mutation={esc_m}, ")
+                        })
+                        .unwrap_or_default();
                     match kind {
-                        None => verified.push(format!("    - {uid} (cos={:.2}): {title}", c.cosine)),
-                        Some(k) => other_evidence
-                            .push(format!("    - [{k}] {uid} (cos={:.2}): {title}", c.cosine)),
+                        None => verified.push(format!(
+                            "    - {uid} ({mut_prefix}cos={:.2}): {title}",
+                            c.cosine
+                        )),
+                        Some(k) => other_evidence.push(format!(
+                            "    - [{k}] {uid} ({mut_prefix}cos={:.2}): {title}",
+                            c.cosine
+                        )),
                     }
                 }
                 if !verified.is_empty() {
@@ -78,8 +123,8 @@ fn format_approve_supersedes_context_counted(
                     lines.push("  related review evidence:".to_string());
                     lines.extend(other_evidence);
                 }
-                if total > RELATED_CANDIDATES_MAX {
-                    lines.push(format!("    (+{} more)", total - RELATED_CANDIDATES_MAX));
+                if omitted_non_critical > 0 {
+                    lines.push(format!("    (+{omitted_non_critical} more)"));
                 }
             }
         } else {

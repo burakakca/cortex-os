@@ -89,6 +89,7 @@ pub(super) fn merge_related_review_evidence(
                 title: n.title.clone(),
                 cosine: *cos,
                 kind: None,
+                mutation_id: None,
             });
         }
     }
@@ -99,6 +100,7 @@ pub(super) fn merge_related_review_evidence(
                 title: n.title.clone(),
                 cosine: *cos,
                 kind: Some("constitutional".to_string()),
+                mutation_id: None,
             });
         }
     }

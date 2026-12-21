@@ -1297,18 +1297,54 @@ mod tests {
                 },
             )
             .expect("seed share target");
+            let local_sib = insert_node(
+                &conn,
+                &NewNode {
+                    uid: "PROV-SHADOW-SIBLOCAL".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Rule,
+                    title: "LOCAL_ONLY_PENDING_SIBLING".into(),
+                    body: "Local-only pending sibling rule.".into(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-11-02T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-02T00:00:00Z".into(),
+                },
+            )
+            .expect("seed local sibling");
             let rel_json = serde_json::to_string(&vec![
+                ShadowRelatedEvidence {
+                    uid: "SHADOW-VARIANT:SHAD-1:0123456789ab".into(),
+                    title: "LOCAL_ONLY_SHADOW_VARIANT_TEXT".into(),
+                    cosine: 0.98,
+                    kind: Some("shadow_variant".into()),
+                    mutation_id: None,
+                },
+                ShadowRelatedEvidence {
+                    uid: local_sib.uid.clone(),
+                    title: "LOCAL_ONLY_PENDING_SIBLING".into(),
+                    cosine: 0.95,
+                    kind: Some("related_pending".into()),
+                    mutation_id: Some("HITL-SHADOW-siblocal".into()),
+                },
                 ShadowRelatedEvidence {
                     uid: "AX-PUBLIC-1".into(),
                     title: "Public constitutional axiom".into(),
                     cosine: 0.93,
                     kind: Some("constitutional".into()),
+                    mutation_id: None,
                 },
                 ShadowRelatedEvidence {
                     uid: "AX-LOCAL-SECRET".into(),
                     title: "LOCAL_ONLY_CONSTITUTIONAL_SECRET".into(),
                     cosine: 0.91,
                     kind: Some("constitutional".into()),
+                    mutation_id: None,
                 },
             ])
             .expect("serialize shadow evidence");
@@ -1339,6 +1375,10 @@ mod tests {
             .expect("public constitutional evidence must survive redaction");
         assert!(!scrubbed_raw.contains("LOCAL_ONLY_CONSTITUTIONAL_SECRET"));
         assert!(!scrubbed_raw.contains("AX-LOCAL-SECRET"));
+        assert!(!scrubbed_raw.contains("LOCAL_ONLY_SHADOW_VARIANT_TEXT"));
+        assert!(!scrubbed_raw.contains("SHADOW-VARIANT:"));
+        assert!(!scrubbed_raw.contains("LOCAL_ONLY_PENDING_SIBLING"));
+        assert!(!scrubbed_raw.contains("PROV-SHADOW-SIBLOCAL"));
         let parsed: Vec<ShadowRelatedEvidence> =
             serde_json::from_str(scrubbed_raw).expect("valid scrubbed shadow evidence");
         assert_eq!(parsed.len(), 1);

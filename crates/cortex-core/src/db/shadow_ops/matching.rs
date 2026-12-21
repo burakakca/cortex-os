@@ -27,15 +27,29 @@ pub(super) struct ShadowMatchLookup {
     pub(super) q8_decode_skips: usize,
 }
 
+pub(super) struct ShadowMatchQuery<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) dedup_hash: &'a str,
+    pub(super) incoming_text: &'a str,
+    pub(super) embedding_f32: &'a [f32],
+    pub(super) now_iso: &'a str,
+    pub(super) effective_session_id: &'a str,
+    pub(super) incoming_unverified: bool,
+}
+
 pub(super) fn find_exact_or_cosine_match(
     conn: &Connection,
-    namespace: &str,
-    dedup_hash: &str,
-    incoming_text: &str,
-    embedding_f32: &[f32],
-    now_iso: &str,
-    incoming_unverified: bool,
+    q: &ShadowMatchQuery<'_>,
 ) -> rusqlite::Result<ShadowMatchLookup> {
+    let ShadowMatchQuery {
+        namespace,
+        dedup_hash,
+        incoming_text,
+        embedding_f32,
+        now_iso,
+        effective_session_id,
+        incoming_unverified,
+    } = *q;
     let exact: Option<ShadowCandidateRow> = conn
         .query_row(
             "SELECT candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
@@ -52,13 +66,16 @@ pub(super) fn find_exact_or_cosine_match(
     let mut skip_exact_id: Option<String> = None;
     // Exact `dedup_hash` hits on a live already-promoted row intentionally short-circuit
     // immediately (aligned with pre-embed `shadow_dup` in `ugate/ingest.rs`) to prevent
-    // duplicate promotions of an already-live canonical rule. Otherwise, cosine matches rank by
-    // precedence tier (higher wins; tie-break by cosine DESC then candidate_id ASC):
-    // 4: unpromoted verified Verbatim
-    // 3: unpromoted unverified Verbatim
-    // 2: unpromoted verified Variant (excluded when either incoming or stored row is unverified)
-    // 1: live already-promoted Verbatim
-    // 0: live already-promoted Variant (excluded when incoming caller is unverified)
+    // duplicate promotions of an already-live canonical rule. Otherwise, unit-compatible cosine
+    // matches (`unit_params_conflict == false`) rank strictly by precedence tier (`ADR-20261219-DF5688` §1;
+    // higher wins, tie-break by cosine DESC then candidate_id ASC):
+    // 3: unpromoted verified Verbatim
+    // 2: unpromoted unverified Verbatim
+    // 1: unpromoted verified Variant (distinct verified sessions only; unverified callers,
+    //    unverified rows, and same-session variants are excluded so variants never shadow
+    //    eligible distinct-session siblings or live Verbatim rows)
+    // 0: live already-promoted Verbatim (Variant hits on live promoted rows are excluded so they
+    //    insert as independent sibling rows per `ADR-20261219-DF5688` §2)
     let mut best: Option<(u8, ShadowCandidateRow, f32, bool)> = None;
 
     if let Some(row) = exact {
@@ -78,7 +95,7 @@ pub(super) fn find_exact_or_cosine_match(
             // retain its ID strictly for quota-checked in-place overwrite if no live row matches.
             stale_exact_id = Some(row.candidate_id);
         } else if !is_unverified_shadow_session_id(&row.first_session_id) {
-            // Tier-4 verified unpromoted Exact match cannot be outranked.
+            // Tier-3 verified unpromoted Exact match cannot be outranked.
             return Ok(ShadowMatchLookup {
                 matched: Some(MatchedShadowCandidate {
                     row,
@@ -89,10 +106,10 @@ pub(super) fn find_exact_or_cosine_match(
                 q8_decode_skips: 0,
             });
         } else {
-            // Tier-3 unverified unpromoted Exact match: seed `best` at Tier 3 and continue scanning
-            // so any Tier-4 verified unpromoted `Verbatim` sibling still outranks it.
+            // Tier-2 unverified unpromoted Exact match: seed `best` at Tier 2 and continue scanning
+            // so any Tier-3 verified unpromoted `Verbatim` sibling still outranks it.
             skip_exact_id = Some(row.candidate_id.clone());
-            best = Some((3u8, row, 1.0f32, true));
+            best = Some((2u8, row, 1.0f32, true));
         }
     }
 
@@ -117,24 +134,39 @@ pub(super) fn find_exact_or_cosine_match(
             continue;
         };
         let cos = cosine_similarity(embedding_f32, &decoded);
-        if cos < SHADOW_CORROBORATION_COSINE_THRESHOLD {
+        if !cos.is_finite() || cos < SHADOW_CORROBORATION_COSINE_THRESHOLD {
             continue;
         }
         let row_units = extract_canonical_unit_params(&row.text);
-        let is_verbatim = !unit_params_conflict(&row_units, &incoming_units)
-            && canonicalize_units_for_verbatim_eq(&row.text) == incoming_canon;
-        let row_unverified = is_unverified_shadow_session_id(&row.first_session_id);
-        if (incoming_unverified || row_unverified) && !is_verbatim {
+        if unit_params_conflict(&row_units, &incoming_units) {
+            // `UnitConflict` (`ADR-20261219-DF5688` §1): excluded from corroboration matching.
             continue;
         }
+        let is_verbatim = canonicalize_units_for_verbatim_eq(&row.text) == incoming_canon;
+        let row_unverified = is_unverified_shadow_session_id(&row.first_session_id);
+        if !is_verbatim {
+            // Exclude non-verbatim `Variant` matches on:
+            // - unverified callers or unverified stored rows (`ADR-20261219-BF757B` §2);
+            // - live already-promoted rows (`ADR-20261219-DF5688` §2 — insert independent sibling);
+            // - same-session rows (`ADR-20261219-DF5688` §1 — self-correction inserts independently
+            //   and must not shadow an eligible distinct-session `Variant` row).
+            if incoming_unverified
+                || row_unverified
+                || row.promoted_mutation_id.is_some()
+                || row.first_session_id == effective_session_id
+                || row.last_session_id == effective_session_id
+            {
+                continue;
+            }
+        }
         let tier = if row.promoted_mutation_id.is_some() {
-            if is_verbatim { 1u8 } else { 0u8 }
+            0u8
         } else if is_verbatim && !row_unverified {
-            4u8
-        } else if is_verbatim {
             3u8
-        } else {
+        } else if is_verbatim {
             2u8
+        } else {
+            1u8
         };
         let replace = match best.as_ref() {
             None => true,

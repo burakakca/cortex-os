@@ -827,6 +827,65 @@ mod tests {
     }
 
     #[test]
+    fn governance_critical_evidence_bypasses_cap_and_shadow_variant_renders_untruncated() {
+        let mut entries = Vec::new();
+        for i in 1..=10 {
+            entries.push(serde_json::json!({
+                "uid": format!("RULE-VER-{i:02}"),
+                "title": format!("Verified rule {i}"),
+                "cosine": 0.90 - (i as f64) * 0.01
+            }));
+        }
+        let long_variant_tail = "NEVER bypass TLS verification on staging webhooks!";
+        let long_variant = format!("{} {long_variant_tail}", "Always enforce strict policy checks.".repeat(8));
+        assert!(long_variant.len() > 260);
+        entries.push(serde_json::json!({
+            "uid": "SHADOW-VARIANT:SHAD-1:0123456789ab",
+            "title": long_variant,
+            "cosine": 0.98,
+            "kind": "shadow_variant"
+        }));
+        entries.push(serde_json::json!({
+            "uid": "PROV-SHADOW-OLD",
+            "title": "Previously rejected rule",
+            "cosine": 0.95,
+            "kind": "prior_rejection"
+        }));
+        entries.push(serde_json::json!({
+            "uid": "RULE-DEP-OLD",
+            "title": "Previously deprecated rule",
+            "cosine": 0.94,
+            "kind": "prior_deprecation"
+        }));
+        entries.push(serde_json::json!({
+            "uid": "PROV-SHADOW-SIB1",
+            "mutation_id": "HITL-SHADOW-sib1",
+            "title": "Pending sibling 5s timeout",
+            "cosine": 0.96,
+            "kind": "related_pending"
+        }));
+        let raw = serde_json::to_string(&entries).unwrap();
+        let mut ev = evidence_fixture("Body rule.", "Title rule", "corroborated");
+        ev.related_candidates_json = Some(&raw);
+        let lines = format_approve_review_evidence(&ev);
+
+        // Verified rules are capped at 8 (`+2 more`), yet ALL 4 governance-critical kinds appear!
+        assert!(lines.iter().any(|l| l.contains("RULE-VER-08")));
+        assert!(!lines.iter().any(|l| l.contains("RULE-VER-09")));
+        assert!(lines.iter().any(|l| l.contains("(+2 more)")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("[shadow_variant]") && l.contains(long_variant_tail)),
+            "shadow_variant must render completely untruncated: {lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("[prior_rejection] PROV-SHADOW-OLD")));
+        assert!(lines.iter().any(|l| l.contains("[prior_deprecation] RULE-DEP-OLD")));
+        assert!(
+            lines.iter().any(|l| l.contains("[related_pending] PROV-SHADOW-SIB1 (mutation=HITL-SHADOW-sib1, cos=0.96): Pending sibling 5s timeout")),
+            "related_pending must surface mutation_id and title: {lines:?}"
+        );
+    }
+
+    #[test]
     fn review_evidence_constitutional_warning_parses_untruncated_gates_action_and_escapes_uid() {
         // 1. Standard PROMOTE_TEACH_RULE with `constitutional_conflict=<uid>` emits exact warning before title/body.
         let ev = evidence_fixture(

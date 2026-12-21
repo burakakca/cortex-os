@@ -60,9 +60,9 @@ fn input<'a>(
     }
 }
 
-/// ADR-0015 documents that E5 maps single-word polarity flips to calibrated `s_hat >= 0.96`
-/// (raw cosine ~0.99). The shadow buffer uses raw cosine `>= 0.88` with no polarity or verbatim
-/// check, so the OPPOSITE instruction counts as corroboration and the FIRST phrasing is promoted.
+/// Polarity-flipped corroboration preserves the contradicting second utterance as
+/// `kind: "shadow_variant"` in `pending_hitl_mutations.related_candidates_json` with
+/// `verbatim=false` so human reviewers always see both phrasings before approving (`ADR-20261219-DF5688` §1).
 #[test]
 fn probe_polarity_flip_corroborates_and_promotes_original_text() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
@@ -83,16 +83,30 @@ fn probe_polarity_flip_corroborates_and_promotes_original_text() {
         &input(ns, "h-never", "Never enable mTLS between internal services.", &v_never, "s2", 0.9, "2026-11-02T10:00:00Z"),
     )
     .unwrap();
-    let node_uid = match b {
-        ShadowUpsertOutcome::PromotedToHitl { node_uid, .. } => node_uid,
-        other => panic!("expected the contradiction to promote (weakness), got {other:?}"),
+    let (node_uid, mutation_id) = match b {
+        ShadowUpsertOutcome::PromotedToHitl {
+            node_uid,
+            mutation_id,
+            ..
+        } => (node_uid, mutation_id),
+        other => panic!("expected PromotedToHitl with shadow_variant evidence, got {other:?}"),
     };
     let node = get_node_by_namespace_and_uid(&conn, ns, &node_uid).unwrap().unwrap();
     assert_eq!(node.body, "Always enable mTLS between internal services.");
+    let row = get_hitl_mutation_row(&conn, &mutation_id).unwrap().unwrap();
+    assert!(row.reason.contains("verbatim=false"), "{}", row.reason);
+    let rel: Vec<cortex_core::db::ShadowRelatedEvidence> = serde_json::from_str(
+        row.related_candidates_json
+            .as_deref()
+            .expect("shadow_variant evidence must be persisted"),
+    )
+    .unwrap();
+    assert_eq!(rel[0].kind.as_deref(), Some("shadow_variant"));
+    assert_eq!(rel[0].title, "Never enable mTLS between internal services.");
 }
 
-/// `route_ugate_v2` applies `unit_params_conflict` against verified rules, but the shadow buffer
-/// never does: `30s` vs `5s` corroborates and promotes the first value.
+/// `unit_params_conflict` excludes conflicting unit pairs (`30s` vs `5s`) from shadow
+/// corroboration matching (`unit_change_corroboration_rate == 0.0`, `ADR-20261219-DF5688` §1).
 #[test]
 fn probe_unit_conflict_corroborates() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
@@ -112,14 +126,16 @@ fn probe_unit_conflict_corroborates() {
     )
     .unwrap();
     assert!(
-        matches!(out, ShadowUpsertOutcome::PromotedToHitl { .. }),
-        "unit conflict promoted as corroboration (weakness): {out:?}"
+        matches!(out, ShadowUpsertOutcome::Inserted { .. }),
+        "unit conflict must never corroborate; expected independent insertion, got {out:?}"
     );
+    assert!(list_pending_hitl_mutations(&conn, 10).unwrap().is_empty());
+    assert_eq!(list_shadow_candidates(&conn, ns, None, 10).unwrap().len(), 2);
 }
 
-/// The raw-cosine floor `0.88` sits BELOW the routing conflict floor (`s_hat 0.65` == raw ~0.902
-/// with the `0.72` E5 anisotropy baseline): two statements the router treats as unrelated
-/// (calibrated `s_hat ~0.57`) are merged as "the same rule" in the shadow buffer.
+/// Calibrated query-to-query threshold (`SHADOW_CORROBORATION_COSINE_THRESHOLD = 0.93`) rejects
+/// loose topic neighbours (`0.881 < 0.93`) so they stage independently rather than promoting
+/// (`ADR-20261219-DF5688` §1).
 #[test]
 fn probe_shadow_threshold_looser_than_router_geometry() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
@@ -139,13 +155,18 @@ fn probe_shadow_threshold_looser_than_router_geometry() {
         &input(ns, "h-b", "Kafka payment events must be compacted daily.", &rotated(4, 5, raw), "s2", 0.9, "2026-11-02T10:00:00Z"),
     )
     .unwrap();
-    assert!(matches!(out, ShadowUpsertOutcome::PromotedToHitl { .. }), "got {out:?}");
+    assert!(
+        matches!(out, ShadowUpsertOutcome::Inserted { .. }),
+        "loose 0.881 neighbour must not corroborate at tau=0.93, got {out:?}"
+    );
+    assert!(list_pending_hitl_mutations(&conn, 10).unwrap().is_empty());
+    assert_eq!(list_shadow_candidates(&conn, ns, None, 10).unwrap().len(), 2);
 }
 
-/// Re-promotion after the shadow row expires is idempotent: while gen 0 is still `PENDING`,
-/// corroboration reuses the existing mutation without a PK collision; once gen 0 is resolved
-/// (`REJECTED`/`DEPRECATED`/`ARCHIVED`), corroboration allocates a fresh hashed generation UID
-/// and mutation ID carrying prior lifecycle metadata in the reason.
+/// Re-promotion after the shadow row expires is idempotent: while gen 0 is still live `PENDING`,
+/// pruning refreshes the shadow row's TTL so re-utterances stay linked to `mid0` with zero PK
+/// collision; once gen 0 is resolved (`REJECTED`/`DEPRECATED`/`ARCHIVED`), corroboration allocates
+/// a fresh hashed generation UID and mutation ID carrying prior lifecycle metadata in the reason.
 #[test]
 fn probe_repromotion_after_ttl_collides_on_mutation_primary_key() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
@@ -160,18 +181,16 @@ fn probe_repromotion_after_ttl_collides_on_mutation_primary_key() {
         other => panic!("expected PromotedToHitl, got {other:?}"),
     };
 
-    // > 14 days after the last update while gen 0 is STILL PENDING: reuses the existing PENDING
-    // mutation idempotently with zero PK error and zero duplicate mutations.
+    // > 14 days after the last update while gen 0 is STILL live PENDING: pruning refreshes TTL
+    // on the live-PENDING shadow row so session s3 matches it directly with zero duplicate mutations.
     let r1 = upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-bill", text, &v, "s3", 0.9, "2026-11-20T10:00:00Z")).unwrap();
-    assert!(matches!(r1, ShadowUpsertOutcome::Inserted { .. }), "got {r1:?}");
-    let r2 = upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-bill", text, &v, "s4", 0.9, "2026-11-21T10:00:00Z")).unwrap();
     assert!(
         matches!(
-            r2,
+            r1,
             ShadowUpsertOutcome::Corroborated { already_promoted_mutation_id: Some(ref mid), .. }
             if mid == &mid0
         ),
-        "must reuse existing pending mutation without PK error, got {r2:?}"
+        "live-PENDING shadow row must refresh TTL and stay linked to mid0, got {r1:?}"
     );
     assert_eq!(list_pending_hitl_mutations(&conn, 10).unwrap().len(), 1);
 
