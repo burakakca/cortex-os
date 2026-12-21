@@ -295,6 +295,53 @@ pub fn is_sqlite_interrupted(err: &rusqlite::Error) -> bool {
     )
 }
 
+/// Returns `true` when `err` is `SQLITE_BUSY` or `SQLITE_LOCKED`.
+#[inline]
+pub fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+/// Returns `true` when `err` is either `SQLITE_INTERRUPT` or `SQLITE_BUSY` / `SQLITE_LOCKED`.
+#[inline]
+pub fn is_sqlite_interrupted_or_busy(err: &rusqlite::Error) -> bool {
+    is_sqlite_interrupted(err) || is_sqlite_busy_or_locked(err)
+}
+
+/// Bounded stage/reason classification for soft-failed `cortex_code.sqlite` SCIP lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeDbTimeoutCause {
+    AcquireBusy,
+    AugmentTimeout,
+    AugmentBusy,
+    PreStampTimeout,
+    PreStampBusy,
+    PostEmbedTimeout,
+    PostEmbedBusy,
+}
+
+impl CodeDbTimeoutCause {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AcquireBusy => "acquire_busy",
+            Self::AugmentTimeout => "augment_timeout",
+            Self::AugmentBusy => "augment_busy",
+            Self::PreStampTimeout => "pre_stamp_timeout",
+            Self::PreStampBusy => "pre_stamp_busy",
+            Self::PostEmbedTimeout => "post_embed_timeout",
+            Self::PostEmbedBusy => "post_embed_busy",
+        }
+    }
+}
+
 /// Content-storing `FTS5` virtual table and filtered synchronization triggers for `scip_symbols`.
 ///
 /// Drops non-searchable `Reference`, `Local`, `Parameter`, anonymous `local %`, synthetic Rust
@@ -781,5 +828,43 @@ mod tests {
         );
         let still_v2 = cache.get(&key_v2).expect("v2 entry must remain intact");
         assert!(Arc::ptr_eq(&still_v2, &ready_v2));
+    }
+
+    #[test]
+    fn sqlite_busy_and_timeout_cause_helpers_classify_transient_errors_only() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        let locked = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            None,
+        );
+        let interrupted = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        );
+        let corrupt = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        );
+
+        assert!(is_sqlite_busy_or_locked(&busy));
+        assert!(is_sqlite_busy_or_locked(&locked));
+        assert!(!is_sqlite_busy_or_locked(&interrupted));
+        assert!(!is_sqlite_busy_or_locked(&corrupt));
+
+        assert!(is_sqlite_interrupted_or_busy(&busy));
+        assert!(is_sqlite_interrupted_or_busy(&locked));
+        assert!(is_sqlite_interrupted_or_busy(&interrupted));
+        assert!(!is_sqlite_interrupted_or_busy(&corrupt));
+
+        assert_eq!(CodeDbTimeoutCause::AcquireBusy.as_str(), "acquire_busy");
+        assert_eq!(CodeDbTimeoutCause::AugmentTimeout.as_str(), "augment_timeout");
+        assert_eq!(CodeDbTimeoutCause::AugmentBusy.as_str(), "augment_busy");
+        assert_eq!(CodeDbTimeoutCause::PreStampTimeout.as_str(), "pre_stamp_timeout");
+        assert_eq!(CodeDbTimeoutCause::PreStampBusy.as_str(), "pre_stamp_busy");
+        assert_eq!(CodeDbTimeoutCause::PostEmbedTimeout.as_str(), "post_embed_timeout");
+        assert_eq!(CodeDbTimeoutCause::PostEmbedBusy.as_str(), "post_embed_busy");
     }
 }

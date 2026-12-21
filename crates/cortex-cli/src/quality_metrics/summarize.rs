@@ -151,6 +151,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let mut pre_inv_dedup_suppressed = 0usize;
     let mut pre_inv_ipc_errors = 0usize;
     let mut pre_inv_code_db_timeouts = 0usize;
+    let mut scip_timeout_causes: BTreeMap<String, usize> = BTreeMap::new();
     let mut pre_inv_emitted = 0usize;
     let mut pre_inv_emitted_scip_only = 0usize;
     let mut pre_inv_emitted_revoked_only = 0usize;
@@ -173,6 +174,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let mut stop_latencies: Vec<f64> = Vec::new();
     let mut stop_outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut stop_transcript_sync_outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stop_transcript_sync_details: BTreeMap<String, usize> = BTreeMap::new();
     let mut stop_transcript_sync_accepted_total = 0usize;
     let mut transcript_sync_completed_calls = 0usize;
     let mut transcript_sync_completed_outcomes: BTreeMap<String, usize> = BTreeMap::new();
@@ -182,6 +184,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let mut mcp_code_db_timeouts = 0usize;
     let mut mcp_latencies: Vec<f64> = Vec::new();
     let mut mcp_tools_breakdown: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mcp_errors_breakdown: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_harness: BTreeMap<String, usize> = BTreeMap::new();
 
     for ev in &events {
@@ -213,6 +216,14 @@ pub fn summarize_metrics_file_nofollow_with_options(
                     }
                     if ev.code_db_timed_out {
                         pre_inv_code_db_timeouts += 1;
+                        if let Some(cause) = ev
+                            .code_db_timeout_cause
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            *scip_timeout_causes.entry(cause.to_string()).or_insert(0) += 1;
+                        }
                     }
                     match outcome {
                         "dedup_suppressed" => pre_inv_dedup_suppressed += 1,
@@ -283,6 +294,16 @@ pub fn summarize_metrics_file_nofollow_with_options(
                         .entry(sync_outcome.to_string())
                         .or_insert(0) += 1;
                 }
+                if let Some(sync_detail) = ev
+                    .transcript_sync_detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *stop_transcript_sync_details
+                        .entry(sync_detail.to_string())
+                        .or_insert(0) += 1;
+                }
                 if let Some(accepted) = ev.transcript_sync_accepted {
                     stop_transcript_sync_accepted_total =
                         stop_transcript_sync_accepted_total.saturating_add(accepted);
@@ -311,12 +332,28 @@ pub fn summarize_metrics_file_nofollow_with_options(
                 if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
                     mcp_latencies.push(ev.latency_ms);
                 }
-                if ev.denied_rule_id.is_some() {
-                    mcp_errors += 1;
-                }
                 let name = ev.mcp_tool_name.as_deref().unwrap_or("unknown");
+                if let Some(err_code) = ev
+                    .denied_rule_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    mcp_errors += 1;
+                    *mcp_errors_breakdown
+                        .entry(format!("{name} ({err_code})"))
+                        .or_insert(0) += 1;
+                }
                 if ev.code_db_timed_out && name == "recall_context" {
                     mcp_code_db_timeouts += 1;
+                    if let Some(cause) = ev
+                        .code_db_timeout_cause
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        *scip_timeout_causes.entry(cause.to_string()).or_insert(0) += 1;
+                    }
                 }
                 *mcp_tools_breakdown.entry(name.to_string()).or_insert(0) += 1;
             }
@@ -451,6 +488,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
         pre_invocation_ipc_errors: pre_inv_ipc_errors,
         pre_invocation_ipc_error_rate,
         pre_invocation_code_db_timeouts: pre_inv_code_db_timeouts,
+        scip_timeout_causes,
         pre_invocation_emitted: pre_inv_emitted,
         pre_invocation_emitted_with_active: pre_inv_with_active,
         pre_invocation_emitted_scip_only: pre_inv_emitted_scip_only,
@@ -478,6 +516,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
         stop_latency_ms_p95: stop_p95,
         stop_outcomes,
         stop_transcript_sync_outcomes,
+        stop_transcript_sync_details,
         stop_transcript_sync_accepted_total,
         transcript_sync_completed_calls,
         transcript_sync_completed_outcomes,
@@ -490,6 +529,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
         mcp_latency_ms_p50: mcp_p50,
         mcp_latency_ms_p95: mcp_p95,
         mcp_tools_breakdown,
+        mcp_errors_breakdown,
         by_harness,
         alerts,
         advisories,

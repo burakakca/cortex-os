@@ -330,8 +330,9 @@ pub fn search_code_symbols_for_paths_pooled(
 /// Deadline-bounded pool-cached SCIP symbol search returning `(hits, timed_out)`.
 ///
 /// Installs a synchronous SQLite `progress_handler` cleared unconditionally on scope exit and
-/// fails soft ONLY on `SQLITE_INTERRUPT` (never swallowing corruption or busy errors). Callers
-/// MUST NOT cache responses when `timed_out == true`.
+/// fails soft on `SQLITE_INTERRUPT` or transient `SQLITE_BUSY`/`SQLITE_LOCKED` contention while
+/// still propagating database corruption and unexpected SQLite errors. Callers MUST NOT cache
+/// responses when `timed_out == true`.
 pub fn search_code_symbols_for_paths_pooled_budgeted(
     conn: &crate::db::PooledConnection, namespace: &str, egress_mode: &str, raw_query: &str,
     active_paths: &[String], limit: usize, deadline_opt: Option<std::time::Instant>,
@@ -339,20 +340,21 @@ pub fn search_code_symbols_for_paths_pooled_budgeted(
     search_code_symbols_for_paths_pooled_budgeted_detailed(
         conn, namespace, egress_mode, raw_query, active_paths, limit, deadline_opt,
     )
-    .map(|(hits, timed_out, _)| (hits, timed_out))
+    .map(|(hits, cause, _)| (hits, cause.is_some()))
 }
 
 /// Detailed deadline-bounded pool-cached SCIP symbol search returning
-/// `(hits, timed_out, stats_complete)` so callers skip caching while background DF warmup runs.
+/// `(hits, timeout_cause, stats_complete)` so callers skip caching while background DF warmup runs.
 pub(crate) fn search_code_symbols_for_paths_pooled_budgeted_detailed(
     conn: &crate::db::PooledConnection, namespace: &str, egress_mode: &str, raw_query: &str,
     active_paths: &[String], limit: usize, deadline_opt: Option<std::time::Instant>,
-) -> rusqlite::Result<(Vec<CodeContextSymbolHit>, bool, bool)> {
+) -> rusqlite::Result<(Vec<CodeContextSymbolHit>, Option<super::code_search_store::CodeDbTimeoutCause>, bool)> {
+    use super::code_search_store::{CodeDbTimeoutCause, is_sqlite_busy_or_locked, is_sqlite_interrupted};
     if limit == 0 {
-        return Ok((Vec::new(), false, true));
+        return Ok((Vec::new(), None, true));
     }
     if deadline_opt.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Ok((Vec::new(), true, false));
+        return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false));
     }
     let deadline_guard =
         super::code_search_store::SqliteDeadlineGuard::install(conn, deadline_opt);
@@ -366,21 +368,19 @@ pub(crate) fn search_code_symbols_for_paths_pooled_budgeted_detailed(
     };
     let (path_stats, stats_complete) = match stats_res {
         Ok(pair) => pair,
-        Err(err) if super::code_search_store::is_sqlite_interrupted(&err) => {
-            return Ok((Vec::new(), true, false));
-        }
+        Err(err) if is_sqlite_interrupted(&err) => return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false)),
+        Err(err) if is_sqlite_busy_or_locked(&err) => return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedBusy), false)),
         Err(err) => return Err(err),
     };
     if deadline_opt.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Ok((Vec::new(), true, false));
+        return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false));
     }
     match search_code_symbols_for_paths_with_stats(
         conn, namespace, effective_egress, raw_query, active_paths, limit, &path_stats,
     ) {
-        Ok(hits) => Ok((hits, false, stats_complete)),
-        Err(err) if super::code_search_store::is_sqlite_interrupted(&err) => {
-            Ok((Vec::new(), true, false))
-        }
+        Ok(hits) => Ok((hits, None, stats_complete)),
+        Err(err) if is_sqlite_interrupted(&err) => Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false)),
+        Err(err) if is_sqlite_busy_or_locked(&err) => Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedBusy), false)),
         Err(err) => Err(err),
     }
 }

@@ -221,6 +221,8 @@ pub struct RecallResponse {
     pub code_db_latency_micros: u64,
     #[serde(default)]
     pub code_db_timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_db_timeout_cause: Option<crate::db::code_search_store::CodeDbTimeoutCause>,
     pub active_hits: Vec<RecallNodeHit>,
     pub revoked_decisions: Vec<RevokedDecisionHit>,
     pub code_symbols: Vec<CodeContextSymbolHit>,
@@ -358,7 +360,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     let top_k = req.top_k.max(1);
     let candidate_k = (top_k * 4).clamp(16, 64);
 
-    let (code_db_stamp, pre_stamp_timed_out) =
+    let (code_db_stamp, pre_stamp_cause) =
         crate::db::code_search_paths::query_code_db_cache_stamp_opt(
             preacquired_code_conn, code_pool_opt, req.namespace, code_db_budget,
         )?;
@@ -395,10 +397,11 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         include_revoked,
     };
 
-    if !pre_stamp_timed_out && let Some(mut cached) = cache.get(&cache_key) {
+    if pre_stamp_cause.is_none() && let Some(mut cached) = cache.get(&cache_key) {
         cached.cache_hit = true;
         cached.code_db_latency_micros = 0;
         cached.code_db_timed_out = false;
+        cached.code_db_timeout_cause = None;
         cached.total_latency_micros = started.elapsed().as_micros() as u64;
         let cached_qvec = cache.get_cached_query_vec(req.namespace, req.query, embedder);
         return Ok((cached, cached_qvec));
@@ -735,17 +738,18 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         } else {
             active_paths
         };
-    let (code_symbols, code_db_timed_out, code_db_stats_complete, post_stamp_opt) =
+    let (code_symbols, code_db_timeout_cause, code_db_stats_complete, post_stamp_opt) =
         if is_confident_chatter {
-            (Vec::new(), false, true, None)
-        } else if pre_stamp_timed_out {
-            (Vec::new(), true, false, None)
+            (Vec::new(), None, true, None)
+        } else if let Some(cause) = pre_stamp_cause {
+            (Vec::new(), Some(cause), false, None)
         } else {
             crate::db::code_search_paths::run_post_embed_scip_lookup(
                 preacquired_code_conn, code_pool_opt, req.namespace, effective_egress, req.query,
                 scip_active_paths, 8, code_db_budget.and_then(|b| Instant::now().checked_add(b)),
             )?
         };
+    let code_db_timed_out = code_db_timeout_cause.is_some();
     if let Some(post_stamp) = post_stamp_opt {
         cache_key.code_db_stamp = Some(post_stamp);
     }
@@ -766,6 +770,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         total_latency_micros: started.elapsed().as_micros() as u64,
         code_db_latency_micros,
         code_db_timed_out,
+        code_db_timeout_cause,
         active_hits,
         revoked_decisions,
         code_symbols,
@@ -4384,7 +4389,7 @@ echo ok\n\
                     Some(Instant::now() + Duration::from_millis(8)),
                 )
                 .expect("check warmed state");
-            assert!(!timed_out);
+            assert!(timed_out.is_none());
             if complete {
                 break;
             }

@@ -58,6 +58,8 @@ pub struct QualityMetricEvent {
     pub active_truncated: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub code_db_timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_db_timeout_cause: Option<String>,
     #[serde(default)]
     pub tokens_est: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +74,8 @@ pub struct QualityMetricEvent {
     pub stop_continue: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_sync_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_sync_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_sync_accepted: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +106,8 @@ pub struct QualityStatsReport {
     pub pre_invocation_ipc_error_rate: f64,
     #[serde(default)]
     pub pre_invocation_code_db_timeouts: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scip_timeout_causes: BTreeMap<String, usize>,
     #[serde(default)]
     pub pre_invocation_emitted: usize,
     #[serde(default)]
@@ -148,6 +154,8 @@ pub struct QualityStatsReport {
     pub stop_outcomes: BTreeMap<String, usize>,
     #[serde(default)]
     pub stop_transcript_sync_outcomes: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stop_transcript_sync_details: BTreeMap<String, usize>,
     #[serde(default)]
     pub stop_transcript_sync_accepted_total: usize,
     #[serde(default)]
@@ -170,6 +178,8 @@ pub struct QualityStatsReport {
     #[serde(default)]
     pub mcp_latency_ms_p95: f64,
     pub mcp_tools_breakdown: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_errors_breakdown: BTreeMap<String, usize>,
     pub by_harness: BTreeMap<String, usize>,
     pub alerts: Vec<String>,
     #[serde(default)]
@@ -210,6 +220,7 @@ pub fn record_pre_tool_metric(harness: &str, latency_ms: f64, denied_rule_id: Op
         scip_count: 0,
         active_truncated: false,
         code_db_timed_out: false,
+        code_db_timeout_cause: None,
         tokens_est: 0,
         denied_rule_id,
         mcp_tool_name: None,
@@ -217,6 +228,7 @@ pub fn record_pre_tool_metric(harness: &str, latency_ms: f64, denied_rule_id: Op
         stop_violations: None,
         stop_continue: None,
         transcript_sync_outcome: None,
+        transcript_sync_detail: None,
         transcript_sync_accepted: None,
         build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
         git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
@@ -248,6 +260,26 @@ pub fn record_pre_invocation_metric_with_code_db_timeout(
     xml_opt: Option<&str>,
     code_db_timed_out: bool,
 ) {
+    record_pre_invocation_metric_with_code_db_cause(
+        harness,
+        latency_ms,
+        fastpath_skipped,
+        outcome_kind,
+        xml_opt,
+        code_db_timed_out,
+        None,
+    );
+}
+
+pub fn record_pre_invocation_metric_with_code_db_cause(
+    harness: &str,
+    latency_ms: f64,
+    fastpath_skipped: bool,
+    outcome_kind: &str,
+    xml_opt: Option<&str>,
+    code_db_timed_out: bool,
+    code_db_timeout_cause: Option<&str>,
+) {
     let (active_count, revoked_count, scip_count, active_truncated, tokens_est) =
         xml_opt.map_or((0, 0, 0, false, 0), inspect_recall_xml_metrics);
     record_quality_metric_best_effort(QualityMetricEvent {
@@ -261,6 +293,10 @@ pub fn record_pre_invocation_metric_with_code_db_timeout(
         scip_count,
         active_truncated,
         code_db_timed_out,
+        code_db_timeout_cause: code_db_timed_out
+            .then_some(code_db_timeout_cause)
+            .flatten()
+            .map(ToOwned::to_owned),
         tokens_est,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -268,6 +304,7 @@ pub fn record_pre_invocation_metric_with_code_db_timeout(
         stop_violations: None,
         stop_continue: None,
         transcript_sync_outcome: None,
+        transcript_sync_detail: None,
         transcript_sync_accepted: None,
         build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
         git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
@@ -283,6 +320,29 @@ pub fn record_stop_metric(
     transcript_sync_outcome: Option<&str>,
     transcript_sync_accepted: Option<usize>,
 ) {
+    record_stop_metric_with_detail(
+        harness,
+        latency_ms,
+        violations,
+        stop_continue,
+        outcome_kind,
+        transcript_sync_outcome,
+        transcript_sync_accepted,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_stop_metric_with_detail(
+    harness: &str,
+    latency_ms: f64,
+    violations: usize,
+    stop_continue: bool,
+    outcome_kind: &str,
+    transcript_sync_outcome: Option<&str>,
+    transcript_sync_accepted: Option<usize>,
+    transcript_sync_detail: Option<&str>,
+) {
     record_quality_metric_best_effort(QualityMetricEvent {
         ts_unix: current_unix_secs(),
         event_kind: "stop".to_string(),
@@ -294,6 +354,7 @@ pub fn record_stop_metric(
         scip_count: 0,
         active_truncated: false,
         code_db_timed_out: false,
+        code_db_timeout_cause: None,
         tokens_est: 0,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -301,6 +362,7 @@ pub fn record_stop_metric(
         stop_violations: Some(violations),
         stop_continue: Some(stop_continue),
         transcript_sync_outcome: transcript_sync_outcome.map(ToOwned::to_owned),
+        transcript_sync_detail: transcript_sync_detail.map(ToOwned::to_owned),
         transcript_sync_accepted,
         build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
         git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
@@ -325,6 +387,7 @@ pub fn record_transcript_sync_completed(
         scip_count: 0,
         active_truncated: false,
         code_db_timed_out: false,
+        code_db_timeout_cause: None,
         tokens_est: 0,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -332,6 +395,7 @@ pub fn record_transcript_sync_completed(
         stop_violations: None,
         stop_continue: None,
         transcript_sync_outcome: Some(outcome.to_string()),
+        transcript_sync_detail: None,
         transcript_sync_accepted: Some(accepted_count),
         build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
         git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
@@ -344,34 +408,58 @@ pub(crate) fn build_mcp_tool_metric_event(
     reply: &serde_json::Value,
     latency_ms: f64,
 ) -> QualityMetricEvent {
-    let (active_count, revoked_count, scip_count, active_truncated, tokens_est, code_db_timed_out) =
-        if tool_name == "recall_context" {
-            let sc = reply.pointer("/result/structuredContent");
-            let text = reply
-                .pointer("/result/content/0/text")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let active = sc
-                .and_then(|v| v.get("matched_nodes"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
-            let revoked = sc
-                .and_then(|v| v.get("revoked_count"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
-            let scip = sc
-                .and_then(|v| v.get("code_symbols_count"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
-            let timed_out = sc
-                .and_then(|v| v.get("code_db_timed_out"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let (_, _, _, trunc, tokens_est) = inspect_recall_xml_metrics(text);
-            (active, revoked, scip, active > 0 && trunc, tokens_est, timed_out)
-        } else {
-            (0, 0, 0, false, 0, false)
-        };
+    let (
+        active_count,
+        revoked_count,
+        scip_count,
+        active_truncated,
+        tokens_est,
+        code_db_timed_out,
+        code_db_timeout_cause,
+    ) = if tool_name == "recall_context" {
+        let sc = reply.pointer("/result/structuredContent");
+        let text = reply
+            .pointer("/result/content/0/text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let active = sc
+            .and_then(|v| v.get("matched_nodes"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let revoked = sc
+            .and_then(|v| v.get("revoked_count"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let scip = sc
+            .and_then(|v| v.get("code_symbols_count"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let timed_out = sc
+            .and_then(|v| v.get("code_db_timed_out"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let timeout_cause = timed_out
+            .then(|| {
+                sc.and_then(|v| v.get("code_db_timeout_cause"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .flatten();
+        let (_, _, _, trunc, tokens_est) = inspect_recall_xml_metrics(text);
+        (
+            active,
+            revoked,
+            scip,
+            active > 0 && trunc,
+            tokens_est,
+            timed_out,
+            timeout_cause,
+        )
+    } else {
+        (0, 0, 0, false, 0, false, None)
+    };
     let denied_rule_id = reply
         .get("error")
         .filter(|e| !e.is_null())
@@ -404,6 +492,7 @@ pub(crate) fn build_mcp_tool_metric_event(
         scip_count,
         active_truncated,
         code_db_timed_out,
+        code_db_timeout_cause,
         tokens_est,
         denied_rule_id,
         mcp_tool_name: Some(tool_name.to_string()),
@@ -411,6 +500,7 @@ pub(crate) fn build_mcp_tool_metric_event(
         stop_violations: None,
         stop_continue: None,
         transcript_sync_outcome: None,
+        transcript_sync_detail: None,
         transcript_sync_accepted: None,
         build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
         git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),

@@ -505,6 +505,7 @@ pub(crate) fn exec_ingest_transcript_impl(
     let utterances = turn.utterances;
     let saved_offset = turn.saved_offset;
     let next_offset = turn.next_watermark;
+    let delta_bytes_scanned = next_offset.saturating_sub(saved_offset);
     let canonical_path_str = turn.canonical_path;
     let ingest_origin = turn.ingest_origin;
     let oversized_lines_skipped = turn.oversized_lines_skipped;
@@ -535,6 +536,7 @@ pub(crate) fn exec_ingest_transcript_impl(
             dropped_count: prefilter_dropped,
             watermarked_offset: next_offset,
             queued: false,
+            delta_bytes_scanned,
             parsed_utterances,
             parsed_sentences,
             oversized_lines_skipped,
@@ -569,6 +571,7 @@ pub(crate) fn exec_ingest_transcript_impl(
                 dropped_count: prefilter_dropped,
                 watermarked_offset: saved_offset,
                 queued: true,
+                delta_bytes_scanned,
                 parsed_utterances,
                 parsed_sentences,
                 oversized_lines_skipped,
@@ -579,6 +582,7 @@ pub(crate) fn exec_ingest_transcript_impl(
     }
 
     let mut resp = IngestTranscriptResponse {
+        delta_bytes_scanned,
         parsed_utterances,
         oversized_lines_skipped,
         watermarked_offset: next_offset,
@@ -604,6 +608,7 @@ pub(crate) fn exec_ingest_transcript_impl(
                 // Fail closed on synchronous latency budget exhaustion: never bypass cooldown and
                 // never advance the watermark so the next Stop turn finishes from warm cache.
                 resp.watermarked_offset = saved_offset;
+                resp.sync_deferred = true;
                 return Ok(resp);
             }
             Err(e) => return Err(format!("ingest_ugate_text_block failed: {e}")),

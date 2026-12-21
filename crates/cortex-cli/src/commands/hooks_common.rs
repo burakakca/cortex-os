@@ -168,6 +168,7 @@ struct HookRecallOutcome {
     outcome_kind: &'static str,
     allow_step_commit: bool,
     code_db_timed_out: bool,
+    code_db_timeout_cause: Option<String>,
 }
 
 impl HookRecallOutcome {
@@ -177,6 +178,7 @@ impl HookRecallOutcome {
             outcome_kind,
             allow_step_commit,
             code_db_timed_out: false,
+            code_db_timeout_cause: None,
         }
     }
 }
@@ -315,24 +317,28 @@ fn fetch_hook_recall_classified(
             reset_timeout_circuit_breaker(effective_ws, session_id.as_deref(), circuit_key);
             let dedup_saved = out.dedup_suppressed_tokens;
             let code_db_timed_out = out.code_db_timed_out;
+            let code_db_timeout_cause = out.code_db_timeout_cause.clone();
             match extract_non_empty_recall_xml(out) {
                 Some(xml) => HookRecallOutcome {
                     xml: Some(xml),
                     outcome_kind: "emitted",
                     allow_step_commit: true,
                     code_db_timed_out,
+                    code_db_timeout_cause,
                 },
                 None if dedup_saved > 0 => HookRecallOutcome {
                     xml: None,
                     outcome_kind: "dedup_suppressed",
                     allow_step_commit: true,
                     code_db_timed_out,
+                    code_db_timeout_cause,
                 },
                 None => HookRecallOutcome {
                     xml: None,
                     outcome_kind: "ood_abstained",
                     allow_step_commit: true,
                     code_db_timed_out,
+                    code_db_timeout_cause,
                 },
             }
         }
@@ -589,13 +595,14 @@ pub(super) fn run_pre_invocation_flow(
     let payload = read_stdin_json_value();
     let compaction_epoch = extract_hook_compaction_epoch(&payload);
     let mut fastpath_skipped = false;
-    let (xml_opt, outcome_kind, code_db_timed_out) = if short_circuit_continuation
-        && compaction_epoch.is_none()
-        && is_continuation_active(&payload)
-    {
-        fastpath_skipped = true;
-        (None, "fastpath_skipped", false)
-    } else if let Some(ws) = resolve_ws(&payload) {
+    let (xml_opt, outcome_kind, code_db_timed_out, code_db_timeout_cause) =
+        if short_circuit_continuation
+            && compaction_epoch.is_none()
+            && is_continuation_active(&payload)
+        {
+            fastpath_skipped = true;
+            (None, "fastpath_skipped", false, None)
+        } else if let Some(ws) = resolve_ws(&payload) {
         let session_id = extract_hook_session_id(&payload);
         let verified_sid = extract_verified_hook_session_id(&payload);
         let query = extract_hook_query(&payload);
@@ -626,7 +633,7 @@ pub(super) fn run_pre_invocation_flow(
         };
         if skip_unchanged_step {
             fastpath_skipped = true;
-            (None, "fastpath_skipped", false)
+            (None, "fastpath_skipped", false, None)
         } else {
             // Capture stop baseline only on non-fast-path turns so unchanged steps stay ~0.3ms.
             let home_opt = resolve_home_dir_opt();
@@ -665,18 +672,20 @@ pub(super) fn run_pre_invocation_flow(
                 recall_out.xml,
                 recall_out.outcome_kind,
                 recall_out.code_db_timed_out,
+                recall_out.code_db_timeout_cause,
             )
         }
     } else {
-        (None, "ood_abstained", false)
+        (None, "ood_abstained", false, None)
     };
-    crate::quality_metrics::record_pre_invocation_metric_with_code_db_timeout(
+    crate::quality_metrics::record_pre_invocation_metric_with_code_db_cause(
         harness,
         started.elapsed().as_secs_f64() * 1000.0,
         fastpath_skipped,
         outcome_kind,
         xml_opt.as_deref(),
         code_db_timed_out,
+        code_db_timeout_cause.as_deref(),
     );
     println!("{}", format_out(xml_opt.as_deref()));
     ExitCode::from(EXIT_OK)
@@ -693,44 +702,47 @@ pub(super) fn run_session_start_bootstrap_flow(
     let started = Instant::now();
     let payload = read_stdin_json_value();
     let compaction_epoch = extract_hook_compaction_epoch(&payload);
-    let (xml_opt, outcome_kind, code_db_timed_out) = if let Some(ws) = resolve_ws(&payload) {
-        let session_id = extract_hook_session_id(&payload);
-        let verified_sid = extract_verified_hook_session_id(&payload);
-        let home_opt = resolve_home_dir_opt();
-        crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
-            &ws,
-            home_opt.as_deref(),
-            verified_sid.as_deref(),
-        );
-        if let Some(drift_notice) =
-            format_drift_notice_once_for_workspace(&ws, session_id.as_deref())
-        {
-            eprintln!("{drift_notice}");
-        }
-        let recall_out = fetch_hook_recall_classified(
-            &ws,
-            "",
-            session_id,
-            compaction_epoch,
-            Vec::new(),
-            socket,
-            true,
-        );
-        (
-            recall_out.xml,
-            recall_out.outcome_kind,
-            recall_out.code_db_timed_out,
-        )
-    } else {
-        (None, "ood_abstained", false)
-    };
-    crate::quality_metrics::record_pre_invocation_metric_with_code_db_timeout(
+    let (xml_opt, outcome_kind, code_db_timed_out, code_db_timeout_cause) =
+        if let Some(ws) = resolve_ws(&payload) {
+            let session_id = extract_hook_session_id(&payload);
+            let verified_sid = extract_verified_hook_session_id(&payload);
+            let home_opt = resolve_home_dir_opt();
+            crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
+                &ws,
+                home_opt.as_deref(),
+                verified_sid.as_deref(),
+            );
+            if let Some(drift_notice) =
+                format_drift_notice_once_for_workspace(&ws, session_id.as_deref())
+            {
+                eprintln!("{drift_notice}");
+            }
+            let recall_out = fetch_hook_recall_classified(
+                &ws,
+                "",
+                session_id,
+                compaction_epoch,
+                Vec::new(),
+                socket,
+                true,
+            );
+            (
+                recall_out.xml,
+                recall_out.outcome_kind,
+                recall_out.code_db_timed_out,
+                recall_out.code_db_timeout_cause,
+            )
+        } else {
+            (None, "ood_abstained", false, None)
+        };
+    crate::quality_metrics::record_pre_invocation_metric_with_code_db_cause(
         harness,
         started.elapsed().as_secs_f64() * 1000.0,
         false,
         outcome_kind,
         xml_opt.as_deref(),
         code_db_timed_out,
+        code_db_timeout_cause.as_deref(),
     );
     println!("{}", format_out(xml_opt.as_deref()));
     ExitCode::from(EXIT_OK)
@@ -766,6 +778,7 @@ mod tests {
             total_latency_us: 50,
             code_db_latency_us: 0,
             code_db_timed_out: false,
+            code_db_timeout_cause: None,
             cache_hit: false,
             chatter_abstained: false,
         };
@@ -784,6 +797,7 @@ mod tests {
             total_latency_us: 50,
             code_db_latency_us: 0,
             code_db_timed_out: false,
+            code_db_timeout_cause: None,
             cache_hit: false,
             chatter_abstained: false,
         };

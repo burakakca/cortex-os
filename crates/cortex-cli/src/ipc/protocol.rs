@@ -75,6 +75,8 @@ pub struct RecallContextResponse {
     pub code_db_latency_us: u64,
     #[serde(default)]
     pub code_db_timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_db_timeout_cause: Option<String>,
     #[serde(default)]
     pub cache_hit: bool,
     #[serde(default)]
@@ -215,6 +217,10 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestTranscriptResponse {
     pub accepted_count: usize,
@@ -222,6 +228,10 @@ pub struct IngestTranscriptResponse {
     pub watermarked_offset: u64,
     #[serde(default)]
     pub queued: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_bytes_scanned: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_deferred: bool,
     #[serde(default)]
     pub parsed_utterances: usize,
     #[serde(default)]

@@ -454,7 +454,10 @@ pub use db::code_search::{
     search_code_symbols_for_paths, search_code_symbols_for_paths_pooled,
     search_code_symbols_for_paths_pooled_budgeted,
 };
-pub use db::code_search_store::{SqliteDeadlineGuard, is_sqlite_interrupted};
+pub use db::code_search_store::{
+    CodeDbTimeoutCause, SqliteDeadlineGuard, is_sqlite_busy_or_locked, is_sqlite_interrupted,
+    is_sqlite_interrupted_or_busy,
+};
 pub use db::code_search_paths::{resolve_unambiguous_scip_paths_for_pool, resolve_unambiguous_scip_paths_for_query};
 pub type CodeSymbolHit = CodeContextSymbolHit;
 pub use scip_prune::{

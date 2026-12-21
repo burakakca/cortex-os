@@ -325,6 +325,7 @@ impl CortexCoreBackend {
             },
             code_db_latency_us: resp.code_db_latency_micros,
             code_db_timed_out: resp.code_db_timed_out,
+            code_db_timeout_cause: resp.code_db_timeout_cause.map(|c| c.as_str().to_string()),
             cache_hit: resp.cache_hit,
             chatter_abstained: resp.chatter_abstained,
             node_wal_seqs,
@@ -594,14 +595,14 @@ pub(crate) fn execute_recall_context(
             let code_pool_opt = (!suppress_code_db)
                 .then(|| cb.engine.code_pool())
                 .flatten();
-            let (scip_aug_us, scip_aug_timed_out) = augment_prose_paths_from_scip(
+            let (scip_aug_us, scip_aug_cause) = augment_prose_paths_from_scip(
                 code_pool_opt,
                 &session.canonical_workspace_root,
                 &mut params,
                 suppress_code_db,
                 Some(effective_code_budget),
             );
-            let remaining_code_budget = if scip_aug_timed_out {
+            let remaining_code_budget = if scip_aug_cause.is_some() {
                 Duration::ZERO
             } else {
                 effective_code_budget.saturating_sub(Duration::from_micros(scip_aug_us))
@@ -616,7 +617,10 @@ pub(crate) fn execute_recall_context(
                 )
                 .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
             out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
-            out.code_db_timed_out |= scip_aug_timed_out;
+            if let Some(cause) = scip_aug_cause {
+                out.code_db_timed_out = true;
+                out.code_db_timeout_cause = Some(cause.as_str().to_string());
+            }
             out
         }
     } else {
@@ -727,6 +731,7 @@ pub(crate) fn execute_recall_context(
         total_latency_us,
         code_db_latency_us: raw_out.code_db_latency_us,
         code_db_timed_out: raw_out.code_db_timed_out,
+        code_db_timeout_cause: raw_out.code_db_timeout_cause,
         cache_hit: raw_out.cache_hit,
         chatter_abstained: raw_out.chatter_abstained,
     })
@@ -2457,7 +2462,7 @@ mod tests {
         };
         assert_eq!(
             augment_prose_paths_from_scip(code_pool, &ws_canon, &mut plain_params, false, None),
-            (0, false),
+            (0, None),
             "chatter/plain-prose queries must skip SCIP path augmentation before DB acquire"
         );
         assert!(plain_params.active_paths.is_empty());
@@ -2657,6 +2662,10 @@ mod tests {
 
         let timed_out = execute_recall_context(&req, &sess, &state_zero).expect("zero-budget rpc");
         assert!(timed_out.code_db_timed_out);
+        assert_eq!(
+            timed_out.code_db_timeout_cause.as_deref(),
+            Some("pre_stamp_timeout")
+        );
         assert_eq!(timed_out.code_symbols_count, 0);
 
         let state_normal = DaemonState::new(
@@ -2666,6 +2675,7 @@ mod tests {
         );
         let recovered = execute_recall_context(&req, &sess, &state_normal).expect("normal-budget rpc");
         assert!(!recovered.code_db_timed_out);
+        assert_eq!(recovered.code_db_timeout_cause, None);
         assert!(
             recovered.code_symbols_count >= 1,
             "expected SCIP symbol hit after zero-budget call: {}",
@@ -2681,6 +2691,10 @@ mod tests {
         let prose_timed_out =
             execute_recall_context(&prose_req, &sess, &state_zero).expect("prose zero-budget rpc");
         assert!(prose_timed_out.code_db_timed_out);
+        assert_eq!(
+            prose_timed_out.code_db_timeout_cause.as_deref(),
+            Some("augment_timeout")
+        );
         assert_eq!(prose_timed_out.code_symbols_count, 0);
 
         // When SCIP is suppressed by local_only ceiling under cloud_llm, zero budget must not
@@ -2691,6 +2705,7 @@ mod tests {
         let suppressed_zero =
             execute_recall_context(&prose_req, &sess, &state_zero).expect("suppressed zero rpc");
         assert!(!suppressed_zero.code_db_timed_out);
+        assert_eq!(suppressed_zero.code_db_timeout_cause, None);
         assert_eq!(suppressed_zero.code_symbols_count, 0);
         assert_eq!(suppressed_zero.code_db_latency_us, 0);
 
