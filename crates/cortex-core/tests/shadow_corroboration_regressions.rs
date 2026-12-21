@@ -1,12 +1,11 @@
-//! Adversarial probes for the Tier-2 `shadow_rule_candidates` corroboration buffer.
-//!
-//! Each probe asserts the CURRENT behavior of `upsert_or_corroborate_shadow_candidate`; a passing
-//! probe therefore confirms the weakness it describes. Flip the assertions once the weakness is
-//! fixed so the probe becomes a regression test.
+//! End-to-end regression suite for Tier-2 `shadow_rule_candidates` corroboration precision,
+//! verified session provenance, atomic archive-on-reject, and 30-day passive re-proposal
+//! cooldown (`ADR-20261219-BF757B`, `ADR-20261219-DF5688`, `ADR-20261219-FAACBC`).
 
 use cortex_core::db::{
-    ApprovalAttestation, PromoteTeachRuleRequest, ShadowUpsertInput, ShadowUpsertOutcome,
-    SqlitePool, get_hitl_mutation_row, get_node_by_namespace_and_uid, insert_node,
+    ApprovalAttestation, PromoteTeachRuleRequest, ShadowRelatedEvidence, ShadowUpsertInput,
+    ShadowUpsertOutcome, SqlitePool, UGateIngestGuard, get_hitl_mutation_row,
+    get_node_by_namespace_and_uid, insert_node, is_shadow_cooldown_scan_deferred_error,
     list_pending_hitl_mutations, list_shadow_candidates, promote_teach_rule_atomic,
     reject_hitl_mutation, upsert_or_corroborate_shadow_candidate,
 };
@@ -17,6 +16,7 @@ use cortex_core::ugate::{DecisionHead, IngestOrigin, UGateV2Decision};
 use cortex_core::util::normalize_unicode_lower;
 use cortex_core::CortexEngine;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const DIM: usize = 384;
 
@@ -52,7 +52,7 @@ fn input<'a>(
         session_id: sess,
         is_subagent: false,
         origin_trace_id: None,
-        model_id: "multilingual-e5-small-probe",
+        model_id: MODEL_ID_CANDLE_F16,
         now_iso: now,
         source: None,
         related_verified: &[],
@@ -64,10 +64,10 @@ fn input<'a>(
 /// `kind: "shadow_variant"` in `pending_hitl_mutations.related_candidates_json` with
 /// `verbatim=false` so human reviewers always see both phrasings before approving (`ADR-20261219-DF5688` §1).
 #[test]
-fn probe_polarity_flip_corroborates_and_promotes_original_text() {
+fn polarity_flip_corroboration_preserves_shadow_variant_evidence() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
     let conn = pool.acquire().unwrap();
-    let ns = "ws:probe-polarity";
+    let ns = "ws:reg-polarity";
     let v_always = one_hot(0);
     let v_never = rotated(0, 1, 0.99);
 
@@ -95,7 +95,7 @@ fn probe_polarity_flip_corroborates_and_promotes_original_text() {
     assert_eq!(node.body, "Always enable mTLS between internal services.");
     let row = get_hitl_mutation_row(&conn, &mutation_id).unwrap().unwrap();
     assert!(row.reason.contains("verbatim=false"), "{}", row.reason);
-    let rel: Vec<cortex_core::db::ShadowRelatedEvidence> = serde_json::from_str(
+    let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
         row.related_candidates_json
             .as_deref()
             .expect("shadow_variant evidence must be persisted"),
@@ -108,10 +108,10 @@ fn probe_polarity_flip_corroborates_and_promotes_original_text() {
 /// `unit_params_conflict` excludes conflicting unit pairs (`30s` vs `5s`) from shadow
 /// corroboration matching (`unit_change_corroboration_rate == 0.0`, `ADR-20261219-DF5688` §1).
 #[test]
-fn probe_unit_conflict_corroborates() {
+fn unit_conflict_excluded_from_shadow_corroboration() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
     let conn = pool.acquire().unwrap();
-    let ns = "ws:probe-units";
+    let ns = "ws:reg-units";
     let v30 = one_hot(2);
     let v5 = rotated(2, 3, 0.995);
 
@@ -137,10 +137,10 @@ fn probe_unit_conflict_corroborates() {
 /// loose topic neighbours (`0.881 < 0.93`) so they stage independently rather than promoting
 /// (`ADR-20261219-DF5688` §1).
 #[test]
-fn probe_shadow_threshold_looser_than_router_geometry() {
+fn calibrated_shadow_threshold_rejects_loose_topic_neighbours() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
     let conn = pool.acquire().unwrap();
-    let ns = "ws:probe-geometry";
+    let ns = "ws:reg-geometry";
     let raw = 0.881f32;
     let calibrated = ((raw - 0.72) / 0.28).clamp(0.0, 1.0);
     assert!(calibrated < 0.65, "calibrated s_hat {calibrated} is below the conflict floor");
@@ -163,15 +163,15 @@ fn probe_shadow_threshold_looser_than_router_geometry() {
     assert_eq!(list_shadow_candidates(&conn, ns, None, 10).unwrap().len(), 2);
 }
 
-/// Re-promotion after the shadow row expires is idempotent: while gen 0 is still live `PENDING`,
-/// pruning refreshes the shadow row's TTL so re-utterances stay linked to `mid0` with zero PK
-/// collision; once gen 0 is resolved (`REJECTED`/`DEPRECATED`/`ARCHIVED`), corroboration allocates
-/// a fresh hashed generation UID and mutation ID carrying prior lifecycle metadata in the reason.
+/// Live-`PENDING` rows refresh TTL without PK collision; rejecting gen 0 atomically archives the
+/// `PROVISIONAL` node and enforces a 30-day passive cooldown (suppressing Day-19 repeats), after
+/// which 2 fresh distinct sessions promote gen 1 carrying cap-exempt `prior_rejection` evidence
+/// (`ADR-20261219-FAACBC` §1–§2).
 #[test]
-fn probe_repromotion_after_ttl_collides_on_mutation_primary_key() {
+fn repromotion_refreshes_live_pending_archives_on_reject_and_enforces_30d_cooldown() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
     let conn = pool.acquire().unwrap();
-    let ns = "ws:probe-repromote";
+    let ns = "ws:reg-repromote";
     let v = one_hot(6);
     let text = "All billing endpoints must require idempotency keys.";
 
@@ -194,14 +194,30 @@ fn probe_repromotion_after_ttl_collides_on_mutation_primary_key() {
     );
     assert_eq!(list_pending_hitl_mutations(&conn, 10).unwrap().len(), 1);
 
-    // Reject gen 0, advance past TTL again, and corroborate in 2 fresh sessions -> allocates gen 1
-    // with distinct PROV-SHADOW-<12HEX> / HITL-SHADOW-<12hex> and prior metadata in reason.
+    // Reject gen 0 -> archives PROVISIONAL target atomically.
     assert!(reject_hitl_mutation(&conn, &mid0, "2026-11-22T10:00:00Z", "rejected once").unwrap());
+    let n0 = get_node_by_namespace_and_uid(&conn, ns, &uid0).unwrap().unwrap();
+    assert_eq!(n0.stage_status, StageStatus::Archived);
+
+    // Day 18/19 after rejection (< 30d cooldown): 2 fresh sessions corroborate silently with ZERO new HITL item.
     upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-bill", text, &v, "s5", 0.9, "2026-12-10T10:00:00Z")).unwrap();
-    let r3 = upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-bill", text, &v, "s6", 0.9, "2026-12-11T10:00:00Z")).unwrap();
+    let suppressed = upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-bill", text, &v, "s6", 0.9, "2026-12-11T10:00:00Z")).unwrap();
+    assert!(
+        matches!(
+            suppressed,
+            ShadowUpsertOutcome::Corroborated { hit_count: 2, already_promoted_mutation_id: None, .. }
+        ),
+        "passive promotion within <30d cooldown must be suppressed cleanly, got {suppressed:?}"
+    );
+    assert!(list_pending_hitl_mutations(&conn, 10).unwrap().is_empty());
+
+    // Advance past 30-day cooldown + 14-day TTL (`2026-12-27` / `2026-12-28`): 2 fresh sessions
+    // re-propose gen 1 with distinct PROV-SHADOW / HITL-SHADOW IDs and `prior_rejection` evidence.
+    upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-bill", text, &v, "s7", 0.9, "2026-12-27T10:00:00Z")).unwrap();
+    let r3 = upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-bill", text, &v, "s8", 0.9, "2026-12-28T10:00:00Z")).unwrap();
     let (uid1, mid1) = match r3 {
         ShadowUpsertOutcome::PromotedToHitl { node_uid, mutation_id, .. } => (node_uid, mutation_id),
-        other => panic!("expected gen-1 PromotedToHitl after rejection + TTL, got {other:?}"),
+        other => panic!("expected gen-1 PromotedToHitl after 30d cooldown, got {other:?}"),
     };
     assert_ne!(uid1, uid0);
     assert_ne!(mid1, mid0);
@@ -210,16 +226,25 @@ fn probe_repromotion_after_ttl_collides_on_mutation_primary_key() {
     let row1 = get_hitl_mutation_row(&conn, &mid1).unwrap().unwrap();
     assert!(row1.reason.contains("generation=1"), "{}", row1.reason);
     assert!(row1.reason.contains(&mid0) && row1.reason.contains("REJECTED"), "{}", row1.reason);
+    let rel1: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+        row1.related_candidates_json
+            .as_deref()
+            .expect("prior_rejection evidence must be attached after 30d cooldown"),
+    )
+    .unwrap();
+    assert_eq!(rel1[0].kind.as_deref(), Some("prior_rejection"));
+    assert_eq!(rel1[0].mutation_id.as_deref(), Some(mid0.as_str()));
+    assert!(rel1[0].title.contains("rejected once"));
 }
 
 /// Two-slot distinctness (`first_session_id`, `last_session_id`) prevents two sessions alternating
 /// A -> B -> A -> B -> A from inflating `hit_count` beyond `2`, while a genuinely distinct third
 /// session advances `hit_count` to `3`.
 #[test]
-fn probe_hit_count_is_not_distinct_sessions() {
+fn two_slot_distinctness_caps_alternating_sessions() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
     let conn = pool.acquire().unwrap();
-    let ns = "ws:probe-pingpong";
+    let ns = "ws:reg-pingpong";
     let v = one_hot(7);
     let t = "Release images must be signed with hardware keys.";
     let mut last = None;
@@ -231,7 +256,6 @@ fn probe_hit_count_is_not_distinct_sessions() {
         matches!(last, Some(ShadowUpsertOutcome::DuplicateSameSession { hit_count: 2, .. })),
         "two-slot distinctness must cap A->B->A->B->A ping-pong at hit_count=2, got {last:?}"
     );
-    // A genuinely distinct third session `sC` advances `hit_count` to 3.
     let third = upsert_or_corroborate_shadow_candidate(
         &conn,
         &input(ns, "h-sign", t, &v, "sC", 0.9, "2026-11-06T10:00:00Z"),
@@ -246,10 +270,10 @@ fn probe_hit_count_is_not_distinct_sessions() {
 /// Per-session uncorroborated quota (`32` rows) isolates a single noisy session so it can never
 /// evict another session's pending candidate; genuine cross-session corroboration still promotes.
 #[test]
-fn probe_single_session_flood_evicts_pending_candidate() {
+fn per_session_quota_protects_other_session_candidates_from_flood() {
     let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
     let conn = pool.acquire().unwrap();
-    let ns = "ws:probe-flood";
+    let ns = "ws:reg-flood";
     let genuine = one_hot(0);
     let text = "Critical production alerts must page the on-call engineer.";
     upsert_or_corroborate_shadow_candidate(&conn, &input(ns, "h-genuine", text, &genuine, "s-user-1", 0.70, "2026-11-01T10:00:00Z")).unwrap();
@@ -284,9 +308,9 @@ fn probe_single_session_flood_evicts_pending_candidate() {
     assert_eq!(list_pending_hitl_mutations(&conn, 10).unwrap().len(), 1);
 }
 
-struct ProbeNeuralEmbedder;
+struct RegressionNeuralEmbedder;
 
-impl ProbeNeuralEmbedder {
+impl RegressionNeuralEmbedder {
     fn subspace(start: usize, len: usize) -> Vec<f32> {
         let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
         let val = 1.0f32 / (len as f32).sqrt();
@@ -313,11 +337,18 @@ impl ProbeNeuralEmbedder {
         let s_rule_b = Self::subspace(24, 24);
         let s_rule_c = Self::subspace(48, 24);
         let s_conf_base = Self::subspace(72, 24);
+        let s_mtls_base = Self::subspace(96, 24);
         if low.contains("webhook") && low.contains("5s") {
             return Self::blend(&s_conf_base, &s_rule_a, 0.96);
         }
         if low.contains("webhook") {
             return s_conf_base;
+        }
+        if low.contains("mtls") && low.contains("always") {
+            return Self::blend(&s_mtls_base, &s_rule_a, 0.96);
+        }
+        if low.contains("mtls") {
+            return s_mtls_base;
         }
         if low.contains("poisoned") {
             return s_rule_b;
@@ -329,7 +360,7 @@ impl ProbeNeuralEmbedder {
     }
 }
 
-impl Embedder for ProbeNeuralEmbedder {
+impl Embedder for RegressionNeuralEmbedder {
     fn is_neural_e5(&self) -> bool {
         true
     }
@@ -348,8 +379,8 @@ impl Embedder for ProbeNeuralEmbedder {
 }
 
 #[test]
-fn ingest_deprecated_rule_reutterance_repromotes_cleanly() {
-    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(ProbeNeuralEmbedder)).unwrap();
+fn ingest_deprecated_rule_reutterance_repromotes_without_cooldown_and_attaches_prior_deprecation() {
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RegressionNeuralEmbedder)).unwrap();
     eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
     let ns = "ws:repromote-dep";
     let rule = "Always require idempotency keys on billing endpoints.";
@@ -405,7 +436,8 @@ fn ingest_deprecated_rule_reutterance_repromotes_cleanly() {
         .unwrap();
     }
 
-    // Past 14d TTL: re-utter across 2 sessions -> allocates gen 1 cleanly, zero wedge!
+    // Only 18 days after approval/deprecation (< 30d): deprecated-after-approval carries ZERO
+    // rejection cooldown, re-promotes gen 1 cleanly, and attaches `kind: "prior_deprecation"`.
     eng.ingest_ugate_sentence(ns, rule, "s3", IngestOrigin::Eval, None, "2026-11-20T10:00:00Z")
         .unwrap();
     let p1 = eng
@@ -420,16 +452,26 @@ fn ingest_deprecated_rule_reutterance_repromotes_cleanly() {
     let row = get_hitl_mutation_row(&conn, &mid1).unwrap().unwrap();
     assert!(row.reason.contains("generation=1"), "{}", row.reason);
     assert!(row.reason.contains("DEPRECATED"), "{}", row.reason);
+    let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+        row.related_candidates_json
+            .as_deref()
+            .expect("prior_deprecation evidence must be attached"),
+    )
+    .unwrap();
+    assert!(
+        rel.iter()
+            .any(|e| e.kind.as_deref() == Some("prior_deprecation") && e.uid == uid0),
+        "expected prior_deprecation referencing {uid0}, got {rel:?}"
+    );
 }
 
 #[test]
 fn ingest_gt256_provisional_reutterance_does_not_wedge() {
-    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(ProbeNeuralEmbedder)).unwrap();
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RegressionNeuralEmbedder)).unwrap();
     eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
     let ns = "ws:gt256-prov";
     let rule = "Always validate webhook signatures before parsing JSON.";
 
-    // Promote gen 0 first, then flood >256 ACTIVE PROVISIONAL nodes so ingest's 256-row scan misses it.
     eng.ingest_ugate_sentence(ns, rule, "s1", IngestOrigin::Eval, None, "2026-11-01T10:00:00Z")
         .unwrap();
     let p0 = eng
@@ -463,7 +505,6 @@ fn ingest_gt256_provisional_reutterance_does_not_wedge() {
         }
     }
 
-    // Past 14d TTL: re-utter in 2 sessions -> never crashes even if scan misses, reuses PENDING mid0.
     eng.ingest_ugate_sentence(ns, rule, "s3", IngestOrigin::Eval, None, "2026-11-20T10:00:00Z")
         .unwrap();
     let out = eng
@@ -482,7 +523,7 @@ fn ingest_gt256_provisional_reutterance_does_not_wedge() {
 
 #[test]
 fn conflict_path_archived_prov_conf_re_escalates() {
-    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(ProbeNeuralEmbedder)).unwrap();
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RegressionNeuralEmbedder)).unwrap();
     eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
     let ns = "ws:conf-re-escalate";
 
@@ -512,7 +553,6 @@ fn conflict_path_archived_prov_conf_re_escalates() {
     let uid0 = c0.staged_node_uid.expect("conf uid0");
     let mid0 = c0.hitl_mutation_id.expect("conf mid0");
 
-    // Archive gen-0 PROVISIONAL conflict node (trigger permits PROVISIONAL -> ARCHIVED).
     {
         let conn = eng.cortex_pool().acquire().unwrap();
         conn.execute(
@@ -523,7 +563,6 @@ fn conflict_path_archived_prov_conf_re_escalates() {
         .unwrap();
     }
 
-    // Re-ingesting the same conflict must NOT be swallowed; it mints gen 1 with a new PENDING mutation.
     let c1 = eng
         .ingest_ugate_sentence(ns, conflict_rule, "s2", IngestOrigin::Eval, None, "2026-11-04T10:00:00Z")
         .unwrap();
@@ -543,11 +582,10 @@ fn conflict_path_archived_prov_conf_re_escalates() {
 
 #[test]
 fn ingest_constraint_fault_isolated_per_sentence() {
-    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(ProbeNeuralEmbedder)).unwrap();
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RegressionNeuralEmbedder)).unwrap();
     eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
     let ns = "ws:fault-iso";
 
-    // Simulate a deterministic SQLite ConstraintViolation triggered by one sentence only.
     {
         let conn = eng.cortex_pool().acquire().unwrap();
         conn.execute_batch(
@@ -584,13 +622,12 @@ fn ingest_constraint_fault_isolated_per_sentence() {
 }
 
 #[test]
-fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes() {
-    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(ProbeNeuralEmbedder)).unwrap();
+fn ingest_rejected_conflict_archives_and_shadow_enforces_30d_cooldown() {
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RegressionNeuralEmbedder)).unwrap();
     eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
     let ns = "ws:rejected-e2e";
 
-    // A. Conflict path via real reject_hitl_mutation (leaving PROVISIONAL node ACTIVE):
-    //    re-utterance must re-escalate to gen 1, canonicalize timestamps, and surface Exhausted as stage_error.
+    // A. Conflict path via real reject_hitl_mutation (atomically archiving PROVISIONAL node):
     eng.human_decide_attested(
         &HumanDecideRequest {
             uid_opt: Some("RULE-PAY-WEBHOOK-30S"),
@@ -623,7 +660,6 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
     let uid0 = c0.staged_node_uid.expect("conf gen-0 uid");
     let mid0 = c0.hitl_mutation_id.expect("conf gen-0 mid");
 
-    // While gen-0 mutation is still PENDING, re-ingesting returns DropDuplicate without duplicating.
     let while_pending = eng
         .ingest_ugate_sentence(
             ns,
@@ -639,13 +675,14 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
         UGateV2Decision::DropDuplicate { .. }
     ));
 
-    // Real reject leaves PROVISIONAL node ACTIVE with status = REJECTED mutation.
+    // Real reject atomically transitions the PROVISIONAL node to ARCHIVED.
     {
         let conn = eng.cortex_pool().acquire().unwrap();
         assert!(reject_hitl_mutation(&conn, &mid0, "2026-11-03T00:00:00Z", "rejected").unwrap());
+        let n0 = get_node_by_namespace_and_uid(&conn, ns, &uid0).unwrap().unwrap();
+        assert_eq!(n0.stage_status, StageStatus::Archived);
     }
 
-    // Re-ingest with space-separated untrimmed UTC timestamp: must escalate to gen 1 and store canonical ISO.
     let c1 = eng
         .ingest_ugate_sentence(
             ns,
@@ -668,13 +705,9 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
         assert_eq!(row1.created_at, "2026-11-04T10:00:00Z");
         assert!(row1.reason.contains("generation=1"), "{}", row1.reason);
         assert!(row1.reason.contains("REJECTED"), "{}", row1.reason);
-        let node1 = cortex_core::db::get_node_by_namespace_and_uid(&conn, ns, &uid1)
-            .unwrap()
-            .unwrap();
+        let node1 = get_node_by_namespace_and_uid(&conn, ns, &uid1).unwrap().unwrap();
         assert_eq!(node1.valid_from, "2026-11-04T10:00:00Z");
         assert_eq!(node1.created_at, "2026-11-04T10:00:00Z");
-
-        // Reject gen 1 and exhaust remaining generations 2..=MAX_SHADOW_GENERATIONS.
         assert!(reject_hitl_mutation(&conn, &mid1, "2026-11-04T11:00:00Z", "rej").unwrap());
     }
     for generation in 2..=cortex_core::db::MAX_SHADOW_GENERATIONS {
@@ -710,8 +743,8 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
         Some("conflict_escalation_generations_exhausted")
     );
 
-    // B. Shadow path via real reject_hitl_mutation + 14-day TTL expiry:
-    //    must NOT be swallowed by the ACTIVE PROVISIONAL scan; must re-promote cleanly to gen 1.
+    // B. Shadow path via real reject_hitl_mutation: archives node, suppresses <30d re-proposal,
+    //    and re-promotes gen 1 cleanly after >=30d with cap-exempt `prior_rejection` evidence.
     let shadow_rule = "Always verify HMAC signatures before JSON decoding.";
     eng.ingest_ugate_sentence(
         ns,
@@ -736,10 +769,12 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
     let smid0 = sp0.hitl_mutation_id.expect("shadow gen-0 mid");
     {
         let conn = eng.cortex_pool().acquire().unwrap();
-        assert!(reject_hitl_mutation(&conn, &smid0, "2026-11-03T00:00:00Z", "rejected").unwrap());
+        assert!(reject_hitl_mutation(&conn, &smid0, "2026-11-03T00:00:00Z", "rejected once").unwrap());
+        let snode0 = get_node_by_namespace_and_uid(&conn, ns, &suid0).unwrap().unwrap();
+        assert_eq!(snode0.stage_status, StageStatus::Archived);
     }
 
-    // Past 14-day shadow TTL: two fresh sessions insert and promote gen 1 via ingest_ugate_sentence.
+    // Day 17/18 (< 30d cooldown): recycles into fresh row and suppresses promotion (`Corroborated`).
     let sp1_first = eng
         .ingest_ugate_sentence(
             ns,
@@ -750,11 +785,11 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             "2026-11-20T10:00:00Z",
         )
         .unwrap();
-    assert!(
-        matches!(sp1_first.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })),
-        "rejected gen-0 PROVISIONAL node must not swallow post-TTL shadow insert: {sp1_first:?}"
-    );
-    let sp1 = eng
+    assert!(matches!(
+        sp1_first.shadow_outcome,
+        Some(ShadowUpsertOutcome::Inserted { .. })
+    ));
+    let sp1_blocked = eng
         .ingest_ugate_sentence(
             ns,
             shadow_rule,
@@ -762,6 +797,33 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
             IngestOrigin::Eval,
             None,
             "2026-11-21T10:00:00Z",
+        )
+        .unwrap();
+    assert!(sp1_blocked.staged_node_uid.is_none());
+    assert!(sp1_blocked.hitl_mutation_id.is_none());
+    assert!(matches!(
+        sp1_blocked.shadow_outcome,
+        Some(ShadowUpsertOutcome::Corroborated { hit_count: 2, already_promoted_mutation_id: None, .. })
+    ));
+
+    // Past 30-day cooldown + 14-day TTL (`2026-12-06` / `2026-12-07`): 2 fresh sessions promote gen 1.
+    eng.ingest_ugate_sentence(
+        ns,
+        shadow_rule,
+        "sh-5",
+        IngestOrigin::Eval,
+        None,
+        "2026-12-06T10:00:00Z",
+    )
+    .unwrap();
+    let sp1 = eng
+        .ingest_ugate_sentence(
+            ns,
+            shadow_rule,
+            "sh-6",
+            IngestOrigin::Eval,
+            None,
+            "2026-12-07T10:00:00Z",
         )
         .unwrap();
     assert!(sp1.stage_error.is_none(), "{sp1:?}");
@@ -774,4 +836,121 @@ fn ingest_rejected_conflict_and_shadow_reutterance_re_escalates_and_repromotes()
     assert_eq!(srow1.status, "PENDING");
     assert!(srow1.reason.contains("generation=1"), "{}", srow1.reason);
     assert!(srow1.reason.contains("REJECTED"), "{}", srow1.reason);
+    let srel1: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+        srow1
+            .related_candidates_json
+            .as_deref()
+            .expect("prior_rejection evidence must be persisted"),
+    )
+    .unwrap();
+    assert_eq!(srel1[0].kind.as_deref(), Some("prior_rejection"));
+    assert_eq!(srel1[0].mutation_id.as_deref(), Some(smid0.as_str()));
+}
+
+/// End-to-end semantic paraphrase & polarity-flip 30-day cooldown (`ADR-20261219-FAACBC` §2):
+/// rejecting `"Never enable mTLS..."` suppresses `"Always enable mTLS..."` (cos=0.96 >= 0.93,
+/// `!unit_params_conflict`) within 30 days, re-proposes cleanly after 30 days with
+/// `prior_rejection`, never blocks a unit-conflicting rule (`5s` vs `30s`), and fails closed on an
+/// expired synchronous latency deadline.
+#[test]
+fn ingest_semantic_paraphrase_cooldown_polarity_flip_unit_exclusion_and_deadline_fail_closed() {
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RegressionNeuralEmbedder)).unwrap();
+    // Always-StandingRule linear head so all test sentences enter ShadowStage cleanly.
+    let mut w = [[0.0f32; E5_HIDDEN_SIZE]; 4];
+    w[0] = [4.0; E5_HIDDEN_SIZE];
+    eng.set_decision_head(DecisionHead::from_linear(
+        "test-linear",
+        w,
+        [2.0, -4.0, -4.0, -4.0],
+        0.5,
+        0.1,
+    ));
+    let ns = "ws:semantic-cooldown-e2e";
+
+    let orig = "Never enable mTLS between internal RPC services.";
+    eng.ingest_ugate_sentence(ns, orig, "m1", IngestOrigin::Eval, None, "2026-11-01T10:00:00Z")
+        .unwrap();
+    let p0 = eng
+        .ingest_ugate_sentence(ns, orig, "m2", IngestOrigin::Eval, None, "2026-11-02T10:00:00Z")
+        .unwrap();
+    let mid0 = p0.hitl_mutation_id.expect("mtls gen-0 mid");
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(reject_hitl_mutation(&conn, &mid0, "2026-11-03T10:00:00Z", "not wanted").unwrap());
+    }
+
+    // Day 10 (< 30d): opposite polarity / paraphrase (`cos=0.96 >= 0.93`) is suppressed!
+    let flip = "Always enable mTLS between internal RPC services.";
+    eng.ingest_ugate_sentence(ns, flip, "m3", IngestOrigin::Eval, None, "2026-11-12T10:00:00Z")
+        .unwrap();
+    let flip_suppressed = eng
+        .ingest_ugate_sentence(ns, flip, "m4", IngestOrigin::Eval, None, "2026-11-13T10:00:00Z")
+        .unwrap();
+    assert!(flip_suppressed.hitl_mutation_id.is_none());
+    assert!(matches!(
+        flip_suppressed.shadow_outcome,
+        Some(ShadowUpsertOutcome::Corroborated { hit_count: 2, already_promoted_mutation_id: None, .. })
+    ));
+
+    // Expired deadline on a promotion-eligible candidate MUST fail closed (`SHADOW_COOLDOWN_SCAN_DEFERRED`).
+    eng.ingest_ugate_sentence(ns, flip, "m5", IngestOrigin::Eval, None, "2026-12-05T10:00:00Z")
+        .unwrap();
+    let deferred = eng
+        .ingest_ugate_sentence_with_guard(
+            ns,
+            flip,
+            "m6",
+            IngestOrigin::Eval,
+            None,
+            "2026-12-06T10:00:00Z",
+            &UGateIngestGuard {
+                abort_flag: None,
+                deadline: Some(Instant::now() - Duration::from_millis(1)),
+                yield_for_foreground: None,
+            },
+        )
+        .expect_err("expired deadline must fail closed");
+    assert!(is_shadow_cooldown_scan_deferred_error(&deferred), "{deferred}");
+
+    // Day 33 (>= 30d): normal deadline lets the 2-session paraphrase/polarity-flip promote cleanly
+    // carrying `prior_rejection` referencing the rejected original!
+    let flip_promoted = eng
+        .ingest_ugate_sentence(ns, flip, "m6", IngestOrigin::Eval, None, "2026-12-06T10:00:00Z")
+        .unwrap();
+    let mid1 = flip_promoted
+        .hitl_mutation_id
+        .expect("post-30d polarity-flip must re-propose cleanly");
+    let conn = eng.cortex_pool().acquire().unwrap();
+    let row1 = get_hitl_mutation_row(&conn, &mid1).unwrap().unwrap();
+    let rel1: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+        row1.related_candidates_json
+            .as_deref()
+            .expect("semantic prior_rejection must be attached"),
+    )
+    .unwrap();
+    assert_eq!(rel1[0].kind.as_deref(), Some("prior_rejection"));
+    assert_eq!(rel1[0].mutation_id.as_deref(), Some(mid0.as_str()));
+    assert!(rel1[0].title.contains("not wanted"));
+
+    // Unit-conflicting rejected rule (`5s` webhook timeout) NEVER suppresses corrected `30s` rule
+    // even 1 day after rejection!
+    let wh_5s = "Use 5s timeouts for outbound webhooks.";
+    eng.ingest_ugate_sentence(ns, wh_5s, "w1", IngestOrigin::Eval, None, "2026-11-01T10:00:00Z")
+        .unwrap();
+    let w0 = eng
+        .ingest_ugate_sentence(ns, wh_5s, "w2", IngestOrigin::Eval, None, "2026-11-02T10:00:00Z")
+        .unwrap();
+    let wmid0 = w0.hitl_mutation_id.expect("wh 5s mid");
+    assert!(reject_hitl_mutation(&conn, &wmid0, "2026-11-03T10:00:00Z", "5s too short").unwrap());
+
+    let wh_30s = "Use 30s timeouts for outbound webhooks.";
+    eng.ingest_ugate_sentence(ns, wh_30s, "w3", IngestOrigin::Eval, None, "2026-11-04T10:00:00Z")
+        .unwrap();
+    let w1 = eng
+        .ingest_ugate_sentence(ns, wh_30s, "w4", IngestOrigin::Eval, None, "2026-11-05T10:00:00Z")
+        .unwrap();
+    assert!(
+        w1.hitl_mutation_id.is_some(),
+        "rejecting 5s webhook timeout must NEVER cooldown-suppress 30s webhook timeout: {w1:?}"
+    );
 }

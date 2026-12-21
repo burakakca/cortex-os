@@ -11,6 +11,7 @@
 
 mod cap;
 mod codec;
+pub mod cooldown;
 mod evidence;
 mod live;
 mod matching;
@@ -20,10 +21,19 @@ use self::cap::enforce_namespace_row_cap;
 use self::codec::compute_shadow_expires_at;
 pub(crate) use self::codec::{deterministic_shadow_id, sanitize_reason_flag_value};
 pub use self::codec::{canonicalize_shadow_utc_iso, decode_embedding_q8, encode_embedding_q8};
-use self::evidence::{ShadowEvidenceBuildInput, build_shadow_promotion_evidence_json};
+pub use self::cooldown::{
+    PriorLifecycleVerdict, RecentRejectedProvisionalNode, RejectedBodyEmbeddingCache,
+    SHADOW_RECENT_REJECTED_SCAN_LIMIT, SHADOW_REJECTION_COOLDOWN_DAYS,
+    SHADOW_REJECTION_COOLDOWN_SECS, SemanticRejectedMatch, ShadowSemanticScanState,
+    ShadowUpsertCheckedOutcome, UGateIngestGuard, deterministic_lifecycle_uids,
+    is_shadow_cooldown_scan_deferred_error, list_recent_rejected_provisional_nodes,
+    preview_shadow_promotion_candidate, resolve_prior_lifecycle_in_tx,
+    scan_semantic_rejected_matches_out_of_lock,
+};
 use self::live::is_shadow_promotion_live_pending;
 pub use self::live::{is_shadow_promotion_live, prune_expired_shadow_candidates};
 use self::matching::{MatchedShadowCandidate, ShadowMatchQuery, find_exact_or_cosine_match};
+use self::promote::{PromoteMatchedParams, promote_matched_shadow_candidate_in_tx};
 pub use self::promote::stage_shadow_promotion;
 use crate::db::migrations::msg_err_to_sqlite;
 use crate::schema_v5::{SHADOW_MAX_ROWS_PER_NAMESPACE, SHADOW_PROMOTE_HIT_THRESHOLD};
@@ -293,6 +303,26 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
     conn: &Connection,
     input: &ShadowUpsertInput<'_>,
 ) -> rusqlite::Result<(ShadowUpsertOutcome, usize)> {
+    match upsert_or_corroborate_shadow_candidate_checked(
+        conn,
+        input,
+        ShadowSemanticScanState::DeterministicOnly,
+    )? {
+        ShadowUpsertCheckedOutcome::Done(outcome, q8_skips) => Ok((outcome, q8_skips)),
+        ShadowUpsertCheckedOutcome::NeedsSemanticScan { .. } => {
+            unreachable!("DeterministicOnly never requests semantic rescan")
+        }
+    }
+}
+
+/// Lifecycle-aware shadow corroboration entrypoint supporting out-of-lock neural semantic
+/// rejection checks (`ADR-20261219-FAACBC` §2–§3) without ever running model inference inside
+/// SQLite write locks.
+pub fn upsert_or_corroborate_shadow_candidate_checked(
+    conn: &Connection,
+    input: &ShadowUpsertInput<'_>,
+    scan_state: ShadowSemanticScanState<'_>,
+) -> rusqlite::Result<ShadowUpsertCheckedOutcome> {
     let ns = input.namespace.trim();
     if ns.is_empty() {
         return Err(msg_err_to_sqlite("NAMESPACE_BOLA_DENIED: shadow candidate requires verified non-empty namespace"));
@@ -302,7 +332,10 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
         return Err(msg_err_to_sqlite("INVALID_SHADOW_CANDIDATE: non-empty dedup_hash/text/session_id and finite score required"));
     }
     if input.is_subagent || input.origin_trace_id.map(str::trim).filter(|s| !s.is_empty()).is_some() {
-        return Ok((ShadowUpsertOutcome::SubagentQuarantined, 0));
+        return Ok(ShadowUpsertCheckedOutcome::Done(
+            ShadowUpsertOutcome::SubagentQuarantined,
+            0,
+        ));
     }
 
     let incoming_unverified = is_unverified_shadow_session_id(input.session_id);
@@ -318,7 +351,7 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
     let use_savepoint = !conn.is_autocommit();
     conn.execute_batch(if use_savepoint { "SAVEPOINT cortex_shadow_upsert;" } else { "BEGIN IMMEDIATE;" })?;
 
-    let tx_res = (|| -> rusqlite::Result<(ShadowUpsertOutcome, usize)> {
+    let tx_res = (|| -> rusqlite::Result<ShadowUpsertCheckedOutcome> {
         let _ = prune_expired_shadow_candidates(conn, Some(ns), &canon_now)?;
         let lookup = find_exact_or_cosine_match(
             conn,
@@ -340,11 +373,8 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
         }) = lookup.matched
         {
             if incoming_unverified {
-                // Unverified origins never increment `hit_count` or promote; exact/verbatim
-                // matches suppress cleanly, while non-verbatim variants fall through to
-                // independent unverified row insertion.
                 if is_exact_or_verbatim {
-                    return Ok((
+                    return Ok(ShadowUpsertCheckedOutcome::Done(
                         ShadowUpsertOutcome::DuplicateSameSession {
                             candidate_id: matched.candidate_id,
                             hit_count: matched.hit_count,
@@ -355,10 +385,8 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                 }
             } else if is_unverified_shadow_session_id(&matched.first_session_id) {
                 if !is_exact_or_verbatim {
-                    // Unverified seeds must never adopt or absorb non-verbatim variants; fall
-                    // through to independent verified row insertion.
                 } else if matched.promoted_mutation_id.is_some() {
-                    return Ok((
+                    return Ok(ShadowUpsertCheckedOutcome::Done(
                         ShadowUpsertOutcome::DuplicateSameSession {
                             candidate_id: matched.candidate_id,
                             hit_count: matched.hit_count,
@@ -367,9 +395,6 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                         q8_skips,
                     ));
                 } else {
-                    // First-verified adoption on an unverified seed (`Exact` or `Verbatim` only):
-                    // enforce the adopting session's 32-row uncorroborated quota before transferring
-                    // ownership so repeated `CliText` seeding + adoption cannot exceed 32 rows.
                     if !enforce_namespace_row_cap(
                         conn,
                         ns,
@@ -378,10 +403,11 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                         matched.decision_score,
                         Some(&matched.candidate_id),
                     )? {
-                        return Ok((ShadowUpsertOutcome::SkippedCapFull, q8_skips));
+                        return Ok(ShadowUpsertCheckedOutcome::Done(
+                            ShadowUpsertOutcome::SkippedCapFull,
+                            q8_skips,
+                        ));
                     }
-                    // Assign verified session A to both slots and explicitly clamp `hit_count = 1`
-                    // so two strictly distinct verified sessions (`A`, `B`) are always required.
                     conn.execute(
                         "UPDATE shadow_rule_candidates
                          SET first_session_id = ?3, last_session_id = ?3, hit_count = 1,
@@ -395,7 +421,7 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                             &expires_at
                         ],
                     )?;
-                    return Ok((
+                    return Ok(ShadowUpsertCheckedOutcome::Done(
                         ShadowUpsertOutcome::Corroborated {
                             candidate_id: matched.candidate_id,
                             hit_count: 1,
@@ -410,7 +436,7 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                     || matched.last_session_id == effective_session_id;
                 if same_session {
                     if is_exact_or_verbatim {
-                        return Ok((
+                        return Ok(ShadowUpsertCheckedOutcome::Done(
                             ShadowUpsertOutcome::DuplicateSameSession {
                                 candidate_id: matched.candidate_id,
                                 hit_count: matched.hit_count,
@@ -419,12 +445,7 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                             q8_skips,
                         ));
                     }
-                    // Same-session `Variant`: never silently drop; fall through to independent
-                    // row insertion (`ADR-20261219-DF5688` §1).
                 } else if !is_exact_or_verbatim && matched.promoted_mutation_id.is_some() {
-                    // Live already-promoted row + `Variant`: never absorb or mutate `PENDING`
-                    // review evidence; fall through to independent sibling row insertion
-                    // (`ADR-20261219-DF5688` §2).
                 } else {
                     let new_hit_count = matched.hit_count.saturating_add(1);
                     if let Some(ref existing_mid) = matched.promoted_mutation_id {
@@ -447,7 +468,7 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                                 next_exp
                             ],
                         )?;
-                        return Ok((
+                        return Ok(ShadowUpsertCheckedOutcome::Done(
                             ShadowUpsertOutcome::Corroborated {
                                 candidate_id: matched.candidate_id,
                                 hit_count: new_hit_count,
@@ -457,189 +478,25 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                             q8_skips,
                         ));
                     } else if new_hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD {
-                        // Zero-loss `Variant` invariant (`ADR-20261219-DF5688` §1): never commit
-                        // a `hit_count` increment on a `Variant` unless `stage_shadow_promotion`
-                        // returns `Created` carrying `kind: "shadow_variant"` evidence.
-                        let source_clean = input
-                            .source
-                            .map(sanitize_reason_flag_value)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "shadow_corroboration".to_string());
-                        let const_flag = input
-                            .constitutional_conflict_uid
-                            .map(sanitize_reason_flag_value)
-                            .filter(|s| !s.is_empty())
-                            .map(|uid| format!(", constitutional_conflict={uid}"))
-                            .unwrap_or_default();
-                        let reason = format!(
-                            "Tier-2 shadow candidate corroborated across {new_hit_count} sessions (cos={cosine:.3}, verbatim={is_exact_or_verbatim}, unit_conflict=false{const_flag}, source={source_clean}, candidate={})",
-                            matched.candidate_id
-                        );
-                        let related_json = build_shadow_promotion_evidence_json(
+                        if let Some(done) = promote_matched_shadow_candidate_in_tx(
                             conn,
-                            &ShadowEvidenceBuildInput {
-                                namespace: ns,
-                                matched: &matched,
+                            input,
+                            scan_state,
+                            PromoteMatchedParams {
+                                ns,
+                                dedup_hash,
+                                text,
                                 effective_session_id,
-                                incoming_text: text,
-                                incoming_embedding_f32: input.embedding_f32,
-                                cosine,
-                                is_verbatim: is_exact_or_verbatim,
-                                related_verified: input.related_verified,
                                 canon_now: &canon_now,
-                            },
-                        )?;
-                        match stage_shadow_promotion(
-                            conn,
-                            &ShadowPromotionRequest {
-                                namespace: ns,
-                                dedup_hash: &matched.dedup_hash,
-                                text: &matched.text,
-                                model_id: input.model_id,
-                                actor: "shadow_buffer_corroboration",
-                                reason: &reason,
-                                related_candidates_json: related_json.as_deref(),
-                                now_iso: &canon_now,
+                                expires_at: &expires_at,
+                                matched,
+                                cosine,
+                                is_exact_or_verbatim,
+                                new_hit_count,
+                                q8_skips,
                             },
                         )? {
-                            ShadowPromotionResult::Created {
-                                node_uid,
-                                mutation_id,
-                                ..
-                            } => {
-                                conn.execute(
-                                    "UPDATE shadow_rule_candidates
-                                     SET hit_count = ?3, last_session_id = ?4, promoted_mutation_id = ?5,
-                                         updated_at = ?6, expires_at = ?7
-                                     WHERE candidate_id = ?1 AND namespace = ?2",
-                                    params![
-                                        matched.candidate_id,
-                                        ns,
-                                        new_hit_count,
-                                        effective_session_id,
-                                        &mutation_id,
-                                        &canon_now,
-                                        &expires_at
-                                    ],
-                                )?;
-                                return Ok((
-                                    ShadowUpsertOutcome::PromotedToHitl {
-                                        candidate_id: matched.candidate_id,
-                                        hit_count: new_hit_count,
-                                        cosine,
-                                        node_uid,
-                                        mutation_id,
-                                    },
-                                    q8_skips,
-                                ));
-                            }
-                            ShadowPromotionResult::ExistingPending { mutation_id, .. } => {
-                                if is_exact_or_verbatim {
-                                    conn.execute(
-                                        "UPDATE shadow_rule_candidates
-                                         SET hit_count = ?3, last_session_id = ?4, promoted_mutation_id = ?5,
-                                             updated_at = ?6, expires_at = ?7
-                                         WHERE candidate_id = ?1 AND namespace = ?2",
-                                        params![
-                                            matched.candidate_id,
-                                            ns,
-                                            new_hit_count,
-                                            effective_session_id,
-                                            &mutation_id,
-                                            &canon_now,
-                                            &expires_at
-                                        ],
-                                    )?;
-                                    return Ok((
-                                        ShadowUpsertOutcome::Corroborated {
-                                            candidate_id: matched.candidate_id,
-                                            hit_count: new_hit_count,
-                                            cosine,
-                                            already_promoted_mutation_id: Some(mutation_id),
-                                        },
-                                        q8_skips,
-                                    ));
-                                }
-                                // `Variant` + `ExistingPending`: backfill only `promoted_mutation_id`
-                                // (preserving `matched.hit_count`) and insert the incoming `Variant`
-                                // as its own independent row.
-                                conn.execute(
-                                    "UPDATE shadow_rule_candidates
-                                     SET promoted_mutation_id = ?3, updated_at = ?4
-                                     WHERE candidate_id = ?1 AND namespace = ?2",
-                                    params![matched.candidate_id, ns, &mutation_id, &canon_now],
-                                )?;
-                            }
-                            ShadowPromotionResult::AlreadyVerified {
-                                node_uid,
-                                approved_mutation_id,
-                            } => {
-                                let stamp = approved_mutation_id
-                                    .unwrap_or_else(|| format!("VERIFIED:{node_uid}"));
-                                if is_exact_or_verbatim {
-                                    conn.execute(
-                                        "UPDATE shadow_rule_candidates
-                                         SET hit_count = ?3, last_session_id = ?4, promoted_mutation_id = ?5,
-                                             updated_at = ?6
-                                         WHERE candidate_id = ?1 AND namespace = ?2",
-                                        params![
-                                            matched.candidate_id,
-                                            ns,
-                                            new_hit_count,
-                                            effective_session_id,
-                                            &stamp,
-                                            &canon_now
-                                        ],
-                                    )?;
-                                    return Ok((
-                                        ShadowUpsertOutcome::Corroborated {
-                                            candidate_id: matched.candidate_id,
-                                            hit_count: new_hit_count,
-                                            cosine,
-                                            already_promoted_mutation_id: Some(stamp),
-                                        },
-                                        q8_skips,
-                                    ));
-                                }
-                                // `Variant` + `AlreadyVerified`: backfill only `promoted_mutation_id`
-                                // (with `"VERIFIED:<node_uid>"` fallback) so `matched` stops shadowing,
-                                // preserving `matched.hit_count`, then insert the incoming `Variant`
-                                // as its own independent row.
-                                conn.execute(
-                                    "UPDATE shadow_rule_candidates
-                                     SET promoted_mutation_id = ?3, updated_at = ?4
-                                     WHERE candidate_id = ?1 AND namespace = ?2",
-                                    params![matched.candidate_id, ns, &stamp, &canon_now],
-                                )?;
-                            }
-                            ShadowPromotionResult::Exhausted => {
-                                if is_exact_or_verbatim {
-                                    conn.execute(
-                                        "UPDATE shadow_rule_candidates
-                                         SET hit_count = ?3, last_session_id = ?4, updated_at = ?5, expires_at = ?6
-                                         WHERE candidate_id = ?1 AND namespace = ?2",
-                                        params![
-                                            matched.candidate_id,
-                                            ns,
-                                            new_hit_count,
-                                            effective_session_id,
-                                            &canon_now,
-                                            &expires_at
-                                        ],
-                                    )?;
-                                    return Ok((
-                                        ShadowUpsertOutcome::Corroborated {
-                                            candidate_id: matched.candidate_id,
-                                            hit_count: new_hit_count,
-                                            cosine,
-                                            already_promoted_mutation_id: None,
-                                        },
-                                        q8_skips,
-                                    ));
-                                }
-                                // `Variant` + `Exhausted`: leave `matched` untouched and fall through
-                                // to independent shadow row insertion.
-                            }
+                            return Ok(done);
                         }
                     } else if is_exact_or_verbatim {
                         conn.execute(
@@ -655,7 +512,7 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                                 &expires_at
                             ],
                         )?;
-                        return Ok((
+                        return Ok(ShadowUpsertCheckedOutcome::Done(
                             ShadowUpsertOutcome::Corroborated {
                                 candidate_id: matched.candidate_id,
                                 hit_count: new_hit_count,
@@ -677,7 +534,10 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
             input.decision_score,
             lookup.stale_exact_id.as_deref(),
         )? {
-            return Ok((ShadowUpsertOutcome::SkippedCapFull, q8_skips));
+            return Ok(ShadowUpsertCheckedOutcome::Done(
+                ShadowUpsertOutcome::SkippedCapFull,
+                q8_skips,
+            ));
         }
         if let Some(stale_cid) = lookup.stale_exact_id {
             conn.execute(
@@ -698,7 +558,7 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
                     &expires_at
                 ],
             )?;
-            return Ok((
+            return Ok(ShadowUpsertCheckedOutcome::Done(
                 ShadowUpsertOutcome::Inserted {
                     candidate_id: stale_cid,
                 },
@@ -715,7 +575,10 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1, NULL, ?8, ?8, ?9)",
             params![candidate_id, ns, dedup_hash, text, input.decision_score, embedding_q8, effective_session_id, &canon_now, &expires_at],
         )?;
-        Ok((ShadowUpsertOutcome::Inserted { candidate_id }, q8_skips))
+        Ok(ShadowUpsertCheckedOutcome::Done(
+            ShadowUpsertOutcome::Inserted { candidate_id },
+            q8_skips,
+        ))
     })();
 
     let rollback_sql = if use_savepoint {
@@ -724,6 +587,10 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
         "ROLLBACK;"
     };
     match tx_res {
+        Ok(res @ ShadowUpsertCheckedOutcome::NeedsSemanticScan { .. }) => {
+            let _ = conn.execute_batch(rollback_sql);
+            Ok(res)
+        }
         Ok(outcome) => {
             let commit_sql = if use_savepoint {
                 "RELEASE SAVEPOINT cortex_shadow_upsert;"
@@ -1690,9 +1557,11 @@ mod tests {
         );
 
         // 2. Unit-conflicting utterance (`5s` vs `30s`) MUST be excluded (`Inserted`, zero
-        //    corroboration), while a non-unit-conflicting `Variant` promotes gen 1 with
-        //    `shadow_variant` placed first (exempt from the 3-entry verified cap) and all flags
-        //    BEFORE `[generation=..., prior=...]` inside the first 300 chars.
+        //    corroboration); during the 30-day cooldown (`2026-11-21`, 18d after rejection), a
+        //    non-verbatim `Variant` is suppressed without mutating `matched` (`Inserted` as an
+        //    independent row); once >= 30 days elapse (`2026-12-06` / `2026-12-07`), a `Variant`
+        //    promotes gen 1 with BOTH `shadow_variant` (slot 0) and `prior_rejection` (slot 1),
+        //    both exempt from the 3-entry verified cap, and all flags BEFORE `[generation=..., prior=...]`.
         assert!(reject_hitl_mutation(&conn, &mid1, "2026-11-03T10:00:00Z", "rejected once").unwrap());
         upsert_or_corroborate_shadow_candidate(
             &conn,
@@ -1737,11 +1606,11 @@ mod tests {
             "unit conflict must never corroborate: {unit_conflict_out:?}"
         );
         let variant_text = "Never use 30s timeouts for outbound webhooks.";
-        let prom2 = upsert_or_corroborate_shadow_candidate(
+        let cooldown_variant = upsert_or_corroborate_shadow_candidate(
             &conn,
             &ShadowUpsertInput {
                 namespace: ns,
-                dedup_hash: "h-variant-neg",
+                dedup_hash: "h-variant-neg-cooldown",
                 text: variant_text,
                 decision_score: 0.92,
                 embedding_f32: &v2,
@@ -1755,7 +1624,52 @@ mod tests {
                 constitutional_conflict_uid: Some("AX-001"),
             },
         )
-        .expect("promote gen 1 with variant evidence");
+        .expect("cooldown-suppressed variant inserts independently");
+        assert!(
+            matches!(cooldown_variant, ShadowUpsertOutcome::Inserted { .. }),
+            "non-verbatim variant during 30d cooldown must insert independently: {cooldown_variant:?}"
+        );
+
+        // Advance past 30-day cooldown + 14-day TTL (`2026-12-06` / `2026-12-07`): 2 fresh
+        // sessions corroborate and promote gen 1 with both `shadow_variant` and `prior_rejection`.
+        upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-equiv-1",
+                text: "Use 30s timeouts for outbound webhooks.",
+                decision_score: 0.90,
+                embedding_f32: &v1,
+                session_id: "sess-6",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-12-06T10:00:00Z",
+                source: Some("auto_ingest_hook"),
+                related_verified: &evidence,
+                constitutional_conflict_uid: Some("AX-001"),
+            },
+        )
+        .expect("post-cooldown fresh seed");
+        let prom2 = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-variant-neg",
+                text: variant_text,
+                decision_score: 0.92,
+                embedding_f32: &v2,
+                session_id: "sess-7",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-12-07T11:00:00Z",
+                source: Some("auto_ingest_hook"),
+                related_verified: &evidence,
+                constitutional_conflict_uid: Some("AX-001"),
+            },
+        )
+        .expect("promote gen 1 after 30d cooldown with variant + prior_rejection evidence");
         let mid2 = match prom2 {
             ShadowUpsertOutcome::PromotedToHitl { mutation_id, .. } => mutation_id,
             other => panic!("expected PromotedToHitl gen 1, got {other:?}"),
@@ -1794,15 +1708,247 @@ mod tests {
         .expect("valid variant evidence JSON");
         assert_eq!(
             parsed_rel2.len(),
-            4,
-            "shadow_variant must not evict the 3 verified/constitutional neighbours: {parsed_rel2:?}"
+            5,
+            "shadow_variant + prior_rejection must not evict the 3 verified/constitutional neighbours: {parsed_rel2:?}"
         );
         assert_eq!(parsed_rel2[0].kind.as_deref(), Some("shadow_variant"));
         assert!(parsed_rel2[0].uid.starts_with("SHADOW-VARIANT:"));
         assert_eq!(parsed_rel2[0].title, variant_text);
-        assert_eq!(parsed_rel2[1].uid, "AX-001");
-        assert_eq!(parsed_rel2[2].uid, "RULE-HV-1");
-        assert_eq!(parsed_rel2[3].uid, "RULE-HV-2");
+        assert_eq!(parsed_rel2[1].kind.as_deref(), Some("prior_rejection"));
+        assert_eq!(parsed_rel2[1].mutation_id.as_deref(), Some(mid1.as_str()));
+        assert!(parsed_rel2[1].title.contains("rejected once"));
+        assert_eq!(parsed_rel2[2].uid, "AX-001");
+        assert_eq!(parsed_rel2[3].uid, "RULE-HV-1");
+        assert_eq!(parsed_rel2[4].uid, "RULE-HV-2");
+    }
+
+    #[test]
+    fn variant_zero_loss_preserves_existing_pending_exhausted_and_recycles_stale_exact() {
+        use crate::db::nodes::reject_hitl_mutation;
+        let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
+        let conn = pool.acquire().unwrap();
+        let ns = "ws:variant-edge-cases";
+        let v1 = basis_vec(11);
+        let mut v2 = v1.clone();
+        v2[12] += 0.04;
+        l2_normalize_in_place(&mut v2);
+
+        // 1. Variant + ExistingPending: pre-stage gen-0 PENDING externally, insert shadow seed
+        //    with promoted_mutation_id = NULL, then arrive with Variant -> must backfill ONLY
+        //    promoted_mutation_id on seed (hit_count stays 1) and insert Variant independently.
+        let pre = stage_shadow_promotion(
+            &conn,
+            &ShadowPromotionRequest {
+                namespace: ns,
+                dedup_hash: "h-pre-pend",
+                text: "Always validate JWT audiences on API gateways.",
+                model_id: "m1",
+                actor: "cortex_consolidate_shadow",
+                reason: "pre-staged",
+                related_candidates_json: None,
+                now_iso: "2026-11-01T00:00:00Z",
+            },
+        )
+        .unwrap();
+        let pre_mid = match pre {
+            ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        let seed_cid = match upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-pre-pend",
+                text: "Always validate JWT audiences on API gateways.",
+                decision_score: 0.9,
+                embedding_f32: &v1,
+                session_id: "s1",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-01T01:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .unwrap()
+        {
+            ShadowUpsertOutcome::Inserted { candidate_id } => candidate_id,
+            other => panic!("expected Inserted, got {other:?}"),
+        };
+        let var_pend = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-pre-pend-var",
+                text: "Never skip JWT audience checks on API gateways.",
+                decision_score: 0.9,
+                embedding_f32: &v2,
+                session_id: "s2",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-02T01:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(var_pend, ShadowUpsertOutcome::Inserted { .. }));
+        let seed_after = get_shadow_candidate_by_namespace_and_id(&conn, ns, &seed_cid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seed_after.hit_count, 1, "Variant must not mutate matched hit_count");
+        assert_eq!(seed_after.promoted_mutation_id.as_deref(), Some(pre_mid.as_str()));
+
+        // 2. Variant + Exhausted (after 30d cooldown): exhaust slots 0..=8 with rejected mutations
+        //    at 2026-10-01, then corroborate with Variant at 2026-11-15 -> leaves seed untouched
+        //    and inserts Variant independently.
+        let v3 = basis_vec(19);
+        let mut v4 = v3.clone();
+        v4[20] += 0.04;
+        l2_normalize_in_place(&mut v4);
+        for slot in 0..=MAX_SHADOW_GENERATIONS {
+            let mid = match stage_shadow_promotion(
+                &conn,
+                &ShadowPromotionRequest {
+                    namespace: ns,
+                    dedup_hash: "h-ex-var",
+                    text: "Exhausted shadow rule text.",
+                    model_id: "m1",
+                    actor: "shadow_buffer_corroboration",
+                    reason: "slot",
+                    related_candidates_json: None,
+                    now_iso: &format!("2026-10-{:02}T00:00:00Z", 1 + slot),
+                },
+            )
+            .unwrap()
+            {
+                ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                other => panic!("expected Created slot {slot}, got {other:?}"),
+            };
+            assert!(
+                reject_hitl_mutation(
+                    &conn,
+                    &mid,
+                    &format!("2026-10-{:02}T01:00:00Z", 1 + slot),
+                    "rejected"
+                )
+                .unwrap()
+            );
+        }
+        let ex_seed = match upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-ex-var",
+                text: "Exhausted shadow rule text.",
+                decision_score: 0.9,
+                embedding_f32: &v3,
+                session_id: "s-ex1",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-20T00:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .unwrap()
+        {
+            ShadowUpsertOutcome::Inserted { candidate_id } => candidate_id,
+            other => panic!("expected Inserted, got {other:?}"),
+        };
+        let var_ex = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-ex-var-2",
+                text: "Alternate exhausted shadow rule text.",
+                decision_score: 0.9,
+                embedding_f32: &v4,
+                session_id: "s-ex2",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-21T00:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(var_ex, ShadowUpsertOutcome::Inserted { .. }));
+        let ex_after = get_shadow_candidate_by_namespace_and_id(&conn, ns, &ex_seed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ex_after.hit_count, 1);
+
+        // 3. Variant + stale_exact_id recycling: when incoming Variant's own exact dedup_hash
+        //    already exists as a non-live promoted tombstone AND cooldown suppresses promotion,
+        //    falling through recycles stale_exact_id in place without UNIQUE constraint failure.
+        let stale_var_cid = match upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-ex-var-2",
+                text: "Alternate exhausted shadow rule text.",
+                decision_score: 0.9,
+                embedding_f32: &v4,
+                session_id: "s-ex3",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-22T00:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .unwrap()
+        {
+            ShadowUpsertOutcome::PromotedToHitl {
+                candidate_id,
+                mutation_id,
+                ..
+            } => {
+                assert!(
+                    reject_hitl_mutation(&conn, &mutation_id, "2026-11-22T01:00:00Z", "rej")
+                        .unwrap()
+                );
+                candidate_id
+            }
+            other => panic!("expected PromotedToHitl, got {other:?}"),
+        };
+        let recycled = upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &ShadowUpsertInput {
+                namespace: ns,
+                dedup_hash: "h-ex-var-2",
+                text: "Alternate exhausted shadow rule text.",
+                decision_score: 0.9,
+                embedding_f32: &v4,
+                session_id: "s-ex4",
+                is_subagent: false,
+                origin_trace_id: None,
+                model_id: "m1",
+                now_iso: "2026-11-23T00:00:00Z",
+                source: None,
+                related_verified: &[],
+                constitutional_conflict_uid: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recycled,
+            ShadowUpsertOutcome::Inserted {
+                candidate_id: stale_var_cid
+            },
+            "stale exact row must recycle cleanly in place on cooldown-suppressed Variant fallthrough"
+        );
     }
 
     #[test]

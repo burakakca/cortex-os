@@ -156,6 +156,7 @@ pub(super) struct ShadowEvidenceBuildInput<'a> {
     pub(super) incoming_embedding_f32: &'a [f32],
     pub(super) cosine: f32,
     pub(super) is_verbatim: bool,
+    pub(super) prior_lifecycle: Option<&'a ShadowRelatedEvidence>,
     pub(super) related_verified: &'a [ShadowRelatedEvidence],
     pub(super) canon_now: &'a str,
 }
@@ -176,6 +177,7 @@ pub(super) fn build_shadow_promotion_evidence_json(
         incoming_embedding_f32,
         cosine,
         is_verbatim,
+        prior_lifecycle,
         related_verified,
         canon_now,
     } = *req;
@@ -194,7 +196,14 @@ pub(super) fn build_shadow_promotion_evidence_json(
         entries.push(var_entry);
     }
 
-    // 2. Prior lifecycle evidence (`prior_rejection` before `prior_deprecation`) if supplied.
+    // 2. Authoritative prior lifecycle evidence (`prior_rejection` or `prior_deprecation`),
+    //    cap-exempt and placed immediately after `shadow_variant`.
+    if let Some(ev) = prior_lifecycle {
+        let uid = ev.uid.trim();
+        if ev.cosine.is_finite() && !uid.is_empty() && seen_uids.insert(uid.to_string()) {
+            entries.push(ev.clone());
+        }
+    }
     for target_kind in ["prior_rejection", "prior_deprecation"] {
         for e in related_verified {
             let uid = e.uid.trim();

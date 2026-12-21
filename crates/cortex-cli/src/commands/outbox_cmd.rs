@@ -27,7 +27,7 @@ use cortex_core::db::nodes::{
 use cortex_core::db::{
     apply_promotion_outcome_to_rcu, enqueue_outbox_with_inherited_sensitivity,
     get_hitl_mutation_row, insert_node, promote_teach_rule_in_tx, record_hitl_approval,
-    reject_hitl_mutation, PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
+    reject_hitl_mutation_in_namespace, PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
 };
 use cortex_core::{
     EpistemicStatus, HitlAction, MaintainersRegistry, NewNode, NodeRecord, NodeType,
@@ -683,10 +683,22 @@ fn run_outbox_resolve(
             }
             OutboxResolveMode::Fail => {
                 if let Some(ref mid) = linked_mutation_id {
+                    if let Some(mut_row) = get_hitl_mutation_row(&tx, mid)?
+                        && mut_row.target_namespace != ns
+                    {
+                        return Err(rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
+                            Some(format!(
+                                "NAMESPACE_BOLA_DENIED: outbox linked mutation '{mid}' belongs to namespace '{}' outside verified workspace namespace '{ns}'",
+                                mut_row.target_namespace
+                            )),
+                        ));
+                    }
                     let reject_reason = note_clean
                         .as_deref()
                         .unwrap_or("rejected via cortex outbox resolve");
-                    let _ = reject_hitl_mutation(&tx, mid, &now_iso, reject_reason)?;
+                    let _ =
+                        reject_hitl_mutation_in_namespace(&tx, &ns, mid, &now_iso, reject_reason)?;
                 }
             }
             OutboxResolveMode::Promote => unreachable!(),
@@ -757,8 +769,13 @@ fn run_outbox_resolve(
             ExitCode::from(EXIT_OK)
         }
         Err(e) => {
-            eprintln!("cortex outbox resolve failed: {e}");
-            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            let msg = e.to_string();
+            eprintln!("cortex outbox resolve failed: {msg}");
+            if msg.contains("NAMESPACE_BOLA_DENIED") {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            }
         }
     }
 }
@@ -1077,7 +1094,104 @@ mod h19_tests {
             assert_eq!(mrow2.status, "REJECTED");
             let node2 = get_node_by_namespace_and_uid(&conn, &ns, &cand_uid2).unwrap().unwrap();
             assert_eq!(node2.epistemic_status, EpistemicStatus::Provisional);
+            assert_eq!(
+                node2.stage_status,
+                StageStatus::Archived,
+                "outbox FAILED rejection must atomically archive PROVISIONAL target"
+            );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_resolve_fail_blocks_cross_namespace_linked_mutation_bola() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx_outbox_bola_reject_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ws_a = dir.join("ws_a");
+        let ws_b = dir.join("ws_b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let db_path = dir.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let ns_a = resolve_workspace_namespace(&ws_a, None);
+        let ns_b = resolve_workspace_namespace(&ws_b, None);
+        assert_ne!(ns_a, ns_b);
+
+        let foreign = engine
+            .teach_rule(&cortex_core::TeachRuleRequest {
+                uid_opt: Some("PROV-FOREIGN-VICTIM"),
+                title: "Foreign workspace rule",
+                body: "Must never be rejected or archived from ws_a.",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: &ns_b,
+                actor: "agent",
+                origin_trace_id: None,
+                now_iso: "2026-12-20T10:00:00Z",
+            })
+            .expect("teach foreign rule");
+
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let forged_payload = json!({
+                "linked_mutation_id": foreign.mutation_id,
+                "linked_node_uid": foreign.node.uid,
+            })
+            .to_string();
+            enqueue_outbox_with_inherited_sensitivity(
+                &conn,
+                "OUTBOX-FORGED-BOLA",
+                &ns_a,
+                "MUTATION_QUEUE",
+                &forged_payload,
+                Sensitivity::LocalOnly,
+                &[],
+                None,
+                "2026-12-20T10:01:00Z",
+            )
+            .unwrap();
+        }
+
+        let code = run_outbox_resolve(
+            "OUTBOX-FORGED-BOLA".to_string(),
+            "FAILED".to_string(),
+            Some("cross-tenant attack".to_string()),
+            Some(ws_a),
+            Some(db_path),
+            true,
+        );
+        assert_eq!(
+            code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "cross-namespace linked_mutation_id MUST fail closed with EXIT 78"
+        );
+
+        let conn = engine.cortex_pool().acquire().unwrap();
+        assert_eq!(
+            get_hitl_mutation_row(&conn, &foreign.mutation_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "PENDING"
+        );
+        assert_eq!(
+            get_node_by_namespace_and_uid(&conn, &ns_b, "PROV-FOREIGN-VICTIM")
+                .unwrap()
+                .unwrap()
+                .stage_status,
+            StageStatus::Active
+        );
+        let outbox_status: String = conn
+            .query_row(
+                "SELECT status FROM outbox_queue WHERE outbox_id = 'OUTBOX-FORGED-BOLA'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outbox_status, "PENDING", "forged outbox update must roll back");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -26,7 +26,8 @@ use cortex_admin::{
     AdminFinOpsReport, AdminNodeItem, AdminOverviewSnapshot, AdminPendingHitlItem, AdminReadStore,
     AdminRuleItem,
 };
-use cortex_core::db::reject_hitl_mutation;
+use cortex_core::db::nodes::get_node_by_namespace_and_uid;
+use cortex_core::db::reject_hitl_mutation_in_namespace;
 use promote_verify::{
     load_maintainers_fail_closed, load_pending_mutation_and_node, load_policy_lock_fail_closed,
     parse_target_sensitivity_fail_closed, upsert_hitl_veto_in_tx, verify_caller_context,
@@ -146,6 +147,21 @@ fn redact_related_candidates_json_fail_closed(
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
+        let kind_lower = entry
+            .as_object()
+            .and_then(|obj| obj.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim);
+        if uid.starts_with("SHADOW-VARIANT:")
+            || kind_lower.is_some_and(|k| {
+                k.eq_ignore_ascii_case("shadow_variant")
+                    || k.eq_ignore_ascii_case("prior_rejection")
+                    || k.eq_ignore_ascii_case("prior_deprecation")
+                    || k.eq_ignore_ascii_case("related_pending")
+            })
+        {
+            continue;
+        }
         let cand_sens = conn
             .query_row(
                 "SELECT sensitivity FROM nodes WHERE namespace = ?1 AND uid = ?2 LIMIT 1",
@@ -442,14 +458,23 @@ pub fn handle_promote_reject_with_backend(
     )
     .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
 
-    if !reject_hitl_mutation(&tx, &req.mutation_id, &trust_utc, reject_reason)
-        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
+    if !reject_hitl_mutation_in_namespace(
+        &tx,
+        &current_node.namespace,
+        &req.mutation_id,
+        &trust_utc,
+        reject_reason,
+    )
+    .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
     {
         return Err((
             "MUTATION_NOT_PENDING".to_string(),
             "mutation could not be rejected".to_string(),
         ));
     }
+    let post_reject_node = get_node_by_namespace_and_uid(&tx, &current_node.namespace, &target_uid)
+        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
+        .unwrap_or(current_node);
     tx.commit()
         .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
 
@@ -475,9 +500,9 @@ pub fn handle_promote_reject_with_backend(
         target_uid,
         approvals_count: 0,
         required_quorum,
-        epistemic_status: current_node.epistemic_status.as_str().to_string(),
-        sensitivity: current_node.sensitivity.as_str().to_string(),
-        stage_status: current_node.stage_status.as_str().to_string(),
+        epistemic_status: post_reject_node.epistemic_status.as_str().to_string(),
+        sensitivity: post_reject_node.sensitivity.as_str().to_string(),
+        stage_status: post_reject_node.stage_status.as_str().to_string(),
     })
 }
 
@@ -756,10 +781,16 @@ mod tests {
         )
         .expect("authorized security veto succeeds");
         assert_eq!(resp.status, "rejected");
+        assert_eq!(
+            resp.stage_status, "ARCHIVED",
+            "post-commit admin RPC response must report committed ARCHIVED stage_status"
+        );
 
         let conn = backend.engine().cortex_pool().acquire().expect("conn");
         let row = get_hitl_mutation_row(&conn, &taught.mutation_id).unwrap().unwrap();
         assert_eq!(row.status, "REJECTED");
+        let post_node = get_node_by_uid(&conn, &taught.node.uid).unwrap().unwrap();
+        assert_eq!(post_node.stage_status, cortex_core::StageStatus::Archived);
         let approvals = list_hitl_approvals_for_mutation(&conn, &taught.mutation_id).unwrap();
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0].reviewer_id, "alice-sec");
@@ -1326,6 +1357,27 @@ mod tests {
                     mutation_id: None,
                 },
                 ShadowRelatedEvidence {
+                    uid: "AX-PUBLIC-1".into(),
+                    title: "Prior rejection at 2026-11-01T00:00:00Z (SECRET_REJECTION_NOTE)".into(),
+                    cosine: 0.97,
+                    kind: Some("prior_rejection".into()),
+                    mutation_id: Some("HITL-SHADOW-oldrej".into()),
+                },
+                ShadowRelatedEvidence {
+                    uid: "AX-PUBLIC-1".into(),
+                    title: "Prior deprecated rule (2026-11-01T00:00:00Z): SECRET_DEPRECATION_NOTE".into(),
+                    cosine: 0.96,
+                    kind: Some("prior_deprecation".into()),
+                    mutation_id: Some("HITL-SHADOW-olddep".into()),
+                },
+                ShadowRelatedEvidence {
+                    uid: "AX-PUBLIC-1".into(),
+                    title: "PUBLIC_UID_RELATED_PENDING_LEAK".into(),
+                    cosine: 0.955,
+                    kind: Some("related_pending".into()),
+                    mutation_id: Some("HITL-SHADOW-sibpub".into()),
+                },
+                ShadowRelatedEvidence {
                     uid: local_sib.uid.clone(),
                     title: "LOCAL_ONLY_PENDING_SIBLING".into(),
                     cosine: 0.95,
@@ -1377,6 +1429,9 @@ mod tests {
         assert!(!scrubbed_raw.contains("AX-LOCAL-SECRET"));
         assert!(!scrubbed_raw.contains("LOCAL_ONLY_SHADOW_VARIANT_TEXT"));
         assert!(!scrubbed_raw.contains("SHADOW-VARIANT:"));
+        assert!(!scrubbed_raw.contains("SECRET_REJECTION_NOTE"));
+        assert!(!scrubbed_raw.contains("SECRET_DEPRECATION_NOTE"));
+        assert!(!scrubbed_raw.contains("PUBLIC_UID_RELATED_PENDING_LEAK"));
         assert!(!scrubbed_raw.contains("LOCAL_ONLY_PENDING_SIBLING"));
         assert!(!scrubbed_raw.contains("PROV-SHADOW-SIBLOCAL"));
         let parsed: Vec<ShadowRelatedEvidence> =
