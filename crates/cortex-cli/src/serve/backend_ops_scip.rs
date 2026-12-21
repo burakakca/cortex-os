@@ -194,35 +194,44 @@ fn run_startup_neural_warmup(
 
 /// Supplement prose-fallback `BoostOnly` active paths with unambiguous file-leaf mentions
 /// (`serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) resolved strictly against egress-authorized
-/// `scip_symbols` rows, returning `(elapsed_micros, timed_out)` (`(0, false)` on fast-path skip).
+/// `scip_symbols` rows, returning `(elapsed_micros, timeout_cause)` (`(0, None)` on fast-path skip).
 pub(super) fn augment_prose_paths_from_scip(
     code_pool_opt: Option<&cortex_core::SqlitePool>,
     ws_canon: &Path,
     params: &mut BackendRecallParams,
     suppress_code_db: bool,
     code_db_budget: Option<Duration>,
-) -> (u64, bool) {
+) -> (u64, Option<cortex_core::CodeDbTimeoutCause>) {
     use crate::commands::prose_paths::{
         MAX_PROSE_ACTIVE_PATHS, merge_verified_scip_prose_paths, query_may_contain_scip_path_token,
     };
+    use cortex_core::{
+        CodeDbTimeoutCause, is_sqlite_busy_or_locked, is_sqlite_interrupted,
+        is_sqlite_interrupted_or_busy,
+    };
     let Some(code_pool) = code_pool_opt else {
-        return (0, false);
+        return (0, None);
     };
     if suppress_code_db
         || params.path_scope_mode != PathGlobScopeMode::BoostOnly
         || params.active_paths.len() >= MAX_PROSE_ACTIVE_PATHS
         || !query_may_contain_scip_path_token(&params.query)
     {
-        return (0, false);
+        return (0, None);
     }
     if code_db_budget.is_some_and(|b| b.is_zero()) {
-        return (0, true);
+        return (0, Some(CodeDbTimeoutCause::AugmentTimeout));
     }
     let started = Instant::now();
     let deadline = code_db_budget.and_then(|b| Instant::now().checked_add(b));
     let scip_lookup = {
-        let Ok(code_conn) = code_pool.acquire() else {
-            return (started.elapsed().as_micros() as u64, false);
+        let code_conn = match code_pool.acquire() {
+            Ok(conn) => conn,
+            Err(err) => {
+                let cause =
+                    is_sqlite_interrupted_or_busy(&err).then_some(CodeDbTimeoutCause::AcquireBusy);
+                return (started.elapsed().as_micros() as u64, cause);
+            }
         };
         let _deadline_guard = SqliteDeadlineGuard::install(&code_conn, deadline);
         resolve_unambiguous_scip_paths_for_pool(
@@ -234,14 +243,16 @@ pub(super) fn augment_prose_paths_from_scip(
         )
     };
     let elapsed_us = started.elapsed().as_micros() as u64;
-    let timed_out = match scip_lookup {
+    let cause = match scip_lookup {
         Ok(scip_paths) => {
             merge_verified_scip_prose_paths(ws_canon, &mut params.active_paths, scip_paths);
-            false
+            None
         }
-        Err(err) => cortex_core::is_sqlite_interrupted(&err),
+        Err(err) if is_sqlite_interrupted(&err) => Some(CodeDbTimeoutCause::AugmentTimeout),
+        Err(err) if is_sqlite_busy_or_locked(&err) => Some(CodeDbTimeoutCause::AugmentBusy),
+        Err(_) => None,
     };
-    (elapsed_us, timed_out)
+    (elapsed_us, cause)
 }
 
 fn post_scip_warmup_egress_modes(

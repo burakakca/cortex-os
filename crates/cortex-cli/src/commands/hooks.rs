@@ -151,7 +151,7 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
                     }
                 };
             let json_line = decision.to_json_line();
-            crate::quality_metrics::record_stop_metric(
+            crate::quality_metrics::record_stop_metric_with_detail(
                 "antigravity",
                 started.elapsed().as_secs_f64() * 1000.0,
                 violations,
@@ -159,6 +159,7 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
                 outcome_kind,
                 sync_telemetry.map(|s| s.outcome),
                 sync_telemetry.and_then(|s| s.accepted_count),
+                sync_telemetry.and_then(|s| s.detail),
             );
             println!("{json_line}");
             ExitCode::from(EXIT_OK)
@@ -265,7 +266,7 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
                     }
                 };
             let json_line = decision.to_json_line();
-            crate::quality_metrics::record_stop_metric(
+            crate::quality_metrics::record_stop_metric_with_detail(
                 "gemini-legacy",
                 started.elapsed().as_secs_f64() * 1000.0,
                 violations,
@@ -273,6 +274,7 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
                 outcome_kind,
                 sync_telemetry.map(|s| s.outcome),
                 sync_telemetry.and_then(|s| s.accepted_count),
+                sync_telemetry.and_then(|s| s.detail),
             );
             println!("{json_line}");
             ExitCode::from(EXIT_OK)

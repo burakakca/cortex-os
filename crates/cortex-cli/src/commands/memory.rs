@@ -39,6 +39,7 @@ pub(crate) enum TranscriptSyncOutcome {
     Synced {
         accepted_count: usize,
         watermarked_offset: u64,
+        detail: Option<&'static str>,
     },
     Queued,
     SkippedDaemonOffline,
@@ -260,8 +261,42 @@ pub(crate) fn sync_verified_transcript_turn_classified(
         Ok((accepted_count, watermarked_offset)) => TranscriptSyncOutcome::Synced {
             accepted_count,
             watermarked_offset,
+            detail: None,
         },
         Err(err) => TranscriptSyncOutcome::ErrorOrTimeout(err),
+    }
+}
+
+/// Classify a non-queued daemon `IngestTranscriptResponse` into a bounded diagnostic detail
+/// explaining why synchronous completion occurred (e.g., empty delta, parser zero-utterances,
+/// structural prefilter drop, subagent quarantine, or deterministic embedder).
+pub(crate) fn classify_synced_ipc_detail(
+    resp: &crate::ipc::IngestTranscriptResponse,
+) -> &'static str {
+    if resp.subagent_quarantined > 0 {
+        "subagent_quarantined"
+    } else if resp.neural_unavailable_dropped > 0 {
+        "neural_unavailable"
+    } else if resp.sync_deferred {
+        "sync_deferred"
+    } else if resp.accepted_count > 0
+        || resp.decision_head_dropped > 0
+        || resp.duplicate_dropped > 0
+        || resp.shadow_stage_errors > 0
+    {
+        "sync_ingested"
+    } else if resp.parsed_utterances == 0 && resp.oversized_lines_skipped > 0 {
+        "oversized_lines_skipped"
+    } else if resp.parsed_utterances == 0 && resp.delta_bytes_scanned == 0 {
+        "empty_delta"
+    } else if resp.parsed_utterances == 0 {
+        "no_user_utterances"
+    } else if resp.parsed_sentences == 0 {
+        "non_prose_stripped"
+    } else if resp.prefilter_dropped >= resp.parsed_sentences {
+        "prefilter_dropped"
+    } else {
+        "sync_ingested"
     }
 }
 
@@ -274,10 +309,14 @@ fn classify_transcript_sync_ipc_outcome(
 ) -> Option<TranscriptSyncOutcome> {
     match ipc_outcome {
         Ok(Ok(resp)) if resp.queued => Some(TranscriptSyncOutcome::Queued),
-        Ok(Ok(resp)) => Some(TranscriptSyncOutcome::Synced {
-            accepted_count: resp.accepted_count,
-            watermarked_offset: resp.watermarked_offset,
-        }),
+        Ok(Ok(resp)) => {
+            let detail = classify_synced_ipc_detail(&resp);
+            Some(TranscriptSyncOutcome::Synced {
+                accepted_count: resp.accepted_count,
+                watermarked_offset: resp.watermarked_offset,
+                detail: Some(detail),
+            })
+        }
         Ok(Err(rpc_err)) => Some(TranscriptSyncOutcome::ErrorOrTimeout(rpc_err.to_string())),
         Err(HookConnectError::AuthOrProtocol(auth_err)) => {
             Some(TranscriptSyncOutcome::ErrorOrTimeout(auth_err.to_string()))
@@ -468,6 +507,7 @@ pub fn sync_verified_transcript_turn_for_harness(
         TranscriptSyncOutcome::Synced {
             accepted_count,
             watermarked_offset,
+            ..
         } => Ok((accepted_count, watermarked_offset)),
         TranscriptSyncOutcome::Queued | TranscriptSyncOutcome::SkippedDaemonOffline => Ok((0, 0)),
         TranscriptSyncOutcome::ErrorOrTimeout(err) => Err(err),
@@ -908,8 +948,48 @@ mod m14_tests {
             Some(TranscriptSyncOutcome::Synced {
                 accepted_count: 3,
                 watermarked_offset: 512,
+                detail: Some("sync_ingested"),
             })
         );
+
+        let mk_resp = || crate::ipc::IngestTranscriptResponse::default();
+        // Precedence and zero-work detail classifications.
+        let mut both_quarantined_and_no_e5 = mk_resp();
+        both_quarantined_and_no_e5.subagent_quarantined = 1;
+        both_quarantined_and_no_e5.neural_unavailable_dropped = 1;
+        assert_eq!(classify_synced_ipc_detail(&both_quarantined_and_no_e5), "subagent_quarantined");
+
+        let mut no_e5 = mk_resp();
+        no_e5.neural_unavailable_dropped = 1;
+        assert_eq!(classify_synced_ipc_detail(&no_e5), "neural_unavailable");
+
+        let mut deferred = mk_resp();
+        deferred.sync_deferred = true;
+        deferred.parsed_utterances = 1;
+        assert_eq!(classify_synced_ipc_detail(&deferred), "sync_deferred");
+
+        let mut oversized = mk_resp();
+        oversized.oversized_lines_skipped = 2;
+        oversized.delta_bytes_scanned = 4096;
+        assert_eq!(classify_synced_ipc_detail(&oversized), "oversized_lines_skipped");
+
+        assert_eq!(classify_synced_ipc_detail(&mk_resp()), "empty_delta");
+
+        let mut schema_miss = mk_resp();
+        schema_miss.delta_bytes_scanned = 1024;
+        assert_eq!(classify_synced_ipc_detail(&schema_miss), "no_user_utterances");
+
+        let mut code_only = mk_resp();
+        code_only.parsed_utterances = 1;
+        code_only.delta_bytes_scanned = 256;
+        assert_eq!(classify_synced_ipc_detail(&code_only), "non_prose_stripped");
+
+        let mut prefiltered = mk_resp();
+        prefiltered.parsed_utterances = 1;
+        prefiltered.parsed_sentences = 2;
+        prefiltered.prefilter_dropped = 2;
+        prefiltered.delta_bytes_scanned = 128;
+        assert_eq!(classify_synced_ipc_detail(&prefiltered), "prefilter_dropped");
 
         let mismatch = classify_transcript_sync_ipc_outcome(
             Err(HookConnectError::AuthOrProtocol(std::io::Error::new(

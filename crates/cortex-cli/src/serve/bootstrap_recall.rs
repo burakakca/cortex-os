@@ -147,6 +147,7 @@ impl CortexCoreBackend {
             node_clause_meta: HashMap::new(),
             code_db_latency_us: 0,
             code_db_timed_out: false,
+            code_db_timeout_cause: None,
             cache_hit: false,
             chatter_abstained: false,
         })

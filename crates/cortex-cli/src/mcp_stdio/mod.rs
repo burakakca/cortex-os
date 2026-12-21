@@ -307,13 +307,97 @@ where
             Some(json!({ "code": "PermissionDenied" })),
         )
     } else {
+        let code = if err.kind() == io::ErrorKind::TimedOut {
+            "TimedOut"
+        } else {
+            "AuthOrProtocolError"
+        };
         jsonrpc_err(
             id,
             JSONRPC_INTERNAL_ERROR,
             format_daemon_connect_error(err),
-            None,
+            Some(json!({ "code": code })),
         )
     }
+}
+
+/// Extract a bounded static error code from an IPC/UDS tool error without exposing raw messages.
+pub(crate) fn classify_uds_tool_error_code(err: &io::Error) -> &'static str {
+    if err.kind() == io::ErrorKind::TimedOut {
+        return "TimedOut";
+    }
+    let raw = err.to_string();
+    for known in [
+        "POLICY_TAMPER_DETECTED",
+        "POLICY_EGRESS_DENIED",
+        "NAMESPACE_BOLA_DENIED",
+        "BUILD_HASH_MISMATCH",
+        "RECALL_BACKEND_ERROR",
+        "INVALID_PARAMS",
+        "ERR_DAEMON_OFFLINE",
+    ] {
+        if raw.contains(known) {
+            return known;
+        }
+    }
+    match err.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotConnected => "TransportError",
+        io::ErrorKind::InvalidInput => "InvalidParams",
+        io::ErrorKind::PermissionDenied => "PermissionDenied",
+        _ => "InternalError",
+    }
+}
+
+pub(crate) fn daemon_offline_jsonrpc_err(id: Value, err: &io::Error) -> Value {
+    jsonrpc_err(
+        id,
+        JSONRPC_INTERNAL_ERROR,
+        format_daemon_connect_error(err),
+        Some(json!({ "code": "ERR_DAEMON_OFFLINE" })),
+    )
+}
+
+pub(crate) fn uds_tool_error_to_jsonrpc(
+    id: Value,
+    tool_name: &str,
+    err: &io::Error,
+    default_jsonrpc_code: i64,
+) -> Value {
+    let code_str = classify_uds_tool_error_code(err);
+    jsonrpc_err(
+        id,
+        default_jsonrpc_code,
+        format!("{tool_name} failed: {err}"),
+        Some(json!({ "code": code_str })),
+    )
+}
+
+pub(crate) fn teach_rule_uds_error_to_jsonrpc(id: Value, err: &io::Error) -> Value {
+    let raw = err.to_string();
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, raw, Some(json!({ "code": "PermissionDenied" })))
+    } else if let Some((_, detail)) = raw.split_once("INVALID_PARAMS:") {
+        jsonrpc_err(id, JSONRPC_INVALID_PARAMS, detail.trim().to_string(), Some(json!({ "code": "InvalidParams" })))
+    } else if raw.contains("InvalidInput:") {
+        jsonrpc_err(id, JSONRPC_INVALID_PARAMS, raw, Some(json!({ "code": "InvalidParams" })))
+    } else {
+        let code_str = classify_uds_tool_error_code(err);
+        jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, raw, Some(json!({ "code": code_str })))
+    }
+}
+
+pub(crate) fn request_access_uds_error_to_jsonrpc(id: Value, err: &io::Error) -> Value {
+    let jsonrpc_code = match err.kind() {
+        io::ErrorKind::InvalidInput => JSONRPC_INVALID_PARAMS,
+        io::ErrorKind::PermissionDenied => JSONRPC_PERMISSION_DENIED,
+        _ => JSONRPC_INTERNAL_ERROR,
+    };
+    let code_str = classify_uds_tool_error_code(err);
+    jsonrpc_err(id, jsonrpc_code, format!("{err}"), Some(json!({ "code": code_str })))
 }
 
 pub(crate) fn steelman_uds_error_to_jsonrpc(id: Value, msg: &str) -> Value {
@@ -332,11 +416,15 @@ pub(crate) fn steelman_uds_error_to_jsonrpc(id: Value, msg: &str) -> Value {
             Some(json!({ "code": code })),
         )
     } else {
+        let code = ["RECALL_BACKEND_ERROR", "INVALID_PARAMS", "TimedOut"]
+            .into_iter()
+            .find(|c| msg.contains(c))
+            .unwrap_or("InternalError");
         jsonrpc_err(
             id,
             JSONRPC_INTERNAL_ERROR,
             format!("cortex_steelman_challenge failed: {msg}"),
-            None,
+            Some(json!({ "code": code })),
         )
     }
 }
@@ -914,5 +1002,40 @@ mod tests {
         assert_eq!(cached_after.as_ptr(), cached_ptr_before);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uds_tool_error_classifier_attaches_bounded_static_codes_without_raw_message_leak() {
+        let backend_err = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "recall_context failed (RECALL_BACKEND_ERROR): /secret/path details",
+        );
+        let reply = uds_tool_error_to_jsonrpc(
+            json!(1),
+            "recall_context",
+            &backend_err,
+            JSONRPC_PERMISSION_DENIED,
+        );
+        assert_eq!(reply["error"]["code"], json!(JSONRPC_PERMISSION_DENIED));
+        assert_eq!(reply["error"]["data"]["code"], json!("RECALL_BACKEND_ERROR"));
+
+        let timeout_err = io::Error::new(io::ErrorKind::TimedOut, "socket read timed out");
+        assert_eq!(classify_uds_tool_error_code(&timeout_err), "TimedOut");
+
+        let eof_err = io::Error::new(io::ErrorKind::UnexpectedEof, "eof");
+        assert_eq!(classify_uds_tool_error_code(&eof_err), "TransportError");
+
+        let offline = daemon_offline_jsonrpc_err(
+            json!(2),
+            &io::Error::new(io::ErrorKind::NotFound, "missing sock"),
+        );
+        assert_eq!(offline["error"]["data"]["code"], json!("ERR_DAEMON_OFFLINE"));
+
+        let invalid = teach_rule_uds_error_to_jsonrpc(
+            json!(3),
+            &io::Error::new(io::ErrorKind::InvalidInput, "INVALID_PARAMS: bad title"),
+        );
+        assert_eq!(invalid["error"]["code"], json!(JSONRPC_INVALID_PARAMS));
+        assert_eq!(invalid["error"]["data"]["code"], json!("InvalidParams"));
     }
 }

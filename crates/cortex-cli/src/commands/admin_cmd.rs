@@ -306,12 +306,23 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
         .pre_invocation_code_db_timeouts
         .saturating_add(report.mcp_code_db_timeouts);
     if total_scip_timeouts > 0 {
+        let causes_suffix = if report.scip_timeout_causes.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = report
+                .scip_timeout_causes
+                .iter()
+                .map(|(k, c)| format!("{k}={c}"))
+                .collect();
+            format!(" [causes: {}]", parts.join(", "))
+        };
         let _ = writeln!(
             out,
-            "  SCIP DB timeouts:   {} total (pre_invocation={}, mcp={})",
+            "  SCIP DB timeouts:   {} total (pre_invocation={}, mcp={}){}",
             total_scip_timeouts,
             report.pre_invocation_code_db_timeouts,
             report.mcp_code_db_timeouts,
+            causes_suffix,
         );
     }
     if !report.stop_outcomes.is_empty() {
@@ -323,6 +334,7 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
         let _ = writeln!(out, "  Stop outcomes:      {}", stop_summary.join(", "));
     }
     if !report.stop_transcript_sync_outcomes.is_empty()
+        || !report.stop_transcript_sync_details.is_empty()
         || report.stop_transcript_sync_accepted_total > 0
     {
         let sync_summary: Vec<String> = report
@@ -330,15 +342,26 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
             .iter()
             .map(|(k, c)| format!("{k}={c}"))
             .collect();
+        let detail_suffix = if report.stop_transcript_sync_details.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = report
+                .stop_transcript_sync_details
+                .iter()
+                .map(|(k, c)| format!("{k}={c}"))
+                .collect();
+            format!(" [detail: {}]", parts.join(", "))
+        };
         let _ = writeln!(
             out,
-            "  Stop transcript:    {} (accepted={})",
+            "  Stop transcript:    {} (accepted={}){}",
             if sync_summary.is_empty() {
                 "none".to_string()
             } else {
                 sync_summary.join(", ")
             },
             report.stop_transcript_sync_accepted_total,
+            detail_suffix,
         );
     }
     if report.transcript_sync_completed_calls > 0 {
@@ -395,6 +418,12 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
         let _ = writeln!(out, "  MCP tool breakdown:");
         for (tool, count) in &report.mcp_tools_breakdown {
             let _ = writeln!(out, "    - {tool}: {count}");
+        }
+    }
+    if !report.mcp_errors_breakdown.is_empty() {
+        let _ = writeln!(out, "  MCP tool errors:");
+        for (err_key, count) in &report.mcp_errors_breakdown {
+            let _ = writeln!(out, "    - {err_key}: {count}");
         }
     }
     for alert in &report.alerts {
@@ -522,6 +551,7 @@ mod tests {
                 scip_count: 0,
                 active_truncated: false,
                 code_db_timed_out: false,
+                code_db_timeout_cause: None,
                 tokens_est: 0,
                 denied_rule_id: None,
                 mcp_tool_name: None,
@@ -529,6 +559,7 @@ mod tests {
                 stop_violations: Some(1),
                 stop_continue: Some(true),
                 transcript_sync_outcome: Some("synced".to_string()),
+                transcript_sync_detail: None,
                 transcript_sync_accepted: Some(4),
                 build_version: None,
                 git_sha: None,
@@ -569,6 +600,7 @@ mod tests {
             scip_count: 0,
             active_truncated: false,
             code_db_timed_out: false,
+            code_db_timeout_cause: None,
             tokens_est: if active_count > 0 { 220 } else { 0 },
             denied_rule_id: None,
             mcp_tool_name: None,
@@ -576,6 +608,7 @@ mod tests {
             stop_violations: None,
             stop_continue: None,
             transcript_sync_outcome: None,
+            transcript_sync_detail: None,
             transcript_sync_accepted: None,
             build_version: None,
             git_sha: None,
@@ -654,6 +687,20 @@ mod tests {
         assert!(
             scip_rendered.contains("SCIP DB timeouts:   1 total (pre_invocation=1, mcp=0)"),
             "expected SCIP timeout summary line:\n{scip_rendered}"
+        );
+
+        let mut mcp_err_ev = make_pre_invocation("emitted", 0);
+        mcp_err_ev.event_kind = "mcp_tool".to_string();
+        mcp_err_ev.harness = "mcp-stdio".to_string();
+        mcp_err_ev.mcp_tool_name = Some("recall_context".to_string());
+        mcp_err_ev.denied_rule_id = Some("RECALL_BACKEND_ERROR".to_string());
+        append_quality_metric_to_path(&metrics_path, &mcp_err_ev).expect("append mcp err");
+        let mcp_report =
+            summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize mcp");
+        let mcp_rendered = format_stats_quality_report(&mcp_report);
+        assert!(
+            mcp_rendered.contains("  MCP tool errors:\n    - recall_context (RECALL_BACKEND_ERROR): 1"),
+            "expected MCP tool errors breakdown:\n{mcp_rendered}"
         );
 
         let _ = fs::remove_dir_all(&base);

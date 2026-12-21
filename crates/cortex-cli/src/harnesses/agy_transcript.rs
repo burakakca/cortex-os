@@ -295,6 +295,7 @@ pub(crate) fn object_has_disqualifying_meta_or_tool(obj: &serde_json::Map<String
         "toolCall",
         "toolResult",
         "tool_call",
+        "tool_calls",
         "tool_result",
         "tool_use",
         "tool_use_id",
@@ -303,6 +304,7 @@ pub(crate) fn object_has_disqualifying_meta_or_tool(obj: &serde_json::Map<String
         "functionResponse",
         "executableCode",
         "codeExecutionResult",
+        "thinking",
         "systemMessage",
     ];
     TOOL_KEYS
@@ -324,6 +326,13 @@ fn is_explicit_user_event_type(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
         "user" | "human" | "user_input" | "user_message"
+    )
+}
+
+fn is_explicit_user_source(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "user" | "human" | "user_input" | "user_message" | "user_explicit"
     )
 }
 
@@ -350,7 +359,7 @@ fn check_speaker_fields(obj: &serde_json::Map<String, Value>) -> Option<bool> {
     }
     if let Some(val) = obj.get("source") {
         let s = val.as_str()?;
-        if !is_explicit_user_event_type(s) {
+        if !is_explicit_user_source(s) {
             return None;
         }
         saw_explicit_user = true;
@@ -368,11 +377,11 @@ fn check_speaker_fields(obj: &serde_json::Map<String, Value>) -> Option<bool> {
 
 /// Return `true` iff a parsed Antigravity `.jsonl` object represents an explicit `User` turn.
 ///
-/// Accepts ONLY explicit `User` turns (`role`/`author`/`sender` in `user|human`, `source`/`type`
-/// in `user|human|user_input|user_message`, or a neutral message envelope `type` paired with an
-/// explicit `User` speaker on either the outer object or a nested `message` object with zero
-/// conflicting roles), dropping `Assistant`, `Tool`, `System`, `Model`, unknown/missing roles,
-/// and non-empty tool/thought/meta payloads.
+/// Accepts ONLY explicit `User` turns (`role`/`author`/`sender` in `user|human`, `source` in
+/// `user|human|user_input|user_message|user_explicit`, `type` in `user|human|user_input|user_message`,
+/// or a neutral message envelope `type` paired with an explicit `User` speaker on either the outer
+/// object or a nested `message` object with zero conflicting roles), dropping `Assistant`, `Tool`,
+/// `System`, `Model`, unknown/missing roles, and non-empty tool/thought/meta payloads.
 pub fn is_user_transcript_turn(obj: &serde_json::Map<String, Value>) -> bool {
     let Some(mut saw_explicit_user) = check_speaker_fields(obj) else {
         return false;
@@ -609,5 +618,41 @@ mod tests {
         assert_eq!(wm2, (line_a.len() + line_b.len() + line_c.len()) as u64);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_user_explicit_source_accepted_and_non_explicit_or_spoofed_dropped() {
+        let positive_chunk = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-21T20:00:00Z","content":"Always store money as integer cents."}"#,
+            r#"{"source":"USER_EXPLICIT","content":"Never bypass O_NOFOLLOW checks on transcript opens."}"#,
+            r#"{"source":"user_explicit","type":"USER_INPUT","tool_calls":[],"thinking":"","content":"Keep empty tool metadata from dropping user turns."}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_transcript_utterances(&positive_chunk),
+            vec![
+                "Always store money as integer cents.",
+                "Never bypass O_NOFOLLOW checks on transcript opens.",
+                "Keep empty tool metadata from dropping user turns.",
+            ]
+        );
+
+        let negative_chunk = [
+            r#"{"step_index":1,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-21T20:00:01Z","content":"System injected prompt must drop.","truncated_fields":["content"]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"internal thought","tool_calls":[{"name":"run_command"}],"content":"Model planner turn must drop."}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","exit_code":0,"content":"Tool output generic turn must drop."}"#,
+            r#"{"source":"USER_IMPLICIT","type":"USER_INPUT","content":"Implicit user source must fail closed."}"#,
+            r#"{"source":"USER_SYNTHETIC","type":"USER_INPUT","content":"Synthetic user source must fail closed."}"#,
+            r#"{"source":"USER_SYSTEM","type":"USER_INPUT","content":"System user source must fail closed."}"#,
+            r#"{"source":"USER_EXPLICIT","type":"SYSTEM_MESSAGE","content":"Conflicting system event type must drop."}"#,
+            r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","tool_calls":[{"name":"run_command"}],"content":"Non-empty tool_calls must drop."}"#,
+            r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","thinking":"internal reasoning","content":"Non-empty thinking must drop."}"#,
+        ]
+        .join("\n");
+        let rejected = extract_transcript_utterances(&negative_chunk);
+        assert!(
+            rejected.is_empty(),
+            "expected all non-explicit/system/model/spoofed Antigravity records to drop, got: {rejected:?}"
+        );
     }
 }

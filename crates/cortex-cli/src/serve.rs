@@ -125,6 +125,7 @@ pub struct BackendRecallOutput {
     pub envelope: RecallEnvelopeData,
     pub code_db_latency_us: u64,
     pub code_db_timed_out: bool,
+    pub code_db_timeout_cause: Option<String>,
     pub cache_hit: bool,
     pub chatter_abstained: bool,
     pub node_wal_seqs: HashMap<String, u64>,

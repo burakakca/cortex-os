@@ -22,6 +22,7 @@ use std::time::Instant;
 pub(crate) struct TranscriptSyncTelemetry {
     pub(crate) outcome: &'static str,
     pub(crate) accepted_count: Option<usize>,
+    pub(crate) detail: Option<&'static str>,
 }
 
 impl TranscriptSyncTelemetry {
@@ -29,6 +30,7 @@ impl TranscriptSyncTelemetry {
         Self {
             outcome,
             accepted_count: None,
+            detail: None,
         }
     }
 }
@@ -182,7 +184,7 @@ pub(crate) fn run_simple_stop_flow(
             )
         }
     };
-    crate::quality_metrics::record_stop_metric(
+    crate::quality_metrics::record_stop_metric_with_detail(
         harness_metric_label(harness),
         started.elapsed().as_secs_f64() * 1000.0,
         violations,
@@ -190,6 +192,7 @@ pub(crate) fn run_simple_stop_flow(
         outcome_kind,
         sync_telemetry.map(|s| s.outcome),
         sync_telemetry.and_then(|s| s.accepted_count),
+        sync_telemetry.and_then(|s| s.detail),
     );
     println!("{out}");
     ExitCode::from(EXIT_OK)
@@ -247,13 +250,19 @@ pub(crate) fn maybe_sync_transcript_turn(
         db,
         trace,
     ) {
-        TranscriptSyncOutcome::Synced { accepted_count, .. } => TranscriptSyncTelemetry {
+        TranscriptSyncOutcome::Synced {
+            accepted_count,
+            detail,
+            ..
+        } => TranscriptSyncTelemetry {
             outcome: "synced",
             accepted_count: Some(accepted_count),
+            detail,
         },
         TranscriptSyncOutcome::Queued => TranscriptSyncTelemetry {
             outcome: "queued",
             accepted_count: None,
+            detail: None,
         },
         TranscriptSyncOutcome::SkippedDaemonOffline => {
             TranscriptSyncTelemetry::skipped("skipped_daemon_offline")

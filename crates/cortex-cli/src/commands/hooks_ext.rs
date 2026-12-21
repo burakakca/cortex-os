@@ -191,7 +191,7 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
                         )
                     }
                 };
-            crate::quality_metrics::record_stop_metric(
+            crate::quality_metrics::record_stop_metric_with_detail(
                 "cursor",
                 started.elapsed().as_secs_f64() * 1000.0,
                 violations,
@@ -199,6 +199,7 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
                 outcome_kind,
                 sync_telemetry.map(|s| s.outcome),
                 sync_telemetry.and_then(|s| s.accepted_count),
+                sync_telemetry.and_then(|s| s.detail),
             );
             println!("{out}");
             ExitCode::from(EXIT_OK)

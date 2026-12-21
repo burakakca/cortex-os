@@ -11,7 +11,7 @@ use super::dispatch::tool_ok;
 use super::framing::jsonrpc_err;
 use super::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_PERMISSION_DENIED, McpBridgeConfig,
-    extract_recall_xml_nonce, finalize_offline_json_reply, format_daemon_connect_error,
+    extract_recall_xml_nonce, finalize_offline_json_reply,
     format_offline_socratic_response, format_offline_steelman_response,
     strip_active_grants_xml_section,
 };
@@ -130,14 +130,7 @@ pub(crate) fn offline_recall_context(
         Ok(c) => c,
         Err(reply) => return reply,
     };
-    let offline_fallback_err = |req_id: Value| {
-        jsonrpc_err(
-            req_id,
-            JSONRPC_INTERNAL_ERROR,
-            format_daemon_connect_error(offline_err),
-            None,
-        )
-    };
+    let offline_fallback_err = |req_id: Value| super::daemon_offline_jsonrpc_err(req_id, offline_err);
     let Some(raw_xml) = build_stateless_offline_xml_fallback_with_origin(
         &cfg.workspace_dir,
         query,

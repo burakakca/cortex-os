@@ -19,6 +19,7 @@ fn sample_event(now: u64, event_kind: &str, harness: &str, latency_ms: f64) -> Q
         scip_count: 0,
         active_truncated: false,
         code_db_timed_out: false,
+        code_db_timeout_cause: None,
         tokens_est: 0,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -26,6 +27,7 @@ fn sample_event(now: u64, event_kind: &str, harness: &str, latency_ms: f64) -> Q
         stop_violations: None,
         stop_continue: None,
         transcript_sync_outcome: None,
+        transcript_sync_detail: None,
         transcript_sync_accepted: None,
         build_version: None,
         git_sha: None,
@@ -1032,4 +1034,139 @@ fn metrics_rotation_lock_drop_releases_flock_while_duplicated_fd_remains_open() 
         .try_lock()
         .expect("dropping guard2 must release flock");
     let _ = probe2.unlock();
+}
+
+#[test]
+fn stop_transcript_sync_details_aggregate_and_omit_when_absent() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-sync-detail-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    let mut ev_no_utt = sample_event(now - 3, "stop", "antigravity", 12.0);
+    ev_no_utt.outcome_kind = Some("stop_clean".to_string());
+    ev_no_utt.transcript_sync_outcome = Some("synced".to_string());
+    ev_no_utt.transcript_sync_detail = Some("no_user_utterances".to_string());
+    ev_no_utt.transcript_sync_accepted = Some(0);
+
+    let mut ev_prefilter = sample_event(now - 2, "stop", "antigravity", 14.0);
+    ev_prefilter.outcome_kind = Some("stop_clean".to_string());
+    ev_prefilter.transcript_sync_outcome = Some("synced".to_string());
+    ev_prefilter.transcript_sync_detail = Some("prefilter_dropped".to_string());
+    ev_prefilter.transcript_sync_accepted = Some(0);
+
+    let mut ev_legacy = sample_event(now - 1, "stop", "antigravity", 11.0);
+    ev_legacy.outcome_kind = Some("stop_clean".to_string());
+    ev_legacy.transcript_sync_outcome = Some("synced".to_string());
+    ev_legacy.transcript_sync_accepted = Some(1);
+    let raw_legacy = serde_json::to_string(&ev_legacy).expect("serialize legacy stop");
+    assert!(
+        !raw_legacy.contains("transcript_sync_detail"),
+        "None transcript_sync_detail must be omitted for compact JSONL: {raw_legacy}"
+    );
+
+    for ev in [&ev_no_utt, &ev_no_utt, &ev_prefilter, &ev_legacy] {
+        append_quality_metric_to_path(&metrics_path, ev).expect("append stop");
+    }
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    assert_eq!(rep.stop_transcript_sync_outcomes.get("synced"), Some(&4));
+    assert_eq!(rep.stop_transcript_sync_accepted_total, 1);
+    assert_eq!(
+        rep.stop_transcript_sync_details.get("no_user_utterances"),
+        Some(&2)
+    );
+    assert_eq!(
+        rep.stop_transcript_sync_details.get("prefilter_dropped"),
+        Some(&1)
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_errors_breakdown_groups_by_tool_and_static_error_code() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-mcp-err-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    let mut e1 = sample_event(now - 3, "mcp_tool", "mcp-stdio", 42.0);
+    e1.mcp_tool_name = Some("recall_context".to_string());
+    e1.denied_rule_id = Some("RECALL_BACKEND_ERROR".to_string());
+
+    let mut e2 = sample_event(now - 2, "mcp_tool", "mcp-stdio", 2100.0);
+    e2.mcp_tool_name = Some("cortex_steelman_challenge".to_string());
+    e2.denied_rule_id = Some("BUILD_HASH_MISMATCH".to_string());
+
+    let mut ok = sample_event(now - 1, "mcp_tool", "mcp-stdio", 88.0);
+    ok.mcp_tool_name = Some("recall_context".to_string());
+
+    for ev in [&e1, &e1, &e2, &ok] {
+        append_quality_metric_to_path(&metrics_path, ev).expect("append mcp");
+    }
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    assert_eq!(rep.mcp_calls, 4);
+    assert_eq!(rep.mcp_errors, 3);
+    assert_eq!(
+        rep.mcp_errors_breakdown
+            .get("recall_context (RECALL_BACKEND_ERROR)"),
+        Some(&2)
+    );
+    assert_eq!(
+        rep.mcp_errors_breakdown
+            .get("cortex_steelman_challenge (BUILD_HASH_MISMATCH)"),
+        Some(&1)
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn scip_timeout_causes_aggregate_across_pre_invocation_and_mcp_and_omit_when_absent() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-scip-cause-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    let mut pre = sample_event(now - 3, "pre_invocation", "antigravity", 120.0);
+    pre.outcome_kind = Some("emitted".to_string());
+    pre.active_count = 1;
+    pre.code_db_timed_out = true;
+    pre.code_db_timeout_cause = Some("post_embed_busy".to_string());
+
+    let mcp_reply = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [{ "type": "text", "text": "<cortex_context_aa/>" }],
+            "structuredContent": {
+                "matched_nodes": 1,
+                "revoked_count": 0,
+                "code_symbols_count": 0,
+                "code_db_timed_out": true,
+                "code_db_timeout_cause": "acquire_busy"
+            },
+            "isError": false
+        }
+    });
+    let mcp_ev = build_mcp_tool_metric_event("recall_context", &mcp_reply, 60.0);
+    assert_eq!(mcp_ev.code_db_timeout_cause.as_deref(), Some("acquire_busy"));
+
+    let clean = sample_event(now - 1, "pre_invocation", "antigravity", 90.0);
+    let raw_clean = serde_json::to_string(&clean).expect("serialize clean");
+    assert!(
+        !raw_clean.contains("code_db_timeout_cause"),
+        "None code_db_timeout_cause must be omitted: {raw_clean}"
+    );
+
+    for ev in [&pre, &mcp_ev, &clean] {
+        append_quality_metric_to_path(&metrics_path, ev).expect("append");
+    }
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    assert_eq!(rep.pre_invocation_code_db_timeouts, 1);
+    assert_eq!(rep.mcp_code_db_timeouts, 1);
+    assert_eq!(rep.scip_timeout_causes.get("post_embed_busy"), Some(&1));
+    assert_eq!(rep.scip_timeout_causes.get("acquire_busy"), Some(&1));
+    let _ = fs::remove_dir_all(&base);
 }

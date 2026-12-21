@@ -8,14 +8,13 @@ use super::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND, JSONRPC_PERMISSION_DENIED, MCP_PROTOCOL_VERSION_DEFAULT,
     MCP_SERVER_INSTRUCTIONS, McpBridgeConfig, cap_steelman_response_axioms,
-    format_auth_or_protocol_error_with_hash_probe, format_daemon_connect_error,
+    format_auth_or_protocol_error_with_hash_probe,
 };
 use crate::ipc::{
     ClientConnectOptions, HookConnectError, IpcClient, RequestAccessRequest, SocraticRequest,
     SteelmanRequest, TeachRuleRequest,
 };
 use serde_json::{json, Value};
-use std::io;
 
 pub use super::manifest::mcp_tools_manifest;
 
@@ -350,11 +349,12 @@ where
                         "total_latency_us": resp.total_latency_us,
                         "code_db_latency_us": resp.code_db_latency_us,
                         "code_db_timed_out": resp.code_db_timed_out,
+                        "code_db_timeout_cause": resp.code_db_timeout_cause,
                         "cache_hit": resp.cache_hit,
                         "chatter_abstained": resp.chatter_abstained
                     }),
                 ),
-                Ok(Err(e)) => jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, format!("recall_context failed: {e}"), None),
+                Ok(Err(e)) => super::uds_tool_error_to_jsonrpc(id, "recall_context", &e, JSONRPC_PERMISSION_DENIED),
             }
         }
         "cortex_steelman_challenge" => {
@@ -500,7 +500,7 @@ where
                 .await;
             match rpc_res {
                 Err(HookConnectError::DaemonOffline(e)) => {
-                    jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None)
+                    super::daemon_offline_jsonrpc_err(id, &e)
                 }
                 Err(HookConnectError::AuthOrProtocol(e)) => {
                     format_auth_or_protocol_error_with_hash_probe(id, &e, false, on_disk_hash_probe)
@@ -509,18 +509,7 @@ where
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.staged_uid.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Ok(Err(e)) => {
-                    let raw = e.to_string();
-                    if e.kind() == io::ErrorKind::PermissionDenied {
-                        jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, raw, Some(json!({ "code": "PermissionDenied" })))
-                    } else if let Some((_, detail)) = raw.split_once("INVALID_PARAMS:") {
-                        jsonrpc_err(id, JSONRPC_INVALID_PARAMS, detail.trim().to_string(), None)
-                    } else if raw.contains("InvalidInput:") {
-                        jsonrpc_err(id, JSONRPC_INVALID_PARAMS, raw, None)
-                    } else {
-                        jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, raw, None)
-                    }
-                }
+                Ok(Err(e)) => super::teach_rule_uds_error_to_jsonrpc(id, &e),
             }
         }
         "cortex_socratic_explain" => {
@@ -561,7 +550,7 @@ where
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.synthesis_prompt.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Ok(Err(e)) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_socratic_explain failed: {e}"), None),
+                Ok(Err(e)) => super::uds_tool_error_to_jsonrpc(id, "cortex_socratic_explain", &e, JSONRPC_INTERNAL_ERROR),
             }
         }
         "cortex_request_access" => {
@@ -644,14 +633,7 @@ where
                         .unwrap_or_else(|_| resp.human_command.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Ok(Err(e)) => {
-                    let code = match e.kind() {
-                        io::ErrorKind::InvalidInput => JSONRPC_INVALID_PARAMS,
-                        io::ErrorKind::PermissionDenied => JSONRPC_PERMISSION_DENIED,
-                        _ => JSONRPC_INTERNAL_ERROR,
-                    };
-                    jsonrpc_err(id, code, format!("{e}"), None)
-                }
+                Ok(Err(e)) => super::request_access_uds_error_to_jsonrpc(id, &e),
                 Err(HookConnectError::AuthOrProtocol(e)) => {
                     format_auth_or_protocol_error_with_hash_probe(id, &e, true, on_disk_hash_probe)
                 }
@@ -1279,6 +1261,8 @@ mod tests {
 
     #[test]
     fn format_daemon_connect_error_omits_start_hint_on_hello_mismatch_only() {
+        use super::super::format_daemon_connect_error;
+        use std::io;
         let mismatch = io::Error::new(
             io::ErrorKind::InvalidData,
             "HELLO rejected (BUILD_HASH_MISMATCH): daemon binary differs; run `cortex service restart`",

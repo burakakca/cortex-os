@@ -1184,7 +1184,7 @@ mod tests {
                     Some(Instant::now() + Duration::from_millis(100)),
                 )
                 .expect("med budgeted search");
-            assert!(!timed_out);
+            assert!(timed_out.is_none());
             assert!(
                 stats_complete,
                 "medium cold workspace should complete inline symbol-DF slice synchronously"
@@ -1246,7 +1246,7 @@ mod tests {
                 )
                 .expect("lg budgeted search");
             assert!(
-                !timed_out,
+                timed_out.is_none(),
                 "inline micro-slice interrupt must restore outer deadline and complete FTS5 search"
             );
             assert!(
