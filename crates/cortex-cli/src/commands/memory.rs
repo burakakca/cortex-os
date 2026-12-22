@@ -551,7 +551,8 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
     };
 
     let effective_origin_trace_id =
-        crate::ipc::peer_process::inspect_current_process_origin_trace().or(args.origin_trace_id);
+        crate::ipc::peer_process::inspect_current_process_tier_c_origin_trace()
+            .or(args.origin_trace_id);
 
     if let Some(tp) = args.transcript.as_deref() {
         let Some(home) = resolve_home_dir_opt() else {

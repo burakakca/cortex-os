@@ -722,6 +722,7 @@ impl CortexCoreBackend {
                 .home_dir_override
                 .clone()
                 .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+                .or_else(|| cortex_sys::uid::home_dir_for_uid(crate::ipc::current_euid()))
                 .ok_or_else(|| "PermissionDenied: daemon HOME directory is unavailable for verified transcript open".to_string())?;
             let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
             self.sync_external_sqlite_wal()?;

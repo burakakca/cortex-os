@@ -1584,3 +1584,389 @@ fn adr0027_detailed_ancestry_fails_closed_on_trace_depth_cycle_env_error_and_for
     assert!(!cycle_insp.all_hops_env_clean);
     assert_eq!(cycle_insp.orphan_reauth_candidate, None);
 }
+
+#[test]
+fn peer_ancestry_tier_classifies_clean_orphans_subagents_and_unverified_fail_closed() {
+    // 1. Verified system root -> VerifiedHumanParent.
+    let mut clean_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                600,
+                500,
+                600,
+                500,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                500,
+                1,
+                500,
+                500,
+                501,
+                Some("/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+                true,
+            ),
+            None,
+        );
+    let clean_insp = inspect_ancestry_detailed_with_home(
+        600,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut clean_tbl,
+    );
+    assert_eq!(
+        classify_peer_ancestry_tier(&clean_insp),
+        PeerAncestryTier::VerifiedHumanParent
+    );
+
+    // 2. Clean-env detached PID-1 hosts (`agy`, `agy.<digits>.old`, `tmux`, Cursor AppImage) -> CleanEnvOrphan.
+    for (platform, host_exe) in [
+        (OsPlatform::MacOs, "/Users/alice/.local/bin/agy"),
+        (
+            OsPlatform::MacOs,
+            "/Users/alice/.local/bin/agy.1797923563512373000.old",
+        ),
+        (OsPlatform::MacOs, "/opt/homebrew/bin/tmux"),
+        (OsPlatform::Linux, "/home/alice/.local/bin/agy"),
+        (OsPlatform::Linux, "/tmp/.mount_CursorXYZ/cursor"),
+    ] {
+        let mut orphan_tbl = MockProcTable::new()
+            .insert(
+                proc_node(
+                    700,
+                    600,
+                    700,
+                    600,
+                    501,
+                    Some("/usr/local/bin/cortex"),
+                    false,
+                ),
+                None,
+            )
+            .insert(
+                proc_node(600, 1, 600, 600, 501, Some(host_exe), false),
+                None,
+            );
+        let insp = inspect_ancestry_detailed_with_home(
+            700,
+            9999,
+            501,
+            platform,
+            &[],
+            None,
+            &mut orphan_tbl,
+        );
+        match classify_peer_ancestry_tier(&insp) {
+            PeerAncestryTier::CleanEnvOrphan { root_candidate } => {
+                assert_eq!(root_candidate.pid, 600);
+                assert_eq!(root_candidate.exe_path.as_deref(), Some(host_exe));
+            }
+            other => panic!("expected CleanEnvOrphan for {host_exe} on {platform:?}, got {other:?}"),
+        }
+    }
+
+    // 3. Clean-env Linux `systemd --user -> agy -> cortex` (hop >= 3) -> CleanEnvOrphan with `agy` root.
+    let mut systemd_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                800,
+                700,
+                800,
+                700,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                700,
+                600,
+                700,
+                700,
+                1000,
+                Some("/home/alice/.local/bin/agy"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                600,
+                1,
+                600,
+                600,
+                1000,
+                Some("/usr/lib/systemd/systemd"),
+                false,
+            ),
+            None,
+        );
+    let systemd_insp = inspect_ancestry_detailed_with_home(
+        800,
+        9999,
+        1000,
+        OsPlatform::Linux,
+        &[],
+        None,
+        &mut systemd_tbl,
+    );
+    match classify_peer_ancestry_tier(&systemd_insp) {
+        PeerAncestryTier::CleanEnvOrphan { root_candidate } => {
+            assert_eq!(root_candidate.pid, 700);
+            assert_eq!(
+                root_candidate.exe_path.as_deref(),
+                Some("/home/alice/.local/bin/agy")
+            );
+        }
+        other => panic!("expected CleanEnvOrphan under systemd --user, got {other:?}"),
+    }
+
+    // 4. Direct `hop == 1` PID-1 self-reparenting (`chain = [cortex]`) -> Unverified!
+    let mut self_pid1_tbl = MockProcTable::new().insert(
+        proc_node(
+            900,
+            1,
+            900,
+            900,
+            501,
+            Some("/usr/local/bin/cortex"),
+            false,
+        ),
+        None,
+    );
+    let self_pid1_insp = inspect_ancestry_detailed_with_home(
+        900,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut self_pid1_tbl,
+    );
+    assert!(
+        matches!(
+            classify_peer_ancestry_tier(&self_pid1_insp),
+            PeerAncestryTier::Unverified { .. }
+        ),
+        "direct hop==1 self-reparented peer must stay Unverified"
+    );
+
+    // 5. Direct Linux `systemd --user` self-reparenting (`chain = [cortex, systemd]`) -> Unverified!
+    let mut self_systemd_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                901,
+                600,
+                901,
+                901,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                600,
+                1,
+                600,
+                600,
+                1000,
+                Some("/usr/lib/systemd/systemd"),
+                false,
+            ),
+            None,
+        );
+    let self_systemd_insp = inspect_ancestry_detailed_with_home(
+        901,
+        9999,
+        1000,
+        OsPlatform::Linux,
+        &[],
+        None,
+        &mut self_systemd_tbl,
+    );
+    assert!(
+        matches!(
+            classify_peer_ancestry_tier(&self_systemd_insp),
+            PeerAncestryTier::Unverified { .. }
+        ),
+        "direct systemd --user self-reparented peer must stay Unverified"
+    );
+
+    // 6. Deleted/unsafe exe_path or missing start_time_token -> Unverified!
+    let mut deleted_exe_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                910,
+                905,
+                910,
+                905,
+                1000,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(
+                905,
+                1,
+                905,
+                905,
+                1000,
+                Some("/home/alice/.local/bin/agy (deleted)"),
+                false,
+            ),
+            None,
+        );
+    let deleted_insp = inspect_ancestry_detailed_with_home(
+        910,
+        9999,
+        1000,
+        OsPlatform::Linux,
+        &[],
+        None,
+        &mut deleted_exe_tbl,
+    );
+    assert!(matches!(
+        classify_peer_ancestry_tier(&deleted_insp),
+        PeerAncestryTier::Unverified { .. }
+    ));
+
+    let mut no_start_node =
+        proc_node(915, 1, 915, 915, 501, Some("/Users/alice/.local/bin/agy"), false);
+    no_start_node.start_time_token = None;
+    let mut no_start_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                920,
+                915,
+                920,
+                915,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(no_start_node, None);
+    let no_start_insp = inspect_ancestry_detailed_with_home(
+        920,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut no_start_tbl,
+    );
+    assert!(matches!(
+        classify_peer_ancestry_tier(&no_start_insp),
+        PeerAncestryTier::Unverified { .. }
+    ));
+
+    // 7. Subagent FoundTrace always wins over CleanEnvOrphan.
+    let mut sub_tbl = MockProcTable::new()
+        .insert(
+            proc_node(
+                930,
+                925,
+                930,
+                925,
+                501,
+                Some("/usr/local/bin/cortex"),
+                false,
+            ),
+            None,
+        )
+        .insert(
+            proc_node(925, 1, 925, 925, 501, Some("/Users/alice/.local/bin/agy"), false),
+            Some("orch-trace-99"),
+        );
+    let sub_insp = inspect_ancestry_detailed_with_home(
+        930,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut sub_tbl,
+    );
+    assert_eq!(
+        classify_peer_ancestry_tier(&sub_insp),
+        PeerAncestryTier::QuarantinedSubagent {
+            trace_id: "orch-trace-99".to_string()
+        }
+    );
+}
+
+#[test]
+fn reserved_internal_trace_prefixes_are_detected_strictly() {
+    assert!(is_reserved_internal_trace_prefix("__unverified_ancestry__:foo"));
+    assert!(is_reserved_internal_trace_prefix("  __reauth__:REAUTH-123  "));
+    assert!(is_reserved_internal_trace_prefix("__reauth_sub__:REAUTH-123:sub"));
+    assert!(!is_reserved_internal_trace_prefix("orch-trace-123"));
+    assert!(!is_reserved_internal_trace_prefix("reauth:not-reserved"));
+    assert!(!is_reserved_internal_trace_prefix(""));
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_user_root_rejects_world_writable_home_or_leaf() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-ww-home-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let macos_dir = home.join("Applications/Ghostty.app/Contents/MacOS");
+    fs::create_dir_all(&macos_dir).expect("create fake bundle");
+    let exe = macos_dir.join("ghostty");
+    fs::write(&exe, b"#!/bin/sh\n").expect("write fake exe");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).expect("chmod home");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod exe");
+
+    let uid = current_euid();
+    let exe_str = exe.to_string_lossy().into_owned();
+    let mut ok_tbl = MockProcTable::new()
+        .insert(
+            proc_node(500, 400, 500, 400, uid, Some("/usr/local/bin/cortex"), true),
+            None,
+        )
+        .insert(
+            proc_node(400, 1, 400, 400, uid, Some(&exe_str), true),
+            None,
+        );
+    assert_eq!(
+        inspect_ancestry_with_home(500, 9999, uid, OsPlatform::MacOs, &[], Some(&home), &mut ok_tbl),
+        PeerTraceInspection::Clean
+    );
+
+    // World-writable leaf (0o777) must fail closed.
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o777)).expect("chmod ww exe");
+    assert!(matches!(
+        inspect_ancestry_with_home(500, 9999, uid, OsPlatform::MacOs, &[], Some(&home), &mut ok_tbl),
+        PeerTraceInspection::Unverified(_)
+    ));
+
+    // Restore leaf, make home world-writable (0o777) -> must fail closed.
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("restore exe");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).expect("chmod ww home");
+    assert!(matches!(
+        inspect_ancestry_with_home(500, 9999, uid, OsPlatform::MacOs, &[], Some(&home), &mut ok_tbl),
+        PeerTraceInspection::Unverified(_)
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}

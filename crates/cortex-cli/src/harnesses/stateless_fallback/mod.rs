@@ -30,6 +30,7 @@ use crate::adr::split_markdown_frontmatter;
 use crate::grants::GrantCallerIdentity;
 use crate::harnesses::io_safe::{read_regular_utf8_nofollow, verify_dir_chain_nofollow};
 use crate::ipc::constant_time_eq;
+use crate::ipc::peer_process::is_reserved_internal_trace_prefix;
 use crate::serve::monotonic_iso8601_utc;
 use crate::serve::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX;
 use crate::xml_envelope::{
@@ -460,50 +461,72 @@ pub(super) fn resolve_workspace_namespace_readonly(workspace: &Path) -> String {
     format!("ws:{}", &hex.as_str()[..32])
 }
 
+/// Apply `origin_trace_override` strictly as a monotonic downgrade on top of the OS-verified
+/// [`GrantCallerIdentity`] (`ADR-0027`, `ADR-20261222-29EB87`).
+///
+/// An `UnverifiedOrphan` NEVER escalates to `SubagentReadOnlyOnly` via a caller-supplied trace,
+/// and any reserved internal prefix fails closed to `RecallGrantsVisibility::None`.
+pub(super) fn resolve_offline_recall_grants_visibility_for_caller(
+    caller: GrantCallerIdentity,
+    origin_trace_override: Option<&str>,
+) -> (RecallGrantsVisibility, Option<String>) {
+    let override_trimmed = origin_trace_override
+        .map(str::trim)
+        .filter(|val| !val.is_empty());
+
+    match caller {
+        GrantCallerIdentity::UnverifiedOrphan { reason } => (
+            RecallGrantsVisibility::None,
+            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
+        ),
+        GrantCallerIdentity::QuarantinedSubagent { origin_trace_id } => {
+            let os_trimmed = origin_trace_id.trim();
+            if os_trimmed.is_empty()
+                || is_reserved_internal_trace_prefix(os_trimmed)
+                || override_trimmed.is_some_and(is_reserved_internal_trace_prefix)
+            {
+                (
+                    RecallGrantsVisibility::None,
+                    Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_trace")),
+                )
+            } else {
+                (
+                    RecallGrantsVisibility::SubagentReadOnlyOnly,
+                    Some(os_trimmed.to_string()),
+                )
+            }
+        }
+        GrantCallerIdentity::VerifiedHumanParent
+        | GrantCallerIdentity::ReauthenticatedOrphanParent { .. } => match override_trimmed {
+            None => (RecallGrantsVisibility::AllWorkspaceGrants, None),
+            Some(trace) if is_reserved_internal_trace_prefix(trace) => (
+                RecallGrantsVisibility::None,
+                Some(format!(
+                    "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
+                )),
+            ),
+            Some(trace) => (
+                RecallGrantsVisibility::SubagentReadOnlyOnly,
+                Some(trace.to_string()),
+            ),
+        },
+    }
+}
+
 /// Resolve 3-state `<active_grants>` visibility and OS-verified origin trace scope for stateless
-/// offline recall (`ADR-0027`), ensuring env-scrubbed subagents never collide on parent dedup markers.
+/// offline recall (`ADR-0027`, `ADR-20261222-29EB87`), always evaluating OS ancestry first so an
+/// unattested orphan can never escalate via client-supplied `origin_trace_override`.
 pub(super) fn resolve_offline_recall_grants_visibility(
     grants_dir_opt: Option<&Path>,
     workspace_ns: &str,
     origin_trace_override: Option<&str>,
     now_unix: u64,
 ) -> (RecallGrantsVisibility, Option<String>) {
-    if let Some(trace) = origin_trace_override
-        .map(str::trim)
-        .filter(|val| !val.is_empty())
-    {
-        let vis = if trace.starts_with(UNVERIFIED_ANCESTRY_TRACE_PREFIX) {
-            RecallGrantsVisibility::None
-        } else {
-            RecallGrantsVisibility::SubagentReadOnlyOnly
-        };
-        return (vis, Some(trace.to_string()));
-    }
     let valid_grants_dir = grants_dir_opt
         .filter(|dir| matches!(crate::grants::verify_private_dir_strict(dir), Ok(true)));
-    match crate::grants::classify_current_process_for_grant_use(
-        valid_grants_dir,
-        workspace_ns,
-        now_unix,
-    ) {
-        GrantCallerIdentity::VerifiedHumanParent
-        | GrantCallerIdentity::ReauthenticatedOrphanParent { .. } => {
-            (RecallGrantsVisibility::AllWorkspaceGrants, None)
-        }
-        GrantCallerIdentity::QuarantinedSubagent { origin_trace_id } => {
-            let trimmed = origin_trace_id.trim();
-            let vis = if trimmed.starts_with(UNVERIFIED_ANCESTRY_TRACE_PREFIX) {
-                RecallGrantsVisibility::None
-            } else {
-                RecallGrantsVisibility::SubagentReadOnlyOnly
-            };
-            (vis, Some(trimmed.to_string()))
-        }
-        GrantCallerIdentity::UnverifiedOrphan { reason } => (
-            RecallGrantsVisibility::None,
-            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
-        ),
-    }
+    let caller =
+        crate::grants::classify_current_process_for_grant_use(valid_grants_dir, workspace_ns, now_unix);
+    resolve_offline_recall_grants_visibility_for_caller(caller, origin_trace_override)
 }
 
 pub(super) fn load_stateless_recall_grants_with_visibility(
@@ -533,7 +556,8 @@ pub(super) fn load_stateless_recall_grants_with_visibility(
     };
     let home_dir = home_override
         .map(Path::to_path_buf)
-        .or_else(crate::commands::common::resolve_home_dir_opt);
+        .or_else(crate::commands::common::resolve_home_dir_opt)
+        .or_else(|| cortex_sys::uid::home_dir_for_uid(crate::ipc::current_euid()));
     let loaded = load_recall_grants_for_workspace_with_visibility(
         &grants_dir,
         ws,
@@ -958,5 +982,81 @@ veto_roles = [\"architect\"]
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_recall_grants_visibility_is_strictly_monotonic_and_blocks_orphan_spoofing() {
+        // 1. UnverifiedOrphan MUST stay None even when client passes a forged `_meta.origin_trace_id`!
+        let (vis_orphan_spoof, trace_orphan_spoof) =
+            resolve_offline_recall_grants_visibility_for_caller(
+                GrantCallerIdentity::UnverifiedOrphan {
+                    reason: "pid1_untrusted".to_string(),
+                },
+                Some("forged-sub"),
+            );
+        assert_eq!(vis_orphan_spoof, RecallGrantsVisibility::None);
+        assert_eq!(
+            trace_orphan_spoof.as_deref(),
+            Some("__unverified_ancestry__:pid1_untrusted")
+        );
+
+        // 2. VerifiedHumanParent / ReauthenticatedOrphanParent downgrade monotonically on client trace,
+        //    and fail closed to None on reserved internal prefixes (`__reauth__:`, `__reauth_sub__:`,
+        //    `__unverified_ancestry__:`).
+        for parent_caller in [
+            GrantCallerIdentity::VerifiedHumanParent,
+            GrantCallerIdentity::ReauthenticatedOrphanParent {
+                attestation_id: "REAUTH-01".to_string(),
+                workspace_ns: "ws:test0000000000000000000000000000".to_string(),
+            },
+        ] {
+            assert_eq!(
+                resolve_offline_recall_grants_visibility_for_caller(parent_caller.clone(), None),
+                (RecallGrantsVisibility::AllWorkspaceGrants, None)
+            );
+            assert_eq!(
+                resolve_offline_recall_grants_visibility_for_caller(
+                    parent_caller.clone(),
+                    Some("sub-legit")
+                ),
+                (
+                    RecallGrantsVisibility::SubagentReadOnlyOnly,
+                    Some("sub-legit".to_string())
+                )
+            );
+            for reserved in [
+                "__unverified_ancestry__:x",
+                "__reauth__:REAUTH-01",
+                "__reauth_sub__:REAUTH-01:sub",
+            ] {
+                let (vis, _) = resolve_offline_recall_grants_visibility_for_caller(
+                    parent_caller.clone(),
+                    Some(reserved),
+                );
+                assert_eq!(
+                    vis,
+                    RecallGrantsVisibility::None,
+                    "reserved prefix {reserved} must fail closed"
+                );
+            }
+        }
+
+        // 3. QuarantinedSubagent fails closed to None if either OS trace or override is reserved.
+        let (vis_sub_ok, trace_sub_ok) = resolve_offline_recall_grants_visibility_for_caller(
+            GrantCallerIdentity::QuarantinedSubagent {
+                origin_trace_id: "orch-sub-7".to_string(),
+            },
+            Some("client-other"),
+        );
+        assert_eq!(vis_sub_ok, RecallGrantsVisibility::SubagentReadOnlyOnly);
+        assert_eq!(trace_sub_ok.as_deref(), Some("orch-sub-7"));
+
+        let (vis_sub_res, _) = resolve_offline_recall_grants_visibility_for_caller(
+            GrantCallerIdentity::QuarantinedSubagent {
+                origin_trace_id: "__reauth__:REAUTH-01".to_string(),
+            },
+            None,
+        );
+        assert_eq!(vis_sub_res, RecallGrantsVisibility::None);
     }
 }

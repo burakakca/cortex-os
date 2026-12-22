@@ -148,11 +148,8 @@ pub(crate) fn offline_recall_context(
         );
     }
 
-    let is_unverified_ancestry = effective_trace.is_some_and(|trace| {
-        trace
-            .trim()
-            .starts_with(crate::serve::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX)
-    });
+    let is_unverified_ancestry = effective_trace
+        .is_some_and(crate::ipc::peer_process::is_reserved_internal_trace_prefix);
     let xml = if is_unverified_ancestry {
         strip_active_grants_xml_section(&raw_xml)
     } else {
@@ -737,6 +734,50 @@ mod tests {
             assert_eq!(
                 reply["error"]["code"], JSONRPC_PERMISSION_DENIED,
                 "{tool} must reject foreign namespace BOLA offline: {reply}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_recall_strips_grants_on_reserved_internal_prefixes() {
+        let (root, ws) = fresh_ws("reserved-prefix");
+        let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("respref"));
+        c.write_to_workspace_nofollow(&ws).unwrap();
+
+        let rt = build_tokio_runtime(1).expect("tokio rt");
+        let cfg = offline_cfg(&root, &ws, None, false);
+        for reserved in [
+            "__unverified_ancestry__:spoof",
+            "__reauth__:REAUTH-9999",
+            "__reauth_sub__:REAUTH-9999:sub",
+        ] {
+            let reply = rt
+                .block_on(handle_mcp_request(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 31,
+                        "method": "tools/call",
+                        "params": {
+                            "_meta": { "origin_trace_id": reserved },
+                            "name": "recall_context",
+                            "arguments": { "query": "SQL payment" }
+                        }
+                    }),
+                    &cfg,
+                ))
+                .expect("offline recall reply");
+            assert_eq!(
+                reply["result"]["structuredContent"]["active_grants_count"], 0,
+                "reserved prefix {reserved} must emit 0 active_grants offline: {reply}"
+            );
+            let txt = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                !txt.contains("<active_grants>"),
+                "reserved prefix {reserved} must strip <active_grants> offline: {txt}"
             );
         }
 

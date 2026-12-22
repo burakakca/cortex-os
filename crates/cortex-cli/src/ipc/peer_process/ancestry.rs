@@ -14,7 +14,7 @@
 #[cfg(test)]
 pub(crate) use super::trusted_roots::load_admin_trusted_session_roots_from;
 pub(crate) use super::trusted_roots::{
-    OsPlatform, is_systemd_user_root, is_trusted_session_root_with_home,
+    OsPlatform, has_unsafe_exe_path, is_systemd_user_root, is_trusted_session_root_with_home,
     load_admin_trusted_session_roots,
 };
 
@@ -22,11 +22,77 @@ use crate::ipc::current_euid;
 use cortex_sys::proc::{self, ProcInfo};
 use std::collections::HashSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const MAX_PEER_ENV_BYTES: usize = 256 * 1024;
 pub const MAX_PEER_ANCESTOR_HOPS: usize = 8;
 const ORIGIN_TRACE_ENV_KEY: &str = "CORTEX_ORIGIN_TRACE_ID";
+
+/// Internal trace-scope prefixes reserved exclusively for server-side session classification
+/// and `SessionDedupCache` isolation (`ADR-20261222-29EB87`). Client-supplied `origin_trace_id`
+/// values matching any of these prefixes are always rejected fail-closed.
+pub const RESERVED_INTERNAL_TRACE_PREFIXES: &[&str] = &[
+    "__unverified_ancestry__:",
+    "__reauth__:",
+    "__reauth_sub__:",
+];
+
+/// Return `true` when `trace` (trimmed) starts with any reserved internal scope prefix.
+pub fn is_reserved_internal_trace_prefix(trace: &str) -> bool {
+    let trimmed = trace.trim();
+    RESERVED_INTERNAL_TRACE_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// Explicit 4-state OS peer ancestry classification decoupling human-only authority (Tier A),
+/// active scoped grant consumption and recall visibility (Tier B), and `PROVISIONAL`-only
+/// workspace-bound agent inputs (Tier C) (`ADR-0005`, `ADR-0027`, `ADR-20261222-29EB87`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerAncestryTier {
+    /// Tier A + B + C: zero `CORTEX_ORIGIN_TRACE_ID` across all inspected hops and a verified
+    /// non-orphan OS session root (`PeerTraceInspection::Clean`).
+    VerifiedHumanParent,
+    /// Tier C only (Tier B requires live-verified `ReauthSessionAttestation`; Tier A denied):
+    /// every same-UID hop up to PID 1 or Linux `systemd --user` succeeded with a clean
+    /// environment (`all_hops_env_clean == true`), with a distinct parent/ancestor host
+    /// (`root_candidate.pid != peer.pid`) carrying a start-time token and safe executable path.
+    CleanEnvOrphan { root_candidate: ProcInfo },
+    /// Quarantined subagent carrying explicit `CORTEX_ORIGIN_TRACE_ID` (`FoundTrace`).
+    QuarantinedSubagent { trace_id: String },
+    /// Unverifiable ancestry (`all_hops_env_clean == false`, direct self-reparenting, `> 8` hops,
+    /// cycles, env errors, foreign UIDs, deleted/unsafe exe, or missing peer credentials).
+    Unverified { reason: String },
+}
+
+/// Classify a completed [`PeerAncestryInspection`] into the 4-state [`PeerAncestryTier`].
+pub fn classify_peer_ancestry_tier(inspection: &PeerAncestryInspection) -> PeerAncestryTier {
+    match &inspection.verdict {
+        PeerTraceInspection::FoundTrace(trace) => PeerAncestryTier::QuarantinedSubagent {
+            trace_id: trace.clone(),
+        },
+        PeerTraceInspection::Clean => PeerAncestryTier::VerifiedHumanParent,
+        PeerTraceInspection::Unverified(reason) => {
+            if inspection.all_hops_env_clean
+                && let Some(peer) = inspection.chain.first()
+                && let Some(root_candidate) = inspection.orphan_reauth_candidate.as_ref()
+                && root_candidate.pid != peer.pid
+                && root_candidate
+                    .exe_path
+                    .as_deref()
+                    .is_some_and(|exe| !has_unsafe_exe_path(exe))
+            {
+                PeerAncestryTier::CleanEnvOrphan {
+                    root_candidate: root_candidate.clone(),
+                }
+            } else {
+                PeerAncestryTier::Unverified {
+                    reason: reason.clone(),
+                }
+            }
+        }
+    }
+}
 
 /// Outcome of OS-level inspection of a peer process and its ancestor tree for `CORTEX_ORIGIN_TRACE_ID`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,17 +195,33 @@ fn verify_pid1_root_chain(
     let peer = &chain[0];
     let parent = &chain[1];
     let root_ancestor = chain.last().expect("chain.len() >= 2");
-
-    // Explicitly reject detached `setsid()` orphan sessions (`tty_nr == 0`) reparented to PID 1.
-    if (is_detached_setsid_session(peer) || is_detached_setsid_session(parent))
-        && parent.ppid <= 1
-        && !is_trusted_session_root_with_home(
+    let root_trusted = is_trusted_session_root_with_home(
+        root_ancestor,
+        expected_uid,
+        platform,
+        extra_trusted_roots,
+        home_dir,
+    );
+    let parent_trusted = if parent.pid == root_ancestor.pid {
+        root_trusted
+    } else if parent.ppid <= 1
+        && (is_detached_setsid_session(peer) || is_detached_setsid_session(parent))
+    {
+        is_trusted_session_root_with_home(
             parent,
             expected_uid,
             platform,
             extra_trusted_roots,
             home_dir,
         )
+    } else {
+        false
+    };
+
+    // Explicitly reject detached `setsid()` orphan sessions (`tty_nr == 0`) reparented to PID 1.
+    if (is_detached_setsid_session(peer) || is_detached_setsid_session(parent))
+        && parent.ppid <= 1
+        && !parent_trusted
     {
         return PeerTraceInspection::Unverified(format!(
             "detached orphan session reparented to PID 1 (peer={}, parent={})",
@@ -147,28 +229,14 @@ fn verify_pid1_root_chain(
         ));
     }
 
-    if is_detached_setsid_session(root_ancestor)
-        && !is_trusted_session_root_with_home(
-            root_ancestor,
-            expected_uid,
-            platform,
-            extra_trusted_roots,
-            home_dir,
-        )
-    {
+    if is_detached_setsid_session(root_ancestor) && !root_trusted {
         return PeerTraceInspection::Unverified(format!(
             "detached orphan session at PID-1 ancestor PID {} (exe={:?})",
             root_ancestor.pid, root_ancestor.exe_path
         ));
     }
 
-    if !is_trusted_session_root_with_home(
-        root_ancestor,
-        expected_uid,
-        platform,
-        extra_trusted_roots,
-        home_dir,
-    ) {
+    if !root_trusted {
         return PeerTraceInspection::Unverified(format!(
             "untrusted PID-1 ancestor PID {} (exe={:?}, comm={:?}) at hop {}",
             root_ancestor.pid,
@@ -258,7 +326,7 @@ pub(crate) fn inspect_ancestry_with<I: ProcInspector>(
     extra_trusted_roots: &[String],
     inspector: &mut I,
 ) -> PeerTraceInspection {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = cortex_sys::uid::home_dir_for_uid(expected_uid);
     inspect_ancestry_with_home(
         peer_pid,
         daemon_pid,
@@ -450,11 +518,12 @@ pub fn inspect_peer_process_ancestry(peer_pid: u32) -> PeerAncestryInspection {
     {
         let extra_roots = load_admin_trusted_session_roots();
         let mut inspector = LiveOsInspector;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let expected_uid = current_euid();
+        let home = cortex_sys::uid::home_dir_for_uid(expected_uid);
         inspect_ancestry_detailed_with_home(
             peer_pid,
             std::process::id(),
-            current_euid(),
+            expected_uid,
             platform,
             &extra_roots,
             home.as_deref(),
@@ -516,5 +585,40 @@ pub fn inspect_current_process_origin_trace() -> Option<String> {
             Some(format!("__unverified_ancestry__:{reason}"))
         }
         PeerTraceInspection::Clean => None,
+    }
+}
+
+/// Inspect the current process and its OS ancestors for Tier-C `PROVISIONAL`-only client flows
+/// (`mcp-stdio`, `recall`, `ingest-hook`), deriving strictly from
+/// `classify_peer_ancestry_tier(&inspect_current_process_ancestry())` (`ADR-20261222-29EB87`).
+///
+/// Returns `None` for both `VerifiedHumanParent` and `CleanEnvOrphan` (letting the daemon and
+/// live offline grant classifiers enforce Tier-B `ReauthSessionAttestation` independently),
+/// `Some(trace_id)` for `QuarantinedSubagent`, and `Some("__unverified_ancestry__:<reason>")`
+/// for `Unverified`.
+pub fn inspect_current_process_tier_c_origin_trace() -> Option<String> {
+    let inspection = inspect_current_process_ancestry();
+    match classify_peer_ancestry_tier(&inspection) {
+        PeerAncestryTier::VerifiedHumanParent | PeerAncestryTier::CleanEnvOrphan { .. } => None,
+        PeerAncestryTier::QuarantinedSubagent { trace_id } => Some(trace_id),
+        PeerAncestryTier::Unverified { reason } => {
+            Some(format!("__unverified_ancestry__:{reason}"))
+        }
+    }
+}
+
+/// Fail-closed Tier-C process gate for `PROVISIONAL`-only agent inputs (`cortex_teach_rule`,
+/// `cortex_request_access`) derived from `classify_peer_ancestry_tier(&inspect_current_process_ancestry())`
+/// (`ADR-20261222-29EB87`).
+pub fn ensure_tier_c_provisional_process(cmd_label: &str) -> Result<(), String> {
+    let inspection = inspect_current_process_ancestry();
+    match classify_peer_ancestry_tier(&inspection) {
+        PeerAncestryTier::VerifiedHumanParent | PeerAncestryTier::CleanEnvOrphan { .. } => Ok(()),
+        PeerAncestryTier::QuarantinedSubagent { trace_id } => Err(format!(
+            "SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID={trace_id}) cannot invoke `{cmd_label}`."
+        )),
+        PeerAncestryTier::Unverified { reason } => Err(format!(
+            "SelfCorroborationForbidden: unable to verify clean process ancestry for `{cmd_label}` ({reason})."
+        )),
     }
 }

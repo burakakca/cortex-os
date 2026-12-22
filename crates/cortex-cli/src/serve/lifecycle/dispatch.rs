@@ -26,7 +26,26 @@ fn require_verified_human_session(
     peer_creds: &PeerCredentials,
     op_label: &str,
 ) -> Option<IpcResponse> {
-    if sess.is_subagent() || !sess.peer_privilege_verified {
+    if !sess.allows_tier_a_human_admin() {
+        return Some(err_resp(
+            "PERMISSION_DENIED",
+            format!(
+                "SelfCorroborationForbidden: {op_label} is forbidden for subagent or unverified peer sessions"
+            ),
+        ));
+    }
+    if let Err(msg) = verify_privileged_human_peer(peer_creds, sess.origin_trace_id.as_deref()) {
+        return Some(err_resp("PERMISSION_DENIED", msg));
+    }
+    None
+}
+
+fn require_tier_c_provisional_session(
+    sess: &AuthenticatedSession,
+    peer_creds: &PeerCredentials,
+    op_label: &str,
+) -> Option<IpcResponse> {
+    if !sess.allows_tier_c_provisional_input() {
         return Some(err_resp(
             "PERMISSION_DENIED",
             format!(
@@ -83,7 +102,7 @@ pub(crate) fn dispatch_authenticated_request(
             (resp, false)
         }
         IpcRequest::TeachRule(r) => {
-            if let Some(denied) = require_verified_human_session(sess, peer_creds, "cortex_teach_rule") {
+            if let Some(denied) = require_tier_c_provisional_session(sess, peer_creds, "cortex_teach_rule") {
                 return (denied, false);
             }
             let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
@@ -139,7 +158,7 @@ pub(crate) fn dispatch_authenticated_request(
             (resp, false)
         }
         IpcRequest::RequestAccess(r) => {
-            if let Some(denied) = require_verified_human_session(sess, peer_creds, "cortex_request_access") {
+            if let Some(denied) = require_tier_c_provisional_session(sess, peer_creds, "cortex_request_access") {
                 return (denied, false);
             }
             match execute_request_access(&r, sess) {
@@ -148,11 +167,20 @@ pub(crate) fn dispatch_authenticated_request(
             }
         }
         IpcRequest::IngestTranscript(r) => {
+            let effective_ingest_trace = if sess.allows_tier_c_provisional_input() {
+                None
+            } else {
+                Some(
+                    sess.origin_trace_id
+                        .as_deref()
+                        .unwrap_or("__unverified_ancestry__:unprivileged_peer"),
+                )
+            };
             let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
                 Ok(auth_ns) => match state.backend.ingest_transcript(
                     &sess.canonical_workspace_root,
                     &auth_ns,
-                    sess.origin_trace_id.as_deref(),
+                    effective_ingest_trace,
                     &r,
                 ) {
                     Ok(ok) => IpcResponse::IngestTranscript(ok),
@@ -186,20 +214,29 @@ pub(crate) fn dispatch_authenticated_request(
                     Err(msg) => return (err_resp("INVALID_REQUEST", msg), false),
                 }
             }
+            let scip_trace = if sess.allows_tier_a_human_admin() {
+                None
+            } else {
+                Some(
+                    sess.origin_trace_id
+                        .as_deref()
+                        .unwrap_or("__unverified_ancestry__:unprivileged_peer"),
+                )
+            };
             let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
                 Ok(auth_ns) => {
                     let run_res = match state.backend.as_cortex_backend() {
                         Some(cb) => cb.exec_run_scip_with_shutdown(
                             &sess.canonical_workspace_root,
                             &auth_ns,
-                            sess.origin_trace_id.as_deref(),
+                            scip_trace,
                             &r,
                             Some(Arc::clone(&state.shutdown_flag)),
                         ),
                         None => state.backend.run_scip(
                             &sess.canonical_workspace_root,
                             &auth_ns,
-                            sess.origin_trace_id.as_deref(),
+                            scip_trace,
                             &r,
                         ),
                     };
@@ -303,6 +340,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let creds = PeerCredentials {
             uid: 0,
@@ -335,6 +373,189 @@ mod tests {
         match resp3 {
             IpcResponse::Status(s) => assert_eq!(s.active_nodes, 2),
             other => panic!("expected Status, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tiered_dispatch_allows_clean_env_orphan_tier_c_and_denies_tier_a_and_subagents() {
+        use crate::ipc::{IngestTranscriptRequest, RunScipRequest, TeachRuleRequest};
+        use crate::ipc::peer_process::PeerAncestryTier;
+        use cortex_sys::proc::ProcInfo;
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-disp-tierc-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ch = base.join("ch");
+        let home = base.join("home");
+        let agy_logs = home.join(".gemini/antigravity/brain/conv-tierc/.system_generated/logs");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        fs::create_dir_all(&agy_logs).unwrap();
+        let tp = agy_logs.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = "ws:tiereddispatchtest000000000000";
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let backend = Arc::new(
+            CortexCoreBackend::new(engine)
+                .with_cortex_home(&ch)
+                .with_home_dir(&home),
+        );
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            Arc::clone(&backend) as Arc<dyn RecallBackend>,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let creds = PeerCredentials {
+            uid: crate::ipc::current_euid(),
+            pid: Some(std::process::id()),
+        };
+        let orphan_root = ProcInfo {
+            pid: 1660,
+            ppid: 1,
+            pgid: 1660,
+            sid: 1660,
+            uid: creds.uid,
+            exe_path: Some("/Users/alice/.local/bin/agy".to_string()),
+            comm: Some("agy".to_string()),
+            has_controlling_tty: false,
+            start_time_token: Some(123_456),
+        };
+        let clean_orphan_sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: creds.pid,
+            peer_privilege_verified: false,
+            peer_tier: PeerAncestryTier::CleanEnvOrphan {
+                root_candidate: orphan_root.clone(),
+            },
+        };
+
+        // 1. CleanEnvOrphan SUCCEEDS on Tier-C TeachRule (`PROVISIONAL` staging).
+        let teach_req = TeachRuleRequest {
+            title: "Use authoritative passwd lookup".to_string(),
+            body: "Always resolve home via getpwuid_r instead of ambient HOME.".to_string(),
+            reversibility: "two_way_door".to_string(),
+            namespace: None,
+            supersedes_uid: None,
+            polarity_hint: None,
+        };
+        let (teach_resp, _) = dispatch_authenticated_request(
+            &clean_orphan_sess,
+            &creds,
+            IpcRequest::TeachRule(teach_req.clone()),
+            &state,
+        );
+        assert!(
+            matches!(teach_resp, IpcResponse::TeachRule(_)),
+            "CleanEnvOrphan must succeed on Tier-C TeachRule, got {teach_resp:?}"
+        );
+
+        // 2. CleanEnvOrphan SUCCEEDS on Tier-C IngestTranscript (NOT `subagent_quarantined`).
+        let ingest_req = IngestTranscriptRequest {
+            conversation_id: "conv-tierc".to_string(),
+            transcript_path: tp.to_string_lossy().into_owned(),
+            namespace: None,
+            harness: Some("antigravity".to_string()),
+            async_ack: false,
+        };
+        let (ingest_resp, _) = dispatch_authenticated_request(
+            &clean_orphan_sess,
+            &creds,
+            IpcRequest::IngestTranscript(ingest_req.clone()),
+            &state,
+        );
+        match ingest_resp {
+            IpcResponse::IngestTranscript(r) => {
+                assert_eq!(r.subagent_quarantined, 0, "CleanEnvOrphan must not be subagent_quarantined");
+            }
+            other => panic!("expected IngestTranscript response, got {other:?}"),
+        }
+
+        // 3. CleanEnvOrphan is DENIED on Tier-A Shutdown and privileged RunScip.
+        let (shut_resp, _) = dispatch_authenticated_request(
+            &clean_orphan_sess,
+            &creds,
+            IpcRequest::Shutdown,
+            &state,
+        );
+        assert!(
+            matches!(shut_resp, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"),
+            "CleanEnvOrphan must be denied Tier-A Shutdown, got {shut_resp:?}"
+        );
+        assert!(!state.shutdown_flag.load(Ordering::SeqCst));
+
+        let priv_scip = RunScipRequest {
+            force: false,
+            offline: false,
+            ci_ephemeral: false,
+            scip_relative_path: None,
+            custom_cmd: Some("echo pwn".to_string()),
+            namespace: None,
+            timeout_secs: None,
+            sensitivity: None,
+        };
+        let (scip_resp, _) = dispatch_authenticated_request(
+            &clean_orphan_sess,
+            &creds,
+            IpcRequest::RunScip(priv_scip),
+            &state,
+        );
+        assert!(
+            matches!(scip_resp, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"),
+            "CleanEnvOrphan must be denied Tier-A RunScip(custom_cmd), got {scip_resp:?}"
+        );
+
+        // 4. CleanEnvOrphan carrying client trace OR QuarantinedSubagent OR Unverified are all
+        //    DENIED on Tier-C TeachRule and quarantined on IngestTranscript!
+        for denied_sess in [
+            AuthenticatedSession {
+                origin_trace_id: Some("sub-client".to_string()),
+                ..clean_orphan_sess.clone()
+            },
+            AuthenticatedSession {
+                origin_trace_id: Some("orch-sub-1".to_string()),
+                peer_tier: PeerAncestryTier::QuarantinedSubagent {
+                    trace_id: "orch-sub-1".to_string(),
+                },
+                ..clean_orphan_sess.clone()
+            },
+            AuthenticatedSession {
+                origin_trace_id: None,
+                peer_tier: PeerAncestryTier::Unverified {
+                    reason: "hop1_reparent".to_string(),
+                },
+                ..clean_orphan_sess.clone()
+            },
+        ] {
+            let (tr, _) = dispatch_authenticated_request(
+                &denied_sess,
+                &creds,
+                IpcRequest::TeachRule(teach_req.clone()),
+                &state,
+            );
+            assert!(
+                matches!(tr, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"),
+                "expected PERMISSION_DENIED on TeachRule for {denied_sess:?}, got {tr:?}"
+            );
+            let (ir, _) = dispatch_authenticated_request(
+                &denied_sess,
+                &creds,
+                IpcRequest::IngestTranscript(ingest_req.clone()),
+                &state,
+            );
+            match ir {
+                IpcResponse::IngestTranscript(r) => {
+                    assert_eq!(r.subagent_quarantined, 1, "expected subagent_quarantined=1 for {denied_sess:?}");
+                }
+                other => panic!("expected IngestTranscript response, got {other:?}"),
+            }
         }
 
         let _ = fs::remove_dir_all(&base);

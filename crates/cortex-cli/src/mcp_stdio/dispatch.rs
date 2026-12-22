@@ -432,6 +432,9 @@ where
                     Some(json!({ "code": "PermissionDenied", "origin_trace_id": trace_id })),
                 );
             }
+            if let Err(msg) = crate::ipc::peer_process::ensure_tier_c_provisional_process("cortex_teach_rule") {
+                return jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, msg, Some(json!({ "code": "PermissionDenied" })));
+            }
             if let Err(msg) = validate_allowed_argument_keys(
                 args,
                 &["title", "body", "reversibility", "namespace", "supersedes_uid", "polarity_hint"],
@@ -563,7 +566,7 @@ where
                     Some(json!({ "code": "PermissionDenied", "origin_trace_id": trace_id })),
                 );
             }
-            if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex_request_access") {
+            if let Err(msg) = crate::ipc::peer_process::ensure_tier_c_provisional_process("cortex_request_access") {
                 return jsonrpc_err(
                     id,
                     JSONRPC_PERMISSION_DENIED,

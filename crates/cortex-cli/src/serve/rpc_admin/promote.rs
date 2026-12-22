@@ -37,7 +37,7 @@ pub fn handle_promote_challenge(
     let backend = backend_from_state(state)?;
     let caller = PromoteCallerContext::UdsPeer {
         peer_pid,
-        peer_privilege_verified: session.peer_privilege_verified,
+        peer_privilege_verified: session.allows_tier_a_human_admin(),
         origin_trace_id: session.origin_trace_id.as_deref(),
     };
     handle_promote_challenge_with_backend(
@@ -150,7 +150,7 @@ pub fn handle_promote_commit(
     let backend = backend_from_state(state)?;
     let caller = PromoteCallerContext::UdsPeer {
         peer_pid,
-        peer_privilege_verified: session.peer_privilege_verified,
+        peer_privilege_verified: session.allows_tier_a_human_admin(),
         origin_trace_id: session.origin_trace_id.as_deref(),
     };
     handle_promote_commit_with_backend(

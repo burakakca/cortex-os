@@ -362,6 +362,7 @@ fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail
         origin_trace_id: None,
         peer_pid: self_pid,
         peer_privilege_verified: true,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
     };
     let subagent_session = AuthenticatedSession {
         canonical_workspace_root: ws.clone(),
@@ -370,6 +371,9 @@ fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail
         origin_trace_id: Some("trace-subagent-99".to_string()),
         peer_pid: self_pid,
         peer_privilege_verified: false,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::QuarantinedSubagent {
+            trace_id: "trace-subagent-99".to_string(),
+        },
     };
     let unverified_session = AuthenticatedSession {
         canonical_workspace_root: ws.clone(),
@@ -378,6 +382,9 @@ fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail
         origin_trace_id: None,
         peer_pid: self_pid,
         peer_privilege_verified: false,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::Unverified {
+            reason: "unverified_test".to_string(),
+        },
     };
 
     // `#14`: Admin overview & pending HITL see ONLY `proj:test` (1 rule + 1 const = 2 pending, NOT foreign!).

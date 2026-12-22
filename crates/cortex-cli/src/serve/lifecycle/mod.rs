@@ -8,7 +8,8 @@ mod dispatch;
 use super::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX;
 use super::{AuthenticatedSession, DaemonConfig, DaemonState};
 use crate::ipc::peer_process::{
-    inspect_peer_process_origin_trace, PeerCredentials, PeerTraceInspection,
+    PeerAncestryTier, PeerCredentials, classify_peer_ancestry_tier, inspect_peer_process_ancestry,
+    is_reserved_internal_trace_prefix,
 };
 use crate::ipc::{
     activate_launchd_listener, bind_unix_socket_0600, bind_unix_socket_0600_locked,
@@ -199,25 +200,75 @@ pub fn validate_hello_frame_with_peer(
         .map(ToOwned::to_owned);
 
     let peer_pid = peer_creds.and_then(|c| c.pid);
-    let (os_peer_trace, os_clean) = match peer_pid {
-        Some(pid) => match inspect_peer_process_origin_trace(pid) {
-            PeerTraceInspection::FoundTrace(trace) => (Some(trace), false),
-            PeerTraceInspection::Clean => (None, true),
-            PeerTraceInspection::Unverified(reason) => (
-                Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
+    let os_tier = match peer_pid {
+        Some(pid) => {
+            let inspection = inspect_peer_process_ancestry(pid);
+            classify_peer_ancestry_tier(&inspection)
+        }
+        None => PeerAncestryTier::Unverified {
+            reason: "missing_peer_pid".to_string(),
+        },
+    };
+
+    // OS ancestry verdict takes strict precedence over client-supplied trace so an unverified or
+    // unattested peer can NEVER spoof `HelloFrame.origin_trace_id` (or reserved internal prefixes)
+    // to gain subagent grants or collide on `SessionDedupCache` keys (`ADR-0027`, `ADR-20261222-29EB87`).
+    let (peer_tier, origin_trace_id, peer_privilege_verified) = match os_tier {
+        PeerAncestryTier::Unverified { reason } => (
+            PeerAncestryTier::Unverified {
+                reason: reason.clone(),
+            },
+            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
+            false,
+        ),
+        PeerAncestryTier::QuarantinedSubagent { trace_id } => (
+            PeerAncestryTier::QuarantinedSubagent {
+                trace_id: trace_id.clone(),
+            },
+            Some(trace_id),
+            false,
+        ),
+        PeerAncestryTier::CleanEnvOrphan { root_candidate } => match client_trace {
+            None => (
+                PeerAncestryTier::CleanEnvOrphan { root_candidate },
+                None,
+                false,
+            ),
+            Some(ref t) if is_reserved_internal_trace_prefix(t) => (
+                PeerAncestryTier::Unverified {
+                    reason: "reserved_client_trace".to_string(),
+                },
+                Some(format!(
+                    "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
+                )),
+                false,
+            ),
+            Some(t) => (
+                PeerAncestryTier::CleanEnvOrphan { root_candidate },
+                Some(t),
                 false,
             ),
         },
-        None => (
-            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}missing_peer_pid")),
-            false,
-        ),
+        PeerAncestryTier::VerifiedHumanParent => match client_trace {
+            None => (PeerAncestryTier::VerifiedHumanParent, None, true),
+            Some(ref t) if is_reserved_internal_trace_prefix(t) => (
+                PeerAncestryTier::Unverified {
+                    reason: "reserved_client_trace".to_string(),
+                },
+                Some(format!(
+                    "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
+                )),
+                false,
+            ),
+            Some(t) => (
+                PeerAncestryTier::QuarantinedSubagent {
+                    trace_id: t.clone(),
+                },
+                Some(t),
+                false,
+            ),
+        },
     };
-
-    // OS ancestry verdict takes strict precedence over client-supplied trace so an unverified
-    // peer/orphan can NEVER spoof `HelloFrame.origin_trace_id` to read subagent grants (`ADR-0027`).
-    let origin_trace_id = os_peer_trace.or(client_trace);
-    let peer_privilege_verified = os_clean && origin_trace_id.is_none();
 
     Ok(AuthenticatedSession {
         canonical_workspace_root: resolved_repo_root,
@@ -226,6 +277,7 @@ pub fn validate_hello_frame_with_peer(
         origin_trace_id,
         peer_pid,
         peer_privilege_verified,
+        peer_tier,
     })
 }
 
@@ -735,6 +787,88 @@ mod tests {
             state.shutdown_flag.store(true, Ordering::SeqCst);
             server_handle.await.expect("server join");
         });
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_hello_frame_downgrades_reserved_internal_prefixes_to_unverified() {
+        use crate::ipc::{PROTOCOL_VERSION, compute_binary_build_hash, ensure_ws_cap_token_at_path};
+        use crate::serve::CortexCoreBackend;
+        use cortex_core::CortexEngine;
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-hello-respref-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let git_cortex = ws.join(".git/cortex");
+        fs::create_dir_all(&git_cortex).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let tok_path = ws_canon.join(".git/cortex/ws_cap.token");
+        let tok = ensure_ws_cap_token_at_path(&tok_path).expect("ws_cap token");
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let backend = Arc::new(CortexCoreBackend::new(engine));
+        let active_model_id = backend.active_model_id().to_string();
+        let ws_clone = ws_canon.clone();
+        let tok_clone = tok_path.clone();
+        let state = DaemonState::new(
+            DaemonConfig {
+                socket_path: base.join("test.sock"),
+                expected_version: PROTOCOL_VERSION.to_string(),
+                expected_build_hash: compute_binary_build_hash().to_string(),
+                ..DaemonConfig::default()
+            },
+            backend,
+            Arc::new(move |_: &Path| Ok((ws_clone.clone(), tok_clone.clone()))),
+        );
+
+        let self_creds = PeerCredentials {
+            uid: crate::ipc::current_euid(),
+            pid: Some(std::process::id()),
+        };
+
+        for reserved in [
+            "__unverified_ancestry__:spoof",
+            "__reauth__:REAUTH-1234",
+            "__reauth_sub__:REAUTH-1234:sub",
+        ] {
+            let hello = HelloFrame {
+                version: PROTOCOL_VERSION.to_string(),
+                build_hash: compute_binary_build_hash().to_string(),
+                schema_version: SCHEMA_VERSION.to_string(),
+                model_id: active_model_id.clone(),
+                canonical_workspace_root: ws_canon.to_string_lossy().into_owned(),
+                ws_cap_token: tok.clone(),
+                egress_mode: Some("cloud_llm".to_string()),
+                origin_trace_id: Some(reserved.to_string()),
+            };
+            let sess = validate_hello_frame_with_peer(&hello, &state, Some(self_creds))
+                .expect("HELLO with reserved prefix returns Unverified session");
+            assert!(
+                !sess.peer_privilege_verified,
+                "reserved prefix {reserved} must not verify privilege"
+            );
+            assert!(
+                !sess.allows_tier_a_human_admin(),
+                "reserved prefix {reserved} must fail Tier A"
+            );
+            assert!(
+                !sess.allows_tier_c_provisional_input(),
+                "reserved prefix {reserved} must fail Tier C"
+            );
+            assert!(
+                matches!(sess.peer_tier, PeerAncestryTier::Unverified { .. }),
+                "reserved prefix {reserved} must downgrade to Unverified, got {:?}",
+                sess.peer_tier
+            );
+            assert!(
+                sess.origin_trace_id
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with(UNVERIFIED_ANCESTRY_TRACE_PREFIX)),
+                "reserved prefix {reserved} must rewrite origin_trace_id to __unverified_ancestry__:*"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
