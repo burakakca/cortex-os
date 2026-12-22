@@ -21,6 +21,9 @@ use std::hash::Hash;
 use std::io::Read;
 use std::path::Path;
 
+pub use crate::scip_ingest_format::{
+    truncate_symbol_summary_clean, truncate_symbol_summary_clean_at_limit,
+};
 pub use crate::scip_query::count_matched_explicit_scip_targets;
 pub(crate) use crate::scip_query::{
     CodeSearchQuerySpec, analyze_code_search_query, extract_path_segments_for_df,
@@ -59,13 +62,24 @@ pub fn strip_scip_symbol_prefix(symbol: &str) -> &str {
             i += 1;
         }
     }
-    let (mut in_ticks, mut last_space_end) = (false, None);
+    let (mut in_ticks, mut angle_depth, mut bracket_depth, mut last_space_end) =
+        (false, 0usize, 0usize, None);
+    let mut prev_ch = '\0';
     for (idx, ch) in trimmed.char_indices() {
         match ch {
             '`' => in_ticks = !in_ticks,
-            ' ' if !in_ticks => last_space_end = Some(idx + 1),
+            '<' if !in_ticks => angle_depth += 1,
+            '>' if !in_ticks && !matches!(prev_ch, '-' | '=') => {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            '[' if !in_ticks => bracket_depth += 1,
+            ']' if !in_ticks => bracket_depth = bracket_depth.saturating_sub(1),
+            ' ' if !in_ticks && angle_depth == 0 && bracket_depth == 0 => {
+                last_space_end = Some(idx + 1);
+            }
             _ => {}
         }
+        prev_ch = ch;
     }
     match last_space_end {
         Some(pos) if pos < trimmed.len() => trimmed[pos..].trim(),
@@ -95,15 +109,31 @@ pub fn is_synthetic_rust_slice_impl_symbol(symbol: &str, display_name: &str, kin
     (stripped.contains("/impl#[") || stripped.starts_with("impl#[")) && stripped.ends_with(']')
 }
 
-fn parse_scip_relation_parts(raw: &str) -> (&str, &str, &str) {
+fn parse_scip_relation_parts(raw: &str) -> (&str, &str, &str, bool) {
     let trimmed = raw.trim();
-    let (rel_kind, rhs) = trimmed
-        .split_once(" -> ")
-        .map_or(("", trimmed), |(k, r)| (k.trim(), r.trim()));
-    let (dst_file, dst_sym) = rhs
-        .split_once("::")
-        .map_or(("", rhs), |(f, s)| (f.trim(), s.trim()));
-    (rel_kind, dst_file, dst_sym)
+    if let Some((k, r)) = trimmed.split_once(" -> ") {
+        let rhs = r.trim();
+        let (dst_file, dst_sym) = rhs
+            .split_once("::")
+            .map_or(("", rhs), |(f, s)| (f.trim(), s.trim()));
+        return (k.trim(), dst_file, dst_sym, true);
+    }
+    for prefix in [
+        "CALLS ",
+        "REFERENCES ",
+        "IMPLEMENTS ",
+        "EXPORTS ",
+        "TYPE_DEF ",
+        "TYPE_REF ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let target = rest.trim();
+            if !target.is_empty() {
+                return (prefix.trim(), "", target, false);
+            }
+        }
+    }
+    ("", "", trimmed, false)
 }
 
 /// Returns `true` when `rel` (`"REL_KIND -> DST_FILE::DST_SYMBOL"`) points to an `<external>`
@@ -112,7 +142,7 @@ fn parse_scip_relation_parts(raw: &str) -> (&str, &str, &str) {
 /// noise in `<code_symbols>` and `code_anchors`. Preserves ALL in-workspace relations and
 /// non-stdlib third-party crates/modules/packages.
 pub fn is_noisy_stdlib_external_relation(rel: &str) -> bool {
-    let (_, dst_file, dst_sym) = parse_scip_relation_parts(rel);
+    let (_, dst_file, dst_sym, _) = parse_scip_relation_parts(rel);
     if dst_file != "<external>" {
         return false;
     }
@@ -124,6 +154,14 @@ pub fn is_noisy_stdlib_external_relation(rel: &str) -> bool {
         || lower.starts_with("rust-analyzer cargo alloc ")
         || lower.starts_with("rust-analyzer cargo std ")
         || lower.starts_with("rust-analyzer cargo proc_macro ")
+        || lower.starts_with("rust-analyzer cargo test ")
+        || lower.starts_with("rust-analyzer cargo std_detect ")
+        || lower.starts_with("scip-rust cargo core ")
+        || lower.starts_with("scip-rust cargo alloc ")
+        || lower.starts_with("scip-rust cargo std ")
+        || lower.starts_with("scip-rust cargo proc_macro ")
+        || lower.starts_with("scip-rust cargo test ")
+        || lower.starts_with("scip-rust cargo std_detect ")
         || lower.starts_with("core/")
         || lower.starts_with("alloc/")
         || lower.starts_with("std/")
@@ -134,19 +172,101 @@ pub fn is_noisy_stdlib_external_relation(rel: &str) -> bool {
         || lower.starts_with("builtins/")
         || lower.contains("/builtins/")
         || lower.starts_with("scip-python python stdlib ")
+        || (lower.starts_with("scip-python python python ") && lower.contains(" builtins/"))
         || lower.starts_with("scip-go gomod github.com/golang/go ")
         || lower.starts_with("scip-go gomod std ")
         || lower.starts_with("builtin/")
+}
+
+fn replace_hash_outside_ticks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut in_ticks = false;
+    for ch in s.chars() {
+        match ch {
+            '`' => {
+                in_ticks = !in_ticks;
+                out.push(ch);
+            }
+            '#' if !in_ticks => out.push_str("::"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Rewrite Rust SCIP `impl#[Type]member()` / `impl#[`Vec<T, A>`]len()` / `impl#[Type][Trait]m()`
+/// segments into idiomatic `Type::member()` form (or `Type` when no member follows `]`),
+/// preserving nested brackets and replacing remaining non-impl `#` outside backticks with `::`.
+fn format_descriptor_tail(tail: &str) -> String {
+    let mut out = String::with_capacity(tail.len() + 8);
+    let bytes = tail.as_bytes();
+    let mut in_ticks = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !in_ticks
+            && tail[i..].starts_with("impl#[")
+            && (i == 0 || matches!(bytes[i - 1], b'/' | b'#' | b':'))
+        {
+            let open_bracket = i + "impl#".len();
+            if let Some(close_bracket) =
+                crate::scip_ingest_format::find_matching_close_bracket_outside_ticks(
+                    tail,
+                    open_bracket,
+                )
+            {
+                let raw_type = &tail[open_bracket + 1..close_bracket];
+                let clean_type = crate::scip_ingest_format::unwrap_scip_backticks(raw_type);
+                out.push_str(&clean_type);
+                let mut cursor = close_bracket + 1;
+                while cursor < bytes.len() && bytes[cursor] == b'[' {
+                    if let Some(next_close) =
+                        crate::scip_ingest_format::find_matching_close_bracket_outside_ticks(
+                            tail, cursor,
+                        )
+                    {
+                        cursor = next_close + 1;
+                    } else {
+                        break;
+                    }
+                }
+                let rest = &tail[cursor..];
+                if !clean_type.is_empty()
+                    && !rest.is_empty()
+                    && !rest.starts_with('/')
+                    && !rest.starts_with('#')
+                    && !rest.starts_with("::")
+                {
+                    out.push_str("::");
+                }
+                i = cursor;
+                continue;
+            }
+        }
+        let ch = tail[i..].chars().next().unwrap_or('\0');
+        match ch {
+            '`' => {
+                in_ticks = !in_ticks;
+                out.push(ch);
+            }
+            '#' if !in_ticks => out.push_str("::"),
+            _ => out.push(ch),
+        }
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn shorten_scip_descriptor(desc: &str) -> String {
     let clean = desc.trim_end_matches(['.', '#', ':']);
     let mut slash_positions = Vec::new();
     let mut in_ticks = false;
+    let mut bracket_depth = 0usize;
     for (idx, ch) in clean.char_indices() {
         match ch {
             '`' => in_ticks = !in_ticks,
-            '/' if !in_ticks => slash_positions.push(idx),
+            '[' if !in_ticks => bracket_depth += 1,
+            ']' if !in_ticks => bracket_depth = bracket_depth.saturating_sub(1),
+            '/' if !in_ticks && bracket_depth == 0 => slash_positions.push(idx),
             _ => {}
         }
     }
@@ -155,7 +275,11 @@ fn shorten_scip_descriptor(desc: &str) -> String {
     } else {
         clean
     };
-    tail.replace('#', "::")
+    if tail.contains("impl#[") {
+        format_descriptor_tail(tail)
+    } else {
+        replace_hash_outside_ticks(tail)
+    }
 }
 
 fn is_low_signal_relation_target(short_sym: &str) -> bool {
@@ -163,6 +287,7 @@ fn is_low_signal_relation_target(short_sym: &str) -> bool {
     if trimmed.is_empty()
         || !trimmed.chars().any(char::is_alphanumeric)
         || trimmed.starts_with("local ")
+        || trimmed.chars().all(|c| c.is_ascii_digit())
     {
         return true;
     }
@@ -173,28 +298,36 @@ fn is_low_signal_relation_target(short_sym: &str) -> bool {
 }
 
 fn compact_scip_relation_label(raw: &str) -> String {
-    let (rel_kind, _, dst_sym) = parse_scip_relation_parts(raw);
-    let desc = strip_scip_symbol_prefix(dst_sym);
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (rel_kind, _, dst_sym, is_raw_arrow) = parse_scip_relation_parts(&single_line);
+    let trimmed_dst = dst_sym.trim();
+    if trimmed_dst.starts_with("local ") {
+        return String::new();
+    }
+    let desc = if is_raw_arrow
+        || trimmed_dst.starts_with("rust-analyzer ")
+        || trimmed_dst.starts_with("scip-")
+    {
+        strip_scip_symbol_prefix(trimmed_dst)
+    } else {
+        trimmed_dst
+    };
     let short_sym = shorten_scip_descriptor(desc);
-    if is_low_signal_relation_target(&short_sym) {
+    let clean_sym = short_sym.split_whitespace().collect::<Vec<_>>().join(" ");
+    if is_low_signal_relation_target(&clean_sym) {
         String::new()
     } else if rel_kind.is_empty() {
-        short_sym
+        clean_sym
     } else {
-        format!("{rel_kind} {short_sym}")
+        format!("{rel_kind} {clean_sym}")
     }
 }
 
-/// Format outgoing SCIP relations into a compact, workspace-first, stdlib-filtered summary string
-/// (`""` when empty, otherwise `"relations: <label1>, <label2>, ..."` capped to `max_items` and
-/// `max_bytes` UTF-8 bytes). Preserves backticked generic descriptors containing spaces.
-pub fn format_compact_scip_relations(
-    outgoing: &[String],
-    max_items: usize,
-    max_bytes: usize,
-) -> String {
-    if outgoing.is_empty() || max_items == 0 || max_bytes == 0 {
-        return String::new();
+/// Extract compact, workspace-first, stdlib-filtered, deduplicated SCIP relation labels
+/// (up to `max_items`) without joining or byte-truncating them.
+pub fn compact_scip_relation_labels(outgoing: &[String], max_items: usize) -> Vec<String> {
+    if outgoing.is_empty() || max_items == 0 {
+        return Vec::new();
     }
     let mut workspace_rels = Vec::new();
     let mut external_rels = Vec::new();
@@ -202,7 +335,7 @@ pub fn format_compact_scip_relations(
         if is_noisy_stdlib_external_relation(raw) {
             continue;
         }
-        let (_, dst_file, _) = parse_scip_relation_parts(raw);
+        let (_, dst_file, _, _) = parse_scip_relation_parts(raw);
         if dst_file != "<external>" {
             workspace_rels.push(raw.as_str());
         } else {
@@ -221,6 +354,21 @@ pub fn format_compact_scip_relations(
             }
         }
     }
+    labels
+}
+
+/// Format outgoing SCIP relations into a compact, workspace-first, stdlib-filtered summary string
+/// (`""` when empty, otherwise `"relations: <label1>, <label2>, ..."` capped to `max_items` and
+/// `max_bytes` UTF-8 bytes).
+pub fn format_compact_scip_relations(
+    outgoing: &[String],
+    max_items: usize,
+    max_bytes: usize,
+) -> String {
+    if outgoing.is_empty() || max_items == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    let labels = compact_scip_relation_labels(outgoing, max_items);
     if labels.is_empty() {
         return String::new();
     }
@@ -886,10 +1034,10 @@ mod tests {
         let compact = format_compact_scip_relations(&mixed, 3, 200);
         assert!(compact.starts_with("relations: "));
         assert!(
-            compact.contains("impl::[`Vec<T, A>`]len()"),
-            "backticked generic with spaces must stay intact: {compact}"
+            compact.contains("vec/Vec<T, A>::len()"),
+            "generic impl descriptor must format cleanly with spaces preserved: {compact}"
         );
-        assert!(!compact.contains("A>`]len") || compact.contains("Vec<T, A>"));
+        assert!(!compact.contains("impl::["));
         assert!(!compact.contains("rust-lang/rust/library/alloc"));
         let ws_pos = compact.find("db/SqlitePool::acquire()").expect("ws rel");
         let ext_pos = compact.find("sqlx::query_as").expect("ext rel");
@@ -929,8 +1077,12 @@ mod tests {
         let compact = format_compact_scip_relations(&long_rels, 3, 110);
         assert!(compact.starts_with("relations: "));
         assert!(
-            compact.contains("queries/impl::[AdminReadStore]overview_for_namespace()"),
+            compact.contains("queries/AdminReadStore::overview_for_namespace()"),
             "first whole relation must survive: {compact}"
+        );
+        assert!(
+            !compact.contains("impl::["),
+            "Rust impl descriptor must not leak impl::[ syntax: {compact}"
         );
         assert!(
             !compact.contains("detailed"),
@@ -1220,5 +1372,125 @@ mod tests {
             "ProjectMarkerKind",
             "Enum",
         ));
+    }
+
+    #[test]
+    fn relation_pruning_drops_local_handles_nested_impl_brackets_and_parses_compact_inputs() {
+        // Local relations must be filtered before prefix stripping (never rendering `REFERENCES 0`).
+        let locals = vec![
+            "REFERENCES -> src/a.rs::local 0".to_string(),
+            "CALLS -> src/a.rs::local 42".to_string(),
+        ];
+        assert!(format_compact_scip_relations(&locals, 3, 160).is_empty());
+
+        // Real scip-python and scip-rust stdlib formats must be filtered.
+        for noisy in [
+            "CALLS -> <external>::scip-python python python 3.12 builtins/str#",
+            "CALLS -> <external>::scip-rust cargo std 1.80.0 fs/read().",
+            "CALLS -> <external>::scip-rust cargo core 1.80.0 option/Option#",
+            "CALLS -> <external>::rust-analyzer cargo std_detect 1.80.0 arch/detect().",
+            "CALLS -> <external>::rust-analyzer cargo test 1.80.0 bench/black_box().",
+        ] {
+            assert!(
+                is_noisy_stdlib_external_relation(noisy),
+                "expected stdlib filter to match `{noisy}`"
+            );
+        }
+
+        // Nested impl brackets, trait impls, bare impls, and compact strings without `->`.
+        assert_eq!(
+            shorten_scip_descriptor("core/slice/impl#[[T]]iter()."),
+            "slice/[T]::iter()"
+        );
+        assert_eq!(
+            shorten_scip_descriptor("my/impl#[`Buf<[u8; 32]>`]verify()."),
+            "my/Buf<[u8; 32]>::verify()"
+        );
+        assert_eq!(
+            shorten_scip_descriptor("queries/impl#[AdminReadStore][Display]fmt()."),
+            "queries/AdminReadStore::fmt()"
+        );
+        assert_eq!(
+            shorten_scip_descriptor("mod/impl#[AdminReadStore]"),
+            "mod/AdminReadStore"
+        );
+        assert_eq!(
+            compact_scip_relation_label("CALLS db/SqlitePool::acquire()"),
+            "CALLS db/SqlitePool::acquire()"
+        );
+        // Idempotent compaction on already-compact generic relations containing spaces.
+        assert_eq!(
+            compact_scip_relation_label("CALLS vec/Vec<T, A>::len()"),
+            "CALLS vec/Vec<T, A>::len()"
+        );
+        assert_eq!(
+            compact_scip_relation_label("CALLS my/Buf<[u8; 32]>::verify()"),
+            "CALLS my/Buf<[u8; 32]>::verify()"
+        );
+        // Avoid double colons and nested-bracket slash splitting.
+        assert_eq!(
+            shorten_scip_descriptor("mod/impl#[Foo]#bar()"),
+            "mod/Foo::bar()"
+        );
+        assert_eq!(
+            shorten_scip_descriptor("mod/impl#[Foo]::bar()"),
+            "mod/Foo::bar()"
+        );
+        assert_eq!(
+            shorten_scip_descriptor("a/b/impl#[crate/sub/Type]run()."),
+            "b/crate/sub/Type::run()"
+        );
+        assert_eq!(
+            shorten_scip_descriptor("mod/impl#[`Foo` + `Bar`]m()"),
+            "mod/`Foo` + `Bar`::m()"
+        );
+    }
+
+    #[test]
+    fn truncate_symbol_summary_clean_balances_delimiters_and_strips_connectors() {
+        // Collapses newlines even when already under max_bytes.
+        assert_eq!(
+            truncate_symbol_summary_clean("Line 1\n\n  Line 2", 200),
+            "Line 1 Line 2"
+        );
+        // Parens inside inline backticks must not be counted as unclosed parens.
+        assert_eq!(
+            truncate_symbol_summary_clean(
+                "Matches opening `(` delimiter and processes all tokens",
+                35
+            ),
+            "Matches opening `(` delimiter..."
+        );
+        // Unclosed inline code span walks back cleanly before the opening backtick.
+        let backed = truncate_symbol_summary_clean(
+            "Validates `long_code_span with spaces` across nodes",
+            28,
+        );
+        assert_eq!(backed, "Validates...");
+        assert_eq!(backed.bytes().filter(|&b| b == b'`').count() % 2, 0);
+
+        // Leading unclosed backtick span closes cleanly within exact max_bytes bound.
+        let closed = truncate_symbol_summary_clean("`very_long_code span` more text", 20);
+        assert!(closed.len() <= 20, "overflowed 20 bytes: {closed:?}");
+        assert_eq!(closed.bytes().filter(|&b| b == b'`').count() % 2, 0);
+        assert_eq!(closed, "`very_long_code`...");
+
+        // Single-loop trailing connector cleanup eliminates `....`, `,...`, `: -...`.
+        assert_eq!(
+            truncate_symbol_summary_clean("Enforces strict checks: - foo bar baz", 28),
+            "Enforces strict checks..."
+        );
+        assert_eq!(
+            truncate_symbol_summary_clean("First sentence. (see details in docs)", 24),
+            "First sentence..."
+        );
+        // CJK spaceless prose truncates cleanly instead of dropping to empty.
+        let jp = "日本語のトークン処理を実行し、すべての構成要素を検証してから結果を返す関数です。";
+        let jp_cut = truncate_symbol_summary_clean(jp, 60);
+        assert!(!jp_cut.is_empty(), "CJK summary must not drop to empty");
+        assert!(jp_cut.len() <= 60, "CJK summary overflowed: {jp_cut:?}");
+        assert!(jp_cut.ends_with("..."));
+        // Unbroken ASCII identifier longer than budget still drops cleanly (no mid-ident cut).
+        assert_eq!(truncate_symbol_summary_clean(&"x".repeat(240), 200), "");
     }
 }

@@ -24,7 +24,8 @@ pub(crate) fn analyze_code_search_query(
     raw_query: &str,
     norm_active_paths: &[String],
 ) -> CodeSearchQuerySpec {
-    let ws_words: Vec<&str> = raw_query.split_whitespace().collect();
+    let query_nfc = crate::util::nfc_cow(raw_query);
+    let ws_words: Vec<&str> = query_nfc.split_whitespace().collect();
     let ws_word_count = ws_words.len();
     let is_long_prose_essay = ws_word_count >= LONG_PROSE_ESSAY_MIN_WORDS;
 
@@ -45,7 +46,7 @@ pub(crate) fn analyze_code_search_query(
     for raw_word in ws_words {
         let word_is_code = is_code_shaped_raw_word(raw_word);
         let core = trim_code_word_core(raw_word);
-        let core_lower = core.to_ascii_lowercase();
+        let core_lower = crate::util::lower_token(core);
         let is_code_core = word_is_code && !core.is_empty();
         let is_double_colon = is_code_core && core.contains("::");
         let is_slash_path =
@@ -101,16 +102,16 @@ pub(crate) fn analyze_code_search_query(
 
         let mut slash_word_tokens = Vec::new();
         for (cur_seg_pos, raw) in raw_word
-            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .split(|ch: char| !crate::util::is_unicode_token_char(ch, true))
             .filter(|seg| !seg.is_empty())
             .enumerate()
         {
             let idx = tok_idx;
             tok_idx += 1;
-            if raw.chars().count() < 2 {
+            let lower = crate::util::lower_token(raw);
+            if lower.chars().count() < 2 {
                 continue;
             }
-            let lower = raw.to_lowercase();
             if is_slash_path {
                 slash_word_tokens.push(lower.clone());
             } else if !is_multi_dot_path || cur_seg_pos == 0 {

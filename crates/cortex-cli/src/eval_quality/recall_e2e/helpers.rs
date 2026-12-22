@@ -197,7 +197,7 @@ pub(super) fn envelope_passes_tag_stripped_readability(
         }
     }
     for (file_path, _) in rendered_symbols {
-        let needle = format!("({})\n", crate::xml_envelope::escape_xml(file_path));
+        let needle = format!("({})\n", crate::xml_envelope::escape_xml_text(file_path));
         if !plain.contains(needle.as_str()) {
             return false;
         }

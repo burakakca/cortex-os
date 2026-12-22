@@ -547,7 +547,8 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         .as_str()
         .expect("xml text");
     assert!(xml.contains("DEC-HUMAN-01"));
-    assert!(xml.contains("&lt;strict&gt; &amp; &apos;quoted&apos;"));
+    assert!(xml.contains("&lt;strict&gt; &amp; 'quoted'"));
+    assert!(!xml.contains("<strict>"));
     assert!(xml.contains("<revoked_decisions>"));
     assert!(xml.contains("<review_reminders>"));
     assert!(xml.contains("horizon_days=\"180\""));

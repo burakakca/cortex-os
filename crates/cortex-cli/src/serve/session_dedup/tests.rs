@@ -32,6 +32,7 @@ fn sample_envelope() -> RecallEnvelopeData {
             kind: "Function".into(),
             display_name: "query_safe".into(),
             doc_summary: Some("Runs parameterized SQL".into()),
+            ..Default::default()
         }],
         review_reminders: vec![ReviewReminderItem {
             uid: "DEC-1".into(),
@@ -135,6 +136,7 @@ fn session_dedup_suppresses_nodes_revoked_symbols_reminders_and_caps_at_512() {
         kind: "Function".into(),
         display_name: "exec_tx".into(),
         doc_summary: None,
+        ..Default::default()
     });
     let (turn4, _, _) = cache.filter_and_record_envelope(Some("sess-a"), updated, &seqs);
     assert_eq!(
@@ -1242,4 +1244,420 @@ fn stage1_condensation_and_explicit_uid_pagination_never_silence_unseen_clauses(
         "explicit-UID follow-up must paginate unseen Clause 3 even when Stage-1 window was seen: {}",
         f3.active_nodes[0].body
     );
+}
+
+#[test]
+fn partial_symbol_upgrades_when_budget_opens_settles_when_stagnant_and_tracks_relation_changes() {
+    use crate::xml_envelope::render_cortex_context_xml_with_report;
+
+    let cache = SessionDedupCache::with_boot_secret([0x3Cu8; 32]);
+    let seqs = HashMap::from([("ADR-BIG".to_string(), 1u64)]);
+    let sym = CodeSymbolItem {
+        file_path: "crates/cortex-core/src/db/queries.rs".to_string(),
+        symbol: "rust-analyzer cargo cortex-core 3.19.0 db/queries/load_overview().".to_string(),
+        kind: "Function".to_string(),
+        display_name: "load_overview".to_string(),
+        doc_summary: Some(
+            "Loads verified namespace overview metrics with strict isolation and deterministic ordering."
+                .to_string(),
+        ),
+        outgoing_relations: vec![
+            "CALLS -> crates/cortex-core/src/db.rs::rust-analyzer cargo cortex-core 3.19.0 db/SqlitePool#acquire()."
+                .to_string(),
+        ],
+    };
+    let big_adr = RecallNodeItem {
+        uid: "ADR-BIG".to_string(),
+        node_type: "DECISION".to_string(),
+        title: "Strict Boundary Invariant".to_string(),
+        body: "Enforce fail-closed verification across every workspace boundary and audit ledger."
+            .to_string(),
+        epistemic_status: "HUMAN_VERIFIED".to_string(),
+        reversibility: "one_way_door".to_string(),
+        sensitivity: "public".to_string(),
+        omitted_clauses: 0,
+    };
+
+    // 1. Turn 1: tight budget forces the symbol to render partial/header-only alongside ADR-BIG.
+    let key = compute_scoped_session_key("sess-sym-upgrade", "ws:sym", "cloud_llm", None);
+    let env1 = RecallEnvelopeData {
+        active_nodes: vec![big_adr.clone()],
+        code_symbols: vec![sym.clone()],
+        ..RecallEnvelopeData::default()
+    };
+    let (f1, nonce1, _) = cache.filter_envelope_scoped(Some(&key), env1, &seqs);
+    let nonce1 = nonce1.expect("nonce1");
+    let rep1 = render_cortex_context_xml_with_report(&nonce1, &f1, 210).expect("render tight");
+    assert_eq!(rep1.rendered_symbols.len(), 1, "expected partial symbol on Turn 1:\n{}", rep1.xml);
+    let sym_key = (sym.file_path.clone(), sym.symbol.clone());
+    assert!(
+        !rep1.rendered_symbol_states[&sym_key].is_full_delivery,
+        "tight budget must mark symbol partial:\n{}",
+        rep1.xml
+    );
+    cache.record_rendered_scoped(Some(&key), &f1, &rep1, &seqs);
+
+    // 2. Turn 2: ADR-BIG is deduped, freeing full budget so the symbol upgrades to full delivery.
+    let env2 = RecallEnvelopeData {
+        active_nodes: vec![big_adr.clone()],
+        code_symbols: vec![sym.clone()],
+        ..RecallEnvelopeData::default()
+    };
+    let (f2, nonce2, _) = cache.filter_envelope_scoped(Some(&key), env2, &seqs);
+    assert!(f2.active_nodes.is_empty(), "ADR-BIG should be deduped");
+    assert_eq!(
+        f2.code_symbols.len(),
+        1,
+        "previously partial symbol must NOT be suppressed on Turn 2"
+    );
+    let rep2 = render_cortex_context_xml_with_report(nonce2.as_deref().unwrap(), &f2, 1200)
+        .expect("render full");
+    assert!(rep2.rendered_symbol_states[&sym_key].is_full_delivery);
+    assert!(rep2.xml.contains("CALLS db/SqlitePool::acquire()"));
+    cache.record_rendered_scoped(Some(&key), &f2, &rep2, &seqs);
+
+    // 3. Turn 3: unchanged symbol is now suppressed (and saved_tokens counts relations too).
+    let env3 = RecallEnvelopeData {
+        code_symbols: vec![sym.clone()],
+        ..RecallEnvelopeData::default()
+    };
+    let (f3, _, saved3) = cache.filter_envelope_scoped(Some(&key), env3, &seqs);
+    assert!(f3.code_symbols.is_empty());
+    assert!(saved3 > 0);
+
+    // 4. Turn 4: updating ONLY `outgoing_relations` invalidates version tag and re-emits symbol.
+    let mut updated_rels = sym.clone();
+    updated_rels.outgoing_relations = vec![
+        "CALLS -> crates/cortex-core/src/auth.rs::rust-analyzer cargo cortex-core 3.19.0 auth/verify_sig()."
+            .to_string(),
+    ];
+    let (f4, _, _) = cache.filter_envelope_scoped(
+        Some(&key),
+        RecallEnvelopeData {
+            code_symbols: vec![updated_rels],
+            ..RecallEnvelopeData::default()
+        },
+        &seqs,
+    );
+    assert_eq!(
+        f4.code_symbols.len(),
+        1,
+        "updated outgoing_relations must invalidate symbol_version_tag"
+    );
+
+    // 5. Updating `kind` or `display_name` also invalidates version tag.
+    let mut updated_kind = sym.clone();
+    updated_kind.kind = "Method".to_string();
+    let (f5, _, _) = cache.filter_envelope_scoped(
+        Some(&key),
+        RecallEnvelopeData {
+            code_symbols: vec![updated_kind],
+            ..RecallEnvelopeData::default()
+        },
+        &seqs,
+    );
+    assert_eq!(f5.code_symbols.len(), 1);
+
+    // 6. Permanently tiny budget (header-only with no improvement) settles after 2 stagnant retries.
+    let key_tiny = compute_scoped_session_key("sess-sym-tiny", "ws:sym", "cloud_llm", None);
+    let tiny_sym = CodeSymbolItem {
+        file_path: "crates/cortex-core/src/long_module_name.rs".to_string(),
+        symbol: "app long_module_name/tiny().".to_string(),
+        kind: "Function".to_string(),
+        display_name: "tiny".to_string(),
+        doc_summary: Some("Long summary that cannot fit under a permanently tiny budget.".to_string()),
+        ..Default::default()
+    };
+    let tiny_key = (tiny_sym.file_path.clone(), tiny_sym.symbol.clone());
+    let tiny_env_probe = RecallEnvelopeData {
+        code_symbols: vec![tiny_sym.clone()],
+        ..RecallEnvelopeData::default()
+    };
+    let header_only_budget = (90..=180)
+        .find(|&b| {
+            render_cortex_context_xml_with_report(
+                "0123456789abcdef0123456789abcdef",
+                &tiny_env_probe,
+                b,
+            )
+            .ok()
+            .and_then(|r| r.rendered_symbol_states.get(&tiny_key).copied())
+            .is_some_and(|st| st.rendered_summary_bytes == 0 && !st.is_full_delivery)
+        })
+        .expect("a tight budget that renders tiny_sym header-only must exist");
+    for attempt in 0..3 {
+        let env = RecallEnvelopeData {
+            code_symbols: vec![tiny_sym.clone()],
+            ..RecallEnvelopeData::default()
+        };
+        let (f, nonce_opt, _) = cache.filter_envelope_scoped(Some(&key_tiny), env, &seqs);
+        assert_eq!(
+            f.code_symbols.len(),
+            1,
+            "attempt {attempt} should still retry header-only symbol before settling"
+        );
+        let rep = render_cortex_context_xml_with_report(
+            nonce_opt.as_deref().unwrap(),
+            &f,
+            header_only_budget,
+        )
+        .expect("render tiny");
+        assert_eq!(rep.rendered_symbol_states[&tiny_key].rendered_summary_bytes, 0);
+        assert!(!rep.rendered_symbol_states[&tiny_key].is_full_delivery);
+        cache.record_rendered_scoped(Some(&key_tiny), &f, &rep, &seqs);
+    }
+    let (f_settled, _, _) = cache.filter_envelope_scoped(
+        Some(&key_tiny),
+        RecallEnvelopeData {
+            code_symbols: vec![tiny_sym],
+            ..RecallEnvelopeData::default()
+        },
+        &seqs,
+    );
+    assert!(
+        f_settled.code_symbols.is_empty(),
+        "stagnant header-only symbol must settle and suppress after 2 unimproved retries"
+    );
+}
+
+#[test]
+fn symbol_dedup_handles_duplicate_turn_entries_relation_progress_and_bounded_saved_tokens() {
+    use super::keys::{SymbolDedupState, advance_symbol_dedup_state};
+    use crate::xml_envelope::{RenderedSymbolInfo, render_cortex_context_xml_with_report};
+
+    let cache = SessionDedupCache::with_boot_secret([0x4Du8; 32]);
+    let seqs = HashMap::new();
+
+    // 1. Duplicate `(file_path, symbol)` entries within one turn must not double-mutate dedup
+    //    state or burn stagnant_retries prematurely.
+    let key_dup = compute_scoped_session_key("sess-sym-dup", "ws:sym", "cloud_llm", None);
+    let partial_sym = CodeSymbolItem {
+        file_path: "crates/cortex-core/src/auth.rs".to_string(),
+        symbol: "rust-analyzer cargo cortex-core 3.19.0 auth/verify_scope().".to_string(),
+        kind: "Function".to_string(),
+        display_name: "verify_scope".to_string(),
+        doc_summary: Some(
+            "Validates workspace auth tokens and super_long_canonical_verification_identifier_name_token with fallback checks across every session and boundary."
+                .to_string(),
+        ),
+        outgoing_relations: vec![
+            "CALLS -> src/a.rs::rust-analyzer cargo app 0.1.0 mod/validate_session_scope_boundary_alpha()."
+                .to_string(),
+            "CALLS -> src/b.rs::rust-analyzer cargo app 0.1.0 mod/enforce_namespace_egress_ceiling_beta()."
+                .to_string(),
+        ],
+    };
+    let dup_key = (partial_sym.file_path.clone(), partial_sym.symbol.clone());
+    let dup_env = RecallEnvelopeData {
+        code_symbols: vec![partial_sym.clone(), partial_sym.clone()],
+        ..RecallEnvelopeData::default()
+    };
+    let partial_budget = (100..=260)
+        .find(|&b| {
+            render_cortex_context_xml_with_report(
+                "0123456789abcdef0123456789abcdef",
+                &dup_env,
+                b,
+            )
+            .ok()
+            .and_then(|r| r.rendered_symbol_states.get(&dup_key).copied())
+            .is_some_and(|st| st.rendered_summary_bytes > 0 && !st.is_full_delivery)
+        })
+        .expect("a tight budget producing a non-empty partial symbol must exist");
+
+    let (f1, n1, _) = cache.filter_envelope_scoped(Some(&key_dup), dup_env, &seqs);
+    let rep1 = render_cortex_context_xml_with_report(n1.as_deref().unwrap(), &f1, partial_budget)
+        .expect("render partial duplicate");
+    assert!(!rep1.rendered_symbol_states[&dup_key].is_full_delivery);
+    cache.record_rendered_scoped(Some(&key_dup), &f1, &rep1, &seqs);
+    {
+        let guard = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.sessions[&key_dup].sent_symbols[&dup_key];
+        assert_eq!(
+            st.stagnant_retries, 0,
+            "duplicate symbol in a single turn must not increment stagnant_retries"
+        );
+    }
+    let (f2, n2, _) = cache.filter_envelope_scoped(
+        Some(&key_dup),
+        RecallEnvelopeData {
+            code_symbols: vec![partial_sym.clone()],
+            ..RecallEnvelopeData::default()
+        },
+        &seqs,
+    );
+    assert_eq!(
+        f2.code_symbols.len(),
+        1,
+        "partial symbol must still retry on Turn 2 to upgrade to full delivery"
+    );
+    let rep2 = render_cortex_context_xml_with_report(n2.as_deref().unwrap(), &f2, 1200)
+        .expect("render full upgrade");
+    assert!(rep2.rendered_symbol_states[&dup_key].is_full_delivery);
+    assert_eq!(
+        rep2.rendered_symbol_states[&dup_key].rendered_relation_count,
+        2
+    );
+
+    // 2. Gaining a relation counts as monotonic progress even when rendered_summary_bytes drops
+    //    slightly (e.g. doc-only 135B -> doc+1 relation 118B), while full delivery never downgrades.
+    let ver = 42u64;
+    let s1 = advance_symbol_dedup_state(
+        None,
+        ver,
+        RenderedSymbolInfo {
+            rendered_summary_bytes: 135,
+            rendered_relation_count: 0,
+            is_full_delivery: false,
+        },
+    );
+    assert_eq!(s1.stagnant_retries, 0);
+    assert!(!s1.should_suppress(ver));
+
+    let s2 = advance_symbol_dedup_state(
+        Some(s1),
+        ver,
+        RenderedSymbolInfo {
+            rendered_summary_bytes: 118,
+            rendered_relation_count: 1,
+            is_full_delivery: false,
+        },
+    );
+    assert_eq!(s2.stagnant_retries, 0);
+    assert_eq!(s2.best_rendered_relations, 1);
+    assert_eq!(s2.best_rendered_summary_bytes, 118);
+    assert!(!s2.should_suppress(ver));
+
+    let s3 = advance_symbol_dedup_state(
+        Some(s2),
+        ver,
+        RenderedSymbolInfo {
+            rendered_summary_bytes: 118,
+            rendered_relation_count: 1,
+            is_full_delivery: false,
+        },
+    );
+    assert_eq!(s3.stagnant_retries, 1);
+    assert!(s3.should_suppress(ver));
+
+    let full = advance_symbol_dedup_state(
+        Some(s2),
+        ver,
+        RenderedSymbolInfo {
+            rendered_summary_bytes: 148,
+            rendered_relation_count: 2,
+            is_full_delivery: true,
+        },
+    );
+    let after_partial = advance_symbol_dedup_state(
+        Some(full),
+        ver,
+        RenderedSymbolInfo {
+            rendered_summary_bytes: 0,
+            rendered_relation_count: 0,
+            is_full_delivery: false,
+        },
+    );
+    assert_eq!(
+        after_partial,
+        SymbolDedupState {
+            version_tag: ver,
+            is_full_delivery: true,
+            best_rendered_relations: 2,
+            best_rendered_summary_bytes: 148,
+            stagnant_retries: 0,
+        }
+    );
+
+    // 3. `saved_tokens` for a suppressed symbol reflects the `<= 200`-byte rendered summary, not
+    //    the raw multi-kilobyte `doc_summary`.
+    let key_tok = compute_scoped_session_key("sess-sym-saved", "ws:sym", "cloud_llm", None);
+    let huge_doc_sym = CodeSymbolItem {
+        file_path: "crates/cortex-core/src/huge_doc.rs".to_string(),
+        symbol: "rust-analyzer cargo cortex-core 3.19.0 huge_doc/run().".to_string(),
+        kind: "Function".to_string(),
+        display_name: "run".to_string(),
+        doc_summary: Some("Detailed documentation sentence explaining module invariants. ".repeat(35)),
+        ..Default::default()
+    };
+    let (h1, hn1, _) = cache.filter_envelope_scoped(
+        Some(&key_tok),
+        RecallEnvelopeData {
+            code_symbols: vec![huge_doc_sym.clone()],
+            ..RecallEnvelopeData::default()
+        },
+        &seqs,
+    );
+    let hrep1 =
+        render_cortex_context_xml_with_report(hn1.as_deref().unwrap(), &h1, 1200).expect("render");
+    cache.record_rendered_scoped(Some(&key_tok), &h1, &hrep1, &seqs);
+    let (h2, _, saved_tokens) = cache.filter_envelope_scoped(
+        Some(&key_tok),
+        RecallEnvelopeData {
+            code_symbols: vec![huge_doc_sym],
+            ..RecallEnvelopeData::default()
+        },
+        &seqs,
+    );
+    assert!(h2.code_symbols.is_empty());
+    assert!(
+        saved_tokens > 0 && saved_tokens <= 120,
+        "saved_tokens ({saved_tokens}) must reflect the <= 200B rendered summary, not raw 2000B doc"
+    );
+
+    // 4. Exact pre-escape relation counting: generic `<K, V>` relations count as 1 (never split
+    //    on escaped `&lt;K, V&gt;`), and prose containing `" | relations: "` never inflates the
+    //    doc-only relation count to stall subsequent upgrades.
+    let key_gen = compute_scoped_session_key("sess-sym-generic-rel", "ws:sym", "cloud_llm", None);
+    let generic_sym = CodeSymbolItem {
+        file_path: "crates/cortex-core/src/map.rs".to_string(),
+        symbol: "rust-analyzer cargo cortex-core 3.19.0 map/put().".to_string(),
+        kind: "Function".to_string(),
+        display_name: "put".to_string(),
+        doc_summary: Some(
+            "Formats doc | relations: a, b, c with long explanation text that clips under tight budget."
+                .to_string(),
+        ),
+        outgoing_relations: vec![
+            "CALLS -> src/map.rs::rust-analyzer cargo app 0.1.0 map/impl#[`HashMap<K, V>`]insert()."
+                .to_string(),
+        ],
+    };
+    let gen_key = (generic_sym.file_path.clone(), generic_sym.symbol.clone());
+    let gen_env = RecallEnvelopeData {
+        code_symbols: vec![generic_sym.clone()],
+        ..RecallEnvelopeData::default()
+    };
+    let doc_only_budget = (95..=220)
+        .find(|&b| {
+            render_cortex_context_xml_with_report(
+                "0123456789abcdef0123456789abcdef",
+                &gen_env,
+                b,
+            )
+            .ok()
+            .and_then(|r| r.rendered_symbol_states.get(&gen_key).copied())
+            .is_some_and(|st| st.rendered_summary_bytes > 0 && st.rendered_relation_count == 0 && !st.is_full_delivery)
+        })
+        .expect("a tight budget rendering doc-only with literal `| relations:` must exist");
+    let (g1, gn1, _) = cache.filter_envelope_scoped(Some(&key_gen), gen_env, &seqs);
+    let grep1 =
+        render_cortex_context_xml_with_report(gn1.as_deref().unwrap(), &g1, doc_only_budget)
+            .expect("render doc-only with literal relations text");
+    assert_eq!(grep1.rendered_symbol_states[&gen_key].rendered_relation_count, 0);
+    cache.record_rendered_scoped(Some(&key_gen), &g1, &grep1, &seqs);
+
+    let (g2, gn2, _) = cache.filter_envelope_scoped(
+        Some(&key_gen),
+        RecallEnvelopeData {
+            code_symbols: vec![generic_sym],
+            ..RecallEnvelopeData::default()
+        },
+        &seqs,
+    );
+    assert_eq!(g2.code_symbols.len(), 1);
+    let grep2 = render_cortex_context_xml_with_report(gn2.as_deref().unwrap(), &g2, 1200)
+        .expect("render full generic relation");
+    assert_eq!(grep2.rendered_symbol_states[&gen_key].rendered_relation_count, 1);
+    assert!(grep2.rendered_symbol_states[&gen_key].is_full_delivery);
 }

@@ -26,6 +26,74 @@ pub(crate) fn is_combining_mark(ch: char) -> bool {
     !ch.is_ascii() && unicode_normalization::char::is_combining_mark(ch)
 }
 
+/// Return `true` when `ch` continues a Unicode identifier/word token without shattering
+/// non-precomposable combining marks (`Mn`/`Mc`/`Me`).
+#[inline]
+pub(crate) fn is_unicode_token_char(ch: char, allow_underscore: bool) -> bool {
+    ch.is_alphanumeric() || is_combining_mark(ch) || (allow_underscore && ch == '_')
+}
+
+/// Lowercase `tok` into `buf` with Unicode-aware semantics (preserving context-dependent Greek
+/// `Final_Sigma` `Σ -> ς` and normalizing Turkish `'İ'` (`U+0130`) cleanly to `'i'` without
+/// stray combining dot `U+0307` while avoiding per-token heap allocations).
+#[inline]
+pub(crate) fn lower_token_into(tok: &str, buf: &mut String) {
+    buf.clear();
+    if tok.is_ascii() {
+        buf.reserve(tok.len());
+        for b in tok.bytes() {
+            buf.push(b.to_ascii_lowercase() as char);
+        }
+        return;
+    }
+    let nfc = nfc_cow(tok);
+    if !nfc.contains('Σ') {
+        let mut prev_was_i = false;
+        for ch in nfc.chars() {
+            if ch == '\u{0307}' && prev_was_i {
+                prev_was_i = false;
+                continue;
+            }
+            if ch == '\u{0130}' {
+                buf.push('i');
+                prev_was_i = true;
+                continue;
+            }
+            for lc in ch.to_lowercase() {
+                if lc == '\u{0307}' && prev_was_i {
+                    prev_was_i = false;
+                    continue;
+                }
+                buf.push(lc);
+                prev_was_i = lc == 'i';
+            }
+        }
+    } else {
+        let lowered = if !nfc.contains('\u{0130}') {
+            nfc.to_lowercase()
+        } else {
+            nfc.replace('\u{0130}', "i").to_lowercase()
+        };
+        let mut prev_was_i = false;
+        for ch in lowered.chars() {
+            if ch == '\u{0307}' && prev_was_i {
+                prev_was_i = false;
+                continue;
+            }
+            buf.push(ch);
+            prev_was_i = ch == 'i';
+        }
+    }
+}
+
+/// Convenience allocating wrapper around [`lower_token_into`].
+#[inline]
+pub fn lower_token(tok: &str) -> String {
+    let mut out = String::with_capacity(tok.len());
+    lower_token_into(tok, &mut out);
+    out
+}
+
 #[inline]
 fn is_latin_diacritic_base(ch: char) -> bool {
     ch.is_ascii_alphabetic() || matches!(ch as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF)

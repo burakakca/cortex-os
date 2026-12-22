@@ -7,7 +7,7 @@
 use super::MAX_TRACKED_ITEMS_PER_SESSION;
 use crate::xml_envelope::{
     ActiveGrantItem, CodeSymbolItem, RecallEnvelopeData, RenderedActiveNodeInfo,
-    RenderedEnvelopeReport, RevokedDecisionItem,
+    RenderedEnvelopeReport, RenderedSymbolInfo, RevokedDecisionItem,
 };
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -110,12 +110,114 @@ pub(super) fn fallback_revoked_version_tag(revoked: &RevokedDecisionItem) -> u64
     ])
 }
 
+/// Per-symbol session dedup state distinguishing full deliveries from header-only or
+/// budget-clipped deliveries so symbols can upgrade when budget opens up without spamming
+/// indefinitely under permanently tiny budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SymbolDedupState {
+    pub(super) version_tag: u64,
+    pub(super) is_full_delivery: bool,
+    pub(super) best_rendered_relations: u8,
+    pub(super) best_rendered_summary_bytes: usize,
+    pub(super) stagnant_retries: u8,
+}
+
+impl SymbolDedupState {
+    #[inline]
+    pub(super) fn should_suppress(&self, incoming_ver: u64) -> bool {
+        if self.version_tag != incoming_ver {
+            return false;
+        }
+        self.is_full_delivery
+            || (self.best_rendered_summary_bytes == 0
+                && self.best_rendered_relations == 0
+                && self.stagnant_retries >= 2)
+            || ((self.best_rendered_summary_bytes > 0 || self.best_rendered_relations > 0)
+                && self.stagnant_retries >= 1)
+    }
+}
+
+pub(super) fn advance_symbol_dedup_state(
+    prev: Option<SymbolDedupState>,
+    ver: u64,
+    info: RenderedSymbolInfo,
+) -> SymbolDedupState {
+    let prev_same_ver = prev.filter(|p| p.version_tag == ver);
+    match prev_same_ver {
+        Some(prev) if prev.is_full_delivery => prev,
+        Some(prev) if info.is_full_delivery => SymbolDedupState {
+            version_tag: ver,
+            is_full_delivery: true,
+            best_rendered_relations: prev
+                .best_rendered_relations
+                .max(info.rendered_relation_count),
+            best_rendered_summary_bytes: prev
+                .best_rendered_summary_bytes
+                .max(info.rendered_summary_bytes),
+            stagnant_retries: 0,
+        },
+        Some(prev)
+            if (info.rendered_relation_count, info.rendered_summary_bytes)
+                > (prev.best_rendered_relations, prev.best_rendered_summary_bytes) =>
+        {
+            SymbolDedupState {
+                version_tag: ver,
+                is_full_delivery: false,
+                best_rendered_relations: info.rendered_relation_count,
+                best_rendered_summary_bytes: info.rendered_summary_bytes,
+                stagnant_retries: 0,
+            }
+        }
+        Some(prev) => SymbolDedupState {
+            version_tag: ver,
+            is_full_delivery: false,
+            best_rendered_relations: prev.best_rendered_relations,
+            best_rendered_summary_bytes: prev.best_rendered_summary_bytes,
+            stagnant_retries: prev.stagnant_retries.saturating_add(1),
+        },
+        None => SymbolDedupState {
+            version_tag: ver,
+            is_full_delivery: info.is_full_delivery,
+            best_rendered_relations: info.rendered_relation_count,
+            best_rendered_summary_bytes: info.rendered_summary_bytes,
+            stagnant_retries: 0,
+        },
+    }
+}
+
+pub(super) fn estimate_suppressed_symbol_tokens(symbol: &CodeSymbolItem) -> u64 {
+    let fitted = cortex_core::xml_safe::fit_escaped_symbol_summary(
+        symbol.doc_summary.as_deref(),
+        &symbol.outgoing_relations,
+        cortex_core::xml_safe::MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES,
+    );
+    let est = cortex_core::estimate_bpe_tokens(&symbol.display_name)
+        .saturating_add(cortex_core::estimate_bpe_tokens(&fitted));
+    est as u64
+}
+
 pub(super) fn symbol_version_tag(symbol: &CodeSymbolItem) -> u64 {
-    hash_u64_nonzero(&[
+    let mut hasher = blake3::Hasher::new();
+    for part in [
         symbol.file_path.as_bytes(),
         symbol.symbol.as_bytes(),
+        symbol.kind.as_bytes(),
+        symbol.display_name.as_bytes(),
         symbol.doc_summary.as_deref().unwrap_or("").as_bytes(),
-    ])
+    ] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    let rels = cortex_core::compact_scip_relation_labels(&symbol.outgoing_relations, 3);
+    hasher.update(&(rels.len() as u64).to_le_bytes());
+    for rel in &rels {
+        let bytes = rel.as_bytes();
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let mut le_bytes = [0u8; 8];
+    le_bytes.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+    u64::from_le_bytes(le_bytes).max(1)
 }
 
 pub(super) fn grant_version_tag(grant: &ActiveGrantItem) -> u64 {
@@ -189,6 +291,26 @@ pub(super) fn build_synthetic_rendered_report(
                         truncated: false,
                         stage2_omitted_clauses: 0,
                         total_omitted_clauses: node.omitted_clauses,
+                    },
+                )
+            })
+            .collect(),
+        rendered_symbol_states: filtered
+            .code_symbols
+            .iter()
+            .map(|symbol| {
+                let (summary, rel_count) =
+                    cortex_core::xml_safe::fit_escaped_symbol_summary_with_rel_count(
+                        symbol.doc_summary.as_deref(),
+                        &symbol.outgoing_relations,
+                        cortex_core::xml_safe::MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES,
+                    );
+                (
+                    (symbol.file_path.clone(), symbol.symbol.clone()),
+                    RenderedSymbolInfo {
+                        rendered_summary_bytes: summary.len(),
+                        rendered_relation_count: rel_count,
+                        is_full_delivery: true,
                     },
                 )
             })

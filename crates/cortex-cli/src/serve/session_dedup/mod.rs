@@ -20,14 +20,15 @@ pub use keys::{
 
 use crate::xml_envelope::{
     ActiveGrantItem, RecallEnvelopeData, RecallGrantsVisibility, RenderedEnvelopeReport,
-    is_grant_item_visible_to_subagent,
+    RenderedSymbolInfo, is_grant_item_visible_to_subagent,
 };
 use clauses::{
     ActiveNodeFilterOutcome, NodeDedupState, filter_active_node, record_rendered_active_node,
 };
 use cortex_core::estimate_bpe_tokens;
 use keys::{
-    build_synthetic_rendered_report, fallback_revoked_version_tag, generate_daemon_boot_secret,
+    SymbolDedupState, advance_symbol_dedup_state, build_synthetic_rendered_report,
+    estimate_suppressed_symbol_tokens, fallback_revoked_version_tag, generate_daemon_boot_secret,
     grant_version_tag, insert_bounded, symbol_version_tag,
 };
 use std::collections::{HashMap, HashSet};
@@ -46,7 +47,7 @@ struct SessionEntry {
     /// Exact sum of `state.seen_clauses.len()` across all entries in `sent_nodes`.
     total_seen_clauses: usize,
     sent_revoked: HashMap<String, u64>,
-    sent_symbols: HashMap<(String, String), u64>,
+    sent_symbols: HashMap<(String, String), SymbolDedupState>,
     sent_grants: HashMap<String, (u64, ActiveGrantItem)>,
     last_access_tick: u64,
 }
@@ -234,10 +235,13 @@ impl SessionDedupCache {
         for symbol in envelope.code_symbols {
             let sym_key = (symbol.file_path.clone(), symbol.symbol.clone());
             let ver = symbol_version_tag(&symbol);
-            if entry.sent_symbols.get(&sym_key) == Some(&ver) {
-                let est = estimate_bpe_tokens(&symbol.display_name)
-                    + symbol.doc_summary.as_deref().map_or(0, estimate_bpe_tokens);
-                saved_tokens = saved_tokens.saturating_add(est as u64);
+            if entry
+                .sent_symbols
+                .get(&sym_key)
+                .is_some_and(|state| state.should_suppress(ver))
+            {
+                saved_tokens =
+                    saved_tokens.saturating_add(estimate_suppressed_symbol_tokens(&symbol));
             } else {
                 kept_symbols.push(symbol);
             }
@@ -358,7 +362,7 @@ impl SessionDedupCache {
             .iter()
             .map(String::as_str)
             .collect();
-        let sym_set: HashSet<(&str, &str)> = report
+        let mut sym_set: HashSet<(&str, &str)> = report
             .rendered_symbols
             .iter()
             .map(|(file_path, symbol)| (file_path.as_str(), symbol.as_str()))
@@ -408,9 +412,19 @@ impl SessionDedupCache {
             }
         }
         for symbol in &candidate_envelope.code_symbols {
-            if sym_set.contains(&(symbol.file_path.as_str(), symbol.symbol.as_str())) {
+            if sym_set.remove(&(symbol.file_path.as_str(), symbol.symbol.as_str())) {
                 let sym_key = (symbol.file_path.clone(), symbol.symbol.clone());
-                insert_bounded(&mut entry.sent_symbols, sym_key, symbol_version_tag(symbol));
+                let ver = symbol_version_tag(symbol);
+                let info = report.rendered_symbol_states.get(&sym_key).copied().unwrap_or(
+                    RenderedSymbolInfo {
+                        rendered_summary_bytes: 0,
+                        rendered_relation_count: 0,
+                        is_full_delivery: true,
+                    },
+                );
+                let next_state =
+                    advance_symbol_dedup_state(entry.sent_symbols.get(&sym_key).copied(), ver, info);
+                insert_bounded(&mut entry.sent_symbols, sym_key, next_state);
             }
         }
         for grant in &candidate_envelope.active_grants {

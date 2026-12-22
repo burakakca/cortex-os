@@ -28,11 +28,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 const MAX_COMPACT_RELATIONS: usize = 3;
+#[cfg(test)]
 const MAX_COMPACT_RELATIONS_BYTES: usize = 160;
+#[cfg(test)]
 const MAX_COMPACT_RELATIONS_WITH_DOC_BYTES: usize = 110;
+#[cfg(test)]
 const MAX_CODE_SYMBOL_SUMMARY_BYTES: usize = 200;
 
+#[cfg(test)]
 pub(crate) fn format_code_symbol_doc_summary(
     doc_summary: Option<String>,
     outgoing: &[String],
@@ -225,7 +230,8 @@ impl CortexCoreBackend {
                 symbol: sym.symbol,
                 kind: sym.kind,
                 display_name: sym.display_name,
-                doc_summary: format_code_symbol_doc_summary(sym.doc_summary, &sym.outgoing_relations),
+                doc_summary: sym.doc_summary,
+                outgoing_relations: sym.outgoing_relations,
             })
             .collect();
 

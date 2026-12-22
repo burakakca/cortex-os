@@ -8,7 +8,7 @@ use super::symbols::{SymbolSectionBudget, render_code_symbols_section};
 use super::{
     MAX_REVOKED_BODY_SNIPPET_BYTES, MAX_REVOKED_DECISIONS_ITEMS, RecallEnvelopeData,
     RenderedActiveNodeInfo, RenderedEnvelopeReport, compute_multi_target_slots,
-    compute_tail_reserve_bytes, compute_tr_aware_body_byte_budget, escape_xml,
+    compute_tail_reserve_bytes, compute_tr_aware_body_byte_budget, escape_xml, escape_xml_text,
     truncate_body_word_boundary_bytes, validate_nonce_hex,
 };
 use std::collections::{HashMap, HashSet};
@@ -100,26 +100,24 @@ fn render_revoked_section(
         let cleaned_body = cortex_core::strip_node_metadata_headers(&item.body);
         let body_cow =
             condense_revoked_detail(&cleaned_body, MAX_REVOKED_BODY_SNIPPET_BYTES, query);
-        let esc_uid = escape_xml(&item.uid);
-        let esc_title = escape_xml(&item.title);
-        let esc_body = escape_xml(&body_cow);
+        let esc_uid_attr = escape_xml(&item.uid);
+        let esc_uid_text = escape_xml_text(&item.uid);
+        let esc_title = escape_xml_text(&item.title);
+        let esc_body = escape_xml_text(&body_cow);
         let (sup_attr, sup_note) = match item
             .superseded_by
             .as_deref()
             .map(str::trim)
             .filter(|val| !val.is_empty())
         {
-            Some(sup) => {
-                let esc_sup = escape_xml(sup);
-                (
-                    format!(" superseded_by=\"{esc_sup}\""),
-                    format!(" (superseded by {esc_sup})"),
-                )
-            }
+            Some(sup) => (
+                format!(" superseded_by=\"{}\"", escape_xml(sup)),
+                format!(" (superseded by {})", escape_xml_text(sup)),
+            ),
             None => (String::new(), String::new()),
         };
         let entry = format!(
-            "  <decision uid=\"{esc_uid}\"{sup_attr}>\nRevoked [{esc_uid}]: {esc_title}{sup_note}\nDetail: {esc_body}\n  </decision>\n\n",
+            "  <decision uid=\"{esc_uid_attr}\"{sup_attr}>\nRevoked [{esc_uid_text}]: {esc_title}{sup_note}\nDetail: {esc_body}\n  </decision>\n\n",
         );
         let projected_sec = section.len() + entry.len() + "</revoked_decisions>\n".len();
         if projected_sec <= revoked_quota_bytes && inner.len() + projected_sec <= max_body_bytes {
@@ -144,22 +142,16 @@ struct ActiveRenderState {
     rendered_active_nodes: HashMap<String, RenderedActiveNodeInfo>,
 }
 
-pub(super) fn escaped_xml_len(raw: &str) -> usize {
-    raw.bytes()
-        .map(|b| match b {
-            b'&' => 5,
-            b'<' | b'>' => 4,
-            b'"' | b'\'' => 6,
-            _ => 1,
-        })
-        .fold(0usize, usize::saturating_add)
+pub(super) fn escaped_xml_text_len(raw: &str) -> usize {
+    cortex_core::xml_safe::escaped_xml_text_len(raw)
 }
 
 fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, usize, usize) {
-    let esc_uid = escape_xml(&node.uid);
-    let esc_title = escape_xml(&node.title);
+    let esc_uid_attr = escape_xml(&node.uid);
+    let esc_uid_text = escape_xml_text(&node.uid);
+    let esc_title = escape_xml_text(&node.title);
     let mut open_attrs = format!(
-        "  <node uid=\"{esc_uid}\" type=\"{}\"",
+        "  <node uid=\"{esc_uid_attr}\" type=\"{}\"",
         escape_xml(&node.node_type),
     );
     let epistemic = node.epistemic_status.trim();
@@ -183,7 +175,7 @@ fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, u
         open_attrs.push_str(&escape_xml(sens));
         open_attrs.push('"');
     }
-    let header_line = format!("[{esc_uid}] {esc_title}\n");
+    let header_line = format!("[{esc_uid_text}] {esc_title}\n");
     let suffix_len = "\n  </node>\n\n".len();
     let base_omitted_len = if node.omitted_clauses > 0 {
         format!(" omitted_clauses=\"{}\"", node.omitted_clauses).len()
@@ -232,7 +224,7 @@ fn render_active_decisions_section(
                 build_active_node_framing(node);
             let demand = base_overhead
                 .saturating_add(base_omitted_len)
-                .saturating_add(escaped_xml_len(&node.body));
+                .saturating_add(escaped_xml_text_len(&node.body));
             (open_attrs, header_line, base_overhead, base_omitted_len, demand)
         })
         .collect();
@@ -295,7 +287,7 @@ fn render_active_decisions_section(
             {
                 break;
             }
-            let esc = escape_xml(&distilled.text);
+            let esc = escape_xml_text(&distilled.text);
             let maybe_trunc = if distilled.truncated { trunc_attr } else { "" };
             let total_omitted = node
                 .omitted_clauses
@@ -376,7 +368,7 @@ fn render_review_reminders_section(
             "  <reminder uid=\"{}\" horizon_days=\"{}\">{}</reminder>\n",
             escape_xml(&rem.uid),
             rem.review_horizon_days,
-            escape_xml(&rem.title),
+            escape_xml_text(&rem.title),
         );
         if inner.len() + section.len() + entry.len() + "</review_reminders>\n".len()
             <= max_body_bytes
@@ -418,6 +410,7 @@ pub fn render_cortex_context_xml_with_report_for_query(
 
     let mut rendered_revoked_uids = Vec::new();
     let mut rendered_symbols = Vec::new();
+    let mut rendered_symbol_states = HashMap::new();
     let mut rendered_grant_ids = Vec::new();
 
     let (multi_target_slots, distinct_symbol_files) =
@@ -473,7 +466,13 @@ pub fn render_cortex_context_xml_with_report_for_query(
         open_tag: &open_tag,
         close_tag: &close_tag,
     };
-    render_code_symbols_section(data, &sym_budget, &mut inner, &mut rendered_symbols);
+    render_code_symbols_section(
+        data,
+        &sym_budget,
+        &mut inner,
+        &mut rendered_symbols,
+        &mut rendered_symbol_states,
+    );
     render_review_reminders_section(data, max_body_bytes, &mut inner);
 
     let mut full = String::with_capacity(open_tag.len() + inner.len() + close_tag.len());
@@ -490,6 +489,7 @@ pub fn render_cortex_context_xml_with_report_for_query(
         active_omitted_clauses_total: active_state.active_omitted_clauses_total,
         rendered_partial_active_uids: active_state.rendered_partial_active_uids,
         rendered_active_nodes: active_state.rendered_active_nodes,
+        rendered_symbol_states,
     })
 }
 
@@ -504,9 +504,9 @@ pub fn render_cortex_context_xml_with_report(
 }
 
 /// Render `RecallEnvelopeData` inside `<cortex_context_<nonce>>...</cortex_context_<nonce>>`
-/// with mandatory untrusted-data preamble, full XML entity escaping, TR-aware BPE token budget,
-/// and strict section quotas (`<= 20%` `<revoked_decisions>`, `>= 65%` `<active_decisions>`,
-/// `15%..=25%` `<code_symbols>` + `<review_reminders>`).
+/// with mandatory untrusted-data preamble, 5-entity attribute and XML 1.0 §2.4 text escaping,
+/// TR-aware BPE token budget, and strict section quotas (`<= 20%` `<revoked_decisions>`, `>= 65%`
+/// `<active_decisions>`, `15%..=25%` `<code_symbols>` + `<review_reminders>`).
 pub fn render_cortex_context_xml(
     nonce_hex: &str,
     data: &RecallEnvelopeData,

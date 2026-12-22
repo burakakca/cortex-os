@@ -205,11 +205,13 @@ pub(super) fn query_mentions_test_intent(raw_query: &str) -> bool {
 }
 
 pub(super) fn push_alnum_and_camel_segments(text: &str, out: &mut Vec<String>) {
-    for raw_seg in text.split(|ch: char| !ch.is_alphanumeric()) {
-        if raw_seg.chars().count() < 2 {
+    let nfc = crate::util::nfc_cow(text);
+    for raw_seg in nfc.split(|ch: char| !crate::util::is_unicode_token_char(ch, false)) {
+        let lower_full = crate::util::lower_token(raw_seg);
+        if lower_full.chars().count() < 2 {
             continue;
         }
-        out.push(raw_seg.to_lowercase());
+        out.push(lower_full);
         if raw_seg.chars().any(char::is_lowercase) && raw_seg.chars().any(char::is_uppercase) {
             let chars: Vec<char> = raw_seg.chars().collect();
             let mut start = 0usize;
@@ -221,14 +223,18 @@ pub(super) fn push_alnum_and_camel_segments(text: &str, out: &mut Vec<String>) {
                     || (prev.is_uppercase() && cur.is_uppercase() && next_lower)
                     || (prev.is_ascii_digit() != cur.is_ascii_digit());
                 if boundary {
-                    if idx - start >= 2 {
-                        out.push(chars[start..idx].iter().collect::<String>().to_lowercase());
+                    let sub: String = chars[start..idx].iter().collect();
+                    let lower_sub = crate::util::lower_token(&sub);
+                    if lower_sub.chars().count() >= 2 {
+                        out.push(lower_sub);
                     }
                     start = idx;
                 }
             }
-            if chars.len() - start >= 2 {
-                out.push(chars[start..].iter().collect::<String>().to_lowercase());
+            let tail: String = chars[start..].iter().collect();
+            let lower_tail = crate::util::lower_token(&tail);
+            if lower_tail.chars().count() >= 2 {
+                out.push(lower_tail);
             }
         }
     }
@@ -253,14 +259,14 @@ pub(super) fn extract_atomic_identifier_segments(
     display_name: &str,
     min_chars: usize,
 ) -> Vec<String> {
-    let stripped = strip_impl_type_prefix(display_name);
+    let stripped_nfc = crate::util::nfc_cow(strip_impl_type_prefix(display_name));
     let mut out: Vec<String> = Vec::new();
     let mut push_unique = |val: String| {
         if val.chars().count() >= min_chars && !out.iter().any(|existing| existing == &val) {
             out.push(val);
         }
     };
-    for raw_seg in stripped.split(|ch: char| !ch.is_alphanumeric()) {
+    for raw_seg in stripped_nfc.split(|ch: char| !crate::util::is_unicode_token_char(ch, false)) {
         if raw_seg.chars().count() < min_chars {
             continue;
         }
@@ -277,17 +283,19 @@ pub(super) fn extract_atomic_identifier_segments(
                     || (prev.is_ascii_digit() != cur.is_ascii_digit());
                 if boundary {
                     split_any = true;
-                    push_unique(chars[start..idx].iter().collect::<String>().to_lowercase());
+                    let sub: String = chars[start..idx].iter().collect();
+                    push_unique(crate::util::lower_token(&sub));
                     start = idx;
                 }
             }
             if split_any {
-                push_unique(chars[start..].iter().collect::<String>().to_lowercase());
+                let tail: String = chars[start..].iter().collect();
+                push_unique(crate::util::lower_token(&tail));
             } else {
-                push_unique(raw_seg.to_lowercase());
+                push_unique(crate::util::lower_token(raw_seg));
             }
         } else {
-            push_unique(raw_seg.to_lowercase());
+            push_unique(crate::util::lower_token(raw_seg));
         }
     }
     out
@@ -315,8 +323,8 @@ pub(crate) fn for_each_display_name_token_for_df<F>(
     F: FnMut(&str),
 {
     const MIN_CHARS: usize = 3;
-    let stripped = strip_impl_type_prefix(display_name);
-    for raw_seg in stripped.split(|ch: char| !ch.is_alphanumeric()) {
+    let stripped_nfc = crate::util::nfc_cow(strip_impl_type_prefix(display_name));
+    for raw_seg in stripped_nfc.split(|ch: char| !crate::util::is_unicode_token_char(ch, false)) {
         if raw_seg.is_ascii() {
             let bytes = raw_seg.as_bytes();
             if bytes.len() < MIN_CHARS {
@@ -377,9 +385,9 @@ pub(crate) fn for_each_display_name_token_for_df<F>(
         let has_lower = chars_buf.iter().any(|(_, ch)| ch.is_lowercase());
         let has_upper = chars_buf.iter().any(|(_, ch)| ch.is_uppercase());
         let mut emit_unicode = |sub: &str| {
-            let lower_val = sub.to_lowercase();
-            if lower_val.chars().count() >= MIN_CHARS {
-                f(lower_val.as_str());
+            crate::util::lower_token_into(sub, lower_buf);
+            if lower_buf.chars().count() >= MIN_CHARS {
+                f(lower_buf.as_str());
             }
         };
         if has_lower && has_upper {
@@ -422,7 +430,7 @@ pub(super) fn normalize_path_core(path_core: &str) -> String {
         }
         norm = stripped.to_string();
     }
-    norm.trim_end_matches('/').to_ascii_lowercase()
+    crate::util::lower_token(norm.trim_end_matches('/'))
 }
 
 pub(super) fn ends_with_path_segment(haystack: &str, needle: &str) -> bool {

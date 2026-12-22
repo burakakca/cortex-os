@@ -297,26 +297,12 @@ fn read_tag(buf: &[u8], cursor: &mut usize) -> Result<(u32, u32), ScipIngestErro
     Ok((field_num, wire_type))
 }
 
-fn scip_kind_id_to_name(kind_id: i32) -> &'static str {
-    match kind_id {
-        0 => "UnspecifiedKind", 7 => "Class", 8 => "Constant", 9 => "Constructor",
-        11 => "Enum", 12 => "EnumMember", 15 => "Field", 16 => "File", 17 => "Function",
-        21 => "Interface", 26 => "Method", 29 => "Module", 30 => "Namespace", 35 => "Package",
-        37 => "Parameter", 41 => "Property", 49 => "Struct", 53 => "Trait", 54 => "Type",
-        55 => "TypeAlias", 58 => "TypeParameter", 61 => "Variable", _ => "Symbol",
-    }
-}
-
+use crate::scip_ingest_format::{
+    derive_display_name, is_scip_parameter_descriptor, sanitize_scip_documentation,
+    scip_kind_id_to_name, select_innermost_enclosing_def,
+};
 #[cfg(any(test, feature = "test-support"))]
-fn scip_kind_name_to_id(kind: &str) -> u64 {
-    match kind {
-        "UnspecifiedKind" => 0, "Class" => 7, "Constant" => 8, "Constructor" => 9,
-        "Enum" => 11, "EnumMember" => 12, "Field" => 15, "File" => 16, "Function" => 17,
-        "Interface" => 21, "Method" => 26, "Module" => 29, "Namespace" => 30, "Package" => 35,
-        "Parameter" => 37, "Property" => 41, "Struct" => 49, "Trait" => 53, "Type" => 54,
-        "TypeAlias" => 55, "TypeParameter" => 58, "Variable" | "Local" => 61, _ => 0,
-    }
-}
+use crate::scip_ingest_format::scip_kind_name_to_id;
 
 fn decode_tool_info(buf: &[u8]) -> Result<(Option<String>, Option<String>), ScipIngestError> {
     let mut cursor = 0usize;
@@ -647,27 +633,6 @@ pub fn parse_scip_json_index(raw_json: &str) -> Result<ScipParsedIndex, ScipInge
 // Validation & Atomic `cortex_code.sqlite` Ingestion (`AC-04.2`, `MF-V32-04`)
 // ============================================================================
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    crate::util::truncate_utf8_bytes(s, max_bytes).to_string()
-}
-
-fn derive_display_name(symbol: &str, explicit_display: &str) -> String {
-    let trimmed = explicit_display.trim();
-    if !trimmed.is_empty() {
-        return truncate_utf8_bytes(trimmed, 512);
-    }
-    if symbol.starts_with("local ") {
-        return truncate_utf8_bytes(symbol, 512);
-    }
-    // Extract trailing identifier from SCIP descriptor e.g. `rust-analyzer cargo pkg 0.1.0 auth/verify_jwt().`
-    let cleaned = symbol.trim_end_matches(['.', '#', '(', ')', '/', '!']);
-    let tail = cleaned
-        .rsplit(['/', '#', ':', ' '])
-        .find(|seg| !seg.is_empty())
-        .unwrap_or(symbol);
-    truncate_utf8_bytes(tail, 512)
-}
-
 fn normalize_validated_rel_path(raw: &str) -> Result<String, ScipIngestError> {
     validate_scip_relative_path(raw).map_err(|reason| ScipIngestError::InvalidPath {
         path: raw.to_string(),
@@ -808,9 +773,13 @@ fn is_scip_type_kind(kind: &str) -> bool {
             | "Struct"
             | "Interface"
             | "Trait"
+            | "Protocol"
+            | "TypeClass"
             | "Enum"
+            | "Union"
             | "Type"
             | "TypeAlias"
+            | "AssociatedType"
             | "TypeParameter"
     )
 }
@@ -1088,11 +1057,7 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
                     ) {
                         continue;
                     }
-                    let doc_summary = if sym.documentation.is_empty() {
-                        None
-                    } else {
-                        Some(truncate_utf8_bytes(&sym.documentation.join("\n"), 2048))
-                    };
+                    let doc_summary = sanitize_scip_documentation(&sym.documentation);
                     stage_sym.execute(params![
                         rel_path,
                         &sym.symbol,
@@ -1123,18 +1088,32 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
                     }
                 }
 
-                let enclosing_defs: Vec<(&str, &[i32])> = doc
+                let enclosing_defs: Vec<crate::scip_ingest_format::EnclosingDefSpan<'_>> = doc
                     .occurrences
                     .iter()
                     .filter(|o| {
                         !o.symbol.is_empty()
+                            && !o.symbol.starts_with("local ")
+                            && !is_scip_parameter_descriptor(&o.symbol)
                             && !crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
                                 &o.symbol, "", "",
                             )
+                            && !global_symbol_kinds.get(&o.symbol).is_some_and(|k| {
+                                matches!(
+                                    k.as_str(),
+                                    "Local" | "Parameter" | "TypeParameter" | "Field"
+                                )
+                            })
                             && (o.symbol_roles & SCIP_ROLE_DEFINITION) != 0
                             && o.enclosing_range.len() >= 3
                     })
-                    .map(|o| (o.symbol.as_str(), o.enclosing_range.as_slice()))
+                    .map(|o| {
+                        (
+                            o.symbol.as_str(),
+                            o.enclosing_range.as_slice(),
+                            normalize_occ_range(&o.enclosing_range),
+                        )
+                    })
                     .collect();
 
                 for occ in &doc.occurrences {
@@ -1145,6 +1124,8 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
                     }
                     let stub_kind = if occ.symbol.starts_with("local ") {
                         "Local"
+                    } else if is_scip_parameter_descriptor(&occ.symbol) {
+                        "Parameter"
                     } else if (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 {
                         "Definition"
                     } else {
@@ -1175,28 +1156,37 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
                         && !occ.symbol.starts_with("local ")
                     {
                         let occ_kind = global_symbol_kinds.get(&occ.symbol).map(String::as_str);
-                        for &(enc_sym, enc_range) in &enclosing_defs {
-                            if enc_sym != occ.symbol && range_contains_span(enc_range, &occ.range) {
-                                let enc_kind = global_symbol_kinds.get(enc_sym).map(String::as_str);
-                                let is_impl_pair =
-                                    doc_impl_pairs.contains(&(enc_sym, occ.symbol.as_str()));
-                                let rel_kind = classify_scip_occurrence_rel_kind(
-                                    enc_sym,
-                                    enc_kind,
-                                    &occ.symbol,
-                                    occ_kind,
-                                    occ.symbol_roles,
-                                    is_impl_pair,
-                                );
-                                let dst_fp = resolve_dst_file(rel_path, &occ.symbol, None);
-                                stage_rel.execute(params![
-                                    rel_path,
-                                    enc_sym,
-                                    &dst_fp,
-                                    &occ.symbol,
-                                    rel_kind
-                                ])?;
-                            }
+                        let innermost = select_innermost_enclosing_def(
+                            &enclosing_defs,
+                            &occ.symbol,
+                            &occ.range,
+                            range_contains_span,
+                            |sym| {
+                                global_symbol_kinds
+                                    .get(sym)
+                                    .map_or_else(|| symbol_descriptor_is_callable(sym), |k| is_scip_callable_kind(k))
+                            },
+                        );
+                        if let Some(enc_sym) = innermost {
+                            let enc_kind = global_symbol_kinds.get(enc_sym).map(String::as_str);
+                            let is_impl_pair =
+                                doc_impl_pairs.contains(&(enc_sym, occ.symbol.as_str()));
+                            let rel_kind = classify_scip_occurrence_rel_kind(
+                                enc_sym,
+                                enc_kind,
+                                &occ.symbol,
+                                occ_kind,
+                                occ.symbol_roles,
+                                is_impl_pair,
+                            );
+                            let dst_fp = resolve_dst_file(rel_path, &occ.symbol, None);
+                            stage_rel.execute(params![
+                                rel_path,
+                                enc_sym,
+                                &dst_fp,
+                                &occ.symbol,
+                                rel_kind
+                            ])?;
                         }
                     }
                 }
@@ -1973,6 +1963,320 @@ mod tests {
                 .iter()
                 .all(|s| s != synth_slice && s != synth_derived_bracket),
             "synthetic slice-impl TypeAlias must be filtered at ingest: {stored:?}"
+        );
+    }
+
+    #[test]
+    fn derive_display_name_handles_impl_generics_params_disambiguators_and_backticks() {
+        assert_eq!(
+            derive_display_name(
+                "rust-analyzer cargo cortex-core 3.19.0 db/impl#[SqlitePool]acquire().",
+                ""
+            ),
+            "acquire"
+        );
+        assert_eq!(
+            derive_display_name(
+                "rust-analyzer cargo alloc 1.0.0 vec/impl#[`Vec<T, A>`]len().",
+                ""
+            ),
+            "len"
+        );
+        assert_eq!(
+            derive_display_name(
+                "rust-analyzer cargo std 1.0.0 impl#[`std::vec::Vec<T>`]len().",
+                ""
+            ),
+            "len"
+        );
+        assert_eq!(
+            derive_display_name(
+                "rust-analyzer cargo app 0.1.0 mod/impl#[Store][Display]fmt().",
+                ""
+            ),
+            "fmt"
+        );
+        assert_eq!(
+            derive_display_name(
+                "rust-analyzer cargo cortex-cli 3.19.0 scip_runner/dirs/impl#[ProjectMarkerKind]",
+                ""
+            ),
+            "[ProjectMarkerKind]"
+        );
+        assert_eq!(
+            derive_display_name("scip-java maven pkg 1.0 Foo#bar(String, int).", ""),
+            "bar"
+        );
+        assert_eq!(
+            derive_display_name("scip-java maven pkg 1.0 Foo#bar(String[]).", ""),
+            "bar"
+        );
+        assert_eq!(
+            derive_display_name(
+                "rust-analyzer cargo app 0.1.0 mod/verify_token().(user_id)",
+                ""
+            ),
+            "user_id"
+        );
+        assert_eq!(
+            derive_display_name("scip-typescript npm app 1.0 src/`my file.ts`/", ""),
+            "my file.ts"
+        );
+        assert_eq!(
+            derive_display_name("scip-ruby gem app 1.0 foo/bar:", ""),
+            "bar"
+        );
+        assert_eq!(
+            derive_display_name(
+                "rust-analyzer cargo app 0.1.0 mod/impl#[MyType]Inner#method().",
+                ""
+            ),
+            "method"
+        );
+    }
+
+    #[test]
+    fn scip_kind_mapping_covers_macro_methods_types_and_parameters() {
+        assert_eq!(scip_kind_id_to_name(25), "Macro");
+        assert_eq!(scip_kind_id_to_name(3), "AssociatedType");
+        assert_eq!(scip_kind_id_to_name(42), "Protocol");
+        assert_eq!(scip_kind_id_to_name(56), "TypeClass");
+        assert_eq!(scip_kind_id_to_name(59), "Union");
+        for method_id in [26, 66, 67, 68, 69, 70, 74, 76, 80] {
+            assert_eq!(scip_kind_id_to_name(method_id), "Method");
+        }
+        for param_id in [37, 44, 52] {
+            assert_eq!(scip_kind_id_to_name(param_id), "Parameter");
+        }
+        for field_id in [15, 77, 79] {
+            assert_eq!(scip_kind_id_to_name(field_id), "Field");
+        }
+        for prop_id in [18, 41, 45, 81] {
+            assert_eq!(scip_kind_id_to_name(prop_id), "Property");
+        }
+        assert_eq!(scip_kind_id_to_name(82), "Variable");
+    }
+
+    #[test]
+    fn sanitize_scip_documentation_strips_signature_fences_dangling_headings_and_links() {
+        // Leading signature fence dropped when prose entry follows.
+        let ts_doc = vec![
+            "```ts\nexport function verify(token: string): boolean\n```".to_string(),
+            "Validates a signed JWT token against active keys.".to_string(),
+        ];
+        assert_eq!(
+            sanitize_scip_documentation(&ts_doc).as_deref(),
+            Some("Validates a signed JWT token against active keys.")
+        );
+
+        // Signature-only entry unwraps outer fence without leaking ```ts.
+        let sig_only = vec!["```ts\nexport function verify(token: string): boolean\n```".to_string()];
+        assert_eq!(
+            sanitize_scip_documentation(&sig_only).as_deref(),
+            Some("export function verify(token: string): boolean")
+        );
+
+        // Dangling `# Examples` above a 4-backtick fence is dropped; intra-doc links & footers cleaned.
+        let rust_doc = vec![
+            "Parse duration via [`Parser`](crate::Parser) and [`Mode`][mode_ref].\n\n\
+             # Examples\n\n\
+             ````rust\n\
+             ```not_a_closer\n\
+             parse(\"5s\");\n\
+             ````\n\n\
+             # Safety\n\n\
+             Caller must pass valid UTF-8 and literal `[`]` inside ticks.\n\n\
+             [mode_ref]: crate::Mode"
+                .to_string(),
+        ];
+        let cleaned = sanitize_scip_documentation(&rust_doc).expect("cleaned doc");
+        assert!(cleaned.contains("Parse duration via `Parser` and `Mode`."));
+        assert!(!cleaned.contains("Examples:"));
+        assert!(!cleaned.contains("parse(\"5s\")"));
+        assert!(cleaned.contains("Safety: Caller must pass valid UTF-8 and literal `[`]` inside ticks."));
+        assert!(!cleaned.contains("mode_ref"));
+
+        // Signature fallback survives when sibling entry has only link-ref or fenced examples.
+        let sig_plus_ref = vec![
+            "```rust\npub fn verify(x: u8) -> bool\n```".to_string(),
+            "[x]: crate::X".to_string(),
+        ];
+        assert_eq!(
+            sanitize_scip_documentation(&sig_plus_ref).as_deref(),
+            Some("pub fn verify(x: u8) -> bool")
+        );
+
+        // Unclosed fence still falls back to inner text instead of returning None.
+        let unclosed = vec!["```rust\npub fn truncated_sig()".to_string()];
+        assert_eq!(
+            sanitize_scip_documentation(&unclosed).as_deref(),
+            Some("pub fn truncated_sig()")
+        );
+
+        // Prose line starting with `[...]` and double-backtick literal link stay intact.
+        let tricky_prose = vec![
+            "[`Parser`] returns [`Error`]: E_INVALID\nUse ``[`Foo`](crate::Foo)`` syntax\n[ref]: https://example.test \"Title\""
+                .to_string(),
+        ];
+        let tricky_clean = sanitize_scip_documentation(&tricky_prose).expect("tricky prose");
+        assert!(tricky_clean.contains("`Parser` returns `Error`: E_INVALID"));
+        assert!(tricky_clean.contains("Use ``[`Foo`](crate::Foo)`` syntax"));
+        assert!(!tricky_clean.contains("example.test"));
+    }
+
+    #[test]
+    fn enclosing_defs_picks_innermost_primary_and_ignores_closures_and_fields() {
+        let pool = crate::db::SqlitePool::open_code_in_memory(1).expect("open");
+        let conn = pool.acquire().expect("conn");
+
+        let mod_sym = "rust-analyzer cargo app 0.1.0 auth/";
+        let fn_sym = "rust-analyzer cargo app 0.1.0 auth/handle().";
+        let closure_local = "local 3";
+        let helper_sym = "rust-analyzer cargo app 0.1.0 auth/verify_sig().";
+        let struct_sym = "rust-analyzer cargo app 0.1.0 auth/PaymentService#";
+        let field_sym = "rust-analyzer cargo app 0.1.0 auth/PaymentService#provider.";
+        let trait_sym = "rust-analyzer cargo app 0.1.0 auth/AuthProvider#";
+
+        let index = ScipParsedIndex {
+            documents: vec![ScipParsedDocument {
+                relative_path: "src/auth.rs".to_string(),
+                symbols: vec![
+                    ScipParsedSymbol {
+                        symbol: mod_sym.to_string(),
+                        kind: "Module".to_string(),
+                        display_name: "auth".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: fn_sym.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "handle".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: helper_sym.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "verify_sig".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: struct_sym.to_string(),
+                        kind: "Struct".to_string(),
+                        display_name: "PaymentService".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: field_sym.to_string(),
+                        kind: "Field".to_string(),
+                        display_name: "provider".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: trait_sym.to_string(),
+                        kind: "Trait".to_string(),
+                        display_name: "AuthProvider".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                occurrences: vec![
+                    // Outer module encloses everything.
+                    ScipParsedOccurrence {
+                        range: vec![0, 0, 10],
+                        enclosing_range: vec![0, 0, 50, 0],
+                        symbol: mod_sym.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    // Function inside module encloses closure + call.
+                    ScipParsedOccurrence {
+                        range: vec![5, 3, 9],
+                        enclosing_range: vec![5, 0, 15, 1],
+                        symbol: fn_sym.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    // Anonymous local closure inside function must NOT steal the call edge.
+                    ScipParsedOccurrence {
+                        range: vec![7, 10, 14],
+                        enclosing_range: vec![7, 10, 10, 5],
+                        symbol: closure_local.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    // Call inside closure -> attributes to `handle()` (NOT `auth/` and NOT `local 3`).
+                    ScipParsedOccurrence {
+                        range: vec![8, 8, 18],
+                        enclosing_range: Vec::new(),
+                        symbol: helper_sym.to_string(),
+                        symbol_roles: SCIP_ROLE_READ_ACCESS,
+                    },
+                    // Struct enclosing a Field definition + trait type ref.
+                    ScipParsedOccurrence {
+                        range: vec![20, 7, 21],
+                        enclosing_range: vec![20, 0, 25, 1],
+                        symbol: struct_sym.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    // Field definition must NOT steal `TYPE_REF` away from `PaymentService#`.
+                    ScipParsedOccurrence {
+                        range: vec![21, 4, 12],
+                        enclosing_range: vec![21, 4, 21, 40],
+                        symbol: field_sym.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    ScipParsedOccurrence {
+                        range: vec![21, 22, 34],
+                        enclosing_range: Vec::new(),
+                        symbol: trait_sym.to_string(),
+                        symbol_roles: 0,
+                    },
+                ],
+                relationships: Vec::new(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        ingest_parsed_scip_index_for_namespace(
+            &conn,
+            "ns-inner",
+            Sensitivity::Public,
+            &index,
+            "eee555",
+            "2026-12-21T00:00:00Z",
+        )
+        .expect("ingest nested defs");
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT src_symbol, dst_symbol, rel_kind
+                 FROM scip_relationships
+                 WHERE namespace = 'ns-inner'
+                 ORDER BY src_symbol, dst_symbol, rel_kind",
+            )
+            .expect("prepare");
+        let edges: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+
+        assert!(
+            edges.contains(&(fn_sym.to_string(), helper_sym.to_string(), "CALLS".to_string())),
+            "closure call must attribute to enclosing function: {edges:?}"
+        );
+        assert!(
+            !edges.iter().any(|(src, dst, _)| src == mod_sym && dst == helper_sym),
+            "outer module must not absorb inner function calls: {edges:?}"
+        );
+        assert!(
+            !edges.iter().any(|(src, _, _)| src == closure_local),
+            "anonymous local closure must not own attributed edges: {edges:?}"
+        );
+        assert!(
+            edges.contains(&(
+                struct_sym.to_string(),
+                trait_sym.to_string(),
+                "TYPE_REF".to_string()
+            )),
+            "field type ref must attribute to enclosing struct: {edges:?}"
         );
     }
 }

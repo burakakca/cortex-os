@@ -591,8 +591,9 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
     assert!(xml_ctx.starts_with("<cortex_context_"));
     assert!(xml_ctx.contains("&lt;Broker&gt;"));
     assert!(xml_ctx.contains("&amp;"));
-    assert!(xml_ctx.contains("&quot;UDS&quot;"));
-    assert!(xml_ctx.contains("&apos;0600&apos;"));
+    assert!(xml_ctx.contains("\"UDS\""));
+    assert!(xml_ctx.contains("'0600'"));
+    assert!(!xml_ctx.contains("<Broker>"));
     assert!(
         !xml_ctx.contains("LOCAL_ONLY_TOP_SECRET_VALUE_999"),
         "LocalOnly node MUST NOT cross fail-closed cloud_llm egress wall!"

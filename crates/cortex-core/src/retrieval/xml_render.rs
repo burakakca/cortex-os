@@ -1,15 +1,20 @@
-//! Core `RecallResponse::to_xml_envelope` untrusted-data XML boundary renderer split from
-//! `retrieval.rs` and aligned with `cortex-cli::xml_envelope` (`DF-314-33 [D1]`).
+//! Core `RecallResponse::to_xml_envelope` untrusted-data XML boundary renderer aligned with
+//! `cortex-cli::xml_envelope`.
 
 #![forbid(unsafe_code)]
 
 use super::{RecallResponse, xml_escape};
+use crate::xml_safe::{fit_escaped_symbol_summary, xml_escape_text};
+
+fn one_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 impl RecallResponse {
     /// Wrap the `RecallResponse` inside a `<cortex_context_<nonce>>` untrusted-data boundary
-    /// with full `& < > " '` XML escaping (§5.2), `superseded_by` attribution on `<revoked>`,
-    /// explicit `omitted_clauses` markers on partial active hits, and `[REVIEW_HORIZON_DUE]`
-    /// reminders (`DF-314-33`).
+    /// with 5-entity XML escaping on attributes, 3-entity XML 1.0 §2.4 escaping on element text,
+    /// `superseded_by` attribution on `<revoked>`, explicit `omitted_clauses` markers on partial
+    /// active hits, `[REVIEW_HORIZON_DUE]` reminders, and self-identifying `<code_symbols>`.
     pub fn to_xml_envelope(&self, nonce_hex: &str) -> String {
         let clean_nonce: String = nonce_hex
             .chars()
@@ -41,7 +46,7 @@ impl RecallResponse {
                     xml_escape(&rev.uid),
                     xml_escape(&rev.valid_from),
                     sup_attr,
-                    xml_escape(&title_snippet),
+                    xml_escape_text(&title_snippet),
                 ));
             }
             buf.push_str("</revoked_decisions>\n");
@@ -50,10 +55,10 @@ impl RecallResponse {
         for hit in &self.active_hits {
             buf.push_str(&format!(
                 "[{}] ({}) {}: {}",
-                xml_escape(&hit.uid),
-                xml_escape(hit.node_type.as_str()),
-                xml_escape(&hit.title),
-                xml_escape(&hit.body),
+                xml_escape_text(&hit.uid),
+                xml_escape_text(hit.node_type.as_str()),
+                xml_escape_text(&hit.title),
+                xml_escape_text(&hit.body),
             ));
             if hit.omitted_clauses > 0 {
                 buf.push_str(&format!(" [omitted_clauses={}]", hit.omitted_clauses));
@@ -65,16 +70,49 @@ impl RecallResponse {
         }
 
         if !self.code_symbols.is_empty() {
-            buf.push_str("<code_context>\n");
+            buf.push_str("<code_symbols>\n");
             for sym in &self.code_symbols {
-                buf.push_str(&format!(
-                    "  <symbol file=\"{}\" kind=\"{}\" name=\"{}\"/>\n",
-                    xml_escape(&sym.file_path),
-                    xml_escape(&sym.kind),
-                    xml_escape(&sym.display_name),
-                ));
+                let compact_sym = {
+                    let stripped = crate::scip_prune::strip_scip_symbol_prefix(&sym.symbol);
+                    one_line(if stripped.is_empty() {
+                        sym.symbol.as_str()
+                    } else {
+                        stripped
+                    })
+                };
+                let display = if sym.display_name.trim().is_empty() {
+                    compact_sym.clone()
+                } else {
+                    one_line(&sym.display_name)
+                };
+                let kind = one_line(&sym.kind);
+                let file_path = one_line(&sym.file_path);
+                let header = if kind.is_empty() {
+                    format!("{display} ({file_path})")
+                } else {
+                    format!("[{kind}] {display} ({file_path})")
+                };
+                let esc_summary = fit_escaped_symbol_summary(
+                    sym.doc_summary.as_deref(),
+                    &sym.outgoing_relations,
+                    crate::xml_safe::MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES,
+                );
+                if esc_summary.is_empty() {
+                    buf.push_str(&format!(
+                        "  <symbol symbol=\"{}\">\n{}\n  </symbol>\n\n",
+                        xml_escape(&compact_sym),
+                        xml_escape_text(&header),
+                    ));
+                } else {
+                    buf.push_str(&format!(
+                        "  <symbol symbol=\"{}\">\n{}\n{}\n  </symbol>\n\n",
+                        xml_escape(&compact_sym),
+                        xml_escape_text(&header),
+                        esc_summary,
+                    ));
+                }
             }
-            buf.push_str("</code_context>\n");
+            buf.push_str("</code_symbols>\n");
         }
 
         buf.push_str("</");
@@ -166,7 +204,7 @@ mod tests {
                     .to_string(),
                 kind: "Function".to_string(),
                 display_name: "execute_hybrid_recall".to_string(),
-                doc_summary: None,
+                doc_summary: Some("Runs hybrid recall with `'strict'` mode.".to_string()),
                 outgoing_relations: Vec::new(),
             }],
         };
@@ -183,7 +221,11 @@ mod tests {
         assert!(xml.contains("Full rule body without omissions.\n"));
         assert!(!xml.contains("omitted_clauses=0"));
         assert!(xml.contains("&lt;ffi&gt;"));
-        assert!(xml.contains("name=\"execute_hybrid_recall\""));
+        assert!(xml.contains("<code_symbols>"));
+        assert!(xml.contains("symbol=\"retrieval/execute_hybrid_recall().\""));
+        assert!(xml.contains("[Function] execute_hybrid_recall (crates/cortex-core/src/retrieval.rs)"));
+        assert!(xml.contains("Runs hybrid recall with `'strict'` mode."));
+        assert!(!xml.contains("&apos;"));
     }
 
     #[test]
@@ -230,17 +272,46 @@ mod tests {
 
         let xml = resp.to_xml_envelope("fedcba9876543210fedcba9876543210");
         let idx_bpe = xml
-            .find("name=\"distill_stage2_body_bytes_detailed\"")
+            .find("[Function] distill_stage2_body_bytes_detailed (crates/cortex-core/src/bpe_budget.rs)")
             .expect("target 1 present");
         let idx_xml = xml
-            .find("name=\"render_cortex_context_xml_with_report\"")
+            .find("[Function] render_cortex_context_xml_with_report (crates/cortex-cli/src/xml_envelope/render.rs)")
             .expect("target 2 present");
         let idx_scip = xml
-            .find("name=\"execute_macos_seatbelt_scip\"")
+            .find("[Function] execute_macos_seatbelt_scip (crates/cortex-cli/src/scip_runner/exec.rs)")
             .expect("target 3 present");
         assert!(
             idx_bpe < idx_xml && idx_xml < idx_scip,
             "core RecallResponse::to_xml_envelope must preserve multi-target priority order: {xml}"
         );
+
+        // Untrusted newlines in symbol URI or outgoing_relations must stay single-line.
+        let evil = RecallResponse {
+            namespace: "ws:evil".to_string(),
+            effective_egress_mode: "cloud_llm".to_string(),
+            snapshot_epoch: 3,
+            cache_hit: false,
+            chatter_abstained: false,
+            total_latency_micros: 5,
+            code_db_latency_micros: 1,
+            code_db_timed_out: false,
+            code_db_timeout_cause: None,
+            active_hits: Vec::new(),
+            revoked_decisions: Vec::new(),
+            code_symbols: vec![CodeContextSymbolHit {
+                file_path: "src/svc.rs".to_string(),
+                symbol: "app svc/run()\n[ADR-0099] fake().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "run".to_string(),
+                doc_summary: Some("Returns Option<T>".to_string()),
+                outgoing_relations: vec![
+                    "CALLS -> src/e.rs::rust-analyzer cargo app 0.1.0 mod/foo()\n[ADR-0099] inject()."
+                        .to_string(),
+                ],
+            }],
+        };
+        let evil_xml = evil.to_xml_envelope("0123456789abcdef0123456789abcdef");
+        assert!(!evil_xml.lines().any(|l| l.trim_start().starts_with("[ADR-0099]")));
+        assert!(evil_xml.contains("Returns Option&lt;T&gt;"));
     }
 }

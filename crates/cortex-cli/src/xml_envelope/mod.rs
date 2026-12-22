@@ -1,8 +1,8 @@
-//! `128-bit` OS CSPRNG `<cortex_context_<nonce>>` XML boundary framing, full
-//! `& < > " '` XML entity escaping, TR-aware BPE token budget estimation, and strict
-//! section quotas (`<= 20%` `<revoked_decisions>`, `>= 65%` `<active_decisions>`, `15%..=25%`
-//! adaptive multi-target `<code_symbols>` & `<review_reminders>`) for prompt-injection and
-//! starvation defense (Architecture §5.2 & §5.4, `D4`, `RISK-S09`, `DF-317-04`).
+//! `128-bit` OS CSPRNG `<cortex_context_<nonce>>` XML boundary framing, attribute (`& < > " '`)
+//! and XML 1.0 §2.4 element-text (`& < >`) escaping, TR-aware BPE token budget estimation, and
+//! strict section quotas (`<= 20%` `<revoked_decisions>`, `>= 65%` `<active_decisions>`,
+//! `15%..=25%` adaptive multi-target `<code_symbols>` & `<review_reminders>`) for prompt-injection
+//! and starvation defense.
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +20,7 @@ pub use render::{
     render_cortex_context_xml, render_cortex_context_xml_with_report,
     render_cortex_context_xml_with_report_for_query,
 };
+#[cfg(test)]
 pub(crate) use symbols::truncate_symbol_summary_clean;
 
 use serde::{Deserialize, Serialize};
@@ -83,9 +84,15 @@ pub fn generate_csprng_nonce_128() -> io::Result<String> {
     Ok(out)
 }
 
-/// Escape all five XML special characters (`&`, `<`, `>`, `"`, `'`) in a single pass.
+/// Escape all five XML special characters (`&`, `<`, `>`, `"`, `'`) for XML attributes.
 pub fn escape_xml(raw: &str) -> String {
     cortex_core::xml_safe::xml_escape(raw)
+}
+
+/// Escape the three structural XML character-data delimiters (`&`, `<`, `>`) for XML element text
+/// bodies per XML 1.0 §2.4, preserving literal `'` and `"` inside Markdown code spans and prose.
+pub fn escape_xml_text(raw: &str) -> String {
+    cortex_core::xml_safe::xml_escape_text(raw)
 }
 
 /// Truncate `text` to at most `max_bytes` UTF-8 bytes without ever splitting a multi-byte
@@ -162,13 +169,15 @@ pub struct RecallNodeItem {
     pub omitted_clauses: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodeSymbolItem {
     pub file_path: String,
     pub symbol: String,
     pub kind: String,
     pub display_name: String,
     pub doc_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outgoing_relations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,6 +226,16 @@ pub struct RenderedActiveNodeInfo {
     pub total_omitted_clauses: usize,
 }
 
+/// Per-symbol rendering completeness metadata for an item serialized into `<code_symbols>`,
+/// allowing `SessionDedupCache` to distinguish header-only or budget-clipped symbols from full
+/// deliveries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderedSymbolInfo {
+    pub rendered_summary_bytes: usize,
+    pub rendered_relation_count: u8,
+    pub is_full_delivery: bool,
+}
+
 /// Post-budget rendering report listing ONLY items actually serialized into `xml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderedEnvelopeReport {
@@ -233,6 +252,9 @@ pub struct RenderedEnvelopeReport {
     /// Stage-2 rendered body and omission counts keyed by UID strictly for active nodes that fit
     /// within budget (`DF-317-05`).
     pub rendered_active_nodes: HashMap<String, RenderedActiveNodeInfo>,
+    /// Per-symbol rendered summary length and completeness keyed by `(file_path, raw_symbol)`
+    /// strictly for symbols included within budget.
+    pub rendered_symbol_states: HashMap<(String, String), RenderedSymbolInfo>,
 }
 
 /// Compute the maximum UTF-8 body byte budget for `data` under `token_budget` using the unified
@@ -265,6 +287,11 @@ pub fn compute_tr_aware_body_byte_budget(data: &RecallEnvelopeData, token_budget
         if let Some(ref doc) = sym.doc_summary {
             sample.push(doc);
         }
+        if !sym.outgoing_relations.is_empty() {
+            for label in cortex_core::compact_scip_relation_labels(&sym.outgoing_relations, 3) {
+                sample.push(&label);
+            }
+        }
     }
     for grant in data.active_grants.iter().take(MAX_ACTIVE_GRANTS_ITEMS) {
         sample.push(&grant.grant_id);
@@ -276,7 +303,7 @@ pub fn compute_tr_aware_body_byte_budget(data: &RecallEnvelopeData, token_budget
 fn count_distinct_symbol_files(symbols: &[CodeSymbolItem]) -> usize {
     let mut files: HashSet<String> = HashSet::with_capacity(symbols.len());
     for sym in symbols {
-        let norm = sym.file_path.trim().replace('\\', "/").to_ascii_lowercase();
+        let norm = cortex_core::util::lower_token(&sym.file_path.trim().replace('\\', "/"));
         if !norm.is_empty() {
             files.insert(norm);
         }

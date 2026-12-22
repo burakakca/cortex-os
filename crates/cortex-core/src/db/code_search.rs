@@ -102,7 +102,7 @@ fn append_candidate_rows(
         {
             continue;
         }
-        let norm_fp = normalize_rel_path(&file_path).to_ascii_lowercase();
+        let norm_fp = crate::util::lower_token(&normalize_rel_path(&file_path));
         let is_explicit = ctx.spec.explicitly_names_symbol(&symbol, &display_name);
         if !is_explicit
             && per_file_added.get(&norm_fp).copied().unwrap_or(0) >= PER_FILE_COLLECT_SOFT_CAP
@@ -205,7 +205,7 @@ fn run_secondary_prose_fts(
         ) {
             continue;
         }
-        let norm_fp = normalize_rel_path(&file_path).to_ascii_lowercase();
+        let norm_fp = crate::util::lower_token(&normalize_rel_path(&file_path));
         if per_file_added.get(&norm_fp).copied().unwrap_or(0) >= PER_FILE_SECONDARY_SOFT_CAP {
             overflow.push((file_path, symbol, kind, display_name, doc_summary));
             continue;
@@ -486,6 +486,8 @@ fn search_code_symbols_for_paths_with_stats(
                AND s.kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
                AND s.symbol NOT LIKE 'local %'
                AND s.symbol NOT LIKE '%/impl#[%]'
+               AND s.symbol NOT LIKE '% impl#[%]'
+               AND s.symbol NOT LIKE 'impl#[%]'
                AND NOT (lower(s.display_name) = 'crate'
                  AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
              ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
@@ -645,6 +647,8 @@ fn search_code_symbols_for_paths_with_stats(
                        AND lower(display_name) = ?3
                        AND symbol NOT LIKE 'local %'
                        AND symbol NOT LIKE '%/impl#[%]'
+                       AND symbol NOT LIKE '% impl#[%]'
+                       AND symbol NOT LIKE 'impl#[%]'
                        AND NOT (lower(display_name) = 'crate'
                          AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
                      ORDER BY rowid ASC
@@ -655,7 +659,7 @@ fn search_code_symbols_for_paths_with_stats(
                     if collector.len() >= collect_cap {
                         break;
                     }
-                    let tok_lower = tok.to_ascii_lowercase();
+                    let tok_lower = crate::util::lower_token(tok);
                     let rows: Vec<RawSymbolRow> = ref_lookup_stmt
                         .query_map(params![namespace, effective_egress, &tok_lower, cap_left], |row| {
                             Ok((
@@ -3350,5 +3354,80 @@ mod tests {
                 .expect("direct field search");
         assert_eq!(direct_hits.len(), 1);
         assert_eq!(direct_hits[0].display_name, "duplicate_dropped");
+    }
+
+    #[test]
+    fn exact_lookup_sql_demotes_sibling_tests_rs_and_top_level_tests_dir_before_limit() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ns-tests-demote";
+        for i in 0..40 {
+            let fp = if i % 2 == 0 {
+                format!("crates/m{i:02}/src/tests.rs")
+            } else {
+                format!("__tests__/m{i:02}.ts")
+            };
+            let sym = if i % 2 == 0 {
+                format!("rust-analyzer cargo m{i:02} 0.1.0 tests/verify_token().")
+            } else {
+                format!("scip-typescript npm app 1.0.0 `__tests__/m{i:02}.ts`/verify_token().")
+            };
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: fp,
+                    symbol: sym,
+                    kind: "Function".to_string(),
+                    display_name: "verify_token".to_string(),
+                    doc_summary: Some("Test helper".to_string()),
+                },
+            )
+            .expect("seed test symbol");
+        }
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            ns,
+            Sensitivity::Public,
+            &ScipSymbol {
+                file_path: "src/auth.rs".to_string(),
+                symbol: "rust-analyzer cargo app 0.1.0 auth/verify_token().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "verify_token".to_string(),
+                doc_summary: Some("Production token verifier".to_string()),
+            },
+        )
+        .expect("seed production symbol");
+
+        let concept_hits = lookup_scip_symbol_exact_or_query(
+            &conn,
+            ns,
+            "cloud_llm",
+            Some("verify_token"),
+            "how does authentication work",
+            8,
+        )
+        .expect("exact lookup with prose concept");
+        assert_eq!(
+            concept_hits.len(),
+            1,
+            "production symbol must win exclusively over 40 tests.rs/__tests__ rows: {concept_hits:?}"
+        );
+        assert_eq!(concept_hits[0].file_path, "src/auth.rs");
+
+        let ident_hits = lookup_scip_symbol_exact_or_query(
+            &conn,
+            ns,
+            "cloud_llm",
+            Some("verify_token"),
+            "verify_token",
+            8,
+        )
+        .expect("exact lookup with identifier concept");
+        assert_eq!(
+            ident_hits[0].file_path, "src/auth.rs",
+            "production symbol must occupy slot 0 ahead of 40 tests.rs/__tests__ rows: {ident_hits:?}"
+        );
     }
 }

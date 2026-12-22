@@ -81,7 +81,7 @@ pub(crate) const SELECT_DEF_DISPLAY_NAMES_STRICTLY_LOCAL_SQL: &str =
        AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
        AND substr(symbol, 1, 6) != 'local '
        AND instr(symbol, '/tests/') = 0
-       AND NOT (instr(symbol, '/impl#[') > 0 AND substr(symbol, length(symbol), 1) = ']')";
+       AND NOT ((instr(symbol, '/impl#[') > 0 OR instr(symbol, ' impl#[') > 0 OR substr(symbol, 1, 6) = 'impl#[') AND substr(symbol, length(symbol), 1) = ']')";
 
 /// Covering scan over partial index `idx_scip_sym_def_df(namespace, sensitivity, kind, file_path,
 /// display_name, symbol)` for non-`strictly_local` (`cloud_llm`) egress (`local_only` strictly
@@ -94,7 +94,7 @@ pub(crate) const SELECT_DEF_DISPLAY_NAMES_CLOUD_LLM_SQL: &str =
        AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
        AND substr(symbol, 1, 6) != 'local '
        AND instr(symbol, '/tests/') = 0
-       AND NOT (instr(symbol, '/impl#[') > 0 AND substr(symbol, length(symbol), 1) = ']')";
+       AND NOT ((instr(symbol, '/impl#[') > 0 OR instr(symbol, ' impl#[') > 0 OR substr(symbol, 1, 6) = 'impl#[') AND substr(symbol, length(symbol), 1) = ']')";
 
 fn load_distinct_indexed_file_paths(
     conn: &Connection,
@@ -236,7 +236,7 @@ pub(crate) fn compute_workspace_path_index_only(
     let mut indexed_paths_raw_by_lower: HashMap<String, Vec<String>> =
         HashMap::with_capacity(paths.len());
     for path in &paths {
-        let lower = path.trim().replace('\\', "/").to_ascii_lowercase();
+        let lower = crate::util::lower_token(&path.trim().replace('\\', "/"));
         indexed_paths_raw_by_lower
             .entry(lower.clone())
             .or_default()
@@ -1061,19 +1061,30 @@ mod tests {
             );
         }
 
-        // Verify specific Unicode SpecialCasing and pre-lowercase length rejections.
-        let mut turkish_expand = HashSet::new();
+        // Verify Turkish dotted-I normalization (stripping combining U+0307) and length bounds.
+        let mut turkish_clean = HashSet::new();
+        crate::scip_prune::for_each_display_name_token_for_df(
+            "x\u{0130}ab",
+            &mut chars_buf,
+            &mut lower_buf,
+            |tok| {
+                turkish_clean.insert(tok.to_owned());
+            },
+        );
+        assert_eq!(turkish_clean, HashSet::from(["iab".to_string()]));
+
+        let mut short_after_dotted_i = HashSet::new();
         crate::scip_prune::for_each_display_name_token_for_df(
             "x\u{0130}a",
             &mut chars_buf,
             &mut lower_buf,
             |tok| {
-                turkish_expand.insert(tok.to_owned());
+                short_after_dotted_i.insert(tok.to_owned());
             },
         );
-        assert_eq!(
-            turkish_expand,
-            HashSet::from(["i\u{0307}a".to_string()])
+        assert!(
+            short_after_dotted_i.is_empty(),
+            "segment reducing to 2 chars after U+0307 strip must stay below MIN_CHARS=3: {short_after_dotted_i:?}"
         );
 
         let mut two_char_turkish = HashSet::new();
