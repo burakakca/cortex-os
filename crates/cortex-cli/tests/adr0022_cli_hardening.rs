@@ -332,6 +332,9 @@ fn adr0022_e2e_live_hook_agy_pre_tool_use_binary_probes() {
     for ok in [
         "cortex adr lint docs/adr/ADR-0019.md",
         "cortex adr audit",
+        "cortex adr health",
+        "cortex adr health --json",
+        "cortex adr health --strict --json 2>&1",
         "cortex rules lint",
         "cortex rules pack verify pack.yml",
         "cortex scip --json 2>&1",
@@ -341,6 +344,10 @@ fn adr0022_e2e_live_hook_agy_pre_tool_use_binary_probes() {
     }
     for bad in [
         "cortex adr stamp",
+        "cortex adr health --workspace /tmp",
+        "cortex adr health --db /tmp/x.sqlite",
+        "cortex adr health docs/adr",
+        "cortex adr health > /tmp/out.json",
         "cortex rules pack install foo.pack",
         "cortex ci-check --sarif-out /tmp/x.sarif",
         "cortex adr lint /tmp/outside.md",

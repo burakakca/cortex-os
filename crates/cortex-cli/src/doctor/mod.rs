@@ -1,4 +1,4 @@
-//! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-13`).
+//! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-14`).
 //!
 //! Guarantees:
 //! - Strictly `StatelessZeroModel` (`heavy_inits == 0`): touches `0` embedding models and never creates SQLite files or WAL/SHM sidecars.
@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "adr_health_checks.rs"]
+pub mod adr_health_checks;
 #[path = "daemon_probe.rs"]
 pub(crate) mod daemon_probe;
 #[path = "env_checks.rs"]
@@ -39,6 +41,7 @@ pub use srt_domains::{
     CURATED_SRT_ALLOWED_DOMAINS, MAX_CURATED_SRT_ALLOWED_DOMAINS, SrtAllowedDomainsMode,
     curated_srt_allowed_domains_for_harness,
 };
+pub use adr_health_checks::{Doc14Result, run_doc14_adr_health_check};
 pub use grants_checks::{Doc12Result, run_doc12_access_grants_check};
 pub use mcp_scan::{
     compute_mcp_server_blake3_pin, scan_workspace_mcp_configs, McpScanFinding, McpScanReport,
@@ -99,6 +102,8 @@ pub struct DoctorReport {
     pub doc12_access_grants: String,
     #[serde(default)]
     pub doc13_policy_lock: String,
+    #[serde(default)]
+    pub doc14_adr_health: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_provisional_adrs: Vec<crate::upgrade::PendingProvisionalAdr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -112,7 +117,7 @@ pub struct DoctorReport {
 }
 
 impl DoctorReport {
-    /// Format the canonical single-line `cortex doctor: OK (...)` summary line (`DOC-01..DOC-13`).
+    /// Format the canonical single-line `cortex doctor: OK (...)` summary line (`DOC-01..DOC-14`).
     pub fn format_ok_summary_line(&self) -> String {
         let ugate_suffix = self
             .passive_ugate_notice
@@ -120,7 +125,7 @@ impl DoctorReport {
             .map(|n| format!(", ugate={n}"))
             .unwrap_or_default();
         format!(
-            "cortex doctor: OK (version={}, schema={}, profile={}, embedder_mode={}, effective_model_id={}{}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, doc12_access_grants={}, doc13_policy_lock={}, heavy_inits={})",
+            "cortex doctor: OK (version={}, schema={}, profile={}, embedder_mode={}, effective_model_id={}{}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, doc12_access_grants={}, doc13_policy_lock={}, doc14_adr_health={}, heavy_inits={})",
             self.version,
             self.schema_version,
             self.profile,
@@ -137,6 +142,7 @@ impl DoctorReport {
             self.doc11_path_shadowing,
             self.doc12_access_grants,
             self.doc13_policy_lock,
+            self.doc14_adr_health,
             self.heavy_inits
         )
     }
@@ -175,7 +181,7 @@ pub(crate) const SANDBOX_EPERM_REMEDIATION: &str =
 /// Execute the full read-only `DOC-01..DOC-09` audit matrix (`0` files created).
 pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     let euid = current_euid();
-    let mut checks = Vec::with_capacity(9);
+    let mut checks = Vec::with_capacity(14);
     let mut first_failure: Option<(CanonicalExitCode, String)> = None;
 
     // 1. DOC-01..DOC-07: Host Git, AST, OS sandboxes, UDS socket, SCIP/toolchains, & srt/container-use.
@@ -295,6 +301,11 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         }
     };
 
+    // 7. DOC-14 (Advisory ADR Reality Drift & Health Audit — strictly `ok | warn`, 0 sidecars).
+    let doc14 = adr_health_checks::run_doc14_adr_health_check(opts);
+    let doc14_adr_health = doc14.summary_label;
+    checks.push(doc14.check);
+
     let (status, exit_code, error_symbol, error_message) = match first_failure {
         Some((fail_code, fail_msg)) => (
             "failed".to_string(),
@@ -349,6 +360,7 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         doc11_path_shadowing: doc11.summary_label,
         doc12_access_grants: doc12.summary_label,
         doc13_policy_lock,
+        doc14_adr_health,
         pending_provisional_adrs: doc10.pending_provisional_adrs,
         mcp_pins: mcp_scan.pins,
         heavy_inits: opts.heavy_inits,

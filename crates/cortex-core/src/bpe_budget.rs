@@ -13,14 +13,17 @@ mod colon_prefix;
 mod query_rank;
 mod sentence;
 
+pub(crate) use clause_extract::{
+    StructuredClause, extract_decision_clauses_with_heading, extract_structured_clauses,
+};
 pub(crate) use query_rank::{
     collect_present_query_tokens, extract_distill_tokens_with_flags,
     extract_normative_decision_headings_and_body, extract_query_word_token_groups,
 };
 pub use query_rank::strip_self_uid_from_clause_query;
+pub(crate) use sentence::is_markdown_table_or_rule;
 pub use sentence::{strip_bare_bullet_lines, strip_node_metadata_headers};
 
-use clause_extract::{StructuredClause, extract_structured_clauses};
 use query_rank::build_direct_query_term_weights;
 use sentence::{
     best_fallback_clause_text_for_query, best_single_sentence_for_query,

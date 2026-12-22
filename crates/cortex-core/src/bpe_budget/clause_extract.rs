@@ -13,11 +13,11 @@ use super::sentence::{
 };
 
 #[derive(Debug, Clone)]
-pub(super) struct StructuredClause {
-    pub(super) orig_idx: usize,
-    pub(super) section_idx: usize,
-    pub(super) section_heading: String,
-    pub(super) text: String,
+pub(crate) struct StructuredClause {
+    pub(crate) orig_idx: usize,
+    pub(crate) section_idx: usize,
+    pub(crate) section_heading: String,
+    pub(crate) text: String,
 }
 
 /// Byte ceiling for combining a long plain-paragraph colon intro (`> 100 B`) onto a self-labeled
@@ -390,11 +390,10 @@ impl DecisionClauseBuilder {
     }
 }
 
-/// Extract ordered, indentation-aware, table-free normative decision clauses from a Markdown ADR
-/// or rule body, tracking `###`/`####` subsections and preventing dangling-colon cutoffs.
-/// Prioritizes `## Decision` / `## Invariants` / `## Contract` / `## Karar` clauses first so
-/// verbose `Scope boundary:` headers never starve actionable rules.
-pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause> {
+fn collect_decision_clauses_and_scope(
+    cleaned: &str,
+    is_heading: fn(&str) -> bool,
+) -> (Vec<StructuredClause>, Option<String>) {
     let mut builder = DecisionClauseBuilder::new();
     let mut scope_line: Option<String> = None;
     let mut in_decision_section = false;
@@ -435,7 +434,7 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
             } else {
                 builder.label_stack.clear();
             }
-            in_decision_section = is_decision_heading(trimmed);
+            in_decision_section = is_heading(trimmed);
             if in_decision_section
                 && (!builder.decision_clauses.is_empty() || !builder.section_heading.is_empty())
             {
@@ -477,9 +476,27 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
     }
     builder.flush_pending_long();
     builder.clear_labels_flushing_orphans();
+    (builder.decision_clauses, scope_line)
+}
 
-    if !builder.decision_clauses.is_empty() {
-        return builder.decision_clauses;
+/// Extract normative clauses strictly inside headings accepted by `is_heading`, skipping fenced
+/// code blocks and Markdown tables with zero fallback to non-decision sections.
+pub(crate) fn extract_decision_clauses_with_heading(
+    cleaned: &str,
+    is_heading: fn(&str) -> bool,
+) -> Vec<StructuredClause> {
+    collect_decision_clauses_and_scope(cleaned, is_heading).0
+}
+
+/// Extract ordered, indentation-aware, table-free normative decision clauses from a Markdown ADR
+/// or rule body, tracking `###`/`####` subsections and preventing dangling-colon cutoffs.
+/// Prioritizes `## Decision` / `## Invariants` / `## Contract` / `## Karar` clauses first so
+/// verbose `Scope boundary:` headers never starve actionable rules.
+pub(crate) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause> {
+    let (decision_clauses, scope_line) =
+        collect_decision_clauses_and_scope(cleaned, is_decision_heading);
+    if !decision_clauses.is_empty() {
+        return decision_clauses;
     }
 
     // Fallback 1: `Scope boundary:` split into clean sentences when no `## Decision` exists.
@@ -501,7 +518,7 @@ pub(super) fn extract_structured_clauses(cleaned: &str) -> Vec<StructuredClause>
     // Fallback 2: non-ADR / already-distilled bullet or plain-prose body.
     let mut fallback: Vec<StructuredClause> = Vec::new();
     let mut skipped_top_h1 = false;
-    open_fence = None;
+    let mut open_fence: Option<u8> = None;
     for raw_line in cleaned.lines() {
         let trimmed = raw_line.trim();
         if let Some(marker) = fence_marker_char(trimmed) {

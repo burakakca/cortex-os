@@ -34,7 +34,7 @@ const CORE_GOVERNANCE_BODY_SOCRATIC: &str = concat!(
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit|health` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 const CORE_GOVERNANCE_BODY_LEAN: &str = concat!(
@@ -47,7 +47,7 @@ const CORE_GOVERNANCE_BODY_LEAN: &str = concat!(
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit|health` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 /// Antigravity runtime boundary clarification covering all 4 runtime directories and RO skills carve-out.
@@ -66,7 +66,7 @@ pub const ANTIGRAVITY_AGENTS_MD: &str = concat!(
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n",
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit|health` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n",
     "- **Antigravity Runtime:** `~/.gemini/antigravity{,-cli,-ide,-acp}/{brain/<convId>/**,mcp/*.json}` (R/W brain; RO `output.txt`, `tasks/*.log`, `mcp/*.json`, `~/.gemini/config/skills/**`); other `~/.gemini/config/**`, `settings.json`, `oauth*` stay denied.\n"
 );
 
@@ -83,7 +83,7 @@ pub const CLAUDE_RULES_MD: &str = concat!(
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit|health` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 pub const CURSOR_RULES_MDC: &str = concat!(
@@ -103,7 +103,7 @@ pub const CURSOR_RULES_MDC: &str = concat!(
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit|health` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 pub const GEMINI_RULES_MD: &str = concat!(
@@ -119,7 +119,7 @@ pub const GEMINI_RULES_MD: &str = concat!(
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
-    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
+    "-ignore`, mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` (RO `adr lint|audit|health` & `rules lint` OK), or `gh pr edit` labels. Stop on denials (see `cortex-workflow`, `cortex-diagnostics`).\n"
 );
 
 pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
@@ -144,7 +144,7 @@ pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
     "2. Present the returned `mutation_id` (and any conflicting `related_candidates`) to the user and ask them to run in their interactive terminal:\n",
     "   ```sh\n   cortex approve <MUTATION_ID> --sensitivity shareable\n   ```\n",
     "   (`cortex approve <MUTATION_ID>` defaults fail-closed to `sensitivity=local_only`, which hides the rule from default `cloud_llm` harnesses; pass `--sensitivity shareable` or `public` when cloud-harness agents should recall it, and `--supersede <EXISTING_UID>` to atomically deprecate a conflicting verified rule during approval.)\n",
-    "3. Never invoke mutating governance CLI commands (`cortex approve`, `cortex decide`, `cortex adr stamp|veto|supersede|revoke|add|update`, `cortex grant`, `cortex policy`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, `cortex calibrate`, or `gh pr edit --add-label`) from an agent shell tool. Read-only inspection commands (`cortex adr lint`, `cortex adr audit`, `cortex rules lint`, `cortex rules pack verify`, `cortex status`, `cortex doctor`, `cortex ci-check`) are agent-callable.\n\n",
+    "3. Never invoke mutating governance CLI commands (`cortex approve`, `cortex decide`, `cortex adr stamp|veto|supersede|revoke|add|update`, `cortex grant`, `cortex policy`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, `cortex calibrate`, or `gh pr edit --add-label`) from an agent shell tool. Read-only inspection commands (`cortex adr lint`, `cortex adr audit`, `cortex adr health`, `cortex rules lint`, `cortex rules pack verify`, `cortex status`, `cortex doctor`, `cortex ci-check`) are agent-callable.\n\n",
     "## 4. Loop-Free `Stop` Gate Remediation\n",
     "- If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.\n",
     "- If the `Stop` hook reports ONLY `[POLICY_TAMPER_DETECTED]` on uncommitted Tier-1/managed files or `*.cortex-merge` sidecars, do **NOT** touch those files — ask the human operator to commit `/dev/tty` patches or reconcile any `*.cortex-merge` sidecars via `cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template` (Category A security files allow `--accept-template` only).\n",
@@ -171,7 +171,7 @@ pub const SKILL_CORTEX_ADR_MD: &str = concat!(
     "- **Explicit `path_globs` & `risk_tags`:** Declare targeted `path_globs` in YAML frontmatter (enabling `recall_context`'s `1.25x` path-scope boost and domain-RBAC scoping) alongside accurate `risk_tags` (e.g., `security`, `governance`, `one_way_door`).\n",
     "- **Durable-Contract Principle:** Write ADRs as timeless, repo-agnostic architectural contracts. Omit volatile source line numbers, scratch/plan/board/dogfood IDs, implementation task checklists, and one-off sealing shell commands from ADR body prose.\n",
     "- **Never Write `_cortex/decisions/**`:** Protected by `EXIT 78`. Create `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md` with `epistemic_status: \"PROVISIONAL\"` in YAML frontmatter. Track sealing status strictly via YAML frontmatter using `- **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter (epistemic_status, stamped_blake3, cortex_sig / cortex_sigs).` — never hardcode `- **Status:** Provisional` in body prose (`cortex adr lint` flags stale status prose and missing sections as non-blocking `[WARN]` hints).\n",
-    "- **Agent-Callable Read-Only Verification:** Agents can directly run read-only `cortex adr new-id` (or `cortex adr new-id --json` to mint a collision-safe UID), `cortex adr lint docs/adr` (to verify frontmatter schema, durable-contract hygiene, and Trojan-Source safety), and `cortex adr audit` (when `_cortex/adr.lock` exists) before stopping for human `/dev/tty` sealing. Mutating `cortex adr stamp|veto|supersede|revoke|add|update` remain human `/dev/tty`-only.\n",
+    "- **Agent-Callable Read-Only Verification:** Agents can directly run read-only `cortex adr new-id` (or `cortex adr new-id --json` to mint a collision-safe UID), `cortex adr lint docs/adr` (to verify frontmatter schema, durable-contract hygiene, and Trojan-Source safety), `cortex adr health` (or `cortex adr health --json` / `--strict` to detect dead `path_globs`, broken file/symbol citations, review-horizon/churn staleness, sync drift, and decision unit conflicts), and `cortex adr audit` (when `_cortex/adr.lock` exists) before stopping for human `/dev/tty` sealing. Mutating `cortex adr stamp|veto|supersede|revoke|add|update` remain human `/dev/tty`-only.\n",
     "- **Hard Stop Before Coding (`one_way_door` Gate):** After drafting `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md` (`PROVISIONAL`), **STOP** and obtain explicit human approval before writing implementation code. Unstamped `PROVISIONAL` ADRs are intentionally ignored by stateless recall and `md_sync` until sealed by a human.\n\n",
     "## 3. Full Supersession vs. Narrow Amendment\n",
     "- **Narrow Amendment (Refining Specific Clauses):** When modifying or narrowing specific clauses of prior ADR(s) while keeping the rest of those ADR(s) in force, **omit** `supersedes:` in YAML frontmatter, include a `## Relationship to Prior ADRs / Amended Clauses` table mapping each amended clause vs. clauses remaining in force, and list targeted `path_globs` so `recall_context` boosts the amending ADR.\n",
@@ -197,7 +197,7 @@ pub const SKILL_CORTEX_ADR_MD: &str = concat!(
 pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "---\n",
     "name: cortex-diagnostics\n",
-    "description: Troubleshooting CORTEX-OS agent setups including exit status 127, EXIT 76 BUILD_HASH_MISMATCH, offline cortex serve UDS socket fallback, CORTEX_EMBEDDER modes, SCIP indexing/timeouts/egress visibility, cortex service activation, cortex upgrade --restart-service drift, policy lockfiles, and cortex doctor DOC-01..DOC-13 checks.\n",
+    "description: Troubleshooting CORTEX-OS agent setups including exit status 127, EXIT 76 BUILD_HASH_MISMATCH, offline cortex serve UDS socket fallback, CORTEX_EMBEDDER modes, SCIP indexing/timeouts/egress visibility, cortex service activation, cortex upgrade --restart-service drift, policy lockfiles, and cortex doctor DOC-01..DOC-14 checks.\n",
     "---\n\n",
     "# CORTEX-OS Diagnostics & Environment Troubleshooting\n\n",
     "## 1. Fixing `exit status 127` (`cortex: command not found`) & `PATH` Shadowing (`DOC-11`)\n",
@@ -228,11 +228,14 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "## 5. Policy Lockfile, Custom Path Tiers & Required Axioms Integrity (`DOC-13`)\n",
     "- `DOC-13` verifies `policy.lock.json` (`schema_version = \"1.1\" | \"1.2\" | \"1.3\"`) `BLAKE3` digests across `_genesis/constitution.yaml`, `.cortex/rules/**`, `_genesis/maintainers.toml`, and `.cortex-pack/*.pack`, along with locked `required_axiom_ids`, `rule_severities`, `egress_mode` floors, `parent_controls_floor`, v1.2 custom repo path tiers (`protected_paths_tier1`, `protected_paths_tier2a`, `relaxed_default_tier2a_paths`, `ci_block_custom_tier2a`), and v1.3 posture fields (`external_host_policy`, `git_local_write_policy`).\n",
     "- Legacy `1.0` lockfiles migrate non-destructively via `cortex upgrade`; intentional governance edits, custom path policies, or posture locks must be managed strictly in human `/dev/tty` via `cortex policy show|verify|reseal|protect|relax-default|ci-block-tier2a|external-host|git-local-write|sign` (or `cortex init --write-policy-lock`).\n\n",
-    "## 6. SCIP Indexing, `DOC-05` & `cloud_llm` Egress Visibility\n",
+    "## 6. ADR Health & Codebase-Reality Drift (`DOC-14`)\n",
+    "- `DOC-14` runs a strictly advisory (`ok` or `warn`, `EXIT 0`, zero SQLite sidecars created) preflight over `docs/adr/` checking broken stamps, duplicate UIDs, SQLite sync drift, dangling links, dead `path_globs`, broken file citations, `HEAD`-fresh SCIP symbol drift, review horizons, scoped churn, and decision unit conflicts.\n",
+    "- Run read-only `cortex adr health --json` (or `cortex adr health --strict` for non-zero exit on findings) to inspect individual ADR drift diagnostics.\n\n",
+    "## 7. SCIP Indexing, `DOC-05` & `cloud_llm` Egress Visibility\n",
     "- **`DOC-05` Sanitized Host Indexer & `rustup` Proxy Probe:** `DOC-05` resolves project indexers across workspace-sanitized `PATH` (stripping relative/`..`, workspace-contained directories, and `mise/shims`) and probes `rust-analyzer` `rustup` proxies read-only via `rustup which --toolchain <resolved> rust-analyzer` (zero surprise downloads, advisory `EXIT 0`). If reported `absent`, run `rustup component add rust-analyzer` (or install the ecosystem indexer shown by `DOC-05`).\n",
     "- **macOS Seatbelt Isolation & Cold-Build Timeouts (`--timeout`):** macOS SCIP indexing sets `CARGO_NET_OFFLINE=true` unconditionally under `(deny network*)`, strips `mise/shims`, appends verified ecosystem `PATH` fallbacks, and isolates ephemeral `XDG_{CONFIG,CACHE,STATE}_HOME` inside `$SCIP_TMP_DIR`. Cold builds exceeding the `180s` default exit `77` (`timed_out: true`) while preserving the warm `SCIP_TARGET_DIR` cache — retry in `/dev/tty` with `cortex scip index --timeout 600` (humans: `1..=1800s`; subagents capped `<= 180s`). Use `--cortex-home <DIR>` to isolate dev DBs, caches, models, and default socket.\n",
     "- **Zero SCIP Symbols in `cloud_llm` Harnesses:** SCIP symbols default fail-closed to `local_only` and stay hidden in `cloud_llm` MCP sessions (`recall_context`, `cortex_socratic_explain`, `cortex_steelman_challenge`) until a human operator sets `scip_sensitivity: shareable` (or `public`) in Tier-1 `_genesis/constitution.yaml` in `/dev/tty` (unless `policy.lock.json` locks `egress_mode: strictly_local`) and re-indexes with `cortex scip index`. CLI `--sensitivity` is strictly tightening-only (e.g., `--sensitivity local-only` for a single run).\n\n",
-    "## 7. Canonical `cortex doctor` (`DOC-01..DOC-13`) & SCIP Exit Codes\n",
+    "## 8. Canonical `cortex doctor` (`DOC-01..DOC-14`) & SCIP Exit Codes\n",
     "- `64`: Shallow clone (`.git/shallow` -> `git fetch --unshallow`) or invalid configuration (including invalid `CORTEX_EMBEDDER`).\n",
     "- `71`: Nested macOS XNU Seatbelt detected; run SCIP via `cortex serve`.\n",
     "- `74`: `toolchains.lock.json` `SHA-256` mismatch (`DOC-05`).\n",

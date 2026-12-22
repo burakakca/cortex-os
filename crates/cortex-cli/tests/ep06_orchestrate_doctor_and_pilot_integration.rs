@@ -1022,11 +1022,13 @@ fn doc01_to_doc08_doctor_matrix_readonly_permissions_and_tamper_gates() {
     assert_eq!(doc_json["heavy_inits"], 0);
     assert_eq!(doc_json["fail_closed_egress"], "cloud_llm");
     assert_eq!(doc_json["doc12_access_grants"], "ok");
+    assert_eq!(doc_json["doc14_adr_health"], "ok");
     let checks = doc_json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 13);
+    assert_eq!(checks.len(), 14);
     assert!(checks.iter().any(|c| c["id"] == "DOC-09" && c["status"] == "skipped"));
     assert!(checks.iter().any(|c| c["id"] == "DOC-12" && c["status"] == "ok"));
     assert!(checks.iter().any(|c| c["id"] == "DOC-13" && c["status"] == "ok"));
+    assert!(checks.iter().any(|c| c["id"] == "DOC-14" && c["status"] == "ok"));
 
     // 2. `DOC-01`: `.git/shallow` -> `EXIT 64`
     fs::write(repo.join(".git/shallow"), "deadbeef\n").unwrap();

@@ -1,0 +1,292 @@
+//! Polyglot normative decision-section backticked file-citation extractor and verifier.
+
+#![forbid(unsafe_code)]
+
+use super::workspace_files::{
+    WorkspaceContext, path_is_secret_or_git, regular_file_exists_under_ws_nofollow,
+};
+use super::{
+    AdrHealthFinding, AdrHealthSeverity, CODE_ADR_BROKEN_FILE_CITATION, ParsedLocalAdr,
+    is_strict_normative_decision_heading,
+};
+use crate::bpe_budget::is_markdown_table_or_rule;
+use std::collections::BTreeSet;
+
+const MAX_BROKEN_CITATIONS_REPORTED: usize = 10;
+
+/// Canonical polyglot code, config, schema, and documentation extensions.
+const POLYGLOT_FILE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py", "pyi", "go", "java", "kt",
+    "kts", "scala", "cs", "fs", "rb", "php", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "swift",
+    "m", "mm", "zig", "nim", "ex", "exs", "erl", "hs", "ml", "mli", "lua", "r", "jl", "dart",
+    "vue", "svelte", "astro", "sql", "proto", "graphql", "gql", "avsc", "thrift", "tf", "tfvars",
+    "hcl", "yaml", "yml", "toml", "json", "jsonc", "xml", "ini", "cfg", "conf", "sh", "bash",
+    "zsh", "ps1", "sb", "md", "mdx", "mdc", "html", "css", "scss", "less", "lock",
+];
+
+const EXTENSIONLESS_REPO_FILENAMES: &[&str] = &[
+    "Dockerfile",
+    "Makefile",
+    "BUILD",
+    "WORKSPACE",
+    "Justfile",
+    "Gemfile",
+    "Procfile",
+];
+
+fn fence_marker(trimmed: &str) -> Option<(u8, usize)> {
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = bytes.iter().take_while(|&&b| b == first).count();
+    (len >= 3).then_some((first, len))
+}
+
+/// Extract non-fence, non-table lines strictly inside normative decision sections.
+pub(crate) fn extract_decision_lines(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_decision = false;
+    let mut open_fence: Option<(u8, usize)> = None;
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if let Some((ch, len)) = fence_marker(trimmed) {
+            match open_fence {
+                None => open_fence = Some((ch, len)),
+                Some((open_ch, open_len))
+                    if open_ch == ch
+                        && len >= open_len
+                        && trimmed[len..].trim().is_empty() =>
+                {
+                    open_fence = None;
+                }
+                Some(_) => {}
+            }
+            continue;
+        }
+        if open_fence.is_some() {
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            in_decision = is_strict_normative_decision_heading(trimmed);
+            continue;
+        }
+        if !in_decision || trimmed.is_empty() || is_markdown_table_or_rule(trimmed) {
+            continue;
+        }
+        out.push(raw_line);
+    }
+    out
+}
+
+/// Invoke `f` for every closed inline backtick code span on `line`.
+pub(crate) fn for_each_inline_backtick_span<'a>(line: &'a str, mut f: impl FnMut(&'a str)) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < bytes.len() && bytes[i] == b'`' {
+            i += 1;
+        }
+        let run_len = i - run_start;
+        let mut scan = i;
+        let mut closed = None;
+        while scan < bytes.len() {
+            if bytes[scan] == b'`' {
+                let cstart = scan;
+                while scan < bytes.len() && bytes[scan] == b'`' {
+                    scan += 1;
+                }
+                if scan - cstart == run_len {
+                    closed = Some((cstart, scan));
+                    break;
+                }
+            } else {
+                scan += 1;
+            }
+        }
+        if let Some((cstart, cend)) = closed {
+            f(&line[i..cstart]);
+            i = cend;
+        } else {
+            break;
+        }
+    }
+}
+
+fn strip_line_col_anchor(raw: &str) -> &str {
+    let mut s = raw;
+    if let Some((base, anchor)) = s.rsplit_once('#')
+        && !base.is_empty()
+        && let Some(rest) = anchor.strip_prefix('L')
+    {
+        let valid = match rest.split_once("-L") {
+            Some((a, b)) => {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && a.bytes().all(|x| x.is_ascii_digit())
+                    && b.bytes().all(|x| x.is_ascii_digit())
+            }
+            None => !rest.is_empty() && rest.bytes().all(|x| x.is_ascii_digit()),
+        };
+        if valid {
+            s = base;
+        }
+    }
+    for _ in 0..2 {
+        if let Some((base, num)) = s.rsplit_once(':')
+            && !base.is_empty()
+            && !base.ends_with(':')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            s = base;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn has_recognized_file_name(path: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    if leaf.is_empty() || leaf.starts_with('.') && !leaf[1..].contains('.') {
+        return false;
+    }
+    if EXTENSIONLESS_REPO_FILENAMES.contains(&leaf) {
+        return true;
+    }
+    leaf.rsplit_once('.')
+        .is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && POLYGLOT_FILE_EXTENSIONS
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
+fn contains_placeholder_marker(path: &str) -> bool {
+    let upper = path.to_ascii_uppercase();
+    upper.contains("XXXX")
+        || upper.contains("YYYY")
+        || upper.contains("NNNN")
+        || upper.contains("6HEX")
+        || path.contains("...")
+}
+
+/// Normalize and filter a single inline backtick span to an anchored candidate workspace path.
+pub(crate) fn extract_anchored_file_citation(
+    raw_span: &str,
+    ws_ctx: &WorkspaceContext,
+) -> Option<String> {
+    let trimmed = raw_span.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let stripped = strip_line_col_anchor(trimmed);
+    let norm = stripped
+        .strip_prefix("./")
+        .unwrap_or(stripped)
+        .trim_end_matches('/');
+    if !norm.contains('/')
+        || norm.starts_with('/')
+        || norm.starts_with('~')
+        || norm.starts_with('-')
+        || norm.contains("//")
+        || norm.contains("://")
+        || norm.contains('\\')
+        || norm.contains("..")
+        || norm
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '<' | '>' | '$' | '|' | ';' | '"' | '\''))
+        || contains_placeholder_marker(norm)
+    {
+        return None;
+    }
+    if !has_recognized_file_name(norm) {
+        return None;
+    }
+    // Secret & `.git` exclusion strictly before any workspace/FS lookup.
+    if path_is_secret_or_git(norm) {
+        return None;
+    }
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    let top = segs[0];
+    if !ws_ctx.tracked_top_dirs.contains(top) {
+        return None;
+    }
+    let parent_dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if segs.len() < 3 && !ws_ctx.tracked_dirs.contains(parent_dir) {
+        return None;
+    }
+    Some(norm.to_string())
+}
+
+/// Inspect active sealed ADRs for broken backticked file citations in normative decision sections.
+pub(crate) fn check_broken_file_citations(
+    adrs: &[ParsedLocalAdr],
+    ws_ctx: &WorkspaceContext,
+    expected_euid: u32,
+    findings: &mut Vec<AdrHealthFinding>,
+) {
+    for adr in adrs {
+        if !adr.is_active_sealed {
+            continue;
+        }
+        let mut broken: BTreeSet<String> = BTreeSet::new();
+        for line in extract_decision_lines(&adr.parsed_body) {
+            for_each_inline_backtick_span(line, |span| {
+                let Some(candidate) = extract_anchored_file_citation(span, ws_ctx) else {
+                    return;
+                };
+                if ws_ctx.tracked_set.contains(&candidate)
+                    || regular_file_exists_under_ws_nofollow(
+                        &ws_ctx.canon_ws_root,
+                        &candidate,
+                        expected_euid,
+                    )
+                {
+                    return;
+                }
+                broken.insert(candidate);
+            });
+        }
+        if !broken.is_empty() {
+            let shown: Vec<String> = broken
+                .iter()
+                .take(MAX_BROKEN_CITATIONS_REPORTED)
+                .cloned()
+                .collect();
+            let extra = broken.len().saturating_sub(shown.len());
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_BROKEN_FILE_CITATION.to_string(),
+                severity: AdrHealthSeverity::Warning,
+                uid: Some(adr.uid.clone()),
+                related_uid: None,
+                path: Some(adr.rel_path.clone()),
+                message: format!(
+                    "broken file citation(s) in normative decision section: {}{}",
+                    shown.join(", "),
+                    suffix
+                ),
+            });
+        }
+    }
+}

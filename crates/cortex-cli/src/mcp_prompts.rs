@@ -176,7 +176,8 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      Steps:\n\
                      1. Call `recall_context` and `cortex_steelman_challenge` first.\n\
                      2. Write `docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly).\n\
-                     3. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
+                     3. Run read-only `cortex adr lint docs/adr` and `cortex adr health` to verify schema and codebase-reality hygiene.\n\
+                     4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
                 )
             } else {
                 format!(
@@ -184,7 +185,8 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      Steps:\n\
                      1. Call `recall_context` and `cortex_steelman_challenge` first; use the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) returned by `cortex_steelman_challenge`, or run read-only `cortex adr new-id`.\n\
                      2. Write `docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly).\n\
-                     3. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
+                     3. Run read-only `cortex adr lint docs/adr` and `cortex adr health` to verify schema and codebase-reality hygiene.\n\
+                     4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
                 )
             };
             ("Draft a PROVISIONAL ADR under docs/adr/", body)
@@ -211,7 +213,8 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                     "Audit architectural memory hygiene for workspace `{ws}` (cosine threshold `{thresh}`).\n\n\
                      Steps:\n\
                      1. Run `cortex consolidate --json` (read-only dry-run) to inspect `duplicate_pair`, `expired_review_horizon`, and `stale_provisional` candidates.\n\
-                     2. Summarize recommended deprecations or merges for human review; never auto-promote or auto-mutate `HUMAN_VERIFIED` nodes."
+                     2. Run `cortex adr health --json` (read-only) to inspect codebase-reality ADR drift, dead `path_globs`, broken file/symbol citations, and review horizons.\n\
+                     3. Summarize recommended deprecations, reviews, or merges for human approval; never auto-promote or auto-mutate `HUMAN_VERIFIED` nodes."
                 ),
             )
         }

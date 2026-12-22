@@ -517,7 +517,7 @@ pub(super) fn snap_prefix_to_word_boundary(normalized: &str, cut_byte: usize) ->
     if clean.is_empty() { snapped } else { clean }
 }
 
-pub(super) fn is_markdown_table_or_rule(trimmed: &str) -> bool {
+pub(crate) fn is_markdown_table_or_rule(trimmed: &str) -> bool {
     if trimmed.starts_with('|') || trimmed.starts_with("```") || trimmed.starts_with("~~~") {
         return true;
     }

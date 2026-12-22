@@ -2027,6 +2027,10 @@ fn df13_doc10_detects_same_version_template_updates_and_doctor_prints_doc13_poli
         stdout_text.contains("doc13_policy_lock=ok"),
         "missing doc13_policy_lock=ok in summary: {stdout_text}"
     );
+    assert!(
+        stdout_text.contains("doc14_adr_health=ok"),
+        "missing doc14_adr_health=ok in summary: {stdout_text}"
+    );
 
     let doc_json_out = Command::new(cortex_bin())
         .args(["doctor", "--workspace"])
@@ -2040,6 +2044,7 @@ fn df13_doc10_detects_same_version_template_updates_and_doctor_prints_doc13_poli
     let doc_json: Value = serde_json::from_slice(&doc_json_out.stdout).expect("doctor json");
     assert_eq!(doc_json["doc10_template_drift"], "ok");
     assert_eq!(doc_json["doc13_policy_lock"], "ok");
+    assert_eq!(doc_json["doc14_adr_health"], "ok");
 
     let _ = fs::remove_dir_all(&root);
 }

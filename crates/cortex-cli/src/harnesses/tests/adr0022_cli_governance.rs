@@ -1574,3 +1574,164 @@ fn df317_02_adr0022_help_parity_allow_deny_and_clap_verification() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn adr20261222_2b1aed_adr_health_readonly_allowlist_and_6harness_parity() {
+    let base = temp_test_dir("adr-health-6h");
+    let ws = base.join("ws");
+    let home = base.join("home");
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let ws_str = ws.to_string_lossy().to_string();
+
+    let root = Cli::command();
+    let health_node = find_clap_node(&root, &["adr", "health"])
+        .expect("missing Clap node for `adr health`");
+    assert!(health_node.get_all_aliases().next().is_none());
+    for arg in health_node.get_arguments() {
+        assert!(
+            arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+            "`adr health` arg `{}` must not declare aliases",
+            arg.get_id()
+        );
+    }
+
+    for cmd in [
+        "cortex adr health",
+        "cortex adr health --json",
+        "cortex adr health --strict",
+        "cortex adr health --strict --json",
+        "cortex adr health -h",
+        "cortex adr health --help",
+        "cortex adr health --json 2>&1",
+    ] {
+        assert_eq!(
+            eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,
+            "allow",
+            "agy must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_claude_pre_tool_use_json(
+                &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            ),
+            json!({}),
+            "claude must pass through `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_cursor_before_shell_json(
+                &json!({ "cwd": ws_str, "command": cmd }),
+                Some(&ws),
+                Some(&home),
+            )["permission"],
+            "allow",
+            "cursor must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::OpenCode,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "allow",
+            "opencode must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::Pi,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "allow",
+            "pi must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_before_tool_payload(
+                &json!({ "cwd": ws_str, "tool_name": "run_shell_command", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "allow",
+            "gemini-legacy must allow `{cmd}`"
+        );
+    }
+
+    for cmd in [
+        "cortex adr health --workspace /tmp",
+        "cortex adr health --workspace=/tmp",
+        "cortex adr health --db /tmp/x.sqlite",
+        "cortex adr health --db=/tmp/x.sqlite",
+        "cortex adr health docs/adr",
+        "cortex adr health --",
+        "cortex adr health -",
+        "cortex adr health > /tmp/out.json",
+        "cortex adr health $ARG",
+        "cortex adr health --strict=true",
+        "cortex adr healt",
+        "cortex adr health --stric",
+    ] {
+        assert_eq!(
+            eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision,
+            "deny",
+            "agy must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_claude_pre_tool_use_json(
+                &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "claude must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_cursor_before_shell_json(
+                &json!({ "cwd": ws_str, "command": cmd }),
+                Some(&ws),
+                Some(&home),
+            )["permission"],
+            "deny",
+            "cursor must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::OpenCode,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "deny",
+            "opencode must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::Pi,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "deny",
+            "pi must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_before_tool_payload(
+                &json!({ "cwd": ws_str, "tool_name": "run_shell_command", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )
+            .decision,
+            "deny",
+            "gemini-legacy must deny `{cmd}`"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

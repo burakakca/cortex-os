@@ -54,7 +54,7 @@ pub enum Commands {
     Status(StatusArgs),
     /// Stateless Tier 1 / Tier 2 PR governance gate (`< 120 MB` RSS, zero model/SQLite init).
     CiCheck(CiCheckArgs),
-    /// Preflight environment, socket, toolchain, 5-harness, MCP, template-drift, PATH, grants, and policy-lock audit (`DOC-01..13`).
+    /// Preflight environment, socket, toolchain, 5-harness, MCP, template-drift, PATH, grants, policy-lock, and ADR-health audit (`DOC-01..14`).
     Doctor(DoctorArgs),
     /// Non-destructive workspace template & additive SQLite upgrade (`--dry-run`, `--adopt`, `--rollback`).
     Upgrade(UpgradeArgs),
@@ -97,7 +97,7 @@ pub enum Commands {
     Grant(GrantArgs),
     /// Manage repository path policy, lockfile verification, resealing, and ratchet co-signing (`policy.lock.json`).
     Policy(PolicyArgs),
-    /// Architectural Decision Record (ADR) utilities (`stamp`, `veto`, `supersede`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
+    /// Architectural Decision Record (ADR) utilities (`stamp`, `new-id`, `health`, `veto`, `supersede`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
     Adr(AdrArgs),
     /// Convert EARS Markdown specifications to `PROVISIONAL` ADRs (`cortex spec to-adr`).
     Spec(SpecArgs),
@@ -207,6 +207,7 @@ impl Commands {
                 }
                 | AdrSubcommand::Add { .. }
                 | AdrSubcommand::NewId { .. }
+                | AdrSubcommand::Health { .. }
                 | AdrSubcommand::Lint { .. }
                 | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
                 AdrSubcommand::Site { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
@@ -352,6 +353,8 @@ mod tests {
             &["cortex", "hook-pi", "pre-tool-use"][..],
             &["cortex", "hook-pi", "--self-test"][..],
             &["cortex", "adr", "stamp", "--staged"][..],
+            &["cortex", "adr", "health"][..],
+            &["cortex", "adr", "health", "--strict", "--json"][..],
             &["cortex", "rules", "lint"][..],
             &["cortex", "policy", "show"][..],
             &["cortex", "policy", "verify"][..],

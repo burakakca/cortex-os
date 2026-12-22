@@ -204,7 +204,7 @@ fn map_canonical_unit_span(unit_tok: &UnitToken) -> Option<(&'static str, f64, u
     }
 }
 
-fn find_canonical_unit_spans(sentence: &str) -> Vec<(usize, usize, CanonicalUnitParam)> {
+pub(crate) fn find_canonical_unit_spans(sentence: &str) -> Vec<(usize, usize, CanonicalUnitParam)> {
     let (tokens, mut spans, mut i) = (tokenize_unit_stream(sentence), Vec::new(), 0usize);
     while i + 1 < tokens.len() {
         let gap = &sentence[tokens[i].end..tokens[i + 1].start];

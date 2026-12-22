@@ -4,6 +4,7 @@
 
 pub mod admin_cmd;
 pub mod adr_cmd;
+pub mod adr_health_cmd;
 pub mod adr_new_id;
 pub mod adr_registry_cmd;
 pub mod adr_site_cmd;

@@ -1,0 +1,181 @@
+//! Read-only ADR reality-drift CLI command (`cortex adr health [--strict] [--json]`).
+//!
+//! Strictly `StatelessZeroDb`: opens `0` `SqlitePool`s, loads `0` ML models, and performs `0`
+//! workspace or governance writes.
+
+#![forbid(unsafe_code)]
+
+use super::common::{
+    compute_workspace_namespace_readonly, resolve_workspace_or_cwd, try_resolve_cortex_home_dir,
+};
+use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
+use crate::ipc::{current_euid, resolve_client_egress_mode, verify_local_endpoint_from_config};
+use crate::serve::monotonic_iso8601_utc;
+use cortex_core::adr_health::{
+    AdrHealthConfig, AdrHealthError, AdrHealthReport, AdrHealthSeverity,
+    DEFAULT_CHURN_COMMIT_THRESHOLD, DEFAULT_CHURN_MIN_AGE_DAYS, DEFAULT_MAX_GIT_LOG_COMMITS,
+    evaluate_adr_health,
+};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn emit_health_error(
+    code: &str,
+    message: &str,
+    emit_json: bool,
+    exit_code: CanonicalExitCode,
+) -> ExitCode {
+    if emit_json {
+        println!(
+            "{}",
+            json!({
+                "ok": false,
+                "error": code,
+                "message": message,
+            })
+        );
+    } else {
+        eprintln!("cortex adr health: {code}: {message}");
+    }
+    ExitCode::from(exit_code)
+}
+
+fn resolve_db_and_code_db_paths(explicit_db: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
+    if let Some(db) = explicit_db {
+        let sibling_code_db = match db.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join("cortex_code.sqlite"),
+            _ => Path::new(".").join("cortex_code.sqlite"),
+        };
+        return (Some(db), Some(sibling_code_db));
+    }
+    match try_resolve_cortex_home_dir() {
+        Ok(ch) => (
+            Some(ch.join("cortex.sqlite")),
+            Some(ch.join("cortex_code.sqlite")),
+        ),
+        Err(_) => (None, None),
+    }
+}
+
+fn print_health_text(report: &AdrHealthReport) {
+    let s = &report.summary;
+    let status_label = if !report.ok {
+        "FAILED"
+    } else if s.warning_count > 0 {
+        "WARN"
+    } else {
+        "OK"
+    };
+    println!(
+        "cortex adr health: {status_label} (files={}, active_sealed={}, provisional={}, retired={}, errors={}, warnings={}, db={}, scip={})",
+        s.total_files,
+        s.active_sealed_adrs,
+        s.provisional_adrs,
+        s.superseded_or_deprecated_adrs,
+        s.error_count,
+        s.warning_count,
+        s.db_sync_status.as_str(),
+        s.scip_status.as_str(),
+    );
+    if let Some(ref detail) = s.scip_detail {
+        println!("  scip: {detail}");
+    }
+    if let Some(ref detail) = s.db_detail {
+        println!("  db: {detail}");
+    }
+    if s.git_log_truncated {
+        println!("  git: churn scan reached commit cap (results may undercount high-volume history)");
+    }
+    if s.shallow_repo {
+        println!("  git: shallow clone detected (churn history may be incomplete)");
+    }
+    for f in &report.findings {
+        let sev = match f.severity {
+            AdrHealthSeverity::Error => "ERROR",
+            AdrHealthSeverity::Warning => "WARN",
+            AdrHealthSeverity::Info => "INFO",
+        };
+        let loc = match (&f.uid, &f.path) {
+            (Some(u), Some(p)) => format!("{u} ({p}): "),
+            (Some(u), None) => format!("{u}: "),
+            (None, Some(p)) => format!("{p}: "),
+            (None, None) => String::new(),
+        };
+        println!("  - [{sev}] [{}] {loc}{}", f.code, f.message);
+    }
+}
+
+/// Execute `cortex adr health [--strict] [--workspace <DIR>] [--db <PATH>] [--json]`.
+pub fn run_adr_health_cli(
+    strict: bool,
+    workspace: Option<PathBuf>,
+    explicit_db: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            return emit_health_error(
+                "CLI_USAGE_ERROR",
+                &e,
+                emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+            );
+        }
+    };
+
+    let namespace = compute_workspace_namespace_readonly(&ws);
+    let (db_path, code_db_path) = resolve_db_and_code_db_paths(explicit_db);
+    let local_verified = verify_local_endpoint_from_config(&ws);
+    let effective_egress = resolve_client_egress_mode(
+        std::env::var("CORTEX_EGRESS_MODE").ok().as_deref(),
+        local_verified,
+    )
+    .to_string();
+
+    let cfg = AdrHealthConfig {
+        workspace: ws,
+        namespace,
+        db_path,
+        code_db_path,
+        effective_egress,
+        now_iso: monotonic_iso8601_utc(),
+        expected_euid: current_euid(),
+        strict,
+        allow_shm_create: true,
+        churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
+        churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
+        max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+    };
+
+    match evaluate_adr_health(&cfg) {
+        Ok(report) => {
+            if emit_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                print_health_text(&report);
+            }
+            if report.ok {
+                ExitCode::from(EXIT_OK)
+            } else {
+                ExitCode::from(EXIT_CI_VIOLATION)
+            }
+        }
+        Err(AdrHealthError::Tamper(msg)) => emit_health_error(
+            "POLICY_TAMPER_DETECTED",
+            &msg,
+            emit_json,
+            CanonicalExitCode::PolicyTamperDetected,
+        ),
+        Err(AdrHealthError::UsageOrLimit(msg)) => emit_health_error(
+            "CLI_USAGE_ERROR",
+            &msg,
+            emit_json,
+            CanonicalExitCode::ShallowRepoOrUsage,
+        ),
+    }
+}

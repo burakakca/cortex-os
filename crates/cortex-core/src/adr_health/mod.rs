@@ -1,0 +1,752 @@
+//! Deterministic, zero-model codebase-reality and ADR drift detection engine.
+//!
+//! Verifies local workspace `docs/adr/` cryptographic integrity, duplicate UIDs, dead `path_globs`,
+//! broken normative decision-section file citations, `DOC-05`-freshness-gated SCIP symbol drift,
+//! review horizon and bounded non-merge Git churn staleness, concurrent WAL-safe read-only SQLite
+//! sync/supersession drift, and deterministic physical-unit parameter conflicts without loading
+//! ML models or creating SQLite sidecars when WAL/SHM are absent.
+
+#![forbid(unsafe_code)]
+
+mod adr_scan;
+mod churn;
+mod citations;
+mod conflicts;
+mod db_sync;
+mod scip_drift;
+mod sqlite_ro;
+mod workspace_files;
+
+pub use workspace_files::{is_os_sandbox_eperm_io, is_os_sandbox_eperm_msg};
+
+use crate::adr_id::derive_canonical_adr_fallback_uid;
+use crate::adr_registry::{AdrLintSeverity, MAX_ADR_FILE_BYTES};
+use crate::adr_registry_local::{LocalAdrLintContext, lint_local_adr_markdown};
+use crate::critic::glob_matches_path;
+use crate::md_sync::{MarkdownFrontmatter, parse_markdown_adr};
+use crate::path_globs::extract_path_globs_from_text;
+use crate::retrieval::normalize_retrieval_egress;
+use crate::schema::{EpistemicStatus, Sensitivity};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use workspace_files::{
+    AdrReadFailure, WorkspaceContext, collect_workspace_context, path_exists_under_ws_nofollow,
+    path_is_secret_or_git,
+};
+
+pub const CODE_ADR_BROKEN_STAMP: &str = "ADR_BROKEN_STAMP";
+pub const CODE_ADR_DUPLICATE_UID: &str = "ADR_DUPLICATE_UID";
+pub const CODE_ADR_SYNC_DRIFT: &str = "ADR_SYNC_DRIFT";
+pub const CODE_ADR_DANGLING_LINK: &str = "ADR_DANGLING_LINK";
+pub const CODE_ADR_ACTIVE_SUPERSEDED: &str = "ADR_ACTIVE_SUPERSEDED";
+pub const CODE_ADR_DEAD_PATH_GLOBS: &str = "ADR_DEAD_PATH_GLOBS";
+pub const CODE_ADR_BROKEN_FILE_CITATION: &str = "ADR_BROKEN_FILE_CITATION";
+pub const CODE_ADR_DRIFTED_SYMBOLS: &str = "ADR_DRIFTED_SYMBOLS";
+pub const CODE_ADR_REVIEW_DUE: &str = "ADR_REVIEW_DUE";
+pub const CODE_ADR_CHURN_STALE: &str = "ADR_CHURN_STALE";
+pub const CODE_ADR_UNIT_PARAM_CONFLICT: &str = "ADR_UNIT_PARAM_CONFLICT";
+
+pub const DEFAULT_CHURN_MIN_AGE_DAYS: i64 = 30;
+pub const DEFAULT_CHURN_COMMIT_THRESHOLD: usize = 25;
+pub const DEFAULT_MAX_GIT_LOG_COMMITS: usize = 500;
+
+const MAX_BRACE_EXPANSIONS: usize = 16;
+const MAX_DEAD_GLOBS_REPORTED: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdrHealthSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdrHealthFinding {
+    pub code: String,
+    pub severity: AdrHealthSeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbSyncStatus {
+    Checked,
+    Absent,
+    SandboxRestricted,
+    Unreadable,
+}
+
+impl DbSyncStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Checked => "checked",
+            Self::Absent => "absent",
+            Self::SandboxRestricted => "sandbox_restricted",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScipHealthStatus {
+    Fresh,
+    StaleSkipped,
+    Absent,
+    NotIndexed,
+    LocalOnlySkipped,
+    PartialLocalOnlySkipped,
+    HeadUnavailable,
+    SandboxRestricted,
+    Unreadable,
+}
+
+impl ScipHealthStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::StaleSkipped => "stale_skipped",
+            Self::Absent => "absent",
+            Self::NotIndexed => "not_indexed",
+            Self::LocalOnlySkipped => "local_only_skipped",
+            Self::PartialLocalOnlySkipped => "partial_local_only_skipped",
+            Self::HeadUnavailable => "head_unavailable",
+            Self::SandboxRestricted => "sandbox_restricted",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdrHealthSummary {
+    pub docs_adr_present: bool,
+    pub total_files: usize,
+    pub active_sealed_adrs: usize,
+    pub provisional_adrs: usize,
+    pub superseded_or_deprecated_adrs: usize,
+    pub local_only_skipped_adrs: usize,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub info_count: usize,
+    pub db_sync_status: DbSyncStatus,
+    pub scip_status: ScipHealthStatus,
+    pub git_log_truncated: bool,
+    pub shallow_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdrHealthReport {
+    pub ok: bool,
+    pub strict: bool,
+    pub summary: AdrHealthSummary,
+    pub findings: Vec<AdrHealthFinding>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdrHealthConfig {
+    pub workspace: PathBuf,
+    pub namespace: String,
+    pub db_path: Option<PathBuf>,
+    pub code_db_path: Option<PathBuf>,
+    pub effective_egress: String,
+    pub now_iso: String,
+    pub expected_euid: u32,
+    pub strict: bool,
+    pub allow_shm_create: bool,
+    pub churn_min_age_days: i64,
+    pub churn_commit_threshold: usize,
+    pub max_git_log_commits: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdrHealthError {
+    Tamper(String),
+    UsageOrLimit(String),
+}
+
+impl fmt::Display for AdrHealthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tamper(m) | Self::UsageOrLimit(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for AdrHealthError {}
+
+pub(crate) struct ParsedLocalAdr {
+    pub(crate) rel_path: String,
+    pub(crate) uid: String,
+    pub(crate) title: String,
+    pub(crate) parsed_body: String,
+    pub(crate) frontmatter: MarkdownFrontmatter,
+    pub(crate) path_globs: Vec<String>,
+    pub(crate) effective_sensitivity: Sensitivity,
+    pub(crate) is_active_sealed: bool,
+    pub(crate) has_broken_stamp: bool,
+}
+
+pub(crate) enum GlobExpansion {
+    Patterns(Vec<String>),
+    Unverifiable,
+}
+
+/// Strict normative decision-section heading predicate shared across file-citation and
+/// unit-conflict checks (excludes generic `## Summary`, `## Executive Summary`, and `## Policy`).
+pub(crate) fn is_strict_normative_decision_heading(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("## ") else {
+        return false;
+    };
+    let t = rest.trim().to_ascii_lowercase();
+    matches!(
+        t.as_str(),
+        "decision"
+            | "decisions"
+            | "decision outcome"
+            | "architecture decision"
+            | "contract"
+            | "invariants"
+            | "rules"
+            | "karar"
+            | "kararlar"
+    ) || t.starts_with("decision ")
+        || t.starts_with("decision:")
+}
+
+fn expand_braces_once(pat: &str) -> GlobExpansion {
+    let mut results = vec![pat.to_string()];
+    loop {
+        let mut next_results = Vec::new();
+        let mut expanded_any = false;
+        for current in results {
+            let Some(open) = current.find('{') else {
+                if current.contains('}') {
+                    return GlobExpansion::Unverifiable;
+                }
+                next_results.push(current);
+                continue;
+            };
+            let rest = &current[open + 1..];
+            let Some(rel_close) = rest.find('}') else {
+                return GlobExpansion::Unverifiable;
+            };
+            let inner = &rest[..rel_close];
+            // Nested braces are rejected as unverifiable rather than truncated into false positives.
+            if inner.contains('{') || inner.is_empty() {
+                return GlobExpansion::Unverifiable;
+            }
+            let prefix = &current[..open];
+            let suffix = &rest[rel_close + 1..];
+            expanded_any = true;
+            for alt in inner.split(',') {
+                let candidate = format!("{prefix}{alt}{suffix}");
+                next_results.push(candidate);
+                if next_results.len() > MAX_BRACE_EXPANSIONS {
+                    return GlobExpansion::Unverifiable;
+                }
+            }
+        }
+        results = next_results;
+        if !expanded_any {
+            return GlobExpansion::Patterns(results);
+        }
+    }
+}
+
+/// Normalize trailing directory slashes (`dir/` -> `dir/**`) and expand safe single-level
+/// brace groups (`src/**/*.{ts,tsx}`), marking malformed/nested/`> 16` expansions unverifiable.
+pub(crate) fn expand_normalized_glob(raw_glob: &str) -> GlobExpansion {
+    let trimmed = raw_glob.trim().replace('\\', "/");
+    let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
+    if stripped.is_empty() {
+        return GlobExpansion::Unverifiable;
+    }
+    let normalized = if stripped.ends_with('/') {
+        format!("{stripped}**")
+    } else {
+        stripped.to_string()
+    };
+    expand_braces_once(&normalized)
+}
+
+pub(crate) fn adr_globs_match_path(path_globs: &[String], rel_path: &str) -> bool {
+    path_globs.iter().any(|g| match expand_normalized_glob(g) {
+        GlobExpansion::Patterns(pats) => pats.iter().any(|p| glob_matches_path(p, rel_path)),
+        GlobExpansion::Unverifiable => false,
+    })
+}
+
+fn derive_fallback_title(body: &str, uid: &str) -> String {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(h) = trimmed.strip_prefix('#') {
+            let clean = h.trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+    }
+    format!("Architecture Decision {uid}")
+}
+
+fn is_literal_non_wildcard_glob(pat: &str) -> bool {
+    !pat.contains('*') && !pat.contains('?') && !pat.contains('[') && !pat.contains('{')
+}
+
+fn check_dead_path_globs(
+    adrs: &[ParsedLocalAdr],
+    ws_ctx: &WorkspaceContext,
+    expected_euid: u32,
+    findings: &mut Vec<AdrHealthFinding>,
+) {
+    for adr in adrs {
+        if !adr.is_active_sealed || adr.path_globs.is_empty() {
+            continue;
+        }
+        let mut dead: BTreeSet<String> = BTreeSet::new();
+        for raw_glob in &adr.path_globs {
+            let GlobExpansion::Patterns(patterns) = expand_normalized_glob(raw_glob) else {
+                continue;
+            };
+            let matches_any = patterns.iter().any(|pat| {
+                if ws_ctx
+                    .tracked_files
+                    .iter()
+                    .any(|fp| glob_matches_path(pat, fp))
+                {
+                    return true;
+                }
+                is_literal_non_wildcard_glob(pat)
+                    && !path_is_secret_or_git(pat)
+                    && path_exists_under_ws_nofollow(&ws_ctx.canon_ws_root, pat, expected_euid)
+            });
+            if !matches_any {
+                dead.insert(raw_glob.clone());
+            }
+        }
+        if !dead.is_empty() {
+            let shown: Vec<String> = dead.iter().take(MAX_DEAD_GLOBS_REPORTED).cloned().collect();
+            let extra = dead.len().saturating_sub(shown.len());
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_DEAD_PATH_GLOBS.to_string(),
+                severity: AdrHealthSeverity::Warning,
+                uid: Some(adr.uid.clone()),
+                related_uid: None,
+                path: Some(adr.rel_path.clone()),
+                message: format!(
+                    "path_globs match 0 workspace files: {}{}",
+                    shown.join(", "),
+                    suffix
+                ),
+            });
+        }
+    }
+}
+
+/// Evaluate local ADR health and codebase-reality drift strictly read-only (`StatelessZeroDb`).
+pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, AdrHealthError> {
+    let egress = normalize_retrieval_egress(&config.effective_egress);
+    let strictly_local = egress == "strictly_local";
+    let ws_ctx = collect_workspace_context(&config.workspace, config.expected_euid, strictly_local)?;
+
+    let mut findings: Vec<AdrHealthFinding> = Vec::new();
+    let mut parsed_adrs: Vec<ParsedLocalAdr> = Vec::new();
+    let mut uid_occurrences: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+    let mut local_only_skipped_adrs = 0usize;
+    let mut provisional_adrs = 0usize;
+
+    let lint_ctx = LocalAdrLintContext {
+        maintainers: ws_ctx.maintainers.as_ref(),
+        policy_lock: ws_ctx.policy_lock.as_ref(),
+        now_iso: &config.now_iso,
+    };
+
+    // 1. Parse and cryptographically lint every ADR file in `docs/adr/`.
+    for file in &ws_ctx.adr_files {
+        let raw = match &file.content {
+            Ok(s) => s,
+            Err(AdrReadFailure::SizeLimitExceeded(sz)) => {
+                let msg = if strictly_local {
+                    format!(
+                        "ADR_SIZE_LIMIT_EXCEEDED: file ({sz} B) exceeds {MAX_ADR_FILE_BYTES} B limit"
+                    )
+                } else {
+                    "local ADR integrity check failed (codes: ADR_SIZE_LIMIT_EXCEEDED); details redacted under cloud_llm".to_string()
+                };
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_BROKEN_STAMP.to_string(),
+                    severity: AdrHealthSeverity::Error,
+                    uid: None,
+                    related_uid: None,
+                    path: Some(file.rel_path.clone()),
+                    message: msg,
+                });
+                continue;
+            }
+            Err(AdrReadFailure::InvalidUtf8OrNul(err_msg)) => {
+                let msg = if strictly_local {
+                    err_msg.clone()
+                } else {
+                    "local ADR integrity check failed (codes: INVALID_ENCODING); details redacted under cloud_llm".to_string()
+                };
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_BROKEN_STAMP.to_string(),
+                    severity: AdrHealthSeverity::Error,
+                    uid: None,
+                    related_uid: None,
+                    path: Some(file.rel_path.clone()),
+                    message: msg,
+                });
+                continue;
+            }
+        };
+
+        let lint_rep = lint_local_adr_markdown(raw, &file.rel_path, &lint_ctx);
+        let lint_err_codes: Vec<String> = lint_rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == AdrLintSeverity::Error)
+            .map(|f| f.code.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let has_broken_stamp = !lint_rep.ok;
+
+        match parse_markdown_adr(raw) {
+            Ok(parsed) => {
+                let fm = parsed.frontmatter;
+                let effective_sensitivity = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
+                let is_local_only = effective_sensitivity == Sensitivity::LocalOnly;
+                let uid = fm
+                    .uid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| derive_canonical_adr_fallback_uid(Path::new(&file.rel_path)));
+                let path_globs = if !fm.path_globs.is_empty() {
+                    fm.path_globs.clone()
+                } else {
+                    parsed
+                        .raw_frontmatter_yaml
+                        .as_deref()
+                        .map(extract_path_globs_from_text)
+                        .unwrap_or_default()
+                };
+                let parsed_body = if parsed.body.is_empty() {
+                    fm.title.clone().unwrap_or_else(|| uid.clone())
+                } else {
+                    parsed.body
+                };
+                let title = fm
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| derive_fallback_title(&parsed_body, &uid));
+
+                if fm.epistemic_status != Some(EpistemicStatus::HumanVerified)
+                    && fm.epistemic_status != Some(EpistemicStatus::Constitutional)
+                {
+                    provisional_adrs += 1;
+                }
+                if !strictly_local && is_local_only {
+                    local_only_skipped_adrs += 1;
+                }
+
+                if has_broken_stamp {
+                    let (out_uid, msg) = if !strictly_local && is_local_only {
+                        (
+                            None,
+                            format!(
+                                "local ADR integrity check failed (codes: {}); details redacted under cloud_llm",
+                                lint_err_codes.join(", ")
+                            ),
+                        )
+                    } else {
+                        let details: Vec<String> = lint_rep
+                            .findings
+                            .iter()
+                            .filter(|f| f.severity == AdrLintSeverity::Error)
+                            .map(|f| format!("[{}] {}", f.code, f.message))
+                            .collect();
+                        (Some(uid.clone()), details.join("; "))
+                    };
+                    findings.push(AdrHealthFinding {
+                        code: CODE_ADR_BROKEN_STAMP.to_string(),
+                        severity: AdrHealthSeverity::Error,
+                        uid: out_uid,
+                        related_uid: None,
+                        path: Some(file.rel_path.clone()),
+                        message: msg,
+                    });
+                }
+
+                uid_occurrences
+                    .entry(uid.to_ascii_uppercase())
+                    .or_default()
+                    .push((file.rel_path.clone(), is_local_only));
+
+                parsed_adrs.push(ParsedLocalAdr {
+                    rel_path: file.rel_path.clone(),
+                    uid,
+                    title,
+                    parsed_body,
+                    frontmatter: fm,
+                    path_globs,
+                    effective_sensitivity,
+                    is_active_sealed: false,
+                    has_broken_stamp,
+                });
+            }
+            Err(parse_err) => {
+                // Unknown sensitivity on parse failure: redact under cloud_llm.
+                let msg = if strictly_local {
+                    format!("INVALID_FRONTMATTER: {parse_err}")
+                } else {
+                    let codes = if lint_err_codes.is_empty() {
+                        "INVALID_FRONTMATTER".to_string()
+                    } else {
+                        lint_err_codes.join(", ")
+                    };
+                    format!(
+                        "local ADR integrity check failed (codes: {codes}); details redacted under cloud_llm"
+                    )
+                };
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_BROKEN_STAMP.to_string(),
+                    severity: AdrHealthSeverity::Error,
+                    uid: None,
+                    related_uid: None,
+                    path: Some(file.rel_path.clone()),
+                    message: msg,
+                });
+            }
+        }
+    }
+
+    // 2. `ADR_DUPLICATE_UID` across `docs/adr/`.
+    for (upper_uid, entries) in &uid_occurrences {
+        if entries.len() <= 1 {
+            continue;
+        }
+        let involves_local_only = entries.iter().any(|(_, is_lo)| *is_lo);
+        if !strictly_local && involves_local_only {
+            let safe_path = entries
+                .iter()
+                .find(|(_, is_lo)| !*is_lo)
+                .map(|(p, _)| p.clone())
+                .unwrap_or_else(|| "docs/adr".to_string());
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_DUPLICATE_UID.to_string(),
+                severity: AdrHealthSeverity::Error,
+                uid: None,
+                related_uid: None,
+                path: Some(safe_path),
+                message: "duplicate ADR UID detected in docs/adr (details redacted under cloud_llm)"
+                    .to_string(),
+            });
+        } else {
+            let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_DUPLICATE_UID.to_string(),
+                severity: AdrHealthSeverity::Error,
+                uid: Some(upper_uid.clone()),
+                related_uid: None,
+                path: Some(paths[0].to_string()),
+                message: format!(
+                    "duplicate ADR UID `{upper_uid}` declared in multiple files: {}",
+                    paths.join(", ")
+                ),
+            });
+        }
+    }
+
+    // 3. Collect superseded UIDs declared by valid sealed on-disk ADRs.
+    let mut superseded_on_disk: HashSet<String> = HashSet::new();
+    for adr in &parsed_adrs {
+        if adr.has_broken_stamp
+            || adr.frontmatter.epistemic_status != Some(EpistemicStatus::HumanVerified)
+        {
+            continue;
+        }
+        if !strictly_local && adr.effective_sensitivity == Sensitivity::LocalOnly {
+            continue;
+        }
+        for target in &adr.frontmatter.supersedes {
+            let up = target.trim().to_ascii_uppercase();
+            if !up.is_empty() && !up.eq_ignore_ascii_case(&adr.uid) {
+                superseded_on_disk.insert(up);
+            }
+        }
+    }
+
+    // 4. Inspect read-only `cortex.sqlite` (`ADR_SYNC_DRIFT` & `ADR_ACTIVE_SUPERSEDED`).
+    let db_outcome =
+        db_sync::inspect_db_sync_and_superseded(&parsed_adrs, &superseded_on_disk, config)?;
+    findings.extend(db_outcome.findings);
+
+    // 5. Finalize active-sealed eligibility (skip retired, provisional, broken, and cloud-hidden).
+    let mut active_sealed_adrs = 0usize;
+    let mut superseded_or_deprecated_adrs = 0usize;
+    let mut visible_docs_adr_uids: HashSet<String> = HashSet::new();
+    for adr in &mut parsed_adrs {
+        let egress_visible = strictly_local || adr.effective_sensitivity != Sensitivity::LocalOnly;
+        let up = adr.uid.to_ascii_uppercase();
+        if egress_visible {
+            visible_docs_adr_uids.insert(up.clone());
+        }
+        if adr.has_broken_stamp
+            || adr.frontmatter.epistemic_status != Some(EpistemicStatus::HumanVerified)
+        {
+            continue;
+        }
+        let retired =
+            superseded_on_disk.contains(&up) || db_outcome.deprecated_or_archived_uids.contains(&up);
+        if retired {
+            superseded_or_deprecated_adrs += 1;
+            continue;
+        }
+        if egress_visible {
+            adr.is_active_sealed = true;
+            active_sealed_adrs += 1;
+        }
+    }
+
+    // 6. `ADR_DANGLING_LINK` across egress-eligible parsed `docs/adr/` ADRs.
+    for adr in &parsed_adrs {
+        if !strictly_local && adr.effective_sensitivity == Sensitivity::LocalOnly {
+            continue;
+        }
+        for raw_target in &adr.frontmatter.supersedes {
+            let target = raw_target.trim();
+            if target.is_empty() {
+                continue;
+            }
+            let target_up = target.to_ascii_uppercase();
+            if target_up == adr.uid.to_ascii_uppercase() {
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_DANGLING_LINK.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(adr.uid.clone()),
+                    related_uid: Some(target.to_string()),
+                    path: Some(adr.rel_path.clone()),
+                    message: format!("ADR `{}` cannot supersede itself", adr.uid),
+                });
+                continue;
+            }
+            let exists = visible_docs_adr_uids.contains(&target_up)
+                || ws_ctx.external_decision_uids.contains(&target_up)
+                || ws_ctx.constitution_axiom_ids.contains(&target_up)
+                || db_outcome.known_db_uids.contains(&target_up);
+            if !exists {
+                let db_checked = db_outcome.status == DbSyncStatus::Checked;
+                if db_checked || target_up.starts_with("ADR-") {
+                    findings.push(AdrHealthFinding {
+                        code: CODE_ADR_DANGLING_LINK.to_string(),
+                        severity: AdrHealthSeverity::Warning,
+                        uid: Some(adr.uid.clone()),
+                        related_uid: Some(target.to_string()),
+                        path: Some(adr.rel_path.clone()),
+                        message: format!(
+                            "supersedes target `{target}` does not resolve to any known ADR, rule, or axiom"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 7. Reality-drift checks on active sealed ADRs.
+    check_dead_path_globs(&parsed_adrs, &ws_ctx, config.expected_euid, &mut findings);
+    citations::check_broken_file_citations(
+        &parsed_adrs,
+        &ws_ctx,
+        config.expected_euid,
+        &mut findings,
+    );
+    let scip_outcome = scip_drift::check_scip_symbol_drift(&parsed_adrs, &ws_ctx, config)?;
+    findings.extend(scip_outcome.findings);
+
+    let churn_outcome = churn::check_review_and_churn(&parsed_adrs, &ws_ctx, config);
+    findings.extend(churn_outcome.findings);
+
+    conflicts::check_unit_param_conflicts(&parsed_adrs, &ws_ctx, &mut findings);
+
+    // Deterministic sort across all findings.
+    findings.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.uid.cmp(&b.uid))
+            .then_with(|| a.related_uid.cmp(&b.related_uid))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+
+    let error_count = findings
+        .iter()
+        .filter(|f| f.severity == AdrHealthSeverity::Error)
+        .count();
+    let warning_count = findings
+        .iter()
+        .filter(|f| f.severity == AdrHealthSeverity::Warning)
+        .count();
+    let info_count = findings
+        .iter()
+        .filter(|f| f.severity == AdrHealthSeverity::Info)
+        .count();
+    let ok = error_count == 0 && (!config.strict || warning_count == 0);
+
+    let db_detail = match (db_outcome.detail, ws_ctx.governance_sandbox_restricted) {
+        (Some(d), true) => Some(format!("{d}; governance lockfile sandbox_restricted")),
+        (Some(d), false) => Some(d),
+        (None, true) => Some("governance lockfile sandbox_restricted".to_string()),
+        (None, false) => None,
+    };
+
+    Ok(AdrHealthReport {
+        ok,
+        strict: config.strict,
+        summary: AdrHealthSummary {
+            docs_adr_present: ws_ctx.docs_adr_present,
+            total_files: ws_ctx.adr_files.len(),
+            active_sealed_adrs,
+            provisional_adrs,
+            superseded_or_deprecated_adrs,
+            local_only_skipped_adrs,
+            error_count,
+            warning_count,
+            info_count,
+            db_sync_status: db_outcome.status,
+            scip_status: scip_outcome.status,
+            git_log_truncated: churn_outcome.git_log_truncated,
+            shallow_repo: ws_ctx.shallow_repo,
+            scip_detail: scip_outcome.detail,
+            db_detail,
+        },
+        findings,
+    })
+}
+
+#[cfg(test)]
+mod tests;

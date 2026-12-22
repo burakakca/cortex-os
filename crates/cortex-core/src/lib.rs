@@ -37,6 +37,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adr_health;
+pub use adr_health::{
+    AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthReport, AdrHealthSeverity,
+    AdrHealthSummary, DbSyncStatus, ScipHealthStatus, evaluate_adr_health,
+};
 pub mod adr_id;
 pub mod adr_registry;
 pub mod adr_registry_local;

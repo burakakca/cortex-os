@@ -351,6 +351,19 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Audit local `docs/adr/` reality drift, dead `path_globs`, SCIP symbol drift, churn staleness,
+    /// SQLite sync drift, and deterministic clause-level unit conflicts (`StatelessZeroDb`).
+    Health {
+        /// Exit non-zero (`EXIT 1`) when warnings are present in addition to errors.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Build a zero-server static HTML/JSON ADR portal (`shareable`/`public` only, `O_NOFOLLOW`).
     Site {
         #[arg(long = "out", default_value = "target/cortex-portal")]

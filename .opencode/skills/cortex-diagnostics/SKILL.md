@@ -1,6 +1,6 @@
 ---
 name: cortex-diagnostics
-description: Troubleshooting CORTEX-OS agent setups including exit status 127, EXIT 76 BUILD_HASH_MISMATCH, offline cortex serve UDS socket fallback, CORTEX_EMBEDDER modes, SCIP indexing/timeouts/egress visibility, cortex service activation, cortex upgrade --restart-service drift, policy lockfiles, and cortex doctor DOC-01..DOC-13 checks.
+description: Troubleshooting CORTEX-OS agent setups including exit status 127, EXIT 76 BUILD_HASH_MISMATCH, offline cortex serve UDS socket fallback, CORTEX_EMBEDDER modes, SCIP indexing/timeouts/egress visibility, cortex service activation, cortex upgrade --restart-service drift, policy lockfiles, and cortex doctor DOC-01..DOC-14 checks.
 ---
 
 # CORTEX-OS Diagnostics & Environment Troubleshooting
@@ -38,12 +38,16 @@ description: Troubleshooting CORTEX-OS agent setups including exit status 127, E
 - `DOC-13` verifies `policy.lock.json` (`schema_version = "1.1" | "1.2" | "1.3"`) `BLAKE3` digests across `_genesis/constitution.yaml`, `.cortex/rules/**`, `_genesis/maintainers.toml`, and `.cortex-pack/*.pack`, along with locked `required_axiom_ids`, `rule_severities`, `egress_mode` floors, `parent_controls_floor`, v1.2 custom repo path tiers (`protected_paths_tier1`, `protected_paths_tier2a`, `relaxed_default_tier2a_paths`, `ci_block_custom_tier2a`), and v1.3 posture fields (`external_host_policy`, `git_local_write_policy`).
 - Legacy `1.0` lockfiles migrate non-destructively via `cortex upgrade`; intentional governance edits, custom path policies, or posture locks must be managed strictly in human `/dev/tty` via `cortex policy show|verify|reseal|protect|relax-default|ci-block-tier2a|external-host|git-local-write|sign` (or `cortex init --write-policy-lock`).
 
-## 6. SCIP Indexing, `DOC-05` & `cloud_llm` Egress Visibility
+## 6. ADR Health & Codebase-Reality Drift (`DOC-14`)
+- `DOC-14` runs a strictly advisory (`ok` or `warn`, `EXIT 0`, zero SQLite sidecars created) preflight over `docs/adr/` checking broken stamps, duplicate UIDs, SQLite sync drift, dangling links, dead `path_globs`, broken file citations, `HEAD`-fresh SCIP symbol drift, review horizons, scoped churn, and decision unit conflicts.
+- Run read-only `cortex adr health --json` (or `cortex adr health --strict` for non-zero exit on findings) to inspect individual ADR drift diagnostics.
+
+## 7. SCIP Indexing, `DOC-05` & `cloud_llm` Egress Visibility
 - **`DOC-05` Sanitized Host Indexer & `rustup` Proxy Probe:** `DOC-05` resolves project indexers across workspace-sanitized `PATH` (stripping relative/`..`, workspace-contained directories, and `mise/shims`) and probes `rust-analyzer` `rustup` proxies read-only via `rustup which --toolchain <resolved> rust-analyzer` (zero surprise downloads, advisory `EXIT 0`). If reported `absent`, run `rustup component add rust-analyzer` (or install the ecosystem indexer shown by `DOC-05`).
 - **macOS Seatbelt Isolation & Cold-Build Timeouts (`--timeout`):** macOS SCIP indexing sets `CARGO_NET_OFFLINE=true` unconditionally under `(deny network*)`, strips `mise/shims`, appends verified ecosystem `PATH` fallbacks, and isolates ephemeral `XDG_{CONFIG,CACHE,STATE}_HOME` inside `$SCIP_TMP_DIR`. Cold builds exceeding the `180s` default exit `77` (`timed_out: true`) while preserving the warm `SCIP_TARGET_DIR` cache — retry in `/dev/tty` with `cortex scip index --timeout 600` (humans: `1..=1800s`; subagents capped `<= 180s`). Use `--cortex-home <DIR>` to isolate dev DBs, caches, models, and default socket.
 - **Zero SCIP Symbols in `cloud_llm` Harnesses:** SCIP symbols default fail-closed to `local_only` and stay hidden in `cloud_llm` MCP sessions (`recall_context`, `cortex_socratic_explain`, `cortex_steelman_challenge`) until a human operator sets `scip_sensitivity: shareable` (or `public`) in Tier-1 `_genesis/constitution.yaml` in `/dev/tty` (unless `policy.lock.json` locks `egress_mode: strictly_local`) and re-indexes with `cortex scip index`. CLI `--sensitivity` is strictly tightening-only (e.g., `--sensitivity local-only` for a single run).
 
-## 7. Canonical `cortex doctor` (`DOC-01..DOC-13`) & SCIP Exit Codes
+## 8. Canonical `cortex doctor` (`DOC-01..DOC-14`) & SCIP Exit Codes
 - `64`: Shallow clone (`.git/shallow` -> `git fetch --unshallow`) or invalid configuration (including invalid `CORTEX_EMBEDDER`).
 - `71`: Nested macOS XNU Seatbelt detected; run SCIP via `cortex serve`.
 - `74`: `toolchains.lock.json` `SHA-256` mismatch (`DOC-05`).

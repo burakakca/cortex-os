@@ -23,22 +23,22 @@
     },
     ".agents/plugins/cortex-os/rules/AGENTS.md": {
       "managed_version": "3.22.0",
-      "template_hash": "92714566dbe346439b6f18e24b6ec71514e6dc6bf6c87429372cdd77415fe139",
+      "template_hash": "e0717ef786beff07013de33460690fa560becb7174eaf24f770663381e9d2c5e",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "8edbd91a0507608ce88fb7484417d8374e077b36b9faf27a66342a474abb6cc3",
+      "template_hash": "d6a963bbc9e39b01577b65457d5196875e8f0453a019882ab150398746b1a31b",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "1e4c16ecd937143ae9b308fb78d7f548bc399e2c6863a54eb0de8a68335785d3",
+      "template_hash": "68561e3b0102d78e0548327ba5a87c5d5fe90e572aaa088f6da61ed26166d96a",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "bb4802be988914614e9e2b1dc5ffe7c014f9e0ce7ad39d8152d750caf45ec58f",
+      "template_hash": "ad5af3bb82e562a80d97a6cf413f9d712c73b5804da63c19b11cee705855afc5",
       "mode": "FullTemplate"
     },
     ".container-use/environment.json": {
@@ -58,22 +58,22 @@
     },
     ".opencode/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "8edbd91a0507608ce88fb7484417d8374e077b36b9faf27a66342a474abb6cc3",
+      "template_hash": "d6a963bbc9e39b01577b65457d5196875e8f0453a019882ab150398746b1a31b",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-diagnostics/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "1e4c16ecd937143ae9b308fb78d7f548bc399e2c6863a54eb0de8a68335785d3",
+      "template_hash": "68561e3b0102d78e0548327ba5a87c5d5fe90e572aaa088f6da61ed26166d96a",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-workflow/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "bb4802be988914614e9e2b1dc5ffe7c014f9e0ce7ad39d8152d750caf45ec58f",
+      "template_hash": "ad5af3bb82e562a80d97a6cf413f9d712c73b5804da63c19b11cee705855afc5",
       "mode": "FullTemplate"
     },
     "AGENTS.md": {
       "managed_version": "3.22.0",
-      "template_hash": "b8dd8f990fd08c867df3bd81a5ba111256ef3fe03e025e234f01833cb3e02f0c",
+      "template_hash": "eda3feafcc87ebe4f9e0441f57208d378f7bfc1268fbabbe95b7dbba071822f5",
       "mode": "FullTemplate"
     },
     "_genesis/constitution.yaml": {

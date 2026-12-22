@@ -126,6 +126,12 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
             workspace,
             json,
         } => super::adr_registry_cmd::run_adr_audit_impl(dest_dir, lockfile, workspace, json),
+        AdrSubcommand::Health {
+            strict,
+            workspace,
+            db,
+            json,
+        } => super::adr_health_cmd::run_adr_health_cli(strict, workspace, db, json),
         AdrSubcommand::Site {
             out,
             workspace,

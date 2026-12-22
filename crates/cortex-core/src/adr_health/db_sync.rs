@@ -1,0 +1,408 @@
+//! Concurrent WAL-safe read-only `cortex.sqlite` sync-drift (`ADR_SYNC_DRIFT`) and
+//! active-superseded (`ADR_ACTIVE_SUPERSEDED`) checks with fail-closed `local_only` isolation.
+
+#![forbid(unsafe_code)]
+
+use super::workspace_files::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
+use super::{
+    AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthSeverity,
+    CODE_ADR_ACTIVE_SUPERSEDED, CODE_ADR_SYNC_DRIFT, DbSyncStatus, ParsedLocalAdr,
+};
+use crate::adr_id::adr_stored_body_matches_canonical;
+use crate::retrieval::normalize_retrieval_egress;
+use crate::schema::{EpistemicStatus, Reversibility, Sensitivity, StageStatus};
+use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
+
+const SQL_HAS_TABLE: &str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)";
+
+const SQL_SELECT_VISIBLE_NODES: &str = "SELECT uid, title, body, reversibility, epistemic_status, stage_status, sensitivity
+     FROM nodes
+     WHERE namespace = ?1
+       AND (?2 = 'strictly_local' OR sensitivity IN ('public', 'shareable'))";
+
+const SQL_SELECT_ACTIVE_SUPERSEDES_EDGES: &str = "SELECT src_uid, dst_uid
+     FROM edges
+     WHERE namespace = ?1
+       AND relation = 'SUPERSEDES'
+       AND stage_status = 'ACTIVE'";
+
+struct VisibleDbNode {
+    uid: String,
+    title: String,
+    body: String,
+    reversibility: Option<Reversibility>,
+    epistemic_status: Option<EpistemicStatus>,
+    stage_status: Option<StageStatus>,
+    sensitivity: Option<Sensitivity>,
+}
+
+pub(crate) struct DbSyncOutcome {
+    pub(crate) status: DbSyncStatus,
+    pub(crate) detail: Option<String>,
+    pub(crate) known_db_uids: HashSet<String>,
+    pub(crate) deprecated_or_archived_uids: HashSet<String>,
+    pub(crate) findings: Vec<AdrHealthFinding>,
+}
+
+fn parse_reversibility(raw: &str) -> Option<Reversibility> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "one_way_door" => Some(Reversibility::OneWayDoor),
+        "two_way_door" => Some(Reversibility::TwoWayDoor),
+        _ => None,
+    }
+}
+
+fn parse_epistemic(raw: &str) -> Option<EpistemicStatus> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "PROVISIONAL" => Some(EpistemicStatus::Provisional),
+        "HUMAN_VERIFIED" => Some(EpistemicStatus::HumanVerified),
+        "CONSTITUTIONAL" => Some(EpistemicStatus::Constitutional),
+        _ => None,
+    }
+}
+
+fn parse_stage(raw: &str) -> Option<StageStatus> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "ACTIVE" => Some(StageStatus::Active),
+        "DEPRECATED" => Some(StageStatus::Deprecated),
+        "ARCHIVED" => Some(StageStatus::Archived),
+        _ => None,
+    }
+}
+
+fn parse_sensitivity(raw: &str) -> Option<Sensitivity> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "public" => Some(Sensitivity::Public),
+        "shareable" => Some(Sensitivity::Shareable),
+        "local_only" => Some(Sensitivity::LocalOnly),
+        _ => None,
+    }
+}
+
+fn has_table(conn: &Connection, table_name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(SQL_HAS_TABLE, params![table_name], |r| r.get::<_, i64>(0))
+        .map(|v| v != 0)
+}
+
+pub(crate) fn inspect_db_sync_and_superseded(
+    adrs: &[ParsedLocalAdr],
+    superseded_on_disk: &HashSet<String>,
+    config: &AdrHealthConfig,
+) -> Result<DbSyncOutcome, AdrHealthError> {
+    let Some(db_path) = config.db_path.as_deref() else {
+        return Ok(DbSyncOutcome {
+            status: DbSyncStatus::Absent,
+            detail: None,
+            known_db_uids: HashSet::new(),
+            deprecated_or_archived_uids: HashSet::new(),
+            findings: Vec::new(),
+        });
+    };
+
+    let conn = match open_sqlite_readonly_wal_safe(
+        db_path,
+        config.expected_euid,
+        config.allow_shm_create,
+    ) {
+        OpenRoOutcome::Opened(c) => c,
+        OpenRoOutcome::Absent => {
+            return Ok(DbSyncOutcome {
+                status: DbSyncStatus::Absent,
+                detail: None,
+                known_db_uids: HashSet::new(),
+                deprecated_or_archived_uids: HashSet::new(),
+                findings: Vec::new(),
+            });
+        }
+        OpenRoOutcome::SandboxRestricted(msg) => {
+            return Ok(DbSyncOutcome {
+                status: DbSyncStatus::SandboxRestricted,
+                detail: Some(msg),
+                known_db_uids: HashSet::new(),
+                deprecated_or_archived_uids: HashSet::new(),
+                findings: Vec::new(),
+            });
+        }
+        OpenRoOutcome::Unreadable(msg) => {
+            return Ok(DbSyncOutcome {
+                status: DbSyncStatus::Unreadable,
+                detail: Some(msg),
+                known_db_uids: HashSet::new(),
+                deprecated_or_archived_uids: HashSet::new(),
+                findings: Vec::new(),
+            });
+        }
+        OpenRoOutcome::Tamper(msg) => return Err(AdrHealthError::Tamper(msg)),
+    };
+
+    let nodes_exists = match has_table(&conn, "nodes") {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(DbSyncOutcome {
+                status: DbSyncStatus::Unreadable,
+                detail: Some(format!("SQLite schema probe failed: {e}")),
+                known_db_uids: HashSet::new(),
+                deprecated_or_archived_uids: HashSet::new(),
+                findings: Vec::new(),
+            });
+        }
+    };
+    if !nodes_exists {
+        return Ok(DbSyncOutcome {
+            status: DbSyncStatus::Absent,
+            detail: Some("nodes table absent in cortex.sqlite".to_string()),
+            known_db_uids: HashSet::new(),
+            deprecated_or_archived_uids: HashSet::new(),
+            findings: Vec::new(),
+        });
+    }
+
+    let egress = normalize_retrieval_egress(&config.effective_egress);
+    let strictly_local = egress == "strictly_local";
+
+    let mut nodes_by_upper: HashMap<String, VisibleDbNode> = HashMap::new();
+    let mut known_db_uids = HashSet::new();
+    let mut deprecated_or_archived_uids = HashSet::new();
+
+    {
+        let mut stmt = match conn.prepare(SQL_SELECT_VISIBLE_NODES) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(DbSyncOutcome {
+                    status: DbSyncStatus::Unreadable,
+                    detail: Some(format!("SQLite nodes query prepare failed: {e}")),
+                    known_db_uids,
+                    deprecated_or_archived_uids,
+                    findings: Vec::new(),
+                });
+            }
+        };
+        let rows_res = stmt.query_map(params![&config.namespace, egress], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        });
+        let rows = match rows_res {
+            Ok(iter) => iter,
+            Err(e) => {
+                return Ok(DbSyncOutcome {
+                    status: DbSyncStatus::Unreadable,
+                    detail: Some(format!("SQLite nodes query failed: {e}")),
+                    known_db_uids,
+                    deprecated_or_archived_uids,
+                    findings: Vec::new(),
+                });
+            }
+        };
+        for row_res in rows {
+            let Ok((uid, title, body, rev, epi, stage, sens)) = row_res else {
+                continue;
+            };
+            let upper = uid.trim().to_ascii_uppercase();
+            let parsed_stage = parse_stage(&stage);
+            if matches!(
+                parsed_stage,
+                Some(StageStatus::Deprecated | StageStatus::Archived)
+            ) {
+                deprecated_or_archived_uids.insert(upper.clone());
+            }
+            known_db_uids.insert(upper.clone());
+            nodes_by_upper.insert(
+                upper,
+                VisibleDbNode {
+                    uid,
+                    title,
+                    body,
+                    reversibility: parse_reversibility(&rev),
+                    epistemic_status: parse_epistemic(&epi),
+                    stage_status: parsed_stage,
+                    sensitivity: parse_sensitivity(&sens),
+                },
+            );
+        }
+    }
+
+    let mut findings = Vec::new();
+    let mut emitted_superseded_pairs: HashSet<(String, String)> = HashSet::new();
+
+    // 1. `ADR_SYNC_DRIFT` across egress-eligible active sealed on-disk ADRs.
+    for adr in adrs {
+        if adr.has_broken_stamp
+            || adr.frontmatter.epistemic_status != Some(EpistemicStatus::HumanVerified)
+        {
+            continue;
+        }
+        if !strictly_local && adr.effective_sensitivity == Sensitivity::LocalOnly {
+            continue;
+        }
+        let upper = adr.uid.to_ascii_uppercase();
+        if superseded_on_disk.contains(&upper) || deprecated_or_archived_uids.contains(&upper) {
+            continue;
+        }
+        let Some(db_node) = nodes_by_upper.get(&upper) else {
+            let msg = if strictly_local {
+                "sealed ADR on disk is not synced in cortex.sqlite"
+            } else {
+                "sealed ADR is not synced (or stored with non-cloud-visible sensitivity) in cortex.sqlite"
+            };
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_SYNC_DRIFT.to_string(),
+                severity: AdrHealthSeverity::Warning,
+                uid: Some(adr.uid.clone()),
+                related_uid: None,
+                path: Some(adr.rel_path.clone()),
+                message: msg.to_string(),
+            });
+            continue;
+        };
+
+        if db_node.epistemic_status != Some(EpistemicStatus::HumanVerified) {
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_SYNC_DRIFT.to_string(),
+                severity: AdrHealthSeverity::Warning,
+                uid: Some(adr.uid.clone()),
+                related_uid: None,
+                path: Some(adr.rel_path.clone()),
+                message: "epistemic_status in cortex.sqlite differs from sealed ADR on disk"
+                    .to_string(),
+            });
+            continue;
+        }
+
+        let mut drifted_fields = Vec::new();
+        if db_node.title != adr.title {
+            drifted_fields.push("title");
+        }
+        if !adr_stored_body_matches_canonical(
+            &db_node.body,
+            &adr.parsed_body,
+            &adr.path_globs,
+            &adr.frontmatter.risk_tags,
+        ) {
+            drifted_fields.push("body");
+        }
+        let expected_rev = adr
+            .frontmatter
+            .reversibility
+            .unwrap_or(Reversibility::OneWayDoor);
+        if db_node.reversibility != Some(expected_rev) {
+            drifted_fields.push("reversibility");
+        }
+        if db_node.sensitivity != Some(adr.effective_sensitivity) {
+            drifted_fields.push("sensitivity");
+        }
+        if !drifted_fields.is_empty() {
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_SYNC_DRIFT.to_string(),
+                severity: AdrHealthSeverity::Warning,
+                uid: Some(adr.uid.clone()),
+                related_uid: None,
+                path: Some(adr.rel_path.clone()),
+                message: format!(
+                    "sealed ADR metadata/content differs from cortex.sqlite (drifted fields: {})",
+                    drifted_fields.join(", ")
+                ),
+            });
+        }
+    }
+
+    // 2. `ADR_ACTIVE_SUPERSEDED` from SQLite `edges` (both src and dst MUST be visibility-filtered!).
+    let mut edges_note: Option<String> = None;
+    match has_table(&conn, "edges") {
+        Ok(true) => match conn.prepare(SQL_SELECT_ACTIVE_SUPERSEDES_EDGES) {
+            Ok(mut stmt) => match stmt.query_map(params![&config.namespace], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                Ok(rows) => {
+                    for row_res in rows {
+                        let Ok((src_uid, dst_uid)) = row_res else {
+                            edges_note = Some("edges scan encountered unreadable row".to_string());
+                            continue;
+                        };
+                        let src_up = src_uid.trim().to_ascii_uppercase();
+                        let dst_up = dst_uid.trim().to_ascii_uppercase();
+                        if src_up == dst_up {
+                            continue;
+                        }
+                        let Some(src_node) = nodes_by_upper.get(&src_up) else {
+                            continue;
+                        };
+                        let Some(dst_node) = nodes_by_upper.get(&dst_up) else {
+                            continue;
+                        };
+                        if dst_node.stage_status == Some(StageStatus::Active)
+                            && emitted_superseded_pairs.insert((src_up, dst_up))
+                        {
+                            findings.push(AdrHealthFinding {
+                                code: CODE_ADR_ACTIVE_SUPERSEDED.to_string(),
+                                severity: AdrHealthSeverity::Warning,
+                                uid: Some(dst_node.uid.clone()),
+                                related_uid: Some(src_node.uid.clone()),
+                                path: None,
+                                message: format!(
+                                    "node `{}` is still ACTIVE in cortex.sqlite despite ACTIVE SUPERSEDES edge from `{}`",
+                                    dst_node.uid, src_node.uid
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(e) => edges_note = Some(format!("edges query failed: {e}")),
+            },
+            Err(e) => edges_note = Some(format!("edges prepare failed: {e}")),
+        },
+        Ok(false) => {}
+        Err(e) => edges_note = Some(format!("edges table check failed: {e}")),
+    }
+
+    // 3. `ADR_ACTIVE_SUPERSEDED` from sealed on-disk `supersedes:` targeting a still-ACTIVE DB node.
+    for adr in adrs {
+        if adr.has_broken_stamp
+            || adr.frontmatter.epistemic_status != Some(EpistemicStatus::HumanVerified)
+        {
+            continue;
+        }
+        if !strictly_local && adr.effective_sensitivity == Sensitivity::LocalOnly {
+            continue;
+        }
+        let src_up = adr.uid.to_ascii_uppercase();
+        for dst_raw in &adr.frontmatter.supersedes {
+            let dst_up = dst_raw.trim().to_ascii_uppercase();
+            if dst_up.is_empty() || dst_up == src_up {
+                continue;
+            }
+            if let Some(dst_node) = nodes_by_upper.get(&dst_up)
+                && dst_node.stage_status == Some(StageStatus::Active)
+                && emitted_superseded_pairs.insert((src_up.clone(), dst_up))
+            {
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_ACTIVE_SUPERSEDED.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(dst_node.uid.clone()),
+                    related_uid: Some(adr.uid.clone()),
+                    path: Some(adr.rel_path.clone()),
+                    message: format!(
+                        "node `{}` is still ACTIVE in cortex.sqlite despite sealed ADR `{}` declaring supersedes",
+                        dst_node.uid, adr.uid
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(DbSyncOutcome {
+        status: DbSyncStatus::Checked,
+        detail: edges_note,
+        known_db_uids,
+        deprecated_or_archived_uids,
+        findings,
+    })
+}
