@@ -471,13 +471,14 @@ fn scip_symbol_drift_freshness_indexed_plan_and_h12_local_only_isolation() {
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(ws.join("src/auth.rs"), "pub struct AuthService;\n").unwrap();
     fs::write(ws.join("src/task.rs"), "// local module named task\n").unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
 
     let adr = seal_adr_md(
         "uid: ADR-20260601-CC22DD\ntitle: \"Auth symbols\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/auth.rs\"",
         "# Auth\n\n## Decision\n\n\
-         - Call `AuthService::verify_token` and `AuthService::removed_method`.\n\
-         - Use `check_session()` and `deleted_helper()`.\n\
-         - Standard library `std::fs::read_to_string` and external `tokio::task::spawn_blocking` must not trigger.\n",
+         - Call `AuthService::verify_token`, `AuthService::impl_method`, and `AuthService::removed_method`.\n\
+         - In `src/auth.rs`, call `check_session()` and `deleted_helper()` while honoring `cloud_llm` and `Cargo.toml`.\n\
+         - Local vars `body.trim()`, `Path::is_absolute`, unanchored `starts_with()`, `std::fs::read_to_string`, and `tokio::task::spawn_blocking` must not trigger.\n",
     );
     fs::write(ws.join("docs/adr/ADR-20260601-CC22DD-auth.md"), adr).unwrap();
     git_ok(&ws, &["add", "."]);
@@ -488,27 +489,28 @@ fn scip_symbol_drift_freshness_indexed_plan_and_h12_local_only_isolation() {
     let code_db = ws.join("cortex_code.sqlite");
     let engine = CortexEngine::open(&db_path, Some(&code_db), None, None, 2).expect("open");
 
-    // Verify EXPLAIN QUERY PLAN uses `idx_scip_sym_ns_kind_lower_dn` (indexed seek, zero full scan).
+    // Verify EXPLAIN QUERY PLAN uses `idx_scip_sym_ns_kind_lower_dn` (indexed seek, zero full scan)
+    // for BOTH member lookup and Type/Module owner lookup.
     {
         let conn = Connection::open(&code_db).unwrap();
-        let mut stmt = conn
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN {}",
-                super::scip_drift::SQL_FIND_SCIP_DEF_BY_LOWER_DN
-            ))
-            .unwrap();
-        let plans: Vec<String> = stmt
-            .query_map(params!["ws:test", "verify_token", "cloud_llm"], |r| {
-                r.get::<_, String>(3)
-            })
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect();
-        let joined = plans.join(" | ");
-        assert!(
-            joined.contains("idx_scip_sym_ns_kind_lower_dn"),
-            "SCIP drift lookup must use 3-column B-tree index, got: {joined}"
-        );
+        for sql in [
+            super::scip_drift::SQL_FIND_SCIP_DEF_BY_LOWER_DN,
+            super::scip_drift::SQL_HAS_SCIP_OWNER_DEF,
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plans: Vec<String> = stmt
+                .query_map(params!["ws:test", "verify_token", "cloud_llm"], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            let joined = plans.join(" | ");
+            assert!(
+                joined.contains("idx_scip_sym_ns_kind_lower_dn"),
+                "SCIP drift lookup must use 3-column B-tree index, got: {joined}"
+            );
+        }
     }
 
     let scip_json = r#"{
@@ -518,6 +520,9 @@ fn scip_symbol_drift_freshness_indexed_plan_and_h12_local_only_isolation() {
             "symbols": [
                 { "symbol": "rust-analyzer cargo app 0.1.0 auth/AuthService#", "kind": "Struct", "display_name": "AuthService" },
                 { "symbol": "rust-analyzer cargo app 0.1.0 auth/AuthService#verify_token().", "kind": "Method", "display_name": "verify_token" },
+                { "symbol": "rust-analyzer cargo app 0.1.0 auth/impl#[AuthService]impl_method().", "kind": "Method", "display_name": "impl_method" },
+                { "symbol": "rust-analyzer cargo app 0.1.0 auth/AuthService#body.", "kind": "Field", "display_name": "body" },
+                { "symbol": "rust-analyzer cargo app 0.1.0 auth/AuthService#path.", "kind": "Field", "display_name": "path" },
                 { "symbol": "rust-analyzer cargo app 0.1.0 auth/OtherService#removed_method().", "kind": "Method", "display_name": "removed_method" },
                 { "symbol": "rust-analyzer cargo app 0.1.0 auth/check_session().", "kind": "Function", "display_name": "check_session" }
             ],
@@ -560,10 +565,24 @@ fn scip_symbol_drift_freshness_indexed_plan_and_h12_local_only_isolation() {
         .expect("expected ADR_DRIFTED_SYMBOLS");
     assert!(drifted.message.contains("AuthService::removed_method"), "{}", drifted.message);
     assert!(drifted.message.contains("deleted_helper"), "{}", drifted.message);
-    assert!(!drifted.message.contains("verify_token"), "{}", drifted.message);
-    assert!(!drifted.message.contains("check_session"), "{}", drifted.message);
-    assert!(!drifted.message.contains("read_to_string"), "{}", drifted.message);
-    assert!(!drifted.message.contains("spawn_blocking"), "{}", drifted.message);
+    for clean in [
+        "verify_token",
+        "impl_method",
+        "check_session",
+        "cloud_llm",
+        "Cargo.toml",
+        "body.trim",
+        "is_absolute",
+        "starts_with",
+        "read_to_string",
+        "spawn_blocking",
+    ] {
+        assert!(
+            !drifted.message.contains(clean),
+            "unexpected false positive `{clean}` in: {}",
+            drifted.message
+        );
+    }
 
     // 3. Mixed shareable + local_only SCIP rows under cloud_llm -> PartialLocalOnlySkipped (0 findings!).
     let local_scip = r#"{

@@ -34,6 +34,13 @@ const EXTENSIONLESS_REPO_FILENAMES: &[&str] = &[
     "Procfile",
 ];
 
+/// Return `true` when `ext` matches a known polyglot source/config/doc file extension.
+pub(crate) fn is_polyglot_file_extension(ext: &str) -> bool {
+    POLYGLOT_FILE_EXTENSIONS
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(ext))
+}
+
 fn fence_marker(trimmed: &str) -> Option<(u8, usize)> {
     let bytes = trimmed.as_bytes();
     let first = *bytes.first()?;

@@ -6,6 +6,7 @@
 
 use super::citations::{
     extract_anchored_file_citation, extract_decision_lines, for_each_inline_backtick_span,
+    is_polyglot_file_extension,
 };
 use super::workspace_files::{
     GitCaptureOutcome, OpenRoOutcome, WorkspaceContext, open_sqlite_readonly_wal_safe,
@@ -26,7 +27,7 @@ use std::time::Duration;
 const GIT_HEAD_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_GIT_HEAD_BYTES: usize = 256;
 const MAX_CANDIDATES_PER_ADR: usize = 32;
-const MAX_TOTAL_CANDIDATES: usize = 256;
+const MAX_TOTAL_CANDIDATES: usize = 512;
 const MAX_DRIFTED_REPORTED: usize = 10;
 
 const SQL_SCIP_META_BY_NS: &str =
@@ -74,6 +75,19 @@ const SQL_FIND_SCIP_DEF_BY_LOWER_DN_AND_OWNER: &str = "SELECT symbol, kind, disp
      LIMIT 16";
 
 const SCIP_DN_CACHE_LIMIT: usize = 64;
+
+/// Strictly Type/Module/Namespace owner check using `idx_scip_sym_ns_kind_lower_dn` so local
+/// variables or struct fields (`body`, `meta`, `path`, `value`) never masquerade as symbol owners.
+pub(super) const SQL_HAS_SCIP_OWNER_DEF: &str = "SELECT 1
+     FROM scip_symbols
+     WHERE namespace = ?1
+       AND kind IN (
+         'Struct','Class','Trait','Interface','Protocol','TypeClass',
+         'Enum','Union','Type','TypeAlias','Module','Namespace','Package','Object'
+       )
+       AND lower(display_name) = ?2
+       AND (?3 = 'strictly_local' OR sensitivity IN ('public', 'shareable'))
+     LIMIT 1";
 
 pub(crate) struct ScipDriftOutcome {
     pub(crate) status: ScipHealthStatus,
@@ -265,10 +279,12 @@ fn extract_symbol_probes_from_line(
         if let Some((lhs, rhs)) = core.rsplit_once('.') {
             let has_outer_path_prefix = lhs.contains('.');
             let owner = lhs.rsplit('.').next().unwrap_or(lhs);
-            // Require call-form or PascalCase owner so plain filenames (`foo.rs`) stay excluded.
+            // Require a PascalCase Type/Class owner (excluding lowercase local receivers like
+            // `body.trim()` or `meta.is_file()`) and exclude filenames like `Cargo.toml`.
             let owner_pascal = owner.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                 && owner.chars().any(|c| c.is_ascii_lowercase());
-            if (is_call || owner_pascal)
+            if owner_pascal
+                && !is_polyglot_file_extension(rhs)
                 && is_valid_ident(owner)
                 && is_valid_ident(rhs)
                 && owner.len() >= 3
@@ -285,26 +301,13 @@ fn extract_symbol_probes_from_line(
             continue;
         }
 
-        // 2. Standalone call-form function (`three_way_merge(...)`, `verifySession(...)`).
-        if is_call && is_snake_or_camel_callable(core) {
+        // 2. File-paired call-form function (`fn_name(...)` on a line that cites a verified
+        // workspace file). Unanchored standalone calls (`starts_with()`, `current_dir()`) and
+        // bare non-call prose/config tokens (`cloud_llm`, `denyWrite`) are skipped to avoid
+        // stdlib and schema-value false positives.
+        if has_verified_file_on_line && is_call && is_snake_or_camel_callable(core) {
             out.insert(SymbolProbe::Direct {
                 display: format!("{core}()"),
-                ident_lower: core.to_ascii_lowercase(),
-            });
-            continue;
-        }
-
-        // 3. File-paired symbol identifier on the same line as a verified workspace file path.
-        if has_verified_file_on_line
-            && is_valid_ident(core)
-            && core.len() >= 5
-            && !is_all_caps_or_uid(core)
-            && (core.contains('_')
-                || (core.chars().any(|c| c.is_ascii_lowercase())
-                    && core.chars().skip(1).any(|c| c.is_ascii_uppercase())))
-        {
-            out.insert(SymbolProbe::Direct {
-                display: core.to_string(),
                 ident_lower: core.to_ascii_lowercase(),
             });
         }
@@ -316,6 +319,7 @@ struct ScipLookupCache<'a> {
     namespace: &'a str,
     egress: &'a str,
     rows_by_dn: HashMap<String, Vec<(String, String, String)>>,
+    owner_def_cache: HashMap<String, bool>,
 }
 
 impl<'a> ScipLookupCache<'a> {
@@ -325,7 +329,27 @@ impl<'a> ScipLookupCache<'a> {
             namespace,
             egress,
             rows_by_dn: HashMap::new(),
+            owner_def_cache: HashMap::new(),
         }
+    }
+
+    fn has_owner_def(&mut self, owner_lower: &str) -> bool {
+        if let Some(&cached) = self.owner_def_cache.get(owner_lower) {
+            return cached;
+        }
+        let found = self
+            .conn
+            .prepare_cached(SQL_HAS_SCIP_OWNER_DEF)
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_row(params![self.namespace, owner_lower, self.egress], |_| Ok(true))
+                    .optional()
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or(false);
+        self.owner_def_cache.insert(owner_lower.to_string(), found);
+        found
     }
 
     fn lookup_lower(&mut self, lower_dn: &str) -> &[(String, String, String)] {
@@ -358,8 +382,10 @@ impl<'a> ScipLookupCache<'a> {
 
     fn descriptor_has_owner(sym: &str, owner_lower: &str) -> bool {
         let stripped = strip_scip_symbol_prefix(sym).to_ascii_lowercase();
+        // Split across all SCIP punctuation delimiters including `impl#[Type]method`, generic
+        // `impl#[`Type<T>`]method`, trait impls, and polyglot `/#.:()` descriptors.
         stripped
-            .split(['/', '#', '.', ':', '(', ')', ' '])
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .any(|seg| seg == owner_lower)
     }
 
@@ -568,14 +594,15 @@ pub(crate) fn check_scip_symbol_drift(
                     member_lower,
                     has_outer_path_prefix,
                 } => {
-                    // Only check `Owner::member` when `Owner` is provably workspace-defined.
-                    // Multi-segment outer paths (e.g. `external::task::spawn`) require an actual
-                    // indexed SCIP symbol for `owner` rather than a coincidental file stem match.
+                    // Verify `Owner` is a workspace-indexed Type/Module/Namespace (never a Field
+                    // or Variable). For single-segment `module::fn` calls (`!has_outer_path_prefix`),
+                    // also accept tracked workspace file stems (`guard_core::fn`).
                     let owner_in_ws = if has_outer_path_prefix {
-                        cache.has_symbol(&owner_lower)
+                        cache.has_owner_def(&owner_lower)
                     } else {
-                        ws_ctx.tracked_file_stems_lower.contains(&owner_lower)
-                            || cache.has_symbol(&owner_lower)
+                        cache.has_owner_def(&owner_lower)
+                            || (display.contains("::")
+                                && ws_ctx.tracked_file_stems_lower.contains(&owner_lower))
                     };
                     if !owner_in_ws {
                         continue;
