@@ -421,7 +421,7 @@ impl RecallBackend for CortexCoreBackend {
 }
 
 pub(crate) use super::recall_grants::{
-    UNVERIFIED_ANCESTRY_TRACE_PREFIX, resolve_daemon_grants_dir_and_home, resolve_daemon_home_dir,
+    UNVERIFIED_ANCESTRY_TRACE_PREFIX, resolve_daemon_grants_dir_and_home,
     resolve_session_recall_grants_scope,
 };
 #[cfg(test)]
@@ -697,12 +697,19 @@ pub(crate) fn execute_recall_context(
 pub(crate) fn execute_request_access(
     req: &RequestAccessRequest,
     session: &AuthenticatedSession,
+    state: &DaemonState,
 ) -> Result<RequestAccessResponse, (String, String)> {
-    let grants_dir = crate::grants::resolve_strict_grants_dir()
-        .map_err(|e| ("PERMISSION_DENIED".to_string(), e.to_string()))?;
-    let events_db = crate::grants::resolve_strict_events_db_path().ok();
-    let home_opt = resolve_daemon_home_dir(None);
+    let (grants_dir_opt, home_opt) =
+        resolve_daemon_grants_dir_and_home(state.backend.as_cortex_backend());
+    let grants_dir = grants_dir_opt.ok_or_else(|| {
+        (
+            "PERMISSION_DENIED".to_string(),
+            "POLICY_TAMPER_DETECTED: both CORTEX_HOME and HOME are unavailable; refusing /tmp/.cortex fallback for grant store"
+                .to_string(),
+        )
+    })?;
     let cortex_home_opt = grants_dir.parent();
+    let events_db = cortex_home_opt.map(|ch| ch.join("events.sqlite"));
 
     let input = crate::grants::StageAccessRequestInput {
         target: req.target.clone(),

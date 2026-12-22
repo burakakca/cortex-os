@@ -1404,6 +1404,14 @@ fn adr0027_v3_quarantined_subagent_batch_conjunction_stop_gate_and_active_grants
         !unverified_sess.peer_privilege_verified,
         "missing peer_creds must set peer_privilege_verified=false"
     );
+    assert!(
+        matches!(
+            unverified_sess.peer_tier,
+            cortex_cli::ipc::peer_process::PeerAncestryTier::Unverified { .. }
+        ),
+        "missing peer_creds must classify peer_tier as Unverified, got {:?}",
+        unverified_sess.peer_tier
+    );
     let resolved_trace = unverified_sess
         .origin_trace_id
         .as_deref()
@@ -2258,4 +2266,185 @@ fn adr0027_v5_cli_policy_and_reauth_subagent_refusal() {
         "expected SelfCorroborationForbidden on stderr: {}",
         String::from_utf8_lossy(&subagent_reauth.stderr)
     );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn adr_20261222_29eb87_detached_orphan_mcp_stdio_offline_monotonic_and_tier_c_gate() {
+    let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("v6-mcp-orphan-tierc");
+    let ext_dir = home.join("ext_ref");
+    fs::create_dir_all(&ext_dir).unwrap();
+    let ref_file = ext_dir.join("notes.txt");
+    fs::write(&ref_file, "external reference notes\n").unwrap();
+
+    let wf_dir = ws.join(".github/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let wf_file = wf_dir.join("ci.yml");
+    fs::write(&wf_file, "name: ci\n").unwrap();
+    let mut c = cortex_core::build_constitution_from_template(
+        cortex_core::PolicyTemplateKind::Balanced,
+        Some("mcp-orphan"),
+    );
+    c.axioms[0].statement = "Always bind SQL query parameters on workflow boundaries.".to_string();
+    c.write_to_workspace_nofollow(&ws).unwrap();
+    seal_strict_external_policy_v1_3(&ws);
+    let _head = git_init_and_commit(&ws);
+
+    let now = current_unix_secs();
+    let sub_ro_grant = mint_policy_path_grant(
+        &grants_dir,
+        None,
+        &ws,
+        &home,
+        &cortex_home,
+        &ref_file.to_string_lossy(),
+        GrantCapability::FsRead,
+        GrantDuration::Ttl { ttl_secs: 3600 },
+        "Seeded allow_subagents read grant for offline monotonic check",
+        Some(now + 3600),
+        now,
+        true,
+    );
+
+    let missing_sock = cortex_home.join("missing-daemon.sock");
+    let ws_str = ws.to_string_lossy().into_owned();
+    let sock_str = missing_sock.to_string_lossy().into_owned();
+
+    let ctrl_dir = cortex_home.join("orphan-ctrl-mcp");
+    let mut orphan = DetachedOrphanHelper::spawn(&ctrl_dir, &home, &cortex_home);
+
+    // 1. Unattested detached PID-1 orphan calling offline `mcp-stdio` `recall_context`
+    //    with spoofed `params._meta.origin_trace_id = "forged-sub"` MUST receive `0` active grants!
+    let spoof_recall = orphan.run_cortex(
+        &["mcp-stdio", "--workspace", &ws_str, "--socket", &sock_str],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "_meta": { "origin_trace_id": "forged-sub" },
+                "name": "recall_context",
+                "arguments": { "query": "SQL workflow parameters" }
+            }
+        })),
+    );
+    assert_eq!(
+        spoof_recall.code, 0,
+        "mcp-stdio offline recall exited non-zero: stderr={}",
+        spoof_recall.stderr
+    );
+    let spoof_json: Value = serde_json::from_str(spoof_recall.stdout.trim())
+        .expect("parse offline mcp-stdio recall JSON-RPC reply");
+    assert_eq!(
+        spoof_json["result"]["structuredContent"]["active_grants_count"], 0,
+        "unattested CleanEnvOrphan spoofing _meta.origin_trace_id must receive 0 grants offline: {spoof_json}"
+    );
+    assert!(
+        !spoof_recall.stdout.contains(&sub_ro_grant.grant_id)
+            && !spoof_recall.stdout.contains("<active_grants>"),
+        "unattested orphan leaked seeded allow_subagents grant: {}",
+        spoof_recall.stdout
+    );
+
+    // 2. CleanEnvOrphan calling `cortex_request_access` offline via `mcp-stdio` SUCCEEDS
+    //    (`ensure_tier_c_provisional_process` admits CleanEnvOrphan for Tier-C PROVISIONAL staging).
+    let orphan_req = orphan.run_cortex(
+        &["mcp-stdio", "--workspace", &ws_str, "--socket", &sock_str],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cortex_request_access",
+                "arguments": {
+                    "target": ".github/workflows/ci.yml",
+                    "capability": "write",
+                    "reason": "Update CI workflow from detached harness"
+                }
+            }
+        })),
+    );
+    assert_eq!(
+        orphan_req.code, 0,
+        "mcp-stdio cortex_request_access exited non-zero: stderr={}",
+        orphan_req.stderr
+    );
+    let req_json: Value = serde_json::from_str(orphan_req.stdout.trim())
+        .expect("parse offline mcp-stdio request_access JSON-RPC reply");
+    assert!(
+        req_json.get("error").is_none(),
+        "CleanEnvOrphan must succeed on Tier-C cortex_request_access via mcp-stdio: {req_json}"
+    );
+
+    // 3. Passing `_meta.origin_trace_id` or tainted `CORTEX_ORIGIN_TRACE_ID` MUST deny
+    //    both `cortex_request_access` and `cortex_teach_rule` via `mcp-stdio` (`-32001`).
+    for (tool, args) in [
+        (
+            "cortex_request_access",
+            json!({
+                "target": ".github/workflows/ci.yml",
+                "capability": "write",
+                "reason": "Subagent attempt"
+            }),
+        ),
+        (
+            "cortex_teach_rule",
+            json!({
+                "title": "Subagent rule",
+                "body": "Must be denied for subagents."
+            }),
+        ),
+    ] {
+        let meta_res = orphan.run_cortex(
+            &["mcp-stdio", "--workspace", &ws_str, "--socket", &sock_str],
+            &ws,
+            &home,
+            &cortex_home,
+            &[],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "_meta": { "origin_trace_id": "sub-meta-client" },
+                    "name": tool,
+                    "arguments": args
+                }
+            })),
+        );
+        let meta_json: Value = serde_json::from_str(meta_res.stdout.trim())
+            .expect("parse meta-tagged mcp-stdio JSON-RPC reply");
+        assert_eq!(
+            meta_json["error"]["code"], -32001,
+            "_meta.origin_trace_id must receive PermissionDenied (-32001) on {tool}: {meta_json}"
+        );
+
+        let sub_res = orphan.run_tainted_grandchild(
+            &["mcp-stdio", "--workspace", &ws_str, "--socket", &sock_str],
+            &ws,
+            &home,
+            &cortex_home,
+            "orch-subagent-mcp",
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            })),
+        );
+        let sub_json: Value = serde_json::from_str(sub_res.stdout.trim())
+            .expect("parse tainted mcp-stdio JSON-RPC reply");
+        assert_eq!(
+            sub_json["error"]["code"], -32001,
+            "tainted subagent must receive PermissionDenied (-32001) on {tool}: {sub_json}"
+        );
+    }
 }

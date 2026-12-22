@@ -1472,6 +1472,10 @@ fn adr0027_detailed_ancestry_fails_closed_on_trace_depth_cycle_env_error_and_for
     ));
     assert!(!deep_insp.all_hops_env_clean);
     assert_eq!(deep_insp.orphan_reauth_candidate, None);
+    assert!(matches!(
+        classify_peer_ancestry_tier(&deep_insp),
+        PeerAncestryTier::Unverified { .. }
+    ));
 
     // 3. Env error (>256 KiB / EACCES) -> Unverified, all_hops_env_clean == false, candidate None.
     let mut env_err_tbl = MockProcTable::new()
@@ -1507,6 +1511,10 @@ fn adr0027_detailed_ancestry_fails_closed_on_trace_depth_cycle_env_error_and_for
     ));
     assert!(!env_err_insp.all_hops_env_clean);
     assert_eq!(env_err_insp.orphan_reauth_candidate, None);
+    assert!(matches!(
+        classify_peer_ancestry_tier(&env_err_insp),
+        PeerAncestryTier::Unverified { .. }
+    ));
 
     // 4. Foreign non-root UID hop -> Unverified, all_hops_env_clean == false, candidate None.
     let mut foreign_uid_tbl = MockProcTable::new()
@@ -1541,6 +1549,10 @@ fn adr0027_detailed_ancestry_fails_closed_on_trace_depth_cycle_env_error_and_for
     ));
     assert!(!foreign_insp.all_hops_env_clean);
     assert_eq!(foreign_insp.orphan_reauth_candidate, None);
+    assert!(matches!(
+        classify_peer_ancestry_tier(&foreign_insp),
+        PeerAncestryTier::Unverified { .. }
+    ));
 
     // 5. Cycle -> Unverified, all_hops_env_clean == false, candidate None.
     let mut cycle_tbl = MockProcTable::new()
@@ -1583,6 +1595,51 @@ fn adr0027_detailed_ancestry_fails_closed_on_trace_depth_cycle_env_error_and_for
     ));
     assert!(!cycle_insp.all_hops_env_clean);
     assert_eq!(cycle_insp.orphan_reauth_candidate, None);
+    assert!(matches!(
+        classify_peer_ancestry_tier(&cycle_insp),
+        PeerAncestryTier::Unverified { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn home_dir_for_uid_returns_existing_dir_independent_of_forged_home_env() {
+    let real_home = cortex_sys::uid::home_dir_for_uid(current_euid())
+        .expect("current EUID must have authoritative passwd home directory");
+    assert!(real_home.is_absolute(), "home must be absolute: {real_home:?}");
+    assert!(real_home.is_dir(), "authoritative home must be an existing dir: {real_home:?}");
+
+    if let Ok(expected) = std::env::var("CORTEX_TEST_EXPECTED_REAL_HOME") {
+        assert_eq!(
+            std::env::var("HOME").ok().as_deref(),
+            Some("/tmp/forged-home-adr-29eb87"),
+            "child test subprocess must observe forged HOME env var"
+        );
+        assert_eq!(
+            real_home,
+            std::path::PathBuf::from(expected),
+            "home_dir_for_uid must ignore forged HOME env var"
+        );
+        return;
+    }
+
+    let test_exe = std::env::current_exe().expect("current test exe");
+    let out = std::process::Command::new(test_exe)
+        .args([
+            "--exact",
+            "ipc::peer_process::tests::home_dir_for_uid_returns_existing_dir_independent_of_forged_home_env",
+            "--nocapture",
+        ])
+        .env("HOME", "/tmp/forged-home-adr-29eb87")
+        .env("CORTEX_TEST_EXPECTED_REAL_HOME", &real_home)
+        .output()
+        .expect("spawn forged-HOME child check");
+    assert!(
+        out.status.success(),
+        "forged-HOME child check failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

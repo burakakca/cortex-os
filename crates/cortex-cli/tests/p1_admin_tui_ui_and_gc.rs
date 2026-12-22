@@ -386,6 +386,27 @@ fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail
             reason: "unverified_test".to_string(),
         },
     };
+    let clean_orphan_session = AuthenticatedSession {
+        canonical_workspace_root: ws.clone(),
+        bound_namespace: "proj:test".to_string(),
+        effective_egress_mode: "cloud_llm",
+        origin_trace_id: None,
+        peer_pid: self_pid,
+        peer_privilege_verified: false,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::CleanEnvOrphan {
+            root_candidate: cortex_sys::proc::ProcInfo {
+                pid: 1660,
+                ppid: 1,
+                pgid: 1660,
+                sid: 1660,
+                uid: cortex_sys::uid::current_euid(),
+                exe_path: Some("/Users/alice/.local/bin/agy".to_string()),
+                comm: Some("agy".to_string()),
+                has_controlling_tty: false,
+                start_time_token: Some(123_456),
+            },
+        },
+    };
 
     // `#14`: Admin overview & pending HITL see ONLY `proj:test` (1 rule + 1 const = 2 pending, NOT foreign!).
     let pending_list = handle_admin_pending_hitl(&daemon_state, &human_session, 10).unwrap();
@@ -396,10 +417,12 @@ fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail
     assert!(handle_admin_events(&daemon_state, &human_session, &AdminEventsRequest::default()).is_ok());
     assert!(handle_admin_token_stats(&daemon_state, &human_session, &AdminTokenStatsRequest::default()).is_ok());
 
-    // `#15`: Reject BOTH subagent AND unverified peer sessions on admin_* RPCs
+    // `#15` & `ADR-20261222-29EB87`: Reject subagent, unverified, AND CleanEnvOrphan sessions on Tier-A admin_* RPCs.
     assert_eq!(handle_admin_overview(&daemon_state, &subagent_session).unwrap_err().0, "PERMISSION_DENIED");
     assert_eq!(handle_admin_nodes(&daemon_state, &subagent_session, &AdminNodesRequest::default()).unwrap_err().0, "PERMISSION_DENIED");
     assert_eq!(handle_admin_overview(&daemon_state, &unverified_session).unwrap_err().0, "PERMISSION_DENIED");
+    assert_eq!(handle_admin_overview(&daemon_state, &clean_orphan_session).unwrap_err().0, "PERMISSION_DENIED");
+    assert_eq!(handle_admin_nodes(&daemon_state, &clean_orphan_session, &AdminNodesRequest::default()).unwrap_err().0, "PERMISSION_DENIED");
 
     assert!(verify_privileged_human_peer(&PeerCredentials { uid: current_euid(), pid: Some(0) }, None).is_err());
 

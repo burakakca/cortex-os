@@ -6,20 +6,14 @@
 
 use super::{AuthenticatedSession, CortexCoreBackend};
 use crate::ipc::current_euid;
-use crate::ipc::peer_process::{PeerAncestryTier, is_reserved_internal_trace_prefix};
+pub(crate) use crate::ipc::peer_process::{
+    PeerAncestryTier, REAUTH_DEDUP_SCOPE_PREFIX, REAUTH_SUBAGENT_DEDUP_SCOPE_PREFIX,
+    UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
+};
 use crate::xml_envelope::RecallGrantsVisibility;
 use cortex_sys::proc::ProcInfo;
 use std::io;
 use std::path::{Path, PathBuf};
-
-/// Prefix set on `origin_trace_id` when OS peer ancestry is unverified (`ADR-0005`, `ADR-0027`).
-pub(crate) const UNVERIFIED_ANCESTRY_TRACE_PREFIX: &str = "__unverified_ancestry__:";
-/// Reserved `SessionDedupCache` scope prefix for live-attested `ReauthenticatedOrphanParent`
-/// sessions (`ADR-20261222-29EB87`).
-pub(crate) const REAUTH_DEDUP_SCOPE_PREFIX: &str = "__reauth__:";
-/// Reserved `SessionDedupCache` scope prefix for subagent-tagged calls under a live-attested
-/// `ReauthenticatedOrphanParent` (`ADR-20261222-29EB87`).
-pub(crate) const REAUTH_SUBAGENT_DEDUP_SCOPE_PREFIX: &str = "__reauth_sub__:";
 
 /// Resolved Tier-B `<active_grants>` visibility paired with its disjoint `SessionDedupCache`
 /// origin-trace scope key (`ADR-20261222-29EB87`).
@@ -246,7 +240,9 @@ mod tests {
     use super::*;
     use crate::grants::reauth::mint_reauth_session_in_store;
     use crate::grants::revoke_grants_in_store;
-    use crate::serve::session_dedup::compute_scoped_session_key_with_epoch;
+    use crate::serve::session_dedup::{
+        compute_scoped_session_key_with_epoch, derive_session_nonce_hex,
+    };
     use crate::xml_envelope::generate_csprng_nonce_128;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -381,8 +377,8 @@ mod tests {
             Some(format!("__reauth_sub__:{}:sub-1", att.attestation_id).as_str())
         );
 
-        // 4. Reserved prefix spoof (`__reauth__:<id>`) on VerifiedHumanParent or QuarantinedSubagent
-        //    fails closed to None with disjoint dedup key from attested parent!
+        // 4. Reserved prefix spoof (`__reauth__:<id>` and `__reauth_sub__:<id>:sub`) across tiers
+        //    fails closed to None with disjoint dedup key AND distinct XML nonce from attested parent!
         let parent_key = compute_scoped_session_key_with_epoch(
             "sess-shared",
             ws_ns,
@@ -390,43 +386,63 @@ mod tests {
             scope_attested.dedup_origin_trace.as_deref(),
             None,
         );
-        for spoof_tier in [
-            PeerAncestryTier::VerifiedHumanParent,
-            PeerAncestryTier::CleanEnvOrphan {
-                root_candidate: root.clone(),
-            },
-            PeerAncestryTier::QuarantinedSubagent {
-                trace_id: expected_reauth_scope.clone(),
-            },
-        ] {
-            let spoof_sess = AuthenticatedSession {
-                canonical_workspace_root: ws.clone(),
-                bound_namespace: ws_ns.to_string(),
-                effective_egress_mode: "cloud_llm",
-                origin_trace_id: Some(expected_reauth_scope.clone()),
-                peer_pid: Some(std::process::id()),
-                peer_privilege_verified: false,
-                peer_tier: spoof_tier,
-            };
-            let spoof_scope = resolve_session_recall_grants_scope_with_proc_reader(
-                &spoof_sess,
-                Some(&grants_dir),
-                now + 5,
-                |_| Ok(root.clone()),
-            );
-            assert_eq!(spoof_scope.visibility, RecallGrantsVisibility::None);
-            let spoof_key = compute_scoped_session_key_with_epoch(
-                "sess-shared",
-                ws_ns,
-                "cloud_llm",
-                spoof_scope.dedup_origin_trace.as_deref(),
-                None,
-            );
-            assert_ne!(parent_key, spoof_key);
+        let nonce_key = [0x5Au8; 32];
+        let parent_nonce = derive_session_nonce_hex(&nonce_key, &parent_key);
+        let expected_reauth_sub_scope = format!("__reauth_sub__:{}:sub-1", att.attestation_id);
+        let parent_sub_key = compute_scoped_session_key_with_epoch(
+            "sess-shared",
+            ws_ns,
+            "cloud_llm",
+            scope_attested_sub.dedup_origin_trace.as_deref(),
+            None,
+        );
+        let parent_sub_nonce = derive_session_nonce_hex(&nonce_key, &parent_sub_key);
+        assert_ne!(parent_key, parent_sub_key);
+        assert_ne!(parent_nonce, parent_sub_nonce);
+
+        for spoof_trace in [&expected_reauth_scope, &expected_reauth_sub_scope] {
+            for spoof_tier in [
+                PeerAncestryTier::VerifiedHumanParent,
+                PeerAncestryTier::CleanEnvOrphan {
+                    root_candidate: root.clone(),
+                },
+                PeerAncestryTier::QuarantinedSubagent {
+                    trace_id: spoof_trace.clone(),
+                },
+            ] {
+                let spoof_sess = AuthenticatedSession {
+                    canonical_workspace_root: ws.clone(),
+                    bound_namespace: ws_ns.to_string(),
+                    effective_egress_mode: "cloud_llm",
+                    origin_trace_id: Some(spoof_trace.clone()),
+                    peer_pid: Some(std::process::id()),
+                    peer_privilege_verified: false,
+                    peer_tier: spoof_tier,
+                };
+                let spoof_scope = resolve_session_recall_grants_scope_with_proc_reader(
+                    &spoof_sess,
+                    Some(&grants_dir),
+                    now + 5,
+                    |_| Ok(root.clone()),
+                );
+                assert_eq!(spoof_scope.visibility, RecallGrantsVisibility::None);
+                let spoof_key = compute_scoped_session_key_with_epoch(
+                    "sess-shared",
+                    ws_ns,
+                    "cloud_llm",
+                    spoof_scope.dedup_origin_trace.as_deref(),
+                    None,
+                );
+                let spoof_nonce = derive_session_nonce_hex(&nonce_key, &spoof_key);
+                assert_ne!(parent_key, spoof_key);
+                assert_ne!(parent_nonce, spoof_nonce);
+                assert_ne!(parent_sub_key, spoof_key);
+                assert_ne!(parent_sub_nonce, spoof_nonce);
+            }
         }
 
         // 5. Post-HELLO rename (`agy -> agy.123.old`), PID-reuse (`start_time_token` change),
-        //    or TTL expiry immediately fails closed to None!
+        //    root process exit (`NotFound`), or TTL expiry immediately fails closed to None!
         let renamed_live = sample_proc(1660, &format!("{canon_exe}.123.old"), 42_000_000);
         let scope_renamed = resolve_session_recall_grants_scope_with_proc_reader(
             &sess_unattested,
@@ -444,6 +460,14 @@ mod tests {
             |_| Ok(reused_live),
         );
         assert_eq!(scope_reused.visibility, RecallGrantsVisibility::None);
+
+        let scope_exited = resolve_session_recall_grants_scope_with_proc_reader(
+            &sess_unattested,
+            Some(&grants_dir),
+            now + 5,
+            |_| Err(io::Error::new(io::ErrorKind::NotFound, "exited")),
+        );
+        assert_eq!(scope_exited.visibility, RecallGrantsVisibility::None);
 
         let scope_expired = resolve_session_recall_grants_scope_with_proc_reader(
             &sess_unattested,

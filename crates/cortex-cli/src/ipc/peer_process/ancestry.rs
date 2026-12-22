@@ -28,13 +28,24 @@ pub const MAX_PEER_ENV_BYTES: usize = 256 * 1024;
 pub const MAX_PEER_ANCESTOR_HOPS: usize = 8;
 const ORIGIN_TRACE_ENV_KEY: &str = "CORTEX_ORIGIN_TRACE_ID";
 
+/// Prefix set on `origin_trace_id` when OS peer ancestry is unverified (`ADR-0005`, `ADR-0027`).
+pub const UNVERIFIED_ANCESTRY_TRACE_PREFIX: &str = "__unverified_ancestry__:";
+/// Fallback unprivileged-peer trace sentinel derived from [`UNVERIFIED_ANCESTRY_TRACE_PREFIX`].
+pub const UNPRIVILEGED_PEER_TRACE: &str = "__unverified_ancestry__:unprivileged_peer";
+/// Reserved `SessionDedupCache` scope prefix for live-attested `ReauthenticatedOrphanParent`
+/// sessions (`ADR-20261222-29EB87`).
+pub const REAUTH_DEDUP_SCOPE_PREFIX: &str = "__reauth__:";
+/// Reserved `SessionDedupCache` scope prefix for subagent-tagged calls under a live-attested
+/// `ReauthenticatedOrphanParent` (`ADR-20261222-29EB87`).
+pub const REAUTH_SUBAGENT_DEDUP_SCOPE_PREFIX: &str = "__reauth_sub__:";
+
 /// Internal trace-scope prefixes reserved exclusively for server-side session classification
 /// and `SessionDedupCache` isolation (`ADR-20261222-29EB87`). Client-supplied `origin_trace_id`
 /// values matching any of these prefixes are always rejected fail-closed.
 pub const RESERVED_INTERNAL_TRACE_PREFIXES: &[&str] = &[
-    "__unverified_ancestry__:",
-    "__reauth__:",
-    "__reauth_sub__:",
+    UNVERIFIED_ANCESTRY_TRACE_PREFIX,
+    REAUTH_DEDUP_SCOPE_PREFIX,
+    REAUTH_SUBAGENT_DEDUP_SCOPE_PREFIX,
 ];
 
 /// Return `true` when `trace` (trimmed) starts with any reserved internal scope prefix.
@@ -582,7 +593,7 @@ pub fn inspect_current_process_origin_trace() -> Option<String> {
     match inspect_current_process_quarantine() {
         PeerTraceInspection::FoundTrace(trace) => Some(trace),
         PeerTraceInspection::Unverified(reason) => {
-            Some(format!("__unverified_ancestry__:{reason}"))
+            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}"))
         }
         PeerTraceInspection::Clean => None,
     }
@@ -602,7 +613,7 @@ pub fn inspect_current_process_tier_c_origin_trace() -> Option<String> {
         PeerAncestryTier::VerifiedHumanParent | PeerAncestryTier::CleanEnvOrphan { .. } => None,
         PeerAncestryTier::QuarantinedSubagent { trace_id } => Some(trace_id),
         PeerAncestryTier::Unverified { reason } => {
-            Some(format!("__unverified_ancestry__:{reason}"))
+            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}"))
         }
     }
 }
