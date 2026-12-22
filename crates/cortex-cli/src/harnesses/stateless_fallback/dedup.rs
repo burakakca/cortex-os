@@ -98,10 +98,12 @@ fn compute_uid_key_and_hash(canonical_ws: &Path, item: &RecallNodeItem) -> (Stri
     let uid_key = blake3::hash(item.uid.as_bytes()).to_hex().as_str()[..24].to_string();
     let ws = canonical_ws.to_string_lossy();
     let mut h = blake3::Hasher::new();
+    let review_flag = [u8::from(item.review_due)];
     for f in [
         ws.as_bytes(), item.uid.as_bytes(), item.node_type.as_bytes(), item.title.as_bytes(),
         item.body.as_bytes(), item.epistemic_status.as_bytes(), item.reversibility.as_bytes(),
-        item.sensitivity.as_bytes(),
+        item.sensitivity.as_bytes(), item.valid_from.as_deref().unwrap_or("").as_bytes(),
+        &review_flag,
     ] {
         h.update(f);
         h.update(b"\0");

@@ -215,6 +215,12 @@ fn verify_stamped_adr_markdown_with_policy(
         .map(|r| r.as_str().to_string())
         .unwrap_or_else(|| "one_way_door".to_string());
 
+    let valid_from = parsed
+        .frontmatter
+        .valid_from
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| parsed.frontmatter.stamped_at.filter(|s| !s.trim().is_empty()));
+
     Some(RecallNodeItem {
         uid,
         node_type: "Decision".to_string(),
@@ -224,6 +230,8 @@ fn verify_stamped_adr_markdown_with_policy(
         reversibility: rev,
         sensitivity: sens.as_str().to_string(),
         omitted_clauses: 0,
+        valid_from,
+        review_due: false,
     })
 }
 
@@ -355,6 +363,8 @@ pub(super) fn collect_stateless_fallback_candidates_mode(
                         reversibility: ax.reversibility.as_str().to_string(),
                         sensitivity: "public".to_string(),
                         omitted_clauses: 0,
+                        valid_from: None,
+                        review_due: false,
                     });
                 }
             }
@@ -413,12 +423,27 @@ pub(super) fn collect_stateless_fallback_candidates_mode(
         return StatelessCandidatesOutcome::Empty;
     }
 
+    let recency_key = |item: &RecallNodeItem| {
+        item.valid_from
+            .as_deref()
+            .and_then(cortex_core::util::parse_canonical_utc_sort_key)
+    };
+
     if bootstrap_mode {
-        // Language-agnostic session bootstrap: emit verified constitutional axioms first,
-        // followed by verified stamped non-`local_only` ADRs up to 8 total items.
+        // Language-agnostic session bootstrap: emit verified constitutional axioms first
+        // (uid ASC), followed by verified stamped non-`local_only` ADRs (recency DESC, uid ASC).
         candidates.sort_by(|a, b| {
-            (a.epistemic_status != "CONSTITUTIONAL")
-                .cmp(&(b.epistemic_status != "CONSTITUTIONAL"))
+            let a_non_const = a.epistemic_status != "CONSTITUTIONAL";
+            let b_non_const = b.epistemic_status != "CONSTITUTIONAL";
+            a_non_const
+                .cmp(&b_non_const)
+                .then_with(|| {
+                    if a_non_const {
+                        recency_key(b).cmp(&recency_key(a))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| a.uid.cmp(&b.uid))
         });
         candidates.truncate(8);
@@ -438,12 +463,14 @@ pub(super) fn collect_stateless_fallback_candidates_mode(
         return StatelessCandidatesOutcome::Empty;
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.uid.cmp(&b.1.uid)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| recency_key(&b.1).cmp(&recency_key(&a.1)))
+            .then_with(|| a.1.uid.cmp(&b.1.uid))
+    });
     scored.truncate(8);
 
-    // Canonicalize selected candidates by `uid` so ordering never oscillates across turns.
-    let mut selected: Vec<RecallNodeItem> = scored.into_iter().map(|(_, item)| item).collect();
-    selected.sort_by(|a, b| a.uid.cmp(&b.uid));
+    let selected: Vec<RecallNodeItem> = scored.into_iter().map(|(_, item)| item).collect();
     StatelessCandidatesOutcome::Ready(selected)
 }
 

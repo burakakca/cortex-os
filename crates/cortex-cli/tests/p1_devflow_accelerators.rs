@@ -72,6 +72,8 @@ fn make_hit(uid: &str, body: &str, rrf_score: f64) -> RecallNodeHit {
         epistemic_status: EpistemicStatus::HumanVerified,
         sensitivity: Sensitivity::Public,
         rrf_score,
+        valid_from: String::new(),
+        wal_seq: 0,
         review_horizon_days: 90,
         review_due: false,
         omitted_clauses: 0,

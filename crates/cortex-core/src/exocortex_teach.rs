@@ -192,6 +192,7 @@ fn slugify_rule_id(s: &str) -> String {
 struct RelatedRuleScan {
     persisted_local_candidates: Vec<RelatedRuleCandidate>,
     returned_candidates: Vec<RelatedRuleCandidate>,
+    persisted_overlapping_axioms: Vec<RelatedRuleCandidate>,
     overlapping_axioms: Vec<RelatedRuleCandidate>,
 }
 
@@ -226,6 +227,7 @@ fn scan_related_verified_rules(
     let raw_hits = snap.search_cosine_top_k(&qvec, namespace, "strictly_local", 32);
     let mut persisted_local_candidates = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
     let mut returned_candidates = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
+    let mut persisted_overlapping_axioms = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
     let mut overlapping_axioms = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
 
     for (node, cosine) in raw_hits {
@@ -257,6 +259,13 @@ fn scan_related_verified_rules(
                 }
             }
             EpistemicStatus::Constitutional => {
+                if persisted_overlapping_axioms.len() < MAX_RELATED_RULE_CANDIDATES {
+                    persisted_overlapping_axioms.push(RelatedRuleCandidate {
+                        uid: node.uid.clone(),
+                        title: node.title.clone(),
+                        cosine,
+                    });
+                }
                 if egress_visible && overlapping_axioms.len() < MAX_RELATED_RULE_CANDIDATES {
                     overlapping_axioms.push(RelatedRuleCandidate {
                         uid: node.uid,
@@ -271,6 +280,7 @@ fn scan_related_verified_rules(
     Ok(RelatedRuleScan {
         persisted_local_candidates,
         returned_candidates,
+        persisted_overlapping_axioms,
         overlapping_axioms,
     })
 }
@@ -324,14 +334,40 @@ pub fn execute_teach_rule_with_context(
         None => RelatedRuleScan {
             persisted_local_candidates: Vec::new(),
             returned_candidates: Vec::new(),
+            persisted_overlapping_axioms: Vec::new(),
             overlapping_axioms: Vec::new(),
         },
     };
-    let related_candidates_json = if scan.persisted_local_candidates.is_empty() {
+    let mut persisted_evidence: Vec<crate::db::ShadowRelatedEvidence> = Vec::with_capacity(
+        scan.persisted_overlapping_axioms
+            .len()
+            .saturating_add(scan.persisted_local_candidates.len()),
+    );
+    // Persist governance-critical constitutional overlaps first so terminal & TUI review views
+    // surface axiom conflicts ahead of verified-rule truncation caps.
+    for ax in &scan.persisted_overlapping_axioms {
+        persisted_evidence.push(crate::db::ShadowRelatedEvidence {
+            uid: ax.uid.clone(),
+            title: ax.title.clone(),
+            cosine: ax.cosine,
+            kind: Some("constitutional".to_string()),
+            mutation_id: None,
+        });
+    }
+    for cand in &scan.persisted_local_candidates {
+        persisted_evidence.push(crate::db::ShadowRelatedEvidence {
+            uid: cand.uid.clone(),
+            title: cand.title.clone(),
+            cosine: cand.cosine,
+            kind: None,
+            mutation_id: None,
+        });
+    }
+    let related_candidates_json = if persisted_evidence.is_empty() {
         None
     } else {
         Some(
-            serde_json::to_string(&scan.persisted_local_candidates)
+            serde_json::to_string(&persisted_evidence)
                 .map_err(|e| TeachRuleError::Io(io::Error::other(e.to_string())))?,
         )
     };
@@ -374,11 +410,22 @@ pub fn execute_teach_rule_with_context(
 
     let inserted = insert_node(&tx, &new_node)?;
 
-    let reason = match polarity_hint {
-        Some(pol) => format!(
+    let top_const_uid = scan
+        .persisted_overlapping_axioms
+        .first()
+        .map(|ax| crate::db::shadow_ops::sanitize_reason_flag_value(&ax.uid))
+        .filter(|s| !s.is_empty());
+    let reason = match (polarity_hint, top_const_uid.as_deref()) {
+        (Some(pol), Some(ax_uid)) => format!(
+            "MCP cortex_teach_rule (polarity={pol}, constitutional_conflict={ax_uid}) awaiting local human approval (`cortex approve`)"
+        ),
+        (Some(pol), None) => format!(
             "MCP cortex_teach_rule (polarity={pol}) awaiting local human approval (`cortex approve`)"
         ),
-        None => {
+        (None, Some(ax_uid)) => format!(
+            "MCP cortex_teach_rule (constitutional_conflict={ax_uid}) awaiting local human approval (`cortex approve`)"
+        ),
+        (None, None) => {
             "MCP cortex_teach_rule awaiting local human approval (`cortex approve`)".to_string()
         }
     };
@@ -712,15 +759,27 @@ mod tests {
         let row = get_hitl_mutation_row(&conn, &cloud_sql.mutation_id)
             .expect("get hitl")
             .expect("hitl row");
-        let persisted: Vec<RelatedRuleCandidate> = serde_json::from_str(
+        assert!(
+            row.reason.contains("constitutional_conflict=AX-001"),
+            "pending_hitl_mutations reason must carry constitutional_conflict=AX-001: {}",
+            row.reason
+        );
+        let persisted_ev: Vec<crate::db::ShadowRelatedEvidence> = serde_json::from_str(
             row.related_candidates_json
                 .as_deref()
                 .expect("persisted json"),
         )
-        .expect("parse persisted");
+        .expect("parse persisted evidence");
+        assert_eq!(
+            persisted_ev.first().map(|c| (c.uid.as_str(), c.kind.as_deref())),
+            Some(("AX-001", Some("constitutional"))),
+            "constitutional overlap must be persisted first for terminal/TUI visibility: {persisted_ev:?}"
+        );
         assert!(
-            persisted.iter().any(|c| c.uid == "RULE-SQL-LOCAL"),
-            "pending_hitl_mutations must preserve local_only matches for /dev/tty human review: {persisted:?}"
+            persisted_ev
+                .iter()
+                .any(|c| c.uid == "RULE-SQL-LOCAL" && c.kind.is_none()),
+            "pending_hitl_mutations must preserve local_only matches for /dev/tty human review: {persisted_ev:?}"
         );
     }
 }

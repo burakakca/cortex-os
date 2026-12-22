@@ -156,7 +156,7 @@ pub struct RevokedDecisionItem {
     pub superseded_by: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecallNodeItem {
     pub uid: String,
     pub node_type: String,
@@ -167,6 +167,10 @@ pub struct RecallNodeItem {
     pub sensitivity: String,
     #[serde(default)]
     pub omitted_clauses: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub review_due: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -18,7 +18,7 @@ use crate::ipc::{
 use cortex_core::{
     check_egress_allowed, check_required_axioms, effective_repo_scip_ceiling,
     enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain_grounded_with_head,
-    execute_steelman_challenge_for_paths_with_head, load_packs_from_dir_nofollow,
+    load_packs_from_dir_nofollow,
     merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
     PersonalProfile, Reversibility, Sensitivity, SocraticExplainRequest,
     SteelmanRequest as CoreSteelmanRequest, TeachRuleContext, TeachRuleError, TeachRuleOptions,
@@ -442,7 +442,11 @@ impl CortexCoreBackend {
             // pack enrichment below (`DF-02a`), while forwarding `&req.changed_files` boosts touched
             // ADRs and retains pierced cross-domain ADRs (`Step 5`).
             let head = self.engine.decision_head();
-            let mut out = execute_steelman_challenge_for_paths_with_head(
+            let now_iso = self
+                .now_iso_override
+                .clone()
+                .unwrap_or_else(monotonic_iso8601_utc);
+            let mut out = cortex_core::execute_steelman_challenge_for_paths_with_head_at(
                 self.engine.cortex_pool(),
                 None,
                 self.engine.rcu(),
@@ -452,6 +456,7 @@ impl CortexCoreBackend {
                 &constitution,
                 &core_req,
                 &req.changed_files,
+                Some(now_iso.as_str()),
             )
             .map_err(|e| format!("steelman_challenge failed: {e}"))?;
 
@@ -1640,6 +1645,28 @@ mod l7_tests {
         .expect("seed ADR");
 
         let backend = CortexCoreBackend::new(eng).with_cortex_home(&ch);
+
+        // 0. Uncalibrated workspace (no constitution.yaml, no profile.yaml) activates Socratic
+        //    scaffolding instead of inheriting senior mastery.
+        let uncalibrated = backend
+            .exec_socratic(
+                &ws,
+                ns,
+                "cloud_llm",
+                &SocraticRequest {
+                    concept: "Frontend Architecture TypeScript Systems".to_string(),
+                    scip_symbol_opt: None,
+                    namespace: None,
+                },
+            )
+            .expect("uncalibrated novice socratic");
+        assert!(uncalibrated.is_active_growth_topic);
+        assert_eq!(uncalibrated.guiding_questions.len(), 3);
+
+        // Seed explicit default_profile() constitution for calibrated mastery vs active_growth checks.
+        Constitution::default_profile()
+            .write_to_workspace_nofollow(&ws)
+            .expect("seed workspace constitution");
 
         // 1. Growth/unfamiliar topic grounded on workspace ADR + AX-001.
         let growth = backend

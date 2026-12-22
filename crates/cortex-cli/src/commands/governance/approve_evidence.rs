@@ -28,7 +28,8 @@ struct DisplayRelatedEntry {
 
 fn is_governance_critical_kind(kind: Option<&str>) -> bool {
     kind.map(str::trim).is_some_and(|k| {
-        k.eq_ignore_ascii_case("shadow_variant")
+        k.eq_ignore_ascii_case("constitutional")
+            || k.eq_ignore_ascii_case("shadow_variant")
             || k.eq_ignore_ascii_case("prior_rejection")
             || k.eq_ignore_ascii_case("prior_deprecation")
             || k.eq_ignore_ascii_case("related_pending")

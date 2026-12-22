@@ -290,6 +290,121 @@ pub fn format_utc_iso8601_from_unix_secs(secs: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Parse an ASCII-digit-only slice (`0-9`, rejecting leading `+`/`-`) into `u32`.
+fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+/// Validate civil calendar date `(year, month, day)` and return days since `1970-01-01`.
+fn civil_date_to_epoch_days(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || day < 1 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+fn parse_validated_ymd_and_days(trimmed: &str) -> Option<(&str, i64)> {
+    let b = trimmed.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    if b.len() > 10 {
+        if b.len() < 19
+            || !matches!(b[10], b'T' | b't' | b' ')
+            || b[13] != b':'
+            || b[16] != b':'
+        {
+            return None;
+        }
+        let hour = parse_ascii_digits_u32(&b[11..13])?;
+        let minute = parse_ascii_digits_u32(&b[14..16])?;
+        let second = parse_ascii_digits_u32(&b[17..19])?;
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+    }
+    let year = i64::from(parse_ascii_digits_u32(&b[0..4])?);
+    let month = parse_ascii_digits_u32(&b[5..7])?;
+    let day = parse_ascii_digits_u32(&b[8..10])?;
+    let days = civil_date_to_epoch_days(year, month, day)?;
+    Some((trimmed.get(0..10)?, days))
+}
+
+/// Extract a validated `YYYY-MM-DD` date prefix from an ISO-8601 date or timestamp string.
+pub fn extract_iso_ymd_date(iso: &str) -> Option<&str> {
+    parse_validated_ymd_and_days(iso.trim()).map(|(ymd, _)| ymd)
+}
+
+/// Parse an ISO-8601 date or timestamp prefix (`YYYY-MM-DD[...]`) into exact days since `1970-01-01`.
+pub fn parse_iso_epoch_days(iso: &str) -> Option<i64> {
+    parse_validated_ymd_and_days(iso.trim()).map(|(_, days)| days)
+}
+
+/// Parse an ISO-8601 UTC date (`YYYY-MM-DD`) or timestamp (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`)
+/// into a canonical `(unix_secs, nanos)` sort key, avoiding lexicographic inversion between
+/// fractional and whole-second timestamps. Non-UTC offsets and invalid calendar dates return `None`.
+pub fn parse_canonical_utc_sort_key(iso: &str) -> Option<(i64, u32)> {
+    let trimmed = iso.trim();
+    let (_, days) = parse_validated_ymd_and_days(trimmed)?;
+    let b = trimmed.as_bytes();
+    if b.len() == 10 {
+        return Some((days.checked_mul(86_400)?, 0));
+    }
+    let hour = parse_ascii_digits_u32(&b[11..13])?;
+    let minute = parse_ascii_digits_u32(&b[14..16])?;
+    let second = parse_ascii_digits_u32(&b[17..19])?;
+    let mut nanos = 0u32;
+    let rest = trimmed.get(19..)?;
+    let tz = if let Some(frac_rest) = rest.strip_prefix('.') {
+        let frac_len = frac_rest.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        let mut scale = 100_000_000u32;
+        for ch in frac_rest.as_bytes()[..frac_len].iter().copied() {
+            if scale == 0 {
+                break;
+            }
+            nanos += u32::from(ch - b'0') * scale;
+            scale /= 10;
+        }
+        &frac_rest[frac_len..]
+    } else {
+        rest
+    };
+    if !matches!(tz, "" | "Z" | "z" | "+00:00" | "-00:00") {
+        return None;
+    }
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    Some((secs, nanos))
+}
+
 /// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`) into `(unix_secs, nanos)`.
 pub fn parse_iso8601_unix_secs_and_nanos(iso: &str) -> Option<(i64, u32)> {
     let b = iso.as_bytes();
@@ -564,5 +679,39 @@ mod tests {
         assert_ne!(fold("мой"), fold("мои"));
         assert_eq!(fold("ΛΟΓΟΣ"), "λογος");
         assert_eq!(fold("ΛΟΓΟΣ_İPTAL"), "λογος_iptal");
+    }
+
+    #[test]
+    fn canonical_utc_sort_key_and_iso_ymd_handle_mixed_precision_leap_years_and_malformed() {
+        assert_eq!(extract_iso_ymd_date("2026-12-15"), Some("2026-12-15"));
+        assert_eq!(
+            extract_iso_ymd_date("2026-12-15T10:30:00.123Z"),
+            Some("2026-12-15")
+        );
+        assert_eq!(extract_iso_ymd_date("2024-02-29"), Some("2024-02-29"));
+        assert_eq!(extract_iso_ymd_date("2000-02-29"), Some("2000-02-29"));
+        assert_eq!(extract_iso_ymd_date("1900-02-29"), None);
+        assert_eq!(extract_iso_ymd_date("2026-02-29"), None);
+        assert_eq!(extract_iso_ymd_date("2026-12-15garbage"), None);
+        assert_eq!(extract_iso_ymd_date("2026-12-15T"), None);
+        assert_eq!(extract_iso_ymd_date("2026-12-15Tgarbage"), None);
+        assert_eq!(extract_iso_ymd_date("-001-01-01"), None);
+        assert_eq!(extract_iso_ymd_date("+026-+1-+1"), None);
+        assert_eq!(extract_iso_ymd_date("2026-+1-+5"), None);
+        assert_eq!(extract_iso_ymd_date("  2026-12-15T09:30:00+03:00  "), Some("2026-12-15"));
+        assert_eq!(extract_iso_ymd_date("not-a-date"), None);
+
+        let d_only = parse_canonical_utc_sort_key("2026-12-15").unwrap();
+        let t_whole = parse_canonical_utc_sort_key("2026-12-15T10:00:00Z").unwrap();
+        let t_frac = parse_canonical_utc_sort_key("2026-12-15T10:00:00.500Z").unwrap();
+        let t_later = parse_canonical_utc_sort_key("2026-12-15T16:00:00+00:00").unwrap();
+        assert!(d_only < t_whole);
+        assert!(t_whole < t_frac);
+        assert!(t_frac < t_later);
+        assert_eq!(parse_canonical_utc_sort_key("2026-01-01T+1:+2:+3Z"), None);
+        assert_eq!(parse_canonical_utc_sort_key("-001-01-01T00:00:00Z"), None);
+        assert_eq!(parse_canonical_utc_sort_key("2026-12-15T10:00:00+03:00"), None);
+        assert_eq!(parse_canonical_utc_sort_key("2026-12-15T10:00:00.Z"), None);
+        assert_eq!(parse_canonical_utc_sort_key("2026-02-30T10:00:00Z"), None);
     }
 }

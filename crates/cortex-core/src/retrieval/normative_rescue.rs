@@ -8,16 +8,6 @@ use crate::rcu::ActiveSnapshot;
 use crate::tensor::Embedder;
 use std::collections::{HashMap, HashSet};
 
-fn parse_ymd_days(iso: &str) -> Option<i64> {
-    if iso.len() < 10 {
-        return None;
-    }
-    let y: i64 = iso[0..4].parse().ok()?;
-    let m: i64 = iso[5..7].parse().ok()?;
-    let d: i64 = iso[8..10].parse().ok()?;
-    Some(y * 365 + (y / 4) + m * 30 + d)
-}
-
 pub(super) fn is_review_horizon_due(
     valid_from: &str,
     horizon_days: i64,
@@ -26,7 +16,10 @@ pub(super) fn is_review_horizon_due(
     let Some(now_iso) = now_iso_opt else {
         return false;
     };
-    let (Some(start_d), Some(now_d)) = (parse_ymd_days(valid_from), parse_ymd_days(now_iso)) else {
+    let (Some(start_d), Some(now_d)) = (
+        crate::util::parse_iso_epoch_days(valid_from),
+        crate::util::parse_iso_epoch_days(now_iso),
+    ) else {
         return false;
     };
     now_d.saturating_sub(start_d) >= horizon_days

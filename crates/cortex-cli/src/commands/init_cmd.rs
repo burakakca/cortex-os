@@ -422,6 +422,7 @@ pub fn run_init_with_template(
         }
         let tpl_doc = match preset_opt {
             Some(preset) => build_constitution_from_template_and_preset(kind, preset, None),
+            None if auto_default_constitution => Constitution::neutral_uncalibrated_fallback(),
             None => build_constitution_from_template(kind, None),
         };
         let write_res = if let Some(out_override) = output_constitution_override {

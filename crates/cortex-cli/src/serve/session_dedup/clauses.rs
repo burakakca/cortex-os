@@ -71,6 +71,7 @@ impl ActiveNodeClauseMeta {
 #[derive(Debug, Default)]
 pub(super) struct NodeDedupState {
     pub wal_seq: u64,
+    pub metadata_tag: u64,
     pub is_full_delivery: bool,
     pub seen_clauses: Vec<u64>,
     pub seen_orig_indices: Vec<usize>,
@@ -92,17 +93,31 @@ pub(super) enum ActiveNodeFilterOutcome {
     },
 }
 
+fn active_node_metadata_tag(node: &RecallNodeItem) -> u64 {
+    let review_flag = [u8::from(node.review_due)];
+    hash_u64_nonzero(&[
+        node.uid.as_bytes(),
+        node.title.as_bytes(),
+        node.epistemic_status.as_bytes(),
+        node.valid_from.as_deref().unwrap_or("").as_bytes(),
+        &review_flag,
+    ])
+}
+
 fn fallback_node_version_tag(node: &RecallNodeItem) -> u64 {
+    let review_flag = [u8::from(node.review_due)];
     hash_u64_nonzero(&[
         node.uid.as_bytes(),
         node.title.as_bytes(),
         node.body.as_bytes(),
         node.epistemic_status.as_bytes(),
+        node.valid_from.as_deref().unwrap_or("").as_bytes(),
+        &review_flag,
     ])
 }
 
 /// Compute `(wal_seq_or_0, body_tag)` for an active node in `SessionDedupCache`:
-/// `body_tag` hashes `(wal_seq, uid, title, body, epistemic_status)` via length-prefixed BLAKE3.
+/// `body_tag` hashes `(wal_seq, uid, title, body, epistemic_status, valid_from, review_due)`.
 pub(super) fn active_node_dedup_key(
     node: &RecallNodeItem,
     node_wal_seqs: &HashMap<String, u64>,
@@ -110,12 +125,15 @@ pub(super) fn active_node_dedup_key(
     let wal_seq = node_wal_seqs.get(&node.uid).copied().unwrap_or(0);
     if wal_seq > 0 {
         let wal_bytes = wal_seq.to_le_bytes();
+        let review_flag = [u8::from(node.review_due)];
         let tag = hash_u64_nonzero(&[
             &wal_bytes,
             node.uid.as_bytes(),
             node.title.as_bytes(),
             node.body.as_bytes(),
             node.epistemic_status.as_bytes(),
+            node.valid_from.as_deref().unwrap_or("").as_bytes(),
+            &review_flag,
         ]);
         (wal_seq, tag)
     } else {
@@ -200,9 +218,10 @@ pub(super) fn filter_active_node(
     clause_meta_opt: Option<&ActiveNodeClauseMeta>,
 ) -> ActiveNodeFilterOutcome {
     let (wal_seq, body_tag) = active_node_dedup_key(&node, node_wal_seqs);
+    let metadata_tag = active_node_metadata_tag(&node);
     let Some(state) = sent_nodes
         .get(&node.uid)
-        .filter(|entry| entry.wal_seq == wal_seq)
+        .filter(|entry| entry.wal_seq == wal_seq && entry.metadata_tag == metadata_tag)
     else {
         return ActiveNodeFilterOutcome::KeepUnchanged { node };
     };
@@ -484,20 +503,23 @@ pub(super) fn record_rendered_active_node(
         *total_seen_clauses = 0;
     }
 
+    let metadata_tag = active_node_metadata_tag(node);
     let skip_partial = {
         let slot = sent_nodes
             .entry(node.uid.clone())
             .or_insert_with(|| NodeDedupState {
                 wal_seq,
+                metadata_tag,
                 is_full_delivery: false,
                 seen_clauses: Vec::new(),
                 seen_orig_indices: Vec::new(),
                 orig_indices_evicted: false,
                 seen_body_tags: Vec::new(),
             });
-        if slot.wal_seq != wal_seq {
+        if slot.wal_seq != wal_seq || slot.metadata_tag != metadata_tag {
             *total_seen_clauses = total_seen_clauses.saturating_sub(slot.seen_clauses.len());
             slot.wal_seq = wal_seq;
+            slot.metadata_tag = metadata_tag;
             slot.is_full_delivery = false;
             slot.seen_clauses.clear();
             slot.seen_clauses.shrink_to_fit();

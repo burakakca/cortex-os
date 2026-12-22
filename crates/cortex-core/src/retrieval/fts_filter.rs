@@ -754,6 +754,11 @@ pub(super) fn filter_fts_hits_with_rare_code_metadata(
                 .then_with(|| a.dominated_single_sub.cmp(&b.dominated_single_sub))
                 .then_with(|| blended(b).total_cmp(&blended(a)))
                 .then_with(|| a.hit.bm25_score.total_cmp(&b.hit.bm25_score))
+                .then_with(|| {
+                    crate::util::parse_canonical_utc_sort_key(&b.hit.node.valid_from)
+                        .cmp(&crate::util::parse_canonical_utc_sort_key(&a.hit.node.valid_from))
+                })
+                .then_with(|| b.hit.node.wal_seq.cmp(&a.hit.node.wal_seq))
                 .then_with(|| a.hit.node.uid.cmp(&b.hit.node.uid))
         });
     }

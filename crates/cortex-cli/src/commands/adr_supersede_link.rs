@@ -54,22 +54,30 @@ struct AdrRevokeParams {
     emit_json: bool,
 }
 
-struct RevokeTxRequest<'a> {
-    namespace: &'a str,
-    target_uid: &'a str,
-    superseded_by_uid: Option<&'a str>,
-    mut_id: &'a str,
-    reason: &'a str,
-    verified_channel: &'a str,
+pub(super) struct RevokeApproval<'a> {
+    pub(super) reviewer_id: &'a str,
+    pub(super) channel: &'a str,
+    pub(super) signature: Option<&'a str>,
 }
 
-struct RevokeTxOutcome {
-    updated_node: NodeRecord,
-    superseded_by_uid: Option<String>,
-    supersedes_edge_id: Option<String>,
-    inserted_edge: Option<EdgeRecord>,
-    apply_ts: String,
-    already_deprecated: bool,
+pub(super) struct RevokeTxRequest<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) target_uid: &'a str,
+    pub(super) superseded_by_uid: Option<&'a str>,
+    pub(super) mut_id: &'a str,
+    pub(super) actor: &'a str,
+    pub(super) reason: &'a str,
+    pub(super) approvals: &'a [RevokeApproval<'a>],
+    pub(super) forbid_constitutional_target: bool,
+}
+
+pub(super) struct RevokeTxOutcome {
+    pub(super) updated_node: NodeRecord,
+    pub(super) superseded_by_uid: Option<String>,
+    pub(super) supersedes_edge_id: Option<String>,
+    pub(super) inserted_edge: Option<EdgeRecord>,
+    pub(super) apply_ts: String,
+    pub(super) already_deprecated: bool,
 }
 
 fn validate_superseded_by_arg(raw: Option<&str>) -> Result<Option<String>, RevokeErr> {
@@ -90,7 +98,7 @@ fn validate_superseded_by_arg(raw: Option<&str>) -> Result<Option<String>, Revok
     Ok(Some(trimmed.to_string()))
 }
 
-fn has_supersedes_path_in_namespace(
+pub(super) fn has_supersedes_path_in_namespace(
     conn: &Connection,
     namespace: &str,
     start_uid: &str,
@@ -214,7 +222,7 @@ fn insert_supersedes_edge_in_tx(
     Ok((edge.edge_id.clone(), Some(edge)))
 }
 
-fn execute_atomic_revoke_tx(
+pub(super) fn execute_atomic_revoke_tx(
     conn: &mut Connection,
     req: &RevokeTxRequest<'_>,
 ) -> Result<RevokeTxOutcome, RevokeErr> {
@@ -229,6 +237,15 @@ fn execute_atomic_revoke_tx(
                 req.target_uid, req.namespace
             ))
         })?;
+
+    if req.forbid_constitutional_target
+        && old_live.epistemic_status == EpistemicStatus::Constitutional
+    {
+        return Err(tamper_err(format!(
+            "CONSTITUTIONAL_SUPERSEDES_FORBIDDEN: cannot supersede CONSTITUTIONAL node '{}'",
+            old_live.uid
+        )));
+    }
 
     let by_live_opt = match req.superseded_by_uid {
         Some(by_uid) => Some(validate_superseding_replacement_in_tx(
@@ -251,6 +268,11 @@ fn execute_atomic_revoke_tx(
             old_live.epistemic_status,
             EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
         ) {
+            if req.approvals.is_empty() {
+                return Err(tamper_err(
+                    "POLICY_TAMPER_DETECTED: missing verified HITL approval attestation for ADR deprecation",
+                ));
+            }
             request_hitl_mutation_for_namespace(
                 &tx,
                 req.mut_id,
@@ -258,20 +280,24 @@ fn execute_atomic_revoke_tx(
                 &old_live.uid,
                 old_live.rev_seq,
                 HitlAction::Deprecate,
-                "local_human_adr_revoke",
+                req.actor,
                 req.reason,
                 &apply_ts,
             )
             .map_err(|e| usage_err(format!("cortex adr revoke failed staging HITL mutation: {e}")))?;
-            record_hitl_approval(
-                &tx,
-                req.mut_id,
-                "local_human_cli",
-                req.verified_channel,
-                None,
-                &apply_ts,
-            )
-            .map_err(|e| usage_err(format!("cortex adr revoke failed recording HITL approval: {e}")))?;
+            for ap in req.approvals {
+                record_hitl_approval(
+                    &tx,
+                    req.mut_id,
+                    ap.reviewer_id,
+                    ap.channel,
+                    ap.signature,
+                    &apply_ts,
+                )
+                .map_err(|e| {
+                    usage_err(format!("cortex adr revoke failed recording HITL approval: {e}"))
+                })?;
+            }
             let approved = approve_hitl_mutation(&tx, req.mut_id, &apply_ts)
                 .map_err(|e| usage_err(format!("cortex adr revoke failed approving HITL mutation: {e}")))?;
             if approved != 1 {
@@ -458,6 +484,7 @@ where
             "POLICY_TAMPER_DETECTED: `cortex adr revoke --superseded-by` requires maintainer SSHSIG quorum under `_genesis/maintainers.toml`; run `cortex adr revoke {target_label} --reason ...` + `cortex approve <MUT_ID> --sig` and `cortex adr supersede {target_label} --by {by_label} --signer <ID> --sign-key <KEY>` (or `cortex approve <NEW_MUT_ID> --supersede {target_label} --sig`)"
         )));
     }
+    let uses_explicit_db = params.explicit_db.is_some();
     let engine = open_local_cli_engine(params.explicit_db)
         .map_err(|e| (CanonicalExitCode::SandboxUnavailable, e))?;
     let ns = resolve_workspace_namespace(&ws, None);
@@ -549,13 +576,20 @@ where
             .cortex_pool()
             .acquire()
             .map_err(|e| usage_err(format!("cortex adr revoke failed acquiring DB connection: {e}")))?;
+        let approvals = [RevokeApproval {
+            reviewer_id: "local_human_cli",
+            channel: &verified_channel,
+            signature: None,
+        }];
         let tx_req = RevokeTxRequest {
             namespace: &existing.namespace,
             target_uid: &existing.uid,
             superseded_by_uid: superseded_by_uid.as_deref(),
             mut_id: &mut_id,
+            actor: "local_human_adr_revoke",
             reason: &params.reason,
-            verified_channel: &verified_channel,
+            approvals: &approvals,
+            forbid_constitutional_target: false,
         };
         let outcome = execute_atomic_revoke_tx(&mut conn, &tx_req)?;
         if !outcome.already_deprecated {
@@ -580,6 +614,9 @@ where
 
     let edges_inserted = usize::from(outcome.inserted_edge.is_some());
     let _ = engine.persist_snapshot();
+    if !uses_explicit_db {
+        super::adr_cmd::notify_running_daemon_wal_sync(&ws);
+    }
     append_governance_audit_entry(
         events_db.as_deref(),
         "local_human_adr_revoke",
@@ -1148,5 +1185,139 @@ pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForRevokeTest000000000
             assert_eq!(list_pending_hitl_mutations(&conn, 50).expect("hitl").len(), 1);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_atomic_revoke_tx_forbids_constitutional_target_and_records_multi_approvals() {
+        use cortex_core::db::insert_node_attested;
+        let pool = cortex_core::SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let mut conn = pool.acquire().expect("conn");
+        let ns = "ws:atomic-sup-multi";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "seed".to_string(),
+        };
+
+        let ax = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "AX-IMMUTABLE".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Axiom,
+                title: "Immutable Axiom".to_string(),
+                body: "Constitutional rule.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::Constitutional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-12-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed ax");
+        let old_adr = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "ADR-OLD-M2".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Decision,
+                title: "Old Auth".to_string(),
+                body: "Old auth policy.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-12-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed old");
+        let new_adr = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "ADR-NEW-M2".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Decision,
+                title: "New Auth".to_string(),
+                body: "New auth policy.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-12-10T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-10T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed new");
+
+        let approvals = [
+            RevokeApproval {
+                reviewer_id: "alice",
+                channel: "maintainer_sshsig",
+                signature: Some("sig-alice"),
+            },
+            RevokeApproval {
+                reviewer_id: "bob",
+                channel: "maintainer_sshsig",
+                signature: Some("sig-bob"),
+            },
+        ];
+
+        // 1. CONSTITUTIONAL target is rejected when forbid_constitutional_target is true.
+        let ax_err = execute_atomic_revoke_tx(
+            &mut conn,
+            &RevokeTxRequest {
+                namespace: ns,
+                target_uid: &ax.uid,
+                superseded_by_uid: Some(&new_adr.uid),
+                mut_id: "HITL-SUP-AX-ERR",
+                actor: "alice",
+                reason: "attempt supersede axiom",
+                approvals: &approvals,
+                forbid_constitutional_target: true,
+            },
+        )
+        .err()
+        .expect("constitutional target must fail closed");
+        assert_eq!(ax_err.0, CanonicalExitCode::PolicyTamperDetected);
+        assert!(ax_err.1.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN"));
+
+        // 2. Multi-maintainer approvals record ALL M rows and atomically deprecate + link.
+        let outcome = execute_atomic_revoke_tx(
+            &mut conn,
+            &RevokeTxRequest {
+                namespace: ns,
+                target_uid: &old_adr.uid,
+                superseded_by_uid: Some(&new_adr.uid),
+                mut_id: "HITL-SUP-M2-OK",
+                actor: "alice",
+                reason: "superseded by ADR-NEW-M2",
+                approvals: &approvals,
+                forbid_constitutional_target: true,
+            },
+        )
+        .expect("atomic revoke+supersede");
+        assert!(!outcome.already_deprecated);
+        assert_eq!(outcome.updated_node.stage_status, StageStatus::Deprecated);
+        assert!(outcome.inserted_edge.is_some());
+        let approval_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hitl_approvals WHERE mutation_id = ?1 AND channel = 'maintainer_sshsig'",
+                params!["HITL-SUP-M2-OK"],
+                |r| r.get(0),
+            )
+            .expect("count approvals");
+        assert_eq!(approval_count, 2);
     }
 }

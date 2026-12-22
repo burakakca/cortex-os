@@ -118,7 +118,13 @@ pub fn fts5_joined_search(
           AND n.stage_status = 'ACTIVE'
           AND n.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
           AND (?3 = 'strictly_local' OR n.sensitivity != 'local_only')
-        ORDER BY score ASC, n.uid ASC
+        ORDER BY score ASC,
+                 CASE WHEN n.valid_from GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+                      THEN substr(n.valid_from, 1, 10) ELSE '' END DESC,
+                 CASE WHEN n.valid_from GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt ][0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'
+                      THEN substr(n.valid_from, 12, 8) ELSE '00:00:00' END DESC,
+                 n.wal_seq DESC,
+                 n.uid ASC
         LIMIT ?4;",
     )?;
 
@@ -170,6 +176,10 @@ pub struct RecallNodeHit {
     pub epistemic_status: EpistemicStatus,
     pub sensitivity: Sensitivity,
     pub rrf_score: f64,
+    #[serde(default)]
+    pub valid_from: String,
+    #[serde(default)]
+    pub wal_seq: u64,
     pub review_horizon_days: i64,
     pub review_due: bool,
     #[serde(default)]
@@ -384,10 +394,11 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         top_k,
         token_budget: req.token_budget,
         now_iso_opt: req.now_iso_opt.map(|s| {
-            if s.len() >= 10 && s.is_char_boundary(10) {
-                s[..10].to_owned()
+            let trimmed = s.trim();
+            if trimmed.len() >= 10 && trimmed.is_char_boundary(10) {
+                trimmed[..10].to_owned()
             } else {
-                s.to_owned()
+                trimmed.to_owned()
             }
         }),
         code_db_stamp,
@@ -533,7 +544,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         effective_egress,
         MAX_GRAPH_DEGREE,
     );
-    let graph_ranked: Vec<String> = graph_nodes
+    let mut graph_ranked: Vec<String> = graph_nodes
         .into_iter()
         .map(|n| {
             let u = n.uid.clone();
@@ -541,17 +552,22 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             u
         })
         .collect();
+    graph::append_revoked_successor_nodes(
+        &snap, req.namespace, effective_egress, &revoked_rows, &superseded_by_map,
+        &mut node_lookup, &mut graph_ranked,
+    );
 
     let weighted_lists: Vec<(&[String], f64)> = vec![
         (&vec_ranked, 1.0),
         (&fts_ranked, 1.0),
         (&graph_ranked, GRAPH_RRF_WEIGHT),
     ];
-    let fused = vector_standout::apply_normative_rare_code_and_uid_rrf_bonus(
+    let mut fused = vector_standout::apply_normative_rare_code_and_uid_rrf_bonus(
         rrf_fuse_weighted_ranked_lists(&weighted_lists, RRF_K),
         req.query,
         &fts_out.normative_rare_code_counts,
     );
+    graph::sort_fused_hits_by_score_and_recency(&mut fused, &node_lookup);
 
     let mut candidates = Vec::new();
     for (uid, score) in fused {
@@ -577,6 +593,8 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             epistemic_status: node.epistemic_status,
             sensitivity: node.sensitivity,
             rrf_score: score,
+            valid_from: node.valid_from.clone(),
+            wal_seq: node.wal_seq,
             review_horizon_days: node.review_horizon_days,
             review_due,
             omitted_clauses: 0,
@@ -2688,6 +2706,8 @@ path_globs: [\"services/legacy/**\"]\n\
             epistemic_status: crate::schema::EpistemicStatus::HumanVerified,
             sensitivity: crate::schema::Sensitivity::Public,
             rrf_score: 0.03,
+            valid_from: String::new(),
+            wal_seq: 0,
             review_horizon_days: 180,
             review_due: false,
             omitted_clauses: 0,
@@ -4579,6 +4599,419 @@ echo ok\n\
         assert!(
             !uids.contains(&"ADR-0014") && !uids.contains(&"ADR-0016") && !uids.contains(&"ADR-0017"),
             "suppressed synthetic sub-token matches must not bypass hubness filtering: {uids:?}"
+        );
+    }
+
+    #[test]
+    fn relation_aware_graph_skips_outgoing_supersedes_and_boosts_revoked_successor() {
+        use crate::db::{
+            ApprovalAttestation, SqlitePool, approve_hitl_mutation,
+            edges_ops::insert_edge_for_namespace, insert_node_attested,
+            nodes::deprecate_node_in_namespace, record_hitl_approval,
+            request_hitl_mutation_for_namespace,
+        };
+        use crate::rcu::{IndexedNode, RcuIndex};
+        use crate::schema::{
+            EdgeRelation, EpistemicStatus, HitlAction, NewEdge, NewNode, NodeType, Reversibility,
+            Sensitivity, StageStatus,
+        };
+        use crate::tensor::{DeterministicEmbedder, Embedder};
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let rcu = RcuIndex::new("det");
+        let emb = DeterministicEmbedder::default();
+        let cache = QueryLruCache::new(32);
+        let ns = "ws:rel-supersedes";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "test".to_string(),
+        };
+
+        let (old_rec, new_rec) = {
+            let conn = pool.acquire().expect("conn");
+            let old = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-OLD-PROTO".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Legacy ZMQ Wire Framing".to_string(),
+                    body: "## Decision\n- Use legacy zmq_frame_v1 framing for worker transport.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed old");
+            let new = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-NEW-PROTO".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Modern QUIC Stream Multiplexing".to_string(),
+                    body: "## Decision\n- Use modern quic_mux_v2 streams for worker transport.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-12-15T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-15T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed new");
+            let edge = insert_edge_for_namespace(
+                &conn,
+                ns,
+                &NewEdge {
+                    edge_id: "EDGE-SUP-PROTO".to_string(),
+                    src_uid: new.uid.clone(),
+                    dst_uid: old.uid.clone(),
+                    relation: EdgeRelation::Supersedes,
+                    weight: 1.0,
+                    stage_status: StageStatus::Active,
+                    valid_from: "2026-12-15T00:00:01Z".to_string(),
+                    updated_at: "2026-12-15T00:00:01Z".to_string(),
+                },
+            )
+            .expect("edge");
+            for rec in [&old, &new] {
+                let vec = emb.embed_passage(&rec.title, &rec.body);
+                rcu.upsert_node(Some(&conn), IndexedNode::from_record(rec), vec, &rec.updated_at)
+                    .expect("upsert");
+            }
+            rcu.apply_edge_mutation(&edge);
+            (old, new)
+        };
+
+        // 1. Querying NEW must NOT pull still-ACTIVE OLD back via outgoing SUPERSEDES.
+        let r_new = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &emb,
+            &cache,
+            &RecallRequest {
+                query: "quic_mux_v2",
+                namespace: ns,
+                egress_mode: "cloud_llm",
+                top_k: 6,
+                token_budget: 2048,
+                now_iso_opt: Some("2026-12-20T00:00:00Z"),
+            },
+        )
+        .expect("recall new");
+        let new_uids: Vec<&str> = r_new.active_hits.iter().map(|h| h.uid.as_str()).collect();
+        assert!(new_uids.contains(&new_rec.uid.as_str()));
+        assert!(
+            !new_uids.contains(&old_rec.uid.as_str()),
+            "outgoing SUPERSEDES must never pull superseded OLD into active recall: {new_uids:?}"
+        );
+
+        // 2. Querying OLD pulls NEW via incoming SUPERSEDES.
+        let r_old_active = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &emb,
+            &cache,
+            &RecallRequest {
+                query: "zmq_frame_v1",
+                namespace: ns,
+                egress_mode: "cloud_llm",
+                top_k: 6,
+                token_budget: 2048,
+                now_iso_opt: Some("2026-12-20T00:00:00Z"),
+            },
+        )
+        .expect("recall old active");
+        assert!(
+            r_old_active
+                .active_hits
+                .iter()
+                .any(|h| h.uid == new_rec.uid),
+            "incoming SUPERSEDES must surface active replacement NEW"
+        );
+
+        // 3. Deprecating OLD moves OLD to revoked_decisions (superseded_by=NEW) and boosts active NEW.
+        {
+            let conn = pool.acquire().expect("conn");
+            request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-DEP-OLD-PROTO",
+                ns,
+                &old_rec.uid,
+                old_rec.rev_seq,
+                HitlAction::Deprecate,
+                "tester",
+                "superseded",
+                "2026-12-16T00:00:00Z",
+            )
+            .expect("stage dep");
+            record_hitl_approval(
+                &conn,
+                "HITL-DEP-OLD-PROTO",
+                "tester",
+                "tty_pin_verified",
+                None,
+                "2026-12-16T00:00:00Z",
+            )
+            .expect("rec dep");
+            approve_hitl_mutation(&conn, "HITL-DEP-OLD-PROTO", "2026-12-16T00:00:00Z")
+                .expect("approve dep");
+            let updated = deprecate_node_in_namespace(
+                &conn,
+                ns,
+                &old_rec.uid,
+                "2026-12-16T00:00:01Z",
+                "superseded",
+            )
+            .expect("deprecate");
+            rcu.mark_deprecated_in_namespace(
+                None,
+                ns,
+                &updated.uid,
+                updated.rowid_id,
+                updated.wal_seq.max(0) as u64,
+                &updated.updated_at,
+            )
+            .expect("rcu dep");
+        }
+        let r_rev = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &emb,
+            &cache,
+            &RecallRequest {
+                query: "Legacy ZMQ Wire Framing zmq_frame_v1",
+                namespace: ns,
+                egress_mode: "cloud_llm",
+                top_k: 6,
+                token_budget: 2048,
+                now_iso_opt: Some("2026-12-20T00:00:00Z"),
+            },
+        )
+        .expect("recall revoked");
+        assert!(r_rev
+            .revoked_decisions
+            .iter()
+            .any(|r| r.uid == old_rec.uid && r.superseded_by.as_deref() == Some(new_rec.uid.as_str())));
+        assert!(
+            r_rev.active_hits.iter().any(|h| h.uid == new_rec.uid),
+            "matched revoked ADR with superseded_by must boost active replacement into active_hits"
+        );
+
+        // 4. Negative H12 & path_globs guards on revoked-successor boost:
+        //    (a) A LocalOnly successor must NEVER be boosted under `cloud_llm`, only `strictly_local`.
+        //    (b) An out-of-scope `path_globs` successor must be filtered out by `StrictFilter`.
+        {
+            let conn = pool.acquire().expect("conn");
+            let old_sec = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-OLD-VAULT".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Legacy Plaintext Vault Seal".to_string(),
+                    body: "## Decision\n- Legacy vault_seal_v1 plaintext file.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Deprecated,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed old_sec");
+            let new_sec = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-NEW-VAULT-LOCAL".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Private HSM Vault Unseal".to_string(),
+                    body: "## Decision\n- Hardware token unseal_hsm_v2 strictly local.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-12-18T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-18T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed new_sec");
+            let e_sec = insert_edge_for_namespace(
+                &conn,
+                ns,
+                &NewEdge {
+                    edge_id: "EDGE-SUP-VAULT".to_string(),
+                    src_uid: new_sec.uid.clone(),
+                    dst_uid: old_sec.uid.clone(),
+                    relation: EdgeRelation::Supersedes,
+                    weight: 1.0,
+                    stage_status: StageStatus::Active,
+                    valid_from: "2026-12-18T00:00:01Z".to_string(),
+                    updated_at: "2026-12-18T00:00:01Z".to_string(),
+                },
+            )
+            .expect("edge vault");
+            let vec_sec = emb.embed_passage(&new_sec.title, &new_sec.body);
+            rcu.upsert_node(Some(&conn), IndexedNode::from_record(&new_sec), vec_sec, &new_sec.updated_at)
+                .expect("upsert new_sec");
+            rcu.apply_edge_mutation(&e_sec);
+
+            let old_pay = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-OLD-LEDGER".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Legacy CSV Billing Ledger".to_string(),
+                    body: "path_globs: [\"services/billing/**\"]\n## Decision\n- Use legacy csv_ledger_v1 exports.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Deprecated,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed old_pay");
+            let new_pay = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-NEW-LEDGER".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Double-Entry Postgres Accounting".to_string(),
+                    body: "path_globs: [\"services/billing/**\"]\n## Decision\n- Enforce double_entry_pg_v2 accounting.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-12-18T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-18T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed new_pay");
+            let e_pay = insert_edge_for_namespace(
+                &conn,
+                ns,
+                &NewEdge {
+                    edge_id: "EDGE-SUP-LEDGER".to_string(),
+                    src_uid: new_pay.uid.clone(),
+                    dst_uid: old_pay.uid.clone(),
+                    relation: EdgeRelation::Supersedes,
+                    weight: 1.0,
+                    stage_status: StageStatus::Active,
+                    valid_from: "2026-12-18T00:00:01Z".to_string(),
+                    updated_at: "2026-12-18T00:00:01Z".to_string(),
+                },
+            )
+            .expect("edge pay");
+            let vec_pay = emb.embed_passage(&new_pay.title, &new_pay.body);
+            rcu.upsert_node(Some(&conn), IndexedNode::from_record(&new_pay), vec_pay, &new_pay.updated_at)
+                .expect("upsert new_pay");
+            rcu.apply_edge_mutation(&e_pay);
+        }
+
+        let r_cloud = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &emb,
+            &cache,
+            &RecallRequest {
+                query: "Legacy Plaintext Vault Seal vault_seal_v1",
+                namespace: ns,
+                egress_mode: "cloud_llm",
+                top_k: 6,
+                token_budget: 2048,
+                now_iso_opt: Some("2026-12-20T00:00:00Z"),
+            },
+        )
+        .expect("cloud vault recall");
+        assert!(
+            !r_cloud
+                .active_hits
+                .iter()
+                .any(|h| h.uid == "ADR-NEW-VAULT-LOCAL"),
+            "H12: LocalOnly successor must never leak into cloud_llm active_hits"
+        );
+        let r_local = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &emb,
+            &cache,
+            &RecallRequest {
+                query: "Legacy Plaintext Vault Seal vault_seal_v1",
+                namespace: ns,
+                egress_mode: "strictly_local",
+                top_k: 6,
+                token_budget: 2048,
+                now_iso_opt: Some("2026-12-20T00:00:00Z"),
+            },
+        )
+        .expect("local vault recall");
+        assert!(
+            r_local
+                .active_hits
+                .iter()
+                .any(|h| h.uid == "ADR-NEW-VAULT-LOCAL"),
+            "LocalOnly successor must boost under strictly_local"
+        );
+
+        let r_scoped_out = execute_hybrid_recall_for_paths(
+            &pool,
+            None,
+            &rcu,
+            &emb,
+            &cache,
+            &RecallRequest {
+                query: "Legacy CSV Billing Ledger csv_ledger_v1",
+                namespace: ns,
+                egress_mode: "cloud_llm",
+                top_k: 6,
+                token_budget: 2048,
+                now_iso_opt: Some("2026-12-20T00:00:00Z"),
+            },
+            &["src/ui/button.tsx".to_string()],
+        )
+        .expect("scoped out recall");
+        assert!(
+            !r_scoped_out
+                .active_hits
+                .iter()
+                .any(|h| h.uid == "ADR-NEW-LEDGER"),
+            "StrictFilter must exclude out-of-scope path_globs successor when active_paths is unrelated"
         );
     }
 }

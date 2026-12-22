@@ -33,6 +33,8 @@ impl<'a> CandidateNodeRef<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct WorstFirstCandidate<'a> {
     pub(crate) score: f32,
+    pub(crate) valid_from_key: Option<(i64, u32)>,
+    pub(crate) wal_seq: u64,
     pub(crate) uid: &'a str,
     pub(crate) node_ref: CandidateNodeRef<'a>,
 }
@@ -51,7 +53,10 @@ pub(crate) fn sanitize_score(raw: f32) -> f32 {
 impl PartialEq for WorstFirstCandidate<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.score.to_bits() == other.score.to_bits() && self.uid == other.uid
+        self.score.to_bits() == other.score.to_bits()
+            && self.valid_from_key == other.valid_from_key
+            && self.wal_seq == other.wal_seq
+            && self.uid == other.uid
     }
 }
 
@@ -67,12 +72,13 @@ impl PartialOrd for WorstFirstCandidate<'_> {
 impl Ord for WorstFirstCandidate<'_> {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        // Better item = higher score, then lexicographically smaller UID (`Less`).
-        // Worse item  = lower score, then lexicographically larger UID (`Greater`),
-        // which places the worst item at the top of `std::collections::BinaryHeap`.
+        // Better item = higher score, newer canonical timestamp, higher wal_seq, smaller UID (`Less`).
+        // Worse item compares `Greater` so `BinaryHeap::peek()` evicts the weakest candidate.
         other
             .score
             .total_cmp(&self.score)
+            .then_with(|| other.valid_from_key.cmp(&self.valid_from_key))
+            .then_with(|| other.wal_seq.cmp(&self.wal_seq))
             .then_with(|| self.uid.cmp(other.uid))
     }
 }
@@ -289,6 +295,10 @@ fn search_snapshot_cosine_top_k_inner(
                         top_k,
                         WorstFirstCandidate {
                             score: sim,
+                            valid_from_key: crate::util::parse_canonical_utc_sort_key(
+                                &node.valid_from,
+                            ),
+                            wal_seq: node.wal_seq,
                             uid: node.uid.as_str(),
                             node_ref: CandidateNodeRef::BaseSlot(slot),
                         },
@@ -321,6 +331,10 @@ fn search_snapshot_cosine_top_k_inner(
                                 top_k,
                                 WorstFirstCandidate {
                                     score: sim,
+                                    valid_from_key: crate::util::parse_canonical_utc_sort_key(
+                                        &node.valid_from,
+                                    ),
+                                    wal_seq: node.wal_seq,
                                     uid: node.uid.as_str(),
                                     node_ref: CandidateNodeRef::BaseSlot(slot),
                                 },
@@ -343,6 +357,8 @@ fn search_snapshot_cosine_top_k_inner(
                 top_k,
                 WorstFirstCandidate {
                     score: sim,
+                    valid_from_key: crate::util::parse_canonical_utc_sort_key(&node.valid_from),
+                    wal_seq: node.wal_seq,
                     uid,
                     node_ref: CandidateNodeRef::DeltaNode(node),
                 },
@@ -803,6 +819,85 @@ mod tests {
             hv_nprobe1
                 .iter()
                 .all(|(n, _)| n.epistemic_status == EpistemicStatus::HumanVerified)
+        );
+    }
+
+    #[test]
+    fn bounded_min_heap_breaks_cosine_ties_by_recency_wal_seq_and_uid_including_eviction() {
+        let mut q = vec![0.0f32; E5_HIDDEN_SIZE];
+        q[0] = 1.0;
+
+        let mut v_tie = vec![0.0f32; E5_HIDDEN_SIZE];
+        v_tie[0] = 0.8;
+        v_tie[1] = 0.6;
+
+        // Place weaker/older candidates earlier in base slots so `heap.len() == top_k` evicts them
+        // when newer or higher-wal_seq equal-cosine candidates arrive later.
+        let mut n_malformed = make_node(1, "ADR-0000-MALFORMED");
+        n_malformed.valid_from = "not-a-timestamp".to_string();
+        n_malformed.wal_seq = 999;
+
+        let mut n_old = make_node(2, "ADR-0001-OLD");
+        n_old.valid_from = "2026-01-01T00:00:00Z".to_string();
+        n_old.wal_seq = 50;
+
+        let mut n_mid_low_wal = make_node(3, "ADR-0002-MID-LOW-WAL");
+        n_mid_low_wal.valid_from = "2026-06-15T12:00:00Z".to_string();
+        n_mid_low_wal.wal_seq = 10;
+
+        // Canonical UTC-equivalent instant (`+00:00` == `Z`) with higher `wal_seq` wins over mid_low_wal.
+        let mut n_mid_high_wal = make_node(4, "ADR-0009-MID-HIGH-WAL");
+        n_mid_high_wal.valid_from = "2026-06-15T12:00:00+00:00".to_string();
+        n_mid_high_wal.wal_seq = 20;
+
+        // Fractional-second UTC (`12:00:00.500Z`) must outrank whole-second (`12:00:00Z`) despite `'.' < 'Z'`.
+        // Equal newest timestamp & wal_seq breaks tie by UID ASC (`ADR-0005-NEW-A` < `ADR-0006-NEW-B`).
+        let mut n_new_b = make_node(5, "ADR-0006-NEW-B");
+        n_new_b.valid_from = "2026-06-15T12:00:00.500Z".to_string();
+        n_new_b.wal_seq = 5;
+
+        let mut n_new_a = make_node(6, "ADR-0005-NEW-A");
+        n_new_a.valid_from = "2026-06-15T12:00:00.500Z".to_string();
+        n_new_a.wal_seq = 5;
+
+        let snap = ActiveSnapshot::build(
+            1,
+            999,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            vec![
+                (n_malformed, v_tie.clone()),
+                (n_old, v_tie.clone()),
+                (n_mid_low_wal, v_tie.clone()),
+                (n_mid_high_wal, v_tie.clone()),
+                (n_new_b, v_tie.clone()),
+                (n_new_a, v_tie),
+            ],
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+
+        let top3 = snap.search_cosine_top_k(&q, "ns", "cloud_llm", 3);
+        let top3_uids: Vec<&str> = top3.iter().map(|(n, _)| n.uid.as_str()).collect();
+        assert_eq!(
+            top3_uids,
+            vec!["ADR-0005-NEW-A", "ADR-0006-NEW-B", "ADR-0009-MID-HIGH-WAL"],
+            "equal-cosine top-3 eviction must preserve (canonical valid_from DESC, wal_seq DESC, uid ASC)"
+        );
+
+        let all = snap.search_cosine_top_k(&q, "ns", "cloud_llm", 10);
+        let all_uids: Vec<&str> = all.iter().map(|(n, _)| n.uid.as_str()).collect();
+        assert_eq!(
+            all_uids,
+            vec![
+                "ADR-0005-NEW-A",
+                "ADR-0006-NEW-B",
+                "ADR-0009-MID-HIGH-WAL",
+                "ADR-0002-MID-LOW-WAL",
+                "ADR-0001-OLD",
+                "ADR-0000-MALFORMED",
+            ],
+            "malformed timestamp must sort after all valid ISO timestamps"
         );
     }
 }

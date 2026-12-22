@@ -406,6 +406,8 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
                 top_k,
                 WorstFirstCandidate {
                     score: sim,
+                    valid_from_key: crate::util::parse_canonical_utc_sort_key(&node.valid_from),
+                    wal_seq: node.wal_seq,
                     uid,
                     node_ref: CandidateNodeRef::DeltaNode(node),
                 },
@@ -457,6 +459,10 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
                             top_k,
                             WorstFirstCandidate {
                                 score: sim,
+                                valid_from_key: crate::util::parse_canonical_utc_sort_key(
+                                    &node.valid_from,
+                                ),
+                                wal_seq: node.wal_seq,
                                 uid: node.uid.as_str(),
                                 node_ref: CandidateNodeRef::BaseSlot(slot),
                             },

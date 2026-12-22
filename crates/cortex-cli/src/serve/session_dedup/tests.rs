@@ -18,6 +18,7 @@ fn sample_envelope() -> RecallEnvelopeData {
             reversibility: "one_way_door".into(),
             sensitivity: "shareable".into(),
             omitted_clauses: 0,
+            ..Default::default()
         }],
         revoked_decisions: vec![RevokedDecisionItem {
             uid: "REV-1".into(),
@@ -278,6 +279,7 @@ fn step3_b4_partial_distilled_node_emits_newly_pierced_clauses_on_turn2_while_de
             reversibility: "one_way_door".into(),
             sensitivity: "public".into(),
             omitted_clauses: omitted,
+            ..Default::default()
         }],
         ..RecallEnvelopeData::default()
     };
@@ -430,6 +432,7 @@ fn df317_05_clause_level_dedup_delta_subset_permutation_condensation_and_caps() 
         reversibility: "one_way_door".to_string(),
         sensitivity: "public".to_string(),
         omitted_clauses: omitted,
+        ..Default::default()
     };
 
     let sample_node = make_node("ADR-0006", "Runtime Isolation", "- Clause", 0);
@@ -918,6 +921,7 @@ fn relevance_gated_clause_dedup_suppresses_backfill_and_tracks_exact_omitted_cla
             reversibility: "one_way_door".to_string(),
             sensitivity: "shareable".to_string(),
             omitted_clauses: omitted,
+            ..Default::default()
         }],
         ..RecallEnvelopeData::default()
     };
@@ -1122,6 +1126,7 @@ fn stage1_condensation_and_explicit_uid_pagination_never_silence_unseen_clauses(
         reversibility: "one_way_door".to_string(),
         sensitivity: "shareable".to_string(),
         omitted_clauses: omitted,
+        ..Default::default()
     };
 
     // Turn 1: Stage-1 condenses Clause 0 (`s1a`, uncondensed=false) and packs uncondensed Clause 1 (`c2`).
@@ -1276,6 +1281,7 @@ fn partial_symbol_upgrades_when_budget_opens_settles_when_stagnant_and_tracks_re
         reversibility: "one_way_door".to_string(),
         sensitivity: "public".to_string(),
         omitted_clauses: 0,
+        ..Default::default()
     };
 
     // 1. Turn 1: tight budget forces the symbol to render partial/header-only alongside ADR-BIG.
@@ -1660,4 +1666,109 @@ fn symbol_dedup_handles_duplicate_turn_entries_relation_progress_and_bounded_sav
         .expect("render full generic relation");
     assert_eq!(grep2.rendered_symbol_states[&gen_key].rendered_relation_count, 1);
     assert!(grep2.rendered_symbol_states[&gen_key].is_full_delivery);
+}
+
+#[test]
+fn review_due_flip_with_unchanged_wal_seq_invalidates_full_delivery_dedup() {
+    let cache = SessionDedupCache::with_boot_secret([0x44u8; 32]);
+    let key = compute_scoped_session_key("sess-revdue", "ws:revdue", "cloud_llm", None);
+    let seqs = HashMap::from([("ADR-REV-DUE".to_string(), 7u64)]);
+    let make_env = |review_due: bool| RecallEnvelopeData {
+        active_nodes: vec![RecallNodeItem {
+            uid: "ADR-REV-DUE".to_string(),
+            node_type: "DECISION".to_string(),
+            title: "Deterministic Bounds".to_string(),
+            body: "Always bound retries.".to_string(),
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+            omitted_clauses: 0,
+            valid_from: Some("2026-01-01T00:00:00Z".to_string()),
+            review_due,
+        }],
+        ..RecallEnvelopeData::default()
+    };
+
+    // Turn 1: full delivery recorded (`is_full_delivery == true`, `review_due == false`).
+    let (f1, n1, _) = cache.filter_envelope_scoped(Some(&key), make_env(false), &seqs);
+    assert_eq!(f1.active_nodes.len(), 1);
+    let r1 = render_cortex_context_xml_with_report_for_query(
+        n1.as_deref().unwrap(),
+        &f1,
+        1200,
+        None,
+    )
+    .unwrap();
+    cache.record_rendered_scoped(Some(&key), &f1, &r1, &seqs);
+
+    // Turn 2: identical state suppresses cleanly.
+    let (f2, _, saved2) = cache.filter_envelope_scoped(Some(&key), make_env(false), &seqs);
+    assert!(f2.active_nodes.is_empty() && saved2 > 0);
+
+    // Turn 3: `review_due` flips `false -> true` with identical `wal_seq` -> MUST re-emit!
+    let (f3, n3, _) = cache.filter_envelope_scoped(Some(&key), make_env(true), &seqs);
+    assert_eq!(
+        f3.active_nodes.len(),
+        1,
+        "crossing review horizon with unchanged wal_seq must invalidate full-delivery dedup"
+    );
+    assert!(f3.active_nodes[0].review_due);
+    let r3 = render_cortex_context_xml_with_report_for_query(
+        n3.as_deref().unwrap(),
+        &f3,
+        1200,
+        None,
+    )
+    .unwrap();
+    assert!(r3.xml.contains("review_due=\"true\""));
+    cache.record_rendered_scoped(Some(&key), &f3, &r3, &seqs);
+
+    // Turn 4: repeat with `review_due == true` suppresses again.
+    let (f4, _, saved4) = cache.filter_envelope_scoped(Some(&key), make_env(true), &seqs);
+    assert!(f4.active_nodes.is_empty() && saved4 > 0);
+
+    // Partial clause-level delivery: flipping `review_due` resets seen clauses cleanly.
+    let key_partial = compute_scoped_session_key("sess-revdue-part", "ws:revdue", "cloud_llm", None);
+    let make_partial = |review_due: bool| RecallEnvelopeData {
+        active_nodes: vec![RecallNodeItem {
+            uid: "ADR-REV-DUE".to_string(),
+            node_type: "DECISION".to_string(),
+            title: "Deterministic Bounds".to_string(),
+            body: "- Clause alpha: bound retry backoff.\n- Clause beta: enforce O_NOFOLLOW.".to_string(),
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+            omitted_clauses: 2,
+            valid_from: Some("2026-01-01T00:00:00Z".to_string()),
+            review_due,
+        }],
+        ..RecallEnvelopeData::default()
+    };
+    let (p1, pn1, _) = cache.filter_envelope_scoped(Some(&key_partial), make_partial(false), &seqs);
+    assert_eq!(p1.active_nodes.len(), 1);
+    let pr1 = render_cortex_context_xml_with_report_for_query(
+        pn1.as_deref().unwrap(),
+        &p1,
+        1200,
+        None,
+    )
+    .unwrap();
+    cache.record_rendered_scoped(Some(&key_partial), &p1, &pr1, &seqs);
+
+    let (p2, pn2, _) = cache.filter_envelope_scoped(Some(&key_partial), make_partial(true), &seqs);
+    assert_eq!(
+        p2.active_nodes.len(),
+        1,
+        "partial clause-level delivery must also invalidate and re-emit on review_due flip"
+    );
+    let pr2 = render_cortex_context_xml_with_report_for_query(
+        pn2.as_deref().unwrap(),
+        &p2,
+        1200,
+        None,
+    )
+    .unwrap();
+    assert!(pr2.xml.contains("review_due=\"true\""));
+    assert!(pr2.xml.contains("Clause alpha"));
+    cache.record_rendered_scoped(Some(&key_partial), &p2, &pr2, &seqs);
 }

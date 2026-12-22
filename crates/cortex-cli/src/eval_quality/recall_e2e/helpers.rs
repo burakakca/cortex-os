@@ -248,6 +248,8 @@ pub(super) fn build_envelope_data_from_recall(
                 reversibility: h.reversibility.as_str().to_string(),
                 sensitivity: h.sensitivity.as_str().to_string(),
                 omitted_clauses: h.omitted_clauses,
+                valid_from: (!h.valid_from.trim().is_empty()).then(|| h.valid_from.clone()),
+                review_due: h.review_due,
             })
             .collect(),
         revoked_decisions: resp

@@ -21,7 +21,7 @@ pub use crate::exocortex_socratic::{
 };
 use crate::rcu::RcuIndex;
 use crate::retrieval::{RecallNodeHit, RecallRequest, RevokedDecisionHit};
-use crate::schema::Reversibility;
+use crate::schema::{EpistemicStatus, Reversibility};
 use crate::tensor::Embedder;
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +69,15 @@ pub(crate) fn format_steelman_summary_snippet(raw: &str, max_chars: usize) -> St
 
 fn format_hit_brief(h: &RecallNodeHit, query: &str) -> String {
     let snippet = crate::bpe_budget::distill_stage2_body_bytes(&h.body, 260, query);
-    format!("[{}] {}: {}", h.uid, h.title, snippet)
+    if h.review_due {
+        let due_tag = match crate::util::extract_iso_ymd_date(&h.valid_from) {
+            Some(ymd) => format!(" [REVIEW_DUE; valid_from={ymd}]"),
+            None => " [REVIEW_DUE]".to_string(),
+        };
+        format!("[{}] {}{}: {}", h.uid, h.title, due_tag, snippet)
+    } else {
+        format!("[{}] {}: {}", h.uid, h.title, snippet)
+    }
 }
 
 pub fn execute_steelman_challenge(
@@ -114,6 +122,27 @@ pub fn execute_steelman_challenge_for_paths_with_head(
     cache: &crate::retrieval::QueryLruCache, constitution: &Constitution,
     req: &SteelmanRequest<'_>, changed_files: &[String],
 ) -> rusqlite::Result<SteelmanChallengeResponse> {
+    execute_steelman_challenge_for_paths_with_head_at(
+        cortex_pool,
+        code_pool_opt,
+        rcu,
+        embedder,
+        decision_head,
+        cache,
+        constitution,
+        req,
+        changed_files,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_steelman_challenge_for_paths_with_head_at(
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>, rcu: &RcuIndex,
+    embedder: &dyn Embedder, decision_head: Option<&crate::ugate::DecisionHead>,
+    cache: &crate::retrieval::QueryLruCache, constitution: &Constitution,
+    req: &SteelmanRequest<'_>, changed_files: &[String], now_iso_opt: Option<&str>,
+) -> rusqlite::Result<SteelmanChallengeResponse> {
     let (recall, mut shared_query_vec) =
         crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec_with_head(
             cortex_pool,
@@ -128,7 +157,7 @@ pub fn execute_steelman_challenge_for_paths_with_head(
                 egress_mode: req.egress_mode,
                 top_k: 6,
                 token_budget: 2048,
-                now_iso_opt: None,
+                now_iso_opt,
             },
             changed_files,
             crate::path_globs::PathGlobScopeMode::StrictFilter,
@@ -168,8 +197,13 @@ pub fn execute_steelman_challenge_for_paths_with_head(
     let summary_snippet =
         format_steelman_summary_snippet(req.decision_summary, MAX_STEELMAN_SUMMARY_SNIPPET_CHARS);
 
-    let active_hit_0 = recall.active_hits.first();
-    let active_hit_1 = recall.active_hits.get(1);
+    let active_hits: Vec<&RecallNodeHit> = recall
+        .active_hits
+        .iter()
+        .filter(|h| h.epistemic_status != EpistemicStatus::Constitutional)
+        .collect();
+    let active_hit_0 = active_hits.first().copied();
+    let active_hit_1 = active_hits.get(1).copied();
     let matched_revoked = recall.revoked_decisions.first();
 
     // Assemble an honest, evidence-grounded counter-thesis citing ONLY genuinely matched records.
@@ -235,7 +269,7 @@ pub fn execute_steelman_challenge_for_paths_with_head(
             ),
             format!("[{}] {}", ax.id, ax.statement),
         )
-    } else if let Some(hit) = recall.active_hits.get(next_hit_idx) {
+    } else if let Some(&hit) = active_hits.get(next_hit_idx) {
         next_hit_idx += 1;
         (
             format!("Active Record Alignment ({})", hit.uid),
@@ -258,7 +292,7 @@ pub fn execute_steelman_challenge_for_paths_with_head(
 
     // Slot 2: Matched guardian domain, secondary axiom, next unconsumed active ADR, or input boundary check.
     let (slot2_cat, slot2_q, slot2_ev) = if let Some((_, _, gw)) = matched_guardians.first() {
-        let ev = match recall.active_hits.get(next_hit_idx) {
+        let ev = match active_hits.get(next_hit_idx).copied() {
             Some(hit) => {
                 next_hit_idx += 1;
                 format!(
@@ -288,7 +322,7 @@ pub fn execute_steelman_challenge_for_paths_with_head(
             ),
             format!("[{}] {}", ax2.id, ax2.statement),
         )
-    } else if let Some(hit) = recall.active_hits.get(next_hit_idx) {
+    } else if let Some(&hit) = active_hits.get(next_hit_idx) {
         next_hit_idx += 1;
         (
             format!("Precedent Boundary ({})", hit.uid),
@@ -327,7 +361,7 @@ pub fn execute_steelman_challenge_for_paths_with_head(
             ),
         )
     } else if let Some((_, _, gw2)) = matched_guardians.get(1) {
-        let ev = match recall.active_hits.get(next_hit_idx) {
+        let ev = match active_hits.get(next_hit_idx).copied() {
             Some(hit) => format!(
                 "{} ({}) | {}",
                 gw2.domain,
@@ -344,7 +378,7 @@ pub fn execute_steelman_challenge_for_paths_with_head(
             ),
             ev,
         )
-    } else if let Some(hit) = recall.active_hits.get(next_hit_idx) {
+    } else if let Some(&hit) = active_hits.get(next_hit_idx) {
         (
             format!("Secondary Precedent ({})", hit.uid),
             format!(
@@ -393,8 +427,13 @@ pub fn execute_steelman_challenge_for_paths_with_head(
     let has_strict_guardian = guardian_alerts
         .iter()
         .any(|g| g.sensitivity.trim().eq_ignore_ascii_case("STRICT"));
-    let requires_explicit_rationale =
-        req.reversibility == Reversibility::OneWayDoor || has_one_way_axiom || has_strict_guardian;
+    let has_one_way_active_hit = active_hits
+        .iter()
+        .any(|h| h.reversibility == Reversibility::OneWayDoor);
+    let requires_explicit_rationale = req.reversibility == Reversibility::OneWayDoor
+        || has_one_way_axiom
+        || has_strict_guardian
+        || has_one_way_active_hit;
 
     Ok(SteelmanChallengeResponse {
         decision_summary: req.decision_summary.to_string(),
@@ -1313,5 +1352,167 @@ mod tests {
         assert!(warm_resp.cache_hit);
         assert!(qv3.is_some(), "warm QueryLruCache hit must return cached query_vec");
         assert_eq!(query_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn steelman_at_surfaces_review_due_dedups_constitutional_and_escalates_one_way_adr() {
+        use crate::db::{ApprovalAttestation, SqlitePool, insert_node_attested};
+        use crate::rcu::{IndexedNode, RcuIndex};
+        use crate::schema::{NewNode, NodeType, Sensitivity, StageStatus};
+        use crate::tensor::{DeterministicEmbedder, Embedder};
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let rcu = RcuIndex::new("det");
+        let emb = DeterministicEmbedder::default();
+        let cache = crate::retrieval::QueryLruCache::new(32);
+        let ns = "ws:steelman-hygiene";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "test".to_string(),
+        };
+
+        let mut empty_const = Constitution::neutral_uncalibrated_fallback();
+        empty_const.axioms.clear();
+        empty_const.expertise_map.guardian_watch.clear();
+
+        {
+            let conn = pool.acquire().expect("conn");
+            let adr = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-RAFT-COMPACT".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Raft Snapshot Compaction Ordering".to_string(),
+                    body: "## Decision\n- Enforce deterministic Raft snapshot compaction ordering before WAL truncation.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(90),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed adr");
+            let vec = emb.embed_passage(&adr.title, &adr.body);
+            rcu.upsert_node(Some(&conn), IndexedNode::from_record(&adr), vec, &adr.updated_at)
+                .expect("upsert adr");
+
+            let ax = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "AX-CONST-DUP".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Axiom,
+                    title: "Raft Snapshot Constitutional Guard".to_string(),
+                    body: "Raft snapshot compaction ordering must preserve quorum safety.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::Constitutional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed ax");
+            let ax_vec = emb.embed_passage(&ax.title, &ax.body);
+            rcu.upsert_node(Some(&conn), IndexedNode::from_record(&ax), ax_vec, &ax.updated_at)
+                .expect("upsert ax");
+        }
+
+        let resp = execute_steelman_challenge_for_paths_with_head_at(
+            &pool,
+            None,
+            &rcu,
+            &emb,
+            None,
+            &cache,
+            &empty_const,
+            &SteelmanRequest {
+                decision_summary: "Change Raft snapshot compaction ordering before WAL truncation",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: ns,
+                egress_mode: "cloud_llm",
+            },
+            &[],
+            Some("2026-06-01T00:00:00Z"),
+        )
+        .expect("steelman_at");
+
+        assert!(
+            resp.requires_explicit_rationale,
+            "TwoWayDoor hitting active OneWayDoor ADR must escalate requires_explicit_rationale"
+        );
+        assert!(
+            resp.counter_thesis.contains("[REVIEW_DUE; valid_from=2026-01-01]"),
+            "aged active ADR must surface review_due marker in counter_thesis: {}",
+            resp.counter_thesis
+        );
+        assert!(
+            !resp.counter_thesis.contains("AX-CONST-DUP")
+                && resp
+                    .blind_spot_rubric
+                    .iter()
+                    .all(|s| !s.anchored_evidence.contains("AX-CONST-DUP")),
+            "synced Constitutional nodes must be filtered out of active_hits in steelman"
+        );
+
+        // Negative check: TwoWayDoor proposal matching ONLY a TwoWayDoor active ADR does NOT escalate.
+        {
+            let conn = pool.acquire().expect("conn");
+            let tw_adr = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-TW-COLOR".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Palette Accent Color Token".to_string(),
+                    body: "## Decision\n- Use muted cobalt accent_palette_token for toolbar icons.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some("det".to_string()),
+                    valid_from: "2026-12-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed tw adr");
+            let vec = emb.embed_passage(&tw_adr.title, &tw_adr.body);
+            rcu.upsert_node(Some(&conn), IndexedNode::from_record(&tw_adr), vec, &tw_adr.updated_at)
+                .expect("upsert tw adr");
+        }
+        let tw_resp = execute_steelman_challenge_for_paths_with_head_at(
+            &pool,
+            None,
+            &rcu,
+            &emb,
+            None,
+            &cache,
+            &empty_const,
+            &SteelmanRequest {
+                decision_summary: "Update accent_palette_token hue for toolbar icons",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: ns,
+                egress_mode: "cloud_llm",
+            },
+            &[],
+            Some("2026-12-10T00:00:00Z"),
+        )
+        .expect("two_way steelman");
+        assert!(
+            !tw_resp.requires_explicit_rationale,
+            "TwoWayDoor hitting only a TwoWayDoor active ADR must not falsely escalate"
+        );
     }
 }

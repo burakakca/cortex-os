@@ -84,6 +84,8 @@ pub struct MarkdownFrontmatter {
     pub cortex_stamp: Option<String>,
     #[serde(default)]
     pub stamped_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cortex_bound_blake3: Option<String>,
     #[serde(default)]
     pub stamped_at: Option<String>,
     #[serde(default)]

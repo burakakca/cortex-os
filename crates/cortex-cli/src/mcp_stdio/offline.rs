@@ -25,7 +25,7 @@ use cortex_core::{
     Constitution, CortexPack, DeterministicEmbedder, QueryLruCache, RcuIndex, Reversibility,
     SocraticExplainRequest, SqlitePool, SteelmanRequest as CoreSteelmanRequest,
     check_egress_allowed, check_required_axioms, enrich_steelman_with_packs_scoped_bounded,
-    execute_socratic_explain, execute_steelman_challenge_for_paths, load_packs_from_dir_nofollow,
+    execute_socratic_explain, load_packs_from_dir_nofollow,
     verify_policy_lock_nofollow,
 };
 use serde_json::{Value, json};
@@ -216,15 +216,18 @@ pub(crate) fn offline_steelman_challenge(
             egress_mode: ctx.effective_egress,
         };
         let mem_pool = SqlitePool::open_cortex_in_memory(1)?;
-        let mut resp = execute_steelman_challenge_for_paths(
+        let now_iso = crate::serve::monotonic_iso8601_utc();
+        let mut resp = cortex_core::execute_steelman_challenge_for_paths_with_head_at(
             &mem_pool,
             None,
             &RcuIndex::new(cortex_core::active_quant_profile_id()),
             &DeterministicEmbedder::default(),
+            None,
             &QueryLruCache::new(4),
             &ctx.constitution,
             &core_req,
             &req.changed_files,
+            Some(now_iso.as_str()),
         )?;
         enrich_steelman_with_packs_scoped_bounded(
             &mut resp,

@@ -261,6 +261,13 @@ pub fn node_matches_active_paths(node_body: &str, active_paths: &[String]) -> Pa
 /// - Boosts [`PathGlobMatch::Matched`] hits by `rrf_score *= 1.25`.
 /// - Leaves [`PathGlobMatch::Unscoped`] hits unchanged.
 /// - Re-sorts deterministically by `rrf_score DESC`, then `uid ASC`.
+fn cmp_hit_recency_tiebreak(a: &RecallNodeHit, b: &RecallNodeHit) -> Ordering {
+    crate::util::parse_canonical_utc_sort_key(&b.valid_from)
+        .cmp(&crate::util::parse_canonical_utc_sort_key(&a.valid_from))
+        .then_with(|| b.wal_seq.cmp(&a.wal_seq))
+        .then_with(|| a.uid.cmp(&b.uid))
+}
+
 pub fn apply_path_globs_filter_and_boost(
     hits: Vec<RecallNodeHit>,
     active_paths: &[String],
@@ -285,9 +292,8 @@ pub fn apply_path_globs_filter_and_boost(
 
     out.sort_by(|a, b| {
         b.rrf_score
-            .partial_cmp(&a.rrf_score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.uid.cmp(&b.uid))
+            .total_cmp(&a.rrf_score)
+            .then_with(|| cmp_hit_recency_tiebreak(a, b))
     });
     out
 }
@@ -347,19 +353,19 @@ where
     let cmp_hit = |a: &RecallNodeHit, b: &RecallNodeHit| {
         b.rrf_score
             .total_cmp(&a.rrf_score)
-            .then_with(|| a.uid.cmp(&b.uid))
+            .then_with(|| cmp_hit_recency_tiebreak(a, b))
     };
     matched.sort_by(cmp_hit);
     rescued.sort_by(|(a_uid, a_hit), (b_uid, b_hit)| {
         b_uid
             .cmp(a_uid)
             .then_with(|| b_hit.rrf_score.total_cmp(&a_hit.rrf_score))
-            .then_with(|| a_hit.uid.cmp(&b_hit.uid))
+            .then_with(|| cmp_hit_recency_tiebreak(a_hit, b_hit))
     });
     rescued.truncate(max_rescued);
 
     // Combine explicit-UID rescues, Unscoped hits, and score-penalized inferred rescues in Tier 2:
-    // `(is_explicit_uid DESC, rrf_score DESC, is_unscoped DESC, uid ASC)`.
+    // `(is_explicit_uid DESC, rrf_score DESC, is_unscoped DESC, recency DESC, uid ASC)`.
     let mut tier2: Vec<(bool, bool, RecallNodeHit)> =
         Vec::with_capacity(unscoped.len() + rescued.len());
     for h in unscoped {
@@ -373,7 +379,7 @@ where
             .cmp(a_exp)
             .then_with(|| b_hit.rrf_score.total_cmp(&a_hit.rrf_score))
             .then_with(|| b_unsc.cmp(a_unsc))
-            .then_with(|| a_hit.uid.cmp(&b_hit.uid))
+            .then_with(|| cmp_hit_recency_tiebreak(a_hit, b_hit))
     });
 
     let mut out = Vec::with_capacity(matched.len() + tier2.len());
@@ -401,7 +407,7 @@ pub fn apply_path_globs_boost_only(
     hits.sort_by(|a, b| {
         b.rrf_score
             .total_cmp(&a.rrf_score)
-            .then_with(|| a.uid.cmp(&b.uid))
+            .then_with(|| cmp_hit_recency_tiebreak(a, b))
     });
     hits
 }
@@ -422,6 +428,8 @@ mod tests {
             epistemic_status: EpistemicStatus::HumanVerified,
             sensitivity: Sensitivity::Public,
             rrf_score,
+            valid_from: String::new(),
+            wal_seq: 0,
             review_horizon_days: 90,
             review_due: false,
             omitted_clauses: 0,
@@ -596,6 +604,8 @@ mod tests {
             epistemic_status: EpistemicStatus::HumanVerified,
             sensitivity: Sensitivity::Public,
             rrf_score: score,
+            valid_from: String::new(),
+            wal_seq: 0,
             review_horizon_days: 180,
             review_due: false,
             omitted_clauses: 0,
@@ -624,5 +634,23 @@ mod tests {
         // Non-meaningful paths leave input order and scores untouched.
         let unchanged = apply_path_globs_boost_only(hits, &[".".to_string(), "".to_string()]);
         assert_eq!(unchanged[0].uid, "ADR-OTHER-SCOPED");
+    }
+
+    #[test]
+    fn path_globs_tiebreak_prefers_newer_valid_from_and_higher_wal_seq() {
+        let mut older = sample_hit("ADR-0026", "path_globs: [\"src/net/**\"]\nOld rule", 0.030);
+        older.valid_from = "2026-12-07T00:00:00Z".to_string();
+        older.wal_seq = 10;
+
+        let mut newer = sample_hit("ADR-0031", "path_globs: [\"src/net/**\"]\nNew rule", 0.030);
+        newer.valid_from = "2026-12-15T00:00:00Z".to_string();
+        newer.wal_seq = 20;
+
+        let ranked = apply_path_globs_filter_and_boost(
+            vec![older, newer],
+            &["src/net/egress.rs".to_string()],
+        );
+        assert_eq!(ranked[0].uid, "ADR-0031");
+        assert_eq!(ranked[1].uid, "ADR-0026");
     }
 }

@@ -51,7 +51,7 @@ pub fn is_valid_adr_uid(uid: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 
-fn is_forbidden_bidi_or_zw_char(byte_idx: usize, ch: char) -> bool {
+pub(crate) fn is_forbidden_bidi_or_zw_char(byte_idx: usize, ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}'
@@ -175,7 +175,7 @@ fn line_has_stale_provisional_status_prose(trimmed: &str) -> bool {
     val.contains("provisional") || val.starts_with("draft")
 }
 
-fn collect_adr_hygiene_warnings(
+pub(crate) fn collect_adr_hygiene_warnings(
     raw: &str,
     source_hint: &str,
     reversibility: Option<Reversibility>,

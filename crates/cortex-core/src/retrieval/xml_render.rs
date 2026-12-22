@@ -53,10 +53,14 @@ impl RecallResponse {
         }
 
         for hit in &self.active_hits {
+            let date_suffix = crate::util::extract_iso_ymd_date(&hit.valid_from)
+                .map(|ymd| format!(", valid_from={ymd}"))
+                .unwrap_or_default();
             buf.push_str(&format!(
-                "[{}] ({}) {}: {}",
+                "[{}] ({}{}) {}: {}",
                 xml_escape_text(&hit.uid),
                 xml_escape_text(hit.node_type.as_str()),
+                date_suffix,
                 xml_escape_text(&hit.title),
                 xml_escape_text(&hit.body),
             ));
@@ -151,6 +155,8 @@ mod tests {
                     epistemic_status: EpistemicStatus::HumanVerified,
                     sensitivity: Sensitivity::Public,
                     rrf_score: 0.03,
+                    valid_from: String::new(),
+                    wal_seq: 0,
                     review_horizon_days: 180,
                     review_due: true,
                     omitted_clauses: 4,
@@ -170,6 +176,8 @@ mod tests {
                     epistemic_status: EpistemicStatus::HumanVerified,
                     sensitivity: Sensitivity::Shareable,
                     rrf_score: 0.02,
+                    valid_from: String::new(),
+                    wal_seq: 0,
                     review_horizon_days: 90,
                     review_due: false,
                     omitted_clauses: 0,

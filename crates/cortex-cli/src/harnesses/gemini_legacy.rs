@@ -349,6 +349,8 @@ pub fn run_hook_gemini_self_test() -> Result<(), String> {
             reversibility: "TWO_WAY_DOOR".to_string(),
             sensitivity: "shareable".to_string(),
             omitted_clauses: 0,
+            valid_from: None,
+            review_due: false,
         }],
         ..RecallEnvelopeData::default()
     };

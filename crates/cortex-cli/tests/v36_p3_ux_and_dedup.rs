@@ -504,6 +504,7 @@ fn p3_3_offline_and_online_pre_invocation_dedup_and_compaction_epoch_reinject() 
             reversibility: "one_way_door".to_string(),
             sensitivity: "public".to_string(),
             omitted_clauses: 0,
+            ..Default::default()
         }],
         ..RecallEnvelopeData::default()
     };
@@ -572,6 +573,7 @@ fn df317_05_clause_level_online_dedup_delta_and_epoch_reset() {
             reversibility: "one_way_door".to_string(),
             sensitivity: "public".to_string(),
             omitted_clauses: 8,
+            ..Default::default()
         }],
         ..RecallEnvelopeData::default()
     };

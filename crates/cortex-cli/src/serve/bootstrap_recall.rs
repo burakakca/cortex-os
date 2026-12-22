@@ -56,6 +56,7 @@ impl CortexCoreBackend {
                     review_horizon_days: ax.review_horizon_days,
                 });
             }
+            let valid_from = (!ax.valid_from.trim().is_empty()).then_some(ax.valid_from);
             active_nodes.push(RecallNodeItem {
                 uid: ax.uid,
                 node_type: ax.node_type.as_str().to_string(),
@@ -65,6 +66,8 @@ impl CortexCoreBackend {
                 reversibility: ax.reversibility.as_str().to_string(),
                 sensitivity: ax.sensitivity.as_str().to_string(),
                 omitted_clauses: 0,
+                valid_from,
+                review_due: ax.review_due,
             });
         }
 
@@ -88,6 +91,7 @@ impl CortexCoreBackend {
                     review_horizon_days: rule.review_horizon_days,
                 });
             }
+            let valid_from = (!rule.valid_from.trim().is_empty()).then_some(rule.valid_from);
             active_nodes.push(RecallNodeItem {
                 uid: rule.uid,
                 node_type: rule.node_type.as_str().to_string(),
@@ -97,6 +101,8 @@ impl CortexCoreBackend {
                 reversibility: rule.reversibility.as_str().to_string(),
                 sensitivity: rule.sensitivity.as_str().to_string(),
                 omitted_clauses: 0,
+                valid_from,
+                review_due: rule.review_due,
             });
         }
 

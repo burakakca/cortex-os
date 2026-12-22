@@ -225,6 +225,17 @@ impl Constitution {
         }
     }
 
+    /// Uncalibrated workspace fallback carrying the default governance axioms and guardians with
+    /// empty `mastery` / `active_growth` so uncalibrated users receive Socratic scaffolding
+    /// rather than inheriting a senior persona. Leaves [`Self::default_profile`] byte-identical.
+    pub fn neutral_uncalibrated_fallback() -> Self {
+        let mut c = Self::default_profile();
+        c.identity.profile = "Uncalibrated Workspace (Default Governance)".to_string();
+        c.expertise_map.mastery.clear();
+        c.expertise_map.active_growth.clear();
+        c
+    }
+
     /// Parse `_genesis/constitution.yaml` YAML text (enforcing `<= MAX_CONSTITUTION_BYTES`).
     pub fn from_yaml_str(raw: &str) -> Result<Self, String> {
         if raw.len() > MAX_CONSTITUTION_BYTES {
@@ -344,7 +355,7 @@ impl Constitution {
         let genesis_dir = workspace_root.join("_genesis");
         match fs::symlink_metadata(&genesis_dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok((Self::default_profile(), false));
+                return Ok((Self::neutral_uncalibrated_fallback(), false));
             }
             Err(e) => return Err(e),
             Ok(meta) => {
@@ -360,7 +371,7 @@ impl Constitution {
         let yaml_path = genesis_dir.join("constitution.yaml");
         match fs::symlink_metadata(&yaml_path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok((Self::default_profile(), false));
+                return Ok((Self::neutral_uncalibrated_fallback(), false));
             }
             Err(e) => return Err(e),
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -457,6 +468,7 @@ pub use crate::exocortex_cognitive::{
     SteelmanRequest, execute_socratic_explain, execute_socratic_explain_grounded,
     execute_socratic_explain_grounded_with_head, execute_steelman_challenge,
     execute_steelman_challenge_for_paths, execute_steelman_challenge_for_paths_with_head,
+    execute_steelman_challenge_for_paths_with_head_at,
 };
 #[cfg(test)]
 use crate::exocortex_cognitive::{
@@ -1542,5 +1554,55 @@ mod tests {
         assert_eq!(written, real_ws.join("_genesis/constitution.yaml"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn neutral_uncalibrated_fallback_clears_mastery_and_calibrate_option_b_is_acronym_safe() {
+        let def = Constitution::default_profile();
+        let neutral = Constitution::neutral_uncalibrated_fallback();
+        assert_eq!(neutral.version, def.version);
+        assert_eq!(neutral.axioms, def.axioms);
+        assert_eq!(neutral.expertise_map.guardian_watch, def.expertise_map.guardian_watch);
+        assert!(neutral.expertise_map.mastery.is_empty());
+        assert!(neutral.expertise_map.active_growth.is_empty());
+        assert_eq!(def.expertise_map.mastery.len(), 2);
+
+        // Missing constitution on disk returns neutral_uncalibrated_fallback().
+        let dir = std::env::temp_dir().join(format!("cx-neutral-fb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (loaded, found) = Constitution::load_from_workspace(&dir).expect("load missing");
+        assert!(!found);
+        assert!(loaded.expertise_map.mastery.is_empty());
+        assert!(loaded.expertise_map.active_growth.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        // Option A defaults remain byte-for-byte identical to Constitution::default_profile().
+        assert_eq!(
+            calibrate_constitution_from_answers(&[0u8; 12], Some("en"), None),
+            def,
+            "all-Option-A calibration in EN must match Constitution::default_profile() exactly"
+        );
+
+        // Option B emits distinct prose in EN and TR without generic ALL-CAPS acronym traps.
+        let mut opt_b = [0u8; 12];
+        opt_b[0] = 1;
+        opt_b[1] = 1;
+        opt_b[2] = 1;
+        let en_b = calibrate_constitution_from_answers(&opt_b, Some("en"), None);
+        let tr_b = calibrate_constitution_from_answers(&opt_b, Some("tr"), None);
+        for i in 0..3 {
+            assert_ne!(en_b.axioms[i].statement, def.axioms[i].statement);
+            assert!(en_b.axioms[i].statement.trim().chars().count() >= 10);
+            assert!(tr_b.axioms[i].statement.trim().chars().count() >= 10);
+            for trap in ["API", "SDK", "VPC"] {
+                assert!(
+                    !en_b.axioms[i].statement.contains(trap)
+                        && !tr_b.axioms[i].statement.contains(trap),
+                    "Option B axiom {} must not contain generic ALL-CAPS trap `{trap}`",
+                    en_b.axioms[i].id
+                );
+            }
+        }
     }
 }

@@ -39,6 +39,8 @@
 
 pub mod adr_id;
 pub mod adr_registry;
+pub mod adr_registry_local;
+pub use adr_registry_local::{LocalAdrLintContext, lint_local_adr_markdown};
 pub mod ast_synthesis;
 mod ast_synthesis_blind_gate;
 pub mod audit_ledger;
@@ -208,6 +210,7 @@ pub use exocortex::{
     execute_socratic_explain, execute_socratic_explain_grounded,
     execute_socratic_explain_grounded_with_head, execute_steelman_challenge,
     execute_steelman_challenge_for_paths, execute_steelman_challenge_for_paths_with_head,
+    execute_steelman_challenge_for_paths_with_head_at,
     execute_teach_rule, execute_teach_rule_with_context,
     execute_teach_rule_with_options, sync_constitution_axioms_into_store, validate_polarity_hint,
 };

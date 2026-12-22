@@ -358,6 +358,132 @@ pub fn format_adr_lint_findings(reports: &[AdrLintReport]) -> (usize, usize, Vec
     (error_count, warning_count, lines)
 }
 
+struct LocalWorkspaceLintGovernance {
+    policy_lock: Option<cortex_core::PolicyLockfile>,
+    maintainers: Option<cortex_core::MaintainersRegistry>,
+}
+
+/// Detect whether `file_path` lies strictly inside a verified Git workspace's `docs/adr/`
+/// directory with zero symlinked path segments inside the workspace (or into `docs/adr/`),
+/// supporting `git worktree` (`.git` regular file), relative paths from subdirectories, and
+/// parent-directory symlinks strictly above the workspace root (e.g., macOS `/var` -> `/private/var`).
+fn resolve_local_docs_adr_workspace_root(file_path: &Path) -> Result<Option<PathBuf>, AdrRegistryError> {
+    let abs_path = if file_path.is_absolute() {
+        file_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| AdrRegistryError::Usage(format!("failed reading current directory: {e}")))?
+            .join(file_path)
+    };
+    let canon_file = fs::canonicalize(&abs_path)
+        .map_err(|e| AdrRegistryError::Usage(format!("failed resolving `{}`: {e}", file_path.display())))?;
+
+    // Find canonical workspace root enclosing either the canonical file or any prefix of `abs_path`.
+    let find_git_root = |start: &Path| -> Option<PathBuf> {
+        let mut cur = Some(start);
+        while let Some(dir) = cur {
+            let dot_git = dir.join(".git");
+            if let Ok(meta) = fs::symlink_metadata(&dot_git)
+                && !meta.file_type().is_symlink()
+                && (meta.is_dir() || meta.is_file())
+            {
+                return fs::canonicalize(dir).ok();
+            }
+            cur = dir.parent();
+        }
+        None
+    };
+
+    // Inspect caller's actual uncanonicalized path segments after entering any Git workspace root
+    // so symlinks inside `_cortex/decisions/`, `docs/adr/alias/`, or `docs/adr/escape/` always fail closed.
+    let mut prefix = PathBuf::new();
+    let mut entered_ws_root: Option<PathBuf> = None;
+    for comp in abs_path.components() {
+        prefix.push(comp);
+        if entered_ws_root.is_some() {
+            if matches!(comp, std::path::Component::Normal(_)) {
+                let m = fs::symlink_metadata(&prefix).map_err(|e| {
+                    AdrRegistryError::Usage(format!("failed inspecting `{}`: {e}", prefix.display()))
+                })?;
+                if m.file_type().is_symlink() {
+                    return Err(AdrRegistryError::Tamper(format!(
+                        "refusing symlinked path segment `{}` inside workspace",
+                        prefix.display()
+                    )));
+                }
+                if m.is_dir() {
+                    let dot_git = prefix.join(".git");
+                    if let Ok(meta) = fs::symlink_metadata(&dot_git)
+                        && !meta.file_type().is_symlink()
+                        && (meta.is_dir() || meta.is_file())
+                        && let Ok(canon_p) = fs::canonicalize(&prefix)
+                    {
+                        entered_ws_root = Some(canon_p);
+                    }
+                }
+            }
+        } else if let Ok(canon_p) = fs::canonicalize(&prefix) {
+            let dot_git = canon_p.join(".git");
+            if let Ok(meta) = fs::symlink_metadata(&dot_git)
+                && !meta.file_type().is_symlink()
+                && (meta.is_dir() || meta.is_file())
+            {
+                entered_ws_root = Some(canon_p);
+            }
+        }
+    }
+
+    let Some(canon_ws_root) = canon_file.parent().and_then(find_git_root) else {
+        return Ok(None);
+    };
+    let docs_adr = match cortex_core::verify_dir_chain_nofollow(&canon_ws_root, &["docs", "adr"]) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            return Err(AdrRegistryError::Tamper(format!(
+                "symlinked docs/adr chain in `{}`: {e}",
+                canon_ws_root.display()
+            )));
+        }
+    };
+    let Ok(canon_docs_adr) = fs::canonicalize(&docs_adr) else {
+        return Ok(None);
+    };
+    if !canon_file.starts_with(&canon_docs_adr) || canon_file == canon_docs_adr {
+        return Ok(None);
+    }
+    if entered_ws_root.as_deref() != Some(canon_ws_root.as_path()) {
+        return Err(AdrRegistryError::Tamper(format!(
+            "refusing symlinked path `{}` resolving into `{}`",
+            file_path.display(),
+            canon_docs_adr.display()
+        )));
+    }
+    Ok(Some(canon_ws_root))
+}
+
+fn load_local_workspace_lint_governance(
+    ws_root: &Path,
+) -> Result<LocalWorkspaceLintGovernance, AdrRegistryError> {
+    let policy_lock = cortex_core::verify_policy_lock_nofollow(ws_root).map_err(|e| {
+        AdrRegistryError::Tamper(format!(
+            "POLICY_TAMPER_DETECTED: failed verifying policy.lock.json in `{}`: {e}",
+            ws_root.display()
+        ))
+    })?;
+    let maintainers = cortex_core::MaintainersRegistry::load_from_workspace_nofollow(ws_root)
+        .map_err(|e| {
+            AdrRegistryError::Tamper(format!(
+                "POLICY_TAMPER_DETECTED: failed loading _genesis/maintainers.toml in `{}`: {e}",
+                ws_root.display()
+            ))
+        })?;
+    Ok(LocalWorkspaceLintGovernance {
+        policy_lock,
+        maintainers,
+    })
+}
+
 pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
     let res = (|| -> Result<Vec<AdrLintReport>, AdrRegistryError> {
         let sym = match fs::symlink_metadata(&target) {
@@ -384,11 +510,28 @@ pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
         } else {
             return Err(AdrRegistryError::Tamper(format!("`{}` is not a regular file/dir", target.display())));
         }
+        let now_iso = crate::serve::monotonic_iso8601_utc();
+        let mut ws_gov_cache: std::collections::HashMap<PathBuf, LocalWorkspaceLintGovernance> =
+            std::collections::HashMap::new();
         let mut reports = Vec::with_capacity(files.len());
         for (hint, p) in files {
             let bytes = read_adr_bytes_nofollow(&p, MAX_ADR_FILE_BYTES)?;
             let raw = decode_adr_utf8_bounded(bytes, &hint)?;
-            reports.push(lint_adr_markdown(&raw, &hint));
+            if let Some(ws_root) = resolve_local_docs_adr_workspace_root(&p)? {
+                if !ws_gov_cache.contains_key(&ws_root) {
+                    let gov = load_local_workspace_lint_governance(&ws_root)?;
+                    ws_gov_cache.insert(ws_root.clone(), gov);
+                }
+                let gov = &ws_gov_cache[&ws_root];
+                let ctx = cortex_core::LocalAdrLintContext {
+                    maintainers: gov.maintainers.as_ref(),
+                    policy_lock: gov.policy_lock.as_ref(),
+                    now_iso: &now_iso,
+                };
+                reports.push(cortex_core::lint_local_adr_markdown(&raw, &hint, &ctx));
+            } else {
+                reports.push(lint_adr_markdown(&raw, &hint));
+            }
         }
         Ok(reports)
     })();
@@ -703,5 +846,128 @@ mod tests {
         );
         assert_eq!(code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_docs_adr_lint_verifies_crypto_isolates_external_and_rejects_symlinks_and_tamper() {
+        let base = std::env::temp_dir().join(format!("cx-local-adr-lint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("repo");
+        let docs_adr = ws.join("docs/adr");
+        let ext_decisions = ws.join("_cortex/decisions");
+        let outside_dir = base.join("outside");
+        fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(&docs_adr).expect("mkdir docs/adr");
+        fs::create_dir_all(&ext_decisions).expect("mkdir _cortex/decisions");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        let body = "\n# ADR-0001: Deterministic Storage\n\n## Context\nLocal storage.\n\n## Decision\n- Enforce atomic writes.\n\n## Consequences\n- Predictable recovery.\n";
+        let body_hash = cortex_core::md_sync::compute_adr_body_blake3(body);
+        let valid_sealed_fm = format!(
+            "---\nuid: ADR-0001\ntitle: Deterministic Storage\nepistemic_status: HUMAN_VERIFIED\nreversibility: one_way_door\nstamped_blake3: \"{body_hash}\"\n---\n{body}"
+        );
+
+        // 1. Valid solo sealed ADR inside `docs/adr/` passes with EXIT_OK.
+        let good_local = docs_adr.join("ADR-0001-storage.md");
+        fs::write(&good_local, &valid_sealed_fm).expect("write good_local");
+        assert_eq!(run_adr_lint_impl(good_local.clone(), true), ExitCode::from(EXIT_OK));
+
+        // 2. Tampered sealed body inside `docs/adr/` fails with EXIT_CI_VIOLATION.
+        let tampered_local = docs_adr.join("ADR-0002-tampered.md");
+        fs::write(
+            &tampered_local,
+            format!("{valid_sealed_fm}\nTampered line.\n"),
+        )
+        .expect("write tampered");
+        assert_eq!(
+            run_adr_lint_impl(tampered_local, true),
+            ExitCode::from(EXIT_CI_VIOLATION)
+        );
+
+        // 3. CONSTITUTIONAL frontmatter inside `docs/adr/` fails with EXIT_CI_VIOLATION.
+        let const_local = docs_adr.join("ADR-0003-const.md");
+        fs::write(
+            &const_local,
+            valid_sealed_fm.replace("epistemic_status: HUMAN_VERIFIED", "epistemic_status: CONSTITUTIONAL"),
+        )
+        .expect("write const");
+        assert_eq!(
+            run_adr_lint_impl(const_local, true),
+            ExitCode::from(EXIT_CI_VIOLATION)
+        );
+
+        // 4. Same valid sealed HUMAN_VERIFIED ADR in `_cortex/decisions/` fails PROVISIONAL-only lint.
+        let ext_file = ext_decisions.join("ADR-0001-storage.md");
+        fs::write(&ext_file, &valid_sealed_fm).expect("write ext_file");
+        assert_eq!(
+            run_adr_lint_impl(ext_file, true),
+            ExitCode::from(EXIT_CI_VIOLATION)
+        );
+
+        // 5. Symlink bypasses MUST fail closed with PolicyTamperDetected (EXIT 78).
+        #[cfg(unix)]
+        {
+            let link_in_ext = ext_decisions.join("link_dir");
+            std::os::unix::fs::symlink(&docs_adr, &link_in_ext).expect("symlink ext->docs");
+            assert_eq!(
+                run_adr_lint_impl(link_in_ext.join("ADR-0001-storage.md"), true),
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                "symlink under _cortex/decisions pointing to docs/adr must fail EXIT 78"
+            );
+
+            let alias_in_docs = docs_adr.join("alias");
+            std::os::unix::fs::symlink(&docs_adr, &alias_in_docs).expect("symlink alias");
+            assert_eq!(
+                run_adr_lint_impl(alias_in_docs.join("ADR-0001-storage.md"), true),
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                "symlink alias inside docs/adr must fail EXIT 78"
+            );
+
+            let outside_draft = outside_dir.join("ADR-OUT.md");
+            fs::write(
+                &outside_draft,
+                "---\nuid: ADR-OUT\ntitle: Outside\nepistemic_status: PROVISIONAL\nreversibility: two_way_door\n---\n\n# ADR-OUT\n\n## Context\nOutside.\n\n## Decision\n- None.\n\n## Consequences\n- None.\n",
+            )
+            .expect("write outside_draft");
+            let escape_dir = docs_adr.join("escape");
+            std::os::unix::fs::symlink(&outside_dir, &escape_dir).expect("symlink escape");
+            assert_eq!(
+                run_adr_lint_impl(escape_dir.join("ADR-OUT.md"), true),
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                "symlink inside docs/adr escaping outside workspace must fail EXIT 78"
+            );
+
+            let external_into_docs = base.join("ext_into_docs");
+            std::os::unix::fs::symlink(&docs_adr, &external_into_docs).expect("symlink external");
+            assert_eq!(
+                run_adr_lint_impl(external_into_docs.join("ADR-0001-storage.md"), true),
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                "external symlink pointing directly into docs/adr must fail EXIT 78"
+            );
+            let _ = fs::remove_file(&link_in_ext);
+            let _ = fs::remove_file(&alias_in_docs);
+            let _ = fs::remove_file(&escape_dir);
+            let _ = fs::remove_file(&external_into_docs);
+        }
+
+        // 6. Git worktree topology (`.git` is a regular file) resolves local docs/adr cleanly.
+        let wt = base.join("worktree");
+        let wt_docs_adr = wt.join("docs/adr");
+        fs::create_dir_all(&wt_docs_adr).expect("mkdir worktree docs/adr");
+        fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").expect("write .git file");
+        let wt_adr = wt_docs_adr.join("ADR-0001-storage.md");
+        fs::write(&wt_adr, &valid_sealed_fm).expect("write wt_adr");
+        assert_eq!(run_adr_lint_impl(wt_adr, true), ExitCode::from(EXIT_OK));
+
+        // 7. Tampered `policy.lock.json` fails closed with PolicyTamperDetected (EXIT 78).
+        fs::write(ws.join("policy.lock.json"), "{ \"corrupted\": true }\n")
+            .expect("write bad policy.lock.json");
+        assert_eq!(
+            run_adr_lint_impl(good_local, true),
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "tampered policy.lock.json must fail EXIT 78"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

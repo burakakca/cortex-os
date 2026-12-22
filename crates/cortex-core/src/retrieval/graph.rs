@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 use crate::rcu::{ActiveSnapshot, IndexedNode};
+use crate::schema::{EdgeRelation, NodeRecord};
+use crate::util::parse_canonical_utc_sort_key;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const RRF_K: f64 = 60.0;
@@ -47,10 +49,68 @@ pub fn rrf_fuse_weighted_ranked_lists(
     out
 }
 
+/// Re-sort fused `(uid, score)` hits breaking exact score ties by recency
+/// `(canonical valid_from DESC, wal_seq DESC, uid ASC)`.
+pub(super) fn sort_fused_hits_by_score_and_recency(
+    fused: &mut [(String, f64)],
+    node_lookup: &HashMap<String, IndexedNode>,
+) {
+    fused.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                let ka = node_lookup
+                    .get(&a.0)
+                    .and_then(|n| parse_canonical_utc_sort_key(&n.valid_from));
+                let kb = node_lookup
+                    .get(&b.0)
+                    .and_then(|n| parse_canonical_utc_sort_key(&n.valid_from));
+                kb.cmp(&ka)
+            })
+            .then_with(|| {
+                let wa = node_lookup.get(&a.0).map_or(0, |n| n.wal_seq);
+                let wb = node_lookup.get(&b.0).map_or(0, |n| n.wal_seq);
+                wb.cmp(&wa)
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
+}
+
+/// Append active, recall-eligible, egress-allowed replacement nodes referenced by
+/// `superseded_by_map` for matched `revoked_rows` into `node_lookup` and `graph_ranked`.
+pub(super) fn append_revoked_successor_nodes(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    revoked_rows: &[NodeRecord],
+    superseded_by_map: &HashMap<String, String>,
+    node_lookup: &mut HashMap<String, IndexedNode>,
+    graph_ranked: &mut Vec<String>,
+) {
+    if revoked_rows.is_empty() || superseded_by_map.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = graph_ranked.iter().cloned().collect();
+    for rev in revoked_rows {
+        let Some(sup_uid) = superseded_by_map.get(&rev.uid) else {
+            continue;
+        };
+        if let Some(node) = snap.find_live_node_in_namespace(namespace, sup_uid)
+            && node.is_live_recallable()
+            && node.sensitivity.is_allowed_for_egress(effective_egress)
+        {
+            let uid = node.uid.clone();
+            node_lookup.entry(uid.clone()).or_insert_with(|| node.clone());
+            if seen.insert(uid.clone()) {
+                graph_ranked.push(uid);
+            }
+        }
+    }
+}
+
 /// Bounded `2-hop` graph expansion (`max_degree = 32`) over `ActiveSnapshot` adjacency lists,
-/// deterministically sorted by `(weight DESC, uid ASC)` with a balanced outgoing (`<= 16`) +
-/// incoming (`<= 16`) budget so incoming edges are never starved (`M14`), strictly re-applying
-/// `namespace`, `ACTIVE`, `epistemic_status != 'PROVISIONAL'`, and `egress_mode`.
+/// relation-aware so outgoing `SUPERSEDES` edges never pull superseded targets back into active
+/// recall while incoming `SUPERSEDES` edges surface active replacements, sorted deterministically
+/// by `(weight DESC, canonical valid_from DESC, wal_seq DESC, uid ASC)`.
 pub fn expand_2hop_neighbors(
     snap: &ActiveSnapshot,
     seed_uids: &[String],
@@ -65,42 +125,65 @@ pub fn expand_2hop_neighbors(
     let in_budget = (max_degree / 2).min(16);
     let out_budget = max_degree.saturating_sub(in_budget).min(16);
     let sanitize_weight = |w: f64| if w.is_nan() { f64::NEG_INFINITY } else { w };
+    let recency_key = |uid: &str| {
+        snap.find_live_node_in_namespace(namespace, uid)
+            .map(|n| (parse_canonical_utc_sort_key(&n.valid_from), n.wal_seq))
+            .unwrap_or((None, 0))
+    };
+
+    type RankedNeighbor<'a> = (f64, Option<(i64, u32)>, u64, &'a str);
 
     while let Some((curr_uid, hop)) = queue.pop_front() {
         if hop >= 2 {
             continue;
         }
-        let mut out_ranked: Vec<(f64, &str)> = snap
+        let mut out_ranked: Vec<RankedNeighbor<'_>> = snap
             .adj_out
             .get(&curr_uid)
             .map(|edges| {
                 edges
                     .iter()
-                    .filter(|e| e.namespace == namespace)
-                    .map(|e| (sanitize_weight(e.weight), e.dst_uid.as_str()))
+                    .filter(|e| e.namespace == namespace && e.relation != EdgeRelation::Supersedes)
+                    .map(|e| {
+                        let (vf, ws) = recency_key(e.dst_uid.as_str());
+                        (sanitize_weight(e.weight), vf, ws, e.dst_uid.as_str())
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        out_ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        out_ranked.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(b.3))
+        });
 
-        let mut in_ranked: Vec<(f64, &str)> = snap
+        let mut in_ranked: Vec<RankedNeighbor<'_>> = snap
             .adj_in
             .get(&curr_uid)
             .map(|edges| {
                 edges
                     .iter()
                     .filter(|e| e.namespace == namespace)
-                    .map(|e| (sanitize_weight(e.weight), e.src_uid.as_str()))
+                    .map(|e| {
+                        let (vf, ws) = recency_key(e.src_uid.as_str());
+                        (sanitize_weight(e.weight), vf, ws, e.src_uid.as_str())
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        in_ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        in_ranked.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(b.3))
+        });
 
         let mut selected: Vec<&str> = Vec::with_capacity(out_budget + in_budget);
         let mut picked_local: HashSet<&str> = HashSet::with_capacity(out_budget + in_budget);
 
         let mut out_taken = 0usize;
-        for (_, nb_uid) in out_ranked {
+        for (_, _, _, nb_uid) in out_ranked {
             if out_taken >= out_budget {
                 break;
             }
@@ -111,7 +194,7 @@ pub fn expand_2hop_neighbors(
         }
 
         let mut in_taken = 0usize;
-        for (_, nb_uid) in in_ranked {
+        for (_, _, _, nb_uid) in in_ranked {
             if in_taken >= in_budget {
                 break;
             }

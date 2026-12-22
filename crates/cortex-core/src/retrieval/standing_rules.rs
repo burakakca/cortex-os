@@ -38,6 +38,7 @@ pub struct StandingWorkflowRule {
     pub reversibility: Reversibility,
     pub epistemic_status: EpistemicStatus,
     pub sensitivity: Sensitivity,
+    pub valid_from: String,
     pub wal_seq: u64,
     pub review_horizon_days: i64,
     pub review_due: bool,
@@ -97,6 +98,10 @@ pub fn collect_standing_workflow_rules(
     eligible.sort_by(|(a, _, _), (b, _, _)| {
         (a.reversibility != Reversibility::OneWayDoor)
             .cmp(&(b.reversibility != Reversibility::OneWayDoor))
+            .then_with(|| {
+                crate::util::parse_canonical_utc_sort_key(&b.valid_from)
+                    .cmp(&crate::util::parse_canonical_utc_sort_key(&a.valid_from))
+            })
             .then_with(|| Reverse(a.wal_seq).cmp(&Reverse(b.wal_seq)))
             .then_with(|| a.uid.as_str().cmp(b.uid.as_str()))
     });
@@ -121,6 +126,7 @@ pub fn collect_standing_workflow_rules(
             reversibility: n.reversibility,
             epistemic_status: n.epistemic_status,
             sensitivity: n.sensitivity,
+            valid_from: n.valid_from.clone(),
             wal_seq: n.wal_seq.max(1),
             review_horizon_days: n.review_horizon_days,
             review_due,
@@ -175,6 +181,7 @@ pub fn collect_bootstrap_constitutional_axioms(
                 reversibility: n.reversibility,
                 epistemic_status: n.epistemic_status,
                 sensitivity: n.sensitivity,
+                valid_from: n.valid_from.clone(),
                 wal_seq: n.wal_seq.max(1),
                 review_horizon_days: n.review_horizon_days,
                 review_due,

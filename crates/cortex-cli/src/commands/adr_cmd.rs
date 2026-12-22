@@ -34,7 +34,7 @@ use cortex_core::db::record_hitl_approval;
 use cortex_core::ipc_auth::constant_time_eq;
 use cortex_core::{
     adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
-    parse_markdown_adr, sign_adr_ssh_keygen, sync_supersedes_edges_idempotent,
+    parse_markdown_adr, sign_adr_ssh_keygen,
     verify_adr_signature, verify_adr_signatures_against_policy, verify_adr_veto_sshsig,
     verify_policy_lock_nofollow, CortexEngine, DecisionScopeTarget, EpistemicStatus, HitlAction,
     IndexedNode, MaintainersRegistry, NodeRecord, NodeType, PolicyLockfile, Reversibility,
@@ -671,7 +671,10 @@ fn propagate_adr_veto_to_sqlite(
     Ok(true)
 }
 
-fn notify_running_daemon_wal_sync(ws: &Path) {
+pub(super) fn notify_running_daemon_wal_sync(ws: &Path) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return;
+    }
     let sock = crate::ipc::resolve_default_socket_path();
     if !std::fs::symlink_metadata(&sock).is_ok_and(|m| !m.file_type().is_symlink()) {
         return;
@@ -1009,7 +1012,9 @@ pub fn cmd_adr_veto_with_options(opts: AdrVetoOptions) -> ExitCode {
         && let Some(ref engine) = engine_opt
     {
         let _ = engine.persist_snapshot();
-        notify_running_daemon_wal_sync(&ws);
+        if explicit_db.is_none() {
+            notify_running_daemon_wal_sync(&ws);
+        }
     }
 
     if emit_json {
@@ -1139,6 +1144,7 @@ fn evaluate_supersede_pair_conjunction(
 struct VerifiedMarkdownAdrStamp {
     stamp_hex: Option<String>,
     approvers: Vec<String>,
+    approver_sigs: Vec<(String, Option<String>)>,
     vetoers: Vec<String>,
 }
 
@@ -1161,6 +1167,7 @@ fn verify_markdown_adr_stamp_and_vetoers(
         return Ok(VerifiedMarkdownAdrStamp {
             stamp_hex: None,
             approvers: Vec::new(),
+            approver_sigs: Vec::new(),
             vetoers: Vec::new(),
         });
     };
@@ -1180,6 +1187,7 @@ fn verify_markdown_adr_stamp_and_vetoers(
         return Ok(VerifiedMarkdownAdrStamp {
             stamp_hex: None,
             approvers: Vec::new(),
+            approver_sigs: Vec::new(),
             vetoers: Vec::new(),
         });
     }
@@ -1228,9 +1236,58 @@ fn verify_markdown_adr_stamp_and_vetoers(
             audit.verdict.reason().unwrap_or("ADR vetoed by maintainer")
         ));
     }
+    let approvers: Vec<String> = audit.verified_approvers.into_iter().collect();
+    let approver_sigs: Vec<(String, Option<String>)> = approvers
+        .iter()
+        .map(|id| {
+            let sig = parsed
+                .frontmatter
+                .cortex_sigs
+                .iter()
+                .find(|e| {
+                    e.decision == cortex_core::maintainers::SignatureDecision::Approve
+                        && e.signer.trim() == id.as_str()
+                        && !e.sig.trim().is_empty()
+                        && verify_adr_signature(
+                            reg,
+                            expected_uid,
+                            &bound,
+                            &e.sig,
+                            Some(id.as_str()),
+                            now_iso,
+                        )
+                        .as_deref()
+                            == Some(id.as_str())
+                })
+                .map(|e| e.sig.clone())
+                .or_else(|| {
+                    parsed
+                        .frontmatter
+                        .cortex_sig
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .filter(|s| {
+                            verify_adr_signature(
+                                reg,
+                                expected_uid,
+                                &bound,
+                                s,
+                                Some(id.as_str()),
+                                now_iso,
+                            )
+                            .as_deref()
+                                == Some(id.as_str())
+                        })
+                        .map(ToOwned::to_owned)
+                });
+            (id.clone(), sig)
+        })
+        .collect();
     Ok(VerifiedMarkdownAdrStamp {
         stamp_hex: Some(stamp_lower),
-        approvers: audit.verified_approvers.into_iter().collect(),
+        approvers,
+        approver_sigs,
         vetoers: audit.verified_vetoers.into_iter().collect(),
     })
 }
@@ -1262,12 +1319,14 @@ fn query_verified_vetoers_for_nodes(
     vetoers.into_iter().collect()
 }
 
+type VerifiedApproverSigs = Vec<(String, Option<String>)>;
+
 fn verify_file_authorizes_supersede(
     raw: &str,
     expected_uid: &str,
     ctx: &SupersedeConjunctionCtx<'_>,
     db_vetoers: &[String],
-) -> Result<bool, String> {
+) -> Result<Option<VerifiedApproverSigs>, String> {
     let verified = verify_markdown_adr_stamp_and_vetoers(
         raw,
         expected_uid,
@@ -1276,7 +1335,7 @@ fn verify_file_authorizes_supersede(
         ctx.now_iso,
     )?;
     if verified.stamp_hex.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let mut all_vetoers: Vec<String> = db_vetoers.to_vec();
     for v in verified.vetoers {
@@ -1284,7 +1343,11 @@ fn verify_file_authorizes_supersede(
             all_vetoers.push(v);
         }
     }
-    evaluate_supersede_pair_conjunction(ctx, &verified.approvers, &all_vetoers)
+    if evaluate_supersede_pair_conjunction(ctx, &verified.approvers, &all_vetoers)? {
+        Ok(Some(verified.approver_sigs))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Record an ADR supersession (`by_uid` supersedes `old_uid`, `DF-08`, `M4`):
@@ -1369,11 +1432,14 @@ fn cmd_adr_supersede_inner(
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
-    // `M4`: Enforce `/dev/tty` human presence BEFORE mutating any file on disk (including `--file` mode!).
-    if let Err(msg) = verify_tty() {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
+    // Enforce `/dev/tty` human presence BEFORE mutating any file on disk (including `--file` mode!).
+    let verified_channel = match verify_tty() {
+        Ok(ch) => ch,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
 
     let ws = match resolve_workspace_or_cwd(workspace) {
         Ok(w) => w,
@@ -1406,6 +1472,7 @@ fn cmd_adr_supersede_inner(
     let mut file_updated = false;
     let mut updated_file_rel: Option<String> = None;
     let mut updated_file_raw: Option<String> = None;
+    let mut pending_file_write: Option<(PathBuf, String, String)> = None;
 
     if let Some(ref file_path) = file {
         let rel_path = match resolve_workspace_relative_md_path(&ws, file_path) {
@@ -1546,11 +1613,8 @@ fn cmd_adr_supersede_inner(
                 }
             }
         }
-        if wrote
-            && let Err(e) = write_regular_file_atomic_nofollow(&ws, &rel_path, &next_raw)
-        {
-            eprintln!("cortex adr supersede failed writing `{rel_str}`: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        if wrote {
+            pending_file_write = Some((rel_path, rel_str.clone(), next_raw.clone()));
         }
         file_updated = wrote;
         updated_file_rel = Some(rel_str);
@@ -1558,9 +1622,11 @@ fn cmd_adr_supersede_inner(
     }
 
     let mut edges_inserted = 0usize;
+    let mut old_deprecated = false;
     let audit_events_db = resolve_audit_events_db_if_available(explicit_db.as_deref());
     let ws_ns = resolve_workspace_namespace(&ws, None);
-    let should_sync_db = explicit_db.is_some() || file.is_none();
+    let uses_explicit_db = explicit_db.is_some();
+    let should_sync_db = uses_explicit_db || file.is_none();
     if should_sync_db {
         let engine = match open_local_cli_engine(explicit_db) {
             Ok(eng) => eng,
@@ -1569,7 +1635,7 @@ fn cmd_adr_supersede_inner(
                 return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
             }
         };
-        let conn = match engine.cortex_pool().acquire() {
+        let mut conn = match engine.cortex_pool().acquire() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("cortex adr supersede db error: {e}");
@@ -1645,6 +1711,7 @@ fn cmd_adr_supersede_inner(
         let db_vetoers =
             query_verified_vetoers_for_nodes(&conn, &by_node.namespace, &[by_trimmed, old_trimmed]);
 
+        let mut verified_team_approvals: Vec<(String, Option<String>)> = Vec::new();
         if let Some(reg) = reg_opt.as_ref() {
             let conj_ctx = SupersedeConjunctionCtx {
                 by_node: &by_node,
@@ -1657,12 +1724,16 @@ fn cmd_adr_supersede_inner(
                 policy_lock_opt: policy_lock_opt.as_ref(),
                 now_iso: &now_iso,
             };
-            // Uniform quorum-1 closure (`ADR-0004`) + cross-domain RBAC conjunction (`M4`):
-            // BOTH `by_node` and `old_node` must independently satisfy their policies!
+            // Uniform quorum-1 closure (`ADR-0004`) + cross-domain RBAC conjunction:
+            // BOTH `by_node` and `old_node` must independently satisfy their policies.
             let mut authorized = false;
             if let Some(ref raw_md) = updated_file_raw {
                 match verify_file_authorizes_supersede(raw_md, by_trimmed, &conj_ctx, &db_vetoers) {
-                    Ok(ok) => authorized = ok,
+                    Ok(Some(sigs)) => {
+                        verified_team_approvals = sigs;
+                        authorized = true;
+                    }
+                    Ok(None) => {}
                     Err(msg) => {
                         eprintln!("{msg}");
                         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
@@ -1692,10 +1763,15 @@ fn cmd_adr_supersede_inner(
                 {
                     match evaluate_supersede_pair_conjunction(
                         &conj_ctx,
-                        &[verified_id],
+                        std::slice::from_ref(&verified_id),
                         &db_vetoers,
                     ) {
-                        Ok(ok) => authorized = ok,
+                        Ok(ok) => {
+                            if ok {
+                                verified_team_approvals.push((verified_id, Some(sig)));
+                                authorized = true;
+                            }
+                        }
                         Err(msg) => {
                             eprintln!("{msg}");
                             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
@@ -1735,23 +1811,85 @@ fn cmd_adr_supersede_inner(
             }
         }
 
-        let edge_ts = monotonic_iso8601_after(&by_node.valid_from);
-        match sync_supersedes_edges_idempotent(
-            &conn,
-            engine.rcu(),
-            &by_node,
-            &[old_trimmed.to_string()],
-            &edge_ts,
-        ) {
-            Ok(n) => {
-                edges_inserted = n;
-                let _ = engine.persist_snapshot();
-            }
+        let mut_nonce = match cortex_core::generate_csprng_nonce_hex() {
+            Ok(n) => n,
             Err(e) => {
-                eprintln!("cortex adr supersede failed writing edge: {e}");
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                eprintln!("cortex adr supersede failed generating CSPRNG nonce: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+        let mut_id = format!("HITL-SUP-{}", &mut_nonce[..12]);
+        let supersede_reason = format!("superseded by {by_trimmed}");
+        let approvals: Vec<super::adr_supersede_link::RevokeApproval<'_>> =
+            if !verified_team_approvals.is_empty() {
+                verified_team_approvals
+                    .iter()
+                    .map(|(rev_id, sig_opt)| super::adr_supersede_link::RevokeApproval {
+                        reviewer_id: rev_id.as_str(),
+                        channel: "maintainer_sshsig",
+                        signature: sig_opt.as_deref(),
+                    })
+                    .collect()
+            } else {
+                vec![super::adr_supersede_link::RevokeApproval {
+                    reviewer_id: "local_human_cli",
+                    channel: &verified_channel,
+                    signature: None,
+                }]
+            };
+        let actor = signer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| verified_team_approvals.first().map(|(id, _)| id.as_str()))
+            .unwrap_or("local_human_adr_supersede");
+        let tx_req = super::adr_supersede_link::RevokeTxRequest {
+            namespace: &by_node.namespace,
+            target_uid: &old_node.uid,
+            superseded_by_uid: Some(&by_node.uid),
+            mut_id: &mut_id,
+            actor,
+            reason: &supersede_reason,
+            approvals: &approvals,
+            forbid_constitutional_target: true,
+        };
+        match super::adr_supersede_link::execute_atomic_revoke_tx(&mut conn, &tx_req) {
+            Ok(outcome) => {
+                if !outcome.already_deprecated {
+                    old_deprecated = true;
+                    if let Err(e) = engine.rcu().mark_deprecated_in_namespace(
+                        None,
+                        &outcome.updated_node.namespace,
+                        &outcome.updated_node.uid,
+                        outcome.updated_node.rowid_id,
+                        outcome.updated_node.wal_seq.max(0) as u64,
+                        &outcome.apply_ts,
+                    ) {
+                        eprintln!("cortex adr supersede failed updating RCU index: {e}");
+                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                    }
+                }
+                if let Some(edge) = outcome.inserted_edge.as_ref() {
+                    engine.rcu().apply_edge_mutation(edge);
+                    edges_inserted = 1;
+                }
+                let _ = engine.persist_snapshot();
+                if !uses_explicit_db {
+                    notify_running_daemon_wal_sync(&ws);
+                }
+            }
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return ExitCode::from(code);
             }
         }
+    }
+
+    if let Some((rel_path, rel_str, next_raw)) = pending_file_write
+        && let Err(e) = write_regular_file_atomic_nofollow(&ws, &rel_path, &next_raw)
+    {
+        eprintln!("cortex adr supersede failed writing `{rel_str}`: {e}");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
     if let Err(e) = append_governance_audit_entry(
@@ -1760,7 +1898,7 @@ fn cmd_adr_supersede_inner(
         "ADR_SUPERSEDE",
         Some(by_trimmed),
         &ws_ns,
-        json!({ "old_uid": old_trimmed, "by_uid": by_trimmed, "file": updated_file_rel, "file_updated": file_updated, "edges_inserted": edges_inserted }),
+        json!({ "old_uid": old_trimmed, "by_uid": by_trimmed, "file": updated_file_rel, "file_updated": file_updated, "edges_inserted": edges_inserted, "old_deprecated": old_deprecated }),
         &now_iso,
     ) {
         eprintln!("{e}");
@@ -1777,12 +1915,13 @@ fn cmd_adr_supersede_inner(
                 "file": updated_file_rel,
                 "file_updated": file_updated,
                 "edges_inserted": edges_inserted,
+                "old_deprecated": old_deprecated,
             })
         );
     } else {
         println!(
-            "cortex adr supersede: {} supersedes {} (file_updated={}, edges_inserted={})",
-            by_trimmed, old_trimmed, file_updated, edges_inserted
+            "cortex adr supersede: {} supersedes {} (file_updated={}, edges_inserted={}, old_deprecated={})",
+            by_trimmed, old_trimmed, file_updated, edges_inserted, old_deprecated
         );
     }
     ExitCode::from(EXIT_OK)
@@ -2249,7 +2388,7 @@ veto_roles = [\"frontend\"]
         // Insert SUPERSEDES edge in Repo A and pending HITL mutations for BOTH Repo A & Repo B `ADR-0001`.
         {
             let conn = eng.cortex_pool().acquire().unwrap();
-            let inserted = sync_supersedes_edges_idempotent(
+            let inserted = cortex_core::sync_supersedes_edges_idempotent(
                 &conn,
                 eng.rcu(),
                 &a2,

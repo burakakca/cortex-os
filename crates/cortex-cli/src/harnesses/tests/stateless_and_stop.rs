@@ -543,6 +543,7 @@ fn post_budget_dedup_scoped_isolation_and_symbol_doc_updates() {
             reversibility: "one_way_door".into(),
             sensitivity: "shareable".into(),
             omitted_clauses: 0,
+            ..Default::default()
         })
         .collect();
     let env = RecallEnvelopeData {
@@ -992,6 +993,7 @@ fn v36_p3_session_aliases_compaction_epoch_and_constitutional_dedup() {
             reversibility: "one_way_door".into(),
             sensitivity: "public".into(),
             omitted_clauses: 0,
+            ..Default::default()
         }],
         ..RecallEnvelopeData::default()
     };

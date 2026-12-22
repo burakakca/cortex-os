@@ -240,7 +240,23 @@ pub fn calibrate_constitution_from_answers(
         Reversibility::TwoWayDoor
     };
 
-    let [ax1_stmt, ax2_stmt, ax3_stmt] = Constitution::default_axiom_statements(lang);
+    let [ax1_a, ax2_a, ax3_a] = Constitution::default_axiom_statements(lang);
+    let [ax1_b, ax2_b, ax3_b] = if lang.eq_ignore_ascii_case("tr") {
+        [
+            "İzole iç ağ sınırları içinde iyimser yeniden denemeler ve parametreli dinamik sorgu oluşturuculara izin verilir; dışa açık ödeme ve kimlik doğrulama mutasyonları sıkı sınırlar gerektirir.",
+            "Güvenilir giriş ağ geçitlerinin arkasında sağlayıcıya özgü istemci kütüphanelerine ve ağ geçidi onaylı tenant başlıklarına izin verilir; doğrulanmamış dış çağrılardan gelen tenant kapsamına doğrudan güvenilmez.",
+            "Planlanan ürün hatları kararlı genişletme noktaları gerektirdiğinde erken eklenti soyutlamalarına izin verilir; çekirdek arayüzleri yalın ve açıkça belgelenmiş tut.",
+        ]
+    } else {
+        [
+            "Optimistic retries and parameterized dynamic query builders are permitted inside isolated private network boundaries; external-facing payment and auth mutations still require strict bounds.",
+            "Vendor-specific client libraries and gateway-validated tenant headers are permitted behind trusted ingress gateways; tenant scope must never be trusted directly from unauthenticated external callers.",
+            "Early plugin and extension abstractions are permitted when planned product lines require stable extension points; keep core interfaces minimal and explicitly documented.",
+        ]
+    };
+    let ax1_stmt = if answers[0] == 0 { ax1_a } else { ax1_b };
+    let ax2_stmt = if answers[1] == 0 { ax2_a } else { ax2_b };
+    let ax3_stmt = if answers[2] == 0 { ax3_a } else { ax3_b };
     let profile = profile_override
         .map(str::trim)
         .filter(|s| !s.is_empty())

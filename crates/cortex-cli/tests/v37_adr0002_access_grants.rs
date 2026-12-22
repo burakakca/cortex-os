@@ -2788,6 +2788,7 @@ fn tm33_active_grants_xml_escaping_budget_cap_subagent_strip_dedup_and_compactio
             reversibility: "one_way_door".into(),
             sensitivity: "public".into(),
             omitted_clauses: 0,
+            ..Default::default()
         }],
         ..RecallEnvelopeData::default()
     };

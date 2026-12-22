@@ -864,12 +864,18 @@ mod tests {
             "cosine": 0.96,
             "kind": "related_pending"
         }));
+        entries.push(serde_json::json!({
+            "uid": "AX-001",
+            "title": "Distributed side effects guard",
+            "cosine": 0.92,
+            "kind": "constitutional"
+        }));
         let raw = serde_json::to_string(&entries).unwrap();
         let mut ev = evidence_fixture("Body rule.", "Title rule", "corroborated");
         ev.related_candidates_json = Some(&raw);
         let lines = format_approve_review_evidence(&ev);
 
-        // Verified rules are capped at 8 (`+2 more`), yet ALL 4 governance-critical kinds appear!
+        // Verified rules are capped at 8 (`+2 more`), yet ALL 5 governance-critical kinds appear!
         assert!(lines.iter().any(|l| l.contains("RULE-VER-08")));
         assert!(!lines.iter().any(|l| l.contains("RULE-VER-09")));
         assert!(lines.iter().any(|l| l.contains("(+2 more)")), "{lines:?}");
@@ -882,6 +888,10 @@ mod tests {
         assert!(
             lines.iter().any(|l| l.contains("[related_pending] PROV-SHADOW-SIB1 (mutation=HITL-SHADOW-sib1, cos=0.96): Pending sibling 5s timeout")),
             "related_pending must surface mutation_id and title: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("[constitutional] AX-001")),
+            "constitutional overlap must bypass verified-rule cap: {lines:?}"
         );
     }
 
