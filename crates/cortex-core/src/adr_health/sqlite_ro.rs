@@ -13,7 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 #[derive(Debug)]
-pub(crate) enum OpenRoOutcome {
+pub enum OpenRoOutcome {
     Opened(Connection),
     Absent,
     SandboxRestricted(String),
@@ -101,7 +101,7 @@ fn inspect_sqlite_sidecar(path: &Path, expected_euid: u32) -> Result<bool, Sidec
 /// - When `<db>-wal` (even `0` bytes) or `<db>-shm` exists: opens `SQLITE_OPEN_READ_ONLY` +
 ///   `PRAGMA query_only = ON` when `allow_shm_create` is `true` OR `<db>-shm` already exists;
 ///   otherwise returns `OpenRoOutcome::Unreadable` with strictly `0` files created.
-pub(crate) fn open_sqlite_readonly_wal_safe(
+pub fn open_sqlite_readonly_wal_safe(
     db_path: &Path,
     expected_euid: u32,
     allow_shm_create: bool,
@@ -149,7 +149,12 @@ pub(crate) fn open_sqlite_readonly_wal_safe(
                 ));
             }
             Ok(pm) => {
-                if pm.file_type().is_symlink() || !pm.is_dir() {
+                let is_allowed_os_root =
+                    pm.file_type().is_symlink() && crate::fs_safe::is_macos_os_root_symlink(parent);
+                if (!is_allowed_os_root && pm.file_type().is_symlink())
+                    || (!is_allowed_os_root && !pm.is_dir())
+                    || (is_allowed_os_root && !parent.is_dir())
+                {
                     return OpenRoOutcome::Tamper(format!(
                         "POLICY_TAMPER_DETECTED: SQLite parent `{}` must be a real non-symlink directory",
                         parent.display()

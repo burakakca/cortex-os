@@ -9,14 +9,17 @@
 #![forbid(unsafe_code)]
 
 mod adr_scan;
+mod axiom_coherence;
 mod churn;
 mod citations;
 mod conflicts;
 mod db_sync;
+pub mod review_support;
 mod scip_drift;
 mod sqlite_ro;
 mod workspace_files;
 
+pub use sqlite_ro::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
 pub use workspace_files::{is_os_sandbox_eperm_io, is_os_sandbox_eperm_msg};
 
 use crate::adr_id::derive_canonical_adr_fallback_uid;
@@ -47,6 +50,9 @@ pub const CODE_ADR_DRIFTED_SYMBOLS: &str = "ADR_DRIFTED_SYMBOLS";
 pub const CODE_ADR_REVIEW_DUE: &str = "ADR_REVIEW_DUE";
 pub const CODE_ADR_CHURN_STALE: &str = "ADR_CHURN_STALE";
 pub const CODE_ADR_UNIT_PARAM_CONFLICT: &str = "ADR_UNIT_PARAM_CONFLICT";
+pub const CODE_AXIOM_DUPLICATE_ID: &str = "AXIOM_DUPLICATE_ID";
+pub const CODE_AXIOM_UNIT_CONFLICT: &str = "AXIOM_UNIT_CONFLICT";
+pub const CODE_AXIOM_NEAR_DUPLICATE: &str = "AXIOM_NEAR_DUPLICATE";
 
 pub const DEFAULT_CHURN_MIN_AGE_DAYS: i64 = 30;
 pub const DEFAULT_CHURN_COMMIT_THRESHOLD: usize = 25;
@@ -691,6 +697,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     findings.extend(churn_outcome.findings);
 
     conflicts::check_unit_param_conflicts(&parsed_adrs, &ws_ctx, &mut findings);
+    axiom_coherence::check_constitution_axiom_coherence(&ws_ctx, &mut findings);
 
     // Deterministic sort across all findings.
     findings.sort_by(|a, b| {

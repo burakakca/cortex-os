@@ -19,11 +19,11 @@ use std::collections::{BTreeSet, HashSet};
 const MIN_SUBJECT_OVERLAP_COEFF: f64 = 0.45;
 const MIN_TOKEN_CHARS: usize = 4;
 
-struct UnitBearingClause {
-    tokens: HashSet<String>,
-    code_tokens: HashSet<String>,
-    ms_values: BTreeSet<u64>,
-    byte_values: BTreeSet<u64>,
+pub(super) struct UnitBearingClause {
+    pub(super) tokens: HashSet<String>,
+    pub(super) code_tokens: HashSet<String>,
+    pub(super) ms_values: BTreeSet<u64>,
+    pub(super) byte_values: BTreeSet<u64>,
 }
 
 fn is_ambiguous_unit_span(nfc: &str, start: usize, end: usize) -> bool {
@@ -84,73 +84,74 @@ fn is_si_iec_same_nominal_set(vals_a: &BTreeSet<u64>, vals_b: &BTreeSet<u64>) ->
             .all(|(&va, &vb)| va == vb || is_si_iec_same_nominal(va, vb))
 }
 
-fn extract_unit_bearing_clauses(body: &str) -> Vec<UnitBearingClause> {
-    let clauses =
-        extract_decision_clauses_with_heading(body, is_strict_normative_decision_heading);
-    let mut out = Vec::new();
-
-    for clause in clauses {
-        let nfc = nfc_cow(&clause.text);
-        let raw_spans = find_canonical_unit_spans(&nfc);
-        let spans: Vec<(usize, usize, CanonicalUnitParam)> = raw_spans
-            .into_iter()
-            .filter(|&(s, e, _)| !is_ambiguous_unit_span(&nfc, s, e))
-            .collect();
-        if spans.is_empty() {
-            continue;
-        }
-
-        let mut ms_values = BTreeSet::new();
-        let mut byte_values = BTreeSet::new();
-        let mut stripped = String::with_capacity(nfc.len());
-        let mut cursor = 0usize;
-        for (start, end, param) in &spans {
-            if *start >= cursor {
-                stripped.push_str(&nfc[cursor..*start]);
-                stripped.push(' ');
-                cursor = *end;
-            }
-            match param.base_unit {
-                "ms" => {
-                    ms_values.insert(param.base_value);
-                }
-                "B" => {
-                    byte_values.insert(param.base_value);
-                }
-                _ => {}
-            }
-        }
-        if cursor < nfc.len() {
-            stripped.push_str(&nfc[cursor..]);
-        }
-
-        if ms_values.is_empty() && byte_values.is_empty() {
-            continue;
-        }
-
-        let token_map = extract_distill_tokens_with_flags(&stripped);
-        let mut tokens = HashSet::new();
-        let mut code_tokens = HashSet::new();
-        for (tok, (is_code, _is_acr)) in token_map {
-            if is_code || tok.chars().count() >= MIN_TOKEN_CHARS {
-                if is_code {
-                    code_tokens.insert(tok.clone());
-                }
-                tokens.insert(tok);
-            }
-        }
-        if tokens.is_empty() {
-            continue;
-        }
-        out.push(UnitBearingClause {
-            tokens,
-            code_tokens,
-            ms_values,
-            byte_values,
-        });
+pub(super) fn extract_unit_bearing_clause_from_text(text: &str) -> Option<UnitBearingClause> {
+    let nfc = nfc_cow(text);
+    let raw_spans = find_canonical_unit_spans(&nfc);
+    let spans: Vec<(usize, usize, CanonicalUnitParam)> = raw_spans
+        .into_iter()
+        .filter(|&(s, e, _)| !is_ambiguous_unit_span(&nfc, s, e))
+        .collect();
+    if spans.is_empty() {
+        return None;
     }
 
-    out
+    let mut ms_values = BTreeSet::new();
+    let mut byte_values = BTreeSet::new();
+    let mut stripped = String::with_capacity(nfc.len());
+    let mut cursor = 0usize;
+    for (start, end, param) in &spans {
+        if *start >= cursor {
+            stripped.push_str(&nfc[cursor..*start]);
+            stripped.push(' ');
+            cursor = *end;
+        }
+        match param.base_unit {
+            "ms" => {
+                ms_values.insert(param.base_value);
+            }
+            "B" => {
+                byte_values.insert(param.base_value);
+            }
+            _ => {}
+        }
+    }
+    if cursor < nfc.len() {
+        stripped.push_str(&nfc[cursor..]);
+    }
+
+    if ms_values.is_empty() && byte_values.is_empty() {
+        return None;
+    }
+
+    let token_map = extract_distill_tokens_with_flags(&stripped);
+    let mut tokens = HashSet::new();
+    let mut code_tokens = HashSet::new();
+    for (tok, (is_code, _is_acr)) in token_map {
+        if is_code || tok.chars().count() >= MIN_TOKEN_CHARS {
+            if is_code {
+                code_tokens.insert(tok.clone());
+            }
+            tokens.insert(tok);
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(UnitBearingClause {
+        tokens,
+        code_tokens,
+        ms_values,
+        byte_values,
+    })
+}
+
+pub(super) fn extract_unit_bearing_clauses(body: &str) -> Vec<UnitBearingClause> {
+    let clauses =
+        extract_decision_clauses_with_heading(body, is_strict_normative_decision_heading);
+    clauses
+        .iter()
+        .filter_map(|clause| extract_unit_bearing_clause_from_text(&clause.text))
+        .collect()
 }
 
 fn adr_supersedes_other(a: &ParsedLocalAdr, b: &ParsedLocalAdr) -> bool {
@@ -193,7 +194,7 @@ fn adrs_have_overlapping_scope(
     globs_a.iter().any(|g| globs_b.contains(g))
 }
 
-fn clauses_share_subject(a: &UnitBearingClause, b: &UnitBearingClause) -> bool {
+pub(super) fn clauses_share_subject(a: &UnitBearingClause, b: &UnitBearingClause) -> bool {
     let min_len = a.tokens.len().min(b.tokens.len());
     if min_len == 0 {
         return false;
@@ -208,7 +209,7 @@ fn clauses_share_subject(a: &UnitBearingClause, b: &UnitBearingClause) -> bool {
     (shared_count >= 2 || shared_code >= 1) && overlap_coeff >= MIN_SUBJECT_OVERLAP_COEFF
 }
 
-fn sets_conflict_for_dimension(
+pub(super) fn sets_conflict_for_dimension(
     base_unit: &'static str,
     vals_a: &BTreeSet<u64>,
     vals_b: &BTreeSet<u64>,
@@ -239,7 +240,7 @@ fn sets_conflict_for_dimension(
     true
 }
 
-fn format_unit_set(vals: &BTreeSet<u64>, unit: &str) -> String {
+pub(super) fn format_unit_set(vals: &BTreeSet<u64>, unit: &str) -> String {
     vals.iter()
         .map(|v| format!("{v}{unit}"))
         .collect::<Vec<_>>()

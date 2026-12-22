@@ -14,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use yaml_emit::render_frontmatter_yaml_lite_compatible;
 
 const ADR_O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
@@ -36,7 +36,10 @@ pub struct AdrStampReport {
 
 fn run_git_lines(workspace_root: &Path, args: &[&str]) -> io::Result<Vec<String>> {
     let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .current_dir(workspace_root)
+        .args(["-c", "core.quotePath=false"])
         .args(args)
         .output()?;
     if !out.status.success() {
@@ -59,6 +62,47 @@ fn run_git_lines(workspace_root: &Path, args: &[&str]) -> io::Result<Vec<String>
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect())
+}
+
+/// Read the exact staged Git index blob (`:0:<rel_str>`) streaming bounded to [`MAX_ADR_FILE_BYTES`].
+pub(crate) fn read_staged_git_blob(workspace_root: &Path, rel_str: &str) -> io::Result<Vec<u8>> {
+    let spec = format!(":0:{rel_str}");
+    let mut child = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(workspace_root)
+        .args(["show", &spec])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take((MAX_ADR_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+    }
+    if buf.len() > MAX_ADR_FILE_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged ADR blob exceeds 512 KiB safety bound",
+        ));
+    }
+    let mut err_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(4096).read_to_end(&mut err_buf);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err_buf);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed reading staged Git blob `{spec}`: {}", stderr.trim()),
+        ));
+    }
+    Ok(buf)
 }
 
 pub(crate) fn verify_safe_relative_md_path(rel: &str) -> io::Result<&Path> {
@@ -179,15 +223,47 @@ pub(crate) fn write_regular_file_atomic_nofollow(
     rel_path: &Path,
     content: &str,
 ) -> io::Result<()> {
+    let euid = current_euid();
+    let ws_meta = fs::symlink_metadata(workspace_root)?;
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() || ws_meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "POLICY_TAMPER_DETECTED: workspace root failed symlink/ownership check before write",
+        ));
+    }
+    let comps: Vec<_> = rel_path.components().collect();
+    let mut cur = workspace_root.to_path_buf();
+    for comp in &comps[..comps.len().saturating_sub(1)] {
+        cur.push(comp);
+        let meta = fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "POLICY_TAMPER_DETECTED: ADR ancestor directory is symlink or foreign UID: {}",
+                    cur.display()
+                ),
+            ));
+        }
+    }
     let full_path = workspace_root.join(rel_path);
     let parent = full_path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "ADR path missing parent directory")
     })?;
-    let stem = full_path
+    let raw_stem = full_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("adr.md");
-    let tmp_path = parent.join(format!(".{stem}.cortex-stamp.{}.tmp", std::process::id()));
+    let stem = {
+        let mut end = raw_stem.len().min(64);
+        while end > 0 && !raw_stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 { "adr.md" } else { &raw_stem[..end] }
+    };
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
+        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
+    let tmp_path = parent.join(format!(".{stem}.cortex-stamp.{}.tmp", &nonce[..16]));
 
     let mut opts = OpenOptions::new();
     opts.write(true)
@@ -199,7 +275,29 @@ pub(crate) fn write_regular_file_atomic_nofollow(
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(&tmp_path, &full_path)
+    // Re-verify parent directory and target before atomic rename to prevent symlink swaps.
+    let parent_meta = fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() || parent_meta.uid() != euid {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "POLICY_TAMPER_DETECTED: ADR parent directory changed to symlink before rename",
+        ));
+    }
+    if let Ok(target_meta) = fs::symlink_metadata(&full_path)
+        && (target_meta.file_type().is_symlink() || !target_meta.is_file() || target_meta.uid() != euid)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "POLICY_TAMPER_DETECTED: ADR target became symlink or non-regular before rename",
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &full_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Split optional `--- ... ---` YAML frontmatter from Markdown body.
@@ -854,40 +952,104 @@ pub fn stamp_staged_adr_files(workspace_root: &Path, now_iso: &str) -> io::Resul
     stamp_staged_adr_files_with_sig(workspace_root, now_iso, None, None)
 }
 
-/// Preflight all staged `.md` ADR files strictly read-only (`O_NOFOLLOW`), enforcing
-/// partial-staging, `_cortex/adr.lock` quarantine, `is_valid_adr_uid`, and intra-batch
-/// case-insensitive UID uniqueness before prompting `/dev/tty` or touching SQLite or disk.
-pub(crate) fn preflight_staged_adrs_for_stamp(
+/// Verified staged `.md` file snapshot read via `O_NOFOLLOW` and confirmed byte-identical to
+/// the staged Git index blob (`:0:<rel_path>`).
+#[derive(Debug, Clone)]
+pub(crate) struct StagedAdrRawItem {
+    pub relative_path: String,
+    pub raw_md: String,
+    pub raw_blake3: String,
+}
+
+/// Stamped ADR output carrying both metadata and the exact rendered Markdown document so
+/// post-stamp SQLite sync consumes the verified in-memory bytes without a redundant disk read.
+#[derive(Debug, Clone)]
+pub(crate) struct StampedAdrWithDoc {
+    pub item: StampedAdrItem,
+    pub rendered_doc: String,
+}
+
+/// Collect and read all staged `.md` files via `O_NOFOLLOW`, verifying partial-staging absence,
+/// `_cortex/adr.lock` quarantine absence, and byte equality with the Git index blob (`:0:<rel>`).
+pub(crate) fn collect_staged_adrs_raw_verified(
     workspace_root: &Path,
-) -> io::Result<Vec<crate::commands::adr_sync_guard::IncomingAdrSnapshot>> {
+) -> io::Result<Vec<StagedAdrRawItem>> {
     let staged_md = collect_staged_md_files(workspace_root, "cortex adr stamp --staged")?;
     lock_guard::ensure_staged_adrs_not_lock_quarantined(workspace_root, &staged_md)?;
 
-    let mut seen_upper: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut snapshots = Vec::with_capacity(staged_md.len());
-    for rel_str in &staged_md {
-        let rel_path = verify_safe_relative_md_path(rel_str)?;
-        let raw = read_regular_file_nofollow(workspace_root, rel_path)?;
-        let snap = crate::commands::adr_sync_guard::build_incoming_adr_snapshot(
-            &raw,
-            rel_path,
-            None,
-            true,
-        )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let upper = snap.uid.to_ascii_uppercase();
-        if let Some(prev_rel) = seen_upper.insert(upper, rel_str.clone()) {
+    let mut items = Vec::with_capacity(staged_md.len());
+    for rel_str in staged_md {
+        let rel_path = verify_safe_relative_md_path(&rel_str)?;
+        let raw_md = read_regular_file_nofollow(workspace_root, rel_path)?;
+        let staged_blob = read_staged_git_blob(workspace_root, &rel_str)?;
+        if raw_md.as_bytes() != staged_blob.as_slice() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "ADR_UID_COLLISION: duplicate staged ADR UID `{}` across `{prev_rel}` and `{rel_str}`; generate a fresh UID via `cortex adr new-id`",
-                    snap.uid
+                    "PARTIAL_STAGING_DETECTED: working-tree `{rel_str}` differs from staged Git index blob; stage all changes cleanly before `cortex adr stamp --staged`"
                 ),
             ));
         }
-        snapshots.push(snap);
+        let raw_blake3 = blake3::hash(raw_md.as_bytes()).to_hex().to_string();
+        items.push(StagedAdrRawItem {
+            relative_path: rel_str,
+            raw_md,
+            raw_blake3,
+        });
     }
-    Ok(snapshots)
+    Ok(items)
+}
+
+/// Stamp a pre-verified in-memory batch of staged ADR files directly (zero re-reads from disk
+/// between TOCTOU verification and stamping), returning each item alongside its exact rendered
+/// Markdown document.
+pub(crate) fn stamp_verified_adr_batch_with_sig(
+    workspace_root: &Path,
+    verified_items: &[StagedAdrRawItem],
+    now_iso: &str,
+    signer: Option<&str>,
+    sign_key: Option<&Path>,
+) -> io::Result<Vec<StampedAdrWithDoc>> {
+    let mut seen_upper: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut prepared: Vec<(String, String, String, String)> =
+        Vec::with_capacity(verified_items.len());
+    for entry in verified_items {
+        let _ = verify_safe_relative_md_path(&entry.relative_path)?;
+        let (stamped_doc, uid, body_blake3) = stamp_markdown_document_with_sig(
+            &entry.raw_md,
+            &entry.relative_path,
+            now_iso,
+            signer,
+            sign_key,
+        )?;
+        let upper = uid.to_ascii_uppercase();
+        if let Some(prev_rel) = seen_upper.insert(upper, entry.relative_path.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ADR_UID_COLLISION: duplicate staged ADR UID `{uid}` across `{prev_rel}` and `{}`; generate a fresh UID via `cortex adr new-id`",
+                    entry.relative_path
+                ),
+            ));
+        }
+        prepared.push((entry.relative_path.clone(), stamped_doc, uid, body_blake3));
+    }
+
+    let mut results = Vec::with_capacity(prepared.len());
+    for (rel_str, stamped_doc, uid, body_blake3) in prepared {
+        let rel_path = verify_safe_relative_md_path(&rel_str)?;
+        write_regular_file_atomic_nofollow(workspace_root, rel_path, &stamped_doc)?;
+        git_add_relative_path(workspace_root, &rel_str)?;
+        results.push(StampedAdrWithDoc {
+            item: StampedAdrItem {
+                relative_path: rel_str,
+                uid,
+                body_blake3,
+            },
+            rendered_doc: stamped_doc,
+        });
+    }
+    Ok(results)
 }
 
 /// Stamp staged `.md` ADR files with optional `--signer` / `--sign-key` signature attachment.
@@ -898,41 +1060,12 @@ pub fn stamp_staged_adr_files_with_sig(
     signer: Option<&str>,
     sign_key: Option<&Path>,
 ) -> io::Result<AdrStampReport> {
-    let staged_md = collect_staged_md_files(workspace_root, "cortex adr stamp --staged")?;
-    lock_guard::ensure_staged_adrs_not_lock_quarantined(workspace_root, &staged_md)?;
-
-    let mut seen_upper: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut prepared: Vec<(String, String, String, String)> = Vec::with_capacity(staged_md.len());
-    for rel_str in &staged_md {
-        let rel_path = verify_safe_relative_md_path(rel_str)?;
-        let raw = read_regular_file_nofollow(workspace_root, rel_path)?;
-        let (stamped_doc, uid, body_blake3) =
-            stamp_markdown_document_with_sig(&raw, rel_str, now_iso, signer, sign_key)?;
-        let upper = uid.to_ascii_uppercase();
-        if let Some(prev_rel) = seen_upper.insert(upper, rel_str.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "ADR_UID_COLLISION: duplicate staged ADR UID `{uid}` across `{prev_rel}` and `{rel_str}`; generate a fresh UID via `cortex adr new-id`"
-                ),
-            ));
-        }
-        prepared.push((rel_str.clone(), stamped_doc, uid, body_blake3));
-    }
-
-    let mut items = Vec::with_capacity(prepared.len());
-    for (rel_str, stamped_doc, uid, body_blake3) in prepared {
-        let rel_path = verify_safe_relative_md_path(&rel_str)?;
-        write_regular_file_atomic_nofollow(workspace_root, rel_path, &stamped_doc)?;
-        git_add_relative_path(workspace_root, &rel_str)?;
-        items.push(StampedAdrItem {
-            relative_path: rel_str,
-            uid,
-            body_blake3,
-        });
-    }
-
-    Ok(AdrStampReport { stamped: items })
+    let verified_items = collect_staged_adrs_raw_verified(workspace_root)?;
+    let results =
+        stamp_verified_adr_batch_with_sig(workspace_root, &verified_items, now_iso, signer, sign_key)?;
+    Ok(AdrStampReport {
+        stamped: results.into_iter().map(|r| r.item).collect(),
+    })
 }
 
 /// Sign and attach a domain-separated `cortex-adr-veto-v1` veto to a single ADR file inside

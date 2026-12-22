@@ -107,12 +107,39 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
     allow_restamp: bool,
 ) -> Result<(), String> {
     let raw_md = read_nofollow_utf8_bounded(md_full_path, 1024 * 1024)?;
-    let parsed = parse_markdown_adr(&raw_md)?;
-    let incoming = build_incoming_adr_snapshot(&raw_md, md_full_path, Some(uid), false)?;
+    sync_and_approve_locally_stamped_adr_from_raw(
+        engine,
+        md_full_path,
+        &raw_md,
+        uid,
+        ns,
+        now_iso,
+        verified_channel,
+        registry_opt,
+        policy_lock_opt,
+        allow_restamp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
+    engine: &CortexEngine,
+    md_full_path: &Path,
+    raw_md: &str,
+    uid: &str,
+    ns: &str,
+    now_iso: &str,
+    verified_channel: &str,
+    registry_opt: Option<&MaintainersRegistry>,
+    policy_lock_opt: Option<&PolicyLockfile>,
+    allow_restamp: bool,
+) -> Result<(), String> {
+    let parsed = parse_markdown_adr(raw_md)?;
+    let incoming = build_incoming_adr_snapshot(raw_md, md_full_path, Some(uid), false)?;
     let short_hex = short_nonce_hex();
 
     let verified_stamp_opt =
-        verify_stamped_body_blake3(&raw_md, &parsed.body, &parsed.frontmatter);
+        verify_stamped_body_blake3(raw_md, &parsed.body, &parsed.frontmatter);
 
     // Unified ADR-0004 authority check (multi-sig + RBAC + veto + policy.lock.json floor +
     // uniform quorum-1 closure: when `maintainers.toml` exists, unsigned `/dev/tty` NEVER counts).

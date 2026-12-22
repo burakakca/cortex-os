@@ -620,6 +620,8 @@ pub fn run_init_with_template(
         None
     };
 
+    let has_policy_lock =
+        write_policy_lock || fs::symlink_metadata(ws.join(POLICY_LOCK_FILENAME)).is_ok();
     let mode_str = if is_contributor { "oss_contributor" } else { "standard" };
     if args.json {
         let mut payload = json!({
@@ -653,6 +655,21 @@ pub fn run_init_with_template(
             active_external_host.as_str(),
             active_git_local_write.as_str(),
         );
+        if !is_contributor {
+            if preset_opt.is_none() && repo_constitution.preset.is_none() {
+                let lock_flag = if has_policy_lock {
+                    " --write-policy-lock"
+                } else {
+                    ""
+                };
+                println!(
+                    "  presets: choose an archetype via `cortex init --preset <web-saas|systems-security|library-sdk|data-ml|minimal>{lock_flag}` or customize `_genesis/constitution.yaml`."
+                );
+            }
+            println!(
+                "  packs: browse opt-in built-in starter rule packs via `cortex rules pack list --builtin`."
+            );
+        }
         if let Some(ref rep) = bootstrap_report {
             println!(
                 "  bootstrap: generated {} files for target `{}`",

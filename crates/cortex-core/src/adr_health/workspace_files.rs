@@ -9,7 +9,7 @@ pub(crate) use super::adr_scan::{
     scan_external_decisions_uids_nofollow,
 };
 pub(crate) use super::sqlite_ro::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
-use crate::exocortex::Constitution;
+use crate::exocortex::{Constitution, ConstitutionAxiom};
 use crate::grants::{GrantTier, OperationKind, classify_raw_rel_segments_for_op};
 use crate::maintainers::MaintainersRegistry;
 use crate::path_policy_glob::RepoPathPolicy;
@@ -70,6 +70,7 @@ pub(crate) struct WorkspaceContext {
     pub(crate) adr_files: Vec<RawAdrFile>,
     pub(crate) external_decision_uids: HashSet<String>,
     pub(crate) constitution_axiom_ids: HashSet<String>,
+    pub(crate) constitution_axioms: Vec<ConstitutionAxiom>,
     pub(crate) tracked_files: Vec<String>,
     pub(crate) tracked_set: HashSet<String>,
     pub(crate) tracked_top_dirs: HashSet<String>,
@@ -375,25 +376,29 @@ pub(crate) fn collect_workspace_context(
         scan_external_decisions_uids_nofollow(&canon_ws_root, expected_euid, strictly_local)?;
 
     let mut governance_sandbox_restricted = ext_sandbox_restricted;
-    let constitution_axiom_ids = match Constitution::load_from_workspace(&canon_ws_root) {
-        Ok((c, true)) => c
-            .axioms
-            .into_iter()
-            .map(|a| a.id.trim().to_ascii_uppercase())
-            .filter(|id| !id.is_empty())
-            .collect::<HashSet<_>>(),
-        Ok((_, false)) => HashSet::new(),
-        Err(e) if is_os_sandbox_eperm_io(&e) || is_os_sandbox_eperm_msg(&e.to_string()) => {
-            governance_sandbox_restricted = true;
-            HashSet::new()
-        }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            return Err(AdrHealthError::Tamper(format!(
-                "POLICY_TAMPER_DETECTED: {e}"
-            )));
-        }
-        Err(_) => HashSet::new(),
-    };
+    let (constitution_axiom_ids, constitution_axioms) =
+        match Constitution::load_from_workspace(&canon_ws_root) {
+            Ok((c, true)) => {
+                let ids = c
+                    .axioms
+                    .iter()
+                    .map(|a| a.id.trim().to_ascii_uppercase())
+                    .filter(|id| !id.is_empty())
+                    .collect::<HashSet<_>>();
+                (ids, c.axioms)
+            }
+            Ok((_, false)) => (HashSet::new(), Vec::new()),
+            Err(e) if is_os_sandbox_eperm_io(&e) || is_os_sandbox_eperm_msg(&e.to_string()) => {
+                governance_sandbox_restricted = true;
+                (HashSet::new(), Vec::new())
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(AdrHealthError::Tamper(format!(
+                    "POLICY_TAMPER_DETECTED: {e}"
+                )));
+            }
+            Err(_) => (HashSet::new(), Vec::new()),
+        };
 
     let policy_lock = match verify_policy_lock_nofollow(&canon_ws_root) {
         Ok(l) => l,
@@ -453,6 +458,7 @@ pub(crate) fn collect_workspace_context(
         adr_files,
         external_decision_uids,
         constitution_axiom_ids,
+        constitution_axioms,
         tracked_files,
         tracked_set,
         tracked_top_dirs,

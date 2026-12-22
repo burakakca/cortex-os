@@ -7,6 +7,7 @@ use super::adr_cmd::short_nonce_hex;
 use super::governance::append_governance_audit_entry;
 use super::governance::sig_verify::MAINTAINER_VETO_SSHSIG_CHANNEL;
 use crate::serve::monotonic_iso8601_after;
+use cortex_core::adr_health::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
 use cortex_core::db::{
     approve_hitl_mutation, get_node_by_namespace_and_uid, list_nodes_by_namespace_and_uid_ci,
     record_hitl_approval, request_hitl_mutation_for_namespace,
@@ -18,10 +19,8 @@ use cortex_core::{
     derive_canonical_adr_fallback_uid, extract_path_globs_from_text, is_valid_adr_uid,
     parse_markdown_adr,
 };
-use rusqlite::{Connection, OpenFlags, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde_json::json;
-use std::fs;
-use std::io;
 use std::path::Path;
 
 /// Canonical parsed ADR snapshot used for collision comparison and SQLite sync.
@@ -238,68 +237,21 @@ pub(crate) fn evaluate_adr_stamp_collision_on_conn(
     Ok(CollisionVerdict::RestampHumanVerified(existing))
 }
 
-fn percent_encode_sqlite_uri_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len() + 16);
-    for b in raw.bytes() {
-        match b {
-            b'%' => out.push_str("%25"),
-            b'?' => out.push_str("%3F"),
-            b'#' => out.push_str("%23"),
-            _ => out.push(b as char),
-        }
-    }
-    out
-}
-
 fn open_db_readonly_zero_sidecar(db_path: &Path) -> Result<Option<Connection>, CollisionError> {
     if let Err(msg) = cortex_core::verify_no_symlink_chain_full(db_path) {
         return Err(CollisionError::Tamper(msg));
     }
-    let meta = match fs::symlink_metadata(db_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(CollisionError::Storage(format!(
-                "failed inspecting database `{}`: {e}",
+    match open_sqlite_readonly_wal_safe(db_path, crate::ipc::current_euid(), false) {
+        OpenRoOutcome::Opened(conn) => Ok(Some(conn)),
+        OpenRoOutcome::Absent => Ok(None),
+        OpenRoOutcome::Tamper(msg) => Err(CollisionError::Tamper(msg)),
+        OpenRoOutcome::SandboxRestricted(msg) | OpenRoOutcome::Unreadable(msg) => {
+            Err(CollisionError::Storage(format!(
+                "failed opening database `{}` read-only for collision preflight: {msg}",
                 db_path.display()
-            )));
+            )))
         }
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(CollisionError::Tamper(format!(
-            "POLICY_TAMPER_DETECTED: database path `{}` must be a regular non-symlink file",
-            db_path.display()
-        )));
     }
-
-    let wal_path = Path::new(&format!("{}-wal", db_path.display())).to_path_buf();
-    let wal_present = fs::symlink_metadata(&wal_path).is_ok();
-    let conn = if wal_present {
-        Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    } else {
-        let uri = format!(
-            "file:{}?mode=ro&immutable=1",
-            percent_encode_sqlite_uri_path(db_path)
-        );
-        Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    }
-    .map_err(|e| {
-        CollisionError::Storage(format!(
-            "failed opening database `{}` read-only for collision preflight: {e}",
-            db_path.display()
-        ))
-    })?;
-    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;");
-    Ok(Some(conn))
 }
 
 /// Execute zero-sidecar read-only preflight collision checks across all staged ADRs before

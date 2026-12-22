@@ -50,6 +50,14 @@ use std::path::{Path, PathBuf};
 impl MaintainersRegistry {
     /// Load `<workspace_root>/_genesis/maintainers.toml` via `O_NOFOLLOW | O_NONBLOCK`.
     pub fn load_from_workspace_nofollow(workspace_root: &Path) -> io::Result<Option<Self>> {
+        Ok(Self::load_from_workspace_nofollow_with_blake3(workspace_root)?.map(|(reg, _)| reg))
+    }
+
+    /// Load `<workspace_root>/_genesis/maintainers.toml` via `O_NOFOLLOW | O_NONBLOCK` and return
+    /// the parsed registry together with the exact raw-file `BLAKE3` digest from the same read.
+    pub fn load_from_workspace_nofollow_with_blake3(
+        workspace_root: &Path,
+    ) -> io::Result<Option<(Self, [u8; 32])>> {
         let genesis = workspace_root.join("_genesis");
         match fs::symlink_metadata(&genesis) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -97,11 +105,12 @@ impl MaintainersRegistry {
                 "_genesis/maintainers.toml read exceeded 64 KiB cap",
             ));
         }
+        let raw_digest = *blake3::hash(&buf).as_bytes();
         let text =
             String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let parsed = Self::from_toml_str(&text)
             .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-        Ok(Some(parsed))
+        Ok(Some((parsed, raw_digest)))
     }
 }
 

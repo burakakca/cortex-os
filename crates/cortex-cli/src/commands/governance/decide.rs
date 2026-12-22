@@ -13,12 +13,16 @@ use super::{
     ensure_target_within_workspace, resolve_events_db_path_for_conn,
 };
 use crate::cli::DecideArgs;
+use crate::commands::adr_review_card::{
+    GovernanceDigestBinding, build_decide_review_card_lines,
+    verify_governance_and_db_unchanged_post_pin,
+};
 use crate::commands::common::{
     open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::verify_human_tty_presence_for_db;
+use crate::tty_challenge::HumanTty;
 use cortex_core::db::record_hitl_approval;
 use cortex_core::{
     ApprovalAttestation, EpistemicStatus, GovernanceVerdict, HumanDecideRequest,
@@ -198,13 +202,10 @@ pub(crate) fn authorize_decide_request(
 }
 
 pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptions) -> ExitCode {
-    let verified_channel = match verify_human_tty_presence_for_db(
-        "cortex decide",
-        &args.title,
-        args.db.as_deref(),
-        false,
-    ) {
-        Ok(ch) => ch,
+    // Acquire verified controlling `/dev/tty` first so subagents, symlinked DBs, and headless
+    // callers fail closed (`EXIT 78`) before reading workspace or database state.
+    let human_tty = match HumanTty::acquire_for_db("cortex decide", args.db.as_deref()) {
+        Ok(tty) => tty,
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
@@ -251,14 +252,19 @@ pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptio
         .as_ref()
         .map(|lock| lock.effective_controls.egress_mode.as_str());
 
-    // Fail closed on any `_genesis/maintainers.toml` tamper/parse error.
-    let registry_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("POLICY_TAMPER_DETECTED: failed reading `_genesis/maintainers.toml`: {e}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
+    // Fail closed on any `_genesis/maintainers.toml` tamper/parse error while capturing its digest
+    // in the same `O_NOFOLLOW` read for post-PIN TOCTOU verification.
+    let (registry_opt, maint_blake3) =
+        match MaintainersRegistry::load_from_workspace_nofollow_with_blake3(&ws) {
+            Ok(Some((r, d))) => (Some(r), Some(d)),
+            Ok(None) => (None, None),
+            Err(e) => {
+                eprintln!("POLICY_TAMPER_DETECTED: failed reading `_genesis/maintainers.toml`: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+    let gov_binding =
+        GovernanceDigestBinding::from_loaded(policy_lock_opt.as_ref(), maint_blake3);
 
     let explicit_uid = args.uid.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let trust_utc = monotonic_iso8601_utc();
@@ -276,12 +282,12 @@ pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptio
         .unwrap_or(1);
 
     let payload = canonical_hitl_decide_payload(explicit_uid, &ns, &args.title, &args.body, rev, sens);
-    let auth = match authorize_decide_request(
+    let mut auth = match authorize_decide_request(
         registry_opt.as_ref(),
         &scope_target,
         lock_quorum,
         &trust_utc,
-        &verified_channel,
+        "__pending_tty_pin__",
         &payload,
         &signing,
     ) {
@@ -291,6 +297,36 @@ pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptio
             return code;
         }
     };
+
+    let (target_summary, review_card) = build_decide_review_card_lines(
+        &ws,
+        args.db.as_deref(),
+        &ns,
+        explicit_uid,
+        &args.title,
+        &args.body,
+        rev,
+        sens,
+        &auth.reviewer_id,
+        &trust_utc,
+    );
+    let verified_channel =
+        match human_tty.confirm_with_context("cortex decide", &target_summary, &review_card) {
+            Ok(ch) => ch,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+    if let Err(msg) =
+        verify_governance_and_db_unchanged_post_pin(&ws, args.db.as_deref(), &gov_binding)
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    if auth.reviewer_id == "local_human_tty" {
+        auth.channel = verified_channel;
+    }
 
     let engine = match open_local_cli_engine(args.db) {
         Ok(eng) => eng,

@@ -82,6 +82,7 @@ pub(crate) fn format_offline_steelman_response(
         })
         .chain(out.pack_blind_spots.iter().cloned())
         .chain(out.scip_impact_blind_spots.iter().cloned())
+        .chain(out.risk_lens_blind_spots.iter().cloned())
         .collect();
     let guardian_domains = out
         .guardian_alerts

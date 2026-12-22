@@ -478,6 +478,17 @@ impl CortexCoreBackend {
                 Some(scip_deadline),
             )
             .map_err(|e| format!("steelman_challenge pack enrichment failed: {e}"))?;
+            if let Some(ref lock) = policy_lock
+                && let Ok(repo_policy) =
+                    cortex_core::RepoPathPolicy::from_controls(&lock.effective_controls)
+            {
+                cortex_core::exocortex_risk_lenses::apply_repo_policy_protected_path_lens(
+                    &mut out,
+                    &req.changed_files,
+                    egress_mode,
+                    &repo_policy,
+                );
+            }
 
             let mut blind_spots: Vec<String> = out
                 .blind_spot_rubric
@@ -491,6 +502,7 @@ impl CortexCoreBackend {
                 .collect();
             blind_spots.extend(out.pack_blind_spots.iter().cloned());
             blind_spots.extend(out.scip_impact_blind_spots.iter().cloned());
+            blind_spots.extend(out.risk_lens_blind_spots.iter().cloned());
 
             let mut guardian_domains: Vec<String> = out
                 .guardian_alerts

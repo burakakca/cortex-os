@@ -99,7 +99,7 @@ fn is_ascii_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn commit_shas_match(indexed_sha: &str, head_sha: &str) -> bool {
+pub(super) fn commit_shas_match(indexed_sha: &str, head_sha: &str) -> bool {
     let a = indexed_sha.trim();
     let b = head_sha.trim();
     if !is_ascii_hex(a) || !is_ascii_hex(b) {
@@ -110,7 +110,7 @@ fn commit_shas_match(indexed_sha: &str, head_sha: &str) -> bool {
         && a.as_bytes()[..shared].eq_ignore_ascii_case(&b.as_bytes()[..shared])
 }
 
-fn resolve_git_head_sha(ws_root: &std::path::Path) -> Option<String> {
+pub(super) fn resolve_git_head_sha(ws_root: &std::path::Path) -> Option<String> {
     let GitCaptureOutcome::Ok(bytes) = run_git_bounded_capture(
         ws_root,
         &["rev-parse", "--verify", "HEAD"],
@@ -124,7 +124,10 @@ fn resolve_git_head_sha(ws_root: &std::path::Path) -> Option<String> {
     (trimmed.len() >= 7 && is_ascii_hex(trimmed)).then(|| trimmed.to_string())
 }
 
-fn query_scip_meta(conn: &Connection, namespace: &str) -> Result<Option<(String, String)>, String> {
+pub(super) fn query_scip_meta(
+    conn: &Connection,
+    namespace: &str,
+) -> Result<Option<(String, String)>, String> {
     let parse_row =
         |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
     match conn

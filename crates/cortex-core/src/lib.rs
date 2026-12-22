@@ -40,7 +40,9 @@
 pub mod adr_health;
 pub use adr_health::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthReport, AdrHealthSeverity,
-    AdrHealthSummary, DbSyncStatus, ScipHealthStatus, evaluate_adr_health,
+    AdrHealthSummary, CODE_AXIOM_DUPLICATE_ID, CODE_AXIOM_NEAR_DUPLICATE, CODE_AXIOM_UNIT_CONFLICT,
+    DbSyncStatus, OpenRoOutcome, ScipHealthStatus, evaluate_adr_health,
+    open_sqlite_readonly_wal_safe,
 };
 pub mod adr_id;
 pub mod adr_registry;
@@ -59,6 +61,7 @@ pub mod exocortex;
 pub mod exocortex_calibrate;
 pub(crate) mod exocortex_cognitive;
 pub(crate) mod exocortex_matching;
+pub mod exocortex_risk_lenses;
 pub(crate) mod exocortex_socratic;
 pub mod exocortex_teach;
 pub mod fs_safe;

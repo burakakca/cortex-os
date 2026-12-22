@@ -61,6 +61,8 @@ pub struct SteelmanChallengeResponse {
     pub pack_blind_spots: Vec<String>,
     #[serde(default)]
     pub scip_impact_blind_spots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_lens_blind_spots: Vec<String>,
 }
 
 pub(crate) fn format_steelman_summary_snippet(raw: &str, max_chars: usize) -> String {
@@ -202,6 +204,26 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
         .iter()
         .filter(|h| h.epistemic_status != EpistemicStatus::Constitutional)
         .collect();
+    let mut risk_lenses = crate::exocortex_risk_lenses::evaluate_protected_path_risk_lens(
+        changed_files,
+        req.egress_mode,
+        &crate::path_policy_glob::RepoPathPolicy::empty(),
+    );
+    if let Some(code_pool) = code_pool_opt
+        && !changed_files.is_empty()
+        && let Ok(code_conn) = code_pool.acquire()
+        && let Ok(Some(fanout_alert)) =
+            crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens(
+                &code_conn,
+                req.namespace,
+                req.egress_mode,
+                changed_files,
+                Some(std::time::Instant::now() + crate::critic::DEFAULT_STEELMAN_SCIP_DEADLINE),
+            )
+    {
+        risk_lenses.escalates_rationale = true;
+        risk_lenses.blind_spots.push(fanout_alert);
+    }
     let active_hit_0 = active_hits.first().copied();
     let active_hit_1 = active_hits.get(1).copied();
     let matched_revoked = recall.revoked_decisions.first();
@@ -279,6 +301,8 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
             ),
             format_hit_brief(hit, req.decision_summary),
         )
+    } else if let Some((lens_cat, lens_q, lens_ev)) = risk_lenses.primary_rubric_anchor.clone() {
+        (lens_cat, lens_q, lens_ev)
     } else {
         (
             "Reversibility & Rollback".to_string(),
@@ -433,7 +457,8 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
     let requires_explicit_rationale = req.reversibility == Reversibility::OneWayDoor
         || has_one_way_axiom
         || has_strict_guardian
-        || has_one_way_active_hit;
+        || has_one_way_active_hit
+        || risk_lenses.escalates_rationale;
 
     Ok(SteelmanChallengeResponse {
         decision_summary: req.decision_summary.to_string(),
@@ -448,6 +473,7 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
         dropped_pack_ids: Vec::new(),
         pack_blind_spots: Vec::new(),
         scip_impact_blind_spots: Vec::new(),
+        risk_lens_blind_spots: risk_lenses.blind_spots,
     })
 }
 

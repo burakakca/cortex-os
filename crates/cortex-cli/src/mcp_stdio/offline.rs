@@ -39,6 +39,7 @@ pub const OFFLINE_SOCRATIC_ADVISORY: &str = "Daemon offline: serving stateless c
 struct OfflineContext {
     constitution: Constitution,
     constitution_on_disk: bool,
+    repo_path_policy: cortex_core::RepoPathPolicy,
     packs: Vec<CortexPack>,
     authorized_ns: String,
     effective_egress: &'static str,
@@ -106,9 +107,15 @@ fn prepare_offline_context(
     let authorized_ns = resolve_authorized_namespace(&bound_ns, requested_ns)
         .map_err(|msg| offline_denied(id.clone(), "PermissionDenied", msg))?;
 
+    let repo_path_policy = lock_opt
+        .as_ref()
+        .and_then(|l| cortex_core::RepoPathPolicy::from_controls(&l.effective_controls).ok())
+        .unwrap_or_else(cortex_core::RepoPathPolicy::empty);
+
     Ok(OfflineContext {
         constitution,
         constitution_on_disk,
+        repo_path_policy,
         packs,
         authorized_ns,
         effective_egress,
@@ -239,6 +246,12 @@ pub(crate) fn offline_steelman_challenge(
             ctx.effective_egress,
             Some(Instant::now() + cortex_core::DEFAULT_STEELMAN_SCIP_DEADLINE),
         )?;
+        cortex_core::exocortex_risk_lenses::apply_repo_policy_protected_path_lens(
+            &mut resp,
+            &req.changed_files,
+            ctx.effective_egress,
+            &ctx.repo_path_policy,
+        );
         Ok(resp)
     })() {
         Ok(resp) => resp,

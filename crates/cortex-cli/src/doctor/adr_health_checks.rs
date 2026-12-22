@@ -53,7 +53,7 @@ pub fn run_doc14_adr_health_check(opts: &DoctorOptions) -> Doc14Result {
     match evaluate_adr_health(&cfg) {
         Ok(report) => {
             let s = &report.summary;
-            if !s.docs_adr_present {
+            if !s.docs_adr_present && s.error_count == 0 && s.warning_count == 0 {
                 return Doc14Result {
                     summary_label: "ok".to_string(),
                     check: DoctorCheckResult {

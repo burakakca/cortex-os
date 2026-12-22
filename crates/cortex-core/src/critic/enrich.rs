@@ -110,26 +110,45 @@ pub fn enrich_steelman_with_packs_scoped_bounded(
         return Ok(());
     }
     let eff_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
+    let mut fanout_alert_opt: Option<String> = None;
     let three_hop = match code_pool {
         Some(pool) if !changed_files.is_empty() => {
             if scip_deadline.is_some_and(|dl| Instant::now() >= dl) {
                 ScipThreeHopSummary::default()
             } else {
                 let conn = pool.acquire()?;
-                query_three_hop_scip_neighbors_scoped(
+                let summary = query_three_hop_scip_neighbors_scoped(
                     &conn,
                     namespace,
                     eff_egress,
                     changed_files,
                     32,
                     scip_deadline,
-                )?
+                )?;
+                let already_has_fanout = resp.risk_lens_blind_spots.iter().any(|s| {
+                    s.starts_with(crate::exocortex_risk_lenses::SCIP_FANOUT_BLIND_SPOT_PREFIX)
+                });
+                if !already_has_fanout {
+                    fanout_alert_opt =
+                        crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens(
+                            &conn,
+                            namespace,
+                            eff_egress,
+                            changed_files,
+                            scip_deadline,
+                        )?;
+                }
+                summary
             }
         }
         _ => ScipThreeHopSummary::default(),
     };
     resp.scip_impact_blind_spots =
         synthesize_one_hop_scip_impact_blind_spots(&three_hop.hop_1, changed_files, eff_egress);
+    if let Some(fanout_alert) = fanout_alert_opt {
+        resp.requires_explicit_rationale = true;
+        resp.risk_lens_blind_spots.push(fanout_alert);
+    }
     if packs.is_empty() {
         return Ok(());
     }
@@ -230,6 +249,7 @@ mod tests {
             dropped_pack_ids: Vec::new(),
             pack_blind_spots: Vec::new(),
             scip_impact_blind_spots: Vec::new(),
+            risk_lens_blind_spots: Vec::new(),
         }
     }
 
