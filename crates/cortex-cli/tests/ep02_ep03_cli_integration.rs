@@ -918,6 +918,7 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir);
 
+    let cortex_home = tmp.path().join("cortex-home");
     let boot_out = Command::new(cortex_bin())
         .args([
             "bootstrap",
@@ -925,6 +926,8 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
             "all",
             "--workspace",
             repo_dir.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
         ])
         .output()
         .expect("run cortex bootstrap");
@@ -953,7 +956,6 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     assert!(repo_dir.join(".pi/extensions/cortex-os.ts").is_file());
 
     // `cortex doctor --json` passes `DOC-08` & `DOC-09` with `0` heavy model/SQLite initializations.
-    let cortex_home = tmp.path().join("cortex-home");
     let doc_ok = Command::new(cortex_bin())
         .args([
             "doctor",
@@ -1013,6 +1015,8 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
             "antigravity",
             "--workspace",
             repo_dir.to_str().unwrap(),
+            "--cortex-home",
+            fake_home.join(".cortex").to_str().unwrap(),
         ])
         .status()
         .expect("bootstrap agy");

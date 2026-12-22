@@ -47,6 +47,8 @@ pub const MAX_ACTIVE_GRANT_SCOPE_CHARS: usize = 64;
 pub const MIN_ACTIVE_GRANTS_BYTES: usize = 160;
 /// Maximum byte cap for `<active_grants>` (`ADR-0002` §4).
 pub const MAX_ACTIVE_GRANTS_BYTES: usize = 480;
+/// Maximum post-escape UTF-8 byte length for the XML `amended_by="..."` attribute value.
+pub const MAX_AMENDED_BY_ATTR_BYTES: usize = 160;
 const MULTI_TARGET_MIN_TOKEN_BUDGET: usize = 600;
 
 pub(super) fn open_urandom_nofollow(path: &Path) -> io::Result<File> {
@@ -171,6 +173,8 @@ pub struct RecallNodeItem {
     pub valid_from: Option<String>,
     #[serde(default)]
     pub review_due: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amended_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

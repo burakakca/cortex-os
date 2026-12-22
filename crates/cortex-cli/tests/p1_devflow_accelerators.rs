@@ -82,6 +82,7 @@ fn make_hit(uid: &str, body: &str, rrf_score: f64) -> RecallNodeHit {
         bullet_source_indices: Vec::new(),
         bullet_uncondensed_flags: Vec::new(),
         stage1_incomplete: false,
+        amended_by: Vec::new(),
     }
 }
 

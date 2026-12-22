@@ -379,17 +379,25 @@ pub(super) fn scope_recall_candidates(
     fts_ranked_set: &HashSet<&str>,
 ) -> Vec<RecallNodeHit> {
     if path_scope_mode == crate::path_globs::PathGlobScopeMode::BoostOnly {
-        return crate::path_globs::apply_path_globs_boost_only(candidates, active_paths);
+        return crate::path_globs::apply_path_globs_boost_only_with_excludes(
+            candidates,
+            active_paths,
+            |hit| snap.exclude_path_globs_for(namespace, &hit.uid),
+        );
     }
     const RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE: f32 = 0.825;
     let mut rescue_corpus_ctx: Option<NormativeRescueCorpusCtx> = None;
-    crate::path_globs::apply_path_globs_filter_and_boost_with_rescue(
+    crate::path_globs::apply_path_globs_filter_and_boost_with_excludes_and_rescue(
         candidates,
         active_paths,
         crate::path_globs::MAX_RESCUED_EXCLUDED_HITS,
-        |hit| {
+        |hit| snap.exclude_path_globs_for(namespace, &hit.uid),
+        |hit, explicitly_excluded| {
             if super::fts_filter::query_explicitly_mentions_uid(raw_query, &hit.uid) {
                 return crate::path_globs::ExcludedRescueDecision::RescueExplicitUid;
+            }
+            if explicitly_excluded {
+                return crate::path_globs::ExcludedRescueDecision::Exclude;
             }
             if !fts_ranked_set.contains(hit.uid.as_str()) {
                 return crate::path_globs::ExcludedRescueDecision::Exclude;

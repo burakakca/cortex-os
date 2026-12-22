@@ -35,7 +35,7 @@ pub(crate) use vector_standout::collect_live_namespace_nodes;
 
 use crate::db::revoked::resolve_superseded_by_map;
 use crate::db::{CodeContextSymbolHit, SqlitePool};
-use crate::path_globs::{PathGlobMatch, node_matches_active_paths};
+use crate::path_globs::PathGlobMatch;
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::schema::{
     EpistemicStatus, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
@@ -190,10 +190,9 @@ pub struct RecallNodeHit {
     pub matched_bullet_flags: Vec<bool>,
     #[serde(default, skip_serializing)]
     pub bullet_source_indices: Vec<usize>,
-    #[serde(default, skip_serializing)]
-    pub bullet_uncondensed_flags: Vec<bool>,
-    #[serde(default, skip_serializing)]
-    pub stage1_incomplete: bool,
+    #[serde(default, skip_serializing)] pub bullet_uncondensed_flags: Vec<bool>,
+    #[serde(default, skip_serializing)] pub stage1_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub amended_by: Vec<String>,
 }
 
 impl RecallNodeHit {
@@ -499,7 +498,12 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
                 .into_iter()
                 .filter(|r| {
                     !strict_path_filter
-                        || node_matches_active_paths(&r.body, active_paths)
+                        || crate::path_globs::evaluate_node_path_scope_with_excludes(
+                            &r.body,
+                            snap.exclude_path_globs_for(req.namespace, &r.uid),
+                            active_paths,
+                        )
+                        .match_kind
                             != PathGlobMatch::Excluded
                         || query_explicitly_mentions_uid(req.query, &r.uid)
                 })
@@ -552,10 +556,8 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             u
         })
         .collect();
-    graph::append_revoked_successor_nodes(
-        &snap, req.namespace, effective_egress, &revoked_rows, &superseded_by_map,
-        &mut node_lookup, &mut graph_ranked,
-    );
+    graph::append_revoked_successor_nodes(&snap, req.namespace, effective_egress, &revoked_rows, &superseded_by_map, &mut node_lookup, &mut graph_ranked);
+    graph::append_amending_source_nodes(&snap, req.namespace, effective_egress, &seeds, &mut node_lookup, &mut graph_ranked);
 
     let weighted_lists: Vec<(&[String], f64)> = vec![
         (&vec_ranked, 1.0),
@@ -599,10 +601,9 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             review_due,
             omitted_clauses: 0,
             total_clauses: 0,
-            matched_bullet_flags: Vec::new(),
-            bullet_source_indices: Vec::new(),
-            bullet_uncondensed_flags: Vec::new(),
-            stage1_incomplete: false,
+            matched_bullet_flags: Vec::new(), bullet_source_indices: Vec::new(),
+            bullet_uncondensed_flags: Vec::new(), stage1_incomplete: false,
+            amended_by: snap.resolve_amended_by_for(req.namespace, &node.uid, effective_egress),
         });
     }
 
@@ -2716,6 +2717,7 @@ path_globs: [\"services/legacy/**\"]\n\
             bullet_source_indices: Vec::new(),
             bullet_uncondensed_flags: Vec::new(),
             stage1_incomplete: false,
+            amended_by: Vec::new(),
         };
         let empty_df = HashMap::new();
         let m_subtok = count_normative_piercing_matches(

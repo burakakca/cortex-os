@@ -12,12 +12,13 @@ use crate::db::migrations::{
     verify_sqlite_integrity_check,
 };
 use crate::fs_safe::verify_no_symlink_chain_full;
-use crate::schema::CORTEX_SCHEMA_VERSION;
 use crate::schema_v5::{
     MIGRATION_005_ADD_RELATED_CANDIDATES_JSON_SQL, MIGRATION_005_ADD_SUPERSEDES_UID_SQL,
     MIGRATION_005_GUARD_VERIFIED_HITL_TRIGGER_DDL, MIGRATION_005_SET_USER_VERSION_SQL,
     SHADOW_RULE_CANDIDATES_DDL,
 };
+
+const V5_SCHEMA_VERSION: &str = "3.5.0-FINAL";
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashSet;
@@ -287,7 +288,7 @@ pub(crate) fn execute_v5_migration_steps_in_tx(conn: &Connection) -> rusqlite::R
     if sqlite_table_exists(conn, "cortex_meta")? {
         conn.execute(
             "UPDATE cortex_meta SET schema_version = ?1 WHERE id = 1",
-            params![CORTEX_SCHEMA_VERSION],
+            params![V5_SCHEMA_VERSION],
         )?;
     }
     conn.execute_batch(MIGRATION_005_SET_USER_VERSION_SQL)?;
@@ -546,16 +547,20 @@ mod tests {
         {
             let conn = pool.acquire().expect("conn");
             let meta = read_cortex_meta(&conn).expect("meta");
-            assert_eq!(meta.schema_version, "3.5.0-FINAL");
-            assert_eq!(sqlite_user_version(&conn).expect("uv"), 5);
+            assert_eq!(meta.schema_version, "3.6.0");
+            assert_eq!(sqlite_user_version(&conn).expect("uv"), 6);
             assert!(sqlite_table_exists(&conn, "shadow_rule_candidates").expect("shadow exists"));
+            assert!(sqlite_table_exists(&conn, "adr_amendments").expect("amendments exists"));
+            assert!(sqlite_table_exists(&conn, "adr_epistemic_meta").expect("meta exists"));
             assert!(sqlite_table_exists(&conn, "node_access_counts").expect("dormant table kept"));
             assert!(sqlite_table_exists(&conn, "outbox_queue").expect("dormant outbox kept"));
 
             let migs = list_applied_migrations(&conn).expect("migs");
-            assert_eq!(migs.len(), 5);
+            assert_eq!(migs.len(), 6);
             assert_eq!(migs[4].version, 5);
             assert_eq!(migs[4].name, "schema_v5_shadow_and_supersedes");
+            assert_eq!(migs[5].version, 6);
+            assert_eq!(migs[5].name, "schema_v6_adr_amendments_and_epistemic_meta");
 
             // Existing pending mutation row preserved with NULL v5 columns.
             let mut_row = crate::db::get_hitl_mutation_row(&conn, "MUT-V4-EXISTING")

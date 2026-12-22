@@ -3,9 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::adr_frontmatter_lint::{
+    collect_adr_hygiene_warnings as collect_hygiene_warnings,
+    validate_epistemic_frontmatter_invariants,
+};
 use crate::ipc_auth::constant_time_eq;
 use crate::md_sync::parse_markdown_adr;
-use crate::schema::{EpistemicStatus, Reversibility};
+use crate::schema::EpistemicStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -85,214 +89,10 @@ pub struct AdrLintReport {
     pub findings: Vec<AdrLintFinding>,
 }
 
-fn extract_body_lines_with_numbers(raw: &str) -> Vec<(usize, &str)> {
-    let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let lines: Vec<&str> = normalized.lines().collect();
-    if lines.first().map(|l| l.trim()) != Some("---") {
-        return lines
-            .into_iter()
-            .enumerate()
-            .map(|(i, l)| (i + 1, l))
-            .collect();
-    }
-    for (idx, line) in lines.iter().enumerate().skip(1) {
-        let t = line.trim();
-        if t == "---" || t == "..." {
-            return lines[idx + 1..]
-                .iter()
-                .enumerate()
-                .map(|(off, l)| (idx + 2 + off, *l))
-                .collect();
-        }
-    }
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(i, l)| (i + 1, l))
-        .collect()
-}
-
-fn is_fence_delimiter(trimmed: &str) -> bool {
-    trimmed.starts_with("```") || trimmed.starts_with("~~~")
-}
-
-fn extract_phase_marker(heading_lower: &str) -> Option<String> {
-    for kw in ["phase", "sprint", "wave"] {
-        let mut rest = heading_lower;
-        while let Some(pos) = rest.find(kw) {
-            let before_ok = pos == 0
-                || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
-            let after = &rest[pos + kw.len()..];
-            if before_ok {
-                let after_ws = after.trim_start_matches([' ', '\t', '-', '_']);
-                let digits: String = after_ws
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if !digits.is_empty() {
-                    return Some(format!("{kw}:{digits}"));
-                }
-            }
-            rest = &rest[pos + kw.len()..];
-        }
-    }
-    None
-}
-
-fn is_markdown_task_checkbox(trimmed: &str) -> bool {
-    let rest = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "));
-    let Some(after_bullet) = rest else {
-        return false;
-    };
-    let t = after_bullet.trim_start();
-    t.starts_with("[ ] ")
-        || t.starts_with("[x] ")
-        || t.starts_with("[X] ")
-        || t == "[ ]"
-        || t == "[x]"
-        || t == "[X]"
-}
-
-fn line_has_stale_provisional_status_prose(trimmed: &str) -> bool {
-    let stripped = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))
-        .or_else(|| trimmed.strip_prefix("> "))
-        .unwrap_or(trimmed);
-    let cleaned: String = stripped
-        .chars()
-        .filter(|c| !matches!(c, '*' | '_' | '`'))
-        .collect();
-    let lower = cleaned.trim().to_ascii_lowercase();
-    let Some(after_status) = lower.strip_prefix("status:") else {
-        return false;
-    };
-    let val = after_status.trim();
-    val.contains("provisional") || val.starts_with("draft")
-}
-
-pub(crate) fn collect_adr_hygiene_warnings(
-    raw: &str,
-    source_hint: &str,
-    reversibility: Option<Reversibility>,
-    epistemic_status: Option<EpistemicStatus>,
-    findings: &mut Vec<AdrLintFinding>,
-) {
-    let body_lines = extract_body_lines_with_numbers(raw);
-    let mut in_fence = false;
-    let mut has_context = false;
-    let mut has_decision = false;
-    let mut has_alternatives = false;
-    let mut has_consequences = false;
-    let mut has_steelman = false;
-    let mut distinct_phases: BTreeSet<String> = BTreeSet::new();
-    let mut first_phase_line: Option<usize> = None;
-    let mut checkbox_count = 0usize;
-    let mut first_checkbox_line: Option<usize> = None;
-
-    for (line_no, raw_line) in body_lines {
-        let trimmed = raw_line.trim();
-        if is_fence_delimiter(trimmed) {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        if let Some(after_hashes) = trimmed.strip_prefix('#') {
-            let heading = after_hashes.trim_start_matches('#').trim();
-            if !heading.is_empty() {
-                let lower = heading.to_ascii_lowercase();
-                if lower.contains("context") {
-                    has_context = true;
-                }
-                if lower.contains("decision") {
-                    has_decision = true;
-                }
-                if lower.contains("alternative") {
-                    has_alternatives = true;
-                }
-                if lower.contains("consequence") {
-                    has_consequences = true;
-                }
-                if lower.contains("steelman") {
-                    has_steelman = true;
-                }
-                if let Some(marker) = extract_phase_marker(&lower) {
-                    if first_phase_line.is_none() {
-                        first_phase_line = Some(line_no);
-                    }
-                    distinct_phases.insert(marker);
-                }
-            }
-        }
-        if is_markdown_task_checkbox(trimmed) {
-            checkbox_count += 1;
-            if first_checkbox_line.is_none() {
-                first_checkbox_line = Some(line_no);
-            }
-        }
-        if epistemic_status == Some(EpistemicStatus::HumanVerified)
-            && line_has_stale_provisional_status_prose(trimmed)
-        {
-            findings.push(AdrLintFinding {
-                code: ADR_WARN_STALE_STATUS_PROSE.to_string(),
-                severity: AdrLintSeverity::Warning,
-                message: format!(
-                    "{source_hint}:{line_no}: stale `Status: Provisional` prose contradicts frontmatter `epistemic_status: HUMAN_VERIFIED`; track sealing status in YAML frontmatter instead"
-                ),
-                line: Some(line_no),
-            });
-        }
-    }
-
-    let mut required_sections: Vec<(&str, bool)> = vec![
-        ("Context", has_context),
-        ("Decision", has_decision),
-        ("Alternatives", has_alternatives),
-        ("Consequences", has_consequences),
-    ];
-    if reversibility == Some(Reversibility::OneWayDoor) {
-        required_sections.push(("Steelman", has_steelman));
-    }
-    for (section, present) in required_sections {
-        if !present {
-            findings.push(AdrLintFinding {
-                code: ADR_WARN_MISSING_SECTION.to_string(),
-                severity: AdrLintSeverity::Warning,
-                message: format!(
-                    "{source_hint}: missing recommended ADR section `## {section}`"
-                ),
-                line: None,
-            });
-        }
-    }
-
-    if distinct_phases.len() >= 2
-        || checkbox_count >= 8
-        || (!distinct_phases.is_empty() && checkbox_count >= 4)
-    {
-        findings.push(AdrLintFinding {
-            code: ADR_WARN_MULTI_PHASE_BLOAT.to_string(),
-            severity: AdrLintSeverity::Warning,
-            message: format!(
-                "{source_hint}: multi-phase task-list bloat detected ({} phase heading(s), {} task checkbox(es)); keep each ADR scoped to one atomic architectural decision",
-                distinct_phases.len(),
-                checkbox_count
-            ),
-            line: first_phase_line.or(first_checkbox_line),
-        });
-    }
-}
-
 /// Statically lint an ADR Markdown document for `<= 64 KiB` size, Trojan-Source bidi/zero-width
 /// Unicode controls, prompt-injection directives, valid UID (`^[A-Z][A-Z0-9_-]{1,63}$`),
-/// unapproved external `HUMAN_VERIFIED` / `CONSTITUTIONAL` frontmatter claims, and non-blocking
-/// ADR hygiene warnings (`DF-05`, `DF-09`).
+/// epistemic frontmatter invariants (`amends`), unapproved external `HUMAN_VERIFIED` /
+/// `CONSTITUTIONAL` frontmatter claims, and non-blocking ADR hygiene warnings.
 pub fn lint_adr_markdown(raw: &str, source_hint: &str) -> AdrLintReport {
     let mut findings = Vec::new();
     let byte_len = raw.len();
@@ -370,7 +170,13 @@ pub fn lint_adr_markdown(raw: &str, source_hint: &str) -> AdrLintReport {
                     line: Some(1),
                 });
             }
-            collect_adr_hygiene_warnings(
+            validate_epistemic_frontmatter_invariants(
+                &fm,
+                uid_out.as_deref(),
+                source_hint,
+                &mut findings,
+            );
+            collect_hygiene_warnings(
                 raw,
                 source_hint,
                 fm.reversibility,
@@ -416,17 +222,48 @@ pub fn normalize_external_adr_to_provisional(
     let Some(uid) = report.uid.clone() else {
         return Err(report);
     };
-    let parsed = parse_markdown_adr(raw).map_err(|_| report.clone())?;
-    let mut map: serde_yaml::Mapping = parsed
+    let parsed = parse_markdown_adr(raw).map_err(|err| AdrLintReport {
+        source_hint: source_hint.to_string(),
+        ok: false,
+        uid: Some(uid.clone()),
+        claimed_epistemic_status: report.claimed_epistemic_status,
+        unapproved_status_flagged: report.unapproved_status_flagged,
+        byte_len: raw.len(),
+        findings: vec![AdrLintFinding {
+            code: "INVALID_FRONTMATTER".to_string(),
+            severity: AdrLintSeverity::Error,
+            message: format!("{source_hint}: {err}"),
+            line: Some(1),
+        }],
+    })?;
+    let mut map: serde_yaml::Mapping = match parsed
         .raw_frontmatter_yaml
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .and_then(|yml| serde_yaml::from_str(yml).ok())
-        .unwrap_or_default();
+    {
+        Some(yml) => serde_yaml::from_str::<serde_yaml::Mapping>(yml).map_err(|err| {
+            AdrLintReport {
+                source_hint: source_hint.to_string(),
+                ok: false,
+                uid: Some(uid.clone()),
+                claimed_epistemic_status: report.claimed_epistemic_status,
+                unapproved_status_flagged: report.unapproved_status_flagged,
+                byte_len: raw.len(),
+                findings: vec![AdrLintFinding {
+                    code: "INVALID_FRONTMATTER".to_string(),
+                    severity: AdrLintSeverity::Error,
+                    message: format!("{source_hint}: frontmatter YAML parse error: {err}"),
+                    line: Some(1),
+                }],
+            }
+        })?,
+        None => serde_yaml::Mapping::new(),
+    };
 
     for k in [
         "cortex_stamp",
         "stamped_blake3",
+        "cortex_bound_blake3",
         "stamped_at",
         "cortex_sig",
         "cortex_signer",
@@ -452,7 +289,20 @@ pub fn normalize_external_adr_to_provisional(
         );
     }
 
-    let yaml_out = serde_yaml::to_string(&map).map_err(|_| report.clone())?;
+    let yaml_out = serde_yaml::to_string(&map).map_err(|err| AdrLintReport {
+        source_hint: source_hint.to_string(),
+        ok: false,
+        uid: Some(uid.clone()),
+        claimed_epistemic_status: report.claimed_epistemic_status,
+        unapproved_status_flagged: report.unapproved_status_flagged,
+        byte_len: raw.len(),
+        findings: vec![AdrLintFinding {
+            code: "INVALID_FRONTMATTER".to_string(),
+            severity: AdrLintSeverity::Error,
+            message: format!("{source_hint}: failed serializing normalized YAML: {err}"),
+            line: Some(1),
+        }],
+    })?;
     let clean_yaml = yaml_out.strip_prefix("---\n").unwrap_or(&yaml_out).trim_end();
     let rendered = format!("---\n{clean_yaml}\n---\n\n{}\n", parsed.body.trim());
     let post_lint = lint_adr_markdown(&rendered, source_hint);

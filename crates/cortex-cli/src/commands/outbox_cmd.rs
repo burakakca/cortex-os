@@ -96,6 +96,14 @@ fn run_outbox_list(
             return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
         }
     };
+    if let Err(e) = super::common::guard_default_db_migration_while_daemon_active(&db_path) {
+        eprintln!("{e}");
+        return if e.contains("POLICY_TAMPER_DETECTED") {
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        } else {
+            ExitCode::from(CanonicalExitCode::SandboxUnavailable)
+        };
+    }
     let pool = match SqlitePool::open_cortex(&db_path, 1) {
         Ok(p) => p,
         Err(e) => {
@@ -484,6 +492,14 @@ fn run_outbox_resolve(
             return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
         }
     };
+    if let Err(e) = super::common::guard_default_db_migration_while_daemon_active(&db_path) {
+        eprintln!("{e}");
+        return if e.contains("POLICY_TAMPER_DETECTED") {
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        } else {
+            ExitCode::from(CanonicalExitCode::SandboxUnavailable)
+        };
+    }
     let pool = match SqlitePool::open_cortex(&db_path, 1) {
         Ok(p) => p,
         Err(e) => {

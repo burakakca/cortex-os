@@ -187,6 +187,15 @@ fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, u
     if node.review_due {
         open_attrs.push_str(" review_due=\"true\"");
     }
+    let escaped_amended = cortex_core::format_amended_by_attr_xml_escaped(
+        &node.amended_by,
+        super::MAX_AMENDED_BY_ATTR_BYTES,
+    );
+    if !escaped_amended.is_empty() {
+        open_attrs.push_str(" amended_by=\"");
+        open_attrs.push_str(&escaped_amended);
+        open_attrs.push('"');
+    }
     let header_line = format!("[{esc_uid_text}] {esc_title}\n");
     let suffix_len = "\n  </node>\n\n".len();
     let base_omitted_len = if node.omitted_clauses > 0 {

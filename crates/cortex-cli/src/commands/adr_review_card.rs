@@ -14,6 +14,7 @@ use crate::ipc::current_euid;
 use crate::tui::escape_for_terminal_review;
 use cortex_core::adr_health::review_support::{
     ReviewConflictPreview, evaluate_candidate_review_preview,
+    evaluate_candidate_review_preview_with_excludes,
 };
 use cortex_core::adr_health::{OpenRoOutcome, ScipHealthStatus, open_sqlite_readonly_wal_safe};
 use cortex_core::ipc_auth::constant_time_eq;
@@ -391,7 +392,25 @@ pub(crate) fn build_stamp_review_card_lines(
             ));
         }
 
-        let preview = evaluate_candidate_review_preview(
+        for (label, vals) in [
+            ("amends", &snap.amends),
+            ("exclude_path_globs", &snap.exclude_path_globs),
+            ("assumptions", &snap.assumptions),
+            ("revisit_if", &snap.revisit_if),
+            ("verified_by", &snap.verified_by),
+        ] {
+            if !vals.is_empty() {
+                let mut rendered_vals = Vec::with_capacity(vals.len());
+                for v in vals {
+                    let (v_esc, c) = escape_trunc(v, MAX_META_FIELD_CHARS);
+                    meta_hidden += c;
+                    rendered_vals.push(v_esc);
+                }
+                lines.push(format!("  {label}: {}", rendered_vals.join("; ")));
+            }
+        }
+
+        let preview = evaluate_candidate_review_preview_with_excludes(
             workspace,
             db_opt.as_deref(),
             code_db_opt.as_deref(),
@@ -401,6 +420,8 @@ pub(crate) fn build_stamp_review_card_lines(
             &snap.title,
             &snap.parsed_body,
             &snap.path_globs,
+            &snap.exclude_path_globs,
+            &snap.amends,
             euid,
         );
         append_conflict_and_blast_lines(&preview, &mut lines, &mut meta_hidden);
@@ -520,6 +541,58 @@ pub(crate) fn build_decide_review_card_lines(
 
     let target_summary = format!("{uid_esc} — {}", truncate_utf8_word_boundary(&title_esc, 96));
     (target_summary, lines)
+}
+
+/// Build lossless `<U+XXXX>`-escaped `/dev/tty` review card lines for `cortex adr amend`.
+/// Never writes to stdout/stderr or creates SQLite sidecars.
+pub(crate) fn build_amend_review_card_lines(
+    namespace: &str,
+    old_uid: &str,
+    by_uid: &str,
+    file_rel: Option<&str>,
+    reason: Option<&str>,
+    signer: Option<&str>,
+    will_sync_db: bool,
+) -> (String, Vec<String>) {
+    let (old_esc, c0) = escape_for_terminal_review(old_uid);
+    let (by_esc, c1) = escape_for_terminal_review(by_uid);
+    let (ns_esc, c2) = escape_for_terminal_review(namespace);
+    let mut hidden = c0 + c1 + c2;
+    let signer_esc = signer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let (esc, c) = escape_trunc(s, 64);
+            hidden += c;
+            esc
+        })
+        .unwrap_or_else(|| "local_human_tty".to_string());
+
+    let mut lines = vec![
+        "---- ADR Amendment Review Card (cortex adr amend) ----".to_string(),
+        format!("  amending ADR (--by): {by_esc} -> amended ADR: {old_esc}"),
+        format!("  namespace: {ns_esc} | signer: {signer_esc} | sync_sqlite: {will_sync_db}"),
+        "  effect: records non-deprecating AMENDS provenance (amended ADR remains ACTIVE)".to_string(),
+    ];
+    if let Some(rel) = file_rel {
+        let (rel_esc, c) = escape_for_terminal_review(rel);
+        hidden += c;
+        lines.push(format!("  file: {rel_esc} (updates `amends:` list in place)"));
+    } else {
+        lines.push("  file: (none — DB-only amendment with origin=cli_db)".to_string());
+    }
+    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        let (r_esc, c) = escape_trunc(r, MAX_META_FIELD_CHARS);
+        hidden += c;
+        lines.push(format!("  reason: {r_esc}"));
+    }
+    if hidden > 0 {
+        lines.push(format!(
+            "  WARNING: {hidden} control/invisible character(s) found (shown as <U+XXXX>); verify no hidden instructions are present"
+        ));
+    }
+    lines.push("------------------------------------------------------".to_string());
+    (format!("{by_esc} amends {old_esc}"), lines)
 }
 
 /// Re-verify database symlink status and full `(Option<lock_blake3>, Option<maintainers_blake3>)`

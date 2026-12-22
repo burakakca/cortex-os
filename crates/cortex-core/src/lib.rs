@@ -37,6 +37,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adr_frontmatter_lint;
+pub use adr_frontmatter_lint::{
+    ADR_ERR_AMENDS_SUPERSEDES_CONFLICT, ADR_ERR_INVALID_AMENDS_UID,
+    ADR_ERR_SELF_AMENDMENT_FORBIDDEN, has_any_epistemic_frontmatter_field,
+    validate_epistemic_frontmatter_invariants,
+};
 pub mod adr_health;
 pub use adr_health::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthReport, AdrHealthSeverity,
@@ -72,6 +78,7 @@ pub mod ipc_auth;
 pub mod jsonl_delta;
 pub mod maintainers;
 pub mod md_sync;
+pub mod md_sync_edges;
 pub mod orchestrate_core;
 pub mod path_globs;
 pub mod path_policy_glob;
@@ -85,6 +92,7 @@ pub mod rule_packs;
 pub mod sarif;
 pub mod schema;
 pub mod schema_v5;
+pub mod schema_v6;
 pub mod scip_assertion;
 pub mod scip_cache;
 pub mod scip_ingest;
@@ -100,6 +108,7 @@ pub mod ugate;
 pub mod util;
 pub mod xml_safe;
 pub mod yaml_lite;
+mod yaml_lite_scalars;
 pub mod yaml_rule_severity;
 pub use adr_id::{
     AdrScanError, MAX_ADR_HEADER_SCAN_BYTES, MAX_ADR_SCAN_DEPTH, MAX_ADR_SCAN_ENTRIES,
@@ -302,8 +311,9 @@ pub use maintainers::{
 pub use md_sync::{
     AdrStampError, AdrStampOutcome, MarkdownFrontmatter, MdSyncResult, ParsedAdrDocument,
     SupersedesAuthorizationContext, adr_frontmatter_signing_digest, compute_adr_body_blake3,
-    parse_markdown_adr, stamp_staged_adr_files, sync_markdown_dir_readonly,
-    sync_markdown_dir_readonly_with_audit, sync_markdown_file_readonly,
+    epistemic_meta_matches_frontmatter, is_adr_edge_authorized_for_pair, parse_markdown_adr,
+    stamp_staged_adr_files, sync_adr_amendments_authorized, sync_adr_epistemic_meta_for_node,
+    sync_markdown_dir_readonly, sync_markdown_dir_readonly_with_audit, sync_markdown_file_readonly,
     sync_markdown_file_readonly_with_audit, sync_supersedes_edges_authorized,
     sync_supersedes_edges_idempotent,
 };
@@ -331,8 +341,10 @@ pub use suppression_scan::{
 };
 pub use path_globs::{
     ExcludedRescueDecision, MAX_RESCUED_EXCLUDED_HITS, PATH_GLOB_EXCLUDED_RESCUE_PENALTY,
-    PATH_GLOB_MATCH_BOOST, PathGlobMatch, PathGlobScopeMode, apply_path_globs_boost_only,
-    apply_path_globs_filter_and_boost, apply_path_globs_filter_and_boost_with_rescue,
+    PATH_GLOB_MATCH_BOOST, PathGlobEval, PathGlobMatch, PathGlobScopeMode,
+    apply_path_globs_boost_only, apply_path_globs_boost_only_with_excludes,
+    apply_path_globs_filter_and_boost, apply_path_globs_filter_and_boost_with_excludes_and_rescue,
+    apply_path_globs_filter_and_boost_with_rescue, evaluate_node_path_scope_with_excludes,
     extract_path_globs_from_text, node_matches_active_paths,
 };
 pub use path_policy_glob::{
@@ -371,8 +383,11 @@ pub use pread_embedder::{
 };
 pub use rcu::snapshot_codec::read_verified_snapshot_model_id;
 pub use rcu::{
-    ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IVF_ACTIVATION_THRESHOLD, IndexedEdge,
-    IndexedNode, IvfIndex, PagedAtomicCounter, RcuIndex, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34,
+    ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IVF_ACTIVATION_THRESHOLD,
+    IndexedAmendment, IndexedEdge, IndexedEpistemicMeta, IndexedNode, IvfIndex,
+    MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS, PagedAtomicCounter, RcuIndex,
+    SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36,
+    SnapshotEpistemicState, format_amended_by_attr_xml_escaped, format_amended_by_entry,
     load_or_create_snapshot_key, read_verified_snapshot, recover_rcu_index_from_wal,
     search_ivf_cosine_top_k_with_floor, search_snapshot_cosine_top_k_with_floor,
     write_snapshot_atomic, write_verified_snapshot,
@@ -438,6 +453,10 @@ pub use schema_v5::{
     MIGRATION_005_ADD_SUPERSEDES_UID_SQL, MIGRATION_005_GUARD_VERIFIED_HITL_TRIGGER_DDL,
     SHADOW_CORROBORATION_COSINE_THRESHOLD, SHADOW_MAX_ROWS_PER_NAMESPACE,
     SHADOW_PROMOTE_HIT_THRESHOLD, SHADOW_RULE_CANDIDATES_DDL, SHADOW_TTL_DAYS,
+};
+pub use schema_v6::{
+    AdrAmendmentOrigin, AdrAmendmentRecord, AdrEpistemicMetaRecord,
+    MIGRATION_006_SET_USER_VERSION_SQL, SCHEMA_V6_DDL,
 };
 pub use scip_assertion::{
     MAX_SCIP_ASSERTION_HOPS, ScipAssertionReport, ScipAssertionViolation,

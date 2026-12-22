@@ -183,6 +183,7 @@ fn build_envelope_from_recall(
                 omitted_clauses: h.omitted_clauses,
                 valid_from: (!h.valid_from.trim().is_empty()).then(|| h.valid_from.clone()),
                 review_due: h.review_due,
+                amended_by: h.amended_by.clone(),
             }
         })
         .collect();

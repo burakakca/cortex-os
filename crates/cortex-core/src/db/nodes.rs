@@ -751,7 +751,8 @@ fn resolve_unique_namespace_for_uid(conn: &Connection, uid: &str) -> rusqlite::R
     }
 }
 
-/// Transition `(namespace, uid)` to `DEPRECATED` strictly scoped by `(namespace, uid)` (`C4`).
+/// Transition `(namespace, uid)` to `DEPRECATED` strictly scoped by `(namespace, uid)` (`C4`),
+/// atomically soft-deprecating any active `adr_amendments` touching `(namespace, uid)`.
 pub fn deprecate_node_in_namespace(
     conn: &Connection,
     namespace: &str,
@@ -759,15 +760,38 @@ pub fn deprecate_node_in_namespace(
     new_valid_from: &str,
     reason: &str,
 ) -> rusqlite::Result<NodeRecord> {
-    let updated = conn.execute(
-        "UPDATE nodes SET stage_status = 'DEPRECATED', valid_from = ?3, change_reason = ?4, updated_at = ?3
-         WHERE namespace = ?1 AND uid = ?2",
-        params![namespace, uid, new_valid_from, reason],
-    )?;
-    if updated == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+    conn.execute_batch("SAVEPOINT cortex_deprecate_node;")?;
+    let res = (|| -> rusqlite::Result<NodeRecord> {
+        let updated = conn.execute(
+            "UPDATE nodes SET stage_status = 'DEPRECATED', valid_from = ?3, change_reason = ?4, updated_at = ?3
+             WHERE namespace = ?1 AND uid = ?2",
+            params![namespace, uid, new_valid_from, reason],
+        )?;
+        if updated == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let _ = crate::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+            conn,
+            namespace,
+            uid,
+            new_valid_from,
+            reason,
+        )?;
+        get_node_by_namespace_and_uid(conn, namespace, uid)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    })();
+    match res {
+        Ok(rec) => {
+            conn.execute_batch("RELEASE SAVEPOINT cortex_deprecate_node;")?;
+            Ok(rec)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT cortex_deprecate_node; RELEASE SAVEPOINT cortex_deprecate_node;",
+            );
+            Err(err)
+        }
     }
-    get_node_by_namespace_and_uid(conn, namespace, uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 pub fn deprecate_node(conn: &Connection, uid: &str, new_valid_from: &str, reason: &str) -> rusqlite::Result<NodeRecord> {

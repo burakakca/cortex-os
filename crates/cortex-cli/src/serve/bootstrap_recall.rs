@@ -57,6 +57,8 @@ impl CortexCoreBackend {
                 });
             }
             let valid_from = (!ax.valid_from.trim().is_empty()).then_some(ax.valid_from);
+            let amended_by =
+                snap.resolve_amended_by_for(&params.namespace, &ax.uid, effective_egress);
             active_nodes.push(RecallNodeItem {
                 uid: ax.uid,
                 node_type: ax.node_type.as_str().to_string(),
@@ -68,6 +70,7 @@ impl CortexCoreBackend {
                 omitted_clauses: 0,
                 valid_from,
                 review_due: ax.review_due,
+                amended_by,
             });
         }
 
@@ -92,6 +95,8 @@ impl CortexCoreBackend {
                 });
             }
             let valid_from = (!rule.valid_from.trim().is_empty()).then_some(rule.valid_from);
+            let amended_by =
+                snap.resolve_amended_by_for(&params.namespace, &rule.uid, effective_egress);
             active_nodes.push(RecallNodeItem {
                 uid: rule.uid,
                 node_type: rule.node_type.as_str().to_string(),
@@ -103,6 +108,7 @@ impl CortexCoreBackend {
                 omitted_clauses: 0,
                 valid_from,
                 review_due: rule.review_due,
+                amended_by,
             });
         }
 

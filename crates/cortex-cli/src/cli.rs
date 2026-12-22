@@ -97,7 +97,7 @@ pub enum Commands {
     Grant(GrantArgs),
     /// Manage repository path policy, lockfile verification, resealing, and ratchet co-signing (`policy.lock.json`).
     Policy(PolicyArgs),
-    /// Architectural Decision Record (ADR) utilities (`stamp`, `new-id`, `health`, `veto`, `supersede`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
+    /// Architectural Decision Record (ADR) utilities (`stamp`, `new-id`, `health`, `veto`, `supersede`, `amend`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
     Adr(AdrArgs),
     /// Convert EARS Markdown specifications to `PROVISIONAL` ADRs (`cortex spec to-adr`).
     Spec(SpecArgs),
@@ -205,6 +205,11 @@ impl Commands {
                     db: None,
                     ..
                 }
+                | AdrSubcommand::Amend {
+                    file: Some(_),
+                    db: None,
+                    ..
+                }
                 | AdrSubcommand::Add { .. }
                 | AdrSubcommand::NewId { .. }
                 | AdrSubcommand::Health { .. }
@@ -215,6 +220,12 @@ impl Commands {
                 | AdrSubcommand::Veto { .. }
                 | AdrSubcommand::Supersede { file: None, .. }
                 | AdrSubcommand::Supersede {
+                    file: Some(_),
+                    db: Some(_),
+                    ..
+                }
+                | AdrSubcommand::Amend { file: None, .. }
+                | AdrSubcommand::Amend {
                     file: Some(_),
                     db: Some(_),
                     ..
@@ -1142,6 +1153,67 @@ mod tests {
             assert_eq!(cal_args.growth, vec!["Formal Verification"]);
         } else {
             panic!("expected Calibrate subcommand");
+        }
+    }
+
+    #[test]
+    fn adr_amend_cli_init_policy_and_zero_aliases() {
+        let file_only = Cli::try_parse_from([
+            "cortex",
+            "adr",
+            "amend",
+            "ADR-0001",
+            "--by",
+            "ADR-0002",
+            "--file",
+            "docs/adr/ADR-0002.md",
+            "--reason",
+            "narrow clause update",
+        ])
+        .expect("parse adr amend --file");
+        assert_eq!(
+            file_only.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroDb
+        );
+
+        let file_and_db = Cli::try_parse_from([
+            "cortex",
+            "adr",
+            "amend",
+            "ADR-0001",
+            "--by",
+            "ADR-0002",
+            "--file",
+            "docs/adr/ADR-0002.md",
+            "--db",
+            "/tmp/cortex.sqlite",
+        ])
+        .expect("parse adr amend --file --db");
+        assert_eq!(
+            file_and_db.command.unwrap().init_policy(),
+            CommandInitPolicy::LazyStatefulAllowed
+        );
+
+        let db_only = Cli::try_parse_from(["cortex", "adr", "amend", "ADR-0001", "--by", "ADR-0002"])
+            .expect("parse adr amend db-only");
+        assert_eq!(
+            db_only.command.unwrap().init_policy(),
+            CommandInitPolicy::LazyStatefulAllowed
+        );
+
+        // Zero aliases permitted under `ADR-0022`.
+        use clap::CommandFactory as _;
+        let cmd = Cli::command();
+        let adr_cmd = cmd.find_subcommand("adr").expect("adr subcommand");
+        let amend_cmd = adr_cmd.find_subcommand("amend").expect("amend subcommand");
+        assert_eq!(amend_cmd.get_all_aliases().count(), 0);
+        for arg in amend_cmd.get_arguments() {
+            assert_eq!(
+                arg.get_all_aliases().map_or(0, |v| v.len()),
+                0,
+                "flag `{}` must not declare aliases",
+                arg.get_id()
+            );
         }
     }
 

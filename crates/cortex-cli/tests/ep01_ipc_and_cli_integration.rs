@@ -916,7 +916,7 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
         "unexpected --version output: {ver_stdout}"
     );
     assert!(ver_stdout.contains("build="));
-    assert!(ver_stdout.contains("schema=3.5.0-FINAL"));
+    assert!(ver_stdout.contains("schema=3.6.0"));
     assert!(ver_stdout.contains("ast-grep-core=in-process-ok"));
 
     // 2. `doctor --json`, `ci-check`, `hook-agy pre-tool-use`, `hook-agy --self-test`
@@ -934,7 +934,7 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
         env!("CARGO_PKG_VERSION")
     )));
     assert!(doc_stdout.contains("\"git_sha\":\""));
-    assert!(doc_stdout.contains("\"schema_version\":\"3.5.0-FINAL\""));
+    assert!(doc_stdout.contains("\"schema_version\":\"3.6.0\""));
     assert!(doc_stdout.contains("\"heavy_inits\":0"));
     assert!(doc_stdout.contains("\"fail_closed_egress\":\"cloud_llm\""));
 

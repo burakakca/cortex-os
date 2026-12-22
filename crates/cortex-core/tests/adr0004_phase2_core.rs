@@ -417,9 +417,7 @@ fn p2_real_ed25519_multisig_veto_domain_separation_and_conditional_risk_tags_dig
         node_type: "DECISION",
         reversibility: "one_way_door",
         sensitivity: "public",
-        path_globs: &[],
-        risk_tags: &[],
-        supersedes: &[],
+        ..Default::default()
     };
     assert_eq!(adr_frontmatter_bound_digest(&stamp, &empty_meta), expected_v2);
     let blank_tags = vec!["  ".to_string(), "".to_string()];
@@ -1045,9 +1043,7 @@ fn p2_verifier_regressions_degenerate_globs_supersedes_digest_and_vetoed_md_sync
         node_type: "DECISION",
         reversibility: "one_way_door",
         sensitivity: "public",
-        path_globs: &[],
-        risk_tags: &[],
-        supersedes: &[],
+        ..Default::default()
     };
     assert_eq!(adr_frontmatter_bound_digest(&stamp, &empty_meta), expected_v2);
     let ws_sup = vec!["   ".to_string(), "".to_string()];

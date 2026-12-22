@@ -1685,6 +1685,7 @@ fn review_due_flip_with_unchanged_wal_seq_invalidates_full_delivery_dedup() {
             omitted_clauses: 0,
             valid_from: Some("2026-01-01T00:00:00Z".to_string()),
             review_due,
+            amended_by: Vec::new(),
         }],
         ..RecallEnvelopeData::default()
     };
@@ -1741,6 +1742,7 @@ fn review_due_flip_with_unchanged_wal_seq_invalidates_full_delivery_dedup() {
             omitted_clauses: 2,
             valid_from: Some("2026-01-01T00:00:00Z".to_string()),
             review_due,
+            amended_by: Vec::new(),
         }],
         ..RecallEnvelopeData::default()
     };

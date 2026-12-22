@@ -64,6 +64,17 @@ impl RecallResponse {
                 xml_escape_text(&hit.title),
                 xml_escape_text(&hit.body),
             ));
+            if !hit.amended_by.is_empty() {
+                let esc = crate::rcu::format_amended_by_attr_xml_escaped(
+                    &hit.amended_by,
+                    crate::rcu::MAX_AMENDED_BY_ATTR_BYTES,
+                );
+                if !esc.is_empty() {
+                    buf.push_str(" [amended_by=");
+                    buf.push_str(&esc);
+                    buf.push(']');
+                }
+            }
             if hit.omitted_clauses > 0 {
                 buf.push_str(&format!(" [omitted_clauses={}]", hit.omitted_clauses));
             }
@@ -165,6 +176,7 @@ mod tests {
                     bullet_source_indices: Vec::new(),
                     bullet_uncondensed_flags: Vec::new(),
                     stage1_incomplete: false,
+                    amended_by: Vec::new(),
                 },
                 RecallNodeHit {
                     uid: "RULE-COMPACT".to_string(),
@@ -186,6 +198,7 @@ mod tests {
                     bullet_source_indices: Vec::new(),
                     bullet_uncondensed_flags: Vec::new(),
                     stage1_incomplete: false,
+                    amended_by: Vec::new(),
                 },
             ],
             revoked_decisions: vec![

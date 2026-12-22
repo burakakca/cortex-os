@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin_cmd;
+pub mod adr_amend;
 pub mod adr_cmd;
 pub mod adr_health_cmd;
 pub mod adr_new_id;

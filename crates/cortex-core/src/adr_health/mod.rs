@@ -14,6 +14,7 @@ mod churn;
 mod citations;
 mod conflicts;
 mod db_sync;
+mod links;
 pub mod review_support;
 mod scip_drift;
 mod sqlite_ro;
@@ -295,6 +296,17 @@ pub(crate) fn adr_globs_match_path(path_globs: &[String], rel_path: &str) -> boo
     })
 }
 
+pub(crate) fn adr_effective_globs_match_path(
+    path_globs: &[String],
+    exclude_path_globs: &[String],
+    rel_path: &str,
+) -> bool {
+    if !exclude_path_globs.is_empty() && adr_globs_match_path(exclude_path_globs, rel_path) {
+        return false;
+    }
+    adr_globs_match_path(path_globs, rel_path)
+}
+
 fn derive_fallback_title(body: &str, uid: &str) -> String {
     for line in body.lines() {
         let trimmed = line.trim();
@@ -328,15 +340,17 @@ fn check_dead_path_globs(
                 continue;
             };
             let matches_any = patterns.iter().any(|pat| {
-                if ws_ctx
-                    .tracked_files
-                    .iter()
-                    .any(|fp| glob_matches_path(pat, fp))
-                {
+                if ws_ctx.tracked_files.iter().any(|fp| {
+                    glob_matches_path(pat, fp)
+                        && (adr.frontmatter.exclude_path_globs.is_empty()
+                            || !adr_globs_match_path(&adr.frontmatter.exclude_path_globs, fp))
+                }) {
                     return true;
                 }
                 is_literal_non_wildcard_glob(pat)
                     && !path_is_secret_or_git(pat)
+                    && (adr.frontmatter.exclude_path_globs.is_empty()
+                        || !adr_globs_match_path(&adr.frontmatter.exclude_path_globs, pat))
                     && path_exists_under_ws_nofollow(&ws_ctx.canon_ws_root, pat, expected_euid)
             });
             if !matches_any {
@@ -607,9 +621,9 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     }
 
     // 4. Inspect read-only `cortex.sqlite` (`ADR_SYNC_DRIFT` & `ADR_ACTIVE_SUPERSEDED`).
-    let db_outcome =
+    let mut db_outcome =
         db_sync::inspect_db_sync_and_superseded(&parsed_adrs, &superseded_on_disk, config)?;
-    findings.extend(db_outcome.findings);
+    findings.extend(std::mem::take(&mut db_outcome.findings));
 
     // 5. Finalize active-sealed eligibility (skip retired, provisional, broken, and cloud-hidden).
     let mut active_sealed_adrs = 0usize;
@@ -638,49 +652,15 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         }
     }
 
-    // 6. `ADR_DANGLING_LINK` across egress-eligible parsed `docs/adr/` ADRs.
-    for adr in &parsed_adrs {
-        if !strictly_local && adr.effective_sensitivity == Sensitivity::LocalOnly {
-            continue;
-        }
-        for raw_target in &adr.frontmatter.supersedes {
-            let target = raw_target.trim();
-            if target.is_empty() {
-                continue;
-            }
-            let target_up = target.to_ascii_uppercase();
-            if target_up == adr.uid.to_ascii_uppercase() {
-                findings.push(AdrHealthFinding {
-                    code: CODE_ADR_DANGLING_LINK.to_string(),
-                    severity: AdrHealthSeverity::Warning,
-                    uid: Some(adr.uid.clone()),
-                    related_uid: Some(target.to_string()),
-                    path: Some(adr.rel_path.clone()),
-                    message: format!("ADR `{}` cannot supersede itself", adr.uid),
-                });
-                continue;
-            }
-            let exists = visible_docs_adr_uids.contains(&target_up)
-                || ws_ctx.external_decision_uids.contains(&target_up)
-                || ws_ctx.constitution_axiom_ids.contains(&target_up)
-                || db_outcome.known_db_uids.contains(&target_up);
-            if !exists {
-                let db_checked = db_outcome.status == DbSyncStatus::Checked;
-                if db_checked || target_up.starts_with("ADR-") {
-                    findings.push(AdrHealthFinding {
-                        code: CODE_ADR_DANGLING_LINK.to_string(),
-                        severity: AdrHealthSeverity::Warning,
-                        uid: Some(adr.uid.clone()),
-                        related_uid: Some(target.to_string()),
-                        path: Some(adr.rel_path.clone()),
-                        message: format!(
-                            "supersedes target `{target}` does not resolve to any known ADR, rule, or axiom"
-                        ),
-                    });
-                }
-            }
-        }
-    }
+    // 6. `ADR_DANGLING_LINK` across `supersedes:`, `amends:`, and `verified_by:` rule IDs.
+    links::check_dangling_links(
+        &parsed_adrs,
+        &visible_docs_adr_uids,
+        &ws_ctx,
+        &db_outcome,
+        strictly_local,
+        &mut findings,
+    );
 
     // 7. Reality-drift checks on active sealed ADRs.
     check_dead_path_globs(&parsed_adrs, &ws_ctx, config.expected_euid, &mut findings);

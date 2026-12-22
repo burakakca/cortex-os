@@ -209,6 +209,8 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
     let scip_bin_path = ws.join("fixture.scip");
     fs::write(&scip_bin_path, &proto_bytes).unwrap();
 
+    let isolated_ch = root.join("cortex-home");
+    fs::create_dir_all(&isolated_ch).unwrap();
     // Ingest binary `.scip` via `cortex scip ingest --scip-file` CLI.
     let ingest_out = cortex_cmd_isolated()
         .args([
@@ -216,6 +218,8 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
             "ingest",
             "--workspace",
             ws.to_str().unwrap(),
+            "--cortex-home",
+            isolated_ch.to_str().unwrap(),
             "--code-db",
             code_db.to_str().unwrap(),
             "--scip-file",
@@ -1378,6 +1382,8 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
             "ingest",
             "--workspace",
             ws.to_str().unwrap(),
+            "--cortex-home",
+            db_dir.to_str().unwrap(),
             "--code-db",
             db_dir.join("cortex_code.sqlite").to_str().unwrap(),
             "--scip-file",

@@ -10,25 +10,24 @@ use super::adr_cmd::short_nonce_hex;
 use super::adr_sync_guard::{
     CollisionVerdict, build_incoming_adr_snapshot, downgrade_existing_verified_node_on_tx,
     evaluate_adr_stamp_collision_on_conn, finish_downgrade_post_commit, record_adr_sync_approvals,
+    sync_adr_links_and_meta_post_commit, verify_stamped_body_blake3,
 };
 use super::common::read_nofollow_utf8_bounded;
 use super::governance::{append_governance_audit_entry, resolve_events_db_path_for_conn};
-use crate::adr::split_markdown_frontmatter;
 use crate::serve::monotonic_iso8601_after;
 use cortex_core::db::{
     ApprovalAttestation, approve_hitl_mutation, get_node_by_namespace_and_uid,
     insert_node_attested, request_hitl_mutation_for_namespace,
 };
-use cortex_core::ipc_auth::constant_time_eq;
 use cortex_core::maintainers::{
     DecisionScopeTarget, MaintainersRegistry, SignatureDecision,
     find_ancestor_maintainers_nofollow, verify_adr_signatures_against_policy,
 };
 use cortex_core::{
-    CortexEngine, EpistemicStatus, HitlAction, IndexedNode, MarkdownFrontmatter, NewNode,
-    NodeRecord, NodeType, PolicyLockfile, Reversibility, StageStatus,
-    SupersedesAuthorizationContext, adr_frontmatter_signing_digest, effective_quorum_floor,
-    find_ancestor_policy_lock_nofollow, parse_markdown_adr, sync_supersedes_edges_authorized,
+    CortexEngine, EpistemicStatus, HitlAction, IndexedNode, NewNode, NodeRecord, NodeType,
+    PolicyLockfile, Reversibility, StageStatus, adr_frontmatter_signing_digest,
+    effective_quorum_floor, find_ancestor_policy_lock_nofollow,
+    has_any_epistemic_frontmatter_field, parse_markdown_adr,
 };
 use rusqlite::{TransactionBehavior, params};
 use serde_json::json;
@@ -66,32 +65,6 @@ pub fn sync_and_approve_locally_stamped_adr_with_options(
         lock_opt.as_ref(),
         allow_restamp,
     )
-}
-
-fn verify_stamped_body_blake3(
-    raw_md: &str,
-    parsed_body: &str,
-    fm: &MarkdownFrontmatter,
-) -> Option<String> {
-    let stamp_hex = fm
-        .stamped_blake3
-        .as_deref()
-        .or(fm.cortex_stamp.as_deref())
-        .map(str::trim)
-        .filter(|s| s.len() == 64)?;
-    let stamp_lower = stamp_hex.to_ascii_lowercase();
-    let (_, raw_body_after_fm) = split_markdown_frontmatter(raw_md);
-    let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
-    let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
-    let h_start = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
-    let h_nl = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
-    let h_parsed = blake3::hash(parsed_body.trim().as_bytes())
-        .to_hex()
-        .to_string();
-    (constant_time_eq(h_start.as_bytes(), stamp_lower.as_bytes())
-        || constant_time_eq(h_nl.as_bytes(), stamp_lower.as_bytes())
-        || constant_time_eq(h_parsed.as_bytes(), stamp_lower.as_bytes()))
-    .then_some(stamp_lower)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,13 +111,14 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
     let incoming = build_incoming_adr_snapshot(raw_md, md_full_path, Some(uid), false)?;
     let short_hex = short_nonce_hex();
 
-    let verified_stamp_opt =
+    let (verified_stamp_opt, stamp_or_bound_tampered) =
         verify_stamped_body_blake3(raw_md, &parsed.body, &parsed.frontmatter);
 
     // Unified ADR-0004 authority check (multi-sig + RBAC + veto + policy.lock.json floor +
     // uniform quorum-1 closure: when `maintainers.toml` exists, unsigned `/dev/tty` NEVER counts).
     let eval_authority = |is_high_risk: bool,
-                          is_constitutional: bool|
+                          is_constitutional: bool,
+                          existing_epistemic_differs: bool|
      -> Result<(bool, Vec<String>, Vec<String>), String> {
         let lock_floor = policy_lock_opt
             .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
@@ -201,6 +175,19 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                         "POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {lock_floor} > 1 but `_genesis/maintainers.toml` is absent"
                     ));
                 }
+                let has_bound = parsed
+                    .frontmatter
+                    .cortex_bound_blake3
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                if stamp_or_bound_tampered
+                    || ((has_any_epistemic_frontmatter_field(&parsed.frontmatter)
+                        || existing_epistemic_differs)
+                        && (verified_stamp_opt.is_none() || !has_bound))
+                {
+                    return Ok((false, Vec::new(), Vec::new()));
+                }
                 Ok((true, Vec::new(), Vec::new()))
             }
         }
@@ -216,10 +203,12 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
             verified_approvers: Vec<String>,
             verified_vetoers: Vec<String>,
         },
-        SupersedesOnly {
+        LinksAndMetaOnly {
             node: NodeRecord,
             verified_approvers: Vec<String>,
             verified_vetoers: Vec<String>,
+            audit_refresh_meta: bool,
+            ts: String,
         },
         DowngradeEvict {
             node: NodeRecord,
@@ -250,7 +239,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                     || node_type == NodeType::Axiom;
                 let is_constitutional = node_type == NodeType::Axiom;
                 let (authorized, verified_approvers, verified_vetoers) =
-                    eval_authority(is_high_risk, is_constitutional)?;
+                    eval_authority(is_high_risk, is_constitutional, false)?;
 
                 let initial_valid_from = parsed
                     .frontmatter
@@ -355,7 +344,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                 let is_constitutional =
                     node_type == NodeType::Axiom || existing.node_type == NodeType::Axiom;
                 let (authorized, verified_approvers, verified_vetoers) =
-                    eval_authority(is_high_risk, is_constitutional)?;
+                    eval_authority(is_high_risk, is_constitutional, false)?;
 
                 let promo_ts = monotonic_iso8601_after(&existing.valid_from);
                 let mutation_id = format!("HITL-ADR-{short_hex}");
@@ -485,24 +474,48 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                     }
                 }
             }
-            CollisionVerdict::ExistingHumanVerifiedUnchanged(existing)
-            | CollisionVerdict::RestampHumanVerified(existing) => {
-                let is_restamp = allow_restamp
-                    && !(existing.title == incoming.title
-                        && cortex_core::adr_stored_body_matches_canonical(
-                            &existing.body,
-                            &incoming.parsed_body,
-                            &incoming.path_globs,
-                            &incoming.risk_tags,
+            verdict @ (CollisionVerdict::ExistingHumanVerifiedUnchanged(_)
+            | CollisionVerdict::RestampHumanVerified { .. }) => {
+                let (existing, core_restamp, meta_only_restamp) = match verdict {
+                    CollisionVerdict::RestampHumanVerified {
+                        existing,
+                        core_changed,
+                    } => (existing, core_changed, !core_changed),
+                    CollisionVerdict::ExistingHumanVerifiedUnchanged(existing) => {
+                        (existing, false, false)
+                    }
+                    _ => unreachable!(),
+                };
+                let existing_meta_differs =
+                    cortex_core::db::adr_epistemic_ops::get_adr_epistemic_meta(
+                        &tx,
+                        ns,
+                        &existing.uid,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|m| {
+                        !cortex_core::md_sync_edges::epistemic_meta_matches_frontmatter(
+                            &m,
+                            &parsed.frontmatter,
                         )
-                        && existing.reversibility
-                            == incoming.reversibility.unwrap_or(existing.reversibility)
-                        && existing.sensitivity
-                            == incoming.sensitivity.unwrap_or(existing.sensitivity));
+                    });
+                let existing_amends =
+                    cortex_core::db::adr_epistemic_ops::list_active_frontmatter_amendments_by_src(
+                        &tx,
+                        ns,
+                        &existing.uid,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let existing_epistemic_differs = existing_meta_differs
+                    || (!existing_amends.is_empty()
+                        && !cortex_core::md_sync_edges::frontmatter_amends_match_records(
+                            &parsed.frontmatter.amends,
+                            &existing_amends,
+                        ));
                 let is_constitutional = existing.node_type == NodeType::Axiom
                     || parsed.frontmatter.node_type == Some(NodeType::Axiom);
                 let (authorized, verified_approvers, verified_vetoers) =
-                    match eval_authority(true, is_constitutional) {
+                    match eval_authority(true, is_constitutional, existing_epistemic_differs) {
                         Ok(tuple) => tuple,
                         Err(err_msg) => {
                             let veto_signers: Vec<String> = parsed
@@ -562,12 +575,14 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                         vetoers: verified_vetoers,
                         return_err: None,
                     }
-                } else if !is_restamp {
+                } else if !core_restamp {
                     drop(tx);
-                    PostCommitWork::SupersedesOnly {
+                    PostCommitWork::LinksAndMetaOnly {
                         node: existing,
                         verified_approvers,
                         verified_vetoers,
+                        audit_refresh_meta: meta_only_restamp,
+                        ts: now_iso.to_string(),
                     }
                 } else {
                     let eff_rev = incoming.reversibility.unwrap_or(existing.reversibility);
@@ -644,29 +659,43 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
 
     match post_work {
         PostCommitWork::None => Ok(()),
-        PostCommitWork::SupersedesOnly {
+        PostCommitWork::LinksAndMetaOnly {
             node,
             verified_approvers,
             verified_vetoers,
+            audit_refresh_meta,
+            ts,
         } => {
-            if !parsed.frontmatter.supersedes.is_empty() {
-                let auth_ctx = SupersedesAuthorizationContext {
-                    maintainers: registry_opt,
-                    policy_lock: policy_lock_opt,
-                    verified_approvers: &verified_approvers,
-                    verified_vetoers: &verified_vetoers,
-                    src_path_globs: &incoming.path_globs,
-                    src_risk_tags: &incoming.risk_tags,
-                    now_iso,
-                };
-                let _ = sync_supersedes_edges_authorized(
-                    &conn,
-                    engine.rcu(),
-                    &node,
-                    &parsed.frontmatter.supersedes,
-                    &auth_ctx,
-                )
-                .map_err(|e| e.to_string())?;
+            sync_adr_links_and_meta_post_commit(
+                &conn,
+                engine,
+                &node,
+                &parsed.frontmatter,
+                &incoming,
+                registry_opt,
+                policy_lock_opt,
+                &verified_approvers,
+                &verified_vetoers,
+                now_iso,
+            )?;
+            if audit_refresh_meta {
+                let actor = verified_approvers
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("local_human_tty");
+                append_governance_audit_entry(
+                    events_db.as_deref(),
+                    actor,
+                    "ADR_SYNC_REFRESH",
+                    Some(&node.uid),
+                    &node.namespace,
+                    json!({
+                        "epistemic_meta_only": true,
+                        "verified_approvers": verified_approvers,
+                        "epistemic_status": node.epistemic_status.as_str(),
+                    }),
+                    &ts,
+                )?;
             }
             Ok(())
         }
@@ -683,23 +712,18 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                 .rcu()
                 .upsert_node(Some(&conn), IndexedNode::from_record(&node), vec, &ts)
                 .map_err(|e| e.to_string())?;
-            let auth_ctx = SupersedesAuthorizationContext {
-                maintainers: registry_opt,
-                policy_lock: policy_lock_opt,
-                verified_approvers: &verified_approvers,
-                verified_vetoers: &verified_vetoers,
-                src_path_globs: &incoming.path_globs,
-                src_risk_tags: &incoming.risk_tags,
-                now_iso,
-            };
-            let _ = sync_supersedes_edges_authorized(
+            sync_adr_links_and_meta_post_commit(
                 &conn,
-                engine.rcu(),
+                engine,
                 &node,
-                &parsed.frontmatter.supersedes,
-                &auth_ctx,
-            )
-            .map_err(|e| e.to_string())?;
+                &parsed.frontmatter,
+                &incoming,
+                registry_opt,
+                policy_lock_opt,
+                &verified_approvers,
+                &verified_vetoers,
+                now_iso,
+            )?;
             let actor = verified_approvers
                 .first()
                 .map(String::as_str)

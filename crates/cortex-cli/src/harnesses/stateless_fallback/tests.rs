@@ -5,7 +5,8 @@
 use super::*;
 use crate::adr::{stamp_markdown_document_with_sig, veto_markdown_document};
 use cortex_core::{
-    PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+    PolicyControls, PolicyTemplateKind, adr_frontmatter_signing_digest, compute_policy_lock,
+    parse_markdown_adr, write_policy_lock_nofollow,
 };
 use std::path::PathBuf;
 use std::process::Command;

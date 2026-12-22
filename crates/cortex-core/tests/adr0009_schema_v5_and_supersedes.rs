@@ -233,8 +233,8 @@ fn adr0009_teach_rule_scans_top3_related_candidates_persists_json_and_stops_outb
 
 #[test]
 fn adr0009_atomic_supersedes_promotion_deprecates_archives_edges_compaction_and_tombstones_rcu() {
-    assert_eq!(CORTEX_SCHEMA_VERSION, "3.5.0-FINAL");
-    assert_eq!(CORTEX_SCHEMA_USER_VERSION, 5);
+    assert_eq!(CORTEX_SCHEMA_VERSION, "3.6.0");
+    assert_eq!(CORTEX_SCHEMA_USER_VERSION, 6);
 
     let engine = test_engine();
     let ns = "ws:supersedes-atomic";

@@ -237,7 +237,11 @@ pub(crate) fn preflight_and_lint_staged_adrs(
             if f.severity == AdrLintSeverity::Error
                 && matches!(
                     f.code.as_str(),
-                    "ADR_SIZE_LIMIT_EXCEEDED" | "INVALID_FRONTMATTER"
+                    "ADR_SIZE_LIMIT_EXCEEDED"
+                        | "INVALID_FRONTMATTER"
+                        | cortex_core::ADR_ERR_INVALID_AMENDS_UID
+                        | cortex_core::ADR_ERR_SELF_AMENDMENT_FORBIDDEN
+                        | cortex_core::ADR_ERR_AMENDS_SUPERSEDES_CONFLICT
                 )
             {
                 return Err((

@@ -758,6 +758,14 @@ pub(crate) fn apply_hitl_action_in_tx(
                     format!("ARCHIVE updated {rows} rows (expected 1)"),
                 ));
             }
+            cortex_core::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+                tx,
+                target_namespace,
+                target_uid,
+                now_iso,
+                reason,
+            )
+            .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
             let node = get_node_by_namespace_and_uid(tx, target_namespace, target_uid)
                 .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?
                 .ok_or_else(|| {

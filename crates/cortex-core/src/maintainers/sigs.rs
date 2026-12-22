@@ -69,9 +69,9 @@ pub fn canonical_rule_pack_v1_1_signing_payload(pack_id: &str, canonical_digest:
 }
 
 /// Security-relevant ADR frontmatter attributes that a maintainer signature must cover in
-/// addition to the body digest (absent attributes are bound as empty strings; `path_globs`
-/// and `risk_tags` are bound conditionally whenever non-empty so existing unscoped
-/// `ADR-0001`..`ADR-0003` digests remain 100% bit-for-bit stable per `ADR-0003`/`ADR-0004`).
+/// addition to the body digest (absent attributes are bound as empty strings; optional list
+/// fields are bound conditionally whenever non-empty so existing sealed ADR digests remain
+/// 100% bit-for-bit stable per `ADR-0003`, `ADR-0004`, and `ADR-20261222-BD73E9`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdrSignedMetadata<'a> {
     pub title: &'a str,
@@ -81,13 +81,43 @@ pub struct AdrSignedMetadata<'a> {
     pub path_globs: &'a [String],
     pub risk_tags: &'a [String],
     pub supersedes: &'a [String],
+    pub amends: &'a [String],
+    pub assumptions: &'a [String],
+    pub revisit_if: &'a [String],
+    pub exclude_path_globs: &'a [String],
+    pub verified_by: &'a [String],
+}
+
+fn bind_conditional_list_field(
+    h: &mut blake3::Hasher,
+    key: &str,
+    items: &[String],
+    sort_and_dedup: bool,
+) {
+    let mut clean: Vec<&str> = items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sort_and_dedup {
+        clean.sort_unstable();
+        clean.dedup();
+    }
+    if !clean.is_empty() {
+        let joined = clean.join("\0");
+        h.update(key.as_bytes());
+        h.update(b"=");
+        h.update(joined.len().to_string().as_bytes());
+        h.update(b":");
+        h.update(joined.as_bytes());
+        h.update(b"\n");
+    }
 }
 
 /// Domain-separated BLAKE3 digest binding the ADR body digest (`stamped_blake3`) to its
-/// `title`, `node_type`, `reversibility`, `sensitivity`, and (when non-empty) `path_globs`,
-/// `risk_tags`, and sorted/deduplicated `supersedes` frontmatter. ADR signatures are produced
-/// and verified over `(uid, adr_frontmatter_bound_digest(..))`, so editing any bound attribute
-/// after signing invalidates `cortex_sig` / `cortex_sigs`.
+/// `title`, `node_type`, `reversibility`, `sensitivity`, and (conditionally when non-empty)
+/// `path_globs`, `risk_tags`, `supersedes`, `amends`, `assumptions`, `revisit_if`,
+/// `exclude_path_globs`, and `verified_by`.
 pub fn adr_frontmatter_bound_digest(stamped_blake3: &str, meta: &AdrSignedMetadata<'_>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"cortex-adr-frontmatter-v2\n");
@@ -105,50 +135,14 @@ pub fn adr_frontmatter_bound_digest(stamped_blake3: &str, meta: &AdrSignedMetada
         h.update(v.as_bytes());
         h.update(b"\n");
     }
-    let clean_globs: Vec<&str> = meta
-        .path_globs
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !clean_globs.is_empty() {
-        let joined = clean_globs.join("\0");
-        h.update(b"path_globs=");
-        h.update(joined.len().to_string().as_bytes());
-        h.update(b":");
-        h.update(joined.as_bytes());
-        h.update(b"\n");
-    }
-    let clean_risk_tags: Vec<&str> = meta
-        .risk_tags
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !clean_risk_tags.is_empty() {
-        let joined = clean_risk_tags.join("\0");
-        h.update(b"risk_tags=");
-        h.update(joined.len().to_string().as_bytes());
-        h.update(b":");
-        h.update(joined.as_bytes());
-        h.update(b"\n");
-    }
-    let mut clean_supersedes: Vec<&str> = meta
-        .supersedes
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    clean_supersedes.sort_unstable();
-    clean_supersedes.dedup();
-    if !clean_supersedes.is_empty() {
-        let joined = clean_supersedes.join("\0");
-        h.update(b"supersedes=");
-        h.update(joined.len().to_string().as_bytes());
-        h.update(b":");
-        h.update(joined.as_bytes());
-        h.update(b"\n");
-    }
+    bind_conditional_list_field(&mut h, "path_globs", meta.path_globs, false);
+    bind_conditional_list_field(&mut h, "risk_tags", meta.risk_tags, false);
+    bind_conditional_list_field(&mut h, "supersedes", meta.supersedes, true);
+    bind_conditional_list_field(&mut h, "amends", meta.amends, true);
+    bind_conditional_list_field(&mut h, "assumptions", meta.assumptions, false);
+    bind_conditional_list_field(&mut h, "revisit_if", meta.revisit_if, false);
+    bind_conditional_list_field(&mut h, "exclude_path_globs", meta.exclude_path_globs, false);
+    bind_conditional_list_field(&mut h, "verified_by", meta.verified_by, false);
     h.finalize().to_hex().to_string()
 }
 

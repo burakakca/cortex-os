@@ -518,6 +518,74 @@ pub fn check_local_cli_embedder_db_thrash(
     Ok(())
 }
 
+/// Fail-closed daemon-active schema migration guard (`ADR-20261222-BD73E9` §2):
+/// refuses opening default `$CORTEX_HOME/cortex.sqlite` for schema upgrade while `daemon.sock`
+/// is listening, including explicit `--db <default>` and symlinked/unverifiable DB targets.
+pub(crate) fn guard_default_db_migration_while_daemon_active(db_path: &Path) -> Result<(), String> {
+    let Ok(default_home) = try_resolve_cortex_home_dir() else {
+        return Ok(());
+    };
+    let default_db = default_home.join("cortex.sqlite");
+    if canonical_db_target(db_path) != canonical_db_target(&default_db)
+        || fs::symlink_metadata(db_path).is_err()
+    {
+        return Ok(());
+    }
+    let sock = crate::ipc::resolve_default_socket_path();
+    let listening = crate::commands::service_lifecycle::is_socket_listening(&sock);
+    guard_default_db_migration_while_daemon_active_with(db_path, &default_home, &sock, listening)
+}
+
+fn canonical_db_target(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    resolve_canonical_preserving_tail(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+pub(crate) fn guard_default_db_migration_while_daemon_active_with(
+    db_path: &Path,
+    default_cortex_home: &Path,
+    socket_path: &Path,
+    daemon_listening: bool,
+) -> Result<(), String> {
+    let default_db = default_cortex_home.join("cortex.sqlite");
+    if !daemon_listening
+        || canonical_db_target(db_path) != canonical_db_target(&default_db)
+        || fs::symlink_metadata(db_path).is_err()
+    {
+        return Ok(());
+    }
+    let hint = format!(
+        "while live `cortex serve` daemon is active on `{}`. Run `cortex upgrade --restart-service` (or `cortex service stop` first).",
+        socket_path.display()
+    );
+    match cortex_core::adr_health::open_sqlite_readonly_wal_safe(db_path, current_euid(), false) {
+        cortex_core::adr_health::OpenRoOutcome::Tamper(msg) => {
+            Err(format!("POLICY_TAMPER_DETECTED: {msg}"))
+        }
+        cortex_core::adr_health::OpenRoOutcome::Absent => Ok(()),
+        cortex_core::adr_health::OpenRoOutcome::Opened(conn) => {
+            match conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0)) {
+                Ok(uv) if uv >= i64::from(cortex_core::CORTEX_SCHEMA_USER_VERSION) => Ok(()),
+                Ok(uv) => Err(format!(
+                    "MIGRATION_DAEMON_ACTIVE: default cortex.sqlite is at schema user_version={uv} (target {}) {hint}",
+                    cortex_core::CORTEX_SCHEMA_USER_VERSION
+                )),
+                Err(e) => Err(format!(
+                    "MIGRATION_DAEMON_ACTIVE: failed probing PRAGMA user_version ({e}) {hint}"
+                )),
+            }
+        }
+        cortex_core::adr_health::OpenRoOutcome::Unreadable(msg)
+        | cortex_core::adr_health::OpenRoOutcome::SandboxRestricted(msg) => Err(format!(
+            "MIGRATION_DAEMON_ACTIVE: cannot verify default cortex.sqlite schema version ({msg}) {hint}"
+        )),
+    }
+}
+
 pub fn open_local_cli_engine_with_code_db(
     explicit_db: Option<PathBuf>,
     explicit_code_db: Option<PathBuf>,
@@ -601,6 +669,8 @@ pub fn open_local_cli_engine_in_cortex_home(
             )?;
         }
     }
+
+    guard_default_db_migration_while_daemon_active(&db_path)?;
 
     CortexEngine::open_with_embedder(
         &db_path,
@@ -862,5 +932,114 @@ mod tests {
             fallback.display()
         );
         assert_ne!(fallback.file_name().and_then(|s| s.to_str()), Some(".cortex"));
+    }
+
+    #[test]
+    fn guard_default_db_migration_while_daemon_active_enforces_fail_closed_matrix() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "cx-common-mig-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let default_home = base.join("default-home");
+        let isolated_dir = base.join("isolated");
+        fs::create_dir_all(&default_home).unwrap();
+        fs::create_dir_all(&isolated_dir).unwrap();
+        let default_db = default_home.join("cortex.sqlite");
+        let fake_sock = default_home.join("daemon.sock");
+
+        // 1. v5 default DB while daemon listening -> MIGRATION_DAEMON_ACTIVE!
+        {
+            let conn = rusqlite::Connection::open(&default_db).unwrap();
+            conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        }
+        let err_v5 = super::guard_default_db_migration_while_daemon_active_with(
+            &default_db,
+            &default_home,
+            &fake_sock,
+            true,
+        )
+        .expect_err("v5 default DB must be blocked while daemon active");
+        assert!(err_v5.contains("MIGRATION_DAEMON_ACTIVE"), "{err_v5}");
+
+        // Same v5 default DB when daemon is NOT listening -> allowed!
+        super::guard_default_db_migration_while_daemon_active_with(
+            &default_db,
+            &default_home,
+            &fake_sock,
+            false,
+        )
+        .expect("daemon stopped allows migration");
+
+        // Isolated v5 DB while daemon IS listening -> allowed!
+        let iso_db = isolated_dir.join("cortex.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&iso_db).unwrap();
+            conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        }
+        super::guard_default_db_migration_while_daemon_active_with(
+            &iso_db,
+            &default_home,
+            &fake_sock,
+            true,
+        )
+        .expect("isolated DB must not be blocked");
+
+        // 2. Default DB already at v6 while daemon listening -> allowed!
+        {
+            let conn = rusqlite::Connection::open(&default_db).unwrap();
+            conn.execute_batch("PRAGMA user_version = 6;").unwrap();
+        }
+        super::guard_default_db_migration_while_daemon_active_with(
+            &default_db,
+            &default_home,
+            &fake_sock,
+            true,
+        )
+        .expect("v6 default DB allowed while daemon active");
+
+        // 3. WAL-mode default DB with `-wal` but absent `-shm` -> fails closed MIGRATION_DAEMON_ACTIVE!
+        {
+            let conn = rusqlite::Connection::open(&default_db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA user_version = 5; CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        fs::write(default_home.join("cortex.sqlite-wal"), b"synthetic-wal").unwrap();
+        let _ = fs::remove_file(default_home.join("cortex.sqlite-shm"));
+        let err_wal = super::guard_default_db_migration_while_daemon_active_with(
+            &default_db,
+            &default_home,
+            &fake_sock,
+            true,
+        )
+        .expect_err("WAL without SHM must fail closed");
+        assert!(err_wal.contains("MIGRATION_DAEMON_ACTIVE"), "{err_wal}");
+
+        // 4. Symlinked AND dangling-symlink default DB -> POLICY_TAMPER_DETECTED!
+        let _ = fs::remove_file(&default_db);
+        let _ = fs::remove_file(default_home.join("cortex.sqlite-wal"));
+        symlink(&iso_db, &default_db).unwrap();
+        let err_sym = super::guard_default_db_migration_while_daemon_active_with(
+            &default_db,
+            &default_home,
+            &fake_sock,
+            true,
+        )
+        .expect_err("symlink default DB must fail tamper");
+        assert!(err_sym.contains("POLICY_TAMPER_DETECTED"), "{err_sym}");
+
+        let _ = fs::remove_file(&default_db);
+        symlink(base.join("does-not-exist.sqlite"), &default_db).unwrap();
+        let err_dangling = super::guard_default_db_migration_while_daemon_active_with(
+            &default_db,
+            &default_home,
+            &fake_sock,
+            true,
+        )
+        .expect_err("dangling symlink default DB must fail tamper");
+        assert!(err_dangling.contains("POLICY_TAMPER_DETECTED"), "{err_dangling}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

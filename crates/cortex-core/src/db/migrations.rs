@@ -792,6 +792,7 @@ const CORTEX_MIGRATIONS: &[MigrationSpec] = &[
         name: "schema_v5_shadow_and_supersedes",
         ddl: crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL,
     },
+    MigrationSpec { version: 6, name: "schema_v6_adr_amendments_and_epistemic_meta", ddl: crate::schema_v6::SCHEMA_V6_DDL },
 ];
 
 pub(crate) fn io_err_to_sqlite(err: io::Error) -> rusqlite::Error {
@@ -1422,23 +1423,23 @@ pub(crate) fn apply_pending_migrations_internal(
         return Ok(Vec::new());
     }
     let needs_v4 = pending_before.iter().any(|m| m.version == 4) || uv < 4 || needs_v4_table_rebuild(conn)?;
-    let needs_v5 = pending_before.iter().any(|m| m.version == 5)
-        || uv < CORTEX_SCHEMA_USER_VERSION
-        || super::migration_v5::needs_v5_schema_upgrade(conn)?;
-    if pending_before.is_empty() && !needs_v4 && !needs_v5 { return Ok(Vec::new()); }
+    let needs_v5 = pending_before.iter().any(|m| m.version == 5) || uv < 5 || super::migration_v5::needs_v5_schema_upgrade(conn)?;
+    let needs_v6 = pending_before.iter().any(|m| m.version == 6) || uv < 6 || super::migration_v6::needs_v6_schema_upgrade(conn)?;
+    if pending_before.is_empty() && !needs_v4 && !needs_v5 && !needs_v6 { return Ok(Vec::new()); }
 
     let db_path_opt = main_database_file_path(conn);
     let mut pre_v4_backup: Option<PathBuf> = None;
     let mut pre_v5_backup: Option<PathBuf> = None;
+    let mut pre_v6_backup: Option<PathBuf> = None;
     if !is_fresh_db && sqlite_table_exists(conn, "nodes")? && let Some(ref db_path) = db_path_opt {
         if needs_v4 && uv < 4 { pre_v4_backup = Some(backup_sqlite_pre_v4(conn, db_path)?); }
-        else if needs_v5 && uv < CORTEX_SCHEMA_USER_VERSION {
-            pre_v5_backup = Some(super::migration_v5::backup_sqlite_pre_v5(conn, db_path)?);
-        }
+        else if needs_v5 && uv < 5 { pre_v5_backup = Some(super::migration_v5::backup_sqlite_pre_v5(conn, db_path)?); }
+        else if needs_v6 && uv < 6 { pre_v6_backup = Some(super::migration_v6::backup_sqlite_pre_v6(conn, db_path)?); }
     }
     let restore_any = || {
         if let Some(db_path) = &db_path_opt {
-            if let Some(b) = &pre_v5_backup { let _ = super::migration_v5::restore_pre_v5_backup(db_path, b); }
+            if let Some(b) = &pre_v6_backup { let _ = super::migration_v6::restore_pre_v6_backup(db_path, b); }
+            else if let Some(b) = &pre_v5_backup { let _ = super::migration_v5::restore_pre_v5_backup(db_path, b); }
             else if let Some(b) = &pre_v4_backup { let _ = restore_pre_v4_backup(db_path, b); }
         }
     };
@@ -1468,6 +1469,7 @@ pub(crate) fn apply_pending_migrations_internal(
             match mig.version {
                 4 => execute_v4_migration_steps_in_tx(conn)?,
                 5 => super::migration_v5::execute_v5_migration_steps_in_tx(conn)?,
+                6 => super::migration_v6::execute_v6_migration_steps_in_tx(conn)?,
                 _ => conn.execute_batch(mig.ddl)?,
             }
             conn.execute(
@@ -1477,9 +1479,8 @@ pub(crate) fn apply_pending_migrations_internal(
             applied.push(PendingMigrationInfo { version: mig.version, name: mig.name.to_string() });
         }
         if sqlite_user_version(conn)? < 4 || needs_v4_table_rebuild(conn)? { execute_v4_migration_steps_in_tx(conn)?; }
-        if sqlite_user_version(conn)? < CORTEX_SCHEMA_USER_VERSION || super::migration_v5::needs_v5_schema_upgrade(conn)? {
-            super::migration_v5::execute_v5_migration_steps_in_tx(conn)?;
-        }
+        if sqlite_user_version(conn)? < 5 || super::migration_v5::needs_v5_schema_upgrade(conn)? { super::migration_v5::execute_v5_migration_steps_in_tx(conn)?; }
+        if sqlite_user_version(conn)? < 6 || super::migration_v6::needs_v6_schema_upgrade(conn)? { super::migration_v6::execute_v6_migration_steps_in_tx(conn)?; }
         Ok(applied)
     })();
     let committed = match tx_res {
@@ -1499,7 +1500,7 @@ pub(crate) fn apply_pending_migrations_internal(
         Ok(a) => a,
         Err(err) => { if !use_savepoint { restore_any(); } return Err(err); }
     };
-    if (needs_v4 || needs_v5) && !use_savepoint {
+    if (needs_v4 || needs_v5 || needs_v6) && !use_savepoint {
         let post_res = (|| -> rusqlite::Result<()> {
             if needs_v4 { ensure_incremental_auto_vacuum_if_autocommit(conn)?; }
             verify_sqlite_foreign_key_check(conn)?;
@@ -1614,11 +1615,11 @@ mod tests {
 
         let meta = read_cortex_meta(&conn).expect("meta");
         assert_eq!(meta.schema_version, CORTEX_SCHEMA_VERSION);
-        assert_eq!(meta.schema_version, "3.5.0-FINAL");
+        assert_eq!(meta.schema_version, "3.6.0");
         assert_eq!(meta.model_id, crate::tensor::active_quant_profile_id());
         let uv: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).expect("uv");
         assert_eq!(uv, CORTEX_SCHEMA_USER_VERSION);
-        assert_eq!(uv, 5);
+        assert_eq!(uv, 6);
         let av: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0)).expect("av");
         assert_eq!(av, 2, "fresh cortex.sqlite must enable PRAGMA auto_vacuum = INCREMENTAL");
 
@@ -1626,7 +1627,7 @@ mod tests {
         assert_eq!(run_cortex_migrations(&conn).expect("re-run"), 0);
 
         let migs = list_applied_migrations(&conn).expect("list migrations");
-        assert_eq!(migs.len(), 5);
+        assert_eq!(migs.len(), 6);
         assert_eq!(migs[0].version, 1);
         assert_eq!(migs[0].name, "hitl_approvals");
         assert_eq!(migs[1].version, 2);
@@ -1637,6 +1638,8 @@ mod tests {
         assert_eq!(migs[3].name, "namespace_scoped_nodes_v4");
         assert_eq!(migs[4].version, 5);
         assert_eq!(migs[4].name, "schema_v5_shadow_and_supersedes");
+        assert_eq!(migs[5].version, 6);
+        assert_eq!(migs[5].name, "schema_v6_adr_amendments_and_epistemic_meta");
 
         assert!(
             record_hitl_approval(
@@ -1693,8 +1696,8 @@ mod tests {
         conn.execute_batch("DROP TRIGGER IF EXISTS trg_nodes_guard_verified_insert;")
             .expect("drop insert trigger");
 
-        let newly_applied = run_cortex_migrations(&conn).expect("upgrade to v5");
-        assert_eq!(newly_applied, 4);
+        let newly_applied = run_cortex_migrations(&conn).expect("upgrade to v6");
+        assert_eq!(newly_applied, 5);
 
         let err = conn
             .execute(
@@ -1831,7 +1834,7 @@ mod tests {
         )
         .expect("mark v1+v2");
 
-        assert_eq!(run_cortex_migrations(&conn).expect("upgrade to v5"), 3);
+        assert_eq!(run_cortex_migrations(&conn).expect("upgrade to v6"), 4);
         assert_residual_tamper_blocked(&conn);
     }
 
@@ -2063,9 +2066,9 @@ mod tests {
         {
             let conn = pool.acquire().expect("conn");
             let meta = read_cortex_meta(&conn).expect("meta");
-            assert_eq!(meta.schema_version, "3.5.0-FINAL");
+            assert_eq!(meta.schema_version, "3.6.0");
             assert_eq!(meta.model_id, "legacy-model-v3", "existing model_id must be preserved");
-            assert_eq!(sqlite_user_version(&conn).expect("uv"), 5);
+            assert_eq!(sqlite_user_version(&conn).expect("uv"), 6);
             let av: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0)).expect("av");
             assert_eq!(av, 2, "migrated DB must enable PRAGMA auto_vacuum = INCREMENTAL");
             verify_sqlite_foreign_key_check(&conn).expect("fk check");

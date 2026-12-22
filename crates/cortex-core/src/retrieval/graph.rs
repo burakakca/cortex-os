@@ -107,6 +107,37 @@ pub(super) fn append_revoked_successor_nodes(
     }
 }
 
+/// Append active, recall-eligible, egress-allowed amending ADRs (`adr_amendments`) pointing
+/// at any seed UID into `node_lookup` and `graph_ranked` (`GRAPH_RRF_WEIGHT = 0.35x`),
+/// enforcing the `H12` `effective_egress` privacy wall strictly.
+pub(super) fn append_amending_source_nodes(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    seed_uids: &[String],
+    node_lookup: &mut HashMap<String, IndexedNode>,
+    graph_ranked: &mut Vec<String>,
+) {
+    if seed_uids.is_empty() || snap.epistemic.amendments_by_dst.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = graph_ranked.iter().cloned().collect();
+    for dst_uid in seed_uids {
+        for (_, src_node) in snap.active_amending_sources_for(namespace, dst_uid, effective_egress) {
+            if !src_node.is_live_recallable()
+                || !src_node.sensitivity.is_allowed_for_egress(effective_egress)
+            {
+                continue;
+            }
+            let uid = src_node.uid.clone();
+            node_lookup.entry(uid.clone()).or_insert(src_node);
+            if seen.insert(uid.clone()) {
+                graph_ranked.push(uid);
+            }
+        }
+    }
+}
+
 /// Bounded `2-hop` graph expansion (`max_degree = 32`) over `ActiveSnapshot` adjacency lists,
 /// relation-aware so outgoing `SUPERSEDES` edges never pull superseded targets back into active
 /// recall while incoming `SUPERSEDES` edges surface active replacements, sorted deterministically

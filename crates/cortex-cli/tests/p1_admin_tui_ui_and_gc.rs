@@ -821,7 +821,14 @@ fn tui_snapshot_and_interactive_frames_strip_ansi_escapes_and_bidi_controls() {
     assert!(!frame_rules.contains("\x1b[32m"), "interactive rules frame must strip injected CSI");
     assert!(!frame_rules.contains("apc"), "interactive rules frame must strip injected APC");
 
-    let exit = run_tui_cli_impl(Some(ws), Some(cortex_db), None, true, 30, true);
+    let exit = run_tui_cli_impl(
+        Some(ws),
+        Some(cortex_db),
+        Some(root.join("events.sqlite")),
+        true,
+        30,
+        true,
+    );
     assert_eq!(exit, std::process::ExitCode::from(0));
 
     let _ = fs::remove_dir_all(&root);

@@ -233,13 +233,23 @@ pub fn has_meaningful_active_paths(active_paths: &[String]) -> bool {
     })
 }
 
-/// Evaluate whether a node's `path_globs` (if any) match the provided active workspace paths.
-pub fn node_matches_active_paths(node_body: &str, active_paths: &[String]) -> PathGlobMatch {
-    let globs = extract_path_globs_from_text(node_body);
-    if globs.is_empty() {
-        return PathGlobMatch::Unscoped;
-    }
-    let has_match = active_paths
+/// Outcome of recall-only `path_globs` + `exclude_path_globs` evaluation (`ADR-20261222-BD73E9` §4.1).
+/// `explicitly_excluded` is `true` iff every meaningful active path matched an `exclude_path_globs`
+/// pattern, blocking implicit `RescuePierced` (only `RescueExplicitUid` may rescue explicit exclusions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathGlobEval {
+    pub match_kind: PathGlobMatch,
+    pub explicitly_excluded: bool,
+}
+
+/// Evaluate recall-only `path_globs` and `exclude_path_globs` against `active_paths`.
+/// `exclude_path_globs` is strictly recall-only and NEVER narrows `ADR-0004` `DecisionScopeTarget`.
+pub fn evaluate_node_path_scope_with_excludes(
+    node_body: &str,
+    exclude_path_globs: &[String],
+    active_paths: &[String],
+) -> PathGlobEval {
+    let meaningful: Vec<&str> = active_paths
         .iter()
         .map(|p| p.trim())
         .filter(|p| {
@@ -247,12 +257,57 @@ pub fn node_matches_active_paths(node_body: &str, active_paths: &[String]) -> Pa
             let stripped = norm.trim_start_matches("./").trim_matches('/');
             !stripped.is_empty() && stripped != "."
         })
-        .any(|active_path| globs.iter().any(|glob| glob_matches_path(glob, active_path)));
-    if has_match {
-        PathGlobMatch::Matched
-    } else {
-        PathGlobMatch::Excluded
+        .collect();
+    if meaningful.is_empty() {
+        return PathGlobEval {
+            match_kind: PathGlobMatch::Unscoped,
+            explicitly_excluded: false,
+        };
     }
+
+    let clean_excludes: Vec<&str> = exclude_path_globs
+        .iter()
+        .map(|g| g.trim())
+        .filter(|g| !g.is_empty())
+        .collect();
+    let surviving: Vec<&str> = if clean_excludes.is_empty() {
+        meaningful
+    } else {
+        meaningful
+            .into_iter()
+            .filter(|p| !clean_excludes.iter().any(|ex| glob_matches_path(ex, p)))
+            .collect()
+    };
+    if surviving.is_empty() {
+        return PathGlobEval {
+            match_kind: PathGlobMatch::Excluded,
+            explicitly_excluded: true,
+        };
+    }
+
+    let globs = extract_path_globs_from_text(node_body);
+    if globs.is_empty() {
+        return PathGlobEval {
+            match_kind: PathGlobMatch::Unscoped,
+            explicitly_excluded: false,
+        };
+    }
+    let has_match = surviving
+        .iter()
+        .any(|active_path| globs.iter().any(|glob| glob_matches_path(glob, active_path)));
+    PathGlobEval {
+        match_kind: if has_match {
+            PathGlobMatch::Matched
+        } else {
+            PathGlobMatch::Excluded
+        },
+        explicitly_excluded: false,
+    }
+}
+
+/// Evaluate whether a node's `path_globs` (if any) match the provided active workspace paths.
+pub fn node_matches_active_paths(node_body: &str, active_paths: &[String]) -> PathGlobMatch {
+    evaluate_node_path_scope_with_excludes(node_body, &[], active_paths).match_kind
 }
 
 /// Filter and boost recall hits against `active_paths`:
@@ -314,6 +369,29 @@ pub fn apply_path_globs_filter_and_boost_with_rescue<F>(
 where
     F: FnMut(&RecallNodeHit) -> ExcludedRescueDecision,
 {
+    apply_path_globs_filter_and_boost_with_excludes_and_rescue(
+        hits,
+        active_paths,
+        max_rescued,
+        |_| &[],
+        |hit, _| classify_excluded(hit),
+    )
+}
+
+/// Recall-only `path_globs` + `exclude_path_globs` filter, boost, and normative rescue.
+/// When `eval.explicitly_excluded == true`, ONLY `ExcludedRescueDecision::RescueExplicitUid`
+/// is permitted (implicit `RescuePierced` is blocked).
+pub fn apply_path_globs_filter_and_boost_with_excludes_and_rescue<'a, E, F>(
+    hits: Vec<RecallNodeHit>,
+    active_paths: &[String],
+    max_rescued: usize,
+    excludes_for_hit: E,
+    mut classify_excluded: F,
+) -> Vec<RecallNodeHit>
+where
+    E: Fn(&RecallNodeHit) -> &'a [String],
+    F: FnMut(&RecallNodeHit, bool) -> ExcludedRescueDecision,
+{
     if !has_meaningful_active_paths(active_paths) {
         return hits;
     }
@@ -323,7 +401,12 @@ where
     let mut rescued: Vec<(bool, RecallNodeHit)> = Vec::new();
 
     for mut hit in hits {
-        match node_matches_active_paths(&hit.body, active_paths) {
+        let eval = evaluate_node_path_scope_with_excludes(
+            &hit.body,
+            excludes_for_hit(&hit),
+            active_paths,
+        );
+        match eval.match_kind {
             PathGlobMatch::Matched => {
                 hit.rrf_score *= PATH_GLOB_MATCH_BOOST;
                 matched.push(hit);
@@ -335,8 +418,9 @@ where
                 if max_rescued == 0 {
                     continue;
                 }
-                match classify_excluded(&hit) {
+                match classify_excluded(&hit, eval.explicitly_excluded) {
                     ExcludedRescueDecision::Exclude => continue,
+                    ExcludedRescueDecision::RescuePierced if eval.explicitly_excluded => continue,
                     ExcludedRescueDecision::RescuePierced => {
                         hit.rrf_score *= PATH_GLOB_EXCLUDED_RESCUE_PENALTY;
                         rescued.push((false, hit));
@@ -389,18 +473,31 @@ where
 }
 
 /// Apply the `1.25x` [`PATH_GLOB_MATCH_BOOST`] to recall hits matching `boost_paths` without
-/// excluding or penalizing non-matching scoped hits, and re-sort deterministically by
-/// `(rrf_score DESC, uid ASC)`. Used for prose-extracted fallback paths so casually mentioned
-/// workspace files activate relevant `path_globs` boosts with zero over-exclusion risk.
+/// excluding or penalizing non-matching scoped hits.
 pub fn apply_path_globs_boost_only(
-    mut hits: Vec<RecallNodeHit>,
+    hits: Vec<RecallNodeHit>,
     boost_paths: &[String],
 ) -> Vec<RecallNodeHit> {
+    apply_path_globs_boost_only_with_excludes(hits, boost_paths, |_| &[])
+}
+
+/// Apply `1.25x` [`PATH_GLOB_MATCH_BOOST`] while respecting each node's `exclude_path_globs`:
+/// explicitly excluded hits are never dropped in `BoostOnly` mode and receive zero boost.
+pub fn apply_path_globs_boost_only_with_excludes<'a, E>(
+    mut hits: Vec<RecallNodeHit>,
+    boost_paths: &[String],
+    excludes_for_hit: E,
+) -> Vec<RecallNodeHit>
+where
+    E: Fn(&RecallNodeHit) -> &'a [String],
+{
     if !has_meaningful_active_paths(boost_paths) {
         return hits;
     }
     for hit in &mut hits {
-        if node_matches_active_paths(&hit.body, boost_paths) == PathGlobMatch::Matched {
+        let eval =
+            evaluate_node_path_scope_with_excludes(&hit.body, excludes_for_hit(hit), boost_paths);
+        if eval.match_kind == PathGlobMatch::Matched {
             hit.rrf_score *= PATH_GLOB_MATCH_BOOST;
         }
     }
@@ -438,6 +535,7 @@ mod tests {
             bullet_source_indices: Vec::new(),
             bullet_uncondensed_flags: Vec::new(),
             stage1_incomplete: false,
+            amended_by: Vec::new(),
         }
     }
 
@@ -614,6 +712,7 @@ mod tests {
             bullet_source_indices: Vec::new(),
             bullet_uncondensed_flags: Vec::new(),
             stage1_incomplete: false,
+            amended_by: Vec::new(),
         };
         let hits = vec![
             mk("ADR-OTHER-SCOPED", Some("crates/other/**"), 0.030),

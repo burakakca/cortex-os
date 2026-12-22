@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adr_epistemic_ops;
 pub mod code_migrations;
 pub mod code_search;
 pub(crate) mod code_search_paths;
@@ -14,6 +15,7 @@ pub mod edges_ops;
 pub mod events_store;
 pub mod maintenance;
 pub mod migration_v5;
+pub mod migration_v6;
 pub mod migrations;
 pub mod nodes;
 pub mod promote_tx;
@@ -44,6 +46,7 @@ pub use maintenance::{
     run_cortex_gc,
 };
 pub use migration_v5::{backup_sqlite_pre_v5, restore_pre_v5_backup};
+pub use migration_v6::{backup_sqlite_pre_v6, restore_pre_v6_backup};
 pub use migrations::{
     HitlApprovalRecord, MIGRATION_001_HITL_APPROVALS_DDL,
     MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL, MIGRATION_004_V4_TRIGGERS_AND_INDEXES_DDL,
@@ -466,8 +469,7 @@ impl SqlitePool {
                  VALUES (1, ?1, ?2, 1, 0);",
                 params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
             )?;
-            conn.execute_batch(CORTEX_SQLITE_DDL)?;
-            conn.execute_batch(crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL)?;
+            for ddl in [CORTEX_SQLITE_DDL, crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL, crate::schema_v6::SCHEMA_V6_DDL] { conn.execute_batch(ddl)?; }
             migrations::run_cortex_migrations_fresh(conn)?;
         } else {
             let has_nodes: bool = conn.query_row(
@@ -476,8 +478,7 @@ impl SqlitePool {
                 |r| r.get(0),
             )?;
             if !has_nodes {
-                conn.execute_batch(CORTEX_SQLITE_DDL)?;
-                conn.execute_batch(crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL)?;
+                for ddl in [CORTEX_SQLITE_DDL, crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL, crate::schema_v6::SCHEMA_V6_DDL] { conn.execute_batch(ddl)?; }
             }
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS cortex_meta (
@@ -497,9 +498,8 @@ impl SqlitePool {
                 params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
             )?;
             run_cortex_migrations(conn)?;
-            // Ensure any additive tables (e.g. `outbox_queue`, `transcript_watermarks`, `shadow_rule_candidates`) exist.
-            conn.execute_batch(CORTEX_SQLITE_DDL)?;
-            conn.execute_batch(crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL)?;
+            // Ensure additive tables (`outbox_queue`, `transcript_watermarks`, `shadow_rule_candidates`, Schema v6) exist.
+            for ddl in [CORTEX_SQLITE_DDL, crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL, crate::schema_v6::SCHEMA_V6_DDL] { conn.execute_batch(ddl)?; }
         }
         Ok(())
     }

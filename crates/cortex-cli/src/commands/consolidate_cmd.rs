@@ -354,6 +354,7 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
     let requested_shadow_ids = validate_stage_shadow_ids(requested_shadow_ids)?;
     let canon_now = canonicalize_shadow_utc_iso(canon_now).map_err(|e| e.to_string())?;
     let namespace = resolve_workspace_namespace(workspace, None);
+    super::common::guard_default_db_migration_while_daemon_active(db_path)?;
     let pool = SqlitePool::open_cortex(db_path, 1).map_err(|e| e.to_string())?;
     let conn = pool.acquire().map_err(|e| e.to_string())?;
 

@@ -108,6 +108,10 @@ fn compute_uid_key_and_hash(canonical_ws: &Path, item: &RecallNodeItem) -> (Stri
         h.update(f);
         h.update(b"\0");
     }
+    for ab in &item.amended_by {
+        h.update(ab.as_bytes());
+        h.update(b"\x1f");
+    }
     (uid_key, h.finalize().to_hex().as_str()[..32].to_string())
 }
 

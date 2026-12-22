@@ -1,12 +1,12 @@
 //! Frozen SQLite schemas (`cortex.sqlite` & `cortex_code.sqlite`), PRAGMA hooks, and domain models.
-//! Matches CORTEX-OS `v3.5.0-FINAL` (Migration v5, `ADR-0009`) with `(namespace, uid)` isolation.
+//! Matches CORTEX-OS `v3.6.0` (Migration v6, `ADR-20261222-BD73E9`) with `(namespace, uid)` isolation.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-pub const CORTEX_SCHEMA_VERSION: &str = "3.5.0-FINAL";
-pub const CORTEX_SCHEMA_USER_VERSION: i32 = 5;
+pub const CORTEX_SCHEMA_VERSION: &str = "3.6.0";
+pub const CORTEX_SCHEMA_USER_VERSION: i32 = 6;
 
 /// Mandatory per-connection SQLite PRAGMA hook (§4.2).
 /// Must run on EVERY connection acquired from the pool.

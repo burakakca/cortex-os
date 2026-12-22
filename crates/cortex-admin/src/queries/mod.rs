@@ -472,6 +472,64 @@ impl AdminReadStore {
             out.extend(edge_rows);
         }
 
+        if sqlite_table_exists(&conn, "adr_amendment_revisions")? {
+            let redact_flag: i64 = if redact_local_only_body { 1 } else { 0 };
+            let mut stmt = conn.prepare(
+                "SELECT r.namespace, r.src_uid, r.dst_uid, r.origin, r.rev_seq,
+                        r.stage_status, r.valid_from, r.valid_until, r.wal_seq,
+                        r.change_reason, r.archived_at,
+                        COALESCE(s.sensitivity, 'local_only'),
+                        COALESCE(d.sensitivity, 'local_only')
+                 FROM adr_amendment_revisions r
+                 LEFT JOIN nodes s ON s.namespace = r.namespace AND s.uid = r.src_uid
+                 LEFT JOIN nodes d ON d.namespace = r.namespace AND d.uid = r.dst_uid
+                 WHERE (?1 IS NULL OR r.namespace = ?1
+                        OR (LENGTH(r.namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(r.namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                   AND (?4 = 0 OR (s.sensitivity IN ('public', 'shareable')
+                               AND d.sensitivity IN ('public', 'shareable')))
+                   AND (?2 IS NULL
+                        OR ('AMENDS:' || r.src_uid || '->' || r.dst_uid) = ?2
+                        OR r.src_uid = ?2
+                        OR r.dst_uid = ?2)
+                 ORDER BY r.archived_at DESC, r.wal_seq DESC, r.rev_seq DESC
+                 LIMIT ?3",
+            )?;
+            let am_rows = stmt
+                .query_map(params![ns_opt, id_opt, cap_i64, redact_flag], |r| {
+                    let src_uid: String = r.get(1)?;
+                    let dst_uid: String = r.get(2)?;
+                    let origin: String = r.get(3)?;
+                    let src_sens: String = r.get(11)?;
+                    let dst_sens: String = r.get(12)?;
+                    let eff_sens = if src_sens == "local_only" || dst_sens == "local_only" {
+                        "local_only"
+                    } else if src_sens == "shareable" || dst_sens == "shareable" {
+                        "shareable"
+                    } else {
+                        "public"
+                    };
+                    Ok(AdminEntityRevisionItem {
+                        entity_kind: "adr_amendment".to_string(),
+                        entity_id: format!("AMENDS:{src_uid}->{dst_uid}"),
+                        namespace: r.get(0)?,
+                        rev_seq: r.get(4)?,
+                        title_or_relation: format!("AMENDS ({origin})"),
+                        body_or_weight: format!("{src_uid} -> {dst_uid}"),
+                        epistemic_status: None,
+                        stage_status: r.get(5)?,
+                        sensitivity: Some(eff_sens.to_string()),
+                        valid_from: r.get(6)?,
+                        valid_until: r.get(7)?,
+                        wal_seq: r.get(8)?,
+                        change_reason: r.get(9)?,
+                        archived_at: r.get(10)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out.extend(am_rows);
+        }
+
         out.sort_by(|a, b| {
             b.archived_at
                 .cmp(&a.archived_at)

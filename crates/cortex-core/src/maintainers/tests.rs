@@ -364,9 +364,7 @@ fn policy_evaluator_enforces_scopes_roles_veto_precedence_and_conditional_risk_t
         node_type: "DECISION",
         reversibility: "one_way_door",
         sensitivity: "public",
-        path_globs: &[],
-        risk_tags: &[],
-        supersedes: &[],
+        ..Default::default()
     };
     let d_empty = adr_frontmatter_bound_digest(&stamp, &base_meta);
     let blank_tags = vec![" ".to_string(), "".to_string()];

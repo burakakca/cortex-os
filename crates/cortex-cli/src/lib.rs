@@ -137,9 +137,9 @@ mod tests {
             Some(pkg_ver)
         );
 
-        // Axis 2: Decoupled storage (`3.5.0-FINAL`, Migration v5) & UDS wire protocol (`3.3.0-FINAL`)
-        assert_eq!(CORTEX_SCHEMA_VERSION, "3.5.0-FINAL");
+        // Axis 2: Decoupled storage (`3.6.0`, Migration v6) & UDS wire protocol (`3.3.0-FINAL`)
+        assert_eq!(CORTEX_SCHEMA_VERSION, "3.6.0");
         assert_eq!(PROTOCOL_VERSION, "3.3.0-FINAL");
-        assert_eq!(SCHEMA_VERSION, "3.5.0-FINAL");
+        assert_eq!(SCHEMA_VERSION, "3.6.0");
     }
 }

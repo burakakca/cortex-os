@@ -73,9 +73,9 @@ m_schema = re.search(r'pub\s+const\s+CORTEX_SCHEMA_VERSION\s*:\s*&str\s*=\s*"([^
 if not m_schema:
     sys.exit("ERROR: Missing CORTEX_SCHEMA_VERSION constant in crates/cortex-core/src/schema.rs")
 schema_ver = m_schema.group(1)
-if not re.fullmatch(r"\d+\.\d+\.\d+-FINAL", schema_ver):
+if not re.fullmatch(r"\d+\.\d+\.\d+", schema_ver):
     sys.exit(
-        f"ERROR: CORTEX_SCHEMA_VERSION ({schema_ver!r}) must match ^\\d+\\.\\d+\\.\\d+-FINAL$"
+        f"ERROR: CORTEX_SCHEMA_VERSION ({schema_ver!r}) must match ^\\d+\\.\\d+\\.\\d+$"
     )
 
 m_user_ver = re.search(
@@ -921,7 +921,7 @@ if dry_run:
 # Read live decoupled SSOT constants from Rust source before syncing docs & manifests
 schema_rs = (root / "crates" / "cortex-core" / "src" / "schema.rs").read_text(encoding="utf-8")
 m_schema = re.search(r'pub\s+const\s+CORTEX_SCHEMA_VERSION\s*:\s*&str\s*=\s*"([^"]+)"', schema_rs)
-if not m_schema or not re.fullmatch(r"\d+\.\d+\.\d+-FINAL", m_schema.group(1)):
+if not m_schema or not re.fullmatch(r"\d+\.\d+\.\d+", m_schema.group(1)):
     sys.exit("ERROR: Missing or invalid CORTEX_SCHEMA_VERSION in crates/cortex-core/src/schema.rs")
 schema_ver = m_schema.group(1)
 
@@ -1034,7 +1034,7 @@ for idx in range(intro_end):
         )
     if 'CORTEX_SCHEMA_VERSION = "' in line:
         line = re.sub(
-            r'CORTEX_SCHEMA_VERSION\s*=\s*"\d+\.\d+\.\d+-FINAL"',
+            r'CORTEX_SCHEMA_VERSION\s*=\s*"\d+\.\d+\.\d+(?:-FINAL)?"',
             f'CORTEX_SCHEMA_VERSION = "{schema_ver}"',
             line,
         )

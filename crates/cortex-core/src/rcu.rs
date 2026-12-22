@@ -5,16 +5,21 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod amendments;
 pub mod counter;
 pub mod ivf;
 pub mod snapshot_codec;
 pub mod topk;
 
+pub use amendments::{
+    IndexedAmendment, IndexedEpistemicMeta, MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS,
+    SnapshotEpistemicState, format_amended_by_attr_xml_escaped, format_amended_by_entry,
+};
 pub use counter::PagedAtomicCounter;
 pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
 pub use snapshot_codec::{
     MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35,
-    load_or_create_snapshot_key, read_verified_snapshot, write_snapshot_atomic,
+    SNAPSHOT_MAGIC_V36, load_or_create_snapshot_key, read_verified_snapshot, write_snapshot_atomic,
     write_verified_snapshot,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -266,6 +271,7 @@ pub struct ActiveSnapshot {
     pub edges_by_id: HashMap<String, IndexedEdge>,
     pub adj_out: HashMap<String, Vec<IndexedEdge>>,
     pub adj_in: HashMap<String, Vec<IndexedEdge>>,
+    pub epistemic: Arc<SnapshotEpistemicState>,
     pub delta: Arc<DeltaOverlay>,
 }
 
@@ -288,6 +294,7 @@ impl ActiveSnapshot {
             edges_by_id: HashMap::new(),
             adj_out: HashMap::new(),
             adj_in: HashMap::new(),
+            epistemic: Arc::new(SnapshotEpistemicState::default()),
             delta: Arc::new(DeltaOverlay::new()),
         }
     }
@@ -370,6 +377,7 @@ impl ActiveSnapshot {
             edges_by_id,
             adj_out,
             adj_in,
+            epistemic: Arc::new(SnapshotEpistemicState::default()),
             delta,
         }
     }
@@ -687,7 +695,7 @@ impl RcuIndex {
         &self.counters
     }
 
-    fn shallow_clone_snapshot(
+    pub(crate) fn shallow_clone_snapshot(
         snap: &ActiveSnapshot,
         snapshot_epoch: u64,
         last_wal_seq: u64,
@@ -718,11 +726,12 @@ impl RcuIndex {
             edges_by_id,
             adj_out,
             adj_in,
+            epistemic: Arc::clone(&snap.epistemic),
             delta,
         }
     }
 
-    fn publish_wal_seq_locked(&self, target_wal: u64) {
+    pub(crate) fn publish_wal_seq_locked(&self, target_wal: u64) {
         let snap = self.snapshot.load_full();
         if target_wal <= snap.last_wal_seq {
             return;
@@ -780,9 +789,7 @@ impl RcuIndex {
                     });
                 }
                 snap.deactivate_ns_uid(&node.namespace, &node.uid);
-                if let Some(pub_wal) = coord.record_visible_wal(node_wal) {
-                    self.publish_wal_seq_locked(pub_wal);
-                }
+                self.evict_amendments_for_node_locked(&mut coord, Some(&node.namespace), &node.uid, node_wal);
             } else {
                 let ns = node.namespace.clone();
                 let uid = node.uid.clone();
@@ -914,9 +921,7 @@ impl RcuIndex {
             Some(ns) => snap.deactivate_ns_uid(ns, uid),
             None => snap.deactivate_uid(uid),
         };
-        if let Some(pub_wal) = coord.record_visible_wal(wal_seq) {
-            self.publish_wal_seq_locked(pub_wal);
-        }
+        self.evict_amendments_for_node_locked(&mut coord, namespace, uid, wal_seq);
         Ok(())
     }
 
@@ -1136,15 +1141,8 @@ impl RcuIndex {
                     .pending_wal_seq
                     .max(base_cut_wal)
                     .max(latest_live.last_wal_seq);
-                let next_snap = Self::shallow_clone_snapshot(
-                    &base_snap,
-                    next_epoch,
-                    final_wal,
-                    latest_live.edges_by_id.clone(),
-                    latest_live.adj_out.clone(),
-                    latest_live.adj_in.clone(),
-                    Arc::new(DeltaOverlay::new()),
-                );
+                let mut next_snap = Self::shallow_clone_snapshot(&base_snap, next_epoch, final_wal, latest_live.edges_by_id.clone(), latest_live.adj_out.clone(), latest_live.adj_in.clone(), Arc::new(DeltaOverlay::new()));
+                next_snap.epistemic = Arc::clone(&latest_live.epistemic);
                 self.snapshot.store(Arc::new(next_snap));
                 coord.published_wal_seq = final_wal;
                 coord.pending_wal_seq = final_wal;
@@ -1199,6 +1197,7 @@ impl RcuIndex {
             next_snap.edges_by_id = latest_live.edges_by_id.clone();
             next_snap.adj_out = latest_live.adj_out.clone();
             next_snap.adj_in = latest_live.adj_in.clone();
+            next_snap.epistemic = Arc::clone(&latest_live.epistemic);
             let final_wal = coord
                 .pending_wal_seq
                 .max(base_cut_wal)
@@ -1273,34 +1272,20 @@ pub fn recover_rcu_index_from_wal(
                 }
             }
 
-            for edge_rec in list_edges_since_wal_seq(conn, base_wal)? {
-                rcu.apply_edge_mutation(&edge_rec);
-            }
+            for edge_rec in list_edges_since_wal_seq(conn, base_wal)? { rcu.apply_edge_mutation(&edge_rec); }
+            rcu.replay_epistemic_wal_since(conn, base_wal)?;
         }
         None => {
             let active_nodes = list_active_recall_nodes(conn)?;
             let active_edges = list_active_edges(conn)?;
-            let mut max_wal = 0u64;
+            let (epistemic_state, ep_wal) = SnapshotEpistemicState::load_all_from_conn(conn)?;
+            let mut max_wal = ep_wal;
             let mut entries = Vec::with_capacity(active_nodes.len());
-            for rec in active_nodes {
-                max_wal = max_wal.max(rec.wal_seq.max(0) as u64);
-                let vec = embedder.embed_passage(&rec.title, &rec.body);
-                entries.push((IndexedNode::from_record(&rec), vec));
-            }
+            for rec in active_nodes { max_wal = max_wal.max(rec.wal_seq.max(0) as u64); let vec = embedder.embed_passage(&rec.title, &rec.body); entries.push((IndexedNode::from_record(&rec), vec)); }
             let mut idx_edges = Vec::with_capacity(active_edges.len());
-            for erec in active_edges {
-                max_wal = max_wal.max(erec.wal_seq.max(0) as u64);
-                idx_edges.push(IndexedEdge::from_record(&erec));
-            }
-            let built = ActiveSnapshot::build(
-                1,
-                max_wal,
-                model_id,
-                embedder.dim(),
-                entries,
-                idx_edges,
-                Arc::new(DeltaOverlay::new()),
-            );
+            for erec in active_edges { max_wal = max_wal.max(erec.wal_seq.max(0) as u64); idx_edges.push(IndexedEdge::from_record(&erec)); }
+            let mut built = ActiveSnapshot::build(1, max_wal, model_id, embedder.dim(), entries, idx_edges, Arc::new(DeltaOverlay::new()));
+            built.epistemic = Arc::new(epistemic_state);
             rcu.snapshot.store(Arc::new(built));
             {
                 let mut coord = rcu.coord.lock().unwrap_or_else(|e| e.into_inner());

@@ -331,7 +331,7 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
     let decoy = tmp.path().join("decoy.html");
     fs::write(&decoy, "decoy").expect("write decoy");
     symlink(&decoy, out_file_sym.join("index.html")).expect("symlink index.html");
-    let sym_file_code = run_adr_site_cli_impl(out_file_sym, Some(ws), None, false);
+    let sym_file_code = run_adr_site_cli_impl(out_file_sym, Some(ws), Some(db_path), false);
     assert_eq!(sym_file_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
 }
 

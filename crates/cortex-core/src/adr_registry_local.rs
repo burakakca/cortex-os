@@ -8,9 +8,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::adr_frontmatter_lint::{
+    collect_adr_hygiene_warnings, has_any_epistemic_frontmatter_field,
+    validate_epistemic_frontmatter_invariants,
+};
 use crate::adr_registry::{
     AdrLintFinding, AdrLintReport, AdrLintSeverity, MAX_ADR_FILE_BYTES, PROMPT_INJECTION_PATTERNS,
-    collect_adr_hygiene_warnings, is_forbidden_bidi_or_zw_char, is_valid_adr_uid,
+    is_forbidden_bidi_or_zw_char, is_valid_adr_uid,
 };
 use crate::ipc_auth::constant_time_eq;
 use crate::maintainers::{
@@ -94,12 +98,12 @@ fn verify_local_human_verified_adr(
     }
 
     let bound_digest = adr_frontmatter_signing_digest(fm, &stamp_lower);
-    if let Some(claimed_bound) = fm
+    let claimed_bound_opt = fm
         .cortex_bound_blake3
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if let Some(claimed_bound) = claimed_bound_opt {
         if !is_hex64(claimed_bound) {
             return Err("`cortex_bound_blake3` is not a valid 64-hex BLAKE3 digest".to_string());
         }
@@ -107,6 +111,11 @@ fn verify_local_human_verified_adr(
         if !constant_time_eq(claimed_lower.as_bytes(), bound_digest.as_bytes()) {
             return Err("`cortex_bound_blake3` does not match bound frontmatter metadata".to_string());
         }
+    } else if ctx.maintainers.is_none() && has_any_epistemic_frontmatter_field(fm) {
+        return Err(
+            "`HUMAN_VERIFIED` ADR declaring epistemic frontmatter fields requires verified `cortex_bound_blake3`"
+                .to_string(),
+        );
     }
 
     let is_constitutional = fm.node_type == Some(NodeType::Axiom)
@@ -318,6 +327,12 @@ pub fn lint_local_adr_markdown(
                 Some(EpistemicStatus::Provisional) | None => {}
             }
 
+            validate_epistemic_frontmatter_invariants(
+                &fm,
+                valid_uid.as_deref(),
+                source_hint,
+                &mut findings,
+            );
             collect_adr_hygiene_warnings(
                 raw,
                 source_hint,

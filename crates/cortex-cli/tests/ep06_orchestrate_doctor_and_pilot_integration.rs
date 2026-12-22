@@ -1091,6 +1091,8 @@ fn doc01_to_doc08_doctor_matrix_readonly_permissions_and_tamper_gates() {
             "antigravity",
             "--workspace",
             repo.to_str().unwrap(),
+            "--cortex-home",
+            ch.to_str().unwrap(),
         ])
         .output()
         .unwrap();

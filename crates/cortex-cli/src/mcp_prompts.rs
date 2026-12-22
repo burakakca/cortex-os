@@ -175,18 +175,18 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                     "Draft a PROVISIONAL Architecture Decision Record (`{uid}`) for topic: {topic}.\n\n\
                      Steps:\n\
                      1. Call `recall_context` and `cortex_steelman_challenge` first.\n\
-                     2. Write `docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly).\n\
+                     2. Write `docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter.\n\
                      3. Run read-only `cortex adr lint docs/adr` and `cortex adr health` to verify schema and codebase-reality hygiene.\n\
-                     4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
+                     4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (and `cortex adr amend` for narrow non-deprecating amendments, or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
                 )
             } else {
                 format!(
                     "Draft a PROVISIONAL Architecture Decision Record for topic: {topic}.\n\n\
                      Steps:\n\
                      1. Call `recall_context` and `cortex_steelman_challenge` first; use the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) returned by `cortex_steelman_challenge`, or run read-only `cortex adr new-id`.\n\
-                     2. Write `docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly).\n\
+                     2. Write `docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter.\n\
                      3. Run read-only `cortex adr lint docs/adr` and `cortex adr health` to verify schema and codebase-reality hygiene.\n\
-                     4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
+                     4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (and `cortex adr amend` for narrow non-deprecating amendments, or `cortex decide` when stamping without `--db`) for human `/dev/tty` sealing."
                 )
             };
             ("Draft a PROVISIONAL ADR under docs/adr/", body)

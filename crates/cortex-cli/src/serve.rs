@@ -420,7 +420,7 @@ impl CortexCoreBackend {
             return Ok(());
         }
 
-        let (delta_nodes, delta_edges) = {
+        let (delta_nodes, delta_edges, delta_amendments, delta_epistemic_metas) = {
             let conn = self
                 .engine
                 .cortex_pool()
@@ -430,7 +430,20 @@ impl CortexCoreBackend {
                 .map_err(|e| format!("list_nodes_since_wal_seq failed: {e}"))?;
             let edges = cortex_core::db::list_edges_since_wal_seq(&conn, prev_wal)
                 .map_err(|e| format!("list_edges_since_wal_seq failed: {e}"))?;
-            (nodes, edges)
+            let prev_wal_i64 = prev_wal.min(i64::MAX as u64) as i64;
+            let amendments =
+                cortex_core::db::adr_epistemic_ops::list_adr_amendments_since_wal_seq(
+                    &conn,
+                    prev_wal_i64,
+                )
+                .map_err(|e| format!("list_adr_amendments_since_wal_seq failed: {e}"))?;
+            let epistemic_metas =
+                cortex_core::db::adr_epistemic_ops::list_adr_epistemic_meta_since_wal_seq(
+                    &conn,
+                    prev_wal_i64,
+                )
+                .map_err(|e| format!("list_adr_epistemic_meta_since_wal_seq failed: {e}"))?;
+            (nodes, edges, amendments, epistemic_metas)
         };
 
         // Pre-compute embeddings with zero SQLite pool connections held.
@@ -476,6 +489,12 @@ impl CortexCoreBackend {
         }
         for edge_rec in delta_edges {
             self.engine.rcu().apply_edge_mutation(&edge_rec);
+        }
+        for amend_rec in delta_amendments {
+            self.engine.rcu().apply_amendment_mutation(&amend_rec);
+        }
+        for meta_rec in delta_epistemic_metas {
+            self.engine.rcu().apply_epistemic_meta_mutation(&meta_rec);
         }
         self.engine.rcu().advance_wal_seq(committed_head);
         if self.engine.rcu().load_snapshot().delta.active_count()

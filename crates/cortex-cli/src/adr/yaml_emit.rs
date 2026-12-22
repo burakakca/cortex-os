@@ -91,6 +91,7 @@ fn emit_yaml_inline_scalar(
     out: &mut String,
     val: &serde_yaml::Value,
     block_indent: usize,
+    allow_block_scalar: bool,
 ) -> io::Result<()> {
     match val {
         serde_yaml::Value::Null => out.push_str("null\n"),
@@ -102,7 +103,7 @@ fn emit_yaml_inline_scalar(
             out.push('\n');
         }
         serde_yaml::Value::String(s) => {
-            if s.contains('\n') {
+            if s.contains('\n') && allow_block_scalar {
                 out.push_str("|-\n");
                 let pad = " ".repeat(block_indent);
                 for line in s.trim_end_matches('\n').split('\n') {
@@ -120,7 +121,12 @@ fn emit_yaml_inline_scalar(
         }
         serde_yaml::Value::Sequence(seq) if seq.is_empty() => out.push_str("[]\n"),
         serde_yaml::Value::Mapping(m) if m.is_empty() => out.push_str("{}\n"),
-        serde_yaml::Value::Tagged(t) => emit_yaml_inline_scalar(out, &t.value, block_indent)?,
+        serde_yaml::Value::Tagged(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "YAML tags are forbidden in ADR frontmatter",
+            ));
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -152,12 +158,17 @@ fn emit_yaml_kv(
             out.push_str(":\n");
             emit_yaml_mapping(out, m, val_indent + 2)?;
         }
-        serde_yaml::Value::Tagged(t) => emit_yaml_kv(out, key, &t.value, prefix, val_indent)?,
+        serde_yaml::Value::Tagged(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "YAML tags are forbidden in ADR frontmatter",
+            ));
+        }
         scalar => {
             out.push_str(prefix);
             out.push_str(&k);
             out.push_str(": ");
-            emit_yaml_inline_scalar(out, scalar, val_indent + 2)?;
+            emit_yaml_inline_scalar(out, scalar, val_indent + 2, true)?;
         }
     }
     Ok(())
@@ -188,12 +199,15 @@ fn emit_yaml_sequence(
                 out.push_str("-\n");
                 emit_yaml_sequence(out, nested, prop_indent)?;
             }
-            serde_yaml::Value::Tagged(t) => {
-                emit_yaml_sequence(out, std::slice::from_ref(&t.value), seq_indent)?;
+            serde_yaml::Value::Tagged(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "YAML tags are forbidden in ADR frontmatter",
+                ));
             }
             scalar => {
                 out.push_str(&item_prefix);
-                emit_yaml_inline_scalar(out, scalar, prop_indent)?;
+                emit_yaml_inline_scalar(out, scalar, prop_indent, false)?;
             }
         }
     }

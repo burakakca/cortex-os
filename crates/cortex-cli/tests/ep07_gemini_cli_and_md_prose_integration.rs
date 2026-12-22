@@ -161,6 +161,8 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
             "gemini",
             "--workspace",
             ws_gem.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
         ])
         .output()
         .expect("bootstrap gemini");
@@ -202,6 +204,8 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
             "all",
             "--workspace",
             ws_all.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
         ])
         .output()
         .expect("bootstrap all");

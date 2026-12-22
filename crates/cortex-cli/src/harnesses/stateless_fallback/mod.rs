@@ -5,8 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+mod adr_verify;
 mod dedup;
 mod step_fast_path;
+
+use adr_verify::{collect_stamped_adrs_in_dir, resolve_offline_amended_by};
 
 pub use dedup::{
     build_stateless_offline_xml_fallback_deduped,
@@ -26,10 +29,8 @@ pub use step_fast_path::{
     evaluate_pre_invocation_step_fast_path, StepFastPathDecision,
 };
 
-use crate::adr::split_markdown_frontmatter;
 use crate::grants::GrantCallerIdentity;
-use crate::harnesses::io_safe::{read_regular_utf8_nofollow, verify_dir_chain_nofollow};
-use crate::ipc::constant_time_eq;
+use crate::harnesses::io_safe::verify_dir_chain_nofollow;
 use crate::ipc::peer_process::{
     RESERVED_CLIENT_TRACE, UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
 };
@@ -40,10 +41,7 @@ use crate::xml_envelope::{
     render_cortex_context_xml_with_report_for_query,
 };
 use cortex_core::{
-    adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
-    parse_markdown_adr, verify_adr_signatures_against_policy, verify_policy_lock_nofollow,
-    Constitution, DecisionScopeTarget, EpistemicStatus, MaintainersRegistry, PolicyLockfile,
-    Reversibility, Sensitivity,
+    verify_policy_lock_nofollow, Constitution, MaintainersRegistry,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -106,173 +104,6 @@ fn count_keyword_hits(node: &RecallNodeItem, keywords: &[String]) -> usize {
     keywords.iter().filter(|kw| node_tokens.contains(kw.as_str())).count()
 }
 
-fn verify_stamped_adr_markdown_with_policy(
-    reg: &MaintainersRegistry,
-    policy_lock_opt: Option<&PolicyLockfile>,
-    now_iso: &str,
-    raw: &str,
-    fallback_stem: &str,
-) -> Option<RecallNodeItem> {
-    let (_, raw_body_after_fm) = split_markdown_frontmatter(raw);
-    let parsed = parse_markdown_adr(raw).ok()?;
-    let stamp = parsed
-        .frontmatter
-        .cortex_stamp
-        .as_deref()
-        .or(parsed.frontmatter.stamped_blake3.as_deref())
-        .map(str::trim)
-        .filter(|s| s.len() == 64)?;
-    let stamp_lower = stamp.to_ascii_lowercase();
-
-    let canonical_body = raw_body_after_fm.trim();
-    let hash_canonical = blake3::hash(canonical_body.as_bytes()).to_hex();
-    let hash_parsed = blake3::hash(parsed.body.trim().as_bytes()).to_hex();
-    let hash_trimmed_start = blake3::hash(raw_body_after_fm.trim_start_matches(['\r', '\n']).as_bytes()).to_hex();
-    if !constant_time_eq(stamp_lower.as_bytes(), hash_canonical.as_str().as_bytes())
-        && !constant_time_eq(stamp_lower.as_bytes(), hash_parsed.as_str().as_bytes())
-        && !constant_time_eq(stamp_lower.as_bytes(), hash_trimmed_start.as_str().as_bytes())
-    {
-        return None;
-    }
-
-    // Always reject `Constitutional` and `Provisional` in Markdown ADRs; axioms come strictly from `_genesis/constitution.yaml`.
-    let status = parsed.frontmatter.epistemic_status?;
-    if status != EpistemicStatus::HumanVerified {
-        return None;
-    }
-    let sens = parsed.frontmatter.sensitivity.unwrap_or(Sensitivity::LocalOnly);
-    if sens == Sensitivity::LocalOnly { return None; } // Fail-closed `cloud_llm` privacy wall (`H12`).
-
-    let has_any_sig = parsed
-        .frontmatter
-        .cortex_sig
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || !parsed.frontmatter.cortex_sigs.is_empty();
-    if !has_any_sig {
-        return None;
-    }
-
-    let uid = parsed.frontmatter.uid.clone().filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("ADR-{}", fallback_stem.to_ascii_uppercase()));
-
-    // Fail closed (`#39`, `ADR-0004`): evaluate multi-sig `cortex_sigs` + legacy `cortex_sig`,
-    // RBAC scopes, `required_roles`, `veto_roles` (deny-overrides-allow), and `policy.lock.json`
-    // quorum floor at the trusted UTC clock (`now_iso`).
-    let frontmatter_globs = if !parsed.frontmatter.path_globs.is_empty() {
-        parsed.frontmatter.path_globs.clone()
-    } else {
-        parsed
-            .raw_frontmatter_yaml
-            .as_deref()
-            .map(extract_path_globs_from_text)
-            .unwrap_or_default()
-    };
-    let is_constitutional =
-        parsed.frontmatter.epistemic_status == Some(EpistemicStatus::Constitutional)
-            || parsed.frontmatter.node_type == Some(cortex_core::NodeType::Axiom)
-            || parsed
-                .frontmatter
-                .risk_tags
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case("constitutional"));
-    let is_high_risk = is_constitutional
-        || parsed.frontmatter.node_type == Some(cortex_core::NodeType::Axiom)
-        || parsed
-            .frontmatter
-            .reversibility
-            .unwrap_or(Reversibility::OneWayDoor)
-            == Reversibility::OneWayDoor;
-    let lock_quorum_floor = policy_lock_opt
-        .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
-        .unwrap_or(1);
-    let target = DecisionScopeTarget {
-        path_globs: &frontmatter_globs,
-        risk_tags: &parsed.frontmatter.risk_tags,
-        is_high_risk,
-        is_constitutional,
-    };
-    let bound_digest = adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp_lower);
-    let audit = verify_adr_signatures_against_policy(
-        reg,
-        &uid,
-        &bound_digest,
-        parsed.frontmatter.cortex_sig.as_deref(),
-        parsed.frontmatter.cortex_signer.as_deref(),
-        &parsed.frontmatter.cortex_sigs,
-        &target,
-        lock_quorum_floor,
-        now_iso,
-    );
-    if !audit.verdict.is_approved() {
-        return None;
-    }
-
-    let title = parsed.frontmatter.title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
-        parsed.body.lines().find_map(|l| l.trim().strip_prefix("# ")).unwrap_or(&uid).to_string()
-    });
-    let rev = parsed.frontmatter.reversibility
-        .map(|r| r.as_str().to_string())
-        .unwrap_or_else(|| "one_way_door".to_string());
-
-    let valid_from = parsed
-        .frontmatter
-        .valid_from
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| parsed.frontmatter.stamped_at.filter(|s| !s.trim().is_empty()));
-
-    Some(RecallNodeItem {
-        uid,
-        node_type: "Decision".to_string(),
-        title,
-        body: parsed.body.trim().to_string(),
-        epistemic_status: status.as_str().to_string(),
-        reversibility: rev,
-        sensitivity: sens.as_str().to_string(),
-        omitted_clauses: 0,
-        valid_from,
-        review_due: false,
-    })
-}
-
-fn collect_stamped_adrs_in_dir(
-    ws: &Path,
-    rel: &[&str],
-    reg: &MaintainersRegistry,
-    policy_lock_opt: Option<&PolicyLockfile>,
-    now_iso: &str,
-    out: &mut Vec<RecallNodeItem>,
-) {
-    if !matches!(verify_dir_chain_nofollow(ws, rel), Ok(true)) { return; }
-    let dir = rel.iter().fold(ws.to_path_buf(), |p, seg| p.join(seg));
-    let Ok(entries) = fs::read_dir(&dir) else { return };
-    let mut md_paths: Vec<_> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-        })
-        .collect();
-    md_paths.sort();
-
-    for path in md_paths.into_iter().take(64) {
-        if let Ok(raw) = read_regular_utf8_nofollow(&path, 256 * 1024, "stateless ADR") {
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("adr");
-            if let Some(item) = verify_stamped_adr_markdown_with_policy(
-                reg,
-                policy_lock_opt,
-                now_iso,
-                &raw,
-                stem,
-            ) {
-                out.push(item);
-            }
-        }
-    }
-}
-
 /// Loud fail-closed security alert emitted when `policy.lock.json` is tampered or drifted (`H12`).
 pub const STATELESS_POLICY_TAMPER_BANNER: &str =
     "[CORTEX-OS SECURITY ALERT: POLICY_TAMPER_DETECTED — workspace constitution/ADR injection suppressed fail-closed]";
@@ -305,6 +136,15 @@ pub(super) fn collect_stateless_fallback_candidates(
 pub(super) fn collect_stateless_fallback_candidates_mode(
     ws: &Path,
     query: &str,
+    bootstrap_mode: bool,
+) -> StatelessCandidatesOutcome {
+    collect_stateless_fallback_candidates_with_paths(ws, query, &[], bootstrap_mode)
+}
+
+pub(super) fn collect_stateless_fallback_candidates_with_paths(
+    ws: &Path,
+    query: &str,
+    active_paths: &[String],
     bootstrap_mode: bool,
 ) -> StatelessCandidatesOutcome {
     let Ok(ws_meta) = fs::symlink_metadata(ws) else {
@@ -365,6 +205,7 @@ pub(super) fn collect_stateless_fallback_candidates_mode(
                         omitted_clauses: 0,
                         valid_from: None,
                         review_due: false,
+                        amended_by: Vec::new(),
                     });
                 }
             }
@@ -402,13 +243,14 @@ pub(super) fn collect_stateless_fallback_candidates_mode(
         && let Ok(Some(reg)) = MaintainersRegistry::load_from_workspace_nofollow(ws)
     {
         let now_iso = monotonic_iso8601_utc();
+        let mut verified_adrs = Vec::new();
         collect_stamped_adrs_in_dir(
             ws,
             &["docs", "adr"],
             &reg,
             policy_lock_opt.as_ref(),
             &now_iso,
-            &mut candidates,
+            &mut verified_adrs,
         );
         collect_stamped_adrs_in_dir(
             ws,
@@ -416,8 +258,23 @@ pub(super) fn collect_stateless_fallback_candidates_mode(
             &reg,
             policy_lock_opt.as_ref(),
             &now_iso,
-            &mut candidates,
+            &mut verified_adrs,
         );
+        resolve_offline_amended_by(&mut verified_adrs, &reg, policy_lock_opt.as_ref(), &now_iso);
+        for adr in verified_adrs {
+            if !active_paths.is_empty()
+                && !cortex_core::retrieval::query_explicitly_mentions_uid(query, &adr.item.uid)
+                && cortex_core::evaluate_node_path_scope_with_excludes(
+                    &adr.item.body,
+                    &adr.exclude_path_globs,
+                    active_paths,
+                )
+                .explicitly_excluded
+            {
+                continue;
+            }
+            candidates.push(adr.item);
+        }
     }
     if candidates.is_empty() {
         return StatelessCandidatesOutcome::Empty;

@@ -93,19 +93,37 @@ pub(super) enum ActiveNodeFilterOutcome {
     },
 }
 
+fn amended_by_digest_bytes(amended_by: &[String]) -> [u8; 8] {
+    if amended_by.is_empty() {
+        return [0u8; 8];
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"cortex-dedup-amended-by-v1\0");
+    for entry in amended_by {
+        h.update(&(entry.len() as u64).to_le_bytes());
+        h.update(entry.as_bytes());
+    }
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&h.finalize().as_bytes()[..8]);
+    out
+}
+
 fn active_node_metadata_tag(node: &RecallNodeItem) -> u64 {
     let review_flag = [u8::from(node.review_due)];
+    let amended_tag = amended_by_digest_bytes(&node.amended_by);
     hash_u64_nonzero(&[
         node.uid.as_bytes(),
         node.title.as_bytes(),
         node.epistemic_status.as_bytes(),
         node.valid_from.as_deref().unwrap_or("").as_bytes(),
         &review_flag,
+        &amended_tag,
     ])
 }
 
 fn fallback_node_version_tag(node: &RecallNodeItem) -> u64 {
     let review_flag = [u8::from(node.review_due)];
+    let amended_tag = amended_by_digest_bytes(&node.amended_by);
     hash_u64_nonzero(&[
         node.uid.as_bytes(),
         node.title.as_bytes(),
@@ -113,11 +131,12 @@ fn fallback_node_version_tag(node: &RecallNodeItem) -> u64 {
         node.epistemic_status.as_bytes(),
         node.valid_from.as_deref().unwrap_or("").as_bytes(),
         &review_flag,
+        &amended_tag,
     ])
 }
 
 /// Compute `(wal_seq_or_0, body_tag)` for an active node in `SessionDedupCache`:
-/// `body_tag` hashes `(wal_seq, uid, title, body, epistemic_status, valid_from, review_due)`.
+/// `body_tag` hashes `(wal_seq, uid, title, body, epistemic_status, valid_from, review_due, amended_by)`.
 pub(super) fn active_node_dedup_key(
     node: &RecallNodeItem,
     node_wal_seqs: &HashMap<String, u64>,
@@ -126,6 +145,7 @@ pub(super) fn active_node_dedup_key(
     if wal_seq > 0 {
         let wal_bytes = wal_seq.to_le_bytes();
         let review_flag = [u8::from(node.review_due)];
+        let amended_tag = amended_by_digest_bytes(&node.amended_by);
         let tag = hash_u64_nonzero(&[
             &wal_bytes,
             node.uid.as_bytes(),
@@ -134,6 +154,7 @@ pub(super) fn active_node_dedup_key(
             node.epistemic_status.as_bytes(),
             node.valid_from.as_deref().unwrap_or("").as_bytes(),
             &review_flag,
+            &amended_tag,
         ]);
         (wal_seq, tag)
     } else {

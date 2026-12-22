@@ -44,7 +44,7 @@ def load_ssot(root: pathlib.Path) -> tuple[str, tuple[int, ...], str, int, str]:
         sys.exit(f"Cargo.toml:1: [SSOT] invalid or missing [workspace.package].version ({ws_ver!r})")
     schema_rs = req("crates/cortex-core/src/schema.rs")
     m_schema = re.search(r'pub\s+const\s+CORTEX_SCHEMA_VERSION\s*:\s*&str\s*=\s*"([^"]+)"', schema_rs)
-    if not m_schema or not re.fullmatch(r"\d+\.\d+\.\d+-FINAL", m_schema.group(1)):
+    if not m_schema or not re.fullmatch(r"\d+\.\d+\.\d+", m_schema.group(1)):
         sys.exit("crates/cortex-core/src/schema.rs:1: [SSOT] missing or invalid CORTEX_SCHEMA_VERSION")
     m_user = re.search(r"pub\s+const\s+CORTEX_SCHEMA_USER_VERSION\s*:\s*[iu]\d+\s*=\s*(\d+)\s*;", schema_rs)
     if not m_user or int(m_user.group(1)) < 5:

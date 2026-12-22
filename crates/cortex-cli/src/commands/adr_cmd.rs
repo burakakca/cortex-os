@@ -52,12 +52,22 @@ pub(super) fn short_nonce_hex() -> String {
     n[..12].to_string()
 }
 
-fn resolve_audit_events_db_if_available(explicit_db: Option<&Path>) -> Option<PathBuf> {
+#[cfg(test)]
+thread_local! {
+    static TEST_AUDIT_EVENTS_DB_OVERRIDE: std::cell::RefCell<Option<Option<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn resolve_audit_events_db_if_available(explicit_db: Option<&Path>) -> Option<PathBuf> {
     if let Some(db) = explicit_db
         && let Some(parent) = db.parent()
         && !parent.as_os_str().is_empty()
     {
         return Some(parent.join("events.sqlite"));
+    }
+    #[cfg(test)]
+    if let Some(overridden) = TEST_AUDIT_EVENTS_DB_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return overridden;
     }
     if let Some(ch) = std::env::var_os("CORTEX_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(ch).join("events.sqlite"));
@@ -168,6 +178,19 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
             db,
             json,
         } => cmd_adr_supersede(old_uid, by, file, signer, sign_key, workspace, db, json),
+        AdrSubcommand::Amend {
+            old_uid,
+            by,
+            file,
+            reason,
+            signer,
+            sign_key,
+            workspace,
+            db,
+            json,
+        } => super::adr_amend::cmd_adr_amend(
+            old_uid, by, file, reason, signer, sign_key, workspace, db, json,
+        ),
     }
 }
 
@@ -654,6 +677,14 @@ fn propagate_adr_veto_to_sqlite(
             rusqlite::params![existing.uid, demote_ts, change_reason, existing.rev_seq, existing.namespace],
         )
         .map_err(|e| e.to_string())?;
+        cortex_core::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+            &tx,
+            &existing.namespace,
+            &existing.uid,
+            &demote_ts,
+            &change_reason,
+        )
+        .map_err(|e| e.to_string())?;
         let updated = cortex_core::db::get_node_by_namespace_and_uid(&tx, &existing.namespace, &existing.uid)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("vetoed ADR `{uid}` vanished after downgrade"))?;
@@ -1041,7 +1072,7 @@ pub(super) fn node_scope_for_adr_governance(node: &NodeRecord) -> OwnedDecisionS
     scope
 }
 
-fn build_single_node_supersede_scope(
+pub(super) fn build_single_node_supersede_scope(
     node: &NodeRecord,
     extra_globs: &[String],
     extra_risk_tags: &[String],
@@ -1081,22 +1112,22 @@ fn build_single_node_supersede_scope(
     }
 }
 
-struct SupersedeConjunctionCtx<'a> {
-    by_node: &'a NodeRecord,
-    old_node: &'a NodeRecord,
-    file_globs: &'a [String],
-    file_risk_tags: &'a [String],
-    file_is_high_risk: bool,
-    file_is_constitutional: bool,
-    reg: &'a MaintainersRegistry,
-    policy_lock_opt: Option<&'a PolicyLockfile>,
-    now_iso: &'a str,
+pub(super) struct SupersedeConjunctionCtx<'a> {
+    pub(super) by_node: &'a NodeRecord,
+    pub(super) old_node: &'a NodeRecord,
+    pub(super) file_globs: &'a [String],
+    pub(super) file_risk_tags: &'a [String],
+    pub(super) file_is_high_risk: bool,
+    pub(super) file_is_constitutional: bool,
+    pub(super) reg: &'a MaintainersRegistry,
+    pub(super) policy_lock_opt: Option<&'a PolicyLockfile>,
+    pub(super) now_iso: &'a str,
 }
 
 /// Evaluate cross-domain RBAC **conjunction** for ADR supersession (`M4`, matching
 /// `md_sync.rs:452-520`): BOTH `by_node` AND `old_node` must independently satisfy their full
 /// domain scopes, quorum floors, `required_roles`, and `veto_roles` with zero verified vetoes.
-fn evaluate_supersede_pair_conjunction(
+pub(super) fn evaluate_supersede_pair_conjunction(
     ctx: &SupersedeConjunctionCtx<'_>,
     verified_approvers: &[String],
     verified_vetoers: &[String],
@@ -1136,14 +1167,14 @@ fn evaluate_supersede_pair_conjunction(
     Ok(true)
 }
 
-struct VerifiedMarkdownAdrStamp {
-    stamp_hex: Option<String>,
-    approvers: Vec<String>,
-    approver_sigs: Vec<(String, Option<String>)>,
-    vetoers: Vec<String>,
+pub(super) struct VerifiedMarkdownAdrStamp {
+    pub(super) stamp_hex: Option<String>,
+    pub(super) approvers: Vec<String>,
+    pub(super) approver_sigs: Vec<(String, Option<String>)>,
+    pub(super) vetoers: Vec<String>,
 }
 
-fn verify_markdown_adr_stamp_and_vetoers(
+pub(super) fn verify_markdown_adr_stamp_and_vetoers(
     raw: &str,
     expected_uid: &str,
     reg: &MaintainersRegistry,
@@ -1151,14 +1182,19 @@ fn verify_markdown_adr_stamp_and_vetoers(
     now_iso: &str,
 ) -> Result<VerifiedMarkdownAdrStamp, String> {
     let parsed = parse_markdown_adr(raw)?;
-    let Some(stamp_hex) = parsed
-        .frontmatter
-        .stamped_blake3
-        .as_deref()
-        .or(parsed.frontmatter.cortex_stamp.as_deref())
-        .map(str::trim)
-        .filter(|s| s.len() == 64)
-    else {
+    let sb = parsed.frontmatter.stamped_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cs = parsed.frontmatter.cortex_stamp.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (sb, cs)
+        && !constant_time_eq(a.to_ascii_lowercase().as_bytes(), b.to_ascii_lowercase().as_bytes())
+    {
+        return Ok(VerifiedMarkdownAdrStamp {
+            stamp_hex: None,
+            approvers: Vec::new(),
+            approver_sigs: Vec::new(),
+            vetoers: Vec::new(),
+        });
+    }
+    let Some(stamp_hex) = sb.or(cs).filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else {
         return Ok(VerifiedMarkdownAdrStamp {
             stamp_hex: None,
             approvers: Vec::new(),
@@ -1214,6 +1250,16 @@ fn verify_markdown_adr_stamp_and_vetoers(
         is_constitutional: file_is_constitutional,
     };
     let bound = adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp_lower);
+    if let Some(claimed_bound) = parsed.frontmatter.cortex_bound_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !constant_time_eq(claimed_bound.to_ascii_lowercase().as_bytes(), bound.as_bytes())
+    {
+        return Ok(VerifiedMarkdownAdrStamp {
+            stamp_hex: None,
+            approvers: Vec::new(),
+            approver_sigs: Vec::new(),
+            vetoers: Vec::new(),
+        });
+    }
     let audit = verify_adr_signatures_against_policy(
         reg,
         expected_uid,
@@ -1287,7 +1333,7 @@ fn verify_markdown_adr_stamp_and_vetoers(
     })
 }
 
-fn query_verified_vetoers_for_nodes(
+pub(super) fn query_verified_vetoers_for_nodes(
     conn: &rusqlite::Connection,
     namespace: &str,
     uids: &[&str],
@@ -1314,9 +1360,9 @@ fn query_verified_vetoers_for_nodes(
     vetoers.into_iter().collect()
 }
 
-type VerifiedApproverSigs = Vec<(String, Option<String>)>;
+pub(super) type VerifiedApproverSigs = Vec<(String, Option<String>)>;
 
-fn verify_file_authorizes_supersede(
+pub(super) fn verify_file_authorizes_supersede(
     raw: &str,
     expected_uid: &str,
     ctx: &SupersedeConjunctionCtx<'_>,
@@ -1868,6 +1914,9 @@ fn cmd_adr_supersede_inner(
                     engine.rcu().apply_edge_mutation(edge);
                     edges_inserted = 1;
                 }
+                for rec in &outcome.deprecated_amendments {
+                    engine.rcu().apply_amendment_mutation(rec);
+                }
                 let _ = engine.persist_snapshot();
                 if !uses_explicit_db {
                     notify_running_daemon_wal_sync(&ws);
@@ -2032,17 +2081,20 @@ veto_roles = [\"security\"]
             ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
         );
 
-        // Authorized `alice-sec` with matching key succeeds and writes domain-separated veto!
+        // Authorized `alice-sec` with matching key succeeds and writes domain-separated veto
+        // (using an isolated scratch DB so this unit test never touches the host `~/.cortex`).
+        let isolated_db = tmp.join("cortex.sqlite");
         assert_eq!(
-            cmd_adr_veto(
-                Some(adr_rel.clone()),
-                false,
-                "alice-sec".to_string(),
-                sec_k.clone(),
-                Some("Needs salt rotation".to_string()),
-                Some(ws.clone()),
-                true,
-            ),
+            cmd_adr_veto_with_options(AdrVetoOptions {
+                target: Some(adr_rel.clone()),
+                staged: false,
+                signer: "alice-sec".to_string(),
+                sign_key: sec_k.clone(),
+                reason: Some("Needs salt rotation".to_string()),
+                workspace: Some(ws.clone()),
+                explicit_db: Some(isolated_db),
+                emit_json: true,
+            }),
             ExitCode::from(EXIT_OK)
         );
         let parsed_after_veto =
@@ -2115,22 +2167,23 @@ veto_roles = [\"security\"]
         )
         .expect("stamp clean adr");
         fs::write(&adr_clean_abs, &signed_clean).unwrap();
-        assert_eq!(
-            cmd_adr_supersede_inner(
-                AdrSupersedeParams {
-                    old_uid: "ADR-0100".to_string(),
-                    by_uid: "ADR-0501".to_string(),
-                    file: Some(adr_clean_rel),
-                    signer: None,
-                    sign_key: None,
-                    workspace: Some(ws.clone()),
-                    explicit_db: None,
-                    emit_json: true,
-                },
-                || Ok("tty_pin_verified".to_string()),
-            ),
-            ExitCode::from(EXIT_OK)
+        TEST_AUDIT_EVENTS_DB_OVERRIDE
+            .with(|cell| *cell.borrow_mut() = Some(Some(tmp.join("events.sqlite"))));
+        let rc_sup = cmd_adr_supersede_inner(
+            AdrSupersedeParams {
+                old_uid: "ADR-0100".to_string(),
+                by_uid: "ADR-0501".to_string(),
+                file: Some(adr_clean_rel),
+                signer: None,
+                sign_key: None,
+                workspace: Some(ws.clone()),
+                explicit_db: None,
+                emit_json: true,
+            },
+            || Ok("tty_pin_verified".to_string()),
         );
+        TEST_AUDIT_EVENTS_DB_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert_eq!(rc_sup, ExitCode::from(EXIT_OK));
         let parsed_sup =
             parse_markdown_adr(&fs::read_to_string(&adr_clean_abs).unwrap()).expect("parse superseded");
         assert_eq!(parsed_sup.frontmatter.supersedes, vec!["ADR-0100".to_string()]);

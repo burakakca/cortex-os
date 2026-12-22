@@ -3044,6 +3044,7 @@ fn inline_valid_from_and_review_due_render_when_set_and_preamble_stays_compact()
                 omitted_clauses: 0,
                 valid_from: Some("2026-01-15T12:00:00Z".to_string()),
                 review_due: true,
+                amended_by: Vec::new(),
             },
             RecallNodeItem {
                 uid: "RULE-MIN".to_string(),
@@ -3056,6 +3057,7 @@ fn inline_valid_from_and_review_due_render_when_set_and_preamble_stays_compact()
                 omitted_clauses: 0,
                 valid_from: None,
                 review_due: false,
+                amended_by: Vec::new(),
             },
         ],
         ..RecallEnvelopeData::default()

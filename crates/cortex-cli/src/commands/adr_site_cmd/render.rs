@@ -3,119 +3,34 @@
 
 #![forbid(unsafe_code)]
 
-use super::{PortalAdrItem, PortalData};
+use super::rules_io::{
+    escape_html, tamper_err, usage_err,
+};
+#[cfg(test)]
+use super::rules_io::collect_portal_rules_nofollow;
+use super::{PortalAdrItem, PortalData, PortalEdgeItem};
 use crate::adr::split_markdown_frontmatter;
 use crate::commands::common::read_nofollow_utf8_with_tamper_code;
-use crate::exit_codes::CanonicalExitCode;
-use crate::harnesses::io_safe::{verify_dir_chain_nofollow, HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
+use crate::harnesses::io_safe::verify_dir_chain_nofollow;
 use crate::serve::monotonic_iso8601_utc;
-use cortex_admin::AdminRuleItem;
 use cortex_core::ipc_auth::constant_time_eq;
 use cortex_core::{
     adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
-    parse_markdown_adr, verify_adr_signatures_against_policy, verify_policy_lock_nofollow,
-    Constitution, DecisionScopeTarget, EpistemicStatus, GovernanceVerdict, MaintainersRegistry,
-    PolicyLockfile, Reversibility, Sensitivity, MAX_ADR_FILE_BYTES,
+    has_any_epistemic_frontmatter_field, parse_markdown_adr, verify_adr_signatures_against_policy,
+    verify_policy_lock_nofollow, Constitution, DecisionScopeTarget, EpistemicStatus,
+    GovernanceVerdict, MaintainersRegistry, PolicyLockfile, Reversibility, Sensitivity,
+    MAX_ADR_FILE_BYTES,
 };
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
-
-const MAX_PORTAL_RULE_FILE_BYTES: u64 = 256 * 1024;
-const MAX_PORTAL_RULES_DEPTH: usize = 8;
-const MAX_PORTAL_RULE_FILES: usize = 512;
-
-pub(super) fn tamper_err(msg: impl Into<String>) -> (ExitCode, String) {
-    (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), msg.into())
-}
-
-pub(super) fn usage_err(msg: impl Into<String>) -> (ExitCode, String) {
-    (ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage), msg.into())
-}
-
-pub(super) fn is_portal_visible_sensitivity(raw: &str) -> bool {
-    matches!(raw.trim().to_ascii_lowercase().as_str(), "public" | "shareable")
-}
-
-pub(super) fn is_portal_visible_epistemic(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_uppercase().as_str(),
-        "HUMAN_VERIFIED" | "CONSTITUTIONAL"
-    )
-}
-
-/// Escape `<`, `>`, `&`, `"`, and `'` for safe HTML text/attribute rendering (stored XSS defense).
-pub fn escape_html(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Escape `<`, `>`, and `&` inside JSON strings (`\u003c`, `\u003e`, `\u0026`) so raw HTML/JSON
-/// inspection never exposes `<script>` tags while preserving 100% valid RFC 8259 JSON parsing.
-pub(super) fn escape_json_html_breakers(raw_json: &str) -> String {
-    let mut out = String::with_capacity(raw_json.len());
-    for ch in raw_json.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-pub(super) fn write_portal_file_nofollow(
-    path: &Path,
-    bytes: &[u8],
-) -> Result<(), (ExitCode, String)> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(tamper_err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlink/non-regular `{}`",
-            path.display()
-        )));
-    }
-    let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
-    let mut f = opts.open(path).map_err(|e| {
-        if matches!(e.raw_os_error(), Some(libc::ELOOP))
-            || e.kind() == io::ErrorKind::PermissionDenied
-        {
-            tamper_err(format!(
-                "POLICY_TAMPER_DETECTED: failed opening `{}`: {e}",
-                path.display()
-            ))
-        } else {
-            usage_err(format!("failed opening `{}`: {e}", path.display()))
-        }
-    })?;
-    f.write_all(bytes)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| usage_err(format!("failed writing `{}`: {e}", path.display())))
-}
 
 enum MarkdownAdrVerification {
     Approved {
         verified_count: usize,
         required_quorum: usize,
+        verified_approvers: Vec<String>,
+        verified_vetoers: Vec<String>,
     },
     Vetoed {
         vetoers: Vec<String>,
@@ -123,8 +38,8 @@ enum MarkdownAdrVerification {
         required_quorum: usize,
     },
     /// Solo workspace (`_genesis/maintainers.toml` absent, `lock_quorum_floor <= 1`, no
-    /// signatures, and no tampered stamp): skip emitting from Markdown, but do not block
-    /// a legitimately `HUMAN_VERIFIED + shareable` SQLite row with the same UID.
+    /// signatures, and no tampered stamp or unbounded epistemic frontmatter): skip emitting from
+    /// Markdown, but do not block a legitimately `HUMAN_VERIFIED + shareable` SQLite row.
     UnverifiedSolo,
     Denied,
 }
@@ -154,22 +69,32 @@ fn verify_markdown_adr_human_verified(
         .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
         .unwrap_or(1);
 
-    let raw_stamp_opt = fm
-        .stamped_blake3
+    let sb = fm.stamped_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cs = fm.cortex_stamp.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (sb, cs)
+        && !constant_time_eq(a.to_ascii_lowercase().as_bytes(), b.to_ascii_lowercase().as_bytes())
+    {
+        return MarkdownAdrVerification::Denied;
+    }
+    let raw_stamp_opt = sb.or(cs);
+    let claimed_bound_opt = fm
+        .cortex_bound_blake3
         .as_deref()
-        .or(fm.cortex_stamp.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if claimed_bound_opt.is_some() && raw_stamp_opt.is_none() {
+        return MarkdownAdrVerification::Denied;
+    }
     let has_any_sig = fm
         .cortex_sig
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
         || !fm.cortex_sigs.is_empty();
 
-    // Always validate any present stamp against the body — even in solo mode — so tampered
-    // stamps fail closed as `Denied` and block stale SQLite fallback (`H11`).
+    // Always validate any present stamp + `cortex_bound_blake3` against body & frontmatter —
+    // even in solo mode — so tampered stamps fail closed as `Denied` and block stale SQLite fallback.
     let verified_stamp_lower = if let Some(raw_stamp) = raw_stamp_opt {
-        if raw_stamp.len() != 64 {
+        if raw_stamp.len() != 64 || !raw_stamp.bytes().all(|b| b.is_ascii_hexdigit()) {
             return MarkdownAdrVerification::Denied;
         }
         let (_, raw_body_after_fm) = split_markdown_frontmatter(raw_md);
@@ -187,6 +112,18 @@ fn verify_markdown_adr_human_verified(
         {
             return MarkdownAdrVerification::Denied;
         }
+        if let Some(claimed_bound) = claimed_bound_opt {
+            if claimed_bound.len() != 64 || !claimed_bound.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return MarkdownAdrVerification::Denied;
+            }
+            let expected_bound = adr_frontmatter_signing_digest(fm, &stamp_lower);
+            if !constant_time_eq(
+                claimed_bound.to_ascii_lowercase().as_bytes(),
+                expected_bound.as_bytes(),
+            ) {
+                return MarkdownAdrVerification::Denied;
+            }
+        }
         Some(stamp_lower)
     } else {
         None
@@ -194,6 +131,11 @@ fn verify_markdown_adr_human_verified(
 
     let Some(reg) = maintainers_opt else {
         if lock_quorum_floor > 1 || has_any_sig {
+            return MarkdownAdrVerification::Denied;
+        }
+        if has_any_epistemic_frontmatter_field(fm)
+            && (verified_stamp_lower.is_none() || claimed_bound_opt.is_none())
+        {
             return MarkdownAdrVerification::Denied;
         }
         return MarkdownAdrVerification::UnverifiedSolo;
@@ -230,6 +172,7 @@ fn verify_markdown_adr_human_verified(
         lock_quorum_floor,
         now_iso,
     );
+    let vetoers_all: Vec<String> = audit.verified_vetoers.into_iter().collect();
     match audit.verdict {
         GovernanceVerdict::Approved {
             effective_policy,
@@ -237,6 +180,8 @@ fn verify_markdown_adr_human_verified(
         } => MarkdownAdrVerification::Approved {
             verified_count: verified_approvers.len(),
             required_quorum: effective_policy.effective_min_quorum,
+            verified_approvers: verified_approvers.into_iter().collect(),
+            verified_vetoers: vetoers_all,
         },
         GovernanceVerdict::Vetoed {
             effective_policy,
@@ -256,6 +201,18 @@ fn verify_markdown_adr_human_verified(
 pub(super) struct CollectedMarkdownAdrs {
     pub items: Vec<PortalAdrItem>,
     pub blocked_uids: std::collections::BTreeSet<String>,
+    pub amendment_edges: Vec<PortalEdgeItem>,
+}
+
+struct ApprovedPortalAdrMeta {
+    path_globs: Vec<String>,
+    risk_tags: Vec<String>,
+    is_high_risk: bool,
+    is_constitutional: bool,
+    verified_approvers: Vec<String>,
+    verified_vetoers: Vec<String>,
+    amends: Vec<String>,
+    supersedes: Vec<String>,
 }
 
 pub(super) fn collect_markdown_adrs_nofollow(
@@ -319,6 +276,8 @@ pub(super) fn collect_markdown_adrs_nofollow(
     let now_iso = monotonic_iso8601_utc();
     let mut out = Vec::new();
     let mut blocked_uids = std::collections::BTreeSet::new();
+    let mut approved_meta: std::collections::BTreeMap<String, ApprovedPortalAdrMeta> =
+        std::collections::BTreeMap::new();
     for path in md_paths {
         let raw = read_nofollow_utf8_with_tamper_code(&path, MAX_ADR_FILE_BYTES as u64)?;
         let stem = path
@@ -390,11 +349,42 @@ pub(super) fn collect_markdown_adrs_nofollow(
                 MarkdownAdrVerification::Approved {
                     verified_count,
                     required_quorum,
-                } => (
-                    epistemic.as_str().to_string(),
-                    "ACTIVE".to_string(),
-                    format!("markdown ({verified_count}/{required_quorum} sigs verified)"),
-                ),
+                    verified_approvers,
+                    verified_vetoers,
+                } => {
+                    let fg = if !fm.path_globs.is_empty() {
+                        fm.path_globs.clone()
+                    } else {
+                        parsed
+                            .raw_frontmatter_yaml
+                            .as_deref()
+                            .map(extract_path_globs_from_text)
+                            .unwrap_or_default()
+                    };
+                    let is_const = fm.node_type == Some(cortex_core::NodeType::Axiom)
+                        || fm.risk_tags.iter().any(|t| t.eq_ignore_ascii_case("constitutional"));
+                    let is_hr = is_const
+                        || fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
+                            == Reversibility::OneWayDoor;
+                    approved_meta.insert(
+                        uid.clone(),
+                        ApprovedPortalAdrMeta {
+                            path_globs: fg,
+                            risk_tags: fm.risk_tags.clone(),
+                            is_high_risk: is_hr,
+                            is_constitutional: is_const,
+                            verified_approvers,
+                            verified_vetoers,
+                            amends: fm.amends.clone(),
+                            supersedes: fm.supersedes.clone(),
+                        },
+                    );
+                    (
+                        epistemic.as_str().to_string(),
+                        "ACTIVE".to_string(),
+                        format!("markdown ({verified_count}/{required_quorum} sigs verified)"),
+                    )
+                }
                 MarkdownAdrVerification::Vetoed {
                     vetoers,
                     verified_approvers,
@@ -440,215 +430,115 @@ pub(super) fn collect_markdown_adrs_nofollow(
             source: effective_source,
         });
     }
+
+    let mut amendment_edges = Vec::new();
+    for (src_uid, src_meta) in &approved_meta {
+        if blocked_uids.contains(src_uid) {
+            continue;
+        }
+        for raw_dst in &src_meta.amends {
+            let dst_uid = raw_dst.trim();
+            if dst_uid.is_empty()
+                || src_uid.eq_ignore_ascii_case(dst_uid)
+                || blocked_uids.contains(dst_uid)
+                || src_meta
+                    .supersedes
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(dst_uid))
+            {
+                continue;
+            }
+            let Some(dst_meta) = approved_meta.get(dst_uid) else {
+                continue;
+            };
+            if dst_meta.is_constitutional
+                || dst_meta
+                    .supersedes
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(src_uid))
+            {
+                continue;
+            }
+            if let Some(reg) = maintainers_opt.as_ref() {
+                let dst_floor = policy_lock_opt
+                    .as_ref()
+                    .map(|l| effective_quorum_floor(&l.effective_controls, dst_meta.is_high_risk))
+                    .unwrap_or(1);
+                let dst_target = DecisionScopeTarget {
+                    path_globs: &dst_meta.path_globs,
+                    risk_tags: &dst_meta.risk_tags,
+                    is_high_risk: dst_meta.is_high_risk,
+                    is_constitutional: false,
+                };
+                let mut vetoers = src_meta.verified_vetoers.clone();
+                for v in &dst_meta.verified_vetoers {
+                    if !vetoers.iter().any(|e| e == v) {
+                        vetoers.push(v.clone());
+                    }
+                }
+                if !reg
+                    .evaluate_decision_signatures(
+                        &dst_target,
+                        dst_floor,
+                        &now_iso,
+                        &src_meta.verified_approvers,
+                        &vetoers,
+                    )
+                    .is_approved()
+                {
+                    continue;
+                }
+            }
+            amendment_edges.push(PortalEdgeItem {
+                edge_id: format!("AMENDS:{src_uid}->{dst_uid}"),
+                src_uid: src_uid.clone(),
+                dst_uid: dst_uid.to_string(),
+                relation: "AMENDS".to_string(),
+                stage_status: "ACTIVE".to_string(),
+            });
+        }
+    }
+
     Ok(CollectedMarkdownAdrs {
         items: out,
         blocked_uids,
+        amendment_edges,
     })
-}
-
-fn yaml_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Result<Option<&'a str>, ()> {
-    let Some(val) = map.get(serde_yaml::Value::String(key.to_string())) else {
-        return Ok(None);
-    };
-    let Some(s) = val.as_str() else {
-        return Err(());
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed))
-    }
-}
-
-fn push_portal_rule_mapping(
-    map: &serde_yaml::Mapping,
-    inherited_sens: Option<&str>,
-    inherited_epistemic: Option<&str>,
-    rel_path: &str,
-    out: &mut Vec<AdminRuleItem>,
-) {
-    let str_key = |k: &str| {
-        map.get(serde_yaml::Value::String(k.to_string()))
-            .and_then(serde_yaml::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
-    let Ok(own_sens) = yaml_str_field(map, "sensitivity") else {
-        return;
-    };
-    let Ok(own_ep) = yaml_str_field(map, "epistemic_status") else {
-        return;
-    };
-    let Ok(own_status) = yaml_str_field(map, "status") else {
-        return;
-    };
-    let eff_sens = own_sens.or(inherited_sens);
-    let eff_ep = own_ep.or(own_status).or(inherited_epistemic);
-    if !eff_sens.is_some_and(is_portal_visible_sensitivity)
-        || !eff_ep.is_some_and(is_portal_visible_epistemic)
-    {
-        return;
-    }
-    let Some(id) = str_key("id") else {
-        return;
-    };
-    let kind = str_key("type").unwrap_or_else(|| "ast_grep".to_string());
-    let severity = str_key("severity").unwrap_or_else(|| "warning".to_string());
-    let summary = str_key("message")
-        .or_else(|| str_key("description"))
-        .unwrap_or_else(|| format!("{kind} rule {id}"));
-    out.push(AdminRuleItem {
-        id,
-        kind,
-        severity,
-        source_path: rel_path.to_string(),
-        summary,
-    });
-}
-
-fn collect_portal_rule_paths_recursive(
-    cur_dir: &Path,
-    depth: usize,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), (ExitCode, String)> {
-    if out.len() >= MAX_PORTAL_RULE_FILES {
-        return Ok(());
-    }
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(cur_dir)
-        .map_err(|e| usage_err(format!("read_dir `{}`: {e}", cur_dir.display())))?
-    {
-        entries.push(entry.map_err(|e| usage_err(e.to_string()))?.path());
-    }
-    entries.sort();
-
-    for p in entries {
-        if out.len() >= MAX_PORTAL_RULE_FILES {
-            break;
-        }
-        let meta = fs::symlink_metadata(&p).map_err(|e| {
-            tamper_err(format!(
-                "POLICY_TAMPER_DETECTED: lstat `{}`: {e}",
-                p.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(tamper_err(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked rule path `{}`",
-                p.display()
-            )));
-        }
-        if meta.is_dir() {
-            if depth < MAX_PORTAL_RULES_DEPTH {
-                collect_portal_rule_paths_recursive(&p, depth + 1, out)?;
-            }
-        } else if meta.file_type().is_file() {
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") {
-                out.push(p);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Collect workspace `.cortex/rules/**/*.{yml,yaml}` recursively (`depth <= 8`, cap `<= 512`,
-/// skipping symlinks, reading via `O_NOFOLLOW`), excluding `sensitivity: local_only` and
-/// non-verified rules (`#38`, `#15`).
-pub(super) fn collect_portal_rules_nofollow(
-    ws: &Path,
-) -> Result<Vec<AdminRuleItem>, (ExitCode, String)> {
-    if !verify_dir_chain_nofollow(ws, &[".cortex", "rules"]).map_err(tamper_err)? {
-        return Ok(Vec::new());
-    }
-    let rules_dir = ws.join(".cortex").join("rules");
-    let mut paths = Vec::new();
-    collect_portal_rule_paths_recursive(&rules_dir, 0, &mut paths)?;
-    paths.sort();
-
-    let mut items = Vec::new();
-    for path in paths {
-        let raw = read_nofollow_utf8_with_tamper_code(&path, MAX_PORTAL_RULE_FILE_BYTES)?;
-        let rel = path
-            .strip_prefix(ws)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        for doc in serde_yaml::Deserializer::from_str(&raw) {
-            let Ok(val) = serde::Deserialize::deserialize(doc) else {
-                continue;
-            };
-            let Some(map) = serde_yaml::Value::as_mapping(&val) else {
-                continue;
-            };
-            if let Some(seq) = map
-                .get(serde_yaml::Value::String("rules".to_string()))
-                .and_then(serde_yaml::Value::as_sequence)
-            {
-                let Ok(doc_sens) = yaml_str_field(map, "sensitivity") else {
-                    continue;
-                };
-                let Ok(doc_ep) = yaml_str_field(map, "epistemic_status") else {
-                    continue;
-                };
-                let Ok(doc_status) = yaml_str_field(map, "status") else {
-                    continue;
-                };
-                let doc_eff_ep = doc_ep.or(doc_status);
-                if doc_sens.is_some_and(|s| !is_portal_visible_sensitivity(s)) {
-                    continue;
-                }
-                if doc_eff_ep.is_some_and(|e| !is_portal_visible_epistemic(e)) {
-                    continue;
-                }
-                for item in seq {
-                    if let Some(m) = item.as_mapping() {
-                        push_portal_rule_mapping(m, doc_sens, doc_eff_ep, &rel, &mut items);
-                    }
-                }
-            } else {
-                push_portal_rule_mapping(map, None, None, &rel, &mut items);
-            }
-        }
-    }
-    Ok(items)
-}
-
-pub(super) fn load_constitution_nofollow(ws: &Path) -> Result<Constitution, (ExitCode, String)> {
-    if !verify_dir_chain_nofollow(ws, &["_genesis"]).map_err(tamper_err)? {
-        return Ok(Constitution::default_profile());
-    }
-    let path = ws.join("_genesis").join("constitution.yaml");
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Constitution::default_profile()),
-        Err(e) => Err(tamper_err(format!(
-            "POLICY_TAMPER_DETECTED: lstat `{}`: {e}",
-            path.display()
-        ))),
-        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => Err(tamper_err(
-            format!("POLICY_TAMPER_DETECTED: refusing symlinked `{}`", path.display()),
-        )),
-        Ok(_) => {
-            let raw = read_nofollow_utf8_with_tamper_code(
-                &path,
-                cortex_core::MAX_CONSTITUTION_BYTES as u64,
-            )?;
-            Constitution::from_yaml_str(&raw)
-                .map_err(|e| usage_err(format!("invalid constitution.yaml: {e}")))
-        }
-    }
 }
 
 pub(super) fn render_portal_html(data: &PortalData, safe_json: &str) -> String {
     let mut fallback = String::new();
     for adr in &data.adrs {
+        let amends_str: Vec<&str> = data
+            .edges
+            .iter()
+            .filter(|e| e.relation == "AMENDS" && e.src_uid == adr.uid)
+            .map(|e| e.dst_uid.as_str())
+            .collect();
+        let amended_by_str: Vec<&str> = data
+            .edges
+            .iter()
+            .filter(|e| e.relation == "AMENDS" && e.dst_uid == adr.uid)
+            .map(|e| e.src_uid.as_str())
+            .collect();
+        let mut amend_badges = String::new();
+        if !amends_str.is_empty() {
+            amend_badges.push_str(&format!(
+                "<span class=\"badge\">Amends: {}</span>",
+                escape_html(&amends_str.join(", "))
+            ));
+        }
+        if !amended_by_str.is_empty() {
+            amend_badges.push_str(&format!(
+                "<span class=\"badge warn\">Amended by: {}</span>",
+                escape_html(&amended_by_str.join(", "))
+            ));
+        }
         fallback.push_str(&format!(
-            "<article class=\"card\"><h3>{} — {}</h3><p class=\"k\">{} · {} · {} · {} · {}</p><p>{}</p></article>\n",
+            "<article class=\"card\"><h3>{} — {}</h3><p class=\"k\">{} · {} · {} · {} · {}</p>{}<p>{}</p></article>\n",
             escape_html(&adr.uid), escape_html(&adr.title), escape_html(&adr.epistemic_status),
             escape_html(&adr.stage_status), escape_html(&adr.sensitivity),
-            escape_html(&adr.source), escape_html(&adr.valid_from), escape_html(&adr.body),
+            escape_html(&adr.source), escape_html(&adr.valid_from), amend_badges, escape_html(&adr.body),
         ));
     }
     let proj = escape_html(data.project_id.as_deref().unwrap_or("workspace"));
@@ -663,7 +553,7 @@ r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewpo
 <div class="controls"><input id="q" type="search" size="34" placeholder="Filter ADRs, axioms, rules..."><select id="st"><option value="">All Epistemic</option><option value="CONSTITUTIONAL">CONSTITUTIONAL</option><option value="HUMAN_VERIFIED">HUMAN_VERIFIED</option><option value="VETOED">VETOED</option></select></div>
 <main id="app"><section id="static-summary"><h2>Decisions &amp; ADRs</h2>{fallback}</section></main>
 <script id="portal-data" type="application/json">{safe_json}</script>
-<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,a.epistemic_status==="VETOED"?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,a.stage_status==="VETOED"?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path,"k"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
+<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,a.epistemic_status==="VETOED"?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,a.stage_status==="VETOED"?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path,"k"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
 </body></html>
 "#
     )
@@ -675,6 +565,7 @@ mod tests {
     use crate::adr::{stamp_markdown_document_with_sig, veto_markdown_document};
     use cortex_core::{compute_policy_lock, write_policy_lock_nofollow, PolicyControls, PolicyTemplateKind};
     use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
     use std::process::Command;
 
     fn gen_key(dir: &Path, name: &str) -> (PathBuf, String) {

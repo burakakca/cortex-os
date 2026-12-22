@@ -421,6 +421,32 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Record a non-deprecating ADR amendment (`--by <NEW_UID>` amends `<OLD_UID>`) in frontmatter and/or SQLite (`ADR-20261222-BD73E9`).
+    Amend {
+        /// Amended (existing active `HUMAN_VERIFIED`) ADR UID (e.g. `ADR-0001`).
+        old_uid: String,
+        /// Amending (newer) ADR UID (e.g. `ADR-0002`).
+        #[arg(long = "by")]
+        by: String,
+        /// Optional amending ADR Markdown file path whose YAML `amends:` list is updated idempotently.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Optional concise amendment rationale recorded in `adr_amendments` / `audit_ledger`.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to co-sign the amending ADR or SQLite amendment.
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Args)]

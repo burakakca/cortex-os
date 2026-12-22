@@ -32,6 +32,11 @@ pub(crate) struct IncomingAdrSnapshot {
     pub canonical_body: String,
     pub path_globs: Vec<String>,
     pub risk_tags: Vec<String>,
+    pub amends: Vec<String>,
+    pub assumptions: Vec<String>,
+    pub revisit_if: Vec<String>,
+    pub exclude_path_globs: Vec<String>,
+    pub verified_by: Vec<String>,
     pub reversibility: Option<Reversibility>,
     pub sensitivity: Option<Sensitivity>,
 }
@@ -42,7 +47,10 @@ pub(crate) enum CollisionVerdict {
     InsertNew,
     PromoteProvisional(NodeRecord),
     ExistingHumanVerifiedUnchanged(NodeRecord),
-    RestampHumanVerified(NodeRecord),
+    RestampHumanVerified {
+        existing: NodeRecord,
+        core_changed: bool,
+    },
 }
 
 /// Fail-closed collision error separating `POLICY_TAMPER_DETECTED` (`EXIT 78`) from
@@ -139,6 +147,14 @@ pub(crate) fn build_incoming_adr_snapshot(
         (fm.reversibility, fm.sensitivity)
     };
 
+    let clean_list = |vals: &[String]| -> Vec<String> {
+        vals.iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+
     Ok(IncomingAdrSnapshot {
         uid,
         title,
@@ -146,6 +162,11 @@ pub(crate) fn build_incoming_adr_snapshot(
         canonical_body,
         path_globs: frontmatter_globs,
         risk_tags: fm.risk_tags.clone(),
+        amends: clean_list(&fm.amends),
+        assumptions: clean_list(&fm.assumptions),
+        revisit_if: clean_list(&fm.revisit_if),
+        exclude_path_globs: clean_list(&fm.exclude_path_globs),
+        verified_by: clean_list(&fm.verified_by),
         reversibility,
         sensitivity,
     })
@@ -210,7 +231,8 @@ pub(crate) fn evaluate_adr_stamp_collision_on_conn(
         return Ok(CollisionVerdict::PromoteProvisional(existing));
     }
 
-    // 5. ACTIVE + HUMAN_VERIFIED: compare canonical title, trailing/legacy body, reversibility & sensitivity.
+    // 5. ACTIVE + HUMAN_VERIFIED: compare canonical title, trailing/legacy body, reversibility,
+    // sensitivity, and any existing `adr_epistemic_meta` row (v5-safe table probe).
     let title_unchanged = existing.title == incoming.title;
     let body_unchanged = adr_stored_body_matches_canonical(
         &existing.body,
@@ -220,21 +242,71 @@ pub(crate) fn evaluate_adr_stamp_collision_on_conn(
     );
     let eff_rev = incoming.reversibility.unwrap_or(existing.reversibility);
     let eff_sens = incoming.sensitivity.unwrap_or(existing.sensitivity);
-    let content_changed =
+    let core_changed =
         !(title_unchanged && body_unchanged && existing.reversibility == eff_rev && existing.sensitivity == eff_sens);
 
-    if !content_changed {
+    let has_meta_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'adr_epistemic_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| CollisionError::Storage(format!("SQLite epistemic meta table probe failed: {e}")))?;
+    let mut epistemic_meta_changed = if has_meta_table {
+        match cortex_core::db::adr_epistemic_ops::get_adr_epistemic_meta(
+            conn,
+            namespace,
+            &existing.uid,
+        )
+        .map_err(|e| CollisionError::Storage(format!("SQLite epistemic meta lookup failed: {e}")))?
+        {
+            Some(meta) => {
+                meta.assumptions != incoming.assumptions
+                    || meta.revisit_if != incoming.revisit_if
+                    || meta.exclude_path_globs != incoming.exclude_path_globs
+                    || meta.verified_by != incoming.verified_by
+            }
+            // Initial backfill when no `adr_epistemic_meta` row exists yet does not require `--allow-restamp`.
+            None => false,
+        }
+    } else {
+        false
+    };
+    if !epistemic_meta_changed {
+        let existing_amends =
+            cortex_core::db::adr_epistemic_ops::list_active_frontmatter_amendments_by_src(
+                conn,
+                namespace,
+                &existing.uid,
+            )
+            .map_err(|e| CollisionError::Storage(format!("SQLite amendments lookup failed: {e}")))?;
+        if !existing_amends.is_empty()
+            && !cortex_core::md_sync_edges::frontmatter_amends_match_records(
+                &incoming.amends,
+                &existing_amends,
+            )
+        {
+            epistemic_meta_changed = true;
+        }
+    }
+
+    if !core_changed && !epistemic_meta_changed {
         return Ok(CollisionVerdict::ExistingHumanVerifiedUnchanged(existing));
     }
 
     if !allow_restamp {
         return Err(CollisionError::Collision(format!(
-            "ADR_UID_COLLISION: UID `{}` already exists as HUMAN_VERIFIED in namespace `{namespace}` with different content (existing title: `{}`); generate a fresh UID via `cortex adr new-id`, or pass `--allow-restamp` to intentionally update this ADR in place",
-            existing.uid, existing.title
+            "ADR_UID_COLLISION: UID `{}` already exists as HUMAN_VERIFIED in namespace `{namespace}` with different {} (existing title: `{}`); generate a fresh UID via `cortex adr new-id`, or pass `--allow-restamp` to intentionally update this ADR in place",
+            existing.uid,
+            if core_changed { "content" } else { "epistemic frontmatter metadata" },
+            existing.title
         )));
     }
 
-    Ok(CollisionVerdict::RestampHumanVerified(existing))
+    Ok(CollisionVerdict::RestampHumanVerified {
+        existing,
+        core_changed,
+    })
 }
 
 fn open_db_readonly_zero_sidecar(db_path: &Path) -> Result<Option<Connection>, CollisionError> {
@@ -385,6 +457,14 @@ pub(crate) fn downgrade_existing_verified_node_on_tx(
             params![current.namespace, current.uid, demote_ts, reason, current.rev_seq],
         ).map_err(|e| e.to_string())?;
     }
+    cortex_core::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+        tx,
+        &current.namespace,
+        &current.uid,
+        &demote_ts,
+        reason,
+    )
+    .map_err(|e| e.to_string())?;
     let updated = get_node_by_namespace_and_uid(tx, &current.namespace, &current.uid)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "downgraded ADR node missing".to_string())?;
@@ -422,4 +502,116 @@ pub(crate) fn finish_downgrade_post_commit(
         &ts,
     )?;
     if let Some(err) = return_err { Err(err) } else { Ok(()) }
+}
+
+pub(crate) fn verify_stamped_body_blake3(
+    raw_md: &str,
+    parsed_body: &str,
+    fm: &MarkdownFrontmatter,
+) -> (Option<String>, bool) {
+    let sb = fm
+        .stamped_blake3
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cs = fm
+        .cortex_stamp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (sb, cs)
+        && !cortex_core::ipc_auth::constant_time_eq(
+            a.to_ascii_lowercase().as_bytes(),
+            b.to_ascii_lowercase().as_bytes(),
+        )
+    {
+        return (None, true);
+    }
+    let has_bound = fm
+        .cortex_bound_blake3
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let Some(stamp_hex) = sb
+        .or(cs)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return (None, has_bound || sb.is_some() || cs.is_some());
+    };
+    let stamp_lower = stamp_hex.to_ascii_lowercase();
+    let (_, raw_body_after_fm) = crate::adr::split_markdown_frontmatter(raw_md);
+    let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
+    let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
+    let h_start = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
+    let h_nl = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
+    let h_parsed = blake3::hash(parsed_body.trim().as_bytes())
+        .to_hex()
+        .to_string();
+    if !(cortex_core::ipc_auth::constant_time_eq(h_start.as_bytes(), stamp_lower.as_bytes())
+        || cortex_core::ipc_auth::constant_time_eq(h_nl.as_bytes(), stamp_lower.as_bytes())
+        || cortex_core::ipc_auth::constant_time_eq(h_parsed.as_bytes(), stamp_lower.as_bytes()))
+    {
+        return (None, true);
+    }
+    if let Some(claimed_bound) = fm
+        .cortex_bound_blake3
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expected_bound = cortex_core::adr_frontmatter_signing_digest(fm, &stamp_lower);
+        if !cortex_core::ipc_auth::constant_time_eq(
+            claimed_bound.to_ascii_lowercase().as_bytes(),
+            expected_bound.as_bytes(),
+        ) {
+            return (None, true);
+        }
+    }
+    (Some(stamp_lower), false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_adr_links_and_meta_post_commit(
+    conn: &Connection,
+    engine: &CortexEngine,
+    node: &NodeRecord,
+    fm: &MarkdownFrontmatter,
+    incoming: &IncomingAdrSnapshot,
+    registry_opt: Option<&MaintainersRegistry>,
+    policy_lock_opt: Option<&cortex_core::PolicyLockfile>,
+    verified_approvers: &[String],
+    verified_vetoers: &[String],
+    now_iso: &str,
+) -> Result<(), String> {
+    let auth_ctx = cortex_core::SupersedesAuthorizationContext {
+        maintainers: registry_opt,
+        policy_lock: policy_lock_opt,
+        verified_approvers,
+        verified_vetoers,
+        src_path_globs: &incoming.path_globs,
+        src_risk_tags: &incoming.risk_tags,
+        now_iso,
+    };
+    if !fm.supersedes.is_empty() {
+        let _ = cortex_core::sync_supersedes_edges_authorized(
+            conn,
+            engine.rcu(),
+            node,
+            &fm.supersedes,
+            &auth_ctx,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let _ = cortex_core::sync_adr_amendments_authorized(
+        conn,
+        engine.rcu(),
+        node,
+        &fm.amends,
+        &fm.supersedes,
+        &auth_ctx,
+    )
+    .map_err(|e| e.to_string())?;
+    cortex_core::sync_adr_epistemic_meta_for_node(conn, engine.rcu(), node, fm, now_iso)
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }

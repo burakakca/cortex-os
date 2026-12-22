@@ -6,7 +6,7 @@
 use super::workspace_files::{GitCaptureOutcome, WorkspaceContext, run_git_bounded_capture};
 use super::{
     AdrHealthConfig, AdrHealthFinding, AdrHealthSeverity, CODE_ADR_CHURN_STALE,
-    CODE_ADR_REVIEW_DUE, ParsedLocalAdr, adr_globs_match_path,
+    CODE_ADR_REVIEW_DUE, ParsedLocalAdr, adr_effective_globs_match_path,
 };
 use crate::util::{extract_iso_ymd_date, parse_canonical_utc_sort_key, parse_iso_epoch_days};
 use std::time::Duration;
@@ -193,9 +193,13 @@ pub(crate) fn check_review_and_churn(
                         .iter()
                         .filter(|c| {
                             c.epoch_secs > cand.anchor_secs
-                                && c.files
-                                    .iter()
-                                    .any(|fp| adr_globs_match_path(&cand.adr.path_globs, fp))
+                                && c.files.iter().any(|fp| {
+                                    adr_effective_globs_match_path(
+                                        &cand.adr.path_globs,
+                                        &cand.adr.frontmatter.exclude_path_globs,
+                                        fp,
+                                    )
+                                })
                         })
                         .count();
                     if count >= config.churn_commit_threshold {

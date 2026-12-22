@@ -211,16 +211,17 @@ fn globs_overlap(
     cand_matched: &HashSet<usize>,
     cand_lits: &HashSet<String>,
     other_globs: &[String],
+    other_excludes: &[String],
     tracked_files: &[String],
 ) -> bool {
     if cand_globs.is_empty() || other_globs.is_empty() {
         return false;
     }
     if !cand_matched.is_empty()
-        && tracked_files
-            .iter()
-            .enumerate()
-            .any(|(idx, fp)| cand_matched.contains(&idx) && adr_globs_match_path(other_globs, fp))
+        && tracked_files.iter().enumerate().any(|(idx, fp)| {
+            cand_matched.contains(&idx)
+                && super::adr_effective_globs_match_path(other_globs, other_excludes, fp)
+        })
     {
         return true;
     }
@@ -243,6 +244,39 @@ pub fn evaluate_candidate_review_preview(
     candidate_title: &str,
     candidate_body: &str,
     candidate_globs: &[String],
+    expected_euid: u32,
+) -> ReviewConflictPreview {
+    evaluate_candidate_review_preview_with_excludes(
+        workspace,
+        db_path_opt,
+        code_db_path_opt,
+        namespace,
+        effective_egress,
+        candidate_uid,
+        candidate_title,
+        candidate_body,
+        candidate_globs,
+        &[],
+        &[],
+        expected_euid,
+    )
+}
+
+/// Variant of [`evaluate_candidate_review_preview`] that respects recall-only `exclude_path_globs`
+/// and suppresses spurious `unit_conflicts` across declared/active `amends:` pairs.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_candidate_review_preview_with_excludes(
+    workspace: &Path,
+    db_path_opt: Option<&Path>,
+    code_db_path_opt: Option<&Path>,
+    namespace: &str,
+    effective_egress: &str,
+    candidate_uid: &str,
+    candidate_title: &str,
+    candidate_body: &str,
+    candidate_globs: &[String],
+    candidate_exclude_globs: &[String],
+    candidate_amends: &[String],
     expected_euid: u32,
 ) -> ReviewConflictPreview {
     let egress = normalize_retrieval_egress(effective_egress);
@@ -274,7 +308,10 @@ pub fn evaluate_candidate_review_preview(
             GlobExpansion::Patterns(pats) => {
                 let mut count = 0usize;
                 for (idx, fp) in ws_ctx.tracked_files.iter().enumerate() {
-                    if pats.iter().any(|p| glob_matches_path(p, fp)) {
+                    if pats.iter().any(|p| glob_matches_path(p, fp))
+                        && (candidate_exclude_globs.is_empty()
+                            || !adr_globs_match_path(candidate_exclude_globs, fp))
+                    {
                         count += 1;
                         cand_matched_indices.insert(idx);
                         if seen_matched_files.insert(idx) {
@@ -286,6 +323,8 @@ pub fn evaluate_candidate_review_preview(
                     && pats.iter().any(|p| {
                         is_literal_non_wildcard_glob(p)
                             && !path_is_secret_or_git(p)
+                            && (candidate_exclude_globs.is_empty()
+                                || !adr_globs_match_path(candidate_exclude_globs, p))
                             && path_exists_under_ws_nofollow(&ws_ctx.canon_ws_root, p, expected_euid)
                     })
                 {
@@ -343,9 +382,17 @@ pub fn evaluate_candidate_review_preview(
         }
     }
 
+    let cand_amends_upper: HashSet<String> = candidate_amends
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let db_amend_peers_upper =
+        super::links::load_db_amendment_peers_upper(opened_db_conn.as_ref(), namespace, candidate_uid);
+
     // 3. Collect active ADRs from on-disk `docs/adr/` + read-only `cortex.sqlite` (zero sidecars).
-    let mut active_peers: BTreeMap<String, (String, String, Vec<String>, &'static str)> =
-        BTreeMap::new();
+    type ActiveReviewPeer = (String, String, Vec<String>, Vec<String>, &'static str);
+    let mut active_peers: BTreeMap<String, ActiveReviewPeer> = BTreeMap::new();
     for parsed in &parsed_on_disk {
         let fm = &parsed.frontmatter;
         if fm.epistemic_status != Some(EpistemicStatus::HumanVerified) {
@@ -383,16 +430,14 @@ pub fn evaluate_candidate_review_preview(
             .filter(|s| !s.is_empty())
             .unwrap_or(uid)
             .to_string();
-        active_peers.insert(up.clone(), (uid.to_string(), title, globs, "docs/adr"));
-        // Check unit conflicts directly against parsed decision clauses.
-        if !cand_clauses.is_empty()
-            && globs_overlap(
-                candidate_globs,
-                &cand_matched_indices,
-                &cand_lits,
-                &active_peers[&up].2,
-                &ws_ctx.tracked_files,
-            )
+        active_peers.insert(up.clone(), (uid.to_string(), title, globs, fm.exclude_path_globs.clone(), "docs/adr"));
+        let is_amends_pair = cand_amends_upper.contains(&up)
+            || db_amend_peers_upper.contains(&up)
+            || fm.amends.iter().any(|a| a.trim().eq_ignore_ascii_case(candidate_uid));
+        // Check unit conflicts directly against parsed decision clauses (skipping amending pairs).
+        if !is_amends_pair
+            && !cand_clauses.is_empty()
+            && globs_overlap(candidate_globs, &cand_matched_indices, &cand_lits, &active_peers[&up].2, &active_peers[&up].3, &ws_ctx.tracked_files)
         {
             collect_clause_unit_conflicts(
                 &cand_clauses,
@@ -423,14 +468,13 @@ pub fn evaluate_candidate_review_preview(
             let globs = extract_path_globs_from_text(&body);
             let is_new_peer = !active_peers.contains_key(&up);
             if is_new_peer {
-                if !cand_clauses.is_empty()
-                    && globs_overlap(
-                        candidate_globs,
-                        &cand_matched_indices,
-                        &cand_lits,
-                        &globs,
-                        &ws_ctx.tracked_files,
-                    )
+                let peer_excludes =
+                    super::links::load_sqlite_peer_exclude_globs(conn, namespace, &uid);
+                let is_amends_pair =
+                    cand_amends_upper.contains(&up) || db_amend_peers_upper.contains(&up);
+                if !is_amends_pair
+                    && !cand_clauses.is_empty()
+                    && globs_overlap(candidate_globs, &cand_matched_indices, &cand_lits, &globs, &peer_excludes, &ws_ctx.tracked_files)
                 {
                     let mut peer_clauses = extract_unit_bearing_clauses(&body);
                     if peer_clauses.is_empty()
@@ -445,22 +489,16 @@ pub fn evaluate_candidate_review_preview(
                         &mut preview.unit_conflicts,
                     );
                 }
-                active_peers.insert(up, (uid, title, globs, "sqlite"));
+                active_peers.insert(up, (uid, title, globs, peer_excludes, "sqlite"));
             }
         }
     }
 
-    for (uid, title, globs, source) in active_peers.values() {
+    for (uid, title, globs, excludes, source) in active_peers.values() {
         if preview.overlapping_adrs.len() >= MAX_OVERLAPPING_ADRS_PREVIEW {
             break;
         }
-        if globs_overlap(
-            candidate_globs,
-            &cand_matched_indices,
-            &cand_lits,
-            globs,
-            &ws_ctx.tracked_files,
-        ) {
+        if globs_overlap(candidate_globs, &cand_matched_indices, &cand_lits, globs, excludes, &ws_ctx.tracked_files) {
             preview.overlapping_adrs.push(OverlappingAdrItem {
                 uid: uid.clone(),
                 title: title.clone(),

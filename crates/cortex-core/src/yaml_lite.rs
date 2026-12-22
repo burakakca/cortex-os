@@ -3,8 +3,9 @@
 //! flow arrays (`[a, b]`), multiline `|` / `>` scalars, and scalars directly into
 //! [`serde_json::Value`] for typed `serde` deserialization without external C/YAML crates.
 
+use crate::yaml_lite_scalars::{clean_key, collect_block_scalar, parse_scalar};
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 /// Maximum permitted YAML nesting depth (flow arrays + block structures) to prevent stack overflow.
 pub const MAX_YAML_DEPTH: usize = 32;
@@ -12,10 +13,11 @@ pub const MAX_YAML_DEPTH: usize = 32;
 pub const MAX_YAML_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
-struct YamlLine {
-    indent: usize,
-    text: String,
-    raw_content: String,
+pub(crate) struct YamlLine {
+    pub(crate) indent: usize,
+    pub(crate) text: String,
+    pub(crate) raw_content: String,
+    pub(crate) is_blank_in_block: bool,
 }
 
 /// Strip unquoted `#` comments from a single YAML line while preserving `#` inside `"..."` or `'...'`.
@@ -150,106 +152,7 @@ pub fn format_canonical_inline_yaml_list_header(
     Some(format!("{key}: [{}]", items.join(", ")))
 }
 
-fn parse_hex_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Result<u32, String> {
-    let mut val: u32 = 0;
-    for _ in 0..digits {
-        let ch = chars
-            .next()
-            .ok_or_else(|| format!("truncated {digits}-digit hex escape in YAML scalar"))?;
-        let d = ch
-            .to_digit(16)
-            .ok_or_else(|| format!("invalid hex escape character `{ch}` in YAML scalar"))?;
-        val = (val << 4) | d;
-    }
-    Ok(val)
-}
-
-fn clean_key(raw_key: &str) -> Result<String, String> {
-    unquote_scalar_str(raw_key.trim())
-}
-
-fn unquote_scalar_str(s: &str) -> Result<String, String> {
-    reject_disallowed_yaml_controls(s, "YAML scalar")?;
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        let inner = &t[1..t.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('/') => out.push('/'),
-                    Some('0') => {
-                        return Err(
-                            "disallowed NUL escape `\\0` in YAML double-quoted scalar".to_string()
-                        );
-                    }
-                    Some('a' | 'b' | 'v' | 'f' | 'e') => {
-                        return Err(
-                            "disallowed ASCII control escape in YAML double-quoted scalar"
-                                .to_string(),
-                        );
-                    }
-                    Some('x') => {
-                        let code = parse_hex_escape(&mut chars, 2)?;
-                        let ch = char::from_u32(code).ok_or_else(|| {
-                            format!("invalid \\x escape 0x{code:02x} in YAML scalar")
-                        })?;
-                        if code < 0x80 && is_disallowed_yaml_control_byte(code as u8) {
-                            return Err(format!(
-                                "disallowed control escape \\x{code:02x} in YAML scalar"
-                            ));
-                        }
-                        out.push(ch);
-                    }
-                    Some('u') => {
-                        let code = parse_hex_escape(&mut chars, 4)?;
-                        let ch = char::from_u32(code).ok_or_else(|| {
-                            format!("invalid \\u escape 0x{code:04x} in YAML scalar")
-                        })?;
-                        if code < 0x80 && is_disallowed_yaml_control_byte(code as u8) {
-                            return Err(format!(
-                                "disallowed control escape \\u{code:04x} in YAML scalar"
-                            ));
-                        }
-                        out.push(ch);
-                    }
-                    Some('U') => {
-                        let code = parse_hex_escape(&mut chars, 8)?;
-                        let ch = char::from_u32(code).ok_or_else(|| {
-                            format!("invalid \\U escape 0x{code:08x} in YAML scalar")
-                        })?;
-                        if code < 0x80 && is_disallowed_yaml_control_byte(code as u8) {
-                            return Err(format!(
-                                "disallowed control escape \\U{code:08x} in YAML scalar"
-                            ));
-                        }
-                        out.push(ch);
-                    }
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        Ok(out)
-    } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-        Ok(t[1..t.len() - 1].replace("''", "'"))
-    } else {
-        Ok(t.to_string())
-    }
-}
-
-fn check_yaml_depth(depth: usize) -> Result<(), String> {
+pub(crate) fn check_yaml_depth(depth: usize) -> Result<(), String> {
     if depth >= MAX_YAML_DEPTH {
         return Err(format!(
             "YAML nesting depth exceeds maximum allowed depth ({MAX_YAML_DEPTH})"
@@ -258,119 +161,49 @@ fn check_yaml_depth(depth: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_flow_array(s: &str, depth: usize) -> Result<Value, String> {
-    check_yaml_depth(depth)?;
-    let inner = s
-        .trim()
-        .strip_prefix('[')
-        .and_then(|r| r.strip_suffix(']'))
-        .ok_or_else(|| "invalid flow array".to_string())?
-        .trim();
-    if inner.is_empty() {
-        return Ok(Value::Array(Vec::new()));
-    }
-    let mut items = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    let mut bracket_depth: usize = 0;
-    for ch in inner.chars() {
-        if in_double {
-            cur.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            cur.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else if ch == '"' {
-            in_double = true;
-            cur.push(ch);
-        } else if ch == '\'' {
-            in_single = true;
-            cur.push(ch);
-        } else if ch == '[' {
-            bracket_depth = bracket_depth.saturating_add(1);
-            if depth + 1 + bracket_depth > MAX_YAML_DEPTH {
-                return Err(format!(
-                    "YAML nesting depth exceeds maximum allowed depth ({MAX_YAML_DEPTH})"
-                ));
-            }
-            cur.push(ch);
-        } else if ch == ']' {
-            bracket_depth = bracket_depth.saturating_sub(1);
-            cur.push(ch);
-        } else if ch == ',' && bracket_depth == 0 {
-            items.push(parse_scalar(cur.trim(), depth + 1)?);
-            cur.clear();
-        } else {
-            cur.push(ch);
-        }
-    }
-    if !cur.trim().is_empty() {
-        items.push(parse_scalar(cur.trim(), depth + 1)?);
-    }
-    Ok(Value::Array(items))
-}
-
-fn parse_scalar(raw: &str, depth: usize) -> Result<Value, String> {
-    check_yaml_depth(depth)?;
-    let t = raw.trim();
-    if t.is_empty() || t == "null" || t == "~" || t == "Null" || t == "NULL" {
-        return Ok(Value::Null);
-    }
-    if t == "{}" {
-        return Ok(Value::Object(Map::new()));
-    }
-    if t.starts_with('[') && t.ends_with(']') {
-        return parse_flow_array(t, depth + 1);
-    }
-    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        return Ok(Value::String(unquote_scalar_str(t)?));
-    }
-    if t == "true" || t == "True" || t == "TRUE" {
-        return Ok(Value::Bool(true));
-    }
-    if t == "false" || t == "False" || t == "FALSE" {
-        return Ok(Value::Bool(false));
-    }
-    if let Ok(i) = t.parse::<i64>() {
-        return Ok(Value::Number(Number::from(i)));
-    }
-    if let Ok(u) = t.parse::<u64>() {
-        return Ok(Value::Number(Number::from(u)));
-    }
-    if let Ok(f) = t.parse::<f64>()
-        && f.is_finite()
-        && let Some(n) = Number::from_f64(f)
-    {
-        return Ok(Value::Number(n));
-    }
-    Ok(Value::String(t.to_string()))
-}
-
 fn is_block_scalar_indicator(raw_v: &str) -> bool {
     matches!(raw_v, "|" | "|-" | "|+" | ">" | ">-" | ">+")
 }
 
-fn preprocess_lines(input: &str) -> Vec<YamlLine> {
+fn check_block_scalar_header(raw_v: &str) -> Result<bool, String> {
+    if is_block_scalar_indicator(raw_v) {
+        return Ok(true);
+    }
+    if raw_v.starts_with('|') || raw_v.starts_with('>') {
+        return Err(format!("unsupported YAML block scalar header `{raw_v}`"));
+    }
+    Ok(false)
+}
+
+fn preprocess_lines(input: &str) -> Result<Vec<YamlLine>, String> {
     let mut out = Vec::new();
     let mut in_block_parent_indent: Option<usize> = None;
+    let mut ended_with_dots = false;
 
     for raw_line in input.lines() {
         let line_no_cr = raw_line.trim_end_matches('\r');
         let indent = line_no_cr.chars().take_while(|&c| c == ' ').count();
         let raw_after_indent = &line_no_cr[indent..];
 
+        if ended_with_dots {
+            let without_comment = strip_yaml_comment(line_no_cr);
+            if !without_comment.trim().is_empty() {
+                return Err(format!(
+                    "unexpected YAML content after document end marker `...`: `{}`",
+                    without_comment.trim()
+                ));
+            }
+            continue;
+        }
+
         if let Some(parent_indent) = in_block_parent_indent {
             if line_no_cr.trim().is_empty() {
+                out.push(YamlLine {
+                    indent: parent_indent + 1,
+                    text: String::new(),
+                    raw_content: String::new(),
+                    is_blank_in_block: true,
+                });
                 continue;
             }
             if indent > parent_indent {
@@ -380,10 +213,18 @@ fn preprocess_lines(input: &str) -> Vec<YamlLine> {
                     indent,
                     text: raw_after_indent.to_string(),
                     raw_content: raw_after_indent.to_string(),
+                    is_blank_in_block: false,
                 });
                 continue;
             }
             in_block_parent_indent = None;
+        }
+
+        if line_no_cr.trim().is_empty() {
+            continue;
+        }
+        if raw_after_indent.starts_with('\t') {
+            return Err("disallowed tab indentation in YAML".to_string());
         }
 
         let trimmed_ws = line_no_cr.trim();
@@ -395,7 +236,8 @@ fn preprocess_lines(input: &str) -> Vec<YamlLine> {
             }
         }
         if indent == 0 && trimmed_ws == "..." {
-            break;
+            ended_with_dots = true;
+            continue;
         }
         let without_comment = strip_yaml_comment(line_no_cr).trim_end();
         let trimmed = without_comment.trim();
@@ -404,13 +246,16 @@ fn preprocess_lines(input: &str) -> Vec<YamlLine> {
         }
 
         if let Some(rest) = trimmed.strip_prefix("- ") {
-            if let Some((_, raw_v)) = split_key_value(rest.trim())
-                && is_block_scalar_indicator(raw_v)
+            let rest_trimmed = rest.trim();
+            if check_block_scalar_header(rest_trimmed)? {
+                in_block_parent_indent = Some(indent);
+            } else if let Some((_, raw_v)) = split_key_value(rest_trimmed)
+                && check_block_scalar_header(raw_v)?
             {
                 in_block_parent_indent = Some(indent + 2);
             }
         } else if let Some((_, raw_v)) = split_key_value(trimmed)
-            && is_block_scalar_indicator(raw_v)
+            && check_block_scalar_header(raw_v)?
         {
             in_block_parent_indent = Some(indent);
         }
@@ -419,31 +264,10 @@ fn preprocess_lines(input: &str) -> Vec<YamlLine> {
             indent,
             text: trimmed.to_string(),
             raw_content: raw_after_indent.to_string(),
+            is_blank_in_block: false,
         });
     }
-    out
-}
-
-fn collect_block_scalar(lines: &[YamlLine], cursor: &mut usize, parent_indent: usize, folded: bool) -> String {
-    let mut parts = Vec::new();
-    let mut base_indent: Option<usize> = None;
-    while *cursor < lines.len() {
-        let l = &lines[*cursor];
-        if l.indent <= parent_indent {
-            break;
-        }
-        let b = *base_indent.get_or_insert(l.indent);
-        let extra_spaces = l.indent.saturating_sub(b);
-        let mut line_str = " ".repeat(extra_spaces);
-        line_str.push_str(&l.raw_content);
-        parts.push(line_str);
-        *cursor += 1;
-    }
-    if folded {
-        parts.join(" ")
-    } else {
-        parts.join("\n")
-    }
+    Ok(out)
 }
 
 fn parse_node(
@@ -496,6 +320,16 @@ fn parse_sequence(
             break;
         };
         let rest_trimmed = rest.trim();
+        if is_block_scalar_indicator(rest_trimmed) {
+            *cursor += 1;
+            arr.push(Value::String(collect_block_scalar(
+                lines,
+                cursor,
+                seq_indent,
+                rest_trimmed,
+            )?));
+            continue;
+        }
         let item_prop_indent = line.indent + 2;
 
         if let Some((raw_k, raw_v)) = split_key_value(rest_trimmed) {
@@ -518,10 +352,8 @@ fn parse_sequence(
                 } else {
                     Value::Null
                 }
-            } else if raw_v == "|" || raw_v == "|-" || raw_v == "|+" {
-                Value::String(collect_block_scalar(lines, cursor, item_prop_indent, false))
-            } else if raw_v == ">" || raw_v == ">-" || raw_v == ">+" {
-                Value::String(collect_block_scalar(lines, cursor, item_prop_indent, true))
+            } else if is_block_scalar_indicator(raw_v) {
+                Value::String(collect_block_scalar(lines, cursor, item_prop_indent, raw_v)?)
             } else {
                 parse_scalar(raw_v, depth + 1)?
             };
@@ -597,10 +429,8 @@ fn parse_mapping(
             } else {
                 Value::Null
             }
-        } else if raw_v == "|" || raw_v == "|-" || raw_v == "|+" {
-            Value::String(collect_block_scalar(lines, cursor, map_indent, false))
-        } else if raw_v == ">" || raw_v == ">-" || raw_v == ">+" {
-            Value::String(collect_block_scalar(lines, cursor, map_indent, true))
+        } else if is_block_scalar_indicator(raw_v) {
+            Value::String(collect_block_scalar(lines, cursor, map_indent, raw_v)?)
         } else {
             parse_scalar(raw_v, depth + 1)?
         };
@@ -618,7 +448,7 @@ pub fn parse_yaml_to_json_value(yaml: &str) -> Result<Value, String> {
         ));
     }
     reject_disallowed_yaml_controls(yaml, "YAML input")?;
-    let lines = preprocess_lines(yaml);
+    let lines = preprocess_lines(yaml)?;
     if lines.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
@@ -728,7 +558,7 @@ second_doc_key: must_not_leak
         assert_eq!(val["title"], "Block Marker Preservation");
         assert_eq!(
             val["body"],
-            "first line\n---\nmiddle line\n...\n# literal hash inside block scalar"
+            "first line\n---\nmiddle line\n...\n# literal hash inside block scalar\n"
         );
         assert_eq!(val["folded"], "alpha --- beta");
         assert_eq!(val["items"][0]["name"], "item1");
@@ -737,11 +567,123 @@ second_doc_key: must_not_leak
         assert_eq!(val["after"], "intact");
         assert!(val.get("second_doc_key").is_none());
 
-        // Top-level `...` immediately after a block scalar still ends the document cleanly.
-        let ended_with_dots = "body: |\n  inside\n  ...\n...\ntrailing: ignored\n";
+        // Top-level `...` immediately after a block scalar terminates cleanly when followed only by
+        // whitespace/comments, and fails closed if followed by non-comment trailing content.
+        let ended_with_dots = "body: |\n  inside\n  ...\n...\n# trailing comment\n";
         let v2 = parse_yaml_to_json_value(ended_with_dots).expect("top-level ... terminates");
-        assert_eq!(v2["body"], "inside\n...");
-        assert!(v2.get("trailing").is_none());
+        assert_eq!(v2["body"], "inside\n...\n");
+        let trailing_after_dots = "body: |\n  inside\n...\ntrailing: forbidden\n";
+        assert!(
+            parse_yaml_to_json_value(trailing_after_dots).is_err(),
+            "non-comment content after `...` must fail closed"
+        );
+    }
+
+    #[test]
+    fn yaml_lite_rejects_parser_confusion_vectors_matching_serde_yaml_safety() {
+        // Escaped space `\ ` matches `serde_yaml` 1:1.
+        let esc_space = "k: \"a\\ b\"\n";
+        let lite_sp = parse_yaml_to_json_value(esc_space).expect("escaped space parses");
+        let serde_sp: Value = serde_yaml::from_str(esc_space).expect("serde_yaml escaped space");
+        assert_eq!(lite_sp, serde_sp);
+        assert_eq!(lite_sp["k"], "a b");
+
+        // Anchors, aliases, tags, unknown escapes, tab indentation, less-indented block lines,
+        // flow mappings inside flow sequences, and explicit block indent headers MUST fail closed.
+        for hostile in [
+            "x_ref: &g \"**\"\nexclude_path_globs: [*g]\n",
+            "exclude_path_globs: [*alias]\n",
+            "exclude_path_globs: [!x \"**\"]\n",
+            "path_globs: [!!str \"crates/**\"]\n",
+            "tag_scalar: !custom foo\n",
+            "reserved_at: @foo\n",
+            "reserved_bt: `foo\n",
+            "reserved_pct: %YAML\n",
+            "bad_escape: \"hello\\zworld\"\n",
+            "bad_nl_escape: \"hello\\Nworld\"\n",
+            "bad_block_header: |2\n  hello\n",
+            "bad_folded_header: >-2\n  hello\n",
+            "bad_block_indent: |\n    line1\n  dedented\n",
+            "bad_folded_indent: >\n    line1\n  dedented\n",
+            "parent:\n\tchild: 1\n",
+            "items: [a: b]\n",
+            "items: [only_key:]\n",
+        ] {
+            assert!(
+                parse_yaml_to_json_value(hostile).is_err(),
+                "yaml_lite must fail closed on parser-confusion vector: {hostile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_lite_matches_serde_yaml_on_block_scalars_chomping_quotes_and_delimiters() {
+        let doc = "\
+uid: ADR-20261222-ABCDEF
+amends:
+- ADR-0001
+assumptions:
+- |-
+  line one
+  line two
+- |
+
+  leading blank
+  middle
+
+  tail
+- |+
+  keep one
+
+- >
+  para one line a
+  para one line b
+
+  para two
+    indented code
+  after code
+- >-
+  folded strip a
+  folded strip b
+- >+
+  folded keep
+
+- \"SLA: p99 <= 50ms # keep hash\"
+- 'Note: don''t skip: colon'
+revisit_if:
+  - |-
+    trigger a
+    trigger b
+  - \"Error rate > 1%\"
+nested_flow: [\"alpha, beta\", 'don''t', [\"inner\"]]
+empty_map: {}
+";
+        let lite_val = parse_yaml_to_json_value(doc).expect("yaml_lite parse");
+        let serde_val: Value = serde_yaml::from_str(doc).expect("serde_yaml parse");
+        assert_eq!(lite_val, serde_val, "yaml_lite must match serde_yaml exactly");
+
+        // Malformed quotes & flow delimiters must fail closed in BOTH parsers.
+        for bad in [
+            "key: \"unclosed\n",
+            "key: \"dangling\\\"\n",
+            "key: \"foo\" \"bar\"\n",
+            "key: \"foo\" trailing\n",
+            "key: 'unclosed\n",
+            "key: 'foo' trailing\n",
+            "key: [a, b\n",
+            "key: [\"a\"] [\"b\"]\n",
+            "key: [\"unclosed]\n",
+            "key: {a: 1\n",
+        ] {
+            assert!(
+                parse_yaml_to_json_value(bad).is_err(),
+                "yaml_lite must reject malformed input: {bad:?}"
+            );
+            assert!(
+                serde_yaml::from_str::<Value>(bad).is_err(),
+                "serde_yaml sanity check for malformed input: {bad:?}"
+            );
+        }
     }
 
     #[test]

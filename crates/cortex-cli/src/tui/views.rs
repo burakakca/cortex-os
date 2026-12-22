@@ -401,7 +401,7 @@ mod tests {
     fn tui_views_render_supersedes_and_sanitized_related_candidates() {
         let payload = TuiSnapshotPayload {
             overview: AdminOverviewSnapshot {
-                schema_version: "3.5.0-FINAL".into(),
+                schema_version: "3.6.0".into(),
                 model_id: "deterministic-fnv1a-v1".into(),
                 next_wal_seq: 3,
                 snapshot_epoch: 1,

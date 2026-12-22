@@ -4,8 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+mod frontmatter_ops;
 mod lock_guard;
 mod yaml_emit;
+
+pub use frontmatter_ops::{update_adr_amends_frontmatter, update_adr_supersedes_frontmatter};
 
 use crate::ipc::current_euid;
 use cortex_core::{AdrSignatureEntry, SignatureDecision};
@@ -418,7 +421,7 @@ fn upsert_signature_entry(sigs: &mut Vec<AdrSignatureEntry>, entry: AdrSignature
     }
 }
 
-fn strip_signature_keys(map: &mut serde_yaml::Mapping) {
+pub(super) fn strip_signature_keys(map: &mut serde_yaml::Mapping) {
     for k in ["cortex_sig", "cortex_signer", "cortex_sigs"] {
         map.remove(serde_yaml::Value::String(k.to_string()));
     }
@@ -789,106 +792,6 @@ pub fn veto_markdown_document(
     cortex_core::parse_markdown_adr(&rendered)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok((rendered, uid, body_hash, sig))
-}
-
-/// Idempotently add `superseded_uid` to an ADR document's YAML `supersedes:` list (`DF-08`).
-///
-/// Preserves the Markdown body and existing `supersedes` entries. Because `supersedes` is
-/// cryptographically bound into `adr_frontmatter_bound_digest`, adding a new entry atomically
-/// clears any stale signature fields (`cortex_sig`, `cortex_signer`, `cortex_sigs`,
-/// `cortex_bound_blake3`) so callers must re-sign; an idempotent no-op leaves valid signatures
-/// untouched. Returns `(rendered, changed)` where `changed == false` if already listed.
-pub fn update_adr_supersedes_frontmatter(
-    raw: &str,
-    superseded_uid: &str,
-) -> io::Result<(String, bool)> {
-    let target_uid = superseded_uid.trim();
-    if target_uid.is_empty()
-        || target_uid.bytes().any(|b| b == 0)
-        || target_uid.chars().any(char::is_control)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "superseded UID must be a non-empty valid identifier",
-        ));
-    }
-
-    let (fm_opt, body) = split_markdown_frontmatter(raw);
-    let canonical_body = body.trim();
-    let mut map: serde_yaml::Mapping = match fm_opt {
-        Some(fm_str) if !fm_str.trim().is_empty() => serde_yaml::from_str(fm_str).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid YAML frontmatter: {e}"),
-            )
-        })?,
-        _ => serde_yaml::Mapping::new(),
-    };
-
-    if let Some(self_uid) = map
-        .get(serde_yaml::Value::String("uid".to_string()))
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::trim)
-        && !self_uid.is_empty()
-        && self_uid == target_uid
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("ADR `{self_uid}` cannot supersede itself"),
-        ));
-    }
-
-    let supersedes_key = serde_yaml::Value::String("supersedes".to_string());
-    let mut list: Vec<String> = match map.get(&supersedes_key) {
-        None | Some(serde_yaml::Value::Null) => Vec::new(),
-        Some(serde_yaml::Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                Vec::new()
-            } else {
-                vec![t.to_string()]
-            }
-        }
-        Some(serde_yaml::Value::Sequence(seq)) => {
-            let mut out = Vec::with_capacity(seq.len());
-            for item in seq {
-                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
-                    && !out.iter().any(|existing| existing == s)
-                {
-                    out.push(s.to_string());
-                }
-            }
-            out
-        }
-        Some(other) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid `supersedes` frontmatter type: {other:?}"),
-            ));
-        }
-    };
-
-    if list.iter().any(|u| u == target_uid) {
-        return Ok((raw.to_string(), false));
-    }
-    list.push(target_uid.to_string());
-
-    let seq_vals = list
-        .into_iter()
-        .map(serde_yaml::Value::String)
-        .collect::<Vec<_>>();
-    map.insert(supersedes_key, serde_yaml::Value::Sequence(seq_vals));
-
-    // `supersedes` is cryptographically bound into `adr_frontmatter_bound_digest`; clear any stale
-    // signature fields atomically whenever a new entry is added so callers must re-sign (`ADR-0004`).
-    strip_signature_keys(&mut map);
-    map.remove(serde_yaml::Value::String("cortex_bound_blake3".to_string()));
-
-    let clean_yaml = render_frontmatter_yaml_lite_compatible(&map)?;
-    let rendered = format!("---\n{clean_yaml}\n---\n\n{canonical_body}\n");
-    cortex_core::parse_markdown_adr(&rendered)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok((rendered, true))
 }
 
 pub(crate) fn collect_staged_md_files(

@@ -259,6 +259,21 @@ pub fn promote_teach_rule_in_tx(
         if dep_rows != 1 {
             return Err(attestation_err(format!("SUPERSEDES_DEPRECATE_FAILED: expected 1 deprecated row for '{}', got {dep_rows}", old_node.uid)));
         }
+        let _ = crate::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+            tx,
+            ns,
+            &old_node.uid,
+            &apply_ts,
+            &dep_reason,
+        )?;
+        let _ = crate::db::adr_epistemic_ops::soft_deprecate_conflicting_amendment_in_tx(
+            tx,
+            ns,
+            &promoted_node.uid,
+            &old_node.uid,
+            &apply_ts,
+            &dep_reason,
+        )?;
         let deprecated_node = get_node_by_namespace_and_uid(tx, ns, &old_node.uid)?
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let edge_id = deterministic_supersedes_edge_id(ns, &promoted_node.uid, &deprecated_node.uid, req.mutation_id);

@@ -17,6 +17,9 @@ use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use crate::tui::sanitize::sanitize_terminal_text;
+use cortex_core::db::adr_epistemic_ops::{
+    soft_deprecate_amendments_for_node_in_tx, soft_deprecate_conflicting_amendment_in_tx,
+};
 use cortex_core::db::edges_ops::{
     get_edge_by_id, insert_edge_for_namespace, log_pending_compaction_op,
 };
@@ -76,6 +79,7 @@ pub(super) struct RevokeTxOutcome {
     pub(super) superseded_by_uid: Option<String>,
     pub(super) supersedes_edge_id: Option<String>,
     pub(super) inserted_edge: Option<EdgeRecord>,
+    pub(super) deprecated_amendments: Vec<cortex_core::AdrAmendmentRecord>,
     pub(super) apply_ts: String,
     pub(super) already_deprecated: bool,
 }
@@ -330,11 +334,39 @@ pub(super) fn execute_atomic_revoke_tx(
         (old_live, true)
     };
 
+    let mut deprecated_amendments = if already_deprecated {
+        soft_deprecate_amendments_for_node_in_tx(
+            &tx,
+            &updated_node.namespace,
+            &updated_node.uid,
+            &apply_ts,
+            req.reason,
+        )
+        .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating amendments: {e}")))?
+    } else {
+        Vec::new()
+    };
+
     let (superseded_by_uid, supersedes_edge_id, inserted_edge) = if let Some(by_live) = by_live_opt
     {
         let (edge_id, inserted) =
             insert_supersedes_edge_in_tx(&tx, &by_live, &updated_node.uid, &apply_ts, req.mut_id)
                 .map_err(|e| usage_err(format!("cortex adr revoke failed writing SUPERSEDES edge: {e}")))?;
+        let conflict_reason = format!("superseded_by:{}", by_live.uid);
+        let conflicts = soft_deprecate_conflicting_amendment_in_tx(
+            &tx,
+            &by_live.namespace,
+            &by_live.uid,
+            &updated_node.uid,
+            &apply_ts,
+            &conflict_reason,
+        )
+        .map_err(|e| {
+            usage_err(format!(
+                "cortex adr revoke failed soft-deprecating conflicting amendment: {e}"
+            ))
+        })?;
+        deprecated_amendments.extend(conflicts);
         (Some(by_live.uid), Some(edge_id), inserted)
     } else {
         (None, None, None)
@@ -348,6 +380,7 @@ pub(super) fn execute_atomic_revoke_tx(
         superseded_by_uid,
         supersedes_edge_id,
         inserted_edge,
+        deprecated_amendments,
         apply_ts,
         already_deprecated,
     })
@@ -607,6 +640,9 @@ where
         }
         if let Some(edge) = outcome.inserted_edge.as_ref() {
             engine.rcu().apply_edge_mutation(edge);
+        }
+        for rec in &outcome.deprecated_amendments {
+            engine.rcu().apply_amendment_mutation(rec);
         }
         let events_db = resolve_events_db_path_for_conn(&conn);
         (outcome, events_db)

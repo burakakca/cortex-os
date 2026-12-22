@@ -566,6 +566,16 @@ mod tests {
                 drop(listener);
             }
             assert!(stale_sock.exists(), "dropped listener leaves stale socket inode");
+            // Wait out any transient macOS non-atomic socket()/FIOCLEX FD inheritance by parallel
+            // test subprocesses so `stale_sock` is deterministically `ConnectionRefused` before probe.
+            for _ in 0..100 {
+                if std::os::unix::net::UnixStream::connect(&stale_sock)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let stale_opts = ClientConnectOptions {
                 socket_path: stale_sock.clone(),
                 ..opts.clone()

@@ -415,8 +415,10 @@ fn t2_audit_export_blocks_protected_paths_and_subagents() {
     assert_eq!(sub_out.status.code(), Some(CanonicalExitCode::PolicyTamperDetected as i32));
     assert!(!safe_out.exists());
 
-    // Positive: clean human export to safe path succeeds.
-    let rc_ok = run_audit_export_cli_impl(safe_out.clone(), None, None, true);
+    // Positive: clean human export to safe path succeeds against isolated events.sqlite.
+    let isolated_events = tmp.0.join("events.sqlite");
+    let _ = cortex_core::AuditLedgerStore::open(&isolated_events).unwrap();
+    let rc_ok = run_audit_export_cli_impl(safe_out.clone(), Some(isolated_events), None, true);
     assert_eq!(rc_ok, ExitCode::from(EXIT_OK));
     assert!(safe_out.is_file());
 }
@@ -655,7 +657,9 @@ fn t2_stateless_adr_site_verifies_signatures_constitution_and_rules_metadata() {
     .unwrap();
 
     let out_dir = ws.join("site");
-    let rc = run_adr_site_cli_impl(out_dir.clone(), Some(ws), None, true);
+    let isolated_db = tmp.0.join("empty_cortex.sqlite");
+    let _ = cortex_core::CortexEngine::open(&isolated_db, None, None, None, 1).unwrap();
+    let rc = run_adr_site_cli_impl(out_dir.clone(), Some(ws), Some(isolated_db), true);
     assert_eq!(rc, ExitCode::from(EXIT_OK));
 
     let json_raw = fs::read_to_string(out_dir.join("portal-data.json")).unwrap();

@@ -127,7 +127,15 @@ fn p0_a_bootstrap_opencode_pi_gemini_legacy_and_doctor_doc08_doc09() {
 
     // 1. Bootstrap OpenCode & Pi (`--oss-contributor --profile lean`).
     assert!(Command::new(cortex_bin())
-        .args(["bootstrap", "--target", "opencode", "--workspace", repo.to_str().unwrap()])
+        .args([
+            "bootstrap",
+            "--target",
+            "opencode",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            ch.to_str().unwrap(),
+        ])
         .status()
         .unwrap()
         .success());
@@ -141,6 +149,8 @@ fn p0_a_bootstrap_opencode_pi_gemini_legacy_and_doctor_doc08_doc09() {
             "lean",
             "--workspace",
             repo.to_str().unwrap(),
+            "--cortex-home",
+            ch.to_str().unwrap(),
         ])
         .status()
         .unwrap()
@@ -206,7 +216,15 @@ fn p0_a_bootstrap_opencode_pi_gemini_legacy_and_doctor_doc08_doc09() {
     let gem_repo = tmp.path().join("gem");
     init_git_repo(&gem_repo);
     assert!(Command::new(cortex_bin())
-        .args(["bootstrap", "--target", "gemini-legacy", "--workspace", gem_repo.to_str().unwrap()])
+        .args([
+            "bootstrap",
+            "--target",
+            "gemini-legacy",
+            "--workspace",
+            gem_repo.to_str().unwrap(),
+            "--cortex-home",
+            ch.to_str().unwrap(),
+        ])
         .status()
         .unwrap()
         .success());
@@ -413,7 +431,7 @@ fn p0_c_session_dedup_suppresses_second_turn_and_graceful_shutdown_persists_cxsn
     srv_thread.join().unwrap();
 
     let snap_bytes = fs::read(&snap_path).expect("snapshot.bin persisted on shutdown");
-    assert_eq!(&snap_bytes[..8], b"CXSNAP35");
+    assert_eq!(&snap_bytes[..8], b"CXSNAP36");
 
     let ev_store = EventsStore::open(&cortex_home.join("events.sqlite")).unwrap();
     let stats = ev_store.query_token_stats_since("1970-01-01T00:00:00Z", 365).unwrap();

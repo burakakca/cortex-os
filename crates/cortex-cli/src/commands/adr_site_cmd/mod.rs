@@ -5,8 +5,9 @@
 #![forbid(unsafe_code)]
 
 mod render;
+mod rules_io;
 
-pub use render::escape_html;
+pub use rules_io::escape_html;
 
 use super::common::{
     resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd,
@@ -15,10 +16,11 @@ use super::common::{
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
 use cortex_admin::{AdminNodeItem, AdminReadStore, AdminRuleItem};
-use render::{
-    collect_markdown_adrs_nofollow, collect_portal_rules_nofollow, escape_json_html_breakers,
-    is_portal_visible_epistemic, is_portal_visible_sensitivity, load_constitution_nofollow,
-    render_portal_html, tamper_err, usage_err, write_portal_file_nofollow,
+use render::{collect_markdown_adrs_nofollow, render_portal_html};
+use rules_io::{
+    collect_portal_rules_nofollow, escape_json_html_breakers, is_portal_visible_epistemic,
+    is_portal_visible_sensitivity, load_constitution_nofollow, tamper_err, usage_err,
+    write_portal_file_nofollow,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -164,18 +166,19 @@ pub fn run_adr_site_cli_impl(
     };
     let mut by_uid: BTreeMap<String, PortalAdrItem> = BTreeMap::new();
     let mut excluded_uids: BTreeSet<String> = BTreeSet::new();
-    match collect_markdown_adrs_nofollow(&ws, &constitution) {
+    let md_amendment_edges = match collect_markdown_adrs_nofollow(&ws, &constitution) {
         Ok(collected) => {
             excluded_uids.extend(collected.blocked_uids);
             for item in collected.items {
                 by_uid.insert(item.uid.clone(), item);
             }
+            collected.amendment_edges
         }
         Err((code, msg)) => {
             eprintln!("{msg}");
             return code;
         }
-    }
+    };
     let rules = match collect_portal_rules_nofollow(&ws) {
         Ok(r) => r,
         Err((code, msg)) => {
@@ -207,6 +210,7 @@ pub fn run_adr_site_cli_impl(
 
     let ns = resolve_workspace_namespace(&ws, None);
     let mut edges = Vec::new();
+    let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
 
     if let Some(ref store) = store_opt {
         if let Ok(nodes) = store.list_nodes(Some(&ns), None, None, 1000) {
@@ -245,10 +249,72 @@ pub fn run_adr_site_cli_impl(
                     && !excluded_uids.contains(&edge.dst_uid)
                     && by_uid.contains_key(&edge.src_uid)
                     && by_uid.contains_key(&edge.dst_uid)
+                    && seen_edges.insert((
+                        edge.src_uid.clone(),
+                        edge.dst_uid.clone(),
+                        edge.relation.clone(),
+                    ))
                 {
                     edges.push(edge);
                 }
             }
+        }
+        // Union v5-safe SQLite `adr_amendments`, strictly enforcing `by_uid` & `!excluded_uids` (`H12`).
+        let has_amendments_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'adr_amendments')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_amendments_table
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT src_uid, dst_uid, stage_status
+                 FROM adr_amendments
+                 WHERE namespace = ?1 AND stage_status = 'ACTIVE'
+                 ORDER BY wal_seq ASC",
+            )
+            && let Ok(rows) = stmt.query_map(rusqlite::params![&ns], |r| {
+                let src_uid: String = r.get(0)?;
+                let dst_uid: String = r.get(1)?;
+                let stage_status: String = r.get(2)?;
+                Ok(PortalEdgeItem {
+                    edge_id: format!("AMENDS:{src_uid}->{dst_uid}"),
+                    src_uid,
+                    dst_uid,
+                    relation: "AMENDS".to_string(),
+                    stage_status,
+                })
+            })
+        {
+            for edge in rows.flatten() {
+                if !excluded_uids.contains(&edge.src_uid)
+                    && !excluded_uids.contains(&edge.dst_uid)
+                    && by_uid.contains_key(&edge.src_uid)
+                    && by_uid.contains_key(&edge.dst_uid)
+                    && seen_edges.insert((
+                        edge.src_uid.clone(),
+                        edge.dst_uid.clone(),
+                        edge.relation.clone(),
+                    ))
+                {
+                    edges.push(edge);
+                }
+            }
+        }
+    }
+    for edge in md_amendment_edges {
+        if !excluded_uids.contains(&edge.src_uid)
+            && !excluded_uids.contains(&edge.dst_uid)
+            && by_uid.contains_key(&edge.src_uid)
+            && by_uid.contains_key(&edge.dst_uid)
+            && seen_edges.insert((
+                edge.src_uid.clone(),
+                edge.dst_uid.clone(),
+                edge.relation.clone(),
+            ))
+        {
+            edges.push(edge);
         }
     }
 

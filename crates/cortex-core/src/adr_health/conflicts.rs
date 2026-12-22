@@ -6,7 +6,7 @@
 use super::workspace_files::WorkspaceContext;
 use super::{
     AdrHealthFinding, AdrHealthSeverity, CODE_ADR_UNIT_PARAM_CONFLICT, GlobExpansion,
-    ParsedLocalAdr, adr_globs_match_path, expand_normalized_glob,
+    ParsedLocalAdr, adr_effective_globs_match_path, expand_normalized_glob,
     is_strict_normative_decision_heading,
 };
 use crate::bpe_budget::{
@@ -154,14 +154,16 @@ pub(super) fn extract_unit_bearing_clauses(body: &str) -> Vec<UnitBearingClause>
         .collect()
 }
 
-fn adr_supersedes_other(a: &ParsedLocalAdr, b: &ParsedLocalAdr) -> bool {
+fn adr_supersedes_or_amends_other(a: &ParsedLocalAdr, b: &ParsedLocalAdr) -> bool {
     a.frontmatter
         .supersedes
         .iter()
+        .chain(a.frontmatter.amends.iter())
         .any(|s| s.trim().eq_ignore_ascii_case(&b.uid))
         || b.frontmatter
             .supersedes
             .iter()
+            .chain(b.frontmatter.amends.iter())
             .any(|s| s.trim().eq_ignore_ascii_case(&a.uid))
 }
 
@@ -275,7 +277,14 @@ pub(crate) fn check_unit_param_conflicts(
                 .tracked_files
                 .iter()
                 .enumerate()
-                .filter_map(|(fi, fp)| adr_globs_match_path(&adr.path_globs, fp).then_some(fi))
+                .filter_map(|(fi, fp)| {
+                    adr_effective_globs_match_path(
+                        &adr.path_globs,
+                        &adr.frontmatter.exclude_path_globs,
+                        fp,
+                    )
+                    .then_some(fi)
+                })
                 .collect()
         })
         .collect();
@@ -302,7 +311,9 @@ pub(crate) fn check_unit_param_conflicts(
             }
             let adr_a = active[i];
             let adr_b = active[j];
-            if adr_a.uid.eq_ignore_ascii_case(&adr_b.uid) || adr_supersedes_other(adr_a, adr_b) {
+            if adr_a.uid.eq_ignore_ascii_case(&adr_b.uid)
+                || adr_supersedes_or_amends_other(adr_a, adr_b)
+            {
                 continue;
             }
             if !adrs_have_overlapping_scope(

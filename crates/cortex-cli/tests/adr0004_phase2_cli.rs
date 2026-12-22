@@ -140,6 +140,15 @@ fn gen_ed25519_keypair(dir: &Path, name: &str) -> (PathBuf, String) {
     (key_path, pubkey)
 }
 
+fn default_isolated_cortex_home() -> &'static PathBuf {
+    static ISOLATED_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ISOLATED_HOME.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("cx-adr0004-ch-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    })
+}
+
 fn run_cortex_cmd(args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(cortex_bin());
     cmd.args(args)
@@ -147,6 +156,9 @@ fn run_cortex_cmd(args: &[&str], envs: &[(&str, &str)]) -> Output {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if !envs.iter().any(|(k, _)| *k == "CORTEX_HOME") {
+        cmd.env("CORTEX_HOME", default_isolated_cortex_home());
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -155,7 +167,9 @@ fn run_cortex_cmd(args: &[&str], envs: &[(&str, &str)]) -> Output {
 
 fn run_cortex_pty_output(args: &[&str]) -> Output {
     let mut cmd = Command::new(cortex_bin());
-    cmd.args(args).env_remove("CORTEX_ORIGIN_TRACE_ID");
+    cmd.args(args)
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .env("CORTEX_HOME", default_isolated_cortex_home());
     pty_helper::run_with_pty_pin(&mut cmd)
 }
 
@@ -697,6 +711,10 @@ Double-charge risk without strict idempotency.
             .contains("2/2 sigs verified")
     );
 
+    let isolated_cortex_home = tmp.path().join("cortex-home");
+    fs::create_dir_all(&isolated_cortex_home).expect("mkdir isolated cortex home");
+    let isolated_cortex_home_str = isolated_cortex_home.to_string_lossy().into_owned();
+
     // Unauthorized role (`dev`) MUST fail closed (EXIT 78).
     let bad_veto = run_cortex_cmd(
         &[
@@ -712,7 +730,7 @@ Double-charge risk without strict idempotency.
             "--workspace",
             &ws_str,
         ],
-        &[],
+        &[("CORTEX_HOME", isolated_cortex_home_str.as_str())],
     );
     assert_eq!(
         exit_of(&bad_veto),
@@ -737,7 +755,7 @@ Double-charge risk without strict idempotency.
             &ws_str,
             "--json",
         ],
-        &[],
+        &[("CORTEX_HOME", isolated_cortex_home_str.as_str())],
     );
     assert!(
         veto_out.status.success(),
