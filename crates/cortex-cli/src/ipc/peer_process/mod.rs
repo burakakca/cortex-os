@@ -9,10 +9,15 @@ mod tests;
 mod trusted_roots;
 
 pub use ancestry::{
-    MAX_PEER_ANCESTOR_HOPS, MAX_PEER_ENV_BYTES, PeerAncestryInspection, PeerTraceInspection,
-    ensure_human_non_subagent_process, inspect_current_process_ancestry,
-    inspect_current_process_origin_trace, inspect_current_process_quarantine,
+    MAX_PEER_ANCESTOR_HOPS, MAX_PEER_ENV_BYTES, PeerAncestryInspection, PeerAncestryTier,
+    PeerTraceInspection, REAUTH_DEDUP_SCOPE_PREFIX, REAUTH_SUBAGENT_DEDUP_SCOPE_PREFIX,
+    RESERVED_CLIENT_TRACE, RESERVED_INTERNAL_TRACE_PREFIXES, UNPRIVILEGED_PEER_TRACE,
+    UNVERIFIED_ANCESTRY_TRACE_PREFIX, classify_peer_ancestry_tier,
+    ensure_human_non_subagent_process, ensure_tier_c_provisional_process,
+    inspect_current_process_ancestry, inspect_current_process_origin_trace,
+    inspect_current_process_quarantine, inspect_current_process_tier_c_origin_trace,
     inspect_peer_process_ancestry, inspect_peer_process_origin_trace,
+    is_reserved_internal_trace_prefix,
 };
 
 use super::{current_euid, verify_peer_uid_raw_fd};

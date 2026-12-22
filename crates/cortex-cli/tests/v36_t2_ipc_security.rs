@@ -731,6 +731,7 @@ fn t2_admin_nodes_and_rules_enforce_cloud_llm_redaction() {
         origin_trace_id: None,
         peer_pid: Some(std::process::id()),
         peer_privilege_verified: true,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
     };
     let local_sess = AuthenticatedSession {
         effective_egress_mode: "strictly_local",

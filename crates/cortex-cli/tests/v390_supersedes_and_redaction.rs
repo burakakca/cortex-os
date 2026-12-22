@@ -230,6 +230,7 @@ fn admin_rpc_egress_redacts_local_only_candidates_and_preserves_in_strictly_loca
         origin_trace_id: None,
         peer_pid: self_pid,
         peer_privilege_verified: true,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
     };
     let cloud_session = AuthenticatedSession {
         canonical_workspace_root: ws.clone(),
@@ -238,6 +239,7 @@ fn admin_rpc_egress_redacts_local_only_candidates_and_preserves_in_strictly_loca
         origin_trace_id: None,
         peer_pid: self_pid,
         peer_privilege_verified: true,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
     };
 
     // 1. `strictly_local` preserves ALL candidate titles (including local_only).
@@ -366,6 +368,7 @@ fn rpc_promote_commit_supersedes_and_refuses_constitutional_supersession() {
         origin_trace_id: None,
         peer_pid: self_pid,
         peer_privilege_verified: true,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
     };
     let challenges = PromoteChallengeStore::new();
     let ch = challenges

@@ -99,7 +99,7 @@ pub fn run_mcp_stdio_cli(args: McpStdioArgs, heavy_gate: &SubcommandLazyResource
         workspace_dir: ws,
         env_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
         local_endpoint_verified: args.verify_local_endpoint,
-        env_origin_trace_id: crate::ipc::peer_process::inspect_current_process_origin_trace(),
+        env_origin_trace_id: crate::ipc::peer_process::inspect_current_process_tier_c_origin_trace(),
         rpc_timeout: Duration::from_secs(5),
     };
 
@@ -265,7 +265,7 @@ pub fn run_recall_cli(args: RecallArgs) -> ExitCode {
         workspace_dir: ws,
         requested_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
         local_endpoint_verified: args.verify_local_endpoint,
-        origin_trace_id: crate::ipc::peer_process::inspect_current_process_origin_trace(),
+        origin_trace_id: crate::ipc::peer_process::inspect_current_process_tier_c_origin_trace(),
         timeout: Duration::from_secs(5),
     };
 

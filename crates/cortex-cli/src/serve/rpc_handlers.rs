@@ -25,7 +25,7 @@ use cortex_core::{
     RecallRequest, Sensitivity, execute_hybrid_recall_with_path_scope_budgeted_and_head,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -420,33 +420,11 @@ impl RecallBackend for CortexCoreBackend {
     }
 }
 
-/// Prefix set on `origin_trace_id` when OS peer ancestry is unverified (`ADR-0005`, `ADR-0027`).
-pub(crate) const UNVERIFIED_ANCESTRY_TRACE_PREFIX: &str = "__unverified_ancestry__:";
-
-/// Resolve 3-state `<active_grants>` visibility for an authenticated UDS recall session (`ADR-0027`).
-///
-/// Never exposes `allow_subagents` grants to `UnverifiedOrphan` (`__unverified_ancestry__:*`) or
-/// unverified peers (`peer_privilege_verified == false`).
-pub(crate) fn resolve_session_recall_grants_visibility(
-    session: &AuthenticatedSession,
-) -> RecallGrantsVisibility {
-    if let Some(trace) = session
-        .origin_trace_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|val| !val.is_empty())
-    {
-        if trace.starts_with(UNVERIFIED_ANCESTRY_TRACE_PREFIX) {
-            RecallGrantsVisibility::None
-        } else {
-            RecallGrantsVisibility::SubagentReadOnlyOnly
-        }
-    } else if session.peer_privilege_verified {
-        RecallGrantsVisibility::AllWorkspaceGrants
-    } else {
-        RecallGrantsVisibility::None
-    }
-}
+pub(crate) use super::recall_grants::{
+    resolve_daemon_grants_dir_and_home, resolve_session_recall_grants_scope,
+};
+#[cfg(test)]
+pub(crate) use super::recall_grants::resolve_session_recall_grants_visibility;
 
 /// Defense-in-depth post-filter guaranteeing `PROVISIONAL` nodes never leave `recall_context`,
 /// `local_only` records never leave when `effective_egress_mode != "strictly_local"`, and
@@ -533,21 +511,17 @@ pub(crate) fn execute_recall_context(
         path_scope_mode,
     };
 
-    let grants_visibility = resolve_session_recall_grants_visibility(session);
-    // Isolate dedup scope keys across verified parent, quarantined subagent, and unverified peer
-    // so an unverified peer can never collide on a parent's cached `sent_grants` (`ADR-0027`).
-    let scope_origin_trace = match grants_visibility {
-        RecallGrantsVisibility::None => Some(
-            session
-                .origin_trace_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|val| !val.is_empty())
-                .unwrap_or("__unverified_ancestry__:unprivileged_peer"),
-        ),
-        RecallGrantsVisibility::AllWorkspaceGrants
-        | RecallGrantsVisibility::SubagentReadOnlyOnly => session.origin_trace_id.as_deref(),
-    };
+    let cortex_backend = state.backend.as_cortex_backend();
+    let (grants_dir_opt, home_env) = resolve_daemon_grants_dir_and_home(cortex_backend);
+    let now_unix = cortex_backend
+        .and_then(|cb| cb.now_iso_override.as_deref())
+        .and_then(cortex_core::grants::parse_rfc3339_utc_to_unix)
+        .unwrap_or_else(crate::grants::current_unix_secs);
+
+    let resolved_grants =
+        resolve_session_recall_grants_scope(session, grants_dir_opt.as_deref(), now_unix);
+    let grants_visibility = resolved_grants.visibility;
+    let scope_origin_trace = resolved_grants.dedup_origin_trace.as_deref();
     let scoped_key_opt = req
         .session_id
         .as_deref()
@@ -637,31 +611,6 @@ pub(crate) fn execute_recall_context(
     };
 
     let loaded_grants = if grants_visibility != RecallGrantsVisibility::None {
-        let cortex_backend = state.backend.as_cortex_backend();
-        let ch_env = cortex_backend
-            .and_then(|cb| cb.cortex_home_override.clone())
-            .or_else(|| {
-                std::env::var_os("CORTEX_HOME")
-                    .filter(|val| !val.is_empty())
-                    .map(PathBuf::from)
-            });
-        let home_env = cortex_backend
-            .and_then(|cb| cb.home_dir_override.clone())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|val| !val.is_empty())
-                    .map(PathBuf::from)
-            });
-        let grants_dir_opt = crate::grants::resolve_strict_cortex_home_with_env(
-            ch_env.as_deref(),
-            home_env.as_deref(),
-        )
-        .ok()
-        .map(|root| root.join("grants"));
-        let now_unix = cortex_backend
-            .and_then(|cb| cb.now_iso_override.as_deref())
-            .and_then(cortex_core::grants::parse_rfc3339_utc_to_unix)
-            .unwrap_or_else(crate::grants::current_unix_secs);
         grants_dir_opt
             .as_deref()
             .map(|gd| {
@@ -747,12 +696,19 @@ pub(crate) fn execute_recall_context(
 pub(crate) fn execute_request_access(
     req: &RequestAccessRequest,
     session: &AuthenticatedSession,
+    state: &DaemonState,
 ) -> Result<RequestAccessResponse, (String, String)> {
-    let grants_dir = crate::grants::resolve_strict_grants_dir()
-        .map_err(|e| ("PERMISSION_DENIED".to_string(), e.to_string()))?;
-    let events_db = crate::grants::resolve_strict_events_db_path().ok();
-    let home_opt = crate::commands::common::resolve_home_dir_opt();
+    let (grants_dir_opt, home_opt) =
+        resolve_daemon_grants_dir_and_home(state.backend.as_cortex_backend());
+    let grants_dir = grants_dir_opt.ok_or_else(|| {
+        (
+            "PERMISSION_DENIED".to_string(),
+            "POLICY_TAMPER_DETECTED: both CORTEX_HOME and HOME are unavailable; refusing /tmp/.cortex fallback for grant store"
+                .to_string(),
+        )
+    })?;
     let cortex_home_opt = grants_dir.parent();
+    let events_db = cortex_home_opt.map(|ch| ch.join("events.sqlite"));
 
     let input = crate::grants::StageAccessRequestInput {
         target: req.target.clone(),
@@ -887,6 +843,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let req = RecallContextRequest {
             query: "ci workflow".to_string(),
@@ -919,6 +876,9 @@ mod tests {
             origin_trace_id: Some("trace-sub-001".to_string()),
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: false,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::QuarantinedSubagent {
+                trace_id: "trace-sub-001".to_string(),
+            },
         };
         let r_sub = execute_recall_context(&req, &subagent_session, &state).expect("recall subagent");
         assert_eq!(r_sub.active_grants_count, 0);
@@ -1155,6 +1115,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let req = RecallContextRequest {
             query: "settle_payment".to_string(),
@@ -1233,6 +1194,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let empty_recall = execute_recall_context(
             &RecallContextRequest {
@@ -1259,6 +1221,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let local_sess = AuthenticatedSession {
             effective_egress_mode: "strictly_local",
@@ -1449,6 +1412,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let req = RecallContextRequest {
             query: "payment gateway idempotency tokens timeout retries".to_string(),
@@ -1575,6 +1539,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
 
         // 0. Stateless recall (`session_id: None`, e.g. `cortex eval --suite recall-e2e`) MUST NOT
@@ -1808,6 +1773,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
 
         let query_sec3 =
@@ -2133,6 +2099,9 @@ mod tests {
             origin_trace_id: Some("__unverified_ancestry__:pid1_untrusted".to_string()),
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: false,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::Unverified {
+                reason: "pid1_untrusted".to_string(),
+            },
         };
         assert_eq!(
             resolve_session_recall_grants_visibility(&orphan_session),
@@ -2151,6 +2120,9 @@ mod tests {
             origin_trace_id: None,
             peer_pid: None,
             peer_privilege_verified: false,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::Unverified {
+                reason: "missing_peer_pid".to_string(),
+            },
         };
         assert_eq!(
             resolve_session_recall_grants_visibility(&unverified_peer),
@@ -2168,6 +2140,9 @@ mod tests {
             origin_trace_id: Some("trace-sub-ro".to_string()),
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: false,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::QuarantinedSubagent {
+                trace_id: "trace-sub-ro".to_string(),
+            },
         };
         assert_eq!(
             resolve_session_recall_grants_visibility(&subagent_session),
@@ -2219,6 +2194,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         assert_eq!(
             resolve_session_recall_grants_visibility(&parent_session),
@@ -2407,6 +2383,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
 
         // 1. Prose mention of `rpc_admin/mod.rs` (unambiguous SCIP suffix) with empty active_paths
@@ -2655,6 +2632,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: None,
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let req = RecallContextRequest {
             query: "verify_stripe_sig".to_string(),
@@ -2834,6 +2812,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: None,
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let req = RecallContextRequest {
             query: String::new(),
@@ -3056,6 +3035,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let r_parent = execute_recall_context(&mk_req("boot-parent-cloud"), &parent_cloud, &state)
             .expect("parent cloud bootstrap");
@@ -3075,6 +3055,9 @@ mod tests {
             origin_trace_id: Some("trace-boot-sub".to_string()),
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: false,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::QuarantinedSubagent {
+                trace_id: "trace-boot-sub".to_string(),
+            },
         };
         let r_sub = execute_recall_context(&mk_req("boot-sub"), &subagent_sess, &state)
             .expect("subagent bootstrap");
@@ -3086,9 +3069,15 @@ mod tests {
             canonical_workspace_root: ws_canon.clone(),
             bound_namespace: ns.clone(),
             effective_egress_mode: "cloud_llm",
-            origin_trace_id: Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}no-ancestry")),
+            origin_trace_id: Some(format!(
+                "{}no-ancestry",
+                crate::ipc::peer_process::UNVERIFIED_ANCESTRY_TRACE_PREFIX
+            )),
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: false,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::Unverified {
+                reason: "no-ancestry".to_string(),
+            },
         };
         let r_orphan = execute_recall_context(&mk_req("boot-orphan"), &orphan_sess, &state)
             .expect("orphan bootstrap");
@@ -3103,6 +3092,7 @@ mod tests {
             origin_trace_id: None,
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
         };
         let r_local = execute_recall_context(&mk_req("boot-parent-local"), &parent_local, &state)
             .expect("local bootstrap");

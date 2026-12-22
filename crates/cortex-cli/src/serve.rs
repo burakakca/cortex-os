@@ -10,6 +10,7 @@ mod bootstrap_recall;
 mod ingest_queue;
 pub(crate) mod ingest_worker;
 pub mod lifecycle;
+pub(crate) mod recall_grants;
 pub mod rpc_admin;
 pub mod rpc_handlers;
 pub mod session_dedup;
@@ -646,6 +647,7 @@ pub struct AuthenticatedSession {
     pub origin_trace_id: Option<String>,
     pub peer_pid: Option<u32>,
     pub peer_privilege_verified: bool,
+    pub peer_tier: crate::ipc::peer_process::PeerAncestryTier,
 }
 
 impl AuthenticatedSession {
@@ -655,6 +657,28 @@ impl AuthenticatedSession {
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Tier-A human-only authority and privileged daemon control gate (`ADR-20261222-29EB87`).
+    #[inline]
+    pub fn allows_tier_a_human_admin(&self) -> bool {
+        self.peer_privilege_verified
+            && matches!(
+                self.peer_tier,
+                crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent
+            )
+            && !self.is_subagent()
+    }
+
+    /// Tier-C `PROVISIONAL`-only workspace-bound agent input gate (`ADR-20261222-29EB87`).
+    #[inline]
+    pub fn allows_tier_c_provisional_input(&self) -> bool {
+        !self.is_subagent()
+            && matches!(
+                self.peer_tier,
+                crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent
+                    | crate::ipc::peer_process::PeerAncestryTier::CleanEnvOrphan { .. }
+            )
     }
 }
 

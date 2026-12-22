@@ -5,10 +5,10 @@
 
 mod dispatch;
 
-use super::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX;
 use super::{AuthenticatedSession, DaemonConfig, DaemonState};
 use crate::ipc::peer_process::{
-    inspect_peer_process_origin_trace, PeerCredentials, PeerTraceInspection,
+    PeerAncestryTier, PeerCredentials, RESERVED_CLIENT_TRACE, UNVERIFIED_ANCESTRY_TRACE_PREFIX,
+    classify_peer_ancestry_tier, inspect_peer_process_ancestry, is_reserved_internal_trace_prefix,
 };
 use crate::ipc::{
     activate_launchd_listener, bind_unix_socket_0600, bind_unix_socket_0600_locked,
@@ -199,25 +199,18 @@ pub fn validate_hello_frame_with_peer(
         .map(ToOwned::to_owned);
 
     let peer_pid = peer_creds.and_then(|c| c.pid);
-    let (os_peer_trace, os_clean) = match peer_pid {
-        Some(pid) => match inspect_peer_process_origin_trace(pid) {
-            PeerTraceInspection::FoundTrace(trace) => (Some(trace), false),
-            PeerTraceInspection::Clean => (None, true),
-            PeerTraceInspection::Unverified(reason) => (
-                Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
-                false,
-            ),
+    let os_tier = match peer_pid {
+        Some(pid) => {
+            let inspection = inspect_peer_process_ancestry(pid);
+            classify_peer_ancestry_tier(&inspection)
+        }
+        None => PeerAncestryTier::Unverified {
+            reason: "missing_peer_pid".to_string(),
         },
-        None => (
-            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}missing_peer_pid")),
-            false,
-        ),
     };
 
-    // OS ancestry verdict takes strict precedence over client-supplied trace so an unverified
-    // peer/orphan can NEVER spoof `HelloFrame.origin_trace_id` to read subagent grants (`ADR-0027`).
-    let origin_trace_id = os_peer_trace.or(client_trace);
-    let peer_privilege_verified = os_clean && origin_trace_id.is_none();
+    let (peer_tier, origin_trace_id, peer_privilege_verified) =
+        resolve_hello_peer_session_tier(os_tier, client_trace);
 
     Ok(AuthenticatedSession {
         canonical_workspace_root: resolved_repo_root,
@@ -226,7 +219,70 @@ pub fn validate_hello_frame_with_peer(
         origin_trace_id,
         peer_pid,
         peer_privilege_verified,
+        peer_tier,
     })
+}
+
+fn reserved_client_trace_session() -> (PeerAncestryTier, Option<String>, bool) {
+    (
+        PeerAncestryTier::Unverified {
+            reason: "reserved_client_trace".to_string(),
+        },
+        Some(RESERVED_CLIENT_TRACE.to_string()),
+        false,
+    )
+}
+
+/// Combine OS peer ancestry verdict with client-supplied `HelloFrame.origin_trace_id` under
+/// strict OS precedence and unconditional reserved-prefix downgrade (`ADR-0027`, `ADR-20261222-29EB87`).
+fn resolve_hello_peer_session_tier(
+    os_tier: PeerAncestryTier,
+    client_trace: Option<String>,
+) -> (PeerAncestryTier, Option<String>, bool) {
+    let client_reserved = client_trace
+        .as_deref()
+        .is_some_and(is_reserved_internal_trace_prefix);
+    match os_tier {
+        PeerAncestryTier::Unverified { reason } => (
+            PeerAncestryTier::Unverified {
+                reason: reason.clone(),
+            },
+            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
+            false,
+        ),
+        PeerAncestryTier::QuarantinedSubagent { trace_id }
+            if client_reserved || is_reserved_internal_trace_prefix(&trace_id) =>
+        {
+            reserved_client_trace_session()
+        }
+        PeerAncestryTier::QuarantinedSubagent { trace_id } => (
+            PeerAncestryTier::QuarantinedSubagent {
+                trace_id: trace_id.clone(),
+            },
+            Some(trace_id),
+            false,
+        ),
+        PeerAncestryTier::CleanEnvOrphan { .. } | PeerAncestryTier::VerifiedHumanParent
+            if client_reserved =>
+        {
+            reserved_client_trace_session()
+        }
+        PeerAncestryTier::CleanEnvOrphan { root_candidate } => (
+            PeerAncestryTier::CleanEnvOrphan { root_candidate },
+            client_trace,
+            false,
+        ),
+        PeerAncestryTier::VerifiedHumanParent => match client_trace {
+            None => (PeerAncestryTier::VerifiedHumanParent, None, true),
+            Some(t) => (
+                PeerAncestryTier::QuarantinedSubagent {
+                    trace_id: t.clone(),
+                },
+                Some(t),
+                false,
+            ),
+        },
+    }
 }
 
 const MAX_CONCURRENT_DAEMON_CONNS: usize = 128;
@@ -440,302 +496,4 @@ pub async fn serve_with_listener(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ipc::{
-        compute_binary_build_hash, ensure_ws_cap_token_at_path, ClientConnectOptions,
-        IngestTranscriptRequest, IngestTranscriptResponse, IpcClient, RecallContextRequest,
-        RequestAccessRequest, RunScipRequest, SocraticRequest, SteelmanRequest, TeachRuleRequest,
-        PROTOCOL_VERSION,
-    };
-    use crate::runtime_init::build_tokio_runtime;
-    use crate::serve::{BackendRecallOutput, BackendRecallParams, RecallBackend};
-    use std::os::unix::fs::DirBuilderExt;
-    use std::path::PathBuf;
-    use std::sync::{Condvar, Mutex};
-    use std::time::Instant;
-
-    struct BlockingGateBackend {
-        entered_tx: Mutex<std::sync::mpsc::Sender<&'static str>>,
-        gate: Arc<(Mutex<bool>, Condvar)>,
-    }
-
-    impl BlockingGateBackend {
-        fn wait_gate(&self, op: &'static str) {
-            if let Ok(tx) = self.entered_tx.lock() {
-                let _ = tx.send(op);
-            }
-            let (lock, cvar) = &*self.gate;
-            let mut released = lock.lock().expect("gate lock");
-            while !*released {
-                let (guard, timeout) = cvar
-                    .wait_timeout(released, Duration::from_secs(3))
-                    .expect("gate wait");
-                released = guard;
-                if timeout.timed_out() {
-                    break;
-                }
-            }
-        }
-    }
-
-    impl RecallBackend for BlockingGateBackend {
-        fn recall(&self, _params: &BackendRecallParams) -> Result<BackendRecallOutput, String> {
-            self.wait_gate("recall");
-            Ok(BackendRecallOutput::default())
-        }
-
-        fn active_node_count(&self, _namespace: &str) -> Result<usize, String> {
-            Ok(7)
-        }
-
-        fn ingest_transcript(
-            &self,
-            _workspace_root: &Path,
-            _authorized_namespace: &str,
-            _origin_trace_id: Option<&str>,
-            _req: &IngestTranscriptRequest,
-        ) -> Result<IngestTranscriptResponse, String> {
-            self.wait_gate("ingest");
-            Ok(IngestTranscriptResponse {
-                accepted_count: 1,
-                dropped_count: 0,
-                watermarked_offset: 64,
-                ..IngestTranscriptResponse::default()
-            })
-        }
-    }
-
-    #[test]
-    fn offload_classifier_routes_all_six_heavy_rpcs_to_spawn_blocking() {
-        assert!(is_heavy_compute_rpc(&IpcRequest::RecallContext(
-            RecallContextRequest {
-                query: "q".into(),
-                namespace: None,
-                token_budget: 256,
-                session_id: None,
-                active_paths: Vec::new(),
-                compaction_epoch: None,
-                session_bootstrap: false,
-            }
-        )));
-        assert!(is_heavy_compute_rpc(&IpcRequest::SteelmanChallenge(
-            SteelmanRequest {
-                decision_summary: "d".into(),
-                reversibility: "one_way_door".into(),
-                namespace: None,
-                changed_files: Vec::new(),
-            }
-        )));
-        assert!(is_heavy_compute_rpc(&IpcRequest::TeachRule(
-            TeachRuleRequest {
-                title: "t".into(),
-                body: "b".into(),
-                reversibility: "two_way_door".into(),
-                namespace: None,
-                supersedes_uid: None,
-                polarity_hint: None,
-            }
-        )));
-        assert!(is_heavy_compute_rpc(&IpcRequest::SocraticExplain(
-            SocraticRequest {
-                concept: "c".into(),
-                scip_symbol_opt: None,
-                namespace: None,
-            }
-        )));
-        assert!(is_heavy_compute_rpc(&IpcRequest::IngestTranscript(
-            IngestTranscriptRequest {
-                conversation_id: "conv".into(),
-                transcript_path: "/tmp/t.jsonl".into(),
-                namespace: None,
-                harness: None,
-                async_ack: false,
-            }
-        )));
-        assert!(is_heavy_compute_rpc(&IpcRequest::RunScip(
-            RunScipRequest::default()
-        )));
-
-        assert!(!is_heavy_compute_rpc(&IpcRequest::Status));
-        assert!(is_light_blocking_rpc(&IpcRequest::Status));
-        assert!(!is_heavy_compute_rpc(&IpcRequest::Shutdown));
-        assert!(!is_light_blocking_rpc(&IpcRequest::Shutdown));
-        let ra = IpcRequest::RequestAccess(RequestAccessRequest {
-            target: "foo".into(),
-            capability: "read".into(),
-            recursive: false,
-            reason: "r".into(),
-            suggested_duration: None,
-            session_id: None,
-            request_subagent_read: false,
-        });
-        assert!(!is_heavy_compute_rpc(&ra));
-        assert!(is_light_blocking_rpc(&ra));
-        assert!(!is_heavy_compute_rpc(&IpcRequest::Hello(HelloFrame {
-            version: PROTOCOL_VERSION.into(),
-            build_hash: "0".into(),
-            schema_version: SCHEMA_VERSION.into(),
-            model_id: "m".into(),
-            canonical_workspace_root: "/tmp".into(),
-            ws_cap_token: "a".repeat(64),
-            egress_mode: None,
-            origin_trace_id: None,
-        })));
-    }
-
-    #[test]
-    fn concurrent_status_stays_under_10ms_while_recall_and_ingest_block_on_spawn_blocking() {
-        let base_tmp = if Path::new("/tmp").is_dir() {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let base = base_tmp.join(format!("cx-sb-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let ws = base.join("ws");
-        let git_cortex = ws.join(".git").join("cortex");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&git_cortex)
-            .expect("mkdir git cortex");
-        let canon_ws = fs::canonicalize(&ws).expect("canon ws");
-        let token_path = canon_ws.join(".git").join("cortex").join("ws_cap.token");
-        let _ = ensure_ws_cap_token_at_path(&token_path).expect("provision token");
-        let sock_path = base.join("d.sock");
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let backend = Arc::new(BlockingGateBackend {
-            entered_tx: Mutex::new(entered_tx),
-            gate: Arc::clone(&gate),
-        });
-
-        let resolver_ws = canon_ws.clone();
-        let resolver_tok = token_path.clone();
-        let git_resolver: Arc<crate::serve::GitTokenResolver> = Arc::new(move |_: &Path| {
-            Ok((resolver_ws.clone(), resolver_tok.clone()))
-        });
-
-        let cfg = DaemonConfig {
-            socket_path: sock_path.clone(),
-            expected_build_hash: compute_binary_build_hash().to_string(),
-            ..DaemonConfig::default()
-        };
-        let state = Arc::new(DaemonState::new(cfg, backend, git_resolver));
-
-        let rt = build_tokio_runtime(2).expect("build 2-worker tokio runtime");
-        rt.block_on(async move {
-            let listener = acquire_daemon_listener(&state.config).expect("bind uds listener");
-            let server_state = Arc::clone(&state);
-            let server_handle = tokio::spawn(async move {
-                serve_with_listener(listener, server_state)
-                    .await
-                    .expect("serve loop");
-            });
-
-            let make_opts = || ClientConnectOptions {
-                socket_path: sock_path.clone(),
-                workspace_dir: canon_ws.clone(),
-                requested_egress_mode: None,
-                local_endpoint_verified: false,
-                origin_trace_id: None,
-                timeout: Duration::from_secs(3),
-            };
-            let resolve_fn = |ws_p: PathBuf, tok_p: PathBuf| {
-                move |_: &Path| Ok((ws_p, tok_p))
-            };
-
-            let mut recall_client = IpcClient::connect_and_handshake(
-                &make_opts(),
-                resolve_fn(canon_ws.clone(), token_path.clone()),
-            )
-            .await
-            .expect("connect recall client");
-            let mut ingest_client = IpcClient::connect_and_handshake(
-                &make_opts(),
-                resolve_fn(canon_ws.clone(), token_path.clone()),
-            )
-            .await
-            .expect("connect ingest client");
-            let mut ping_client = IpcClient::connect_and_handshake(
-                &make_opts(),
-                resolve_fn(canon_ws.clone(), token_path.clone()),
-            )
-            .await
-            .expect("connect status client");
-
-            // Warm up ping_client before blocking RPCs start.
-            let warm = ping_client.status().await.expect("warmup status");
-            assert_eq!(warm.active_nodes, 7);
-
-            // Launch 2 concurrent blocking RPCs (equal to worker_threads=2; inline dispatch
-            // would starve every Tokio async worker and deadlock ping_client.status()).
-            let recall_task = tokio::spawn(async move {
-                recall_client
-                    .recall_context("blocking recall probe", None, 256)
-                    .await
-            });
-            let ingest_task = tokio::spawn(async move {
-                ingest_client
-                    .ingest_transcript(IngestTranscriptRequest {
-                        conversation_id: "conv-1".into(),
-                        transcript_path: "/tmp/nonexistent.jsonl".into(),
-                        namespace: None,
-                        harness: Some("antigravity".into()),
-                        async_ack: false,
-                    })
-                    .await
-            });
-
-            // Wait until BOTH heavy RPCs are simultaneously inside BlockingGateBackend.
-            let mut seen = Vec::with_capacity(2);
-            for _ in 0..2 {
-                seen.push(
-                    entered_rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .expect("blocking RPC must enter backend"),
-                );
-            }
-            seen.sort_unstable();
-            assert_eq!(seen, vec!["ingest", "recall"]);
-
-            // While BOTH blocking RPCs are stuck on the gate, Status must complete in < 10 ms.
-            let t0 = Instant::now();
-            let st = ping_client
-                .status()
-                .await
-                .expect("Status must not be blocked by spawn_blocking RPCs");
-            let status_elapsed = t0.elapsed();
-            assert_eq!(st.active_nodes, 7);
-            assert!(
-                status_elapsed < Duration::from_millis(10),
-                "concurrent Status took {status_elapsed:?} (>= 10 ms) while RecallContext + IngestTranscript blocked"
-            );
-
-            // Release blocking RPCs and verify both finish cleanly.
-            {
-                let (lock, cvar) = &*gate;
-                *lock.lock().expect("release gate") = true;
-                cvar.notify_all();
-            }
-
-            let recall_resp = recall_task
-                .await
-                .expect("recall task join")
-                .expect("recall rpc ok");
-            assert_eq!(recall_resp.matched_nodes, 0);
-            let ingest_resp = ingest_task
-                .await
-                .expect("ingest task join")
-                .expect("ingest rpc ok");
-            assert_eq!(ingest_resp.accepted_count, 1);
-
-            state.shutdown_flag.store(true, Ordering::SeqCst);
-            server_handle.await.expect("server join");
-        });
-
-        let _ = fs::remove_dir_all(&base);
-    }
-}
+mod tests;

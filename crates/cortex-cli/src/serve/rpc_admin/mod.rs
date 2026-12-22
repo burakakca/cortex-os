@@ -51,7 +51,7 @@ fn open_store(
     state: &DaemonState,
     session: &AuthenticatedSession,
 ) -> Result<AdminReadStore, (String, String)> {
-    if !session.peer_privilege_verified {
+    if !session.allows_tier_a_human_admin() {
         return Err((
             "PERMISSION_DENIED".to_string(),
             "SelfCorroborationForbidden: peer process privilege verification failed".to_string(),
@@ -304,7 +304,7 @@ pub fn handle_promote_reject(
     let backend = backend_from_state(state)?;
     let caller = PromoteCallerContext::UdsPeer {
         peer_pid,
-        peer_privilege_verified: session.peer_privilege_verified,
+        peer_privilege_verified: session.allows_tier_a_human_admin(),
         origin_trace_id: session.origin_trace_id.as_deref(),
     };
     let commit_req = PromoteCommitRequest {

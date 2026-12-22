@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 use crate::cli::parse_scip_sensitivity_arg;
-use crate::ipc::peer_process::{verify_privileged_human_peer, PeerCredentials};
+use crate::ipc::peer_process::{
+    PeerCredentials, UNPRIVILEGED_PEER_TRACE, verify_privileged_human_peer,
+};
 use crate::ipc::{resolve_authorized_namespace, DaemonStatusResponse, IpcRequest, IpcResponse};
 use crate::runtime_init::active_quant_profile_id;
 use crate::scip_runner::DEFAULT_SCIP_TIMEOUT;
@@ -21,12 +23,13 @@ fn err_resp(code: &str, message: impl Into<String>) -> IpcResponse {
     }
 }
 
-fn require_verified_human_session(
+fn require_session_gate(
+    allowed: bool,
     sess: &AuthenticatedSession,
     peer_creds: &PeerCredentials,
     op_label: &str,
 ) -> Option<IpcResponse> {
-    if sess.is_subagent() || !sess.peer_privilege_verified {
+    if !allowed {
         return Some(err_resp(
             "PERMISSION_DENIED",
             format!(
@@ -38,6 +41,41 @@ fn require_verified_human_session(
         return Some(err_resp("PERMISSION_DENIED", msg));
     }
     None
+}
+
+fn require_verified_human_session(
+    sess: &AuthenticatedSession,
+    peer_creds: &PeerCredentials,
+    op_label: &str,
+) -> Option<IpcResponse> {
+    require_session_gate(sess.allows_tier_a_human_admin(), sess, peer_creds, op_label)
+}
+
+fn require_tier_c_provisional_session(
+    sess: &AuthenticatedSession,
+    peer_creds: &PeerCredentials,
+    op_label: &str,
+) -> Option<IpcResponse> {
+    require_session_gate(
+        sess.allows_tier_c_provisional_input(),
+        sess,
+        peer_creds,
+        op_label,
+    )
+}
+
+fn fallback_unprivileged_trace(allowed: bool, sess: &AuthenticatedSession) -> Option<&str> {
+    if allowed {
+        None
+    } else {
+        Some(
+            sess.origin_trace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(UNPRIVILEGED_PEER_TRACE),
+        )
+    }
 }
 
 /// Dispatch one authenticated `IpcRequest`, returning `(response, close_connection)`.
@@ -83,7 +121,7 @@ pub(crate) fn dispatch_authenticated_request(
             (resp, false)
         }
         IpcRequest::TeachRule(r) => {
-            if let Some(denied) = require_verified_human_session(sess, peer_creds, "cortex_teach_rule") {
+            if let Some(denied) = require_tier_c_provisional_session(sess, peer_creds, "cortex_teach_rule") {
                 return (denied, false);
             }
             let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
@@ -139,20 +177,22 @@ pub(crate) fn dispatch_authenticated_request(
             (resp, false)
         }
         IpcRequest::RequestAccess(r) => {
-            if let Some(denied) = require_verified_human_session(sess, peer_creds, "cortex_request_access") {
+            if let Some(denied) = require_tier_c_provisional_session(sess, peer_creds, "cortex_request_access") {
                 return (denied, false);
             }
-            match execute_request_access(&r, sess) {
+            match execute_request_access(&r, sess, state) {
                 Ok(ok) => (IpcResponse::RequestAccess(ok), false),
                 Err((code, message)) => (IpcResponse::Error { code, message }, false),
             }
         }
         IpcRequest::IngestTranscript(r) => {
+            let effective_ingest_trace =
+                fallback_unprivileged_trace(sess.allows_tier_c_provisional_input(), sess);
             let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
                 Ok(auth_ns) => match state.backend.ingest_transcript(
                     &sess.canonical_workspace_root,
                     &auth_ns,
-                    sess.origin_trace_id.as_deref(),
+                    effective_ingest_trace,
                     &r,
                 ) {
                     Ok(ok) => IpcResponse::IngestTranscript(ok),
@@ -186,20 +226,22 @@ pub(crate) fn dispatch_authenticated_request(
                     Err(msg) => return (err_resp("INVALID_REQUEST", msg), false),
                 }
             }
+            let scip_trace =
+                fallback_unprivileged_trace(sess.allows_tier_a_human_admin(), sess);
             let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
                 Ok(auth_ns) => {
                     let run_res = match state.backend.as_cortex_backend() {
                         Some(cb) => cb.exec_run_scip_with_shutdown(
                             &sess.canonical_workspace_root,
                             &auth_ns,
-                            sess.origin_trace_id.as_deref(),
+                            scip_trace,
                             &r,
                             Some(Arc::clone(&state.shutdown_flag)),
                         ),
                         None => state.backend.run_scip(
                             &sess.canonical_workspace_root,
                             &auth_ns,
-                            sess.origin_trace_id.as_deref(),
+                            scip_trace,
                             &r,
                         ),
                     };
@@ -265,78 +307,5 @@ pub(crate) fn dispatch_authenticated_request(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::serve::{CortexCoreBackend, DaemonConfig, RecallBackend};
-    use cortex_core::policy_ratchet::{
-        PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
-    };
-    use cortex_core::{Constitution, CortexEngine};
-    use std::fs;
-
-    #[test]
-    fn df314_16_status_hot_syncs_removed_axioms_and_fails_closed_on_tampered_lock() {
-        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
-        let base = std::env::temp_dir().join(format!("cx-disp-df314-16-{}", &nonce[..12]));
-        let _ = fs::remove_dir_all(&base);
-        let ws = base.join("ws");
-        let ch = base.join("ch");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&ch).unwrap();
-        let ws_canon = fs::canonicalize(&ws).unwrap();
-        let ws_ns = "ws:df31416statustest00000000000000";
-
-        let mut c = Constitution::default_profile();
-        c.write_to_workspace_nofollow(&ws_canon).unwrap();
-
-        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
-        let backend = Arc::new(CortexCoreBackend::new(engine).with_cortex_home(&ch));
-        let state = DaemonState::new(
-            DaemonConfig::default(),
-            Arc::clone(&backend) as Arc<dyn RecallBackend>,
-            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
-        );
-        let sess = AuthenticatedSession {
-            canonical_workspace_root: ws_canon.clone(),
-            bound_namespace: ws_ns.to_string(),
-            effective_egress_mode: "cloud_llm",
-            origin_trace_id: None,
-            peer_pid: Some(std::process::id()),
-            peer_privilege_verified: true,
-        };
-        let creds = PeerCredentials {
-            uid: 0,
-            pid: Some(std::process::id()),
-        };
-
-        // 1. Initial `Status` hot-syncs all 3 axioms from disk.
-        let (resp1, _) = dispatch_authenticated_request(&sess, &creds, IpcRequest::Status, &state);
-        match resp1 {
-            IpcResponse::Status(s) => assert_eq!(s.active_nodes, 3),
-            other => panic!("expected Status, got {other:?}"),
-        }
-
-        // 2. Remove `AX-002` on disk -> next `Status` immediately reports `active_nodes == 2`.
-        c.axioms.retain(|a| a.id != "AX-002");
-        c.write_to_workspace_nofollow(&ws_canon).unwrap();
-        let (resp2, _) = dispatch_authenticated_request(&sess, &creds, IpcRequest::Status, &state);
-        match resp2 {
-            IpcResponse::Status(s) => assert_eq!(s.active_nodes, 2),
-            other => panic!("expected Status, got {other:?}"),
-        }
-
-        // 3. Seal `policy.lock.json`, then remove `AX-003` WITHOUT resealing -> `Status` stays at 2 (fail-closed!).
-        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
-        let lock = compute_policy_lock(&ws_canon, &controls, &["org:test".into()]).unwrap();
-        write_policy_lock_nofollow(&ws_canon, &lock).unwrap();
-        c.axioms.retain(|a| a.id != "AX-003");
-        c.write_to_workspace_nofollow(&ws_canon).unwrap();
-        let (resp3, _) = dispatch_authenticated_request(&sess, &creds, IpcRequest::Status, &state);
-        match resp3 {
-            IpcResponse::Status(s) => assert_eq!(s.active_nodes, 2),
-            other => panic!("expected Status, got {other:?}"),
-        }
-
-        let _ = fs::remove_dir_all(&base);
-    }
-}
+#[path = "tests/dispatch.rs"]
+mod tests;

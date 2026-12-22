@@ -718,10 +718,7 @@ impl CortexCoreBackend {
         req: &IngestTranscriptRequest,
     ) -> Result<IngestTranscriptResponse, String> {
         run_blocking_safe(|| {
-            let home_dir = self
-                .home_dir_override
-                .clone()
-                .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+            let home_dir = super::recall_grants::resolve_daemon_home_dir(self.home_dir_override.as_deref())
                 .ok_or_else(|| "PermissionDenied: daemon HOME directory is unavailable for verified transcript open".to_string())?;
             let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
             self.sync_external_sqlite_wal()?;
