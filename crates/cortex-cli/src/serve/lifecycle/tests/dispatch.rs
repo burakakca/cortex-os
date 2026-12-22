@@ -262,8 +262,9 @@ fn tiered_dispatch_allows_clean_env_orphan_tier_c_and_denies_tier_a_and_subagent
         );
     }
 
-    // 5. CleanEnvOrphan carrying client trace OR QuarantinedSubagent OR Unverified are all
-    //    DENIED on Tier-C TeachRule & RequestAccess and quarantined on IngestTranscript!
+    // 5. CleanEnvOrphan carrying client trace, QuarantinedSubagent, and Unverified are all
+    //    DENIED on Tier-A Shutdown / privileged RunScip and Tier-C TeachRule / RequestAccess,
+    //    and quarantined on IngestTranscript.
     for denied_sess in [
         AuthenticatedSession {
             origin_trace_id: Some("sub-client".to_string()),
@@ -284,6 +285,26 @@ fn tiered_dispatch_allows_clean_env_orphan_tier_c_and_denies_tier_a_and_subagent
             ..clean_orphan_sess.clone()
         },
     ] {
+        let (sr, _) =
+            dispatch_authenticated_request(&denied_sess, &creds, IpcRequest::Shutdown, &state);
+        assert!(
+            matches!(sr, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"),
+            "expected PERMISSION_DENIED on Shutdown for {denied_sess:?}, got {sr:?}"
+        );
+        assert!(!state.shutdown_flag.load(Ordering::SeqCst));
+        let (scip_r, _) = dispatch_authenticated_request(
+            &denied_sess,
+            &creds,
+            IpcRequest::RunScip(RunScipRequest {
+                custom_cmd: Some("echo pwn".to_string()),
+                ..RunScipRequest::default()
+            }),
+            &state,
+        );
+        assert!(
+            matches!(scip_r, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"),
+            "expected PERMISSION_DENIED on privileged RunScip(custom_cmd) for {denied_sess:?}, got {scip_r:?}"
+        );
         let (tr, _) = dispatch_authenticated_request(
             &denied_sess,
             &creds,

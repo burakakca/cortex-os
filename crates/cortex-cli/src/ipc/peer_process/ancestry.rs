@@ -32,6 +32,8 @@ const ORIGIN_TRACE_ENV_KEY: &str = "CORTEX_ORIGIN_TRACE_ID";
 pub const UNVERIFIED_ANCESTRY_TRACE_PREFIX: &str = "__unverified_ancestry__:";
 /// Fallback unprivileged-peer trace sentinel derived from [`UNVERIFIED_ANCESTRY_TRACE_PREFIX`].
 pub const UNPRIVILEGED_PEER_TRACE: &str = "__unverified_ancestry__:unprivileged_peer";
+/// Reserved-prefix downgrade sentinel derived from [`UNVERIFIED_ANCESTRY_TRACE_PREFIX`].
+pub const RESERVED_CLIENT_TRACE: &str = "__unverified_ancestry__:reserved_client_trace";
 /// Reserved `SessionDedupCache` scope prefix for live-attested `ReauthenticatedOrphanParent`
 /// sessions (`ADR-20261222-29EB87`).
 pub const REAUTH_DEDUP_SCOPE_PREFIX: &str = "__reauth__:";

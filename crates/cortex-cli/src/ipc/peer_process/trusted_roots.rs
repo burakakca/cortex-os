@@ -145,6 +145,11 @@ fn is_known_macos_app_bundle(bundle: &str) -> bool {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_world_writable(mode: u32) -> bool {
+    (mode & 0o002) != 0
+}
+
 /// Verify that `exe_path` lies strictly under `home` (matching raw or canonicalized `home`),
 /// contains zero symlink components from `home` down to `exe_path`, and resolves to a regular
 /// file owned by `expected_uid` (`uid == euid`).
@@ -158,7 +163,7 @@ fn verify_user_owned_non_symlink_exe(
     if hmeta.file_type().is_symlink()
         || !hmeta.is_dir()
         || hmeta.uid() != expected_uid
-        || (hmeta.mode() & 0o002) != 0
+        || is_world_writable(hmeta.mode())
     {
         return None;
     }
@@ -189,7 +194,7 @@ fn verify_user_owned_non_symlink_exe(
         let meta = fs::symlink_metadata(&cur).ok()?;
         if meta.file_type().is_symlink()
             || meta.uid() != expected_uid
-            || (meta.mode() & 0o002) != 0
+            || is_world_writable(meta.mode())
         {
             return None;
         }
@@ -209,7 +214,10 @@ fn verify_user_owned_non_symlink_exe(
         .open(&cur)
         .ok()?;
     let leaf_meta = leaf.metadata().ok()?;
-    if !leaf_meta.is_file() || leaf_meta.uid() != expected_uid || (leaf_meta.mode() & 0o002) != 0 {
+    if !leaf_meta.is_file()
+        || leaf_meta.uid() != expected_uid
+        || is_world_writable(leaf_meta.mode())
+    {
         return None;
     }
 

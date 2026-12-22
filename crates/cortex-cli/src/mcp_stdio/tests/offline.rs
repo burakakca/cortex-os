@@ -524,6 +524,12 @@ fn reserved_internal_prefix_downgrades_even_when_env_origin_trace_is_set() {
             Some(expected),
             "reserved _meta `{reserved}` must override env trace"
         );
+        assert_eq!(
+            cfg.effective_origin_trace_id(from_meta.as_deref())
+                .as_deref(),
+            Some(expected),
+            "second-hop effective_origin_trace_id must stay idempotent on reserved downgrade"
+        );
 
         let from_args = crate::mcp_stdio::resolve_request_origin_trace_id(
             &cfg,
@@ -558,6 +564,50 @@ fn reserved_internal_prefix_downgrades_even_when_env_origin_trace_is_set() {
     assert_eq!(
         cfg.effective_origin_trace_id(Some("benign-sub")).as_deref(),
         Some("orch-subagent-1")
+    );
+
+    // Startup `Unverified { reason }` trace in env takes OS-first precedence and stays idempotent
+    // across both `resolve_request_origin_trace_id` and second-hop `effective_origin_trace_id`,
+    // even when client `_meta` supplies a reserved prefix (`__reauth__:REAUTH-1`).
+    let unverified_startup = "__unverified_ancestry__:hop1_reparent";
+    cfg.env_origin_trace_id = Some(unverified_startup.to_string());
+    for params in [
+        json!({}),
+        json!({ "_meta": { "origin_trace_id": "benign-sub" } }),
+        json!({ "_meta": { "origin_trace_id": "__reauth__:REAUTH-1" } }),
+    ] {
+        let resolved = crate::mcp_stdio::resolve_request_origin_trace_id(&cfg, &params, &json!({}))
+            .expect("unverified startup env trace resolves cleanly");
+        assert_eq!(resolved.as_deref(), Some(unverified_startup));
+        assert_eq!(
+            cfg.effective_origin_trace_id(resolved.as_deref())
+                .as_deref(),
+            Some(unverified_startup)
+        );
+    }
+    assert_eq!(
+        cfg.effective_origin_trace_id(None).as_deref(),
+        Some(unverified_startup)
+    );
+    assert_eq!(
+        cfg.effective_origin_trace_id(Some("__reauth__:REAUTH-1"))
+            .as_deref(),
+        Some(unverified_startup)
+    );
+
+    // Forged non-unverified reserved prefix in env downgrades idempotently to `reserved_client_trace`.
+    cfg.env_origin_trace_id = Some("__reauth__:REAUTH-1".to_string());
+    let forged_resolved =
+        crate::mcp_stdio::resolve_request_origin_trace_id(&cfg, &json!({}), &json!({})).unwrap();
+    assert_eq!(forged_resolved.as_deref(), Some(expected));
+    assert_eq!(
+        cfg.effective_origin_trace_id(forged_resolved.as_deref())
+            .as_deref(),
+        Some(expected)
+    );
+    assert_eq!(
+        cfg.effective_origin_trace_id(None).as_deref(),
+        Some(expected)
     );
 
     let _ = fs::remove_dir_all(&root);

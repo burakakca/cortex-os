@@ -504,6 +504,28 @@ fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail
             .expect("issue bound challenge")
     };
 
+    // Reject CleanEnvOrphan on Tier-A promote commit before any challenge/auth handling.
+    let ch_orphan_commit = issue_local_ch(true);
+    let (orphan_commit_code, _) = handle_promote_commit(
+        &daemon_state,
+        &clean_orphan_session,
+        self_pid,
+        &challenges,
+        Some(&wa_store_path),
+        &origins,
+        &PromoteCommitRequest {
+            mutation_id: taught.mutation_id.clone(),
+            challenge_hex: ch_orphan_commit.challenge_hex,
+            reviewer_id: "alice".into(),
+            auth_kind: "tty_pin".into(),
+            proof_payload: ch_orphan_commit.tty_pin.unwrap(),
+            target_sensitivity: None,
+            note: None,
+        },
+    )
+    .expect_err("CleanEnvOrphan commit must fail");
+    assert_eq!(orphan_commit_code, "PERMISSION_DENIED");
+
     // `#10`: tty_pin with unregistered reviewer -> UNAUTHORIZED_REVIEWER; with active maintainer on quorum=2 -> CRYPTO_AUTH_REQUIRED
     let ch_tty1 = issue_local_ch(true);
     let (unreg_code, _) = handle_promote_commit(

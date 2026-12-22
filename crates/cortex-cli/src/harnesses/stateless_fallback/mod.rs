@@ -30,7 +30,9 @@ use crate::adr::split_markdown_frontmatter;
 use crate::grants::GrantCallerIdentity;
 use crate::harnesses::io_safe::{read_regular_utf8_nofollow, verify_dir_chain_nofollow};
 use crate::ipc::constant_time_eq;
-use crate::ipc::peer_process::{UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix};
+use crate::ipc::peer_process::{
+    RESERVED_CLIENT_TRACE, UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
+};
 use crate::serve::monotonic_iso8601_utc;
 use crate::xml_envelope::{
     ActiveGrantItem, LoadedRecallGrants, RecallEnvelopeData, RecallGrantsVisibility,
@@ -500,9 +502,7 @@ pub(super) fn resolve_offline_recall_grants_visibility_for_caller(
             None => (RecallGrantsVisibility::AllWorkspaceGrants, None),
             Some(trace) if is_reserved_internal_trace_prefix(trace) => (
                 RecallGrantsVisibility::None,
-                Some(format!(
-                    "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
-                )),
+                Some(RESERVED_CLIENT_TRACE.to_string()),
             ),
             Some(trace) => (
                 RecallGrantsVisibility::SubagentReadOnlyOnly,
