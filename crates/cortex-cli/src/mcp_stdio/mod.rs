@@ -15,6 +15,9 @@ pub use dispatch::{handle_mcp_request, resolve_request_origin_trace_id};
 pub use framing::{read_jsonrpc_message, write_jsonrpc_message, StdioFraming};
 pub use manifest::mcp_tools_manifest;
 
+use crate::ipc::peer_process::{
+    UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
+};
 use crate::ipc::{SocraticResponse, SteelmanResponse, resolve_client_egress_mode};
 use cortex_core::{ConstitutionAxiom, SocraticExplainResponse, SteelmanChallengeResponse};
 use framing::jsonrpc_err;
@@ -203,20 +206,23 @@ impl McpBridgeConfig {
     }
 
     /// Resolve effective `origin_trace_id` (locking non-empty `CORTEX_ORIGIN_TRACE_ID` from env
-    /// so a subagent can never clear or spoof `None` via tool arguments).
+    /// so a subagent can never clear or spoof `None` via tool arguments, while unconditionally
+    /// downgrading any reserved internal prefix to `__unverified_ancestry__:reserved_client_trace`).
     pub fn effective_origin_trace_id(&self, request_override: Option<&str>) -> Option<String> {
-        if let Some(env_id) = self
+        let env_id = self
             .env_origin_trace_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        let req_id = request_override.map(str::trim).filter(|s| !s.is_empty());
+        if env_id.is_some_and(is_reserved_internal_trace_prefix)
+            || req_id.is_some_and(is_reserved_internal_trace_prefix)
         {
-            return Some(env_id.to_string());
+            return Some(format!(
+                "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
+            ));
         }
-        request_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+        env_id.or(req_id).map(ToOwned::to_owned)
     }
 }
 

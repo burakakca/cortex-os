@@ -494,3 +494,71 @@ fn offline_recall_strips_seeded_active_grants_on_reserved_internal_prefixes() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn reserved_internal_prefix_downgrades_even_when_env_origin_trace_is_set() {
+    let (root, ws) = fresh_ws("reserved-env-subagent");
+    let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("resenv"));
+    c.write_to_workspace_nofollow(&ws).unwrap();
+
+    // `QuarantinedSubagent` (`CORTEX_ORIGIN_TRACE_ID = "orch-subagent-1"`) spoofing any reserved
+    // internal prefix in `_meta.origin_trace_id` or `arguments.origin_trace_id` MUST downgrade to
+    // `__unverified_ancestry__:reserved_client_trace` instead of keeping `orch-subagent-1`.
+    let mut cfg = offline_cfg(&root, &ws, None, false);
+    cfg.env_origin_trace_id = Some("orch-subagent-1".to_string());
+    let expected = "__unverified_ancestry__:reserved_client_trace";
+
+    for reserved in [
+        "__unverified_ancestry__:spoof",
+        "__reauth__:REAUTH-1",
+        "__reauth_sub__:REAUTH-1:sub",
+    ] {
+        let from_meta = crate::mcp_stdio::resolve_request_origin_trace_id(
+            &cfg,
+            &json!({ "_meta": { "origin_trace_id": reserved } }),
+            &json!({}),
+        )
+        .expect("reserved _meta trace resolves to downgrade sentinel");
+        assert_eq!(
+            from_meta.as_deref(),
+            Some(expected),
+            "reserved _meta `{reserved}` must override env trace"
+        );
+
+        let from_args = crate::mcp_stdio::resolve_request_origin_trace_id(
+            &cfg,
+            &json!({}),
+            &json!({ "origin_trace_id": reserved }),
+        )
+        .expect("reserved args trace resolves to downgrade sentinel");
+        assert_eq!(
+            from_args.as_deref(),
+            Some(expected),
+            "reserved args `{reserved}` must override env trace"
+        );
+
+        assert_eq!(
+            cfg.effective_origin_trace_id(Some(reserved)).as_deref(),
+            Some(expected),
+            "effective_origin_trace_id must preserve reserved downgrade under env trace"
+        );
+    }
+
+    // Non-reserved client trace still respects env precedence (`orch-subagent-1`).
+    assert_eq!(
+        crate::mcp_stdio::resolve_request_origin_trace_id(
+            &cfg,
+            &json!({ "_meta": { "origin_trace_id": "benign-sub" } }),
+            &json!({}),
+        )
+        .unwrap()
+        .as_deref(),
+        Some("orch-subagent-1")
+    );
+    assert_eq!(
+        cfg.effective_origin_trace_id(Some("benign-sub")).as_deref(),
+        Some("orch-subagent-1")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

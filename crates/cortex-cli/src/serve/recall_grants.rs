@@ -6,9 +6,9 @@
 
 use super::{AuthenticatedSession, CortexCoreBackend};
 use crate::ipc::current_euid;
-pub(crate) use crate::ipc::peer_process::{
+use crate::ipc::peer_process::{
     PeerAncestryTier, REAUTH_DEDUP_SCOPE_PREFIX, REAUTH_SUBAGENT_DEDUP_SCOPE_PREFIX,
-    UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
+    UNPRIVILEGED_PEER_TRACE, UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
 };
 use crate::xml_envelope::RecallGrantsVisibility;
 use cortex_sys::proc::ProcInfo;
@@ -92,6 +92,13 @@ pub(crate) fn resolve_session_recall_grants_scope(
     )
 }
 
+fn denied_scope(reason: &str) -> ResolvedRecallGrantsScope {
+    ResolvedRecallGrantsScope {
+        visibility: RecallGrantsVisibility::None,
+        dedup_origin_trace: Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
+    }
+}
+
 pub(crate) fn resolve_session_recall_grants_scope_with_proc_reader<F>(
     session: &AuthenticatedSession,
     grants_dir_opt: Option<&Path>,
@@ -111,12 +118,7 @@ where
         PeerAncestryTier::VerifiedHumanParent => {
             if let Some(trace) = session_trace {
                 if is_reserved_internal_trace_prefix(trace) {
-                    ResolvedRecallGrantsScope {
-                        visibility: RecallGrantsVisibility::None,
-                        dedup_origin_trace: Some(format!(
-                            "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
-                        )),
-                    }
+                    denied_scope("reserved_client_trace")
                 } else {
                     ResolvedRecallGrantsScope {
                         visibility: RecallGrantsVisibility::SubagentReadOnlyOnly,
@@ -131,22 +133,13 @@ where
             } else {
                 ResolvedRecallGrantsScope {
                     visibility: RecallGrantsVisibility::None,
-                    dedup_origin_trace: Some(format!(
-                        "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}unprivileged_peer"
-                    )),
+                    dedup_origin_trace: Some(UNPRIVILEGED_PEER_TRACE.to_string()),
                 }
             }
         }
         PeerAncestryTier::CleanEnvOrphan { root_candidate } => {
-            if let Some(trace) = session_trace
-                && is_reserved_internal_trace_prefix(trace)
-            {
-                return ResolvedRecallGrantsScope {
-                    visibility: RecallGrantsVisibility::None,
-                    dedup_origin_trace: Some(format!(
-                        "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
-                    )),
-                };
+            if session_trace.is_some_and(is_reserved_internal_trace_prefix) {
+                return denied_scope("reserved_client_trace");
             }
             if let Some(att_id) = verify_live_orphan_reauth(
                 root_candidate,
@@ -171,23 +164,13 @@ where
             } else {
                 // Unattested orphan always receives zero grants and ignores any client-supplied
                 // trace when keying `SessionDedupCache` so it can never pollute a subagent bucket.
-                ResolvedRecallGrantsScope {
-                    visibility: RecallGrantsVisibility::None,
-                    dedup_origin_trace: Some(format!(
-                        "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}unattested_orphan"
-                    )),
-                }
+                denied_scope("unattested_orphan")
             }
         }
         PeerAncestryTier::QuarantinedSubagent { trace_id } => {
             let effective = session_trace.unwrap_or_else(|| trace_id.trim());
             if effective.is_empty() || is_reserved_internal_trace_prefix(effective) {
-                ResolvedRecallGrantsScope {
-                    visibility: RecallGrantsVisibility::None,
-                    dedup_origin_trace: Some(format!(
-                        "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_trace"
-                    )),
-                }
+                denied_scope("reserved_trace")
             } else {
                 ResolvedRecallGrantsScope {
                     visibility: RecallGrantsVisibility::SubagentReadOnlyOnly,
@@ -195,10 +178,7 @@ where
                 }
             }
         }
-        PeerAncestryTier::Unverified { reason } => ResolvedRecallGrantsScope {
-            visibility: RecallGrantsVisibility::None,
-            dedup_origin_trace: Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
-        },
+        PeerAncestryTier::Unverified { reason } => denied_scope(reason),
     }
 }
 

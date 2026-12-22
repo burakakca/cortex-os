@@ -30,9 +30,8 @@ use crate::adr::split_markdown_frontmatter;
 use crate::grants::GrantCallerIdentity;
 use crate::harnesses::io_safe::{read_regular_utf8_nofollow, verify_dir_chain_nofollow};
 use crate::ipc::constant_time_eq;
-use crate::ipc::peer_process::is_reserved_internal_trace_prefix;
+use crate::ipc::peer_process::{UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix};
 use crate::serve::monotonic_iso8601_utc;
-use crate::serve::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX;
 use crate::xml_envelope::{
     ActiveGrantItem, LoadedRecallGrants, RecallEnvelopeData, RecallGrantsVisibility,
     RecallNodeItem, generate_csprng_nonce_128, load_recall_grants_for_workspace_with_visibility,

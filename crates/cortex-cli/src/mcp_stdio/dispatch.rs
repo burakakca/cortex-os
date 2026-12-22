@@ -10,6 +10,9 @@ use super::{
     MCP_SERVER_INSTRUCTIONS, McpBridgeConfig, cap_steelman_response_axioms,
     format_auth_or_protocol_error_with_hash_probe,
 };
+use crate::ipc::peer_process::{
+    UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
+};
 use crate::ipc::{
     ClientConnectOptions, HookConnectError, IpcClient, RequestAccessRequest, SocraticRequest,
     SteelmanRequest, TeachRuleRequest,
@@ -18,30 +21,25 @@ use serde_json::{json, Value};
 
 pub use super::manifest::mcp_tools_manifest;
 
-/// Resolve `origin_trace_id` across env (`CORTEX_ORIGIN_TRACE_ID` always takes precedence),
-/// `_meta.origin_trace_id`, and `arguments.origin_trace_id` without empty `_meta` shadowing `args` (`#62`).
+/// Resolve `origin_trace_id` across env (`CORTEX_ORIGIN_TRACE_ID` always takes precedence for
+/// normal traces), `_meta.origin_trace_id`, and `arguments.origin_trace_id` without empty `_meta`
+/// shadowing `args` (`#62`). Any reserved internal prefix from any source unconditionally downgrades
+/// to `__unverified_ancestry__:reserved_client_trace` (`ADR-20261222-29EB87`).
 pub fn resolve_request_origin_trace_id(
     cfg: &McpBridgeConfig,
     params: &Value,
     args: &Value,
 ) -> Result<Option<String>, String> {
-    if let Some(env_id) = cfg
+    let env_id = cfg
         .env_origin_trace_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(Some(env_id.to_string()));
-    }
+        .filter(|s| !s.is_empty());
     let meta_id = match params.pointer("/_meta/origin_trace_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
             let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
+            if trimmed.is_empty() { None } else { Some(trimmed) }
         }
         Some(_) => {
             return Err("PermissionDenied: _meta.origin_trace_id must be a string".to_string());
@@ -51,16 +49,23 @@ pub fn resolve_request_origin_trace_id(
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
             let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
+            if trimmed.is_empty() { None } else { Some(trimmed) }
         }
         Some(_) => {
             return Err("PermissionDenied: arguments.origin_trace_id must be a string".to_string());
         }
     };
+    if env_id.is_some_and(is_reserved_internal_trace_prefix)
+        || meta_id.is_some_and(is_reserved_internal_trace_prefix)
+        || arg_id.is_some_and(is_reserved_internal_trace_prefix)
+    {
+        return Ok(Some(format!(
+            "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
+        )));
+    }
+    if let Some(env_id) = env_id {
+        return Ok(Some(env_id.to_string()));
+    }
     match (meta_id, arg_id) {
         (Some(m), Some(a)) if m != a => Err(format!(
             "PermissionDenied: conflicting origin_trace_id between _meta (`{m}`) and arguments (`{a}`)"

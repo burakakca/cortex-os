@@ -374,3 +374,81 @@ fn validate_hello_frame_downgrades_reserved_internal_prefixes_to_unverified() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn resolve_hello_peer_session_tier_enforces_os_precedence_and_reserved_downgrades() {
+    let orphan_root = cortex_sys::proc::ProcInfo {
+        pid: 1660,
+        ppid: 1,
+        pgid: 1660,
+        sid: 1660,
+        uid: crate::ipc::current_euid(),
+        exe_path: Some("/Users/alice/.local/bin/agy".to_string()),
+        comm: Some("agy".to_string()),
+        has_controlling_tty: false,
+        start_time_token: Some(123_456),
+    };
+
+    // 1. CleanEnvOrphan without client trace stays CleanEnvOrphan (`origin_trace_id = None`, unprivileged).
+    let (tier, trace, priv_ok) = resolve_hello_peer_session_tier(
+        PeerAncestryTier::CleanEnvOrphan {
+            root_candidate: orphan_root.clone(),
+        },
+        None,
+    );
+    assert!(matches!(tier, PeerAncestryTier::CleanEnvOrphan { .. }));
+    assert_eq!(trace, None);
+    assert!(!priv_ok);
+
+    // 2. CleanEnvOrphan with spoofed non-reserved trace preserves CleanEnvOrphan + client trace (never upgrades).
+    let (tier, trace, priv_ok) = resolve_hello_peer_session_tier(
+        PeerAncestryTier::CleanEnvOrphan {
+            root_candidate: orphan_root.clone(),
+        },
+        Some("forged-sub".to_string()),
+    );
+    assert!(matches!(tier, PeerAncestryTier::CleanEnvOrphan { .. }));
+    assert_eq!(trace.as_deref(), Some("forged-sub"));
+    assert!(!priv_ok);
+
+    // 3. Reserved prefix under CleanEnvOrphan, QuarantinedSubagent, or VerifiedHumanParent
+    //    unconditionally downgrades to Unverified (`reserved_client_trace`).
+    for os_tier in [
+        PeerAncestryTier::CleanEnvOrphan {
+            root_candidate: orphan_root,
+        },
+        PeerAncestryTier::QuarantinedSubagent {
+            trace_id: "orch-1".to_string(),
+        },
+        PeerAncestryTier::VerifiedHumanParent,
+    ] {
+        let (tier, trace, priv_ok) =
+            resolve_hello_peer_session_tier(os_tier, Some("__reauth__:REAUTH-1".to_string()));
+        assert!(matches!(
+            tier,
+            PeerAncestryTier::Unverified { ref reason } if reason == "reserved_client_trace"
+        ));
+        assert_eq!(
+            trace.as_deref(),
+            Some("__unverified_ancestry__:reserved_client_trace")
+        );
+        assert!(!priv_ok);
+    }
+
+    // 4. OS Unverified takes precedence over client trace.
+    let (tier, trace, priv_ok) = resolve_hello_peer_session_tier(
+        PeerAncestryTier::Unverified {
+            reason: "depth_exceeded".to_string(),
+        },
+        Some("forged-sub".to_string()),
+    );
+    assert!(matches!(
+        tier,
+        PeerAncestryTier::Unverified { ref reason } if reason == "depth_exceeded"
+    ));
+    assert_eq!(
+        trace.as_deref(),
+        Some("__unverified_ancestry__:depth_exceeded")
+    );
+    assert!(!priv_ok);
+}

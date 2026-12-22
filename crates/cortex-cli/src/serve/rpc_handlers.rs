@@ -421,8 +421,7 @@ impl RecallBackend for CortexCoreBackend {
 }
 
 pub(crate) use super::recall_grants::{
-    UNVERIFIED_ANCESTRY_TRACE_PREFIX, resolve_daemon_grants_dir_and_home,
-    resolve_session_recall_grants_scope,
+    resolve_daemon_grants_dir_and_home, resolve_session_recall_grants_scope,
 };
 #[cfg(test)]
 pub(crate) use super::recall_grants::resolve_session_recall_grants_visibility;
@@ -3070,7 +3069,10 @@ mod tests {
             canonical_workspace_root: ws_canon.clone(),
             bound_namespace: ns.clone(),
             effective_egress_mode: "cloud_llm",
-            origin_trace_id: Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}no-ancestry")),
+            origin_trace_id: Some(format!(
+                "{}no-ancestry",
+                crate::ipc::peer_process::UNVERIFIED_ANCESTRY_TRACE_PREFIX
+            )),
             peer_pid: Some(std::process::id()),
             peer_privilege_verified: false,
             peer_tier: crate::ipc::peer_process::PeerAncestryTier::Unverified {

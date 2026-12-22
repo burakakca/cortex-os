@@ -459,7 +459,7 @@ fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail
     .expect_err("payloadless MODIFY_CONSTITUTIONAL must fail");
     assert_eq!(mc_code, "INVALID_HITL_ACTION");
 
-    // Reject subagent on challenge
+    // Reject subagent and CleanEnvOrphan on Tier-A promote challenge
     let (sub_code, sub_msg) = handle_promote_challenge(
         &daemon_state,
         &subagent_session,
@@ -474,6 +474,20 @@ fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail
     .expect_err("subagent challenge must fail");
     assert_eq!(sub_code, "PERMISSION_DENIED");
     assert!(sub_msg.contains("SelfCorroborationForbidden"));
+
+    let (orphan_ch_code, _) = handle_promote_challenge(
+        &daemon_state,
+        &clean_orphan_session,
+        self_pid,
+        &challenges,
+        &PromoteChallengeRequest {
+            mutation_id: taught.mutation_id.clone(),
+            action_kind: None,
+            target_sensitivity: None,
+        },
+    )
+    .expect_err("CleanEnvOrphan challenge must fail");
+    assert_eq!(orphan_ch_code, "PERMISSION_DENIED");
 
     let issue_local_ch = |include_pin: bool| {
         challenges

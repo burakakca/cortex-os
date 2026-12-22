@@ -296,7 +296,15 @@ if p2 > 0:
     os._exit(0)
 
 os.setsid()
-signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
+children = []
+def _cleanup(*_):
+    for ch in children:
+        try:
+            ch.terminate()
+        except Exception:
+            pass
+    os._exit(0)
+signal.signal(signal.SIGALRM, _cleanup)
 signal.alarm(15)
 
 deadline = time.monotonic() + 2.0
@@ -312,7 +320,7 @@ os.replace(pid_tmp, pid_dst)
 seq = 0
 while True:
     if os.path.exists(os.path.join(ctrl, "stop")):
-        os._exit(0)
+        _cleanup()
     req_path = os.path.join(ctrl, f"req_{seq}.json")
     if not os.path.exists(req_path):
         time.sleep(0.01)
@@ -325,7 +333,18 @@ while True:
     for env_key, env_val in req.get("env", {}).items():
         env[env_key] = env_val
     stdin_data = req.get("stdin")
-    if req.get("mode") == "tainted_grandchild":
+    if req.get("mode") == "spawn_sleeper":
+        ch = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            cwd=req["cwd"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        children.append(ch)
+        resp = {"code": 0, "stdout": str(ch.pid), "stderr": ""}
+    elif req.get("mode") == "tainted_grandchild":
         taint_env = dict(env)
         taint_env["CORTEX_ORIGIN_TRACE_ID"] = req["taint_trace"]
         child_code = (
@@ -471,6 +490,15 @@ while True:
             stdout: v["stdout"].as_str().unwrap_or("").to_string(),
             stderr: v["stderr"].as_str().unwrap_or("").to_string(),
         }
+    }
+
+    fn spawn_live_child(&mut self, cwd: &Path, home: &Path, cortex_home: &Path) -> u32 {
+        let res = self.dispatch("spawn_sleeper", &[], cwd, home, cortex_home, &[], None, None);
+        assert_eq!(res.code, 0, "spawn_sleeper failed: {}", res.stderr);
+        res.stdout
+            .trim()
+            .parse::<u32>()
+            .expect("parse live child PID")
     }
 
     fn run_cortex(
@@ -2313,6 +2341,109 @@ fn adr_20261222_29eb87_detached_orphan_mcp_stdio_offline_monotonic_and_tier_c_ga
     let ctrl_dir = cortex_home.join("orphan-ctrl-mcp");
     let mut orphan = DetachedOrphanHelper::spawn(&ctrl_dir, &home, &cortex_home);
 
+    // 0. Live OS `validate_hello_frame_with_peer` on the real detached PID-1 orphan classifies
+    //    it as `CleanEnvOrphan { root_candidate.pid == orphan.pid }` for both `None` and spoofed
+    //    `HelloFrame.origin_trace_id`, and unconditionally downgrades reserved prefixes to `Unverified`.
+    let token_path = cortex_home.join("ws_cap_orphan_hello.token");
+    let ws_cap_token = ensure_ws_cap_token_at_path(&token_path).expect("ws_cap token");
+    let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+    let backend = Arc::new(
+        CortexCoreBackend::new(engine)
+            .with_home_dir(&home)
+            .with_cortex_home(&cortex_home),
+    );
+    let active_model_id = backend.active_model_id().to_string();
+    let ws_canon = fs::canonicalize(&ws).unwrap();
+    let ws_clone = ws_canon.clone();
+    let tok_clone = token_path.clone();
+    let hello_state = DaemonState::new(
+        DaemonConfig {
+            socket_path: missing_sock.clone(),
+            expected_version: PROTOCOL_VERSION.to_string(),
+            expected_build_hash: compute_binary_build_hash().to_string(),
+            ..DaemonConfig::default()
+        },
+        backend,
+        Arc::new(move |_: &Path| Ok((ws_clone.clone(), tok_clone.clone()))),
+    );
+    let hop1_creds = cortex_cli::ipc::peer_process::PeerCredentials {
+        uid: cortex_cli::ipc::current_euid(),
+        pid: Some(orphan.pid),
+    };
+    let live_child_pid = orphan.spawn_live_child(&ws, &home, &cortex_home);
+    let orphan_creds = cortex_cli::ipc::peer_process::PeerCredentials {
+        uid: cortex_cli::ipc::current_euid(),
+        pid: Some(live_child_pid),
+    };
+    let mk_hello = |trace: Option<&str>| HelloFrame {
+        version: PROTOCOL_VERSION.to_string(),
+        build_hash: compute_binary_build_hash().to_string(),
+        schema_version: SCHEMA_VERSION.to_string(),
+        model_id: active_model_id.clone(),
+        canonical_workspace_root: ws_canon.to_string_lossy().into_owned(),
+        ws_cap_token: ws_cap_token.clone(),
+        egress_mode: Some("cloud_llm".to_string()),
+        origin_trace_id: trace.map(ToOwned::to_owned),
+    };
+    // Direct hop-1 reparented peer (`orphan.pid` with `ppid == 1`) fails closed to `Unverified`.
+    let hop1_sess = cortex_cli::serve::lifecycle::validate_hello_frame_with_peer(
+        &mk_hello(None),
+        &hello_state,
+        Some(hop1_creds),
+    )
+    .expect("hop-1 orphan HELLO");
+    assert!(
+        matches!(
+            hop1_sess.peer_tier,
+            cortex_cli::ipc::peer_process::PeerAncestryTier::Unverified { .. }
+        ),
+        "hop-1 reparented peer must fail closed to Unverified, got {:?}",
+        hop1_sess.peer_tier
+    );
+
+    // Child spawned by the detached PID-1 root (`live_child_pid` -> `orphan.pid` -> PID 1)
+    // classifies as `CleanEnvOrphan { root_candidate.pid == orphan.pid }`!
+    let live_orphan_sess = cortex_cli::serve::lifecycle::validate_hello_frame_with_peer(
+        &mk_hello(None),
+        &hello_state,
+        Some(orphan_creds),
+    )
+    .expect("live orphan HELLO");
+    assert!(
+        matches!(
+            &live_orphan_sess.peer_tier,
+            cortex_cli::ipc::peer_process::PeerAncestryTier::CleanEnvOrphan { root_candidate }
+                if root_candidate.pid == orphan.pid
+        ),
+        "live detached orphan child PID must classify as CleanEnvOrphan(orphan.pid), got {:?}",
+        live_orphan_sess.peer_tier
+    );
+    assert!(!live_orphan_sess.allows_tier_a_human_admin());
+    assert!(live_orphan_sess.allows_tier_c_provisional_input());
+
+    let spoof_hello_sess = cortex_cli::serve::lifecycle::validate_hello_frame_with_peer(
+        &mk_hello(Some("forged-sub")),
+        &hello_state,
+        Some(orphan_creds),
+    )
+    .expect("spoofed orphan HELLO");
+    assert!(matches!(
+        spoof_hello_sess.peer_tier,
+        cortex_cli::ipc::peer_process::PeerAncestryTier::CleanEnvOrphan { .. }
+    ));
+    assert!(!spoof_hello_sess.allows_tier_c_provisional_input());
+
+    let reserved_hello_sess = cortex_cli::serve::lifecycle::validate_hello_frame_with_peer(
+        &mk_hello(Some("__reauth__:REAUTH-1")),
+        &hello_state,
+        Some(orphan_creds),
+    )
+    .expect("reserved orphan HELLO");
+    assert!(matches!(
+        reserved_hello_sess.peer_tier,
+        cortex_cli::ipc::peer_process::PeerAncestryTier::Unverified { .. }
+    ));
+
     // 1. Unattested detached PID-1 orphan calling offline `mcp-stdio` `recall_context`
     //    with spoofed `params._meta.origin_trace_id = "forged-sub"` MUST receive `0` active grants!
     let spoof_recall = orphan.run_cortex(
@@ -2350,8 +2481,44 @@ fn adr_20261222_29eb87_detached_orphan_mcp_stdio_offline_monotonic_and_tier_c_ga
         spoof_recall.stdout
     );
 
-    // 2. CleanEnvOrphan calling `cortex_request_access` offline via `mcp-stdio` SUCCEEDS
-    //    (`ensure_tier_c_provisional_process` admits CleanEnvOrphan for Tier-C PROVISIONAL staging).
+    // 1b. Tainted subagent spoofing `_meta.origin_trace_id = "__reauth__:REAUTH-1"` on offline
+    //     `mcp-stdio` `recall_context` MUST downgrade to `Unverified`/`None` (0 active grants)!
+    let sub_res_recall = orphan.run_tainted_grandchild(
+        &["mcp-stdio", "--workspace", &ws_str, "--socket", &sock_str],
+        &ws,
+        &home,
+        &cortex_home,
+        "orch-sub-reserved-spoof",
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "_meta": { "origin_trace_id": "__reauth__:REAUTH-1" },
+                "name": "recall_context",
+                "arguments": { "query": "SQL workflow parameters" }
+            }
+        })),
+    );
+    assert_eq!(
+        sub_res_recall.code, 0,
+        "tainted mcp-stdio offline recall exited non-zero: stderr={}",
+        sub_res_recall.stderr
+    );
+    let sub_res_json: Value = serde_json::from_str(sub_res_recall.stdout.trim())
+        .expect("parse tainted reserved-prefix recall JSON-RPC reply");
+    assert_eq!(
+        sub_res_json["result"]["structuredContent"]["active_grants_count"], 0,
+        "tainted subagent spoofing reserved _meta prefix must receive 0 grants offline: {sub_res_json}"
+    );
+    assert!(
+        !sub_res_recall.stdout.contains(&sub_ro_grant.grant_id),
+        "tainted subagent spoofing reserved prefix leaked seeded grant: {}",
+        sub_res_recall.stdout
+    );
+
+    // 2. CleanEnvOrphan calling `cortex_request_access` offline via `mcp-stdio` SUCCEEDS, and
+    //    calling `cortex_teach_rule` passes the Tier-C process gate (not `-32001`).
     let orphan_req = orphan.run_cortex(
         &["mcp-stdio", "--workspace", &ws_str, "--socket", &sock_str],
         &ws,
@@ -2382,6 +2549,32 @@ fn adr_20261222_29eb87_detached_orphan_mcp_stdio_offline_monotonic_and_tier_c_ga
     assert!(
         req_json.get("error").is_none(),
         "CleanEnvOrphan must succeed on Tier-C cortex_request_access via mcp-stdio: {req_json}"
+    );
+
+    let orphan_teach = orphan.run_cortex(
+        &["mcp-stdio", "--workspace", &ws_str, "--socket", &sock_str],
+        &ws,
+        &home,
+        &cortex_home,
+        &[],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "cortex_teach_rule",
+                "arguments": {
+                    "title": "Detached orphan rule",
+                    "body": "Must pass Tier-C process gate on CleanEnvOrphan."
+                }
+            }
+        })),
+    );
+    let teach_json: Value = serde_json::from_str(orphan_teach.stdout.trim())
+        .expect("parse offline mcp-stdio teach_rule JSON-RPC reply");
+    assert_ne!(
+        teach_json["error"]["code"], -32001,
+        "CleanEnvOrphan must NOT be rejected with PermissionDenied (-32001) on cortex_teach_rule: {teach_json}"
     );
 
     // 3. Passing `_meta.origin_trace_id` or tainted `CORTEX_ORIGIN_TRACE_ID` MUST deny

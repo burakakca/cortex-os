@@ -5,11 +5,10 @@
 
 mod dispatch;
 
-use super::rpc_handlers::UNVERIFIED_ANCESTRY_TRACE_PREFIX;
 use super::{AuthenticatedSession, DaemonConfig, DaemonState};
 use crate::ipc::peer_process::{
-    PeerAncestryTier, PeerCredentials, classify_peer_ancestry_tier, inspect_peer_process_ancestry,
-    is_reserved_internal_trace_prefix,
+    PeerAncestryTier, PeerCredentials, UNVERIFIED_ANCESTRY_TRACE_PREFIX,
+    classify_peer_ancestry_tier, inspect_peer_process_ancestry, is_reserved_internal_trace_prefix,
 };
 use crate::ipc::{
     activate_launchd_listener, bind_unix_socket_0600, bind_unix_socket_0600_locked,
@@ -210,83 +209,8 @@ pub fn validate_hello_frame_with_peer(
         },
     };
 
-    // OS ancestry verdict takes strict precedence over client-supplied trace so an unverified or
-    // unattested peer can NEVER spoof `HelloFrame.origin_trace_id` (or reserved internal prefixes)
-    // to gain subagent grants or collide on `SessionDedupCache` keys (`ADR-0027`, `ADR-20261222-29EB87`).
-    let (peer_tier, origin_trace_id, peer_privilege_verified) = match os_tier {
-        PeerAncestryTier::Unverified { reason } => (
-            PeerAncestryTier::Unverified {
-                reason: reason.clone(),
-            },
-            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
-            false,
-        ),
-        PeerAncestryTier::QuarantinedSubagent { trace_id } => {
-            if client_trace
-                .as_deref()
-                .is_some_and(is_reserved_internal_trace_prefix)
-                || is_reserved_internal_trace_prefix(&trace_id)
-            {
-                (
-                    PeerAncestryTier::Unverified {
-                        reason: "reserved_client_trace".to_string(),
-                    },
-                    Some(format!(
-                        "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
-                    )),
-                    false,
-                )
-            } else {
-                (
-                    PeerAncestryTier::QuarantinedSubagent {
-                        trace_id: trace_id.clone(),
-                    },
-                    Some(trace_id),
-                    false,
-                )
-            }
-        }
-        PeerAncestryTier::CleanEnvOrphan { root_candidate } => match client_trace {
-            None => (
-                PeerAncestryTier::CleanEnvOrphan { root_candidate },
-                None,
-                false,
-            ),
-            Some(ref t) if is_reserved_internal_trace_prefix(t) => (
-                PeerAncestryTier::Unverified {
-                    reason: "reserved_client_trace".to_string(),
-                },
-                Some(format!(
-                    "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
-                )),
-                false,
-            ),
-            Some(t) => (
-                PeerAncestryTier::CleanEnvOrphan { root_candidate },
-                Some(t),
-                false,
-            ),
-        },
-        PeerAncestryTier::VerifiedHumanParent => match client_trace {
-            None => (PeerAncestryTier::VerifiedHumanParent, None, true),
-            Some(ref t) if is_reserved_internal_trace_prefix(t) => (
-                PeerAncestryTier::Unverified {
-                    reason: "reserved_client_trace".to_string(),
-                },
-                Some(format!(
-                    "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
-                )),
-                false,
-            ),
-            Some(t) => (
-                PeerAncestryTier::QuarantinedSubagent {
-                    trace_id: t.clone(),
-                },
-                Some(t),
-                false,
-            ),
-        },
-    };
+    let (peer_tier, origin_trace_id, peer_privilege_verified) =
+        resolve_hello_peer_session_tier(os_tier, client_trace);
 
     Ok(AuthenticatedSession {
         canonical_workspace_root: resolved_repo_root,
@@ -297,6 +221,67 @@ pub fn validate_hello_frame_with_peer(
         peer_privilege_verified,
         peer_tier,
     })
+}
+
+/// Combine OS peer ancestry verdict with client-supplied `HelloFrame.origin_trace_id` under
+/// strict OS precedence and unconditional reserved-prefix downgrade (`ADR-0027`, `ADR-20261222-29EB87`).
+fn resolve_hello_peer_session_tier(
+    os_tier: PeerAncestryTier,
+    client_trace: Option<String>,
+) -> (PeerAncestryTier, Option<String>, bool) {
+    if let PeerAncestryTier::Unverified { reason } = os_tier {
+        return (
+            PeerAncestryTier::Unverified {
+                reason: reason.clone(),
+            },
+            Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}{reason}")),
+            false,
+        );
+    }
+    let reserved_trace = client_trace
+        .as_deref()
+        .is_some_and(is_reserved_internal_trace_prefix)
+        || matches!(
+            &os_tier,
+            PeerAncestryTier::QuarantinedSubagent { trace_id }
+                if is_reserved_internal_trace_prefix(trace_id)
+        );
+    if reserved_trace {
+        return (
+            PeerAncestryTier::Unverified {
+                reason: "reserved_client_trace".to_string(),
+            },
+            Some(format!(
+                "{UNVERIFIED_ANCESTRY_TRACE_PREFIX}reserved_client_trace"
+            )),
+            false,
+        );
+    }
+    match os_tier {
+        PeerAncestryTier::QuarantinedSubagent { trace_id } => (
+            PeerAncestryTier::QuarantinedSubagent {
+                trace_id: trace_id.clone(),
+            },
+            Some(trace_id),
+            false,
+        ),
+        PeerAncestryTier::CleanEnvOrphan { root_candidate } => (
+            PeerAncestryTier::CleanEnvOrphan { root_candidate },
+            client_trace,
+            false,
+        ),
+        PeerAncestryTier::VerifiedHumanParent => match client_trace {
+            None => (PeerAncestryTier::VerifiedHumanParent, None, true),
+            Some(t) => (
+                PeerAncestryTier::QuarantinedSubagent {
+                    trace_id: t.clone(),
+                },
+                Some(t),
+                false,
+            ),
+        },
+        PeerAncestryTier::Unverified { .. } => unreachable!("Unverified handled above"),
+    }
 }
 
 const MAX_CONCURRENT_DAEMON_CONNS: usize = 128;
