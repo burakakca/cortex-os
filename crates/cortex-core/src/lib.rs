@@ -78,6 +78,7 @@ pub mod schema_v5;
 pub mod scip_assertion;
 pub mod scip_cache;
 pub mod scip_ingest;
+mod scip_ingest_format;
 pub mod scip_prune;
 pub(crate) mod scip_query;
 mod scip_stage;
@@ -461,9 +462,11 @@ pub use db::code_search_store::{
 pub use db::code_search_paths::{resolve_unambiguous_scip_paths_for_pool, resolve_unambiguous_scip_paths_for_query};
 pub type CodeSymbolHit = CodeContextSymbolHit;
 pub use scip_prune::{
-    effective_repo_scip_ceiling, format_compact_scip_relations, format_socratic_code_anchor,
-    is_noisy_stdlib_external_relation, is_sensitive_scip_document_path,
-    resolve_effective_scip_sensitivity, strip_scip_symbol_prefix, truncate_doc_summary_utf8,
+    compact_scip_relation_labels, effective_repo_scip_ceiling, format_compact_scip_relations,
+    format_socratic_code_anchor, is_noisy_stdlib_external_relation,
+    is_sensitive_scip_document_path, resolve_effective_scip_sensitivity, strip_scip_symbol_prefix,
+    truncate_doc_summary_utf8, truncate_symbol_summary_clean,
+    truncate_symbol_summary_clean_at_limit,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scip_ingest::encode_scip_index_protobuf;
@@ -910,7 +913,7 @@ impl CortexEngine {
     }
 
     /// Execute `recall_context` and wrap the result in a `128-bit` CSPRNG `<cortex_context_<nonce>>`
-    /// XML boundary with full `& < > " '` escaping.
+    /// XML boundary with 5-entity attribute escaping and XML 1.0 §2.4 3-entity text escaping.
     pub fn recall_context_xml(
         &self,
         req: &RecallRequest<'_>,

@@ -208,6 +208,7 @@ fn build_envelope_from_recall(
             kind: s.kind.clone(),
             display_name: s.display_name.clone(),
             doc_summary: s.doc_summary.clone(),
+            outgoing_relations: s.outgoing_relations.clone(),
         })
         .collect();
     (

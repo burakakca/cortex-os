@@ -99,7 +99,7 @@ fn p02_inspect_recall_xml_metrics_reads_active_decisions_and_detects_truncation(
     let clean = "<cortex_context_0123456789abcdef0123456789abcdef>\n\
         <revoked_decisions>\n  <decision uid=\"REV-1\" title=\"Old\">Detail: truncated...</decision>\n</revoked_decisions>\n\
         <active_decisions>\n  <node uid=\"ADR-1\" type=\"DECISION\">\n[ADR-1] Title\n- Complete clause.\n  </node>\n</active_decisions>\n\
-        <code_symbols>\n  <symbol file_path=\"src/a.rs\" symbol=\"s\" kind=\"Function\" display_name=\"f\">doc...</symbol>\n</code_symbols>\n\
+        <code_symbols>\n  <symbol symbol=\"s\">\n[Function] f (src/a.rs)\ndoc...\n  </symbol>\n\n</code_symbols>\n\
         </cortex_context_0123456789abcdef0123456789abcdef>";
     let (active, revoked, scip, truncated, tokens) = inspect_recall_xml_metrics(clean);
     assert_eq!((active, revoked, scip), (1, 1, 1));
@@ -124,6 +124,17 @@ fn p02_inspect_recall_xml_metrics_reads_active_decisions_and_detects_truncation(
     assert!(
         !inspect_recall_xml_metrics(&literal_dots).3,
         "literal `...` in ADR prose must not falsely mark active_decisions truncated"
+    );
+
+    // Literal `truncated="true"` inside an untruncated `<node>` text body (preserved verbatim by
+    // XML 1.0 §2.4 3-entity text escaping) must not falsely trigger active truncation telemetry.
+    let literal_trunc_attr_in_prose = clean.replace(
+        "Complete clause.",
+        "Rely strictly on XML truncated=\"true\" attributes rather than ellipses.",
+    );
+    assert!(
+        !inspect_recall_xml_metrics(&literal_trunc_attr_in_prose).3,
+        "literal truncated=\"true\" inside <node> prose must not falsely mark active_decisions truncated"
     );
 }
 

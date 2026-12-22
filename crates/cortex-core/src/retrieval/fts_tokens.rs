@@ -414,51 +414,7 @@ pub(super) fn title_contains_code_token_on_boundaries(title: &str, code_word_nor
 /// stray combining dot `U+0307` while avoiding per-token heap allocations).
 #[inline]
 pub(crate) fn lower_token_into(tok: &str, buf: &mut String) {
-    buf.clear();
-    if tok.is_ascii() {
-        buf.reserve(tok.len());
-        for b in tok.bytes() {
-            buf.push(b.to_ascii_lowercase() as char);
-        }
-        return;
-    }
-    if !tok.contains('Σ') {
-        let mut prev_was_i = false;
-        for ch in tok.chars() {
-            if ch == '\u{0307}' && prev_was_i {
-                prev_was_i = false;
-                continue;
-            }
-            if ch == '\u{0130}' {
-                buf.push('i');
-                prev_was_i = true;
-                continue;
-            }
-            for lc in ch.to_lowercase() {
-                if lc == '\u{0307}' && prev_was_i {
-                    prev_was_i = false;
-                    continue;
-                }
-                buf.push(lc);
-                prev_was_i = lc == 'i';
-            }
-        }
-    } else {
-        let lowered = if !tok.contains('\u{0130}') {
-            tok.to_lowercase()
-        } else {
-            tok.replace('\u{0130}', "i").to_lowercase()
-        };
-        let mut prev_was_i = false;
-        for ch in lowered.chars() {
-            if ch == '\u{0307}' && prev_was_i {
-                prev_was_i = false;
-                continue;
-            }
-            buf.push(ch);
-            prev_was_i = ch == 'i';
-        }
-    }
+    crate::util::lower_token_into(tok, buf);
 }
 
 /// Returns `true` when `raw_query` explicitly cites `uid` on non-identifier token boundaries

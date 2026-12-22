@@ -19,6 +19,8 @@ pub(super) const FTS_DEFS_FALLBACK_SQL: &str = "SELECT s.file_path, s.symbol, s.
        AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
        AND s.symbol NOT LIKE 'local %'
        AND s.symbol NOT LIKE '%/impl#[%]'
+       AND s.symbol NOT LIKE '% impl#[%]'
+       AND s.symbol NOT LIKE 'impl#[%]'
        AND NOT (lower(s.display_name) = 'crate'
          AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
      ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
@@ -31,6 +33,8 @@ pub(super) const SYM_PRIMARY_LIKE_SQL: &str = "SELECT file_path, symbol, kind, d
        AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
        AND symbol NOT LIKE 'local %'
        AND symbol NOT LIKE '%/impl#[%]'
+       AND symbol NOT LIKE '% impl#[%]'
+       AND symbol NOT LIKE 'impl#[%]'
        AND NOT (lower(display_name) = 'crate'
          AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
        AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
@@ -44,6 +48,8 @@ pub(super) const SYM_DEFS_LIKE_SQL: &str = "SELECT file_path, symbol, kind, disp
        AND kind NOT IN ('Reference', 'Local', 'Parameter')
        AND symbol NOT LIKE 'local %'
        AND symbol NOT LIKE '%/impl#[%]'
+       AND symbol NOT LIKE '% impl#[%]'
+       AND symbol NOT LIKE 'impl#[%]'
        AND NOT (lower(display_name) = 'crate'
          AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
        AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
@@ -59,11 +65,45 @@ pub(super) const SELECT_OUTGOING_RELS_SQL: &str = "SELECT r.rel_kind, r.dst_file
      WHERE r.namespace = ?1
        AND r.src_file_path = ?2
        AND r.src_symbol = ?3
+       AND r.dst_symbol NOT LIKE 'local %'
        AND (?4 = 'strictly_local'
             OR (r.dst_file_path = '<external>' AND dst.sensitivity IS NULL)
             OR dst.sensitivity IN ('public', 'shareable'))
      ORDER BY
-       CASE WHEN r.dst_file_path != '<external>' THEN 0 ELSE 1 END ASC,
+       CASE
+         WHEN r.dst_file_path != '<external>' THEN 0
+         WHEN lower(r.dst_symbol) LIKE 'rust-analyzer cargo core %'
+           OR lower(r.dst_symbol) LIKE 'rust-analyzer cargo alloc %'
+           OR lower(r.dst_symbol) LIKE 'rust-analyzer cargo std %'
+           OR lower(r.dst_symbol) LIKE 'rust-analyzer cargo proc\\_macro %' ESCAPE '\\'
+           OR lower(r.dst_symbol) LIKE 'rust-analyzer cargo test %'
+           OR lower(r.dst_symbol) LIKE 'rust-analyzer cargo std\\_detect %' ESCAPE '\\'
+           OR lower(r.dst_symbol) LIKE 'scip-rust cargo core %'
+           OR lower(r.dst_symbol) LIKE 'scip-rust cargo alloc %'
+           OR lower(r.dst_symbol) LIKE 'scip-rust cargo std %'
+           OR lower(r.dst_symbol) LIKE 'scip-rust cargo proc\\_macro %' ESCAPE '\\'
+           OR lower(r.dst_symbol) LIKE 'scip-rust cargo test %'
+           OR lower(r.dst_symbol) LIKE 'scip-rust cargo std\\_detect %' ESCAPE '\\'
+           OR lower(r.dst_symbol) LIKE '%rust-lang/rust/library/core%'
+           OR lower(r.dst_symbol) LIKE '%rust-lang/rust/library/alloc%'
+           OR lower(r.dst_symbol) LIKE '%rust-lang/rust/library/std%'
+           OR lower(r.dst_symbol) LIKE 'core/%'
+           OR lower(r.dst_symbol) LIKE 'alloc/%'
+           OR lower(r.dst_symbol) LIKE 'std/%'
+           OR lower(r.dst_symbol) LIKE 'std::%'
+           OR lower(r.dst_symbol) LIKE 'scip-python python stdlib %'
+           OR (lower(r.dst_symbol) LIKE 'scip-python python python %' AND lower(r.dst_symbol) LIKE '% builtins/%')
+           OR lower(r.dst_symbol) LIKE 'builtins/%'
+           OR lower(r.dst_symbol) LIKE '%/builtins/%'
+           OR lower(r.dst_symbol) LIKE 'scip-go gomod github.com/golang/go %'
+           OR lower(r.dst_symbol) LIKE 'scip-go gomod std %'
+           OR lower(r.dst_symbol) LIKE 'builtin/%'
+           OR (lower(r.dst_symbol) LIKE '%lib.es%' AND lower(r.dst_symbol) LIKE '%.d.ts%')
+           OR (lower(r.dst_symbol) LIKE '%lib.dom%' AND lower(r.dst_symbol) LIKE '%.d.ts%')
+           OR lower(r.dst_symbol) LIKE '%typescript/lib/lib.%'
+         THEN 2
+         ELSE 1
+       END ASC,
        CASE r.rel_kind
          WHEN 'CALLS' THEN 0
          WHEN 'IMPLEMENTS' THEN 1
@@ -72,9 +112,10 @@ pub(super) const SELECT_OUTGOING_RELS_SQL: &str = "SELECT r.rel_kind, r.dst_file
          WHEN 'TYPE_REF' THEN 4
          ELSE 5
        END ASC,
+       CASE WHEN r.dst_file_path != r.src_file_path THEN 0 ELSE 1 END ASC,
        r.dst_file_path ASC,
        r.dst_symbol ASC
-     LIMIT 16";
+     LIMIT 24";
 
 pub(super) fn collect_outgoing_rels(
     rel_stmt: &mut rusqlite::Statement<'_>,
@@ -182,12 +223,7 @@ impl CandidateCollector {
     pub(crate) fn covered_files_lower(&self) -> HashSet<String> {
         self.candidates
             .iter()
-            .map(|cand| {
-                cand.file_path
-                    .trim()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase()
-            })
+            .map(|cand| crate::util::lower_token(&cand.file_path.trim().replace('\\', "/")))
             .collect()
     }
 
@@ -212,27 +248,47 @@ impl CandidateCollector {
 }
 
 /// Build an FTS5 `MATCH` expression joining `tokens` with `OR` (and `AND` within snake_case parts).
+/// Cleans Turkish dotted-`i` (`i\u{0307}` -> `i`), preserves non-precomposable Unicode combining marks,
+/// and emits an `'i'`-folded companion when a part contains Turkish dotless `'ı'` (`U+0131`) so
+/// `unicode61 remove_diacritics 2` matches both dotted and ASCII-transliterated symbol names.
 pub(crate) fn build_combined_fts5_query(
     tokens: &[String],
     allow_prefix_for: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let mut token_clauses = Vec::with_capacity(tokens.len());
+    let mut norm_buf = String::with_capacity(32);
     for tok in tokens {
-        let parts: Vec<&str> = tok
+        crate::util::lower_token_into(tok, &mut norm_buf);
+        let parts: Vec<&str> = norm_buf
             .split('_')
-            .filter(|part| !part.is_empty() && part.chars().all(char::is_alphanumeric))
+            .filter(|part| {
+                !part.is_empty()
+                    && part.chars().any(char::is_alphanumeric)
+                    && part
+                        .chars()
+                        .all(|ch| crate::util::is_unicode_token_char(ch, false))
+            })
             .collect();
         if parts.is_empty() {
             continue;
         }
         let tok_prefix = allow_prefix_for(tok);
+        let format_part = |p: &str| {
+            let escaped = p.replace('"', "\"\"");
+            if tok_prefix && p.chars().count() >= 4 {
+                format!("\"{escaped}\"*")
+            } else {
+                format!("\"{escaped}\"")
+            }
+        };
         let part_clauses: Vec<String> = parts
             .iter()
-            .map(|part| {
-                if tok_prefix && part.chars().count() >= 4 {
-                    format!("\"{part}\"*")
+            .map(|&part| {
+                if part.contains('\u{0131}') {
+                    let folded = part.replace('\u{0131}', "i");
+                    format!("({} OR {})", format_part(part), format_part(&folded))
                 } else {
-                    format!("\"{part}\"")
+                    format_part(part)
                 }
             })
             .collect();
@@ -249,16 +305,18 @@ pub(crate) fn build_combined_fts5_query(
     }
 }
 
-/// Language-agnostic SCIP symbol kind priority tier (`DF-317-04`):
+/// Language-agnostic SCIP symbol kind priority tier:
 /// - `0`: primary code definitions (`Function`, `Method`, `Constructor`, `Macro`, `Struct`,
-///   `Class`, `Trait`, `Interface`, `Enum`, `Type`, `TypeAlias`)
+///   `Class`, `Trait`, `Interface`, `Protocol`, `TypeClass`, `Enum`, `Union`, `Type`,
+///   `TypeAlias`, `AssociatedType`)
 /// - `1`: member/value declarations (`EnumMember`, `Property`, `Symbol`)
 /// - `2`: constants and structural containers (`Constant`, `Module`, `Namespace`, `Package`,
 ///   `File`, `UnspecifiedKind`, `TypeParameter`, etc.)
 pub(crate) fn scip_kind_priority_tier(kind: &str) -> u8 {
     match kind.trim() {
         "Function" | "Method" | "Constructor" | "Macro" | "Struct" | "Class" | "Trait"
-        | "Interface" | "Enum" | "Type" | "TypeAlias" => 0,
+        | "Interface" | "Protocol" | "TypeClass" | "Enum" | "Union" | "Type" | "TypeAlias"
+        | "AssociatedType" => 0,
         "EnumMember" | "Property" | "Symbol" => 1,
         _ => 2,
     }
@@ -472,8 +530,8 @@ fn should_collapse_same_name_pair(
     {
         return false;
     }
-    let fp_a = normalize_rel_path(&a.file_path).to_ascii_lowercase();
-    let fp_b = normalize_rel_path(&b.file_path).to_ascii_lowercase();
+    let fp_a = crate::util::lower_token(&normalize_rel_path(&a.file_path));
+    let fp_b = crate::util::lower_token(&normalize_rel_path(&b.file_path));
     if fp_a != fp_b
         && spec.matches_explicit_path(&a.file_path)
         && spec.matches_explicit_path(&b.file_path)
@@ -562,7 +620,7 @@ fn dedup_wrapper_impl_near_duplicates(
     let mut by_name: BTreeMap<String, Vec<RankedCodeCandidate>> = BTreeMap::new();
     let mut out = Vec::with_capacity(candidates.len());
     for cand in candidates {
-        let key = canonical_dedup_display_name(&cand.display_name).to_ascii_lowercase();
+        let key = crate::util::lower_token(canonical_dedup_display_name(&cand.display_name));
         if key.is_empty() {
             out.push(cand);
         } else {
@@ -607,7 +665,7 @@ fn drain_band_file_diverse(
             let mut progressed = false;
             for (q_idx, queue) in ordered_queues.iter_mut().enumerate() {
                 while let Some(cand) = queue.pop_front() {
-                    let norm_fp = normalize_rel_path(&cand.file_path).to_ascii_lowercase();
+                    let norm_fp = crate::util::lower_token(&normalize_rel_path(&cand.file_path));
                     let is_explicit =
                         spec.explicitly_names_symbol(&cand.symbol, &cand.display_name);
                     let count = per_file_counts.get(&norm_fp).copied().unwrap_or(0);
@@ -1143,6 +1201,212 @@ mod tests {
             cross_crate_out.len(),
             2,
             "distinct crate implementations must not collapse across crate boundaries: {cross_crate_out:?}"
+        );
+    }
+
+    #[test]
+    fn outgoing_rels_prevent_stdlib_starvation_and_prioritize_cross_file_calls() {
+        let pool = crate::db::SqlitePool::open_code_in_memory(1).expect("pool");
+        let conn = pool.acquire().expect("conn");
+
+        let src_fp = "src/service.rs";
+        let src_sym = "rust-analyzer cargo app 0.1.0 service/run().";
+        crate::db::upsert_scip_symbol_for_namespace(
+            &conn,
+            "ns-rel-ord",
+            crate::schema::Sensitivity::Public,
+            &crate::schema::ScipSymbol {
+                file_path: src_fp.to_string(),
+                symbol: src_sym.to_string(),
+                kind: "Function".to_string(),
+                display_name: "run".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("src sym");
+        // Same-file helper (alphabetically earlier file path than z_store.rs)
+        let same_file_helper = "rust-analyzer cargo app 0.1.0 service/aaa_helper().";
+        let cross_file_callee = "rust-analyzer cargo app 0.1.0 z_store/commit().";
+        for (fp, sym, name) in [
+            (src_fp, same_file_helper, "aaa_helper"),
+            ("src/z_store.rs", cross_file_callee, "commit"),
+        ] {
+            crate::db::upsert_scip_symbol_for_namespace(
+                &conn,
+                "ns-rel-ord",
+                crate::schema::Sensitivity::Public,
+                &crate::schema::ScipSymbol {
+                    file_path: fp.to_string(),
+                    symbol: sym.to_string(),
+                    kind: "Function".to_string(),
+                    display_name: name.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("dst sym");
+        }
+        for (dst_fp, dst_sym) in [
+            (src_fp, same_file_helper),
+            ("src/z_store.rs", cross_file_callee),
+            (src_fp, "local 0"),
+        ] {
+            crate::db::upsert_scip_relationship_for_namespace(
+                &conn,
+                "ns-rel-ord",
+                &crate::schema::ScipRelationship {
+                    src_file_path: src_fp.to_string(),
+                    src_symbol: src_sym.to_string(),
+                    dst_file_path: dst_fp.to_string(),
+                    dst_symbol: dst_sym.to_string(),
+                    rel_kind: "CALLS".to_string(),
+                },
+            )
+            .expect("ws rel");
+        }
+        // Flood 20 alphabetically-early alloc/core stdlib externals + 2 third-party crates.
+        for i in 0..20 {
+            crate::db::upsert_scip_relationship_for_namespace(
+                &conn,
+                "ns-rel-ord",
+                &crate::schema::ScipRelationship {
+                    src_file_path: src_fp.to_string(),
+                    src_symbol: src_sym.to_string(),
+                    dst_file_path: "<external>".to_string(),
+                    dst_symbol: format!("rust-analyzer cargo alloc 1.80.0 vec/m_{i:02}()."),
+                    rel_kind: "CALLS".to_string(),
+                },
+            )
+            .expect("alloc rel");
+        }
+        for ext_sym in [
+            "rust-analyzer cargo rusqlite 0.32.0 Connection#prepare().",
+            "rust-analyzer cargo blake3 1.5.0 Hasher#update().",
+        ] {
+            crate::db::upsert_scip_relationship_for_namespace(
+                &conn,
+                "ns-rel-ord",
+                &crate::schema::ScipRelationship {
+                    src_file_path: src_fp.to_string(),
+                    src_symbol: src_sym.to_string(),
+                    dst_file_path: "<external>".to_string(),
+                    dst_symbol: ext_sym.to_string(),
+                    rel_kind: "CALLS".to_string(),
+                },
+            )
+            .expect("third party rel");
+        }
+
+        let mut stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL).expect("prepare");
+        let rels = collect_outgoing_rels(&mut stmt, "ns-rel-ord", src_fp, src_sym, "cloud_llm")
+            .expect("collect");
+
+        assert!(
+            rels.iter().all(|r| !r.contains("::local ")),
+            "local targets must be excluded in SQL: {rels:?}"
+        );
+        assert!(
+            rels[0].contains("src/z_store.rs"),
+            "cross-file workspace CALLS must sort ahead of same-file helper: {rels:?}"
+        );
+        assert!(
+            rels[1].contains("aaa_helper"),
+            "same-file helper follows cross-file workspace CALLS: {rels:?}"
+        );
+        assert!(
+            rels.iter().any(|r| r.contains("rusqlite"))
+                && rels.iter().any(|r| r.contains("blake3")),
+            "20 alloc externals must never starve third-party crates: {rels:?}"
+        );
+    }
+
+    #[test]
+    fn turkish_dotted_i_and_dotless_i_survive_fts_query_and_coherence() {
+        let pool = crate::db::SqlitePool::open_code_in_memory(1).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        crate::db::ensure_scip_symbols_fts(&conn).expect("fts");
+
+        for (fp, sym, name) in [
+            (
+                "src/islem.rs",
+                "rust-analyzer cargo app 0.1.0 islem/islem_handler().",
+                "islem_handler",
+            ),
+            (
+                "src/sinif.rs",
+                "rust-analyzer cargo app 0.1.0 sinif/sinif_loader().",
+                "sinif_loader",
+            ),
+        ] {
+            crate::db::upsert_scip_symbol_for_namespace(
+                &conn,
+                "ns-tr-q",
+                crate::schema::Sensitivity::Public,
+                &crate::schema::ScipSymbol {
+                    file_path: fp.to_string(),
+                    symbol: sym.to_string(),
+                    kind: "Function".to_string(),
+                    display_name: name.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("seed");
+        }
+
+        // Turkish uppercase İ and pre-decomposed i\u{0307} must survive tokenization and FTS5.
+        let spec_tr = analyze_code_search_query("İşlem handler", &[]);
+        assert!(
+            spec_tr.tokens.iter().any(|t| t == "işlem"),
+            "expected clean işlem without U+0307: {:?}",
+            spec_tr.tokens
+        );
+        let fts_tr = build_combined_fts5_query(&spec_tr.tokens, |_| true).expect("fts query");
+        assert!(fts_tr.contains("\"işlem\""));
+
+        let hits_tr = crate::db::search_code_symbols(&conn, "ns-tr-q", "cloud_llm", "İşlem handler", 4)
+            .expect("search İşlem handler");
+        assert!(
+            hits_tr.iter().any(|h| h.display_name == "islem_handler"),
+            "Turkish query must match ASCII symbol through FTS5 + coherence: {hits_tr:?}"
+        );
+
+        let hits_decomposed =
+            crate::db::search_code_symbols(&conn, "ns-tr-q", "cloud_llm", "i\u{0307}şlem_handler", 4)
+                .expect("search i+U+0307");
+        assert!(
+            hits_decomposed
+                .iter()
+                .any(|h| h.display_name == "islem_handler"),
+            "non-precomposable i+U+0307 must stay intact: {hits_decomposed:?}"
+        );
+
+        // Turkish dotless ı (`sınıf`) emits ASCII `i` companion for FTS5 + coherence.
+        let hits_dotless =
+            crate::db::search_code_symbols(&conn, "ns-tr-q", "cloud_llm", "sınıf loader", 4)
+                .expect("search sınıf loader");
+        assert!(
+            hits_dotless.iter().any(|h| h.display_name == "sinif_loader"),
+            "dotless ı query must match ASCII sinif_loader: {hits_dotless:?}"
+        );
+
+        // Exact-case non-ASCII indexed file path (`src/İşlem.rs`) resolves cleanly.
+        crate::db::upsert_scip_symbol_for_namespace(
+            &conn,
+            "ns-tr-q",
+            crate::schema::Sensitivity::Public,
+            &crate::schema::ScipSymbol {
+                file_path: "src/İşlem.rs".to_string(),
+                symbol: "rust-analyzer cargo app 0.1.0 islem_mod/run_turkish().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "run_turkish".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("seed non-ascii path");
+        let hits_path = crate::db::search_code_symbols(&conn, "ns-tr-q", "cloud_llm", "src/İşlem.rs", 4)
+            .expect("search src/İşlem.rs");
+        assert!(
+            hits_path.iter().any(|h| h.file_path == "src/İşlem.rs"),
+            "exact-case non-ASCII file path must resolve: {hits_path:?}"
         );
     }
 }

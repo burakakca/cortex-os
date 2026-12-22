@@ -203,7 +203,12 @@ pub fn inspect_recall_xml_metrics(xml: &str) -> (usize, usize, usize, bool, usiz
         .split_once("<active_decisions>")
         .and_then(|(_, rest)| rest.split_once("</active_decisions>"))
         .map_or("", |(sec, _)| sec);
-    let truncated = active > 0 && active_section.contains("truncated=\"true\"");
+    let truncated = active > 0
+        && active_section.match_indices("<node ").any(|(pos, _)| {
+            active_section[pos..]
+                .split_once('>')
+                .is_some_and(|(open_tag, _)| open_tag.contains("truncated=\"true\""))
+        });
     let tokens_est = cortex_core::estimate_bpe_tokens(xml);
     (active, revoked, scip, truncated, tokens_est)
 }

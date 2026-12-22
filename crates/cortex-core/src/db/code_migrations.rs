@@ -23,11 +23,9 @@ pub const SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL: &str =
          WHERE kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
            AND substr(symbol, 1, 6) != 'local '
            AND instr(symbol, '/tests/') = 0
-           AND NOT (instr(symbol, '/impl#[') > 0 AND substr(symbol, length(symbol), 1) = ']');";
+           AND NOT ((instr(symbol, '/impl#[') > 0 OR instr(symbol, ' impl#[') > 0 OR substr(symbol, 1, 6) = 'impl#[') AND substr(symbol, length(symbol), 1) = ']');";
 
-/// Ensure additive `scip_symbols` lookup and partial covering DF indexes exist and match the
-/// current predicate definition, replacing any older `idx_scip_sym_def_df` predicate in place.
-pub fn ensure_scip_symbol_indexes(conn: &Connection) -> rusqlite::Result<()> {
+fn def_df_index_needs_upgrade(conn: &Connection) -> rusqlite::Result<bool> {
     let existing_def_df_sql: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_scip_sym_def_df'",
@@ -36,11 +34,44 @@ pub fn ensure_scip_symbol_indexes(conn: &Connection) -> rusqlite::Result<()> {
         )
         .optional()
         .map(Option::flatten)?;
-    if existing_def_df_sql
-        .as_deref()
-        .is_some_and(|sql| !sql.contains("'/tests/'") || !sql.contains(", symbol)"))
-    {
-        conn.execute_batch("DROP INDEX IF EXISTS idx_scip_sym_def_df;")?;
+    Ok(existing_def_df_sql.as_deref().is_some_and(|sql| {
+        !sql.contains("'/tests/'")
+            || !sql.contains(", symbol)")
+            || !sql.contains("' impl#['")
+            || !sql.contains("substr(symbol, 1, 6) = 'impl#['")
+    }))
+}
+
+/// Ensure additive `scip_symbols` lookup and partial covering DF indexes exist and match the
+/// current predicate definition, atomically replacing any older `idx_scip_sym_def_df` predicate
+/// under a write lock with post-lock re-check.
+pub fn ensure_scip_symbol_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    if def_df_index_needs_upgrade(conn)? {
+        let use_savepoint = !conn.is_autocommit();
+        conn.execute_batch(if use_savepoint {
+            "SAVEPOINT sp_scip_idx_migrate;"
+        } else {
+            "BEGIN IMMEDIATE;"
+        })?;
+        let res: rusqlite::Result<()> = (|| {
+            if def_df_index_needs_upgrade(conn)? {
+                conn.execute_batch("DROP INDEX IF EXISTS idx_scip_sym_def_df;")?;
+            }
+            conn.execute_batch(SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)
+        })();
+        if let Err(err) = res {
+            let _ = conn.execute_batch(if use_savepoint {
+                "ROLLBACK TO SAVEPOINT sp_scip_idx_migrate; RELEASE SAVEPOINT sp_scip_idx_migrate;"
+            } else {
+                "ROLLBACK;"
+            });
+            return Err(err);
+        }
+        return conn.execute_batch(if use_savepoint {
+            "RELEASE SAVEPOINT sp_scip_idx_migrate;"
+        } else {
+            "COMMIT;"
+        });
     }
     conn.execute_batch(SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)
 }

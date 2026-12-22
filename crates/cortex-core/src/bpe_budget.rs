@@ -773,7 +773,7 @@ mod tests {
         );
         let mut code_sample = BpeSampleCounter::default();
         code_sample.push(
-            "<symbol file_path=\"crates/cortex-core/src/bpe_budget.rs\" kind=\"Function\">#![forbid(unsafe_code)] &amp; O_NOFOLLOW | O_NONBLOCK</symbol>",
+            "<symbol symbol=\"bpe_budget/max_xml_body_bytes().\">\n[Function] max_xml_body_bytes (crates/cortex-core/src/bpe_budget.rs)\n#![forbid(unsafe_code)] &amp; O_NOFOLLOW | O_NONBLOCK\n</symbol>",
         );
         let code_xml_bytes = code_sample.max_xml_body_bytes(1160);
         assert!(

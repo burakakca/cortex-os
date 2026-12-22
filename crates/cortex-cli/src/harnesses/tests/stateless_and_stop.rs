@@ -554,6 +554,7 @@ fn post_budget_dedup_scoped_isolation_and_symbol_doc_updates() {
             kind: "Function".into(),
             display_name: "query_safe".into(),
             doc_summary: Some("v1 doc".into()),
+            ..Default::default()
         }],
         review_reminders: vec![],
         active_grants: vec![],

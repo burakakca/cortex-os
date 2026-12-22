@@ -33,7 +33,7 @@ fn own_identifier_segments(
 }
 
 #[inline]
-fn seg_matches_query_token(seg: &str, tok: &str, use_prefix: bool) -> bool {
+fn seg_matches_query_token_raw(seg: &str, tok: &str, use_prefix: bool) -> bool {
     if seg == tok {
         return true;
     }
@@ -46,6 +46,23 @@ fn seg_matches_query_token(seg: &str, tok: &str, use_prefix: bool) -> bool {
     let seg_len = seg.chars().count();
     let tok_len = tok.chars().count();
     seg_len >= 5 && tok_len > seg_len && tok_len <= seg_len + 4 && tok.starts_with(seg)
+}
+
+#[inline]
+fn seg_matches_query_token(seg: &str, tok: &str, use_prefix: bool) -> bool {
+    if seg_matches_query_token_raw(seg, tok, use_prefix) {
+        return true;
+    }
+    if seg.is_ascii() && tok.is_ascii() {
+        return false;
+    }
+    let mut seg_fold = String::with_capacity(seg.len());
+    let mut tok_fold = String::with_capacity(tok.len());
+    crate::util::fold_diacritics_for_fts_into(seg, &mut seg_fold);
+    crate::util::fold_diacritics_for_fts_into(tok, &mut tok_fold);
+    !seg_fold.is_empty()
+        && !tok_fold.is_empty()
+        && seg_matches_query_token_raw(&seg_fold, &tok_fold, use_prefix)
 }
 
 pub(super) fn candidate_segments(
@@ -116,7 +133,7 @@ fn dotted_parts_meet_coherence(
         let is_compound_member =
             (last.contains('_') && last.chars().count() >= 6) || query_has_camel_member;
         if is_compound_member
-            && (disp_leaf.eq_ignore_ascii_case(last) || sym_leaf_clean == last)
+            && (crate::util::lower_token(disp_leaf) == last || sym_leaf_clean == last)
         {
             return true;
         }
@@ -125,7 +142,7 @@ fn dotted_parts_meet_coherence(
         // AND the penultimate segment matches a symbol or non-ubiquitous path segment.
         if last.chars().count() >= 3
             && prev.chars().count() >= 2
-            && (display_name.eq_ignore_ascii_case(last) || sym_leaf == last)
+            && (crate::util::lower_token(display_name) == last || sym_leaf == last)
             && (symbol_segments.iter().any(|seg| seg == prev)
                 || path_segments.iter().any(|seg| seg == prev))
         {
@@ -411,12 +428,10 @@ impl CodeSearchQuerySpec {
         display_name: &str,
         ubiquitous_path_tokens: &HashSet<String>,
     ) -> bool {
-        let disp_lower = display_name.to_ascii_lowercase();
-        let fp_lower = file_path.trim().replace('\\', "/").to_ascii_lowercase();
+        let disp_lower = crate::util::lower_token(display_name);
+        let fp_lower = crate::util::lower_token(&file_path.trim().replace('\\', "/"));
         let sym_stripped = strip_scip_symbol_prefix(symbol);
-        let sym_clean = sym_stripped
-            .trim_end_matches(['.', '#', '(', ')'])
-            .to_ascii_lowercase();
+        let sym_clean = crate::util::lower_token(sym_stripped.trim_end_matches(['.', '#', '(', ')']));
         let sym_leaf = sym_clean
             .rsplit(['/', '#', ':'])
             .find(|seg| !seg.is_empty())
@@ -572,12 +587,12 @@ impl CodeSearchQuerySpec {
             if self.code_shaped_cores.is_empty() {
                 return false;
             }
-            let disp_lower = display_name.to_ascii_lowercase();
-            let fp_lower = file_path.trim().replace('\\', "/").to_ascii_lowercase();
+            let disp_lower = crate::util::lower_token(display_name);
+            let fp_lower = crate::util::lower_token(&file_path.trim().replace('\\', "/"));
             let fp_fname = fp_lower.rsplit('/').next().unwrap_or(fp_lower.as_str());
-            let sym_clean = strip_scip_symbol_prefix(symbol)
-                .trim_end_matches(['.', '#', '(', ')'])
-                .to_ascii_lowercase();
+            let sym_clean = crate::util::lower_token(
+                strip_scip_symbol_prefix(symbol).trim_end_matches(['.', '#', '(', ')']),
+            );
             let direct_code_match = self.code_shaped_cores.iter().any(|core| {
                 let clean_core = core.trim_end_matches(['.', '#', '(', ')']);
                 clean_core.chars().count() >= 4
@@ -592,7 +607,9 @@ impl CodeSearchQuerySpec {
             }
         }
         if self.is_multiword_non_code_prose || self.is_mixed_long_prompt {
-            return display_name.eq_ignore_ascii_case(&self.raw_trimmed)
+            let exact_disp_match = crate::util::lower_token(display_name)
+                == crate::util::lower_token(&self.raw_trimmed);
+            return exact_disp_match
                 || (self.is_mixed_long_prompt
                     && self.matches_code_shaped_candidate(
                         file_path,
@@ -612,14 +629,16 @@ impl CodeSearchQuerySpec {
             && self.explicit_code_idents.is_empty()
             && self.camel_code_idents.is_empty()
         {
-            let fp_lower = file_path.trim().replace('\\', "/").to_ascii_lowercase();
+            let fp_lower = crate::util::lower_token(&file_path.trim().replace('\\', "/"));
             return self
                 .path_cores
                 .iter()
                 .any(|core| path_core_matches_file_path(core, &fp_lower));
         }
         if self.has_multidot_path {
-            return display_name.eq_ignore_ascii_case(&self.raw_trimmed)
+            let exact_disp_match = crate::util::lower_token(display_name)
+                == crate::util::lower_token(&self.raw_trimmed);
+            return exact_disp_match
                 || self.matches_code_shaped_candidate(
                     file_path,
                     symbol,

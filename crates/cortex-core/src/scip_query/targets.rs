@@ -38,8 +38,8 @@ impl<'a> NormalizedTargetSymbol<'a> {
             file_path,
             symbol,
             display_name,
-            fp_lower: file_path.trim().replace('\\', "/").to_ascii_lowercase(),
-            disp_lower: display_name.trim().to_ascii_lowercase(),
+            fp_lower: crate::util::lower_token(&file_path.trim().replace('\\', "/")),
+            disp_lower: crate::util::lower_token(display_name.trim()),
             sym_clean,
             sym_leaf,
         }
@@ -111,9 +111,9 @@ impl<'a> NormalizedTargetSymbol<'a> {
 }
 
 fn normalize_symbol_leaf(symbol: &str) -> (String, String) {
-    let sym_clean = strip_scip_symbol_prefix(symbol)
-        .trim_end_matches(['.', '#', '(', ')'])
-        .to_ascii_lowercase();
+    let sym_clean = crate::util::lower_token(
+        strip_scip_symbol_prefix(symbol).trim_end_matches(['.', '#', '(', ')']),
+    );
     let sym_leaf = sym_clean
         .rsplit(['/', '#', ':'])
         .find(|seg| !seg.is_empty())
@@ -142,10 +142,11 @@ impl CodeSearchQuerySpec {
                         || (last != needle && prefix.split("::").any(|seg| seg == needle))
                 })
         });
+        let raw_nfc = crate::util::nfc_cow(&self.raw_trimmed);
         in_qualified
-            && !self.raw_trimmed.split_whitespace().any(|raw_word| {
+            && !raw_nfc.split_whitespace().any(|raw_word| {
                 let core = trim_code_word_core(raw_word);
-                !core.contains("::") && !core.contains('/') && core.eq_ignore_ascii_case(needle)
+                !core.contains("::") && !core.contains('/') && crate::util::lower_token(core) == needle
             })
     }
 
@@ -158,10 +159,10 @@ impl CodeSearchQuerySpec {
         if disp_trimmed.is_empty() {
             return false;
         }
-        if disp_trimmed.eq_ignore_ascii_case(&self.raw_trimmed) {
+        let disp_lower = crate::util::lower_token(disp_trimmed);
+        if disp_lower == crate::util::lower_token(&self.raw_trimmed) {
             return true;
         }
-        let disp_lower = disp_trimmed.to_ascii_lowercase();
         let (sym_clean, sym_leaf) = normalize_symbol_leaf(symbol);
 
         for ident in &self.explicit_code_idents {
@@ -307,16 +308,16 @@ impl CodeSearchQuerySpec {
                     .map(ToOwned::to_owned),
             );
         }
-        for raw_word in self.raw_trimmed.split_whitespace() {
-            for sub in raw_word.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
-                if !sub.is_empty()
-                    && primary_fts_tokens
-                        .iter()
-                        .any(|ptok| ptok.eq_ignore_ascii_case(sub))
-                {
-                    let mut segs = Vec::new();
-                    push_alnum_and_camel_segments(sub, &mut segs);
-                    primary_excluded.extend(segs);
+        let raw_nfc = crate::util::nfc_cow(&self.raw_trimmed);
+        for raw_word in raw_nfc.split_whitespace() {
+            for sub in raw_word.split(|ch: char| !crate::util::is_unicode_token_char(ch, true)) {
+                if !sub.is_empty() {
+                    let sub_low = crate::util::lower_token(sub);
+                    if primary_fts_tokens.contains(&sub_low) {
+                        let mut segs = Vec::new();
+                        push_alnum_and_camel_segments(sub, &mut segs);
+                        primary_excluded.extend(segs);
+                    }
                 }
             }
         }
@@ -333,7 +334,7 @@ impl CodeSearchQuerySpec {
                 covered_cores.insert(norm_core.clone());
                 covered_only_tokens.extend(
                     norm_core
-                        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                        .split(|ch: char| !crate::util::is_unicode_token_char(ch, true))
                         .filter(|sub| sub.chars().count() >= 2)
                         .map(ToOwned::to_owned),
                 );
@@ -353,15 +354,17 @@ impl CodeSearchQuerySpec {
         }
 
         let mut non_covered_tokens: HashSet<String> = HashSet::new();
-        for raw_word in self.raw_trimmed.split_whitespace() {
-            let core_lower = trim_code_word_core(raw_word).to_ascii_lowercase();
+        let raw_nfc = crate::util::nfc_cow(&self.raw_trimmed);
+        for raw_word in raw_nfc.split_whitespace() {
+            let core_lower = crate::util::lower_token(trim_code_word_core(raw_word));
             let norm_core = normalize_path_core(&core_lower);
             if covered_cores.contains(&norm_core) || covered_cores.contains(&core_lower) {
                 continue;
             }
-            for sub in raw_word.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
-                if sub.chars().count() >= 2 {
-                    non_covered_tokens.insert(sub.to_lowercase());
+            for sub in raw_word.split(|ch: char| !crate::util::is_unicode_token_char(ch, true)) {
+                let lower = crate::util::lower_token(sub);
+                if lower.chars().count() >= 2 {
+                    non_covered_tokens.insert(lower);
                 }
             }
         }
@@ -388,15 +391,14 @@ impl CodeSearchQuerySpec {
         display_name: &str,
     ) -> bool {
         let disp_trimmed = display_name.trim();
-        let disp_leaf = disp_trimmed
-            .rsplit(']')
-            .next()
-            .unwrap_or(disp_trimmed)
-            .to_ascii_lowercase();
-        let sym_colon = strip_scip_symbol_prefix(symbol)
-            .trim_end_matches(['.', '#', '(', ')'])
-            .replace(['/', '#'], "::")
-            .to_ascii_lowercase();
+        let disp_leaf = crate::util::lower_token(
+            disp_trimmed.rsplit(']').next().unwrap_or(disp_trimmed),
+        );
+        let sym_colon = crate::util::lower_token(
+            &strip_scip_symbol_prefix(symbol)
+                .trim_end_matches(['.', '#', '(', ')'])
+                .replace(['/', '#'], "::"),
+        );
         self.explicit_code_idents.iter().any(|ident| {
             let Some((prefix, last)) = ident.rsplit_once("::") else {
                 return false;
@@ -429,7 +431,7 @@ impl CodeSearchQuerySpec {
 
     /// Returns `true` when `file_path` matches any explicit `path_core` cited in `raw_query`.
     pub(crate) fn matches_explicit_path(&self, file_path: &str) -> bool {
-        let fp_lower = file_path.trim().replace('\\', "/").to_ascii_lowercase();
+        let fp_lower = crate::util::lower_token(&file_path.trim().replace('\\', "/"));
         self.path_cores
             .iter()
             .any(|core| path_core_matches_file_path(core, &fp_lower))

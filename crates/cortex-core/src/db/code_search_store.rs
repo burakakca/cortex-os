@@ -353,7 +353,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS scip_symbols_fts USING fts5(
     symbol,
     display_name,
     file_path,
-    tokenize='unicode61'
+    tokenize='unicode61 remove_diacritics 2'
 );
 
 CREATE TRIGGER IF NOT EXISTS trg_scip_symbols_fts_ai
@@ -361,6 +361,8 @@ AFTER INSERT ON scip_symbols
 WHEN NEW.kind NOT IN ('Reference', 'Local', 'Parameter')
   AND NEW.symbol NOT LIKE 'local %'
   AND NEW.symbol NOT LIKE '%/impl#[%]'
+  AND NEW.symbol NOT LIKE '% impl#[%]'
+  AND NEW.symbol NOT LIKE 'impl#[%]'
   AND trim(NEW.display_name) != ''
   AND NOT (lower(NEW.display_name) = 'crate'
     AND (NEW.symbol LIKE 'rust-analyzer %' OR NEW.symbol LIKE 'scip-rust %'))
@@ -385,6 +387,8 @@ BEGIN
     WHERE NEW.kind NOT IN ('Reference', 'Local', 'Parameter')
       AND NEW.symbol NOT LIKE 'local %'
       AND NEW.symbol NOT LIKE '%/impl#[%]'
+      AND NEW.symbol NOT LIKE '% impl#[%]'
+      AND NEW.symbol NOT LIKE 'impl#[%]'
       AND trim(NEW.display_name) != ''
       AND NOT (lower(NEW.display_name) = 'crate'
         AND (NEW.symbol LIKE 'rust-analyzer %' OR NEW.symbol LIKE 'scip-rust %'));
@@ -398,6 +402,8 @@ FROM scip_symbols
 WHERE kind NOT IN ('Reference', 'Local', 'Parameter')
   AND symbol NOT LIKE 'local %'
   AND symbol NOT LIKE '%/impl#[%]'
+  AND symbol NOT LIKE '% impl#[%]'
+  AND symbol NOT LIKE 'impl#[%]'
   AND trim(display_name) != ''
   AND NOT (lower(display_name) = 'crate'
     AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'));
@@ -409,6 +415,8 @@ SELECT EXISTS(
     WHERE kind NOT IN ('Reference', 'Local', 'Parameter')
       AND symbol NOT LIKE 'local %'
       AND symbol NOT LIKE '%/impl#[%]'
+      AND symbol NOT LIKE '% impl#[%]'
+      AND symbol NOT LIKE 'impl#[%]'
       AND trim(display_name) != ''
       AND NOT (lower(display_name) = 'crate'
         AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
@@ -416,39 +424,76 @@ SELECT EXISTS(
 )
 "#;
 
-/// Provision `scip_symbols_fts` + filtered triggers, migrate legacy unfiltered triggers atomically
-/// on pre-existing databases, add `(namespace, symbol)` lookup index, and backfill indexable rows.
-pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
+fn inspect_scip_fts_upgrade_state(conn: &Connection) -> rusqlite::Result<(bool, bool)> {
+    let existing_fts_sql: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'scip_symbols_fts'",
+        [],
+        |r| r.get(0),
+    ))?;
     let existing_ai_sql: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
         "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_scip_symbols_fts_ai'",
         [],
         |r| r.get(0),
     ))?;
-    let needs_trigger_upgrade = match existing_ai_sql.as_deref() {
-        Some(sql) => !sql.contains("'Reference'") || !sql.contains("trim(NEW.display_name)"),
-        None => false,
-    };
+    let needs_table_rebuild = existing_fts_sql
+        .as_deref()
+        .is_some_and(|sql| !sql.contains("remove_diacritics 2"));
+    let needs_trigger_upgrade = existing_ai_sql.as_deref().is_some_and(|sql| {
+        !sql.contains("'Reference'")
+            || !sql.contains("trim(NEW.display_name)")
+            || !sql.contains("'% impl#[%]'")
+    });
+    Ok((needs_table_rebuild, needs_trigger_upgrade))
+}
 
-    if needs_trigger_upgrade {
-        conn.execute_batch("SAVEPOINT sp_scip_fts_migrate;")?;
+/// Provision `scip_symbols_fts` (`unicode61 remove_diacritics 2`) + filtered triggers, migrate
+/// legacy tokenizers or triggers atomically under `BEGIN IMMEDIATE` (with post-lock re-check to
+/// avoid WAL `SQLITE_BUSY_SNAPSHOT` and redundant concurrent rebuilds), ensure lookup/DF indexes,
+/// and backfill indexable rows.
+pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
+    let (needs_table_rebuild, needs_trigger_upgrade) = inspect_scip_fts_upgrade_state(conn)?;
+
+    if needs_table_rebuild || needs_trigger_upgrade {
+        let use_savepoint = !conn.is_autocommit();
+        conn.execute_batch(if use_savepoint {
+            "SAVEPOINT sp_scip_fts_migrate;"
+        } else {
+            "BEGIN IMMEDIATE;"
+        })?;
         let migrate_res: rusqlite::Result<()> = (|| {
+            // Re-check inside the write lock so a concurrent opener never executes a duplicate rebuild.
+            let (still_table, still_trigger) = inspect_scip_fts_upgrade_state(conn)?;
+            if !still_table && !still_trigger {
+                return Ok(());
+            }
             conn.execute_batch(
                 "DROP TRIGGER IF EXISTS trg_scip_symbols_fts_ai;
                  DROP TRIGGER IF EXISTS trg_scip_symbols_fts_ad;
                  DROP TRIGGER IF EXISTS trg_scip_symbols_fts_au;",
             )?;
+            if still_table {
+                conn.execute_batch("DROP TABLE IF EXISTS scip_symbols_fts;")?;
+            }
             conn.execute_batch(SCIP_SYMBOLS_FTS_DDL)?;
-            conn.execute_batch("DELETE FROM scip_symbols_fts;")?;
+            if !still_table {
+                conn.execute_batch("DELETE FROM scip_symbols_fts;")?;
+            }
             conn.execute_batch(SCIP_SYMBOLS_FTS_BACKFILL_SQL)?;
             Ok(())
         })();
         if let Err(err) = migrate_res {
-            let _ = conn.execute_batch(
-                "ROLLBACK TO SAVEPOINT sp_scip_fts_migrate; RELEASE SAVEPOINT sp_scip_fts_migrate;",
-            );
+            let _ = conn.execute_batch(if use_savepoint {
+                "ROLLBACK TO SAVEPOINT sp_scip_fts_migrate; RELEASE SAVEPOINT sp_scip_fts_migrate;"
+            } else {
+                "ROLLBACK;"
+            });
             return Err(err);
         }
-        conn.execute_batch("RELEASE SAVEPOINT sp_scip_fts_migrate;")?;
+        conn.execute_batch(if use_savepoint {
+            "RELEASE SAVEPOINT sp_scip_fts_migrate;"
+        } else {
+            "COMMIT;"
+        })?;
         crate::db::code_migrations::ensure_scip_symbol_indexes(conn)?;
         return Ok(());
     }
@@ -464,7 +509,36 @@ pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )?;
         if !has_fts_rows {
-            conn.execute_batch(SCIP_SYMBOLS_FTS_BACKFILL_SQL)?;
+            let use_savepoint = !conn.is_autocommit();
+            conn.execute_batch(if use_savepoint {
+                "SAVEPOINT sp_scip_fts_backfill;"
+            } else {
+                "BEGIN IMMEDIATE;"
+            })?;
+            let bf_res: rusqlite::Result<()> = (|| {
+                let still_empty: bool = !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scip_symbols_fts LIMIT 1)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                if still_empty {
+                    conn.execute_batch(SCIP_SYMBOLS_FTS_BACKFILL_SQL)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = bf_res {
+                let _ = conn.execute_batch(if use_savepoint {
+                    "ROLLBACK TO SAVEPOINT sp_scip_fts_backfill; RELEASE SAVEPOINT sp_scip_fts_backfill;"
+                } else {
+                    "ROLLBACK;"
+                });
+                return Err(err);
+            }
+            conn.execute_batch(if use_savepoint {
+                "RELEASE SAVEPOINT sp_scip_fts_backfill;"
+            } else {
+                "COMMIT;"
+            })?;
         }
     }
     Ok(())
@@ -866,5 +940,65 @@ mod tests {
         assert_eq!(CodeDbTimeoutCause::PreStampBusy.as_str(), "pre_stamp_busy");
         assert_eq!(CodeDbTimeoutCause::PostEmbedTimeout.as_str(), "post_embed_timeout");
         assert_eq!(CodeDbTimeoutCause::PostEmbedBusy.as_str(), "post_embed_busy");
+    }
+
+    #[test]
+    fn ensure_scip_symbols_fts_upgrades_legacy_tokenizer_and_excludes_crate_root_impl() {
+        let conn = Connection::open_in_memory().expect("open mem");
+        conn.execute_batch(crate::schema::CORTEX_CODE_SQLITE_DDL)
+            .expect("ddl");
+        // Simulate pre-upgrade `tokenize='unicode61'` table and old trigger.
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE scip_symbols_fts USING fts5(
+                symbol, display_name, file_path, tokenize='unicode61'
+             );
+             CREATE TRIGGER trg_scip_symbols_fts_ai
+             AFTER INSERT ON scip_symbols
+             WHEN NEW.kind NOT IN ('Reference', 'Local', 'Parameter')
+               AND NEW.symbol NOT LIKE 'local %'
+               AND NEW.symbol NOT LIKE '%/impl#[%]'
+               AND trim(NEW.display_name) != ''
+             BEGIN
+                 INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
+                 VALUES (NEW.rowid, NEW.symbol, NEW.display_name, NEW.file_path);
+             END;",
+        )
+        .expect("legacy fts");
+
+        conn.execute(
+            "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+             VALUES ('ns-tr', 'src/islem.rs', 'rust-analyzer cargo app 0.1.0 islem/islem_handler().', 'Function', 'islem_handler', 'public'),
+                    ('ns-tr', 'src/lib.rs', 'rust-analyzer cargo app 0.1.0 impl#[RootType]', 'TypeAlias', '[RootType]', 'public')",
+            [],
+        )
+        .expect("seed");
+
+        ensure_scip_symbols_fts(&conn).expect("upgrade fts");
+
+        let fts_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'scip_symbols_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("fts sql");
+        assert!(
+            fts_sql.contains("remove_diacritics 2"),
+            "upgraded FTS table must use remove_diacritics 2: {fts_sql}"
+        );
+
+        let fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM scip_symbols_fts", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(fts_count, 1, "crate-root impl#[RootType] must be excluded from FTS backfill");
+
+        let matched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM scip_symbols_fts WHERE scip_symbols_fts MATCH '\"işlem\"'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("turkish match");
+        assert_eq!(matched, 1, "remove_diacritics 2 must match Turkish işlem against ASCII islem_handler");
     }
 }

@@ -587,7 +587,8 @@ fn ac01_4_hello_gate_worktree_submodule_bola_egress_and_xml_escaping() {
         assert!(r1.xml_context.contains("DEC-PUB-01"));
         assert!(r1.xml_context.contains("DEC-OLD-REVOKED"));
         assert!(r1.xml_context.contains("verify_postgres_query"));
-        assert!(r1.xml_context.contains("&lt;script a=&quot;1&quot; b=&apos;2&apos;&gt;ast-grep &amp; postgres&lt;/script&gt;"));
+        assert!(r1.xml_context.contains("&lt;script a=\"1\" b='2'&gt;ast-grep &amp; postgres&lt;/script&gt;"));
+        assert!(!r1.xml_context.contains("<script"));
 
         // Verify zero `local_only` leakage & zero `PROVISIONAL` leakage!
         assert!(!r1.xml_context.contains("DEC-SECRET-LOCAL"));

@@ -44,8 +44,9 @@ fn primary_domain_heading(domain: &str) -> &str {
 
 fn localized_turkish_symbol_kind(kind_low: &str) -> &'static str {
     match kind_low {
-        "enum" | "enummember" => "seçenek türü",
-        "struct" | "trait" | "interface" | "class" | "type" | "typealias" => "veri tipi",
+        "enum" | "enummember" | "union" => "seçenek türü",
+        "struct" | "trait" | "interface" | "protocol" | "typeclass" | "class" | "type"
+        | "typealias" | "associatedtype" => "veri tipi",
         _ => "işlev",
     }
 }
@@ -71,8 +72,9 @@ fn socratic_symbol_questions(
     let doc_note = sym
         .doc_summary
         .as_deref()
-        .filter(|d| !d.trim().is_empty())
-        .map(|d| format!(" — doc: \"{d}\""))
+        .map(|d| crate::scip_prune::truncate_symbol_summary_clean(d, 200))
+        .filter(|d| !d.is_empty())
+        .map(|d| format!(" — doc: {d}"))
         .unwrap_or_default();
     let rel_note = sym_relations_brief
         .map(|r| format!(" ({r})"))
@@ -85,11 +87,12 @@ fn socratic_symbol_questions(
             localized_turkish_symbol_kind(&kind_low)
         };
         let q1 = match kind_low.as_str() {
-            "enum" | "enummember" => format!(
+            "enum" | "enummember" | "union" => format!(
                 "1. Varyant Sözleşmesi (`{}` ({kind_label}) @ `{}`): `{best_mastery_domain}` yaklaşımınla `{}` varyantının `{concept_trimmed}` içindeki durum veya dağıtım davranışını nasıl tanımlarsın{doc_note}?",
                 sym.display_name, sym.file_path, sym.display_name
             ),
-            "struct" | "trait" | "interface" | "class" | "type" | "typealias" => format!(
+            "struct" | "trait" | "interface" | "protocol" | "typeclass" | "class" | "type"
+            | "typealias" | "associatedtype" => format!(
                 "1. Tip Değişmezi Köprüsü (`{}` ({kind_label}) @ `{}`): `{best_mastery_domain}` deneyiminden yola çıkarak her geçerli `{}` örneğinin koruması gereken yapısal değişmez nedir{doc_note}?",
                 sym.display_name, sym.file_path, sym.display_name
             ),
@@ -99,11 +102,12 @@ fn socratic_symbol_questions(
             ),
         };
         let q2 = match kind_low.as_str() {
-            "enum" | "enummember" => format!(
+            "enum" | "enummember" | "union" => format!(
                 "2. Varyant ve Dağıtım Sınırı (`{}`): `{}` içindeki `{kind_label}`{rel_note} hangi tüketici dallarda işleniyor ve yeni bir varyant eklendiğinde derleme-zamanı kapsama nasıl korunur?",
                 sym.display_name, sym.file_path
             ),
-            "struct" | "trait" | "interface" | "class" | "type" | "typealias" => format!(
+            "struct" | "trait" | "interface" | "protocol" | "typeclass" | "class" | "type"
+            | "typealias" | "associatedtype" => format!(
                 "2. Tip Değişmezi ve Sahiplik (`{}`): `{}` içindeki `{kind_label}`{rel_note} hangi veri değişmezlerini korumalı ve geçersiz durumlar nasıl engellenir?",
                 sym.display_name, sym.file_path
             ),
@@ -116,7 +120,7 @@ fn socratic_symbol_questions(
     }
 
     match kind_low.as_str() {
-        "enum" | "enummember" => (
+        "enum" | "enummember" | "union" => (
             format!(
                 "1. Variant contract (`{}` ({}) @ `{}`): what state transition or dispatch behavior does `{}` represent for `{concept_trimmed}`{doc_note}?",
                 sym.display_name, sym.kind, sym.file_path, sym.display_name
@@ -126,7 +130,8 @@ fn socratic_symbol_questions(
                 sym.display_name, sym.display_name
             ),
         ),
-        "struct" | "trait" | "interface" | "class" | "type" | "typealias" => (
+        "struct" | "trait" | "interface" | "protocol" | "typeclass" | "class" | "type"
+        | "typealias" | "associatedtype" => (
             format!(
                 "1. Type invariant (`{}` ({}) @ `{}`): what structural invariant must every valid `{}` instance maintain{doc_note}?",
                 sym.display_name, sym.kind, sym.file_path, sym.display_name
@@ -231,10 +236,9 @@ pub fn execute_socratic_explain_grounded_with_head(
         None => Vec::new(),
     };
     for sym in &mut code_symbols {
-        if let Some(doc) = sym.doc_summary.as_deref()
-            && doc.len() > 200
-        {
-            sym.doc_summary = Some(crate::scip_prune::truncate_doc_summary_utf8(doc, 200));
+        if let Some(doc) = sym.doc_summary.as_deref() {
+            let clean = crate::scip_prune::truncate_symbol_summary_clean(doc, 200);
+            sym.doc_summary = (!clean.is_empty()).then_some(clean);
         }
     }
 
@@ -838,6 +842,106 @@ mod tests {
             tr_en.analogy_bridge.contains("(Struct)"),
             "Turkish mastery with preserve_english_terms=true must preserve raw kind: {}",
             tr_en.analogy_bridge
+        );
+    }
+
+    #[test]
+    fn socratic_normalizes_multiline_quoted_docs_and_prefers_production_exact_symbols() {
+        let code_pool = SqlitePool::open_code_in_memory(1).expect("code pool");
+        {
+            let conn = code_pool.acquire().expect("conn");
+            crate::db::ensure_scip_symbols_fts(&conn).expect("fts");
+            // 40 test definitions sharing display_name `verify_token` + 1 production definition
+            // (verifying test rows at lower rowids never starve the production row).
+            for i in 0..40 {
+                crate::db::upsert_scip_symbol_for_namespace(
+                    &conn,
+                    "ws:soc-clean",
+                    crate::schema::Sensitivity::Public,
+                    &crate::schema::ScipSymbol {
+                        file_path: format!("tests/auth_test_{i:02}.rs"),
+                        symbol: format!("rust-analyzer cargo app 0.1.0 tests/verify_token_{i:02}()."),
+                        kind: "Function".to_string(),
+                        display_name: "verify_token".to_string(),
+                        doc_summary: Some("Test helper".to_string()),
+                    },
+                )
+                .expect("test sym");
+            }
+            crate::db::upsert_scip_symbol_for_namespace(
+                &conn,
+                "ws:soc-clean",
+                crate::schema::Sensitivity::Public,
+                &crate::schema::ScipSymbol {
+                    file_path: "src/auth.rs".to_string(),
+                    symbol: "rust-analyzer cargo app 0.1.0 auth/verify_token().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "verify_token".to_string(),
+                    doc_summary: Some("Checks \"strict\" signatures.\n\nRejects expired tokens.".to_string()),
+                },
+            )
+            .expect("prod sym");
+            // Bare test-only symbol explicitly queried when no production symbol shares its name.
+            crate::db::upsert_scip_symbol_for_namespace(
+                &conn,
+                "ws:soc-clean",
+                crate::schema::Sensitivity::Public,
+                &crate::schema::ScipSymbol {
+                    file_path: "tests/regression.rs".to_string(),
+                    symbol: "rust-analyzer cargo app 0.1.0 tests/specific_regression_case().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "specific_regression_case".to_string(),
+                    doc_summary: Some("Regression check.".to_string()),
+                },
+            )
+            .expect("bare test sym");
+        }
+
+        let c = Constitution::default_profile();
+        let resp = execute_socratic_explain(
+            Some(&code_pool),
+            &c,
+            &SocraticExplainRequest {
+                concept: "auth token verification",
+                scip_symbol_opt: Some("verify_token"),
+                namespace: "ws:soc-clean",
+                egress_mode: "cloud_llm",
+            },
+        )
+        .expect("socratic prod");
+        assert_eq!(resp.code_symbols[0].file_path, "src/auth.rs");
+        assert_eq!(
+            resp.code_symbols[0].doc_summary.as_deref(),
+            Some("Checks \"strict\" signatures. Rejects expired tokens.")
+        );
+        assert!(
+            !resp.guiding_questions[0].contains('\n'),
+            "guiding question must stay single-line: {}",
+            resp.guiding_questions[0]
+        );
+        assert!(
+            resp.guiding_questions[0].contains("— doc: Checks \"strict\" signatures. Rejects expired tokens."),
+            "doc note must render cleanly without outer quote breakage: {}",
+            resp.guiding_questions[0]
+        );
+
+        let bare_test_resp = execute_socratic_explain(
+            Some(&code_pool),
+            &c,
+            &SocraticExplainRequest {
+                concept: "regression check",
+                scip_symbol_opt: Some("specific_regression_case"),
+                namespace: "ws:soc-clean",
+                egress_mode: "cloud_llm",
+            },
+        )
+        .expect("socratic bare test");
+        assert!(
+            bare_test_resp
+                .code_symbols
+                .iter()
+                .any(|s| s.display_name == "specific_regression_case"),
+            "explicit bare test function name must resolve when no production symbol shares its name"
         );
     }
 }
