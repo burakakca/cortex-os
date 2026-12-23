@@ -1335,3 +1335,69 @@ fn route_ugate_v2_dedups_authorized_hex_uid_prefixes_without_unit_poisoning_or_a
         "[timeout-5s]: against 30s rule must escalate unit_conflict=true: {unit_tag_dec:?}"
     );
 }
+
+#[test]
+fn prefilter_drops_cli_banners_pipe_telemetry_and_diagnostic_tag_dumps_while_preserving_rules() {
+    let cli_noise_block = "\
+──────
+=== CORTEX-OS TUI SNAPSHOT ===
+---- Pre-Seal Adversarial Review Card (cortex adr stamp --staged --db) ----
+[1] Overview | schema=3.6.0 model=multilingual-e5-small-v1-candle-f16 wal=2434 epoch=4 active=53 provisional=2294
+  - HITL-SHADOW-244e99ffbdfa | uid=PROV-SHADOW-244E99FFBDFA (rev 1) | title=Always test solo. | action=PROMOTE_TEACH_RULE | risk=two_way_door
+  hits:       1 | score: 0.9920 | provenance: verified
+  timestamps: created=2026-12-22T22:41:13Z updated=2026-12-22T22:41:13Z expires=2027-01-05T22:41:13Z
+  heatmap: target=GRT-A7A3FA8C harness=pre_tool_use denials=1/6
+  - [shadow_candidate] SHAD-379497b89dcd1d449098 — Unpromoted shadow candidate (hits=1, score=1.00): Per ADR-0022...
+  • [shadow_candidate] SHAD-a0955897f18e04da288a — Unpromoted shadow candidate (hits=1, score=0.99): Byte-Immutable...
+[ci-full] POLICY_TAMPER_DETECTED: `--sign-key` does not match registered pubkey for maintainer.
+";
+    let dropped = split_raw_sentences_for_ingest(cli_noise_block);
+    assert!(
+        dropped.is_empty(),
+        "CLI banners, pipe telemetry, kv metadata, and diagnostic tag dumps must drop: {dropped:?}"
+    );
+
+    let preserved_block = "\
+• Always require idempotency keys on mutating payment requests.
+▸ Never store plaintext credentials inside workspace files.
+***Always verify TLS certificates before sending tokens.***
+[AX-001]: Security, path-tier, SQL, and IPC boundaries must fail closed.
+[error-handling] Always wrap SQL errors with explicit domain context.
+[non-prod] Never enable verbose debug dumps in production builds.
+[security-rule] O_NOFOLLOW must always be passed when opening untrusted local files.
+[text-encoding] UTF-8 must be enforced across all database columns and wire payloads.
+[guvenlik-kurali] UTF-8 kodlaması tüm veritabanı tablolarında zorunludur.
+[sec-policy] SHA-256 ハッシュをすべてのアーティファクト検証で必ず使用してください。
+[non-prod] [RULE-001] Never enable verbose debug dumps in production builds.
+[anti-pattern] [sql-injection] Never concatenate user input into SQL queries.
+Use O_NOFOLLOW | O_NONBLOCK with min=1 max=10 timeout=30s when opening untrusted local socket listeners.
+Always enforce `O_NOFOLLOW | O_NONBLOCK` and pass `min=1 max=10 timeout=30s idle=60s` on local IPC listeners.
+All Postgres DSNs in staging | prod must enforce sslmode=verify-full connect_timeout=5 application_name=billing.
+Never expose debug=true in staging | prod | qa when auth=disabled.
+debug=true ayarını staging | prod | qa ortamlarında tls=false ile birlikte asla kullanma.
+本番環境の dev | prod 設定では必ず timeout=5s retries=3 tls=1 を指定してください。
+Always configure connection pool with min=1 max=10 timeout=30s idle=60s.
+Note: Set timeout=30s on all outbound HTTP clients.
+Never pass raw a | b | c tokens directly to a shell command.
+";
+    let kept = split_raw_sentences_for_ingest(preserved_block);
+    let kept_raw: Vec<&str> = kept.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(kept_raw.len(), 21, "all 21 standing rules must survive: {kept_raw:?}");
+    assert!(kept_raw.iter().any(|s| s.starts_with("Always require idempotency keys")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("Never store plaintext credentials")));
+    assert!(kept_raw.iter().any(|s| s.contains("Always verify TLS certificates")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("[AX-001]: Security")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("[security-rule] O_NOFOLLOW")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("[text-encoding] UTF-8")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("[guvenlik-kurali] UTF-8")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("[sec-policy] SHA-256")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("[non-prod] [RULE-001]")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("[anti-pattern] [sql-injection]")));
+    assert!(kept_raw.iter().any(|s| s.contains("sslmode=verify-full")));
+    assert!(kept_raw.iter().any(|s| s.contains("debug=true in staging | prod | qa")));
+    assert!(kept_raw.iter().any(|s| s.contains("debug=true ayarını staging | prod | qa")));
+    assert!(kept_raw.iter().any(|s| s.contains("本番環境の dev | prod")));
+    assert!(kept_raw.iter().any(|s| s.contains("O_NOFOLLOW | O_NONBLOCK")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("Note: Set timeout=30s")));
+    assert!(kept_raw.iter().any(|s| s.contains("a | b | c")));
+}

@@ -229,67 +229,186 @@ where
     })
 }
 
-/// Linear-time O(N) stripping of exact `<open>...</close>` blocks using a single lowercase shadow
-/// copy (`to_ascii_lowercase` preserves UTF-8 byte lengths 1:1). Unclosed blocks fail closed by
-/// dropping the remainder.
-fn strip_xml_envelope_blocks_linear(input: &str, open_lower: &str, close_lower: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let Some(rel_start) = lower[pos..].find(open_lower) else {
-            out.push_str(&input[pos..]);
-            break;
-        };
-        let start = pos + rel_start;
-        out.push_str(&input[pos..start]);
-        let after_open = start + open_lower.len();
-        if let Some(close_rel) = lower[after_open..].find(close_lower) {
-            pos = after_open + close_rel + close_lower.len();
+const STRIPPED_XML_ENVELOPES: &[(&str, &str)] = &[
+    ("<system_message>", "</system_message>"),
+    ("<context_summary>", "</context_summary>"),
+    ("<additional_metadata>", "</additional_metadata>"),
+    ("<environment_context>", "</environment_context>"),
+    ("<ide_opened_file>", "</ide_opened_file>"),
+    ("<ide_selection>", "</ide_selection>"),
+    ("<turn_aborted>", "</turn_aborted>"),
+];
+const CORTEX_CONTEXT_OPEN_PREFIX: &str = "<cortex_context_";
+const CORTEX_CONTEXT_CLOSE_PREFIX: &str = "</cortex_context_";
+
+/// Consume an exact `<open>...</close>` envelope block starting at `start` (which already matches
+/// `open_lower`) with same-tag nesting depth tracking. Returns `Some(next_pos)` after the matching
+/// closing tag, or `None` when unclosed (fail closed).
+fn consume_nested_exact_envelope(
+    lower: &str,
+    start: usize,
+    open_lower: &str,
+    close_lower: &str,
+) -> Option<usize> {
+    let mut cur = start + open_lower.len();
+    let mut depth = 1usize;
+    while cur < lower.len() {
+        let rel = lower[cur..].find('<')?;
+        let cand = cur + rel;
+        if lower[cand..].starts_with(open_lower) {
+            depth += 1;
+            cur = cand + open_lower.len();
+        } else if lower[cand..].starts_with(close_lower) {
+            depth -= 1;
+            cur = cand + close_lower.len();
+            if depth == 0 {
+                return Some(cur);
+            }
         } else {
-            break;
+            cur = cand + 1;
         }
     }
-    out
+    None
 }
 
-/// Linear-time O(N) stripping of prefix-tagged blocks like `<cortex_context_<nonce>>...</cortex_context_<nonce>>`.
-/// Unclosed blocks fail closed by dropping the remainder.
-fn strip_prefix_tagged_blocks_linear(
-    input: &str,
-    open_prefix_lower: &str,
-    close_prefix_lower: &str,
-) -> String {
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
+/// Consume a prefix-tagged `<cortex_context_*>...</cortex_context_*>` envelope starting at `start`
+/// with same-tag nesting depth tracking. Returns `Some(next_pos)` after the matching closing `>`,
+/// or `None` when unclosed (fail closed).
+fn consume_nested_cortex_context_envelope(lower: &str, start: usize) -> Option<usize> {
+    let first_gt = lower[start + CORTEX_CONTEXT_OPEN_PREFIX.len()..].find('>')?;
+    let mut cur = start + CORTEX_CONTEXT_OPEN_PREFIX.len() + first_gt + 1;
+    let mut depth = 1usize;
+    while cur < lower.len() {
+        let rel = lower[cur..].find('<')?;
+        let cand = cur + rel;
+        if lower[cand..].starts_with(CORTEX_CONTEXT_OPEN_PREFIX) {
+            let gt = lower[cand + CORTEX_CONTEXT_OPEN_PREFIX.len()..].find('>')?;
+            depth += 1;
+            cur = cand + CORTEX_CONTEXT_OPEN_PREFIX.len() + gt + 1;
+        } else if lower[cand..].starts_with(CORTEX_CONTEXT_CLOSE_PREFIX) {
+            let gt = lower[cand + CORTEX_CONTEXT_CLOSE_PREFIX.len()..].find('>')?;
+            depth -= 1;
+            cur = cand + CORTEX_CONTEXT_CLOSE_PREFIX.len() + gt + 1;
+            if depth == 0 {
+                return Some(cur);
+            }
+        } else {
+            cur = cand + 1;
+        }
+    }
+    None
+}
+
+/// Single-pass leftmost-first O(N) stripping of all host runtime/compaction XML envelopes using a
+/// single `to_ascii_lowercase()` shadow (preserving UTF-8 byte offsets 1:1). Prevents cross-tag
+/// truncation (e.g. an unclosed `<SYSTEM_MESSAGE>` mentioned inside `<CONTEXT_SUMMARY>`), tracks
+/// same-tag nesting depth, fails closed on unclosed envelopes, and inserts a newline boundary
+/// between non-whitespace neighbors so stripped blocks cannot stitch synthetic tags.
+fn strip_host_envelopes_single_pass(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
     let mut pos = 0usize;
-    while pos < input.len() {
-        let Some(rel_start) = lower[pos..].find(open_prefix_lower) else {
-            out.push_str(&input[pos..]);
+    while pos < raw.len() {
+        let Some(rel_lt) = lower[pos..].find('<') else {
+            out.push_str(&raw[pos..]);
             break;
         };
-        let start = pos + rel_start;
-        out.push_str(&input[pos..start]);
-        let after_open = start + open_prefix_lower.len();
-        if let Some(close_rel) = lower[after_open..].find(close_prefix_lower) {
-            let after_close_prefix = after_open + close_rel + close_prefix_lower.len();
-            if let Some(gt_rel) = input[after_close_prefix..].find('>') {
-                pos = after_close_prefix + gt_rel + 1;
-                continue;
+        let start = pos + rel_lt;
+        out.push_str(&raw[pos..start]);
+
+        let rest = &lower[start..];
+        let consumed = if let Some(&(open, close)) = STRIPPED_XML_ENVELOPES
+            .iter()
+            .find(|&&(open, _)| rest.starts_with(open))
+        {
+            Some(consume_nested_exact_envelope(&lower, start, open, close))
+        } else if rest.starts_with(CORTEX_CONTEXT_OPEN_PREFIX) {
+            Some(consume_nested_cortex_context_envelope(&lower, start))
+        } else {
+            None
+        };
+
+        match consumed {
+            Some(Some(next_pos)) => {
+                if !out.is_empty()
+                    && !out.ends_with(char::is_whitespace)
+                    && next_pos < raw.len()
+                    && !raw[next_pos..].starts_with(char::is_whitespace)
+                {
+                    out.push('\n');
+                }
+                pos = next_pos;
+            }
+            Some(None) => {
+                // Unclosed host envelope fails closed by dropping the remainder.
+                break;
+            }
+            None => {
+                out.push('<');
+                pos = start + 1;
             }
         }
-        break;
     }
     out
 }
 
-/// Strip host `<SYSTEM_MESSAGE>` and `<cortex_context_*>` injection envelopes in linear O(N) time
-/// and reject synthetic host command/system wrapper strings.
+/// Unwrap a single outer `<open>...</close>` tag pair strictly when the opening tag at byte `0`
+/// pairs with the final closing tag (verified via O(N) nesting depth), preserving mid-sentence
+/// occurrences and multi-block `<open>a</close> ... <open>b</close>` inputs untouched.
+fn unwrap_outer_xml_tag<'a>(input: &'a str, open_lower: &str, close_lower: &str) -> &'a str {
+    let trimmed = input.trim();
+    if trimmed.len() < open_lower.len() + close_lower.len() {
+        return trimmed;
+    }
+    let prefix = trimmed.get(..open_lower.len());
+    let suffix = trimmed.get(trimmed.len() - close_lower.len()..);
+    if !prefix.is_some_and(|p| p.eq_ignore_ascii_case(open_lower))
+        || !suffix.is_some_and(|s| s.eq_ignore_ascii_case(close_lower))
+    {
+        return trimmed;
+    }
+    let inner = &trimmed[open_lower.len()..trimmed.len() - close_lower.len()];
+    if inner.contains('<') {
+        let lower = inner.to_ascii_lowercase();
+        let mut cur = 0usize;
+        let mut depth = 1usize;
+        while cur < lower.len() {
+            let Some(rel) = lower[cur..].find('<') else {
+                break;
+            };
+            let cand = cur + rel;
+            if lower[cand..].starts_with(open_lower) {
+                depth += 1;
+                cur = cand + open_lower.len();
+            } else if lower[cand..].starts_with(close_lower) {
+                depth -= 1;
+                if depth == 0 {
+                    return trimmed;
+                }
+                cur = cand + close_lower.len();
+            } else {
+                cur = cand + 1;
+            }
+        }
+        if depth != 1 {
+            return trimmed;
+        }
+    }
+    inner.trim()
+}
+
+/// Strip host runtime/compaction injection envelopes (`<SYSTEM_MESSAGE>`, `<CONTEXT_SUMMARY>`,
+/// `<ADDITIONAL_METADATA>`, `<environment_context>`, `<ide_opened_file>`, `<ide_selection>`,
+/// `<turn_aborted>`, and `<cortex_context_*>`) in a single O(N) pass, unwrap a strictly paired
+/// outer `<USER_REQUEST>...</USER_REQUEST>` wrapper, and reject synthetic host command/system
+/// wrapper strings.
 pub fn sanitize_transcript_utterance_text(raw: &str) -> Option<String> {
-    let cleaned = strip_xml_envelope_blocks_linear(raw, "<system_message>", "</system_message>");
-    let cleaned =
-        strip_prefix_tagged_blocks_linear(&cleaned, "<cortex_context_", "</cortex_context_");
-    let trimmed = cleaned.trim();
+    if !raw.contains('<') {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let cleaned = strip_host_envelopes_single_pass(raw);
+    let trimmed = unwrap_outer_xml_tag(&cleaned, "<user_request>", "</user_request>");
     if trimmed.is_empty() {
         return None;
     }
@@ -482,5 +601,106 @@ mod tests {
         assert_eq!(o_resumed.next_watermark, fs::metadata(&path).unwrap().len());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_transcript_strips_compaction_and_metadata_envelopes_and_unwraps_user_request() {
+        // Compaction-only turn drops completely.
+        assert_eq!(
+            sanitize_transcript_utterance_text(
+                "<CONTEXT_SUMMARY>\n# Previous Session\nWait for user approval.\n</CONTEXT_SUMMARY>"
+            ),
+            None
+        );
+
+        // Wrapped user request with compaction summary, additional metadata, and cortex context
+        // retains ONLY the genuine user request body.
+        let wrapped = concat!(
+            "<CONTEXT_SUMMARY>\nPrior rule that must not re-ingest.\n</CONTEXT_SUMMARY>\n",
+            "<USER_REQUEST>\nAlways validate webhook signatures before parsing JSON.\n</USER_REQUEST>\n",
+            "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-23T19:30:00+03:00.\n</ADDITIONAL_METADATA>\n",
+            "<SYSTEM_MESSAGE><cortex_context_abc123>injected</cortex_context_abc123></SYSTEM_MESSAGE>"
+        );
+        assert_eq!(
+            sanitize_transcript_utterance_text(wrapped).as_deref(),
+            Some("Always validate webhook signatures before parsing JSON.")
+        );
+
+        // IDE/environment envelopes are stripped while preserving user prose.
+        let ide_wrapped = concat!(
+            "<ide_opened_file>crates/cortex-core/src/lib.rs</ide_opened_file>\n",
+            "<environment_context>os=macos</environment_context>\n",
+            "Never disable TLS certificate checks in HTTP clients."
+        );
+        assert_eq!(
+            sanitize_transcript_utterance_text(ide_wrapped).as_deref(),
+            Some("Never disable TLS certificate checks in HTTP clients.")
+        );
+
+        // Mid-sentence mention of `<user_request>` is preserved untouched.
+        let mid_sentence = "Never parse <user_request> tags using unbounded regexes.";
+        assert_eq!(
+            sanitize_transcript_utterance_text(mid_sentence).as_deref(),
+            Some(mid_sentence)
+        );
+
+        // Unclosed `<CONTEXT_SUMMARY>` fails closed.
+        assert_eq!(
+            sanitize_transcript_utterance_text("<CONTEXT_SUMMARY>truncated compaction dump"),
+            None
+        );
+
+        // Standalone `<system-reminder>` still fails closed.
+        assert_eq!(
+            sanitize_transcript_utterance_text("<system-reminder>do not ingest</system-reminder>"),
+            None
+        );
+
+        // Cross-tag safety: unclosed `<SYSTEM_MESSAGE>` mentioned inside `<CONTEXT_SUMMARY>` or
+        // `<ide_selection>` must NOT truncate the real `<USER_REQUEST>` that follows.
+        let cross_tag = concat!(
+            "<CONTEXT_SUMMARY>\nPrior session fixed <SYSTEM_MESSAGE> envelope stripping.\n</CONTEXT_SUMMARY>\n",
+            "<ide_selection>let tag = \"<system_message>\";</ide_selection>\n",
+            "<USER_REQUEST>\nAlways require TLS 1.3 on external endpoints.\n</USER_REQUEST>"
+        );
+        assert_eq!(
+            sanitize_transcript_utterance_text(cross_tag).as_deref(),
+            Some("Always require TLS 1.3 on external endpoints.")
+        );
+
+        // Nested same-tag envelope must drop the inner and outer tail without leaking.
+        let nested = concat!(
+            "<CONTEXT_SUMMARY>outer <CONTEXT_SUMMARY>inner</CONTEXT_SUMMARY> leaked tail</CONTEXT_SUMMARY>\n",
+            "<USER_REQUEST>Always verify Ed25519 signatures.</USER_REQUEST>"
+        );
+        assert_eq!(
+            sanitize_transcript_utterance_text(nested).as_deref(),
+            Some("Always verify Ed25519 signatures.")
+        );
+
+        // Cross-pass tag stitching cannot smuggle a host envelope tag past sanitization.
+        let stitched = "<CONTEXT_<cortex_context_x>hidden</cortex_context_x>SUMMARY>keep</CONTEXT_SUMMARY>";
+        let out_stitched = sanitize_transcript_utterance_text(stitched).expect("non-empty");
+        assert!(
+            !out_stitched.to_ascii_lowercase().contains("<context_summary>"),
+            "stripped envelope must not stitch into a synthetic tag: {out_stitched:?}"
+        );
+
+        // Multi-block `<USER_REQUEST>a</USER_REQUEST> ... <USER_REQUEST>b</USER_REQUEST>` is never
+        // corrupted by stripping only the first open and last close.
+        let multi_ur = "<USER_REQUEST>Always use mTLS.</USER_REQUEST>\n<USER_REQUEST>Never use raw SQL.</USER_REQUEST>";
+        assert_eq!(
+            sanitize_transcript_utterance_text(multi_ur).as_deref(),
+            Some(multi_ur)
+        );
+
+        // Single outer `<USER_REQUEST>` containing balanced inner `<user_request>` unwraps cleanly,
+        // and multi-byte UTF-8 input is panic-safe.
+        let balanced_inner =
+            "<USER_REQUEST>Üretimde <user_request>etiketi</user_request> kaçışlanmalıdır.</USER_REQUEST>";
+        assert_eq!(
+            sanitize_transcript_utterance_text(balanced_inner).as_deref(),
+            Some("Üretimde <user_request>etiketi</user_request> kaçışlanmalıdır.")
+        );
     }
 }

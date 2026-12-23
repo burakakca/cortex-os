@@ -57,7 +57,7 @@ fn is_valid_metadata_key(key: &str, lowercase_only: bool) -> bool {
             })
 }
 
-fn is_structured_ascii_token(raw_tok: &str) -> bool {
+fn is_structured_ascii_scalar(raw_tok: &str) -> bool {
     let tok = raw_tok.trim_matches(|c: char| matches!(c, '"' | '\''));
     if tok.is_empty() || !tok.is_ascii() {
         return false;
@@ -91,6 +91,18 @@ fn is_structured_ascii_token(raw_tok: &str) -> bool {
         return false;
     }
     has_underscore || (has_upper && (has_digit || (has_hyphen && !has_lower)))
+}
+
+fn is_structured_ascii_token(raw_tok: &str) -> bool {
+    if is_structured_ascii_scalar(raw_tok) {
+        return true;
+    }
+    // Single-level `key=structured_val` metadata pairs (e.g. `created=2026-12-22T22:41:13Z`,
+    // `target=GRT-A7A3FA8C`, `denials=1/6`).
+    let Some((k, v)) = raw_tok.split_once('=') else {
+        return false;
+    };
+    !v.starts_with('=') && is_valid_metadata_key(k, false) && is_structured_ascii_scalar(v)
 }
 
 fn value_is_structured_ascii_metadata(val: &str) -> bool {
@@ -140,13 +152,157 @@ pub(crate) fn is_structured_metadata_line(trimmed: &str) -> bool {
     value_is_structured_ascii_metadata(rest.trim())
 }
 
+/// Return `true` when `trimmed` is a pure horizontal divider rule (`──────`, `======`, `---`) or
+/// a symmetric ASCII decoration banner (`=== ... ===`, `---- ... ----`, `~~~ ... ~~~`).
+pub(crate) fn is_structural_banner_line(trimmed: &str) -> bool {
+    let mut non_space_dividers = 0usize;
+    let mut all_divider_chars = true;
+    for c in trimmed.chars() {
+        if matches!(c, '-' | '=' | '─' | '━' | '_' | '~' | '*') {
+            non_space_dividers += 1;
+        } else if !c.is_whitespace() {
+            all_divider_chars = false;
+            break;
+        }
+    }
+    if all_divider_chars && non_space_dividers >= 3 {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 7 {
+        return false;
+    }
+    let first = bytes[0];
+    if !matches!(first, b'=' | b'-' | b'~') {
+        return false;
+    }
+    let lead = bytes.iter().take_while(|&&b| b == first).count();
+    let trail = bytes.iter().rev().take_while(|&&b| b == first).count();
+    lead >= 3 && trail >= 3 && lead + trail < bytes.len()
+}
+
+fn is_bare_kv_assignment(tok: &str) -> bool {
+    let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
+    if cleaned.contains('`') {
+        return false;
+    }
+    let Some((k, v)) = cleaned.split_once('=') else {
+        return false;
+    };
+    !v.is_empty() && !v.starts_with('=') && !v.starts_with('>') && is_valid_metadata_key(k, false)
+}
+
+/// Return `true` when `trimmed` is a pipe-delimited CLI telemetry or table row: `>= 3` `" | "`
+/// columns with `>= 2` column-leading `key=value` fields or structured metadata columns, or
+/// `>= 2` `" | "` columns with a KV-dominated column (leading KV, `>= 3` KV tokens, `>= 50%` KV).
+/// Preserves prose rules mentioning bitwise OR (`O_NOFOLLOW | O_NONBLOCK`) or `staging | prod`
+/// enums alongside inline `key=value` parameters in any language.
+pub(crate) fn is_pipe_kv_telemetry_line(trimmed: &str) -> bool {
+    if !trimmed.contains(" | ") {
+        return false;
+    }
+    let mut col_count = 0usize;
+    let mut cols_leading_kv = 0usize;
+    let mut cols_structured_meta = 0usize;
+    let mut has_kv_dominated_col = false;
+    for raw_col in trimmed.split(" | ") {
+        let col = raw_col.trim();
+        col_count += 1;
+        if is_structured_metadata_line(col) {
+            cols_structured_meta += 1;
+        }
+        let mut tokens = col.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        let first_is_kv = is_bare_kv_assignment(first);
+        if first_is_kv {
+            cols_leading_kv += 1;
+        }
+        let mut col_tokens = 1usize;
+        let mut col_kv = usize::from(first_is_kv);
+        for tok in tokens {
+            col_tokens += 1;
+            if is_bare_kv_assignment(tok) {
+                col_kv += 1;
+            }
+        }
+        if first_is_kv && col_kv >= 3 && col_kv.saturating_mul(2) >= col_tokens {
+            has_kv_dominated_col = true;
+        }
+    }
+    (col_count >= 3 && (cols_leading_kv >= 2 || cols_structured_meta >= 2))
+        || (col_count >= 2 && has_kv_dominated_col)
+}
+
+fn is_uppercase_structured_id(raw_tok: &str) -> bool {
+    let tok = raw_tok.trim_end_matches([':', ',', ';']);
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4 || !tok.is_ascii() || !bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return false;
+    }
+    let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+    if bytes.contains(&b'_') && !has_lower {
+        return true;
+    }
+    if let Some((prefix, suffix)) = tok.split_once('-') {
+        let pb = prefix.as_bytes();
+        let sb = suffix.as_bytes();
+        pb.len() >= 2
+            && pb.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && sb.iter().any(u8::is_ascii_digit)
+    } else {
+        false
+    }
+}
+
+/// Return `true` when `trimmed` is a CLI diagnostic dump line prefixed with a lowercase
+/// hyphen/underscore category tag followed by a structured uppercase ID AND an explicit structural
+/// record delimiter (`:` on the ID or a following `—`/`–`/`--`/`|`/`:` separator), preserving
+/// `[AX-001]: ...`, `[scope] O_NOFOLLOW/UTF-8/SHA-256 ...`, and `[tag1] [tag2] ...` rules.
+pub(crate) fn is_diagnostic_tag_id_dump_line(trimmed: &str) -> bool {
+    let Some(after_open) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some((tag, rest)) = after_open.split_once(']') else {
+        return false;
+    };
+    if tag.len() < 2 || tag.len() > 32 || (!tag.contains('_') && !tag.contains('-')) {
+        return false;
+    }
+    if !is_valid_metadata_key(tag, true) || !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    let mut words = rest.split_whitespace();
+    let Some(id_tok) = words.next() else {
+        return false;
+    };
+    if !is_uppercase_structured_id(id_tok) {
+        return false;
+    }
+    id_tok.ends_with(':')
+        || words
+            .next()
+            .is_some_and(|sep| matches!(sep, "—" | "–" | "--" | "|" | ":"))
+}
+
 /// Return `true` when `trimmed` is structural non-prose (Markdown ATX heading, colon-terminated
-/// label/header, or structured ASCII metadata line).
+/// label/header, structured ASCII metadata line, decoration banner/divider, pipe-delimited
+/// `key=value` telemetry row, or diagnostic `[category_tag] ID` CLI dump line).
 pub(crate) fn is_structural_non_prose_line(trimmed: &str) -> bool {
     !trimmed.is_empty()
         && (is_markdown_atx_heading(trimmed)
             || is_colon_terminated_label(trimmed)
-            || is_structured_metadata_line(trimmed))
+            || is_structured_metadata_line(trimmed)
+            || is_structural_banner_line(trimmed)
+            || is_pipe_kv_telemetry_line(trimmed)
+            || is_diagnostic_tag_id_dump_line(trimmed))
 }
 
 fn parse_yaml_frontmatter_key_line(trimmed: &str) -> Option<&str> {
@@ -224,7 +380,7 @@ pub(crate) fn detect_yaml_frontmatter_end(lines: &[&str], start: usize) -> Optio
 fn strip_unordered_bullet(s: &str) -> Option<&str> {
     let mut chars = s.chars();
     let first = chars.next()?;
-    if !matches!(first, '-' | '*' | '+' | '•' | '◦' | '▪') {
+    if !matches!(first, '-' | '*' | '+' | '•' | '◦' | '▪' | '▸') {
         return None;
     }
     let rest = chars.as_str();
