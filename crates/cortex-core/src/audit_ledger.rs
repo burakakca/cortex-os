@@ -224,6 +224,7 @@ pub struct AuditLedgerStore {
 
 impl AuditLedgerStore {
     fn init_audit_schema(conn: &Connection, is_file: bool) -> rusqlite::Result<()> {
+        apply_connection_init_hook(conn)?;
         let existing_tables: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
             [],
@@ -235,7 +236,6 @@ impl AuditLedgerStore {
         if is_file {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
         }
-        apply_connection_init_hook(conn)?;
         conn.execute_batch(AUDIT_LEDGER_DDL)
     }
 

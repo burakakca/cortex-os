@@ -116,10 +116,59 @@ fn format_sample_list(items: &[String]) -> String {
     }
 }
 
+/// Classify wildcard `draft_path_globs` against built-in protected directory roots and
+/// workflow/secret patterns when evaluating Steelman protected-path risk lenses.
+fn draft_glob_matches_builtin_protected(pat: &str) -> Option<GrantTier> {
+    let norm = pat.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches("./").trim_start_matches('/');
+    let segs: Vec<&str> = stripped
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+    if segs.len() == 1 && matches!(segs[0], "**" | "*") {
+        return Some(GrantTier::Tier1CortexInvariant);
+    }
+    let first = segs[0].to_ascii_lowercase();
+    if matches!(
+        first.as_str(),
+        ".cortex"
+            | "_cortex"
+            | "_genesis"
+            | ".agents"
+            | ".claude"
+            | ".cursor"
+            | ".opencode"
+            | ".pi"
+            | ".gemini"
+            | ".container-use"
+            | ".git"
+    ) {
+        return Some(GrantTier::Tier1CortexInvariant);
+    }
+    if segs.iter().any(|s| {
+        let low = s.to_ascii_lowercase();
+        low == ".env" || low.starts_with(".env.") || low.starts_with(".env*")
+    }) {
+        return Some(GrantTier::Tier2SensitiveBreakGlass);
+    }
+    if segs.windows(2).any(|w| {
+        w[0].eq_ignore_ascii_case(".github")
+            && (w[1].eq_ignore_ascii_case("workflows") || w[1].contains('*'))
+    }) {
+        return Some(GrantTier::Tier2Grantable);
+    }
+    None
+}
+
 /// Evaluate authoritative repo-policy protected path classification (`grants::tiers` +
-/// `RepoPathPolicy` from `policy.lock.json`) over `changed_files`.
-pub fn evaluate_protected_path_risk_lens(
+/// `RepoPathPolicy` from `policy.lock.json`) over literal `changed_files` and optional wildcard
+/// `draft_path_globs` in a single merged pass.
+pub fn evaluate_protected_path_risk_lens_with_globs(
     changed_files: &[String],
+    draft_path_globs: &[String],
     effective_egress: &str,
     repo_path_policy: &RepoPathPolicy,
 ) -> RiskLensOutcome {
@@ -157,6 +206,45 @@ pub fn evaluate_protected_path_risk_lens(
         }
     }
 
+    for raw_glob in draft_path_globs {
+        let crate::adr_health::GlobExpansion::Patterns(pats) =
+            crate::adr_health::expand_normalized_glob(raw_glob)
+        else {
+            continue;
+        };
+        for pat in pats {
+            let write_tier =
+                classify_raw_rel_segments_for_op(&pat, &[], repo_path_policy, OperationKind::Write);
+            let read_tier =
+                classify_raw_rel_segments_for_op(&pat, &[], repo_path_policy, OperationKind::Read);
+            let custom_overlap = repo_path_policy.glob_matches_custom_target(&[], &pat);
+            let builtin_overlap = draft_glob_matches_builtin_protected(&pat);
+            let matched_tier = if matches!(
+                write_tier,
+                GrantTier::Tier1CortexInvariant
+                    | GrantTier::Tier2Grantable
+                    | GrantTier::Tier2SensitiveBreakGlass
+            ) {
+                Some(write_tier)
+            } else if let Some(t) = builtin_overlap {
+                Some(t)
+            } else if custom_overlap {
+                Some(GrantTier::Tier1CortexInvariant)
+            } else {
+                None
+            };
+            if let Some(tier) = matched_tier {
+                let is_sensitive = tier == GrantTier::Tier2SensitiveBreakGlass
+                    || read_tier != GrantTier::NormalWorkspace
+                    || is_sensitive_scip_document_path(&pat);
+                let display_path = sanitize_path_for_display(&pat, egress, is_sensitive);
+                if !protected_paths.contains(&display_path) {
+                    protected_paths.push(display_path);
+                }
+            }
+        }
+    }
+
     if !protected_paths.is_empty() {
         let sample = format_sample_list(&protected_paths);
         out.lens_ids.push("LENS-PROTECTED-PATH");
@@ -174,18 +262,40 @@ pub fn evaluate_protected_path_risk_lens(
     out
 }
 
-/// Upgrade an assembled [`SteelmanChallengeResponse`] with workspace-custom `policy.lock.json`
-/// `RepoPathPolicy` tiers (replacing any default-tier protected-path alert idempotently).
-pub fn apply_repo_policy_protected_path_lens(
-    resp: &mut SteelmanChallengeResponse,
+/// Evaluate authoritative repo-policy protected path classification (`grants::tiers` +
+/// `RepoPathPolicy` from `policy.lock.json`) over `changed_files`.
+pub fn evaluate_protected_path_risk_lens(
     changed_files: &[String],
     effective_egress: &str,
     repo_path_policy: &RepoPathPolicy,
+) -> RiskLensOutcome {
+    evaluate_protected_path_risk_lens_with_globs(
+        changed_files,
+        &[],
+        effective_egress,
+        repo_path_policy,
+    )
+}
+
+/// Upgrade an assembled [`SteelmanChallengeResponse`] with workspace-custom `policy.lock.json`
+/// `RepoPathPolicy` tiers over both literal `changed_files` and wildcard `draft_path_globs`
+/// in a single merged pass (replacing any default-tier protected-path alert idempotently).
+pub fn apply_repo_policy_protected_path_lens_with_globs(
+    resp: &mut SteelmanChallengeResponse,
+    changed_files: &[String],
+    draft_path_globs: &[String],
+    effective_egress: &str,
+    repo_path_policy: &RepoPathPolicy,
 ) {
-    if changed_files.is_empty() {
+    if changed_files.is_empty() && draft_path_globs.is_empty() {
         return;
     }
-    let outcome = evaluate_protected_path_risk_lens(changed_files, effective_egress, repo_path_policy);
+    let outcome = evaluate_protected_path_risk_lens_with_globs(
+        changed_files,
+        draft_path_globs,
+        effective_egress,
+        repo_path_policy,
+    );
     if outcome.blind_spots.is_empty() {
         return;
     }
@@ -197,6 +307,23 @@ pub fn apply_repo_policy_protected_path_lens(
     if outcome.escalates_rationale {
         resp.requires_explicit_rationale = true;
     }
+}
+
+/// Upgrade an assembled [`SteelmanChallengeResponse`] with workspace-custom `policy.lock.json`
+/// `RepoPathPolicy` tiers (replacing any default-tier protected-path alert idempotently).
+pub fn apply_repo_policy_protected_path_lens(
+    resp: &mut SteelmanChallengeResponse,
+    changed_files: &[String],
+    effective_egress: &str,
+    repo_path_policy: &RepoPathPolicy,
+) {
+    apply_repo_policy_protected_path_lens_with_globs(
+        resp,
+        changed_files,
+        &[],
+        effective_egress,
+        repo_path_policy,
+    );
 }
 
 /// Evaluate kind-filtered, deterministically ordered SCIP 1-hop incoming-caller fanout on
@@ -558,5 +685,53 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn merged_protected_path_lens_preserves_changed_files_and_catches_wildcard_draft_globs() {
+        let mut controls =
+            PolicyControls::from_template(crate::policy_ratchet::PolicyTemplateKind::Balanced);
+        controls.protected_paths_tier1.insert("billing/ledger.rs".to_string());
+        let custom_policy = RepoPathPolicy::from_controls(&controls).expect("valid policy");
+
+        let pool = SqlitePool::open_cortex_in_memory(1).unwrap();
+        let rcu = RcuIndex::new(active_quant_profile_id());
+        let cache = QueryLruCache::new(16);
+        let mut minimal = Constitution::neutral_uncalibrated_fallback();
+        minimal.axioms.clear();
+        minimal.expertise_map.guardian_watch.clear();
+        let req = SteelmanRequest {
+            decision_summary: "Update billing settlement workflow",
+            reversibility: Reversibility::TwoWayDoor,
+            namespace: "ws:glob-lens-test",
+            egress_mode: "cloud_llm",
+        };
+        let changed = vec![".github/workflows/release.yml".to_string()];
+        let draft_globs = vec!["billing/**".to_string()];
+        let mut resp = execute_steelman_challenge_for_paths_with_head_at(
+            &pool,
+            None,
+            &rcu,
+            &DeterministicEmbedder::default(),
+            None,
+            &cache,
+            &minimal,
+            &req,
+            &changed,
+            Some("2026-12-23T10:00:00Z"),
+        )
+        .unwrap();
+        apply_repo_policy_protected_path_lens_with_globs(
+            &mut resp,
+            &changed,
+            &draft_globs,
+            "cloud_llm",
+            &custom_policy,
+        );
+        assert!(resp.requires_explicit_rationale);
+        assert_eq!(resp.risk_lens_blind_spots.len(), 1);
+        let line = &resp.risk_lens_blind_spots[0];
+        assert!(line.contains(".github/workflows/release.yml"), "{line}");
+        assert!(line.contains("billing/**"), "{line}");
     }
 }

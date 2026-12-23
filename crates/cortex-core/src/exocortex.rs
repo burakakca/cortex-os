@@ -464,11 +464,12 @@ pub use crate::exocortex_calibrate::{
 // ============================================================================
 
 pub use crate::exocortex_cognitive::{
-    BlindSpotDimension, SocraticExplainRequest, SocraticExplainResponse, SteelmanChallengeResponse,
-    SteelmanRequest, execute_socratic_explain, execute_socratic_explain_grounded,
-    execute_socratic_explain_grounded_with_head, execute_steelman_challenge,
-    execute_steelman_challenge_for_paths, execute_steelman_challenge_for_paths_with_head,
-    execute_steelman_challenge_for_paths_with_head_at,
+    BlindSpotDimension, SocraticExplainRequest, SocraticExplainResponse, SteelmanChallengeOptions,
+    SteelmanChallengeResponse, SteelmanDriftContext, SteelmanRequest, execute_socratic_explain,
+    execute_socratic_explain_grounded, execute_socratic_explain_grounded_with_head,
+    execute_socratic_explain_grounded_with_head_at, execute_steelman_challenge, execute_steelman_challenge_for_paths,
+    execute_steelman_challenge_for_paths_with_head,
+    execute_steelman_challenge_for_paths_with_head_at, execute_steelman_challenge_with_options,
 };
 #[cfg(test)]
 use crate::exocortex_cognitive::{

@@ -25,11 +25,24 @@ struct SessionKey {
 
 impl SessionKey {
     fn from_call(cfg: &McpBridgeConfig, req_origin_trace: Option<&str>) -> Self {
+        let ws_chain_ok = cortex_core::verify_no_symlink_chain_full(&cfg.workspace_dir).is_ok();
+        let ws_for_probe = if ws_chain_ok {
+            std::fs::canonicalize(&cfg.workspace_dir)
+                .unwrap_or_else(|_| cfg.workspace_dir.clone())
+        } else {
+            cfg.workspace_dir.clone()
+        };
+        let live_local_verified = cfg.local_endpoint_verified
+            || (ws_chain_ok && crate::ipc::verify_local_endpoint_from_config(&ws_for_probe));
+        let egress_mode = crate::ipc::resolve_client_egress_mode(
+            cfg.env_egress_mode.as_deref(),
+            live_local_verified,
+        );
         Self {
             socket_path: cfg.socket_path.clone(),
             workspace_dir: cfg.workspace_dir.clone(),
-            egress_mode: cfg.effective_egress_mode().to_string(),
-            local_endpoint_verified: cfg.local_endpoint_verified,
+            egress_mode: egress_mode.to_string(),
+            local_endpoint_verified: live_local_verified,
             origin_trace_id: cfg.effective_origin_trace_id(req_origin_trace),
         }
     }

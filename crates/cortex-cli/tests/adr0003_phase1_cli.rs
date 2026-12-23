@@ -690,6 +690,7 @@ expertise_map:
                 reversibility: "one_way_door".to_string(),
                 namespace: None,
                 changed_files: Vec::new(),
+                draft_adr_path: None,
             },
         )
         .expect("steelman_challenge with valid personal profile");
@@ -756,6 +757,7 @@ expertise_map:
                 reversibility: "one_way_door".to_string(),
                 namespace: None,
                 changed_files: Vec::new(),
+                draft_adr_path: None,
             },
         )
         .expect_err("profile.yaml with guardian_watch must fail closed in steelman");
@@ -824,6 +826,7 @@ fn serve_backend_steelman_routes_packs_via_changed_files_and_scoped_scip_1hop() 
                     "billing/quota.rs".to_string(),
                     "billing/charge.rs".to_string(),
                 ],
+                draft_adr_path: None,
             },
         )
         .expect("steelman_challenge with changed_files");
@@ -866,6 +869,7 @@ fn serve_backend_steelman_routes_packs_via_changed_files_and_scoped_scip_1hop() 
                 reversibility: "two_way_door".to_string(),
                 namespace: None,
                 changed_files: vec!["app/handlers/order.rs".to_string()],
+                draft_adr_path: None,
             },
         )
         .expect("steelman_challenge on isolated namespace");
@@ -895,6 +899,7 @@ fn serve_backend_steelman_routes_packs_via_changed_files_and_scoped_scip_1hop() 
                 reversibility: "two_way_door".to_string(),
                 namespace: None,
                 changed_files: vec!["app/handlers/order.rs".to_string()],
+                draft_adr_path: None,
             },
         )
         .expect("steelman_challenge after tightening scip_sensitivity");

@@ -630,10 +630,10 @@ fn git_hooks_installs_managed_hooks_refuses_foreign_and_renders_templates() {
 }
 
 #[test]
-fn mcp_prompts_manifest_and_get_cover_all_five_workflows() {
+fn mcp_prompts_manifest_and_get_cover_all_six_workflows() {
     let manifest = mcp_prompts_manifest();
     let prompts = manifest["prompts"].as_array().expect("prompts array");
-    assert_eq!(prompts.len(), 5);
+    assert_eq!(prompts.len(), 6);
     let names: Vec<&str> = prompts.iter().filter_map(|p| p["name"].as_str()).collect();
     for expected in [
         "cortex-steelman",
@@ -641,6 +641,7 @@ fn mcp_prompts_manifest_and_get_cover_all_five_workflows() {
         "cortex-adr-draft",
         "cortex-socratic",
         "cortex-consolidate-review",
+        "cortex-adr-adversarial-review",
     ] {
         assert!(names.contains(&expected), "missing prompt {expected}");
     }
@@ -667,7 +668,21 @@ fn mcp_prompts_manifest_and_get_cover_all_five_workflows() {
 
     let r5 = render_mcp_prompt("cortex-consolidate-review", &json!({}))
         .expect("consolidate review prompt");
-    assert!(r5["messages"][0]["content"]["text"].as_str().unwrap().contains("cortex consolidate"));
+    let r5_text = r5["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(r5_text.contains("cortex consolidate"));
+    assert!(r5_text.contains("/dev/tty"));
+
+    let r6 = render_mcp_prompt(
+        "cortex-adr-adversarial-review",
+        &json!({
+            "draft_adr_path": "docs/adr/ADR-20261223-4A6AF8-draft.md",
+            "uid": "ADR-20261223-4A6AF8"
+        }),
+    )
+    .expect("adversarial review prompt");
+    let r6_text = r6["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(r6_text.contains("docs/adr/ADR-20261223-4A6AF8-draft.md"));
+    assert!(r6_text.contains("cortex_steelman_challenge"));
 
     let missing_arg = render_mcp_prompt("cortex-steelman", &json!({})).expect_err("missing arg");
     assert_eq!(missing_arg.0, -32602);

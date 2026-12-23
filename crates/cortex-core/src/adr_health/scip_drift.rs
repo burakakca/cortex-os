@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use super::citations::{
-    extract_anchored_file_citation, extract_decision_lines, for_each_inline_backtick_span,
+    extract_anchored_file_citation_with_dirs, extract_decision_lines, for_each_inline_backtick_span,
     is_polyglot_file_extension,
 };
 use super::workspace_files::{
@@ -21,7 +21,7 @@ use crate::retrieval::normalize_retrieval_egress;
 use crate::scip_prune::strip_scip_symbol_prefix;
 use crate::scip_query::analyze_code_search_query;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 const GIT_HEAD_TIMEOUT: Duration = Duration::from_secs(2);
@@ -33,11 +33,11 @@ const MAX_DRIFTED_REPORTED: usize = 10;
 const SQL_SCIP_META_BY_NS: &str =
     "SELECT commit_sha, indexed_at FROM scip_meta WHERE namespace = ?1";
 const SQL_SCIP_META_LEGACY: &str = "SELECT commit_sha, indexed_at FROM scip_meta LIMIT 1";
-const SQL_HAS_CLOUD_VISIBLE_SCIP: &str = "SELECT EXISTS(
+pub(super) const SQL_HAS_CLOUD_VISIBLE_SCIP: &str = "SELECT EXISTS(
      SELECT 1 FROM scip_symbols
      WHERE namespace = ?1 AND sensitivity IN ('public', 'shareable')
  )";
-const SQL_HAS_LOCAL_ONLY_SCIP: &str = "SELECT EXISTS(
+pub(super) const SQL_HAS_LOCAL_ONLY_SCIP: &str = "SELECT EXISTS(
      SELECT 1 FROM scip_symbols
      WHERE namespace = ?1 AND sensitivity = 'local_only'
  )";
@@ -145,7 +145,7 @@ pub(super) fn query_scip_meta(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum SymbolProbe {
+pub(super) enum SymbolProbe {
     /// Qualified `Owner::member` or `Owner.member` (only verified if `owner` is workspace-defined).
     Qualified {
         display: String,
@@ -203,9 +203,10 @@ fn strip_call_parens(span: &str) -> (&str, bool) {
     (trimmed, false)
 }
 
-fn extract_symbol_probes_from_line(
+pub(super) fn extract_symbol_probes_from_line_with_dirs(
     line: &str,
-    ws_ctx: &WorkspaceContext,
+    tracked_top_dirs: &HashSet<String>,
+    tracked_dirs: &HashSet<String>,
     out: &mut BTreeSet<SymbolProbe>,
 ) {
     let mut spans: Vec<&str> = Vec::new();
@@ -220,7 +221,8 @@ fn extract_symbol_probes_from_line(
         // Check `path/to/file.ext::SymbolName` syntax first.
         if let Some((path_part, sym_part)) = trimmed.split_once("::")
             && path_part.contains('/')
-            && extract_anchored_file_citation(path_part, ws_ctx).is_some()
+            && extract_anchored_file_citation_with_dirs(path_part, tracked_top_dirs, tracked_dirs)
+                .is_some()
         {
             has_verified_file_on_line = true;
             let (sym_clean, _) = strip_call_parens(sym_part);
@@ -233,7 +235,9 @@ fn extract_symbol_probes_from_line(
             }
             continue;
         }
-        if extract_anchored_file_citation(trimmed, ws_ctx).is_some() {
+        if extract_anchored_file_citation_with_dirs(trimmed, tracked_top_dirs, tracked_dirs)
+            .is_some()
+        {
             has_verified_file_on_line = true;
             continue;
         }
@@ -317,7 +321,7 @@ fn extract_symbol_probes_from_line(
     }
 }
 
-struct ScipLookupCache<'a> {
+pub(super) struct ScipLookupCache<'a> {
     conn: &'a Connection,
     namespace: &'a str,
     egress: &'a str,
@@ -326,7 +330,7 @@ struct ScipLookupCache<'a> {
 }
 
 impl<'a> ScipLookupCache<'a> {
-    fn new(conn: &'a Connection, namespace: &'a str, egress: &'a str) -> Self {
+    pub(super) fn new(conn: &'a Connection, namespace: &'a str, egress: &'a str) -> Self {
         Self {
             conn,
             namespace,
@@ -336,7 +340,7 @@ impl<'a> ScipLookupCache<'a> {
         }
     }
 
-    fn has_owner_def(&mut self, owner_lower: &str) -> bool {
+    pub(super) fn has_owner_def(&mut self, owner_lower: &str) -> bool {
         if let Some(&cached) = self.owner_def_cache.get(owner_lower) {
             return cached;
         }
@@ -379,7 +383,7 @@ impl<'a> ScipLookupCache<'a> {
             .unwrap_or(&[])
     }
 
-    fn has_symbol(&mut self, lower_dn: &str) -> bool {
+    pub(super) fn has_symbol(&mut self, lower_dn: &str) -> bool {
         !self.lookup_lower(lower_dn).is_empty()
     }
 
@@ -392,7 +396,7 @@ impl<'a> ScipLookupCache<'a> {
             .any(|seg| seg == owner_lower)
     }
 
-    fn has_qualified_member(&mut self, owner_lower: &str, member_lower: &str) -> bool {
+    pub(super) fn has_qualified_member(&mut self, owner_lower: &str, member_lower: &str) -> bool {
         let rows = self.lookup_lower(member_lower);
         if rows.is_empty() {
             return false;
@@ -578,7 +582,12 @@ pub(crate) fn check_scip_symbol_drift(
         }
         let mut probes = BTreeSet::new();
         for line in extract_decision_lines(&adr.parsed_body) {
-            extract_symbol_probes_from_line(line, ws_ctx, &mut probes);
+            extract_symbol_probes_from_line_with_dirs(
+                line,
+                &ws_ctx.tracked_top_dirs,
+                &ws_ctx.tracked_dirs,
+                &mut probes,
+            );
             if probes.len() >= MAX_CANDIDATES_PER_ADR {
                 break;
             }

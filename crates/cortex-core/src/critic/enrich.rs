@@ -250,6 +250,8 @@ mod tests {
             pack_blind_spots: Vec::new(),
             scip_impact_blind_spots: Vec::new(),
             risk_lens_blind_spots: Vec::new(),
+            drift_blind_spots: Vec::new(),
+            draft_audit_blind_spots: Vec::new(),
         }
     }
 

@@ -108,6 +108,8 @@ pub struct SteelmanRequest {
     pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_adr_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -361,6 +363,28 @@ pub enum IpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steelman_request_preserves_n_minus_1_compatibility_with_optional_draft_adr_path() {
+        let legacy: SteelmanRequest = serde_json::from_str(
+            r#"{"decision_summary":"Migrate auth store","reversibility":"one_way_door"}"#,
+        )
+        .expect("deserialize legacy SteelmanRequest");
+        assert_eq!(legacy.draft_adr_path, None);
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("draft_adr_path").is_none());
+
+        let with_draft = SteelmanRequest {
+            decision_summary: "Audit draft ADR".to_string(),
+            reversibility: "one_way_door".to_string(),
+            namespace: Some("ws:demo".to_string()),
+            changed_files: vec!["src/auth.rs".to_string()],
+            draft_adr_path: Some("docs/adr/ADR-20261223-4A6AF8-draft.md".to_string()),
+        };
+        let round: SteelmanRequest =
+            serde_json::from_str(&serde_json::to_string(&with_draft).unwrap()).unwrap();
+        assert_eq!(round, with_draft);
+    }
 
     #[test]
     fn teach_rule_wire_frames_preserve_backwards_compat_and_v5_fields() {

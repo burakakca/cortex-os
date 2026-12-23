@@ -103,6 +103,9 @@ pub struct CognitiveAndNegationSummary {
     /// genuine `active_growth` triggers 3 guiding questions, and workspace ADRs ground Socratic recall.
     #[serde(default)]
     pub socratic_zpd_verified: bool,
+    #[serde(default)] pub epistemic_robustness_verified: bool,
+    #[serde(default)] pub epistemic_probes_passed: usize,
+    #[serde(default)] pub epistemic_probes_total: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
     pub diagnostic_only: bool,
@@ -758,6 +761,8 @@ pub fn run_cognitive_and_negation_eval(
         );
     }
 
+    let ep = super::epistemic::run_epistemic_robustness_probes(&mut diagnostics, &mut failures);
+
     let summary = CognitiveAndNegationSummary {
         corpus_id: corpus.corpus_id,
         negation_eval_mode,
@@ -778,6 +783,7 @@ pub fn run_cognitive_and_negation_eval(
         positive_axiom_recall,
         steelman_escalation_verified,
         socratic_zpd_verified,
+        epistemic_robustness_verified: ep.verified, epistemic_probes_passed: ep.passed, epistemic_probes_total: ep.total,
         diagnostics,
         diagnostic_only: false,
         passed: failures.is_empty(),

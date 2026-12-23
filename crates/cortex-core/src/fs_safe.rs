@@ -65,7 +65,9 @@ pub fn verify_no_symlink_chain_full(path: &Path) -> Result<(), String> {
             Err(_) => {}
         }
     }
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if !is_macos_os_root_symlink(path)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
         return Err(format!(
             "POLICY_TAMPER_DETECTED: refusing symlinked path `{}`",
             path.display()

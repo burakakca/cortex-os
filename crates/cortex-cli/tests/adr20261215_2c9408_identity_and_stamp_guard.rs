@@ -470,6 +470,7 @@ fn steelman_online_and_offline_provision_suggested_adr_uid_avoid_all_sqlite_stat
                     reversibility: rev.to_string(),
                     namespace: None,
                     changed_files: vec![],
+                    draft_adr_path: None,
                 },
             )
             .expect("online steelman succeeds");
@@ -495,6 +496,7 @@ fn steelman_online_and_offline_provision_suggested_adr_uid_avoid_all_sqlite_stat
                 reversibility: "one_way_door".to_string(),
                 namespace: None,
                 changed_files: vec![],
+                draft_adr_path: None,
             },
         )
         .expect("warm steelman succeeds");
@@ -555,6 +557,7 @@ fn steelman_online_and_offline_provision_suggested_adr_uid_avoid_all_sqlite_stat
                 reversibility: "one_way_door".to_string(),
                 namespace: None,
                 changed_files: vec![],
+                draft_adr_path: None,
             },
         )
         .expect_err("online symlink tamper must fail closed");

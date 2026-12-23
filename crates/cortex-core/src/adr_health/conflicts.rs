@@ -381,3 +381,54 @@ pub(crate) fn check_unit_param_conflicts(
         }
     }
 }
+
+/// Detect deterministic conflicting duration (`ms`) and byte-size (`B`) normative decision clauses
+/// between two ADR bodies, scanning at most `max_clauses` unit-bearing clauses per document.
+pub(crate) fn find_unit_conflicts_between_bodies(
+    draft_body: &str,
+    peer_body: &str,
+    max_clauses: usize,
+) -> Vec<(&'static str, String)> {
+    let clauses_a = extract_unit_bearing_clauses(draft_body);
+    let clauses_b = extract_unit_bearing_clauses(peer_body);
+    if clauses_a.is_empty() || clauses_b.is_empty() || max_clauses == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut emitted_ms = false;
+    let mut emitted_bytes = false;
+    for ca in clauses_a.iter().take(max_clauses) {
+        for cb in clauses_b.iter().take(max_clauses) {
+            if !clauses_share_subject(ca, cb) {
+                continue;
+            }
+            if !emitted_ms && sets_conflict_for_dimension("ms", &ca.ms_values, &cb.ms_values) {
+                emitted_ms = true;
+                out.push((
+                    "ms",
+                    format!(
+                        "{} vs {}",
+                        format_unit_set(&ca.ms_values, "ms"),
+                        format_unit_set(&cb.ms_values, "ms")
+                    ),
+                ));
+            }
+            if !emitted_bytes && sets_conflict_for_dimension("B", &ca.byte_values, &cb.byte_values)
+            {
+                emitted_bytes = true;
+                out.push((
+                    "B",
+                    format!(
+                        "{} vs {}",
+                        format_unit_set(&ca.byte_values, "B"),
+                        format_unit_set(&cb.byte_values, "B")
+                    ),
+                ));
+            }
+            if emitted_ms && emitted_bytes {
+                return out;
+            }
+        }
+    }
+    out
+}

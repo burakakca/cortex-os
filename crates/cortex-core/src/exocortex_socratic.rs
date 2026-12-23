@@ -186,6 +186,20 @@ pub fn execute_socratic_explain_grounded_with_head(
     decision_head_opt: Option<&crate::ugate::DecisionHead>, cache_opt: Option<&QueryLruCache>,
     constitution: &Constitution, req: &SocraticExplainRequest<'_>,
 ) -> rusqlite::Result<SocraticExplainResponse> {
+    execute_socratic_explain_grounded_with_head_at(
+        cortex_pool_opt, code_pool_opt, rcu_opt, embedder_opt, decision_head_opt, cache_opt,
+        constitution, req, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_socratic_explain_grounded_with_head_at(
+    cortex_pool_opt: Option<&SqlitePool>, code_pool_opt: Option<&SqlitePool>,
+    rcu_opt: Option<&RcuIndex>, embedder_opt: Option<&dyn Embedder>,
+    decision_head_opt: Option<&crate::ugate::DecisionHead>, cache_opt: Option<&QueryLruCache>,
+    constitution: &Constitution, req: &SocraticExplainRequest<'_>,
+    now_iso_opt: Option<&str>,
+) -> rusqlite::Result<SocraticExplainResponse> {
     let mut scored_mastery: Vec<(usize, usize, MasteryEntry)> = constitution
         .expertise_map
         .mastery
@@ -260,7 +274,7 @@ pub fn execute_socratic_explain_grounded_with_head(
                         egress_mode: effective_egress,
                         top_k: 6,
                         token_budget: 1024,
-                        now_iso_opt: None,
+                        now_iso_opt,
                     },
                 )?;
             shared_query_vec = qvec_opt;

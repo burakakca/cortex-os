@@ -670,10 +670,17 @@ impl SqlitePool {
             .load(Ordering::Acquire)
     }
 
-    /// Acquire a connection from the pool, strictly enforcing `CONNECTION_INIT_PRAGMAS` on checkout.
-    /// Wraps slot reservation in an RAII [`PoolSlotGuard`] so init-hook or open errors never leak
-    /// pool permits (`M14`).
+    /// Acquire a connection from the pool, enforcing `CONNECTION_INIT_PRAGMAS` on checkout (`M14`).
     pub fn acquire(&self) -> rusqlite::Result<PooledConnection> {
+        self.acquire_inner(true).map(|opt| opt.expect("blocking pool acquire"))
+    }
+
+    /// Non-blocking checkout: returns `Ok(None)` immediately when all pool permits are busy.
+    pub fn try_acquire(&self) -> rusqlite::Result<Option<PooledConnection>> {
+        self.acquire_inner(false)
+    }
+
+    fn acquire_inner(&self, blocking: bool) -> rusqlite::Result<Option<PooledConnection>> {
         let is_in_memory = matches!(self.target, DbTarget::SharedMemoryUri(_));
         let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -681,9 +688,7 @@ impl SqlitePool {
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
                 match &self.target {
-                    DbTarget::ReadOnlyFile(_) => {
-                        conn.execute_batch(READONLY_CONNECTION_PRAGMAS)?;
-                    }
+                    DbTarget::ReadOnlyFile(_) => conn.execute_batch(READONLY_CONNECTION_PRAGMAS)?,
                     DbTarget::File(_) | DbTarget::SharedMemoryUri(_) => {
                         apply_connection_init_hook(&conn)?;
                     }
@@ -694,42 +699,31 @@ impl SqlitePool {
                     sv
                 };
                 slot_guard.disarm();
-                return Ok(self.wrap_connection(conn_id, is_in_memory, file_id, tc, checkout_sv, conn));
+                return Ok(Some(
+                    self.wrap_connection(conn_id, is_in_memory, file_id, tc, checkout_sv, conn),
+                ));
             }
             if guard.total_created < guard.max_size {
                 guard.total_created += 1;
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
-                let id_before = if self.track_write_epoch {
-                    capture_file_id_for_target(&self.target)
-                } else {
-                    None
-                };
+                let id_before = self.track_write_epoch.then(|| capture_file_id_for_target(&self.target)).flatten();
                 let conn = Self::open_raw_connection(&self.target)?;
                 let file_id = if self.track_write_epoch {
                     let id_after = capture_file_id_for_target(&self.target);
-                    if id_before.is_some() && id_before == id_after {
-                        id_after
-                    } else {
-                        None
-                    }
+                    (id_before.is_some() && id_before == id_after).then_some(id_after).flatten()
                 } else {
                     None
                 };
-                let (tc, sv) = if self.track_write_epoch {
-                    query_conn_mutation_counters(&conn)
-                } else {
-                    (0, 0)
-                };
+                let (tc, sv) = if self.track_write_epoch { query_conn_mutation_counters(&conn) } else { (0, 0) };
                 let conn_id = next_pool_conn_id();
                 slot_guard.disarm();
-                return Ok(self.wrap_connection(conn_id, is_in_memory, file_id, tc, sv, conn));
+                return Ok(Some(self.wrap_connection(conn_id, is_in_memory, file_id, tc, sv, conn)));
             }
-            guard = self
-                .state
-                .cvar
-                .wait(guard)
-                .unwrap_or_else(|e| e.into_inner());
+            if !blocking {
+                return Ok(None);
+            }
+            guard = self.state.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
 

@@ -13,7 +13,7 @@ use super::{
 use crate::ipc::peer_process::{RESERVED_CLIENT_TRACE, is_reserved_internal_trace_prefix};
 use crate::ipc::{
     ClientConnectOptions, HookConnectError, IpcClient, RequestAccessRequest, SocraticRequest,
-    SteelmanRequest, TeachRuleRequest,
+    TeachRuleRequest,
 };
 use serde_json::{json, Value};
 
@@ -102,7 +102,7 @@ pub(crate) fn tool_ok(id: Value, text: String, structured: Value) -> Value {
     )
 }
 
-fn parse_bounded_rel_paths_arg(
+pub(super) fn parse_bounded_rel_paths_arg(
     args: &Value,
     field: &str,
     max_items: usize,
@@ -237,7 +237,7 @@ fn stage_request_access_offline(
 }
 
 /// Enforce `"additionalProperties": false` at runtime for MCP tool `arguments` (`H21`).
-fn validate_allowed_argument_keys(
+pub(super) fn validate_allowed_argument_keys(
     args: &Value,
     allowed: &[&str],
     tool_name: &str,
@@ -359,45 +359,9 @@ where
             }
         }
         "cortex_steelman_challenge" => {
-            if let Err(msg) = validate_allowed_argument_keys(
-                args,
-                &["decision_summary", "reversibility", "namespace", "changed_files"],
-                "cortex_steelman_challenge",
-            ) {
-                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None);
-            }
-            let Some(decision_summary) = args.get("decision_summary").and_then(Value::as_str) else {
-                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_steelman_challenge requires `decision_summary`", None);
-            };
-            let Some(reversibility_str) = args.get("reversibility").and_then(Value::as_str) else {
-                return jsonrpc_err(
-                    id,
-                    JSONRPC_INVALID_PARAMS,
-                    "cortex_steelman_challenge requires string `reversibility` (`one_way_door` or `two_way_door`)",
-                    None,
-                );
-            };
-            if !matches!(reversibility_str, "one_way_door" | "two_way_door") {
-                return jsonrpc_err(
-                    id,
-                    JSONRPC_INVALID_PARAMS,
-                    format!(
-                        "cortex_steelman_challenge invalid `reversibility` `{reversibility_str}` (expected `one_way_door` or `two_way_door`)"
-                    ),
-                    None,
-                );
-            }
-            let reversibility = reversibility_str.to_string();
-            let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
-            let changed_files = match parse_bounded_rel_paths_arg(args, "changed_files", 64) {
-                Ok(p) => p,
+            let req = match super::steelman_args::parse_steelman_call_args(args) {
+                Ok(parsed) => parsed,
                 Err(msg) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None),
-            };
-            let req = SteelmanRequest {
-                decision_summary: decision_summary.to_string(),
-                reversibility,
-                namespace,
-                changed_files,
             };
             let rpc_res = pool
                 .call_idempotent(cfg, effective_trace, |mut client| {
@@ -410,7 +374,7 @@ where
                 .await;
             match rpc_res {
                 Err(HookConnectError::DaemonOffline(_)) => {
-                    super::offline::offline_steelman_challenge(id, req, cfg)
+                    super::offline::offline_steelman_challenge(id, req, effective_trace, cfg)
                 }
                 Err(HookConnectError::AuthOrProtocol(e)) => {
                     format_auth_or_protocol_error_with_hash_probe(id, &e, false, on_disk_hash_probe)
@@ -420,7 +384,7 @@ where
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.counter_thesis.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Ok(Err(e)) => super::steelman_uds_error_to_jsonrpc(id, &e.to_string()),
+                Ok(Err(e)) => super::steelman_args::steelman_uds_error_to_jsonrpc(id, &e.to_string()),
             }
         }
         "cortex_teach_rule" => {
@@ -1555,13 +1519,23 @@ mod tests {
             ("POLICY_TAMPER_DETECTED: symlink in docs/adr", "POLICY_TAMPER_DETECTED"),
             ("POLICY_EGRESS_DENIED: local only", "POLICY_EGRESS_DENIED"),
             ("NAMESPACE_BOLA_DENIED: foreign ns", "NAMESPACE_BOLA_DENIED"),
+            ("PERMISSION_DENIED: unverified peer", "PERMISSION_DENIED"),
         ] {
-            let reply = crate::mcp_stdio::steelman_uds_error_to_jsonrpc(json!(42), raw);
+            let reply = crate::mcp_stdio::steelman_args::steelman_uds_error_to_jsonrpc(json!(42), raw);
             assert_eq!(reply["error"]["code"], JSONRPC_PERMISSION_DENIED);
             assert_eq!(reply["error"]["data"]["code"], json!(expected_code));
         }
+        for (raw, expected_code) in [
+            ("INVALID_PARAMS: bad draft", "INVALID_PARAMS"),
+            ("INVALID_REQUEST: missing summary", "INVALID_REQUEST"),
+            ("ADR_LINT_FAILED: [PROMPT_INJECTION_DETECTED@L3]", "ADR_LINT_FAILED"),
+        ] {
+            let reply = crate::mcp_stdio::steelman_args::steelman_uds_error_to_jsonrpc(json!(44), raw);
+            assert_eq!(reply["error"]["code"], JSONRPC_INVALID_PARAMS);
+            assert_eq!(reply["error"]["data"]["code"], json!(expected_code));
+        }
         let generic =
-            crate::mcp_stdio::steelman_uds_error_to_jsonrpc(json!(43), "unexpected db busy");
+            crate::mcp_stdio::steelman_args::steelman_uds_error_to_jsonrpc(json!(43), "unexpected db busy");
         assert_eq!(generic["error"]["code"], JSONRPC_INTERNAL_ERROR);
     }
 }

@@ -85,6 +85,18 @@ pub(crate) fn dispatch_authenticated_request(
     req: IpcRequest,
     state: &DaemonState,
 ) -> (IpcResponse, bool) {
+    let mut sess_live_storage;
+    let sess = if sess.effective_egress_mode == "strictly_local"
+        && !state.config.local_endpoint_verified
+        && !crate::ipc::verify_local_endpoint_from_config(&sess.canonical_workspace_root)
+    {
+        sess_live_storage = sess.clone();
+        sess_live_storage.effective_egress_mode = "cloud_llm";
+        &sess_live_storage
+    } else {
+        sess
+    };
+
     match req {
         IpcRequest::Hello(_) => (
             err_resp("DUPLICATE_HELLO", "HELLO already completed on this connection"),
@@ -95,6 +107,14 @@ pub(crate) fn dispatch_authenticated_request(
             Err((code, message)) => (IpcResponse::Error { code, message }, false),
         },
         IpcRequest::SteelmanChallenge(r) => {
+            if r.draft_adr_path.is_some()
+                && let Err(msg) = crate::mcp_stdio::steelman_args::check_draft_peer_ancestry_allowed(
+                    &sess.peer_tier,
+                    sess.origin_trace_id.as_deref(),
+                )
+            {
+                return (err_resp("PERMISSION_DENIED", msg), false);
+            }
             let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
                 Ok(auth_ns) => match state.backend.steelman_challenge(
                     &sess.canonical_workspace_root,
@@ -108,6 +128,14 @@ pub(crate) fn dispatch_authenticated_request(
                             "POLICY_TAMPER_DETECTED"
                         } else if message.starts_with("POLICY_EGRESS_DENIED") {
                             "POLICY_EGRESS_DENIED"
+                        } else if message.starts_with("PERMISSION_DENIED") {
+                            "PERMISSION_DENIED"
+                        } else if message.starts_with("NAMESPACE_BOLA_DENIED") {
+                            "NAMESPACE_BOLA_DENIED"
+                        } else if message.starts_with("ADR_LINT_FAILED") {
+                            "ADR_LINT_FAILED"
+                        } else if message.starts_with("INVALID_PARAMS") {
+                            "INVALID_PARAMS"
                         } else if message.starts_with("INVALID_REQUEST") {
                             "INVALID_REQUEST"
                         } else {

@@ -67,9 +67,11 @@ mod engine_init;
 pub mod exocortex;
 pub mod exocortex_calibrate;
 pub(crate) mod exocortex_cognitive;
+pub mod exocortex_dialectic;
 pub(crate) mod exocortex_matching;
 pub mod exocortex_risk_lenses;
 pub(crate) mod exocortex_socratic;
+pub mod exocortex_steelman_draft;
 pub mod exocortex_teach;
 pub mod fs_safe;
 pub mod gemini_transcript;
@@ -223,14 +225,16 @@ pub use exocortex::{
     DETERMINISTIC_TEACH_RELATED_COSINE_FLOOR, ExpertiseMap, GuardianWatchEntry,
     HumanDecideRequest, IdentityProfile, MAX_CONSTITUTION_BYTES, MasteryEntry,
     NEURAL_TEACH_RELATED_COSINE_FLOOR, RelatedRuleCandidate, SocraticExplainRequest,
-    SocraticExplainResponse, SteelmanChallengeResponse, SteelmanRequest, TeachRuleContext,
+    SocraticExplainResponse, SteelmanChallengeOptions, SteelmanChallengeResponse,
+    SteelmanDriftContext, SteelmanRequest, TeachRuleContext,
     TeachRuleError, TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
     calibrate_constitution_from_answers, execute_approve_teach_rule,
     execute_approve_teach_rule_with_options, execute_human_decide, execute_human_decide_attested,
     execute_socratic_explain, execute_socratic_explain_grounded,
-    execute_socratic_explain_grounded_with_head, execute_steelman_challenge,
+    execute_socratic_explain_grounded_with_head, execute_socratic_explain_grounded_with_head_at,
+    execute_steelman_challenge,
     execute_steelman_challenge_for_paths, execute_steelman_challenge_for_paths_with_head,
-    execute_steelman_challenge_for_paths_with_head_at,
+    execute_steelman_challenge_for_paths_with_head_at, execute_steelman_challenge_with_options,
     execute_teach_rule, execute_teach_rule_with_context,
     execute_teach_rule_with_options, sync_constitution_axioms_into_store, validate_polarity_hint,
 };

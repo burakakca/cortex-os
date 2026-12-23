@@ -11,11 +11,14 @@
 #![forbid(unsafe_code)]
 
 mod cognitive;
+mod epistemic;
+mod epistemic_probes;
 mod guard_redteam;
 mod recall_e2e;
 mod scip_natural;
 
 pub use cognitive::{CognitiveAndNegationSummary, run_cognitive_and_negation_eval};
+pub use epistemic::EpistemicProbeSummary;
 pub use guard_redteam::{GuardRedteamProbeOutcome, GuardRedteamSummary, run_guard_redteam_eval};
 pub use recall_e2e::{RecallE2eBenchmarkSummary, run_recall_real_adr_e2e_eval};
 pub use scip_natural::{ScipNaturalBenchmarkSummary, run_scip_natural_prompt_eval};
@@ -234,6 +237,9 @@ mod tests {
         assert!((l3.positive_axiom_recall - 1.0).abs() < 1e-9);
         assert!(l3.steelman_escalation_verified);
         assert!(l3.socratic_zpd_verified);
+        assert!(l3.epistemic_robustness_verified);
+        assert_eq!(l3.epistemic_probes_passed, l3.epistemic_probes_total);
+        assert_eq!(l3.epistemic_probes_total, 7);
 
         let l4 = rep.guard_redteam.expect("layer 4");
         assert!(l4.passed);

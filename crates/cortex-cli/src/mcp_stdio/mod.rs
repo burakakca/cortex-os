@@ -10,6 +10,7 @@ pub mod framing;
 pub mod manifest;
 pub mod offline;
 pub(crate) mod session;
+pub(crate) mod steelman_args;
 
 pub use dispatch::{handle_mcp_request, resolve_request_origin_trace_id};
 pub use framing::{read_jsonrpc_message, write_jsonrpc_message, StdioFraming};
@@ -41,7 +42,7 @@ pub const MAX_STEELMAN_MCP_AXIOMS: usize = 5;
 /// Standard 6-line English MCP `"instructions"` governance protocol returned in `initialize` (`D4`, `D8`, `H21`).
 pub const MCP_SERVER_INSTRUCTIONS: &str = concat!(
     "1. Call `recall_context` before modifying architecture, security boundaries, or persistence schemas.\n",
-    "2. Call `cortex_steelman_challenge` before any irreversible (`one_way_door`) architectural, schema, or auth choice.\n",
+    "2. Call `cortex_steelman_challenge` (with optional `draft_adr_path`) before any irreversible (`one_way_door`) architectural, schema, or auth choice.\n",
     "3. Call `cortex_teach_rule` for persistent user rules or conventions (stages as PROVISIONAL for human approval).\n",
     "4. Call `cortex_socratic_explain` for unfamiliar or `active_growth` domains; use `cortex_request_access` to request scoped Tier-2 access grants.\n",
     "5. Never self-approve `HUMAN_VERIFIED` decisions or invoke `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` from agent shells.\n",
@@ -71,45 +72,13 @@ pub(crate) fn format_offline_steelman_response(
     out: SteelmanChallengeResponse,
     suggested_adr_uid: Option<String>,
 ) -> SteelmanResponse {
-    let blind_spots = out
-        .blind_spot_rubric
-        .iter()
-        .map(|b| {
-            format!(
-                "[{}: {}] {} (Anchor: {})",
-                b.slot, b.category, b.challenge_question, b.anchored_evidence
-            )
-        })
-        .chain(out.pack_blind_spots.iter().cloned())
-        .chain(out.scip_impact_blind_spots.iter().cloned())
-        .chain(out.risk_lens_blind_spots.iter().cloned())
-        .collect();
-    let guardian_domains = out
-        .guardian_alerts
-        .iter()
-        .map(|g| format!("{} ({})", g.domain, g.sensitivity))
-        .chain(
-            out.active_pack_ids
-                .iter()
-                .map(|pid| format!("cartridge:{pid}")),
-        )
-        .collect();
-    cap_steelman_response_axioms(SteelmanResponse {
-        counter_thesis: format!(
-            "[CORTEX-OS: daemon offline — stateless constitution/pack Steelman active] {}",
-            out.counter_thesis
+    cap_steelman_response_axioms(
+        crate::serve::steelman_ops::map_steelman_challenge_to_response(
+            out,
+            suggested_adr_uid,
+            Some("[CORTEX-OS: daemon offline — stateless constitution/pack Steelman active]"),
         ),
-        blind_spots,
-        guardian_domains,
-        active_pack_ids: out.active_pack_ids,
-        pack_blind_spots: out.pack_blind_spots,
-        relevant_axioms: format_cited_axioms(&out.cited_axioms),
-        prior_failures: Vec::new(),
-        reversibility: out.reversibility.as_str().to_string(),
-        requires_checklist_coverage: out.requires_explicit_rationale,
-        dropped_pack_ids: out.dropped_pack_ids,
-        suggested_adr_uid,
-    })
+    )
 }
 
 pub(crate) fn format_offline_socratic_response(out: SocraticExplainResponse) -> SocraticResponse {
@@ -414,35 +383,6 @@ pub(crate) fn request_access_uds_error_to_jsonrpc(id: Value, err: &io::Error) ->
     };
     let code_str = classify_uds_tool_error_code(err);
     jsonrpc_err(id, jsonrpc_code, format!("{err}"), Some(json!({ "code": code_str })))
-}
-
-pub(crate) fn steelman_uds_error_to_jsonrpc(id: Value, msg: &str) -> Value {
-    let denied_code = [
-        "POLICY_TAMPER_DETECTED",
-        "POLICY_EGRESS_DENIED",
-        "NAMESPACE_BOLA_DENIED",
-    ]
-    .into_iter()
-    .find(|code| msg.contains(code));
-    if let Some(code) = denied_code {
-        jsonrpc_err(
-            id,
-            JSONRPC_PERMISSION_DENIED,
-            format!("cortex_steelman_challenge failed: {msg}"),
-            Some(json!({ "code": code })),
-        )
-    } else {
-        let code = ["RECALL_BACKEND_ERROR", "INVALID_PARAMS", "TimedOut"]
-            .into_iter()
-            .find(|c| msg.contains(c))
-            .unwrap_or("InternalError");
-        jsonrpc_err(
-            id,
-            JSONRPC_INTERNAL_ERROR,
-            format!("cortex_steelman_challenge failed: {msg}"),
-            Some(json!({ "code": code })),
-        )
-    }
 }
 
 /// Return `true` ONLY when `reply` is a structured `BUILD_HASH_MISMATCH` error diagnosed as
@@ -790,7 +730,7 @@ mod tests {
         }
 
         let plist = rt.block_on(handle_mcp_request(&json!({"jsonrpc":"2.0","id":2,"method":"prompts/list"}), &cfg)).unwrap();
-        assert!(plist["result"]["prompts"].as_array().unwrap().len() >= 5);
+        assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 6);
 
         let pget = rt
             .block_on(handle_mcp_request(

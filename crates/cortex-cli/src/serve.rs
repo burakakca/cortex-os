@@ -14,6 +14,7 @@ pub(crate) mod recall_grants;
 pub mod rpc_admin;
 pub mod rpc_handlers;
 pub mod session_dedup;
+pub(crate) mod steelman_ops;
 
 pub use lifecycle::{
     acquire_daemon_listener, acquire_daemon_listener_guarded, serve_with_listener,
@@ -269,6 +270,7 @@ pub struct CortexCoreBackend {
     pub(crate) synced_wal_atomic: AtomicU64,
     pub(crate) policy_cache: Mutex<HashMap<(PathBuf, PathBuf), CachedWorkspacePolicyBundle>>,
     pub(crate) adr_uid_cache: Mutex<HashMap<PathBuf, CachedWorkspaceAdrUids>>,
+    pub(crate) git_files_cache: Mutex<HashMap<PathBuf, steelman_ops::CachedGitTrackedFiles>>,
     pub(crate) synced_constitution_digests: Mutex<HashMap<String, String>>,
     pub(crate) now_iso_override: Option<String>,
     pub(crate) home_dir_override: Option<PathBuf>,
@@ -296,6 +298,7 @@ impl CortexCoreBackend {
             synced_wal_atomic: AtomicU64::new(initial_wal),
             policy_cache: Mutex::new(HashMap::new()),
             adr_uid_cache: Mutex::new(HashMap::new()),
+            git_files_cache: Mutex::new(HashMap::new()),
             synced_constitution_digests: Mutex::new(HashMap::new()),
             now_iso_override: None,
             home_dir_override: None,
@@ -814,6 +817,7 @@ mod tests {
                     reversibility: "one_way_door".to_string(),
                     namespace: None,
                     changed_files: Vec::new(),
+                    draft_adr_path: None,
                 },
             )
             .expect("steelman hot-sync");

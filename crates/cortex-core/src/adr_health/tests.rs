@@ -107,7 +107,7 @@ fn adr_broken_stamp_duplicate_uid_oversized_and_provisional_skip() {
     fs::write(ws.join("docs/adr/RFC-042-dup.md"), &dup).unwrap();
 
     // 3. Tampered HUMAN_VERIFIED ADR (bad stamped_blake3).
-    let tampered = "---\nuid: DEC-AUTH-1\ntitle: \"Tampered\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\nstamped_blake3: 0000000000000000000000000000000000000000000000000000000000000000\n---\n\n## Decision\n\nModified after stamp.\n";
+    let tampered = "---\nuid: DEC-AUTH-1\ntitle: \"Tampered\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\nstamped_blake3: \"0000000000000000000000000000000000000000000000000000000000000000\"\n---\n\n## Decision\n\nModified after stamp.\n";
     fs::write(ws.join("docs/adr/DEC-AUTH-1-tampered.md"), tampered).unwrap();
 
     // 4. Oversized > 64 KiB ADR file (must emit ADR_BROKEN_STAMP without aborting scan).
@@ -148,10 +148,20 @@ fn adr_broken_stamp_duplicate_uid_oversized_and_provisional_skip() {
     assert!(
         report.findings.iter().any(|f| {
             f.code == CODE_ADR_BROKEN_STAMP
+                && f.path.is_none()
+                && f.message.contains("ADR_SIZE_LIMIT_EXCEEDED")
+        }),
+        "expected redacted oversized ADR_BROKEN_STAMP under cloud_llm: {:?}",
+        report.findings
+    );
+    let local_report = evaluate_adr_health(&base_config(&ws, "strictly_local")).expect("local eval");
+    assert!(
+        local_report.findings.iter().any(|f| {
+            f.code == CODE_ADR_BROKEN_STAMP
                 && f.path.as_deref() == Some("docs/adr/ADR-20260601-ABCDEF-huge.md")
         }),
-        "expected oversized ADR_BROKEN_STAMP: {:?}",
-        report.findings
+        "expected full path on oversized ADR_BROKEN_STAMP under strictly_local: {:?}",
+        local_report.findings
     );
     assert!(
         !report
@@ -767,23 +777,40 @@ fn h12_omitted_sensitivity_and_local_only_redaction_and_anti_oracle() {
 
     let report = evaluate_adr_health(&base_config(&ws, "cloud_llm")).unwrap();
     assert!(report.summary.local_only_skipped_adrs >= 2);
-    let unparseable_f = report
+    let redacted_broken: Vec<_> = report
         .findings
         .iter()
-        .find(|f| f.path.as_deref() == Some("docs/adr/unparseable-secret.md"))
-        .expect("unparseable YAML finding");
-    assert_eq!(unparseable_f.code, CODE_ADR_BROKEN_STAMP);
-    assert!(unparseable_f.uid.is_none());
-    assert!(!unparseable_f.message.contains("SECRET_LEAK_TOKEN"));
-    // Broken local_only ADR must redact UID and raw error text.
-    let broken_f = report
-        .findings
-        .iter()
-        .find(|f| f.path.as_deref() == Some("docs/adr/ADR-PRIV-BROKEN.md"))
-        .expect("broken local_only finding");
-    assert_eq!(broken_f.code, CODE_ADR_BROKEN_STAMP);
-    assert!(broken_f.uid.is_none(), "must redact uid: {broken_f:?}");
-    assert!(!broken_f.message.contains("ADR-PRIV-BROKEN"));
+        .filter(|f| f.code == CODE_ADR_BROKEN_STAMP)
+        .collect();
+    assert_eq!(
+        redacted_broken.len(),
+        2,
+        "expected 2 redacted broken-stamp findings under cloud_llm: {redacted_broken:?}"
+    );
+    for f in &redacted_broken {
+        assert!(f.uid.is_none(), "must redact uid under cloud_llm: {f:?}");
+        assert!(f.path.is_none(), "must redact path under cloud_llm: {f:?}");
+        assert!(!f.message.contains("SECRET_LEAK_TOKEN"), "{f:?}");
+        assert!(!f.message.contains("ADR-PRIV-BROKEN"), "{f:?}");
+        assert!(!f.message.contains("unparseable-secret.md"), "{f:?}");
+    }
+    let local_report = evaluate_adr_health(&base_config(&ws, "strictly_local")).unwrap();
+    assert!(
+        local_report.findings.iter().any(|f| {
+            f.code == CODE_ADR_BROKEN_STAMP
+                && f.path.as_deref() == Some("docs/adr/unparseable-secret.md")
+        }),
+        "strictly_local must retain unparseable path: {:?}",
+        local_report.findings
+    );
+    assert!(
+        local_report.findings.iter().any(|f| {
+            f.code == CODE_ADR_BROKEN_STAMP
+                && f.path.as_deref() == Some("docs/adr/ADR-PRIV-BROKEN.md")
+        }),
+        "strictly_local must retain local_only broken path: {:?}",
+        local_report.findings
+    );
 
     // Duplicate UID involving local_only must redact BOTH uid and local_only path.
     let dup_f = report

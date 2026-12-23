@@ -12,13 +12,14 @@ mod adr_scan;
 mod axiom_coherence;
 mod churn;
 mod citations;
-mod conflicts;
+pub(crate) mod conflicts;
 mod db_sync;
 mod lifecycle;
 mod links;
 pub mod review_support;
 mod scip_drift;
 mod sqlite_ro;
+pub mod steelman_drift;
 mod workspace_files;
 
 pub use sqlite_ro::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
@@ -325,7 +326,7 @@ fn derive_fallback_title(body: &str, uid: &str) -> String {
     format!("Architecture Decision {uid}")
 }
 
-fn is_literal_non_wildcard_glob(pat: &str) -> bool {
+pub(crate) fn is_literal_non_wildcard_glob(pat: &str) -> bool {
     !pat.contains('*') && !pat.contains('?') && !pat.contains('[') && !pat.contains('{')
 }
 
@@ -428,7 +429,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
                     severity: AdrHealthSeverity::Error,
                     uid: None,
                     related_uid: None,
-                    path: Some(file.rel_path.clone()),
+                    path: strictly_local.then(|| file.rel_path.clone()),
                     message: msg,
                 });
                 continue;
@@ -444,7 +445,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
                     severity: AdrHealthSeverity::Error,
                     uid: None,
                     related_uid: None,
-                    path: Some(file.rel_path.clone()),
+                    path: strictly_local.then(|| file.rel_path.clone()),
                     message: msg,
                 });
                 continue;
@@ -528,7 +529,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
                         severity: AdrHealthSeverity::Error,
                         uid: out_uid,
                         related_uid: None,
-                        path: Some(file.rel_path.clone()),
+                        path: (strictly_local || !is_local_only).then(|| file.rel_path.clone()),
                         message: msg,
                     });
                 }
@@ -569,7 +570,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
                     severity: AdrHealthSeverity::Error,
                     uid: None,
                     related_uid: None,
-                    path: Some(file.rel_path.clone()),
+                    path: strictly_local.then(|| file.rel_path.clone()),
                     message: msg,
                 });
             }

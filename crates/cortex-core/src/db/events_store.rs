@@ -167,6 +167,7 @@ pub struct EventsStore {
 
 impl EventsStore {
     fn init_events_schema(conn: &Connection, is_file: bool) -> rusqlite::Result<()> {
+        apply_connection_init_hook(conn)?;
         let existing_tables: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
             [],
@@ -178,23 +179,24 @@ impl EventsStore {
         if is_file {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
         }
-        apply_connection_init_hook(conn)?;
         conn.execute_batch(EVENTS_DDL)?;
         Ok(())
     }
 
     /// Open a persistent `events.sqlite` database in WAL + `INCREMENTAL` auto-vacuum mode.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        crate::rule_packs::verify_no_symlink_chain(path).map_err(|msg| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                msg,
-            )))
-        })?;
+        let to_sql = |e: io::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(e));
+        let check_chain = || {
+            crate::fs_safe::verify_no_symlink_chain_full(path)
+                .map_err(|m| to_sql(io::Error::new(io::ErrorKind::PermissionDenied, m)))
+        };
+        check_chain()?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.exists()
         {
-            let _ = fs::create_dir_all(parent);
+            crate::fs_safe::create_dir_0700_nofollow(parent).map_err(to_sql)?;
+            check_chain()?;
         }
         let conn = Connection::open_with_flags(
             path,
@@ -273,7 +275,6 @@ impl EventsStore {
         Ok(n > 0)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn record_governance_event(&self, ev: &GovernanceEventRecord) -> rusqlite::Result<bool> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;

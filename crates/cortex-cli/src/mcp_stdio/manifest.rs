@@ -26,14 +26,15 @@ pub fn mcp_tools_manifest() -> Value {
             },
             {
                 "name": "cortex_steelman_challenge",
-                "description": "Synthesize the strongest counter-thesis, >= 3 blind spots, and a collision-checked suggested_adr_uid (ADR-YYYYMMDD-<6HEX>) against a proposed irreversible (one_way_door) architectural decision using _genesis/constitution.yaml axioms and prior failure records.",
+                "description": "Synthesize a bi-directional counter-thesis, >= 3 blind spots, bounded drift checks, and a collision-checked suggested_adr_uid (ADR-YYYYMMDD-<6HEX>) against a proposed irreversible (one_way_door) architectural decision or confined PROVISIONAL draft ADR.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "decision_summary": { "type": "string", "description": "Summary of the proposed architectural, schema, or protocol decision." },
                         "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "description": "Explicit reversibility classification (`one_way_door` or `two_way_door`)." },
                         "namespace": { "type": "string", "description": "Optional workspace sub-namespace." },
-                        "changed_files": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Optional workspace-relative changed file paths for .cortex-pack routing and workspace-scoped SCIP 1-hop neighbor analysis." }
+                        "changed_files": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Optional workspace-relative changed file paths for .cortex-pack routing and workspace-scoped SCIP 1-hop neighbor analysis." },
+                        "draft_adr_path": { "type": "string", "description": "Optional workspace-relative PROVISIONAL draft ADR path strictly under docs/adr/<leaf>.md for confined pre-seal audit." }
                     },
                     "required": ["decision_summary", "reversibility"],
                     "additionalProperties": false

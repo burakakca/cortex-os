@@ -9,27 +9,36 @@
 
 use super::dispatch::tool_ok;
 use super::framing::jsonrpc_err;
+use super::steelman_args::{check_draft_peer_ancestry_allowed, map_draft_adr_error_to_jsonrpc};
 use super::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_PERMISSION_DENIED, McpBridgeConfig,
-    extract_recall_xml_nonce, finalize_offline_json_reply,
-    format_offline_socratic_response, format_offline_steelman_response,
-    strip_active_grants_xml_section,
+    extract_recall_xml_nonce, finalize_offline_json_reply, format_offline_socratic_response,
+    format_offline_steelman_response, strip_active_grants_xml_section,
 };
 use crate::commands::common::compute_workspace_namespace_readonly;
 use crate::harnesses::stateless_fallback::{
     STATELESS_POLICY_TAMPER_BANNER, build_stateless_offline_xml_fallback_with_origin,
 };
-use crate::ipc::{SocraticRequest, SteelmanRequest, resolve_authorized_namespace};
+use crate::ipc::peer_process::{
+    PeerAncestryTier, classify_peer_ancestry_tier, inspect_current_process_ancestry,
+};
+use crate::ipc::{
+    SocraticRequest, SteelmanRequest, current_euid, resolve_authorized_namespace,
+    resolve_client_egress_mode, verify_local_endpoint_from_config,
+};
 use crate::quality_metrics::inspect_recall_xml_metrics;
+use cortex_core::exocortex_steelman_draft::load_and_validate_draft_adr;
 use cortex_core::{
     Constitution, CortexPack, DeterministicEmbedder, QueryLruCache, RcuIndex, Reversibility,
-    SocraticExplainRequest, SqlitePool, SteelmanRequest as CoreSteelmanRequest,
-    check_egress_allowed, check_required_axioms, enrich_steelman_with_packs_scoped_bounded,
-    execute_socratic_explain, load_packs_from_dir_nofollow,
+    SocraticExplainRequest, SqlitePool, SteelmanChallengeOptions,
+    SteelmanRequest as CoreSteelmanRequest, check_egress_allowed, check_required_axioms,
+    enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain,
+    execute_steelman_challenge_with_options, load_packs_from_dir_nofollow,
     verify_policy_lock_nofollow,
 };
 use serde_json::{Value, json};
 use std::io;
+use std::path::PathBuf;
 use std::time::Instant;
 
 pub const OFFLINE_RECALL_ADVISORY: &str = "Daemon offline: serving verified stateless Git/constitution snapshot only (0 SQLite/SCIP/neural recall). Run `cortex serve` or `cortex service install` for full hybrid recall.";
@@ -37,6 +46,7 @@ pub const OFFLINE_STEELMAN_ADVISORY: &str = "Daemon offline: serving stateless c
 pub const OFFLINE_SOCRATIC_ADVISORY: &str = "Daemon offline: serving stateless constitution Socratic bridge only (0 SQLite/SCIP/neural symbol or ADR recall). Run `cortex serve` or `cortex service install` for full grounded explanations.";
 
 struct OfflineContext {
+    canon_ws_root: PathBuf,
     constitution: Constitution,
     constitution_on_disk: bool,
     repo_path_policy: cortex_core::RepoPathPolicy,
@@ -66,9 +76,16 @@ fn prepare_offline_context(
     requested_ns: Option<&str>,
     load_packs: bool,
 ) -> Result<OfflineContext, Value> {
-    let ws = &cfg.workspace_dir;
-    let effective_egress = cfg.effective_egress_mode();
     let tamper = |msg: String| offline_denied(id.clone(), "POLICY_TAMPER_DETECTED", msg);
+    cortex_core::verify_no_symlink_chain_full(&cfg.workspace_dir).map_err(&tamper)?;
+    let canon_ws_root = std::fs::canonicalize(&cfg.workspace_dir)
+        .map_err(|e| tamper(format!("workspace_dir canonicalization failed: {e}")))?;
+    let ws = canon_ws_root.as_path();
+
+    let live_local_verified =
+        cfg.local_endpoint_verified || verify_local_endpoint_from_config(ws);
+    let effective_egress =
+        resolve_client_egress_mode(cfg.env_egress_mode.as_deref(), live_local_verified);
 
     // ADR-0003: propagate every `verify_policy_lock_nofollow` error fail-closed.
     let lock_opt = match verify_policy_lock_nofollow(ws) {
@@ -105,7 +122,7 @@ fn prepare_offline_context(
     };
     let bound_ns = compute_workspace_namespace_readonly(ws);
     let authorized_ns = resolve_authorized_namespace(&bound_ns, requested_ns)
-        .map_err(|msg| offline_denied(id.clone(), "PermissionDenied", msg))?;
+        .map_err(|msg| offline_denied(id.clone(), "NAMESPACE_BOLA_DENIED", msg))?;
 
     let repo_path_policy = lock_opt
         .as_ref()
@@ -113,6 +130,7 @@ fn prepare_offline_context(
         .unwrap_or_else(cortex_core::RepoPathPolicy::empty);
 
     Ok(OfflineContext {
+        canon_ws_root,
         constitution,
         constitution_on_disk,
         repo_path_policy,
@@ -201,30 +219,72 @@ fn finalize_offline_recall_xml_reply(
     )
 }
 
-/// Stateless offline fallback for `cortex_steelman_challenge` (`DF-314-27`), reusing
-/// `execute_steelman_challenge_for_paths` and `.cortex-pack` enrichment with zero disk SQLite/models.
+/// Stateless offline fallback for `cortex_steelman_challenge`, reusing confined
+/// `draft_adr_path` validation, `execute_steelman_challenge_with_options`, and `.cortex-pack`
+/// enrichment with zero disk SQLite opens, zero subprocesses, and zero neural models.
 pub(crate) fn offline_steelman_challenge(
     id: Value,
     req: SteelmanRequest,
+    effective_trace: Option<&str>,
     cfg: &McpBridgeConfig,
 ) -> Value {
+    let inspection = inspect_current_process_ancestry();
+    let peer_tier = classify_peer_ancestry_tier(&inspection);
+    offline_steelman_challenge_with_peer_tier(id, req, effective_trace, &peer_tier, cfg)
+}
+
+/// Deterministic peer-tier entrypoint for offline `cortex_steelman_challenge` enabling hermetic
+/// tests and eval probes without depending on host container process ancestry.
+pub(crate) fn offline_steelman_challenge_with_peer_tier(
+    id: Value,
+    req: SteelmanRequest,
+    effective_trace: Option<&str>,
+    peer_tier: &PeerAncestryTier,
+    cfg: &McpBridgeConfig,
+) -> Value {
+    if req.draft_adr_path.is_some()
+        && let Err(msg) = check_draft_peer_ancestry_allowed(peer_tier, effective_trace)
+    {
+        return offline_denied(id, "PERMISSION_DENIED", msg);
+    }
     let ctx = match prepare_offline_context(&id, cfg, req.namespace.as_deref(), true) {
         Ok(c) => c,
         Err(reply) => return reply,
     };
+    let validated_draft = match req.draft_adr_path.as_deref() {
+        Some(raw_path) => match load_and_validate_draft_adr(
+            &ctx.canon_ws_root,
+            raw_path,
+            ctx.effective_egress,
+            current_euid(),
+            &ctx.repo_path_policy,
+        ) {
+            Ok(draft) => Some(draft),
+            Err(err) => return map_draft_adr_error_to_jsonrpc(id, err, true),
+        },
+        None => None,
+    };
+    let mut effective_rev = req
+        .reversibility
+        .parse()
+        .unwrap_or(Reversibility::OneWayDoor);
+    if validated_draft
+        .as_ref()
+        .is_some_and(|d| d.declared_reversibility == Some(Reversibility::OneWayDoor))
+    {
+        effective_rev = Reversibility::OneWayDoor;
+    }
+
     let out = match (|| -> rusqlite::Result<_> {
         let core_req = CoreSteelmanRequest {
             decision_summary: &req.decision_summary,
-            reversibility: req
-                .reversibility
-                .parse()
-                .unwrap_or(Reversibility::OneWayDoor),
+            reversibility: effective_rev,
             namespace: &ctx.authorized_ns,
             egress_mode: ctx.effective_egress,
         };
         let mem_pool = SqlitePool::open_cortex_in_memory(1)?;
         let now_iso = crate::serve::monotonic_iso8601_utc();
-        let mut resp = cortex_core::execute_steelman_challenge_for_paths_with_head_at(
+        let mut resp = execute_steelman_challenge_with_options(
             &mem_pool,
             None,
             &RcuIndex::new(cortex_core::active_quant_profile_id()),
@@ -233,8 +293,14 @@ pub(crate) fn offline_steelman_challenge(
             &QueryLruCache::new(4),
             &ctx.constitution,
             &core_req,
-            &req.changed_files,
-            Some(now_iso.as_str()),
+            &SteelmanChallengeOptions {
+                changed_files: &req.changed_files,
+                now_iso_opt: Some(now_iso.as_str()),
+                draft: validated_draft.as_ref(),
+                drift_ctx: None,
+                prebuilt_drift: None,
+                live_snapshot_for_draft: false,
+            },
         )?;
         enrich_steelman_with_packs_scoped_bounded(
             &mut resp,
@@ -246,9 +312,14 @@ pub(crate) fn offline_steelman_challenge(
             ctx.effective_egress,
             Some(Instant::now() + cortex_core::DEFAULT_STEELMAN_SCIP_DEADLINE),
         )?;
-        cortex_core::exocortex_risk_lenses::apply_repo_policy_protected_path_lens(
+        let draft_globs: &[String] = validated_draft
+            .as_ref()
+            .map(|d| d.path_globs.as_slice())
+            .unwrap_or(&[]);
+        cortex_core::exocortex_risk_lenses::apply_repo_policy_protected_path_lens_with_globs(
             &mut resp,
             &req.changed_files,
+            draft_globs,
             ctx.effective_egress,
             &ctx.repo_path_policy,
         );
@@ -265,7 +336,7 @@ pub(crate) fn offline_steelman_challenge(
         }
     };
 
-    let suggested_adr_uid = match cortex_core::scan_workspace_adr_uids_nofollow(&cfg.workspace_dir) {
+    let suggested_adr_uid = match cortex_core::scan_workspace_adr_uids_nofollow(&ctx.canon_ws_root) {
         Ok(occupied) => {
             let (yyyymmdd, _) = cortex_core::current_utc_yyyymmdd_and_iso_date();
             cortex_core::generate_collision_safe_adr_uid_with(&yyyymmdd, |cand| {

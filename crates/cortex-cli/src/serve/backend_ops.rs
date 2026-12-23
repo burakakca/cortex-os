@@ -2,31 +2,25 @@
 
 #![forbid(unsafe_code)]
 
-use super::backend_ops_policy::{
-    compute_adr_dirs_stat_fingerprint, compute_workspace_policy_fingerprint,
-    is_adr_dirs_fingerprint_cache_safe,
-};
+use super::backend_ops_policy::compute_workspace_policy_fingerprint;
 use super::{
-    CachedWorkspaceAdrUids, CachedWorkspacePolicyBundle, CortexCoreBackend,
-    VerifiedWorkspaceBundle, MAX_POLICY_CACHE_WORKSPACES,
+    CachedWorkspacePolicyBundle, CortexCoreBackend, VerifiedWorkspaceBundle,
+    MAX_POLICY_CACHE_WORKSPACES,
 };
 use super::monotonic_iso8601_utc;
 use crate::ipc::{
     IngestTranscriptRequest, IngestTranscriptResponse, RelatedRuleCandidateDto, SocraticRequest,
-    SocraticResponse, SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
+    SocraticResponse, TeachRuleRequest, TeachRuleResponse,
 };
 use cortex_core::{
     check_egress_allowed, check_required_axioms, effective_repo_scip_ceiling,
-    enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain_grounded_with_head,
-    load_packs_from_dir_nofollow,
+    execute_socratic_explain_grounded_with_head_at, load_packs_from_dir_nofollow,
     merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
-    PersonalProfile, Reversibility, Sensitivity, SocraticExplainRequest,
-    SteelmanRequest as CoreSteelmanRequest, TeachRuleContext, TeachRuleError, TeachRuleOptions,
-    TeachRuleRequest as CoreTeachRuleRequest, DEFAULT_STEELMAN_SCIP_DEADLINE,
+    PersonalProfile, Reversibility, Sensitivity, SocraticExplainRequest, TeachRuleContext,
+    TeachRuleError, TeachRuleOptions, TeachRuleRequest as CoreTeachRuleRequest,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// Offload blocking SQLite/FS work off Tokio multi-thread worker tasks without panicking
 /// when called synchronously or on a `current_thread` runtime (`DF-02a`).
@@ -341,205 +335,6 @@ impl CortexCoreBackend {
         ))
     }
 
-    /// Resolve occupied ADR UIDs under `workspace_root` using a bounded `O_NOFOLLOW`
-    /// stat-fingerprint cache, failing closed with `POLICY_TAMPER_DETECTED` on symlink/EUID tamper.
-    fn load_cached_workspace_adr_uids(
-        &self,
-        workspace_root: &Path,
-    ) -> Result<Option<Arc<std::collections::HashSet<String>>>, String> {
-        let fp_before = compute_adr_dirs_stat_fingerprint(workspace_root);
-        let cache_key = workspace_root.to_path_buf();
-        if let Some(ref fp) = fp_before {
-            let guard = self.adr_uid_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.get(&cache_key).filter(|c| c.fingerprint == *fp) {
-                return Ok(Some(Arc::clone(&cached.occupied_upper_uids)));
-            }
-        }
-        let scanned = match cortex_core::scan_workspace_adr_uids_nofollow(workspace_root) {
-            Ok(set) => Arc::new(set),
-            Err(cortex_core::AdrScanError::Tamper(msg)) => return Err(msg),
-            Err(cortex_core::AdrScanError::LimitOrIo(_)) => return Ok(None),
-        };
-        if let Some(fp_b) = fp_before
-            && let Some(fp_after) = compute_adr_dirs_stat_fingerprint(workspace_root)
-            && fp_after == fp_b
-            && is_adr_dirs_fingerprint_cache_safe(&fp_after)
-        {
-            let mut guard = self.adr_uid_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= MAX_POLICY_CACHE_WORKSPACES && !guard.contains_key(&cache_key) {
-                guard.clear();
-            }
-            guard.insert(
-                cache_key,
-                CachedWorkspaceAdrUids {
-                    fingerprint: fp_after,
-                    occupied_upper_uids: Arc::clone(&scanned),
-                },
-            );
-        }
-        Ok(Some(scanned))
-    }
-
-    fn suggest_adr_uid_for_steelman(
-        &self,
-        workspace_root: &Path,
-        authorized_namespace: &str,
-    ) -> Result<Option<String>, String> {
-        let occupied_disk_opt = self.load_cached_workspace_adr_uids(workspace_root)?;
-        let Some(occupied_disk) = occupied_disk_opt else {
-            return Ok(None);
-        };
-        let (yyyymmdd, _) = cortex_core::current_utc_yyyymmdd_and_iso_date();
-        let conn = self
-            .engine
-            .cortex_pool()
-            .acquire()
-            .map_err(|e| format!("steelman_challenge DB acquire failed: {e}"))?;
-        let suggested = cortex_core::generate_collision_safe_adr_uid_with(&yyyymmdd, |cand| {
-            if occupied_disk.contains(&cand.to_ascii_uppercase()) {
-                return Ok(true);
-            }
-            cortex_core::db::namespace_has_uid_ci(&conn, authorized_namespace, cand)
-                .map_err(|e| format!("SQLite UID collision check failed: {e}"))
-        })
-        .ok();
-        Ok(suggested)
-    }
-
-    pub(crate) fn exec_steelman(
-        &self,
-        workspace_root: &Path,
-        authorized_namespace: &str,
-        egress_mode: &'static str,
-        req: &SteelmanRequest,
-    ) -> Result<SteelmanResponse, String> {
-        run_blocking_safe(|| {
-            let _fg_guard = self.foreground_activity.enter();
-            self.sync_external_sqlite_wal()?;
-            let bundle =
-                self.load_verified_workspace_bundle_full(workspace_root, Some(egress_mode), true)?;
-            self.sync_verified_bundle_constitution(authorized_namespace, &bundle)?;
-            let (constitution, policy_lock, packs) =
-                (bundle.effective_constitution, bundle.policy_lock, bundle.packs);
-            let repo_ceiling = effective_repo_scip_ceiling(
-                Some(&constitution),
-                policy_lock
-                    .as_ref()
-                    .map(|l| l.effective_controls.egress_mode.as_str()),
-            );
-            let rev = req
-                .reversibility
-                .parse::<Reversibility>()
-                .unwrap_or(Reversibility::OneWayDoor);
-            let core_req = CoreSteelmanRequest {
-                decision_summary: &req.decision_summary,
-                reversibility: rev,
-                namespace: authorized_namespace,
-                egress_mode,
-            };
-            // `execute_steelman_challenge_for_paths` does not emit `code_symbols`, so passing `None`
-            // avoids a redundant full `cortex_code.sqlite` FTS5 + COUNT scan prior to bounded SCIP
-            // pack enrichment below (`DF-02a`), while forwarding `&req.changed_files` boosts touched
-            // ADRs and retains pierced cross-domain ADRs (`Step 5`).
-            let head = self.engine.decision_head();
-            let now_iso = self
-                .now_iso_override
-                .clone()
-                .unwrap_or_else(monotonic_iso8601_utc);
-            let mut out = cortex_core::execute_steelman_challenge_for_paths_with_head_at(
-                self.engine.cortex_pool(),
-                None,
-                self.engine.rcu(),
-                self.engine.embedder().as_ref(),
-                Some(head.as_ref()),
-                self.engine.cache(),
-                &constitution,
-                &core_req,
-                &req.changed_files,
-                Some(now_iso.as_str()),
-            )
-            .map_err(|e| format!("steelman_challenge failed: {e}"))?;
-
-            let scip_deadline = Instant::now() + DEFAULT_STEELMAN_SCIP_DEADLINE;
-            let code_pool_opt =
-                if egress_mode != "strictly_local" && repo_ceiling == Sensitivity::LocalOnly {
-                    None
-                } else {
-                    self.engine.code_pool()
-                };
-            enrich_steelman_with_packs_scoped_bounded(
-                &mut out,
-                &packs,
-                code_pool_opt,
-                &constitution,
-                &req.changed_files,
-                authorized_namespace,
-                egress_mode,
-                Some(scip_deadline),
-            )
-            .map_err(|e| format!("steelman_challenge pack enrichment failed: {e}"))?;
-            if let Some(ref lock) = policy_lock
-                && let Ok(repo_policy) =
-                    cortex_core::RepoPathPolicy::from_controls(&lock.effective_controls)
-            {
-                cortex_core::exocortex_risk_lenses::apply_repo_policy_protected_path_lens(
-                    &mut out,
-                    &req.changed_files,
-                    egress_mode,
-                    &repo_policy,
-                );
-            }
-
-            let mut blind_spots: Vec<String> = out
-                .blind_spot_rubric
-                .iter()
-                .map(|b| {
-                    format!(
-                        "[{}: {}] {} (Anchor: {})",
-                        b.slot, b.category, b.challenge_question, b.anchored_evidence
-                    )
-                })
-                .collect();
-            blind_spots.extend(out.pack_blind_spots.iter().cloned());
-            blind_spots.extend(out.scip_impact_blind_spots.iter().cloned());
-            blind_spots.extend(out.risk_lens_blind_spots.iter().cloned());
-
-            let mut guardian_domains: Vec<String> = out
-                .guardian_alerts
-                .iter()
-                .map(|g| format!("{} ({})", g.domain, g.sensitivity))
-                .collect();
-            for pid in &out.active_pack_ids {
-                guardian_domains.push(format!("cartridge:{pid}"));
-            }
-
-            let suggested_adr_uid =
-                self.suggest_adr_uid_for_steelman(workspace_root, authorized_namespace)?;
-
-            Ok(SteelmanResponse {
-                counter_thesis: out.counter_thesis,
-                blind_spots,
-                guardian_domains,
-                active_pack_ids: out.active_pack_ids,
-                pack_blind_spots: out.pack_blind_spots,
-                relevant_axioms: out
-                    .cited_axioms
-                    .iter()
-                    .map(|a| format!("[{}] {} (weight={:.2})", a.id, a.statement, a.weight))
-                    .collect(),
-                prior_failures: out
-                    .revoked_decisions
-                    .iter()
-                    .map(|r| format!("[{}] {}: {}", r.uid, r.title, r.body))
-                    .collect(),
-                reversibility: out.reversibility.as_str().to_string(),
-                requires_checklist_coverage: out.requires_explicit_rationale,
-                dropped_pack_ids: out.dropped_pack_ids,
-                suggested_adr_uid,
-            })
-        })
-    }
-
     pub(crate) fn exec_teach_rule(
         &self,
         workspace_root_opt: Option<&Path>,
@@ -672,7 +467,11 @@ impl CortexCoreBackend {
                 egress_mode,
             };
             let head = self.engine.decision_head();
-            let out = execute_socratic_explain_grounded_with_head(
+            let now_iso = self
+                .now_iso_override
+                .clone()
+                .unwrap_or_else(monotonic_iso8601_utc);
+            let out = execute_socratic_explain_grounded_with_head_at(
                 Some(self.engine.cortex_pool()),
                 code_pool_opt,
                 Some(self.engine.rcu()),
@@ -681,6 +480,7 @@ impl CortexCoreBackend {
                 Some(self.engine.cache()),
                 &constitution,
                 &core_req,
+                Some(now_iso.as_str()),
             )
             .map_err(|e| format!("socratic_explain failed: {e}"))?;
             let target_growth_domain = if out.is_active_growth_topic {
@@ -705,8 +505,23 @@ impl CortexCoreBackend {
                 .related_decisions
                 .iter()
                 .map(|d| {
+                    let mut tags: Vec<String> = Vec::new();
+                    if d.contest_status.as_deref() == Some("contested") {
+                        tags.push("[CONTESTED]".to_string());
+                    }
+                    if d.review_due {
+                        tags.push("[REVIEW_DUE]".to_string());
+                    }
+                    if !d.amended_by.is_empty() {
+                        tags.push(format!("[amended_by={}]", d.amended_by.join(",")));
+                    }
+                    let tag_prefix = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", tags.join(" "))
+                    };
                     let snippet = cortex_core::distill_stage2_body_bytes(&d.body, 260, concept);
-                    format!("[{}] {}: {snippet}", d.uid, d.title)
+                    format!("[{}]{tag_prefix} {}: {snippet}", d.uid, d.title)
                 })
                 .collect();
             Ok(SocraticResponse {
@@ -758,11 +573,12 @@ impl CortexCoreBackend {
 #[cfg(test)]
 mod l7_tests {
     use super::*;
-    use crate::ipc::RunScipRequest;
+    use crate::ipc::{RunScipRequest, SteelmanRequest};
     use cortex_core::CortexEngine;
     use std::fs;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::time::Instant;
 
     #[test]
     fn l7_exec_socratic_propagates_invalid_request_and_policy_tamper_errors_cleanly() {
@@ -865,6 +681,7 @@ mod l7_tests {
             reversibility: "one_way_door".to_string(),
             namespace: None,
             changed_files: vec!["auth/session.rs".to_string()],
+            draft_adr_path: None,
         };
 
         // Cold call warms stat-fingerprinted cache and verifies packs + lock.
@@ -2037,5 +1854,160 @@ mod l7_tests {
         assert!(bundle_err.starts_with("POLICY_TAMPER_DETECTED:"), "{bundle_err}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exec_socratic_surfaces_h12_filtered_epistemic_tags_on_related_decisions() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let dir = std::env::temp_dir().join(format!("cx-soc-epi-{}", &nonce[..10]));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let ch = dir.join("ch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let eng = Arc::new(CortexEngine::open_in_memory().expect("open in-memory engine"));
+        let ns = "ws:socratic-epi";
+        {
+            let conn = eng.cortex_pool().acquire().unwrap();
+            for (uid, title, body, sens, vf) in [
+                (
+                    "ADR-SOC-BASE",
+                    "Raft consensus heartbeat timeout",
+                    "## Decision\n\nConfigure Raft consensus heartbeat timeout at 500ms.\n",
+                    Sensitivity::Shareable,
+                    "2025-01-01",
+                ),
+                (
+                    "ADR-SOC-AMEND-PUB",
+                    "Refine Raft consensus heartbeat bounds",
+                    "## Decision\n\nAdjust Raft consensus heartbeat bounds.\n",
+                    Sensitivity::Shareable,
+                    "2026-11-01",
+                ),
+                (
+                    "ADR-SOC-AMEND-LOC",
+                    "Private Raft consensus override",
+                    "## Decision\n\nLocal-only Raft consensus note.\n",
+                    Sensitivity::LocalOnly,
+                    "2026-11-02",
+                ),
+            ] {
+                let rec = cortex_core::db::insert_node_attested(
+                    &conn,
+                    &cortex_core::NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: cortex_core::NodeType::Decision,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: cortex_core::EpistemicStatus::HumanVerified,
+                        stage_status: cortex_core::StageStatus::Active,
+                        sensitivity: Some(sens),
+                        model_id: Some(eng.embedder().model_id().to_string()),
+                        valid_from: vf.to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: format!("{vf}T00:00:00Z"),
+                    },
+                    &cortex_core::ApprovalAttestation::TtyPin {
+                        reviewer_id: format!("soc-{uid}"),
+                        pin_nonce_hash: "0".repeat(64),
+                    },
+                )
+                .unwrap();
+                let vec = eng.embedder().embed_passage(&rec.title, &rec.body);
+                eng.rcu()
+                    .upsert_node(
+                        Some(&conn),
+                        cortex_core::rcu::IndexedNode::from_record(&rec),
+                        vec,
+                        "2026-12-23T00:00:00Z",
+                    )
+                    .unwrap();
+            }
+            if let Some(lc) = cortex_core::db::adr_epistemic_ops::upsert_adr_epistemic_lifecycle(
+                &conn,
+                ns,
+                "ADR-SOC-BASE",
+                None,
+                "contested",
+                Some("Heartbeat jitter"),
+                None,
+                "2026-12-23T00:00:01Z",
+            )
+            .unwrap()
+            {
+                eng.rcu().apply_epistemic_meta_mutation(&lc);
+            }
+            let pub_am = cortex_core::db::adr_epistemic_ops::upsert_adr_amendment_active(
+                &conn,
+                ns,
+                "ADR-SOC-AMEND-PUB",
+                "ADR-SOC-BASE",
+                cortex_core::AdrAmendmentOrigin::Frontmatter,
+                "2026-11-01T00:00:00Z",
+                "Refine bounds",
+            )
+            .unwrap();
+            eng.rcu().apply_amendment_mutation(&pub_am);
+            let loc_am = cortex_core::db::adr_epistemic_ops::upsert_adr_amendment_active(
+                &conn,
+                ns,
+                "ADR-SOC-AMEND-LOC",
+                "ADR-SOC-BASE",
+                cortex_core::AdrAmendmentOrigin::Frontmatter,
+                "2026-11-02T00:00:00Z",
+                "Local override",
+            )
+            .unwrap();
+            eng.rcu().apply_amendment_mutation(&loc_am);
+        }
+
+        let backend = CortexCoreBackend::with_now_iso(eng, "2026-12-23T12:00:00Z")
+            .with_cortex_home(&ch);
+        let cloud_resp = backend
+            .exec_socratic(
+                &ws,
+                ns,
+                "cloud_llm",
+                &SocraticRequest {
+                    concept: "Raft consensus heartbeat timeout".to_string(),
+                    scip_symbol_opt: None,
+                    namespace: None,
+                },
+            )
+            .expect("cloud socratic");
+        let base_line = cloud_resp
+            .related_decisions
+            .iter()
+            .find(|l| l.starts_with("[ADR-SOC-BASE]"))
+            .expect("ADR-SOC-BASE present in cloud related_decisions");
+        assert!(base_line.contains("[CONTESTED]"), "{base_line}");
+        assert!(base_line.contains("[REVIEW_DUE]"), "{base_line}");
+        assert!(base_line.contains("[amended_by=") && base_line.contains("ADR-SOC-AMEND-PUB"), "{base_line}");
+        assert!(!base_line.contains("ADR-SOC-AMEND-LOC"), "H12 leak: {base_line}");
+
+        let local_resp = backend
+            .exec_socratic(
+                &ws,
+                ns,
+                "strictly_local",
+                &SocraticRequest {
+                    concept: "Raft consensus heartbeat timeout".to_string(),
+                    scip_symbol_opt: None,
+                    namespace: None,
+                },
+            )
+            .expect("local socratic");
+        let local_line = local_resp
+            .related_decisions
+            .iter()
+            .find(|l| l.starts_with("[ADR-SOC-BASE]"))
+            .expect("ADR-SOC-BASE present in local related_decisions");
+        assert!(local_line.contains("ADR-SOC-AMEND-LOC"), "{local_line}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

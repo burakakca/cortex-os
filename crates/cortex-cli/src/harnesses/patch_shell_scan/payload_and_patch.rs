@@ -342,7 +342,7 @@ fn is_skipped_leaf_key(ks: &str) -> bool {
 }
 
 use super::first_party_mcp::{
-    has_strict_first_party_schema_args, resolve_first_party_cortex_mcp_tool,
+    FirstPartyMcpTool, has_strict_first_party_schema_args, resolve_first_party_cortex_mcp_tool,
 };
 
 /// Recognize capitalized `"Target"` as an old-code search block ONLY when paired with a
@@ -371,6 +371,7 @@ fn is_claude_prose_prompt_tool(tool_name: &str) -> bool {
 
 struct CollectSink<'a, 'b> {
     is_top_level_payload: bool,
+    is_first_party_steelman: bool,
     skip_prose_prompt_leaf: bool,
     targets: &'b mut Vec<&'a str>,
     dir_targets: &'b mut Vec<&'a str>,
@@ -465,6 +466,13 @@ fn collect_inner<'a>(val: &'a Value, depth: usize, sink: &mut CollectSink<'a, '_
                         if !cleaned.is_empty() {
                             sink.targets.push(cleaned);
                             sink.has_non_mcp_fs_target = true;
+                        }
+                    }
+                    if sink.is_first_party_steelman && ks == "draft_adr_path" {
+                        matched_known = true;
+                        let cleaned = strip_file_uri_prefix(s);
+                        if !cleaned.is_empty() {
+                            sink.targets.push(cleaned);
                         }
                     }
                     if matches!(
@@ -587,6 +595,7 @@ pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
     }
     let mut sink = CollectSink {
         is_top_level_payload,
+        is_first_party_steelman: matches!(first_party, Some((FirstPartyMcpTool::Steelman, _))),
         skip_prose_prompt_leaf: is_claude_harness
             && !is_top_level_payload
             && is_claude_prose_prompt_tool(tool_name),
@@ -630,6 +639,7 @@ pub fn collect_file_targets_and_contents<'a>(
     let empty_policy = cortex_core::RepoPathPolicy::empty();
     let mut sink = CollectSink {
         is_top_level_payload: false,
+        is_first_party_steelman: false,
         skip_prose_prompt_leaf: false,
         targets,
         dir_targets,

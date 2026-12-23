@@ -21,7 +21,12 @@ const SERVER_NAME_ALIASES: &[&str] = &[
 
 const RECALL_SCALAR_KEYS: &[&str] = &["query", "namespace", "token_budget"];
 const RECALL_ARRAY_KEYS: &[&str] = &["active_paths", "activePaths"];
-const STEELMAN_SCALAR_KEYS: &[&str] = &["decision_summary", "reversibility", "namespace"];
+const STEELMAN_SCALAR_KEYS: &[&str] = &[
+    "decision_summary",
+    "reversibility",
+    "namespace",
+    "draft_adr_path",
+];
 const STEELMAN_ARRAY_KEYS: &[&str] = &["changed_files", "changedFiles"];
 const SOCRATIC_SCALAR_KEYS: &[&str] = &["concept", "topic", "scip_symbol_opt", "namespace"];
 const REQUEST_ACCESS_SCALAR_KEYS: &[&str] = &[

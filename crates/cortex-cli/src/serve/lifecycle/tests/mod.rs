@@ -86,6 +86,7 @@ fn offload_classifier_routes_all_six_heavy_rpcs_to_spawn_blocking() {
             reversibility: "one_way_door".into(),
             namespace: None,
             changed_files: Vec::new(),
+            draft_adr_path: None,
         }
     )));
     assert!(is_heavy_compute_rpc(&IpcRequest::TeachRule(

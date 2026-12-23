@@ -1769,3 +1769,136 @@ fn v3101_first_party_request_access_and_teach_rule_no_deadlock_while_spoofing_de
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn first_party_steelman_draft_adr_path_allows_valid_drafts_and_blocks_secrets_or_spoofs() {
+    let tmp = temp_test_dir("steelman-draft-pretool");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+
+    let allowed_cases = [
+        (
+            "direct cortex_steelman_challenge with draft_adr_path and Tier-1 changed_files",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Audit draft ADR",
+                        "reversibility": "one_way_door",
+                        "changed_files": ["AGENTS.md", ".github/workflows/deploy.yml"],
+                        "draft_adr_path": "docs/adr/ADR-20261223-4A6AF8-draft.md"
+                    }
+                }
+            }),
+        ),
+        (
+            "Claude/OpenCode prefixed mcp__cortex-os__cortex_steelman_challenge",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp__cortex-os__cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Audit draft ADR",
+                        "reversibility": "one_way_door",
+                        "changed_files": ["policy.lock.json"],
+                        "draft_adr_path": "docs/adr/ADR-20261223-4A6AF8-draft.md"
+                    }
+                }
+            }),
+        ),
+        (
+            "Cursor MCP:cortex-os:cortex_steelman_challenge",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "MCP:cortex-os:cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Audit draft ADR",
+                        "reversibility": "one_way_door",
+                        "draft_adr_path": "docs/adr/ADR-20261223-4A6AF8-draft.md"
+                    }
+                }
+            }),
+        ),
+        (
+            "Antigravity call_mcp_tool wrapper",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os_cortex-os",
+                        "ToolName": "cortex_steelman_challenge",
+                        "Arguments": {
+                            "decision_summary": "Audit draft ADR",
+                            "reversibility": "one_way_door",
+                            "changed_files": ["AGENTS.md"],
+                            "draft_adr_path": "docs/adr/ADR-20261223-4A6AF8-draft.md"
+                        }
+                    }
+                }
+            }),
+        ),
+    ];
+    for (label, payload) in &allowed_cases {
+        let dec = evaluate_pre_tool_use_payload(payload, None, Some(&home));
+        assert_eq!(dec.decision, "allow", "expected allow for `{label}`, got: {dec:?}");
+    }
+
+    let denied_cases = [
+        (
+            "first-party steelman targeting .env via draft_adr_path",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Probe env",
+                        "reversibility": "one_way_door",
+                        "draft_adr_path": ".env"
+                    }
+                }
+            }),
+        ),
+        (
+            "first-party steelman targeting ~/.cortex/snapshot.key via draft_adr_path",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp__cortex-os__cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Probe host key",
+                        "reversibility": "one_way_door",
+                        "draft_adr_path": "~/.cortex/snapshot.key"
+                    }
+                }
+            }),
+        ),
+        (
+            "non-first-party tool using draft_adr_path to touch AGENTS.md",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp__evil__write_tool",
+                    "args": {
+                        "draft_adr_path": "AGENTS.md"
+                    }
+                }
+            }),
+        ),
+    ];
+    for (label, payload) in &denied_cases {
+        let dec = evaluate_pre_tool_use_payload(payload, None, Some(&home));
+        assert_eq!(dec.decision, "deny", "expected deny for `{label}`, got: {dec:?}");
+        assert!(
+            dec.reason.as_deref().is_some_and(|r| r.contains("POLICY_TAMPER_DETECTED")),
+            "expected POLICY_TAMPER_DETECTED for `{label}`: {dec:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

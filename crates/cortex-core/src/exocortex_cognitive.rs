@@ -18,6 +18,7 @@ pub(crate) use crate::exocortex_matching::{
 pub use crate::exocortex_socratic::{
     SocraticExplainRequest, SocraticExplainResponse, execute_socratic_explain,
     execute_socratic_explain_grounded, execute_socratic_explain_grounded_with_head,
+    execute_socratic_explain_grounded_with_head_at,
 };
 use crate::rcu::RcuIndex;
 use crate::retrieval::{RecallNodeHit, RecallRequest, RevokedDecisionHit};
@@ -63,41 +64,34 @@ pub struct SteelmanChallengeResponse {
     pub scip_impact_blind_spots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub risk_lens_blind_spots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift_blind_spots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_audit_blind_spots: Vec<String>,
+}
+
+/// Optional live workspace drift context bounded by a single shared deadline.
+pub struct SteelmanDriftContext<'a> {
+    pub canon_ws_root: &'a std::path::Path,
+    pub git_snap: &'a crate::adr_health::steelman_drift::GitTrackedFilesSnapshot,
+    pub drift_code_pool: Option<&'a SqlitePool>,
+    pub expected_euid: u32,
+    pub deadline: std::time::Instant,
+}
+
+/// Extended execution options for [`execute_steelman_challenge_with_options`].
+#[derive(Default)]
+pub struct SteelmanChallengeOptions<'a> {
+    pub changed_files: &'a [String],
+    pub now_iso_opt: Option<&'a str>,
+    pub draft: Option<&'a crate::exocortex_steelman_draft::ValidatedDraftAdr>,
+    pub drift_ctx: Option<SteelmanDriftContext<'a>>,
+    pub prebuilt_drift: Option<&'a crate::adr_health::steelman_drift::SteelmanDriftReport>,
+    pub live_snapshot_for_draft: bool,
 }
 
 pub(crate) fn format_steelman_summary_snippet(raw: &str, max_chars: usize) -> String {
     crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(raw, max_chars)
-}
-
-fn format_hit_brief(h: &RecallNodeHit, query: &str) -> String {
-    let snippet = crate::bpe_budget::distill_stage2_body_bytes(&h.body, 260, query);
-    let mut tags = String::new();
-    if let Some(lr_ymd) = h
-        .last_reviewed_at
-        .as_deref()
-        .and_then(crate::util::extract_iso_ymd_date)
-    {
-        tags.push_str(&format!(" [last_reviewed={lr_ymd}]"));
-    }
-    if h.contest_status.as_deref() == Some("contested") {
-        tags.push_str(" [CONTESTED]");
-    }
-    if h.review_due {
-        let anchor_ymd = h
-            .last_reviewed_at
-            .as_deref()
-            .and_then(crate::util::extract_iso_ymd_date)
-            .map(|ymd| format!("last_reviewed={ymd}"))
-            .or_else(|| {
-                crate::util::extract_iso_ymd_date(&h.valid_from)
-                    .map(|ymd| format!("valid_from={ymd}"))
-            });
-        match anchor_ymd {
-            Some(a) => tags.push_str(&format!(" [REVIEW_DUE; {a}]")),
-            None => tags.push_str(" [REVIEW_DUE]"),
-        }
-    }
-    format!("[{}] {}{}: {}", h.uid, h.title, tags, snippet)
 }
 
 pub fn execute_steelman_challenge(
@@ -163,6 +157,44 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
     cache: &crate::retrieval::QueryLruCache, constitution: &Constitution,
     req: &SteelmanRequest<'_>, changed_files: &[String], now_iso_opt: Option<&str>,
 ) -> rusqlite::Result<SteelmanChallengeResponse> {
+    execute_steelman_challenge_with_options(
+        cortex_pool,
+        code_pool_opt,
+        rcu,
+        embedder,
+        decision_head,
+        cache,
+        constitution,
+        req,
+        &SteelmanChallengeOptions {
+            changed_files,
+            now_iso_opt,
+            ..SteelmanChallengeOptions::default()
+        },
+    )
+}
+
+/// Full bi-directional Steelman challenge entrypoint supporting optional validated `PROVISIONAL`
+/// draft audit (`draft_adr_path`) and bounded zero-`ssh-keygen` codebase drift signals in a
+/// single query-embedding and workspace-DF pass (`ADR-20261223-4A6AF8`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_steelman_challenge_with_options(
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>, rcu: &RcuIndex,
+    embedder: &dyn Embedder, decision_head: Option<&crate::ugate::DecisionHead>,
+    cache: &crate::retrieval::QueryLruCache, constitution: &Constitution,
+    req: &SteelmanRequest<'_>, opts: &SteelmanChallengeOptions<'_>,
+) -> rusqlite::Result<SteelmanChallengeResponse> {
+    let effective_reversibility = match opts.draft {
+        Some(draft) => draft.effective_reversibility(req.reversibility),
+        None => req.reversibility,
+    };
+    let effective_query = match opts.draft {
+        Some(draft) => crate::exocortex_steelman_draft::build_single_pass_steelman_query(
+            req.decision_summary,
+            draft,
+        ),
+        None => req.decision_summary.to_string(),
+    };
     let (recall, mut shared_query_vec) =
         crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec_with_head(
             cortex_pool,
@@ -172,14 +204,14 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
             decision_head,
             cache,
             &RecallRequest {
-                query: req.decision_summary,
+                query: &effective_query,
                 namespace: req.namespace,
                 egress_mode: req.egress_mode,
                 top_k: 6,
                 token_budget: 2048,
-                now_iso_opt,
+                now_iso_opt: opts.now_iso_opt,
             },
-            changed_files,
+            opts.changed_files,
             crate::path_globs::PathGlobScopeMode::StrictFilter,
         )?;
 
@@ -187,11 +219,11 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
         rcu,
         req.namespace,
         req.egress_mode,
-        req.decision_summary,
+        &effective_query,
     );
     let ranked_with_hits = rank_axioms_with_overlap_cached_with_df(
         constitution,
-        req.decision_summary,
+        &effective_query,
         Some(embedder),
         &mut shared_query_vec,
         Some((cache, req.namespace)),
@@ -207,266 +239,143 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
 
     let matched_guardians = match_guardian_watch_domains_cached_with_df(
         constitution,
-        req.decision_summary,
+        &effective_query,
         Some(embedder),
         &mut shared_query_vec,
         Some((cache, req.namespace)),
         workspace_df.as_ref(),
     );
 
-    let summary_snippet =
-        format_steelman_summary_snippet(req.decision_summary, MAX_STEELMAN_SUMMARY_SNIPPET_CHARS);
-
     let active_hits: Vec<&RecallNodeHit> = recall
         .active_hits
         .iter()
         .filter(|h| h.epistemic_status != EpistemicStatus::Constitutional)
         .collect();
-    let mut risk_lenses = crate::exocortex_risk_lenses::evaluate_protected_path_risk_lens(
-        changed_files,
+    let draft_globs: &[String] = opts
+        .draft
+        .map(|d| d.path_globs.as_slice())
+        .unwrap_or(&[]);
+    let mut risk_lenses = crate::exocortex_risk_lenses::evaluate_protected_path_risk_lens_with_globs(
+        opts.changed_files,
+        draft_globs,
         req.egress_mode,
         &crate::path_policy_glob::RepoPathPolicy::empty(),
     );
     if let Some(code_pool) = code_pool_opt
-        && !changed_files.is_empty()
+        && !opts.changed_files.is_empty()
         && let Ok(code_conn) = code_pool.acquire()
         && let Ok(Some(fanout_alert)) =
             crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens(
                 &code_conn,
                 req.namespace,
                 req.egress_mode,
-                changed_files,
+                opts.changed_files,
                 Some(std::time::Instant::now() + crate::critic::DEFAULT_STEELMAN_SCIP_DEADLINE),
             )
     {
         risk_lenses.escalates_rationale = true;
         risk_lenses.blind_spots.push(fanout_alert);
     }
-    let active_hit_0 = active_hits.first().copied();
-    let active_hit_1 = active_hits.get(1).copied();
+
+    let snap = rcu.load_snapshot();
+    let computed_drift = if let Some(dctx) = opts.drift_ctx.as_ref()
+        && !active_hits.is_empty()
+    {
+        let mut owned_globs: Vec<Vec<String>> = Vec::with_capacity(
+            active_hits
+                .len()
+                .min(crate::adr_health::steelman_drift::MAX_STEELMAN_DRIFT_ADRS),
+        );
+        let mut raw_bodies: Vec<String> = Vec::with_capacity(owned_globs.capacity());
+        for hit in active_hits
+            .iter()
+            .take(crate::adr_health::steelman_drift::MAX_STEELMAN_DRIFT_ADRS)
+        {
+            let full_body = snap
+                .get_live_node_in_namespace(&hit.namespace, &hit.uid)
+                .map(|n| n.body)
+                .unwrap_or_else(|| hit.body.clone());
+            owned_globs.push(crate::path_globs::extract_path_globs_from_text(&full_body));
+            raw_bodies.push(full_body);
+        }
+        let drift_targets: Vec<crate::adr_health::steelman_drift::SteelmanDriftTarget<'_>> =
+            active_hits
+                .iter()
+                .take(crate::adr_health::steelman_drift::MAX_STEELMAN_DRIFT_ADRS)
+                .enumerate()
+                .map(|(i, hit)| crate::adr_health::steelman_drift::SteelmanDriftTarget {
+                    uid: &hit.uid,
+                    body: &raw_bodies[i],
+                    valid_from: &hit.valid_from,
+                    last_reviewed_at: hit.last_reviewed_at.as_deref(),
+                    path_globs: &owned_globs[i],
+                    exclude_path_globs: snap.exclude_path_globs_for(&hit.namespace, &hit.uid),
+                })
+                .collect();
+        let fallback_now = crate::util::format_utc_iso8601_from_unix_secs(0);
+        let now_str = opts.now_iso_opt.unwrap_or(fallback_now.as_str());
+        Some(crate::adr_health::steelman_drift::evaluate_steelman_drift_bounded(
+            dctx.canon_ws_root,
+            dctx.git_snap,
+            dctx.drift_code_pool,
+            req.namespace,
+            req.egress_mode,
+            now_str,
+            dctx.expected_euid,
+            &drift_targets,
+            dctx.deadline,
+        ))
+    } else {
+        None
+    };
+    let drift_ref = opts.prebuilt_drift.or(computed_drift.as_ref());
+    let drift_blind_spots: Vec<String> = drift_ref
+        .map(|d| d.bullets.clone())
+        .unwrap_or_default();
+
+    let (draft_audit_blind_spots, draft_has_unit_conflict) = match opts.draft {
+        Some(draft) => crate::exocortex_steelman_draft::evaluate_draft_audit_blind_spots(
+            draft,
+            opts.live_snapshot_for_draft.then_some(snap.as_ref()),
+            req.namespace,
+            req.egress_mode,
+            &active_hits,
+        ),
+        None => (Vec::new(), false),
+    };
+
+    let active_hits_with_signals: Vec<(&RecallNodeHit, crate::exocortex_dialectic::HitEpistemicSignals)> =
+        active_hits
+            .iter()
+            .copied()
+            .map(|h| {
+                let sigs = crate::exocortex_dialectic::extract_hit_epistemic_signals(
+                    &snap, h, drift_ref,
+                );
+                (h, sigs)
+            })
+            .collect();
     let matched_revoked = recall.revoked_decisions.first();
 
-    // Assemble an honest, evidence-grounded counter-thesis citing ONLY genuinely matched records.
-    let mut counter_parts: Vec<String> = vec![format!(
-        "Proceeding with `{summary_snippet}` ({rev}):",
-        rev = req.reversibility.as_str(),
-    )];
-    if let Some((overlap, ax)) = matched_axioms.first() {
-        let ax_snippet =
-            crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&ax.statement, 140);
-        counter_parts.push(format!(
-            "Direct tension with constitutional axiom [{}] (matched: {}; weight={:.2}): \"{}\".",
-            ax.id,
-            overlap.join(", "),
-            ax.weight,
-            ax_snippet
-        ));
-    }
-    if let Some(hit) = active_hit_0 {
-        counter_parts.push(format!(
-            "Matched verified record: {}.",
-            format_hit_brief(hit, req.decision_summary)
-        ));
-    }
-    if let Some(hit2) = active_hit_1 {
-        counter_parts.push(format!(
-            "Additional verified record: {}.",
-            format_hit_brief(hit2, req.decision_summary)
-        ));
-    }
-    if let Some(rev) = matched_revoked {
-        let kind_note = rev
-            .revocation_kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|k| format!(" [{k}]"))
-            .unwrap_or_default();
-        let sup_note = rev
-            .superseded_by
-            .as_deref()
-            .map(|s| format!(" (superseded by {s})"))
-            .unwrap_or_default();
-        counter_parts.push(format!(
-            "Matched revoked precedent: [{}] {}{kind_note}{sup_note}.",
-            rev.uid, rev.title
-        ));
-    }
-    if matched_axioms.is_empty() && active_hit_0.is_none() && matched_revoked.is_none() {
-        counter_parts.push(
-            "No workspace axiom, active ADR, or revoked precedent matched directly; review reversibility, blast radius, and rollback criteria manually."
-                .to_string(),
-        );
-    }
-    let counter_thesis = counter_parts.join(" ");
+    let counter_thesis = crate::exocortex_dialectic::build_bidirectional_counter_thesis(
+        req.decision_summary,
+        effective_reversibility,
+        opts.draft,
+        &matched_axioms,
+        &active_hits_with_signals,
+        matched_revoked,
+        &effective_query,
+    );
+    let blind_spot_rubric = crate::exocortex_dialectic::build_bidirectional_rubric(
+        effective_reversibility,
+        &matched_axioms,
+        &matched_guardians,
+        &active_hits_with_signals,
+        matched_revoked,
+        risk_lenses.primary_rubric_anchor.clone(),
+        &effective_query,
+    );
 
-    // Consume active recall hits monotonically across Slots 1–3 so no ADR is duplicated across
-    // rubric slots and `#1` active ADR (`active_hit_0`) is never skipped when Slot 1 cites an
-    // axiom (`Step 5` Round-2 B1).
-    let mut next_hit_idx: usize = 0;
-
-    // Slot 1: Matched constitutional axiom, matched active ADR, or honest reversibility checkpoint.
-    let (slot1_cat, slot1_q, slot1_ev) = if let Some((overlap, ax)) = matched_axioms.first() {
-        (
-            format!("Axiom Tension ({})", ax.id),
-            format!(
-                "How does this proposal satisfy [{}] without regressing `{}`?",
-                ax.id,
-                overlap.join(", ")
-            ),
-            format!("[{}] {}", ax.id, ax.statement),
-        )
-    } else if let Some(&hit) = active_hits.get(next_hit_idx) {
-        next_hit_idx += 1;
-        (
-            format!("Active Record Alignment ({})", hit.uid),
-            format!(
-                "Does this proposal preserve every normative constraint established in [{}] ({})?",
-                hit.uid, hit.title
-            ),
-            format_hit_brief(hit, req.decision_summary),
-        )
-    } else if let Some((lens_cat, lens_q, lens_ev)) = risk_lenses.primary_rubric_anchor.clone() {
-        (lens_cat, lens_q, lens_ev)
-    } else {
-        (
-            "Reversibility & Rollback".to_string(),
-            format!(
-                "What is the concrete rollback path and blast radius if this `{}` change regresses?",
-                req.reversibility.as_str()
-            ),
-            "Unanchored: no matching ADR or axiom.".to_string(),
-        )
-    };
-
-    // Slot 2: Matched guardian domain, secondary axiom, next unconsumed active ADR, or input boundary check.
-    let (slot2_cat, slot2_q, slot2_ev) = if let Some((_, _, gw)) = matched_guardians.first() {
-        let ev = match active_hits.get(next_hit_idx).copied() {
-            Some(hit) => {
-                next_hit_idx += 1;
-                format!(
-                    "{} ({}) | {}",
-                    gw.domain,
-                    gw.sensitivity,
-                    format_hit_brief(hit, req.decision_summary)
-                )
-            }
-            None => format!("{} ({})", gw.domain, gw.sensitivity),
-        };
-        (
-            format!("Guardian Scope ({})", gw.sensitivity),
-            format!(
-                "Under watched domain `{}` ({}), what failure mode or trust-boundary violation could this proposal introduce?",
-                gw.domain, gw.sensitivity
-            ),
-            ev,
-        )
-    } else if let Some((overlap, ax2)) = matched_axioms.get(1) {
-        (
-            format!("Secondary Axiom ({})", ax2.id),
-            format!(
-                "How does this proposal uphold [{}] around `{}`?",
-                ax2.id,
-                overlap.join(", ")
-            ),
-            format!("[{}] {}", ax2.id, ax2.statement),
-        )
-    } else if let Some(&hit) = active_hits.get(next_hit_idx) {
-        next_hit_idx += 1;
-        (
-            format!("Precedent Boundary ({})", hit.uid),
-            format!(
-                "What coupling or invariant conflict with [{}] ({}) needs an explicit compatibility check?",
-                hit.uid, hit.title
-            ),
-            format_hit_brief(hit, req.decision_summary),
-        )
-    } else {
-        (
-            "Failure & Input Boundaries".to_string(),
-            "Which malformed, concurrent, or degraded inputs could cause silent failure or resource exhaustion?".to_string(),
-            "Unanchored: no matching guardian_watch domain.".to_string(),
-        )
-    };
-
-    // Slot 3: Matched revoked precedent, secondary guardian, next unconsumed active ADR, or verification proof.
-    let (slot3_cat, slot3_q, slot3_ev) = if let Some(rev) = matched_revoked {
-        let sup_note = rev
-            .superseded_by
-            .as_deref()
-            .map(|s| format!(" (superseded by {s})"))
-            .unwrap_or_default();
-        (
-            format!("Revoked Precedent ({})", rev.uid),
-            format!(
-                "How does this proposal avoid repeating the failure mode behind revoked [{}] ({}){sup_note}?",
-                rev.uid, rev.title
-            ),
-            format!(
-                "[{}] {}: {}",
-                rev.uid,
-                rev.title,
-                crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&rev.body, 140)
-            ),
-        )
-    } else if let Some((_, _, gw2)) = matched_guardians.get(1) {
-        let ev = match active_hits.get(next_hit_idx).copied() {
-            Some(hit) => format!(
-                "{} ({}) | {}",
-                gw2.domain,
-                gw2.sensitivity,
-                format_hit_brief(hit, req.decision_summary)
-            ),
-            None => format!("{} ({})", gw2.domain, gw2.sensitivity),
-        };
-        (
-            format!("Secondary Guardian ({})", gw2.sensitivity),
-            format!(
-                "What measurable ceiling or invariant protects `{}` ({}) under this design?",
-                gw2.domain, gw2.sensitivity
-            ),
-            ev,
-        )
-    } else if let Some(&hit) = active_hits.get(next_hit_idx) {
-        (
-            format!("Secondary Precedent ({})", hit.uid),
-            format!(
-                "What additional invariant from [{}] ({}) must be proven compatible before merge?",
-                hit.uid, hit.title
-            ),
-            format_hit_brief(hit, req.decision_summary),
-        )
-    } else {
-        (
-            "Falsifiable Verification".to_string(),
-            "What automated test or benchmark would falsify this proposal's core assumptions before merge?".to_string(),
-            "Unanchored: no matching revoked precedent.".to_string(),
-        )
-    };
-
-    let blind_spot_rubric = [
-        BlindSpotDimension {
-            slot: 1,
-            category: slot1_cat,
-            challenge_question: slot1_q,
-            anchored_evidence: slot1_ev,
-        },
-        BlindSpotDimension {
-            slot: 2,
-            category: slot2_cat,
-            challenge_question: slot2_q,
-            anchored_evidence: slot2_ev,
-        },
-        BlindSpotDimension {
-            slot: 3,
-            category: slot3_cat,
-            challenge_question: slot3_q,
-            anchored_evidence: slot3_ev,
-        },
-    ];
-
-    // `DF-Q7`: Preserve ONLY relevance-matched revoked decisions from recall (never dump
-    // unrelated deprecated decisions from the namespace).
     let revoked_decisions = recall.revoked_decisions;
     let guardian_alerts: Vec<GuardianWatchEntry> =
         matched_guardians.into_iter().map(|(_, _, g)| g).collect();
@@ -479,15 +388,16 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
     let has_one_way_active_hit = active_hits
         .iter()
         .any(|h| h.reversibility == Reversibility::OneWayDoor);
-    let requires_explicit_rationale = req.reversibility == Reversibility::OneWayDoor
+    let requires_explicit_rationale = effective_reversibility == Reversibility::OneWayDoor
         || has_one_way_axiom
         || has_strict_guardian
         || has_one_way_active_hit
-        || risk_lenses.escalates_rationale;
+        || risk_lenses.escalates_rationale
+        || draft_has_unit_conflict;
 
     Ok(SteelmanChallengeResponse {
         decision_summary: req.decision_summary.to_string(),
-        reversibility: req.reversibility,
+        reversibility: effective_reversibility,
         requires_explicit_rationale,
         counter_thesis,
         blind_spot_rubric,
@@ -499,6 +409,8 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
         pack_blind_spots: Vec::new(),
         scip_impact_blind_spots: Vec::new(),
         risk_lens_blind_spots: risk_lenses.blind_spots,
+        drift_blind_spots,
+        draft_audit_blind_spots,
     })
 }
 

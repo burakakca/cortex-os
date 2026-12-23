@@ -10,7 +10,7 @@ use super::{
     is_strict_normative_decision_heading,
 };
 use crate::bpe_budget::is_markdown_table_or_rule;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 const MAX_BROKEN_CITATIONS_REPORTED: usize = 10;
 
@@ -187,10 +187,12 @@ fn contains_placeholder_marker(path: &str) -> bool {
         || path.contains("...")
 }
 
-/// Normalize and filter a single inline backtick span to an anchored candidate workspace path.
-pub(crate) fn extract_anchored_file_citation(
+/// Normalize and filter a single inline backtick span to an anchored candidate workspace path
+/// against precomputed tracked top-level and parent directories.
+pub(crate) fn extract_anchored_file_citation_with_dirs(
     raw_span: &str,
-    ws_ctx: &WorkspaceContext,
+    tracked_top_dirs: &HashSet<String>,
+    tracked_dirs: &HashSet<String>,
 ) -> Option<String> {
     let trimmed = raw_span.trim();
     if trimmed.is_empty()
@@ -231,14 +233,26 @@ pub(crate) fn extract_anchored_file_citation(
         return None;
     }
     let top = segs[0];
-    if !ws_ctx.tracked_top_dirs.contains(top) {
+    if !tracked_top_dirs.contains(top) {
         return None;
     }
     let parent_dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    if segs.len() < 3 && !ws_ctx.tracked_dirs.contains(parent_dir) {
+    if segs.len() < 3 && !tracked_dirs.contains(parent_dir) {
         return None;
     }
     Some(norm.to_string())
+}
+
+/// Normalize and filter a single inline backtick span to an anchored candidate workspace path.
+pub(crate) fn extract_anchored_file_citation(
+    raw_span: &str,
+    ws_ctx: &WorkspaceContext,
+) -> Option<String> {
+    extract_anchored_file_citation_with_dirs(
+        raw_span,
+        &ws_ctx.tracked_top_dirs,
+        &ws_ctx.tracked_dirs,
+    )
 }
 
 /// Inspect active sealed ADRs for broken backticked file citations in normative decision sections.

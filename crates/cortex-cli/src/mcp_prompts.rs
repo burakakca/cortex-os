@@ -6,7 +6,7 @@ use crate::mcp_stdio::JSONRPC_INVALID_PARAMS;
 use cortex_core::is_valid_adr_uid;
 use serde_json::{Value, json};
 
-/// Canonical MCP `prompts/list` manifest exposing the 5 CORTEX-OS Exocortex prompt workflows.
+/// Canonical MCP `prompts/list` manifest exposing the 6 CORTEX-OS Exocortex prompt workflows.
 pub fn mcp_prompts_manifest() -> Value {
     json!({
         "prompts": [
@@ -89,6 +89,22 @@ pub fn mcp_prompts_manifest() -> Value {
                         "required": false
                     }
                 ]
+            },
+            {
+                "name": "cortex-adr-adversarial-review",
+                "description": "Run an unprimed adversarial review of a PROVISIONAL ADR draft under docs/adr/ using cortex_steelman_challenge(draft_adr_path=...), recall_context, and read-only adr health/lint.",
+                "arguments": [
+                    {
+                        "name": "draft_adr_path",
+                        "description": "Workspace-relative PROVISIONAL draft ADR path strictly under docs/adr/<leaf>.md.",
+                        "required": true
+                    },
+                    {
+                        "name": "uid",
+                        "description": "Optional ADR UID matching ^[A-Z][A-Z0-9_-]{1,63}$.",
+                        "required": false
+                    }
+                ]
             }
         ]
     })
@@ -113,6 +129,80 @@ fn opt_str_arg<'a>(args: &'a Value, key: &str, default_val: &'a str) -> &'a str 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_val)
+}
+
+const MAX_PROMPT_DRAFT_ADR_PATH_BYTES: usize = 256;
+
+fn validate_prompt_allowed_keys(
+    args: &Value,
+    allowed: &[&str],
+    prompt_name: &str,
+) -> Result<(), (i64, String)> {
+    let Some(obj) = args.as_object() else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            format!("prompt `{prompt_name}` requires `arguments` to be a JSON object"),
+        ));
+    };
+    let mut unexpected: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !unexpected.is_empty() {
+        unexpected.sort_unstable();
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            format!(
+                "prompt `{prompt_name}` rejects unknown argument key(s): {}",
+                unexpected.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly validate `draft_adr_path` syntactically with zero filesystem I/O:
+/// exact 3 segments `docs/adr/<leaf>.md` (exact lowercase ASCII `docs`, `adr`, `.md`),
+/// `<= 256` bytes, and `<leaf>` restricted to `[A-Za-z0-9._-]` without leading `.` or `..`.
+fn validate_prompt_draft_adr_path(raw: &str) -> Result<&str, (i64, String)> {
+    if raw.is_empty()
+        || raw.len() > MAX_PROMPT_DRAFT_ADR_PATH_BYTES
+        || raw != raw.trim()
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.chars().any(char::is_control)
+    {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "invalid `draft_adr_path`: expected exact 3-segment `docs/adr/<leaf>.md` (<= 256 bytes, no whitespace or control characters)".to_string(),
+        ));
+    }
+    let mut segs = raw.split('/');
+    let (Some(s0), Some(s1), Some(leaf), None) =
+        (segs.next(), segs.next(), segs.next(), segs.next())
+    else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "invalid `draft_adr_path`: expected exact 3 segments `docs/adr/<leaf>.md`".to_string(),
+        ));
+    };
+    if s0 != "docs"
+        || s1 != "adr"
+        || leaf.len() <= 3
+        || !leaf.ends_with(".md")
+        || leaf.starts_with('.')
+        || leaf.contains("..")
+        || !leaf
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "invalid `draft_adr_path`: requires exact lowercase `docs/adr/` prefix, `.md` suffix, and `[A-Za-z0-9._-]` filename without leading `.` or `..`".to_string(),
+        ));
+    }
+    Ok(raw)
 }
 
 fn validate_prompt_adr_uid(raw_uid: &str) -> Result<&str, (i64, String)> {
@@ -212,9 +302,56 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                 format!(
                     "Audit architectural memory hygiene for workspace `{ws}` (cosine threshold `{thresh}`).\n\n\
                      Steps:\n\
-                     1. Run `cortex consolidate --json` (read-only dry-run) to inspect `duplicate_pair`, `expired_review_horizon`, and `stale_provisional` candidates.\n\
-                     2. Run `cortex adr health --json` (read-only) to inspect codebase-reality ADR drift, dead `path_globs`, broken file/symbol citations, and review horizons.\n\
-                     3. Summarize recommended human `/dev/tty` handoff commands (such as `cortex adr review <UID> --reaffirm|--contest|--deprecate`) for human approval; never invoke mutating `cortex adr` commands or auto-mutate `HUMAN_VERIFIED` nodes."
+                     1. Run read-only `cortex adr health --json` to inspect codebase-reality ADR drift, dead `path_globs`, broken file/symbol citations, and review horizons.\n\
+                     2. Provide the human `/dev/tty` dry-run handoff command `cortex consolidate --json` so the operator can inspect `duplicate_pair`, `expired_review_horizon`, and `stale_provisional` candidates (never invoke mutating governance CLI commands from an agent shell).\n\
+                     3. Summarize recommended human `/dev/tty` handoff commands (such as `cortex adr review <UID> --reaffirm|--contest|--deprecate`) for human approval; never auto-mutate `HUMAN_VERIFIED` nodes."
+                ),
+            )
+        }
+        "cortex-adr-adversarial-review" => {
+            validate_prompt_allowed_keys(
+                args,
+                &["draft_adr_path", "uid"],
+                "cortex-adr-adversarial-review",
+            )?;
+            let raw_path = args
+                .get("draft_adr_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    (
+                        JSONRPC_INVALID_PARAMS,
+                        "prompt requires string argument `draft_adr_path`".to_string(),
+                    )
+                })?;
+            let draft_path = validate_prompt_draft_adr_path(raw_path)?;
+            let uid_clause = match args.get("uid") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        let uid = validate_prompt_adr_uid(trimmed)?;
+                        format!(" (`{uid}`)")
+                    }
+                }
+                Some(_) => {
+                    return Err((
+                        JSONRPC_INVALID_PARAMS,
+                        "optional argument `uid` must be a string".to_string(),
+                    ));
+                }
+            };
+            (
+                "Unprimed adversarial review of a PROVISIONAL ADR draft",
+                format!(
+                    "Perform an unprimed, evidence-grounded adversarial review of the PROVISIONAL ADR draft at `{draft_path}`{uid_clause}.\n\n\
+                     Steps:\n\
+                     1. Call `cortex_steelman_challenge` with `draft_adr_path: \"{draft_path}\"` and `reversibility: \"one_way_door\"` to audit the draft against active canon, risk lenses, unit conflicts, and bounded codebase drift.\n\
+                     2. Call `recall_context` for the draft's target subsystem and referenced ADRs to verify active, amended, contested, and revoked precedents within egress visibility.\n\
+                     3. Run read-only `cortex adr lint docs/adr` and `cortex adr health --json` to verify frontmatter hygiene, citations, and codebase reality.\n\
+                     4. Critique both directions explicitly: (a) blind spots, unstated assumptions, reversibility hazards, and unaddressed conflicts in `{draft_path}`, and (b) stale, overdue, contested, or reality-drifted premises in prior ADRs.\n\
+                     5. Report severity-ranked findings and exact human `/dev/tty` handoff commands (`cortex adr stamp --staged --db ~/.cortex/cortex.sqlite`, `cortex adr amend`, or `cortex adr review`); never modify sealed `HUMAN_VERIFIED` ADRs or invoke mutating `cortex` CLI commands."
                 ),
             )
         }
@@ -277,5 +414,64 @@ mod tests {
             .expect_err("hostile uid must fail");
             assert_eq!(code, JSONRPC_INVALID_PARAMS);
         }
+    }
+
+    #[test]
+    fn adversarial_review_prompt_enforces_stateless_path_and_schema_bounds() {
+        let ok = render_mcp_prompt(
+            "cortex-adr-adversarial-review",
+            &json!({
+                "draft_adr_path": "docs/adr/ADR-20261223-4A6AF8-boundary.md",
+                "uid": "ADR-20261223-4A6AF8"
+            }),
+        )
+        .expect("canonical uppercase UID in leaf must succeed");
+        let text = ok["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(text.contains("docs/adr/ADR-20261223-4A6AF8-boundary.md"));
+        assert!(text.contains("cortex_steelman_challenge"));
+
+        // Reject extra unknown keys (`additionalProperties: false`).
+        let (code, _) = render_mcp_prompt(
+            "cortex-adr-adversarial-review",
+            &json!({
+                "draft_adr_path": "docs/adr/ADR-20261223-4A6AF8.md",
+                "extra_key": "nope"
+            }),
+        )
+        .expect_err("unknown arg key must fail");
+        assert_eq!(code, JSONRPC_INVALID_PARAMS);
+
+        // Reject uppercase prefix/suffix, traversal, dotfiles, quotes, whitespace, backticks, > 256 B.
+        let long_path = format!("docs/adr/{}.md", "A".repeat(260));
+        for bad_path in [
+            "",
+            "Docs/adr/ADR-1.md",
+            "docs/ADR/ADR-1.md",
+            "docs/adr/ADR-1.MD",
+            "docs/adr/.env.md",
+            "docs/adr/a..b.md",
+            "docs/adr/sub/ADR-1.md",
+            "docs/adr/ADR 1.md",
+            "docs/adr/ADR\"1.md",
+            "docs/adr/ADR`1.md",
+            " docs/adr/ADR-1.md",
+            "docs/adr/ADR-1.md ",
+            "../docs/adr/ADR-1.md",
+            "_cortex/decisions/ADR-1.md",
+            long_path.as_str(),
+        ] {
+            let (err_code, _) = render_mcp_prompt(
+                "cortex-adr-adversarial-review",
+                &json!({ "draft_adr_path": bad_path }),
+            )
+            .expect_err(&format!("invalid draft_adr_path `{bad_path}` must fail"));
+            assert_eq!(err_code, JSONRPC_INVALID_PARAMS);
+        }
+
+        // `cortex-consolidate-review` frames `cortex consolidate` as human `/dev/tty` handoff.
+        let cons = render_mcp_prompt("cortex-consolidate-review", &json!({})).unwrap();
+        let ctext = cons["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(ctext.contains("cortex adr health --json"));
+        assert!(ctext.contains("/dev/tty"));
     }
 }
