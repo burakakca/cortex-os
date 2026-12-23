@@ -3,20 +3,49 @@
 
 #![forbid(unsafe_code)]
 
+use super::IngestOrigin;
+use super::prefilter_structural::{
+    is_authorized_uid_prefix_for_target, strip_leading_bracketed_uid_prefix,
+};
+use super::route::UGateV2Decision;
 use super::units::{
     CanonicalUnitParam, canonicalize_units_for_verbatim_eq, extract_canonical_unit_params,
     unit_params_conflict,
 };
-use crate::db::{self, ShadowRelatedEvidence};
+use crate::db::shadow_ops::ShadowInsertPolicy;
+use crate::db::shadow_ops::cooldown::shadow_cooldown_deferred_sqlite_err;
+use crate::db::{
+    self, SHADOW_RECENT_REJECTED_SCAN_LIMIT, ShadowRelatedEvidence, ShadowSemanticScanState,
+    ShadowUpsertCheckedOutcome, ShadowUpsertInput, ShadowUpsertOutcome, UGateIngestGuard,
+};
 use crate::rcu::IndexedNode;
 use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
     StageStatus,
 };
 use crate::util::truncate_utf8_word_boundary;
+use crate::{CortexEngine, UGateIngestOutcome};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const PROVISIONAL_DEDUP_SCAN_LIMIT: i64 = 4096;
+
+/// Maximum novel uncorroborated `shadow_rule_candidates` rows inserted from a single ingested
+/// text block (`ingest_ugate_text_block`). Candidates are ranked by `rule_score` descending;
+/// remaining candidates still check existing rows for cross-session corroboration or same-session
+/// deduplication without consuming session cap slots on multi-section pasted plans.
+pub const UGATE_MAX_SHADOW_INSERTS_PER_BLOCK: usize = 8;
+
+/// Deferred `ShadowStage` staging payload buffered during burst-bounded text-block ingestion so
+/// highest-confidence rules take priority while lower-score candidates still corroborate existing
+/// rows.
+pub(super) struct DeferredShadowStage {
+    pub(super) raw_display: String,
+    pub(super) dedup_hex: String,
+    pub(super) rule_score: f32,
+    pub(super) match_qvec: Vec<f32>,
+    pub(super) related_evidence: Vec<ShadowRelatedEvidence>,
+    pub(super) constitutional_conflict_uid: Option<String>,
+}
 
 pub(super) fn is_non_retryable_stage_constraint_error(err: &rusqlite::Error) -> bool {
     let rusqlite::Error::SqliteFailure(e, msg_opt) = err else {
@@ -32,7 +61,7 @@ pub(super) fn is_non_retryable_stage_constraint_error(err: &rusqlite::Error) -> 
         && !msg.contains("SHADOW_COOLDOWN_SCAN_DEFERRED")
 }
 
-pub(super) fn is_unit_normalized_verbatim_match(
+pub(crate) fn is_unit_normalized_verbatim_match(
     canonical_sentence: &str,
     event_units: &[CanonicalUnitParam],
     title: &str,
@@ -69,6 +98,31 @@ pub(super) fn is_unit_normalized_verbatim_match(
     } else {
         canonical_sentence == canonicalize_units_for_verbatim_eq(title)
     }
+}
+
+/// Evaluate canonical unit-normalized verbatim equivalence against a live node (`cand_uid`,
+/// `title`, `body`), also matching inputs prefixed with an authorized bracketed UID tag (such as
+/// `[AX-001]: <body>` or `[RULE-C77718D8B48C]: <body>`) without stripping semantic/negation tags
+/// or weakening `ADR-0015` §1 unit and polarity checks.
+pub(crate) fn is_unit_normalized_verbatim_match_for_uid(
+    sentence: &str,
+    cand_uid: &str,
+    title: &str,
+    body: &str,
+) -> bool {
+    let raw_units = extract_canonical_unit_params(sentence);
+    let raw_canon = canonicalize_units_for_verbatim_eq(sentence);
+    if is_unit_normalized_verbatim_match(&raw_canon, &raw_units, title, body) {
+        return true;
+    }
+    if let Some((tag_uid, stripped)) = strip_leading_bracketed_uid_prefix(sentence)
+        && is_authorized_uid_prefix_for_target(tag_uid, cand_uid)
+    {
+        let stripped_units = extract_canonical_unit_params(stripped);
+        let stripped_canon = canonicalize_units_for_verbatim_eq(stripped);
+        return is_unit_normalized_verbatim_match(&stripped_canon, &stripped_units, title, body);
+    }
+    false
 }
 
 pub(super) fn merge_related_review_evidence(
@@ -133,6 +187,182 @@ pub(super) fn merge_related_review_evidence(
 /// and the legacy consolidate domain (`SHADOW_CONSOLIDATE_LEGACY_DOMAIN`).
 pub(super) fn deterministic_provisional_dedup_uids(namespace: &str, dedup_hex: &str) -> Vec<String> {
     db::shadow_ops::deterministic_lifecycle_uids(namespace, dedup_hex)
+}
+
+/// Execute shadow-buffer staging or corroboration for a classified `ShadowStage` task under
+/// `insert_policy`, preserving out-of-lock semantic rejection scans and non-retryable constraint
+/// fault isolation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_shadow_stage_with_policy(
+    engine: &CortexEngine,
+    task: DeferredShadowStage,
+    namespace: &str,
+    eff_sess: &str,
+    is_verified_sess: bool,
+    is_subagent: bool,
+    origin: &IngestOrigin,
+    origin_trace_id: Option<&str>,
+    now_iso: &str,
+    canon_now: &str,
+    insert_policy: ShadowInsertPolicy,
+    guard: &UGateIngestGuard<'_>,
+) -> rusqlite::Result<UGateIngestOutcome> {
+    let upsert_input = ShadowUpsertInput {
+        namespace,
+        dedup_hash: &task.dedup_hex,
+        text: &task.raw_display,
+        decision_score: f64::from(task.rule_score),
+        embedding_f32: &task.match_qvec,
+        session_id: eff_sess,
+        is_subagent,
+        origin_trace_id,
+        model_id: engine.embedder.model_id(),
+        now_iso,
+        source: Some(origin.as_str()),
+        related_verified: &task.related_evidence,
+        constitutional_conflict_uid: task.constitutional_conflict_uid.as_deref(),
+    };
+    let upsert_res: rusqlite::Result<(ShadowUpsertOutcome, usize)> =
+        if is_subagent || !is_verified_sess {
+            let conn = engine.cortex_pool.acquire()?;
+            match db::shadow_ops::upsert_or_corroborate_shadow_candidate_checked_with_policy(
+                &conn,
+                &upsert_input,
+                ShadowSemanticScanState::DeterministicOnly,
+                insert_policy,
+            )? {
+                ShadowUpsertCheckedOutcome::Done(out, skips) => Ok((out, skips)),
+                ShadowUpsertCheckedOutcome::NeedsSemanticScan { .. } => {
+                    unreachable!("DeterministicOnly never requests semantic rescan")
+                }
+            }
+        } else {
+            let mut preview: Option<(String, String, Vec<u8>)> = {
+                let conn = engine.cortex_pool.acquire()?;
+                db::preview_shadow_promotion_candidate(
+                    &conn,
+                    namespace,
+                    &task.dedup_hex,
+                    &task.raw_display,
+                    &task.match_qvec,
+                    canon_now,
+                    eff_sess,
+                )?
+            };
+            let mut final_res: Option<rusqlite::Result<(ShadowUpsertOutcome, usize)>> = None;
+            for _attempt in 0..2 {
+                let checked_res =
+                    if let Some((ref cand_id, ref cand_text, ref cand_emb_q8)) = preview {
+                        let recent_rejected = {
+                            let conn = engine.cortex_pool.acquire()?;
+                            db::list_recent_rejected_provisional_nodes(
+                                &conn,
+                                namespace,
+                                SHADOW_RECENT_REJECTED_SCAN_LIMIT,
+                            )?
+                        };
+                        let decoded_matched =
+                            db::decode_embedding_q8(cand_emb_q8, task.match_qvec.len());
+                        let mut texts: Vec<&str> = Vec::with_capacity(2);
+                        texts.push(&task.raw_display);
+                        if cand_text.as_str() != task.raw_display.as_str() {
+                            texts.push(cand_text.as_str());
+                        }
+                        let mut embs: Vec<&[f32]> = Vec::with_capacity(2);
+                        embs.push(&task.match_qvec);
+                        if let Some(ref dec) = decoded_matched {
+                            embs.push(dec.as_slice());
+                        }
+                        let semantic_matches = db::scan_semantic_rejected_matches_out_of_lock(
+                            &recent_rejected,
+                            &texts,
+                            &embs,
+                            engine.embedder.as_ref(),
+                            &engine.rejected_body_embed_cache,
+                            guard,
+                        )
+                        .map_err(|reason| shadow_cooldown_deferred_sqlite_err(&reason))?;
+                        let conn = engine.cortex_pool.acquire()?;
+                        db::shadow_ops::upsert_or_corroborate_shadow_candidate_checked_with_policy(
+                            &conn,
+                            &upsert_input,
+                            ShadowSemanticScanState::Scanned {
+                                expected_candidate_id: Some(cand_id.as_str()),
+                                matches: &semantic_matches,
+                            },
+                            insert_policy,
+                        )
+                    } else {
+                        let conn = engine.cortex_pool.acquire()?;
+                        db::shadow_ops::upsert_or_corroborate_shadow_candidate_checked_with_policy(
+                            &conn,
+                            &upsert_input,
+                            ShadowSemanticScanState::RequireScanBeforePromote,
+                            insert_policy,
+                        )
+                    };
+                match checked_res {
+                    Ok(ShadowUpsertCheckedOutcome::Done(out, q8_skips)) => {
+                        final_res = Some(Ok((out, q8_skips)));
+                        break;
+                    }
+                    Ok(ShadowUpsertCheckedOutcome::NeedsSemanticScan {
+                        candidate_id,
+                        text,
+                        embedding_q8,
+                    }) => {
+                        preview = Some((candidate_id, text, embedding_q8));
+                    }
+                    Err(err) => {
+                        final_res = Some(Err(err));
+                        break;
+                    }
+                }
+            }
+            final_res.unwrap_or_else(|| {
+                Err(shadow_cooldown_deferred_sqlite_err(
+                    "concurrent_promotion_race_exhausted",
+                ))
+            })
+        };
+
+    let (
+        mut staged_node_uid,
+        mut hitl_mutation_id,
+        mut shadow_outcome,
+        mut stage_error,
+        mut shadow_q8_decode_skips,
+    ) = (None, None, None, None, 0usize);
+    match upsert_res {
+        Ok((out, q8_skips)) => {
+            shadow_q8_decode_skips = q8_skips;
+            if let ShadowUpsertOutcome::PromotedToHitl {
+                ref node_uid,
+                ref mutation_id,
+                ..
+            } = out
+            {
+                staged_node_uid = Some(node_uid.clone());
+                hitl_mutation_id = Some(mutation_id.clone());
+            }
+            shadow_outcome = Some(out);
+        }
+        Err(err) if is_non_retryable_stage_constraint_error(&err) => {
+            stage_error = Some(err.to_string());
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(UGateIngestOutcome {
+        sentence: task.raw_display,
+        decision: UGateV2Decision::ShadowStage {
+            rule_score: task.rule_score,
+        },
+        staged_node_uid,
+        hitl_mutation_id,
+        shadow_outcome,
+        stage_error,
+        shadow_q8_decode_skips,
+    })
 }
 
 pub(super) enum ConflictStageResult {

@@ -4,7 +4,11 @@
 #![forbid(unsafe_code)]
 
 use super::decision_head::{DecisionHead, DecisionHeadScore, IntentClass};
-use super::units::{canonicalize_units_for_verbatim_eq, extract_canonical_unit_params, unit_params_conflict};
+use super::ingest_stage::is_unit_normalized_verbatim_match_for_uid;
+use super::prefilter_structural::{
+    is_authorized_uid_prefix_for_target, strip_leading_bracketed_uid_prefix,
+};
+use super::units::{extract_canonical_unit_params, unit_params_conflict};
 use crate::schema::Sensitivity;
 use serde::{Deserialize, Serialize};
 
@@ -83,11 +87,17 @@ pub fn route_ugate_v2(
         return UGateV2Decision::DropNoise { reason, rule_score: head_score.rule_prob };
     }
 
-    let event_units = extract_canonical_unit_params(sentence);
+    let raw_event_units = extract_canonical_unit_params(sentence);
+    let uid_prefix = strip_leading_bracketed_uid_prefix(sentence);
+    let stripped_event_units = uid_prefix.map(|(_, stripped)| extract_canonical_unit_params(stripped));
     let mut best: Option<(&UGateCandidateMatch, bool)> = None;
     for cand in top_verified_candidates.iter().take(5) {
+        let eff_event_units = match (uid_prefix, stripped_event_units.as_deref()) {
+            (Some((tag_uid, _)), Some(su)) if is_authorized_uid_prefix_for_target(tag_uid, &cand.uid) => su,
+            _ => raw_event_units.as_slice(),
+        };
         let cand_text = if cand.title.trim().is_empty() { cand.body.clone() } else { format!("{}. {}", cand.title, cand.body) };
-        let conflict = unit_params_conflict(&event_units, &extract_canonical_unit_params(&cand_text));
+        let conflict = unit_params_conflict(eff_event_units, &extract_canonical_unit_params(&cand_text));
         let replace = match best {
             None => true,
             Some((prev, prev_c)) => cand.s_hat_cos > prev.s_hat_cos || ((cand.s_hat_cos - prev.s_hat_cos).abs() <= f32::EPSILON && conflict && !prev_c),
@@ -96,19 +106,8 @@ pub fn route_ugate_v2(
     }
 
     let Some((top, unit_conflict)) = best else { return UGateV2Decision::ShadowStage { rule_score: head_score.rule_prob }; };
-    let canonical_sentence = canonicalize_units_for_verbatim_eq(sentence);
-    let top_title = top.title.trim();
-    let top_body = top.body.trim();
-    let matches_top_verbatim = if !top_body.is_empty() {
-        canonical_sentence == canonicalize_units_for_verbatim_eq(top_body)
-            || (!top_title.is_empty()
-                && canonical_sentence
-                    == canonicalize_units_for_verbatim_eq(&format!("{top_title}. {top_body}")))
-    } else {
-        !top_title.is_empty() && canonical_sentence == canonicalize_units_for_verbatim_eq(top_title)
-    };
-    let verbatim_eq =
-        !unit_conflict && top.s_hat_cos >= UGATE_V2_CONFLICT_THRESHOLD && matches_top_verbatim;
+    let verbatim_eq = top.s_hat_cos >= UGATE_V2_CONFLICT_THRESHOLD
+        && is_unit_normalized_verbatim_match_for_uid(sentence, &top.uid, &top.title, &top.body);
     if verbatim_eq { return UGateV2Decision::DropDuplicate { matched_uid: top.uid.clone(), s_hat: top.s_hat_cos }; }
     if top.s_hat_cos >= UGATE_V2_CONFLICT_THRESHOLD {
         return UGateV2Decision::EscalateConflict { related_uid: top.uid.clone(), s_hat: top.s_hat_cos, unit_conflict, rule_score: head_score.rule_prob };

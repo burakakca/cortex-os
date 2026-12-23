@@ -315,6 +315,18 @@ pub fn upsert_or_corroborate_shadow_candidate_with_stats(
     }
 }
 
+/// Internal insertion policy controlling whether novel uncorroborated rows may be created
+/// when a single text block exceeds the per-block shadow insertion budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShadowInsertPolicy {
+    /// Permit corroboration, duplicate suppression, and novel row insertion/recycling.
+    AllowNovelInsert,
+    /// Permit existing-row matching (`DuplicateSameSession`, `Corroborated`, `PromotedToHitl`,
+    /// and in-place verified adoption), returning `SkippedCapFull` instead of inserting a new row
+    /// or recycling a stale tombstone.
+    CorroborateExistingOnly,
+}
+
 /// Lifecycle-aware shadow corroboration entrypoint supporting out-of-lock neural semantic
 /// rejection checks (`ADR-20261219-FAACBC` §2–§3) without ever running model inference inside
 /// SQLite write locks.
@@ -322,6 +334,20 @@ pub fn upsert_or_corroborate_shadow_candidate_checked(
     conn: &Connection,
     input: &ShadowUpsertInput<'_>,
     scan_state: ShadowSemanticScanState<'_>,
+) -> rusqlite::Result<ShadowUpsertCheckedOutcome> {
+    upsert_or_corroborate_shadow_candidate_checked_with_policy(
+        conn,
+        input,
+        scan_state,
+        ShadowInsertPolicy::AllowNovelInsert,
+    )
+}
+
+pub(crate) fn upsert_or_corroborate_shadow_candidate_checked_with_policy(
+    conn: &Connection,
+    input: &ShadowUpsertInput<'_>,
+    scan_state: ShadowSemanticScanState<'_>,
+    insert_policy: ShadowInsertPolicy,
 ) -> rusqlite::Result<ShadowUpsertCheckedOutcome> {
     let ns = input.namespace.trim();
     if ns.is_empty() {
@@ -524,6 +550,13 @@ pub fn upsert_or_corroborate_shadow_candidate_checked(
                     }
                 }
             }
+        }
+
+        if matches!(insert_policy, ShadowInsertPolicy::CorroborateExistingOnly) {
+            return Ok(ShadowUpsertCheckedOutcome::Done(
+                ShadowUpsertOutcome::SkippedCapFull,
+                q8_skips,
+            ));
         }
 
         if !enforce_namespace_row_cap(

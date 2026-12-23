@@ -9,6 +9,7 @@ mod ingest_gemini;
 mod ingest_stage;
 pub mod prefilter;
 mod prefilter_spans;
+mod prefilter_structural;
 pub mod route;
 pub mod session_provenance;
 pub mod units;
@@ -23,6 +24,7 @@ pub use decision_head::{
     T_MARGIN_DEFAULT, T_RULE_DEFAULT, V2_ALPHA_BOOTSTRAP_PROTOTYPES, encode_f16_linear,
     encode_f16_mlp, expected_f16_byte_len, inspect_f16_header,
 };
+pub use ingest_stage::UGATE_MAX_SHADOW_INSERTS_PER_BLOCK;
 pub use prefilter::{
     PrefilterOutcome, count_prefilter_surviving_sentences, exact_dedup_hash,
     is_ingestible_transcript_turn, is_user_transcript_turn, prefilter_sentence,

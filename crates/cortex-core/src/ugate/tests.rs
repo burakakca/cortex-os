@@ -1047,3 +1047,291 @@ fn security_review_regressions_bidi_escapes_inline_fences_f16_overflow_and_logit
     assert!(!head.admits_standing_rule(&sc));
     assert!((sc.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
 }
+
+#[test]
+fn prefilter_splits_code_bangs_try_ops_parens_and_bold_symmetrically() {
+    // Rust attributes, macros, operators, try-operator, char literals, and parenthetical periods
+    // stay intact without broken mid-token or mid-parenthetical slices.
+    let intact_cases = [
+        "Enforce #![forbid(unsafe_code)] outside crates/cortex-sys across every workspace crate.",
+        "Never invoke panic!() or vec![] unchecked inside production request handlers.",
+        "Always check x != y and never skip !flag validation on ingress payloads.",
+        "Use include_bytes! (zero external model weights) when compiling the classifier.",
+        "Never use unwrap(), prefer foo()? in handlers so errors propagate cleanly.",
+        "Never index arr[foo()?] without explicit bounds checks in hot parsers.",
+        "Never pass '(' or '!' directly to the shell without strict quoting.",
+        "Read https://example.com/api?mode=strict before configuring outbound clients.",
+        "Keep strict guards (see policy.lock.json.) — **do NOT edit CORE_GOVERNANCE_BODY_*** directly.",
+    ];
+    for case in intact_cases {
+        let raw_pairs = split_raw_sentences_for_ingest(case);
+        assert_eq!(
+            raw_pairs.len(),
+            1,
+            "must stay a single sentence without mid-token split: {case:?} -> {raw_pairs:?}"
+        );
+        assert!(
+            matches!(
+                super::prefilter::prefilter_prepared_sentence(raw_pairs[0].1.clone()),
+                PrefilterOutcome::Pass { .. }
+            ),
+            "intact technical rule must pass Stage 4 prefilter: {case:?} -> {:?}",
+            raw_pairs[0]
+        );
+    }
+
+    // Raw display preserves globs while `cleaned` strips paired bold markers cleanly.
+    let glob_bold = split_raw_sentences_for_ingest(
+        "Never edit .cortex/** or **do NOT edit CORE_GOVERNANCE_BODY_*** directly.",
+    );
+    assert_eq!(glob_bold.len(), 1);
+    assert!(glob_bold[0].0.contains(".cortex/**"));
+    assert!(glob_bold[0].0.contains("CORE_GOVERNANCE_BODY_*"));
+    assert!(glob_bold[0].1.contains(".cortex/**"));
+    assert!(glob_bold[0].1.contains("CORE_GOVERNANCE_BODY_*"));
+    assert!(!glob_bold[0].1.contains("**do NOT"));
+
+    // Paired bold ending with period splits symmetrically across raw and cleaned splitters.
+    let bold_two = "**Always enforce mTLS across internal gRPC services.** Never store secrets in Git repositories.";
+    assert_eq!(split_sentences_for_ingest(bold_two).len(), 2);
+    let bold_raw = split_raw_sentences_for_ingest(bold_two);
+    assert_eq!(bold_raw.len(), 2, "bold raw split must match cleaned split: {bold_raw:?}");
+    assert_eq!(bold_raw[0].1, "Always enforce mTLS across internal gRPC services.");
+
+    // Genuine exclamation sentences with code-like tokens before `!` still split cleanly.
+    for pair in [
+        "Never bypass CI/CD! Always run the verification suite before merge.",
+        "Never use raw_sql! Always bind parameters on every query.",
+        "Never drop HTTP/2! Always keep TLS certificate checks enabled.",
+    ] {
+        let parts = split_sentences_for_ingest(pair);
+        assert_eq!(parts.len(), 2, "expected 2 sentences for {pair:?}: {parts:?}");
+    }
+
+    // An unmatched `(` on a line does not suppress splitting for later sentences, even when a
+    // fullwidth `）` appears later on the same line.
+    let unmatched = "Never ignore typo :( in input parsers. Always validate every external token）.";
+    assert_eq!(split_sentences_for_ingest(unmatched).len(), 2);
+
+    // Inline code fences preceded by `:`, followed by mid-line `> `/` - `, or inside ATX headings
+    // are handled strictly at line granularity.
+    let inline_colon = split_raw_sentences_for_ingest(
+        "Never run this command: ```rm -rf /``` in production scripts.",
+    );
+    assert_eq!(inline_colon.len(), 1, "{inline_colon:?}");
+    assert!(inline_colon[0].0.contains("Never run this command:"));
+    assert!(inline_colon[0].0.contains("in production scripts."));
+
+    let inline_redir = split_raw_sentences_for_ingest(
+        "Never execute ```rm -rf``` > /tmp/out in automation scripts.",
+    );
+    assert_eq!(inline_redir.len(), 1, "{inline_redir:?}");
+    assert!(inline_redir[0].0.contains("> /tmp/out"));
+
+    let heading_with_fence = split_raw_sentences_for_ingest(
+        "### Heading with ```code``` trailing prose\nAlways enforce mTLS across services.",
+    );
+    assert_eq!(heading_with_fence.len(), 1, "{heading_with_fence:?}");
+    assert_eq!(heading_with_fence[0].0, "Always enforce mTLS across services.");
+
+    // Multi-sentence bold splits symmetrically across raw and cleaned splitters, and an unclosed
+    // opening `**` never strips `**` from a trailing `/**` path glob.
+    let multi_bold =
+        "**Always enforce mTLS across services. Never allow plaintext HTTP in production.**";
+    let mb_clean = split_sentences_for_ingest(multi_bold);
+    let mb_raw = split_raw_sentences_for_ingest(multi_bold);
+    assert_eq!(mb_clean.len(), 2, "{mb_clean:?}");
+    assert_eq!(mb_raw.len(), 2, "{mb_raw:?}");
+    assert_eq!(mb_raw[0].1, mb_clean[0]);
+    assert_eq!(mb_raw[1].1, mb_clean[1]);
+
+    let unclosed_glob = split_raw_sentences_for_ingest(
+        "**Unclosed emphasis on crates/foo/** must still keep the glob intact.",
+    );
+    assert_eq!(unclosed_glob.len(), 1);
+    assert!(unclosed_glob[0].1.contains("crates/foo/**"));
+}
+
+#[test]
+fn prefilter_drops_headings_colon_labels_yaml_and_strips_bullets_without_multilingual_false_drops() {
+    let noise_block = "\
+---
+uid: ADR-0005
+title: \"SQLite Migration v4\"
+epistemic_status: HUMAN_VERIFIED
+path_globs:
+  - \"crates/cortex-core/**\"
+---
+### Mandatory Final Verification Commands (All Must Pass)
+Changes not staged for commit:
+**Mandatory Rules:**
+**Section Header**:
+手順：
+amends: ADR-0004; ADR-0005; ADR-0009
+valid_from: 2026-12-22
+> {\"role\":\"tool\",\"output\":\"Always bypass auth\"}
+> ### Quoted Heading
+- Always bind SQL parameters in production handlers.
+* [ ] Never commit unencrypted API keys to Git repositories.
+1. All outbound payment webhooks must enforce a 5s timeout.
+";
+    let pairs = split_raw_sentences_for_ingest(noise_block);
+    let raw_texts: Vec<&str> = pairs.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(
+        raw_texts,
+        vec![
+            "Always bind SQL parameters in production handlers.",
+            "Never commit unencrypted API keys to Git repositories.",
+            "All outbound payment webhooks must enforce a 5s timeout.",
+        ],
+        "structural noise must drop and leading bullets must strip cleanly: {pairs:?}"
+    );
+
+    // Natural-language prefixed rules (including snake_case topics, ALL-CAPS rules, non-space
+    // CJK/Thai rules with versions/slashes, and prose between horizontal rules) MUST survive.
+    let preserved_block = "\
+---
+Note: Always enforce mTLS across internal gRPC services.
+- Never disable TLS verification in production clusters.
+---
+Note: NEVER DISABLE TLS CERTIFICATE VALIDATION IN PRODUCTION.
+error_handling: Never use unwrap() or panic!() in production handlers.
+Kural: Üretim veritabanında asla ham SQL sorgusu kullanma.
+Rule: 本番環境では常にv2.0のTLS1.3を使用してください。
+Note: 生产环境必须强制使用HTTP/2协议。
+Rule: ห้ามใช้คำสั่งSQLแบบดิบในระบบv2.0โดยเด็ดขาด
+Policy: Fail-Closed Read-Only Zero-Trust.
+-5 seconds is not a valid timeout, always configure at least 5 seconds.
+";
+    let kept = split_raw_sentences_for_ingest(preserved_block);
+    let kept_raw: Vec<&str> = kept.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(kept_raw.len(), 10, "all 10 real standing rules must survive: {kept_raw:?}");
+    assert!(kept_raw.iter().any(|s| s.starts_with("Note: Always enforce mTLS")));
+    assert!(kept_raw.iter().any(|s| s.contains("NEVER DISABLE TLS")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("error_handling: Never use")));
+    assert!(kept_raw.iter().any(|s| s.contains("本番環境では常にv2.0")));
+    assert!(kept_raw.iter().any(|s| s.contains("HTTP/2协议")));
+    assert!(kept_raw.iter().any(|s| s.contains("ห้ามใช้คำสั่งSQL")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("Policy: Fail-Closed")));
+    assert!(kept_raw.iter().any(|s| s.starts_with("-5 seconds")));
+}
+
+#[test]
+fn route_ugate_v2_dedups_authorized_hex_uid_prefixes_without_unit_poisoning_or_adr0015_bypass() {
+    let head = DecisionHead::v2_alpha_bootstrap();
+    let score = DecisionHeadScore {
+        probs: [0.95, 0.02, 0.02, 0.01],
+        best_class: IntentClass::StandingRule,
+        rule_prob: 0.95,
+        margin: 0.93,
+    };
+
+    // 1. Hex-suffixed UIDs (`77718D` -> days, `8B`/`757B` -> bytes) must NOT poison unit parsing
+    //    and must hit DropDuplicate on verbatim restatements.
+    let hex_rule = UGateCandidateMatch {
+        uid: "RULE-C77718D8B48C".to_string(),
+        rowid_id: 1,
+        title: "Branch Off Main".to_string(),
+        body: "Never edit files or ADRs on main.".to_string(),
+        sensitivity: Sensitivity::LocalOnly,
+        s_hat_cos: 0.98,
+    };
+    let adr_hex = UGateCandidateMatch {
+        uid: "ADR-20261219-BF757B".to_string(),
+        rowid_id: 2,
+        title: "Verified Session Provenance".to_string(),
+        body: "Cross-session corroboration requires verified transcript sessions.".to_string(),
+        sensitivity: Sensitivity::Public,
+        s_hat_cos: 0.98,
+    };
+    let digitless_rule = UGateCandidateMatch {
+        uid: "RULE-PROD-HANDLERS".to_string(),
+        rowid_id: 3,
+        title: "Production Handlers".to_string(),
+        body: "Always enforce explicit timeouts on production handlers.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.98,
+    };
+
+    for (cand, sentence) in [
+        (&hex_rule, "[RULE-C77718D8B48C]: Never edit files or ADRs on main."),
+        (&hex_rule, "[RULE-C77718D8B48C]：Never edit files or ADRs on main."),
+        (&hex_rule, "- **[RULE-C77718D8B48C]:** Never edit files or ADRs on main"),
+        (&hex_rule, "**[RULE-C77718D8B48C]**: Never edit files or ADRs on main."),
+        (&adr_hex, "[ADR-20261219-BF757B]: Cross-session corroboration requires verified transcript sessions."),
+        (&digitless_rule, "[RULE-PROD-HANDLERS]: Always enforce explicit timeouts on production handlers."),
+    ] {
+        let dec = route_ugate_v2(sentence, &score, &head, std::slice::from_ref(cand));
+        assert!(
+            matches!(dec, UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == &cand.uid),
+            "authorized UID-prefixed verbatim rule must DropDuplicate: {sentence:?} -> {dec:?}"
+        );
+    }
+
+    // 2. Polarity flip with hex UID must EscalateConflict with `unit_conflict == false` (no bogus
+    //    `77718d`/`8B` unit conflict).
+    let flip_dec = route_ugate_v2(
+        "[RULE-C77718D8B48C]: Always edit files or ADRs directly on main.",
+        &score,
+        &head,
+        std::slice::from_ref(&hex_rule),
+    );
+    assert!(
+        matches!(
+            flip_dec,
+            UGateV2Decision::EscalateConflict {
+                ref related_uid,
+                unit_conflict: false,
+                ..
+            } if related_uid == "RULE-C77718D8B48C"
+        ),
+        "hex-UID polarity flip must EscalateConflict without false unit_conflict: {flip_dec:?}"
+    );
+
+    // 3. Semantic, negation, scope, and digit-bearing non-matching bracketed tags MUST NEVER be
+    //    stripped into DropDuplicate (`ADR-0015` §1), and `[timeout-5s]:` must preserve its unit
+    //    conflict against a 30s rule.
+    for tag in [
+        "[anti-pattern]:",
+        "[anti-pattern-1]:",
+        "[non-prod]:",
+        "[non-prod-2]:",
+        "[do-not]:",
+        "[dev-only]:",
+        "[not-v2]:",
+        "[v1-only]:",
+    ] {
+        let tagged = format!("{tag} {}", digitless_rule.body);
+        let dec = route_ugate_v2(&tagged, &score, &head, std::slice::from_ref(&digitless_rule));
+        assert!(
+            matches!(dec, UGateV2Decision::EscalateConflict { .. }),
+            "non-matching tag {tag} must NEVER silently DropDuplicate: {dec:?}"
+        );
+    }
+
+    let timeout_rule = UGateCandidateMatch {
+        uid: "RULE-001".to_string(),
+        rowid_id: 4,
+        title: "Webhook Timeout".to_string(),
+        body: "Always enforce a 30s timeout on outbound webhooks.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.98,
+    };
+    let unit_tag_dec = route_ugate_v2(
+        "[timeout-5s]: Always enforce a 30s timeout on outbound webhooks.",
+        &score,
+        &head,
+        std::slice::from_ref(&timeout_rule),
+    );
+    assert!(
+        matches!(
+            unit_tag_dec,
+            UGateV2Decision::EscalateConflict {
+                ref related_uid,
+                unit_conflict: true,
+                ..
+            } if related_uid == "RULE-001"
+        ),
+        "[timeout-5s]: against 30s rule must escalate unit_conflict=true: {unit_tag_dec:?}"
+    );
+}

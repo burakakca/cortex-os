@@ -176,16 +176,74 @@ impl LineSpanIndex {
     }
 }
 
-/// Strip inline quoted spans and code/command backtick spans from a single line in exact `O(N)`
-/// time while unwrapping short technical identifiers and zero-argument callables (`ADR-0030` §2).
-pub(crate) fn strip_inline_backticks_and_quotes(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut index = LineSpanIndex::new(&chars);
-    let mut out = String::with_capacity(line.len());
+/// Compute a per-character mask marking paired Markdown bold (`**...**`) delimiters outside
+/// inline backtick and quote spans in exact `O(N)` time, never marking `/**` path globs or
+/// unmatched `**` sequences. When a closing `**` collides with a trailing glob `*` (e.g.
+/// `**CORE_GOVERNANCE_BODY_***`), the trailing `**` closes the bold span so the inner `*` survives.
+pub(crate) fn compute_paired_bold_mask(chars: &[char]) -> Vec<bool> {
+    let mut skip = vec![false; chars.len()];
+    if chars.len() < 4 || !chars.contains(&'*') {
+        return skip;
+    }
+    let mut index = LineSpanIndex::new(chars);
+    let mut open_bold: Option<usize> = None;
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i] == '`' {
-            let (ticks, close) = index.find_backtick_span(&chars, i);
+            let (ticks, close) = index.find_backtick_span(chars, i);
+            i = close.map_or(i + ticks, |end| end + ticks);
+            continue;
+        }
+        if let Some(end) = index.find_quote_span_end(chars, i) {
+            i = end + 1;
+            continue;
+        }
+        if chars[i] == '*' && chars.get(i + 1) == Some(&'*') {
+            let prev_is_slash = i > 0 && chars[i - 1] == '/';
+            if let Some(open_idx) = open_bold {
+                if prev_is_slash {
+                    i += 2;
+                    continue;
+                }
+                if chars.get(i + 2) == Some(&'*') {
+                    i += 1;
+                    continue;
+                }
+                if i > open_idx + 2 && !chars[i - 1].is_whitespace() {
+                    skip[open_idx] = true;
+                    skip[open_idx + 1] = true;
+                    skip[i] = true;
+                    skip[i + 1] = true;
+                    open_bold = None;
+                    i += 2;
+                    continue;
+                }
+            } else {
+                let next_is_ws = chars.get(i + 2).is_none_or(|c| c.is_whitespace());
+                if !prev_is_slash && !next_is_ws {
+                    open_bold = Some(i);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    skip
+}
+
+/// Strip inline quoted spans, code/command backtick spans, and precomputed paired bold positions
+/// from a character slice in exact `O(N)` time (`ADR-0030` §2).
+pub(crate) fn strip_inline_backticks_and_quotes_with_bold_mask(
+    chars: &[char],
+    bold_skip: &[bool],
+) -> String {
+    let mut index = LineSpanIndex::new(chars);
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let (ticks, close) = index.find_backtick_span(chars, i);
             if let Some(end) = close {
                 let inner: String = chars[i + ticks..end].iter().collect();
                 if is_code_or_command_backtick_span(&inner, ticks) {
@@ -197,13 +255,24 @@ pub(crate) fn strip_inline_backticks_and_quotes(line: &str) -> String {
             } else {
                 i += ticks;
             }
-        } else if let Some(end) = index.find_quote_span_end(&chars, i) {
+        } else if let Some(end) = index.find_quote_span_end(chars, i) {
             out.push(' ');
             i = end + 1;
+        } else if bold_skip.get(i).copied().unwrap_or(false) {
+            i += 1;
         } else {
             out.push(chars[i]);
             i += 1;
         }
     }
     out
+}
+
+/// Strip inline quoted spans, code/command backtick spans, and paired Markdown bold (`**...**`)
+/// delimiters from a single line in exact `O(N)` time while unwrapping short technical identifiers
+/// and zero-argument callables (`ADR-0030` §2).
+pub(crate) fn strip_inline_backticks_and_quotes(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let bold_skip = compute_paired_bold_mask(&chars);
+    strip_inline_backticks_and_quotes_with_bold_mask(&chars, &bold_skip)
 }

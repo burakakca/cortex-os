@@ -954,3 +954,354 @@ fn ingest_semantic_paraphrase_cooldown_polarity_flip_unit_exclusion_and_deadline
         "rejecting 5s webhook timeout must NEVER cooldown-suppress 30s webhook timeout: {w1:?}"
     );
 }
+
+#[test]
+fn prefixed_constitutional_and_verified_rules_drop_duplicate_without_negation_bypass() {
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RegressionNeuralEmbedder)).unwrap();
+    eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+    let ns = "ws:uid-prefix-dedup";
+    let att = ApprovalAttestation::TestSynthetic {
+        reviewer_id: "lead".to_string(),
+    };
+
+    let ax_body = "Enforce #![forbid(unsafe_code)] outside crates/cortex-sys and never weaken CI checks.";
+    let hv_body = "Outbound webhook workers must enforce a 30s timeout across every client.";
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        let ax_node = cortex_core::db::insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "AX-004".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Axiom,
+                title: "Zero Unsafe Boundary".to_string(),
+                body: ax_body.to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::Constitutional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                valid_from: "2026-11-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-01T00:00:00Z".to_string(),
+            },
+            &ApprovalAttestation::ConstitutionGenesis {
+                constitution_blake3: "aa".repeat(32),
+            },
+        )
+        .unwrap();
+        let vec = eng.embedder().embed_passage(&ax_node.title, &ax_node.body);
+        eng.rcu()
+            .upsert_node(
+                Some(&conn),
+                cortex_core::rcu::IndexedNode::from_record(&ax_node),
+                vec,
+                "2026-11-01T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(ax_node.uid, "AX-004");
+    }
+    eng.human_decide_attested(
+        &HumanDecideRequest {
+            uid_opt: Some("RULE-C77718D8B48C"),
+            node_type: NodeType::Rule,
+            title: "Webhook Timeouts",
+            body: hv_body,
+            reversibility: Reversibility::TwoWayDoor,
+            sensitivity: Some(Sensitivity::Shareable),
+            namespace: ns,
+            now_iso: "2026-11-01T00:00:00Z",
+            review_horizon_days: 180,
+        },
+        &att,
+    )
+    .unwrap();
+
+    // Pasted bulleted axiom (including `#![forbid(unsafe_code)]`), exact hex-UID verified rule,
+    // and unit-equivalent (`30000 ms` vs `30s`) hex-UID rule all drop cleanly as DropDuplicate.
+    let pasted = format!(
+        "- [AX-004]: {ax_body}\n\
+         - [RULE-C77718D8B48C]: {hv_body}\n\
+         - **[RULE-C77718D8B48C]:** Outbound webhook workers must enforce a 30000 ms timeout across every client\n"
+    );
+    let outcomes = eng
+        .ingest_ugate_text_block(ns, &pasted, "s1", IngestOrigin::Eval, None, "2026-11-02T10:00:00Z")
+        .unwrap();
+    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+    assert!(matches!(
+        outcomes[0].decision,
+        UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "AX-004"
+    ));
+    assert!(matches!(
+        outcomes[1].decision,
+        UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "RULE-C77718D8B48C"
+    ));
+    assert!(matches!(
+        outcomes[2].decision,
+        UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "RULE-C77718D8B48C"
+    ));
+
+    // Non-matching semantic/scope/unit tags (including digit-bearing tags) MUST NEVER drop in
+    // Stage 5 or post-embed verbatim matching (`ADR-0015` §1).
+    for tag in ["[anti-pattern]:", "[anti-pattern-1]:", "[timeout-5s]:", "[not-v2]:"] {
+        let tagged_neg = format!("{tag} {hv_body}");
+        let neg_out = eng
+            .ingest_ugate_sentence(
+                ns,
+                &tagged_neg,
+                "s1",
+                IngestOrigin::Eval,
+                None,
+                "2026-11-02T10:01:00Z",
+            )
+            .unwrap();
+        assert!(
+            matches!(neg_out.decision, UGateV2Decision::EscalateConflict { .. }),
+            "non-matching tag {tag} must escalate conflict instead of DropDuplicate: {neg_out:?}"
+        );
+    }
+
+    let conn = eng.cortex_pool().acquire().unwrap();
+    assert!(
+        list_shadow_candidates(&conn, ns, None, 20).unwrap().is_empty(),
+        "pasted axioms and verified rules must leave zero shadow candidates"
+    );
+}
+
+#[test]
+fn text_block_caps_novel_shadow_inserts_by_score_while_preserving_cross_session_corroboration() {
+    struct RankedBurstEmbedder;
+
+    impl RankedBurstEmbedder {
+        fn unit_slot(slot: usize) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            v[slot % E5_HIDDEN_SIZE] = 1.0;
+            v
+        }
+
+        fn standing_with_strength(slot: usize, standing_weight: f32) -> Vec<f32> {
+            // `v2_alpha_bootstrap` uses quadrant 0 (`0..96`) as the StandingRule anchor and
+            // quadrant 2 (`192..288`) as EphemeralTaskDebug. Keep distinct directions orthogonal
+            // in quadrant 1 (`96..192`) so distinct sentences stay below the 0.93 Q8 threshold
+            // while preserving clean `DecisionHead` score separation.
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            for item in v.iter_mut().take(96) {
+                *item = standing_weight / (96.0f32).sqrt();
+            }
+            let orth_weight = (1.0 - standing_weight * standing_weight).max(0.0).sqrt();
+            v[96 + (slot % 96)] = orth_weight;
+            l2_normalize_in_place(&mut v);
+            v
+        }
+    }
+
+    impl Embedder for RankedBurstEmbedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            let low = query.to_ascii_lowercase();
+            if low.contains("corroborate-target") {
+                return Self::standing_with_strength(90, 0.56);
+            }
+            if low.contains("adopt-unverified-target") {
+                return Self::standing_with_strength(91, 0.55);
+            }
+            if low.contains("variant-fallback-base") || low.contains("variant-fallback-alt") {
+                return Self::standing_with_strength(92, 0.54);
+            }
+            if low.contains("high-priority-a") {
+                return Self::standing_with_strength(80, 0.92);
+            }
+            if low.contains("high-priority-b") {
+                return Self::standing_with_strength(81, 0.90);
+            }
+            if let Some(rest) = low.split("plan-bullet-").nth(1)
+                && let Ok(n) = rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<usize>()
+            {
+                let strength = 0.62 + (n as f32) * 0.015;
+                return Self::standing_with_strength(n, strength);
+            }
+            Self::unit_slot(0)
+        }
+
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.embed_query(&format!("{title} {body}"))
+        }
+    }
+
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RankedBurstEmbedder)).unwrap();
+    eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+    let ns = "ws:burst-cap";
+
+    // Session 1 seeds an existing shadow candidate that Session 2 will repeat at lower score inside
+    // a large pasted plan block.
+    let existing_rule = "Always verify corroborate-target signatures across every gateway boundary.";
+    let s1 = eng
+        .ingest_ugate_sentence(ns, existing_rule, "sess-1", IngestOrigin::Eval, None, "2026-11-01T10:00:00Z")
+        .unwrap();
+    assert!(matches!(s1.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })));
+
+    // Seed an unverified CliText candidate and a same-session candidate (for Variant fallback)
+    // before running the burst block.
+    let unverified_rule =
+        "Always validate adopt-unverified-target tokens before dispatching RPC calls.";
+    let u_seed = eng
+        .ingest_ugate_sentence(
+            ns,
+            unverified_rule,
+            "cli-ignored",
+            IngestOrigin::CliText,
+            None,
+            "2026-11-01T10:01:00Z",
+        )
+        .unwrap();
+    assert!(matches!(u_seed.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })));
+
+    let variant_base =
+        "Always sanitize variant-fallback-base headers before forwarding upstream requests.";
+    let v_seed = eng
+        .ingest_ugate_sentence(
+            ns,
+            variant_base,
+            "sess-2",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-02T09:00:00Z",
+        )
+        .unwrap();
+    assert!(matches!(v_seed.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })));
+
+    // Session 2 pastes 16 sentences: 10 lower-score plan bullets first, then a lower-score repeat
+    // of Session 1's rule, an exact match to the unverified seed (adoption), a same-session Variant
+    // of `variant_base`, and 2 highest-score standing rules plus a duplicate of the first high rule.
+    let mut lines = Vec::new();
+    for i in 0..10 {
+        lines.push(format!(
+            "- Always complete plan-bullet-{i:02} checklist verification in the current branch."
+        ));
+    }
+    lines.push(existing_rule.to_string());
+    lines.push(unverified_rule.to_string());
+    lines.push(
+        "Never sanitize variant-fallback-alt headers before forwarding upstream requests."
+            .to_string(),
+    );
+    lines.push("- Always enforce high-priority-a strict parameter binding across services.".to_string());
+    lines.push("- Always enforce high-priority-a strict parameter binding across services.".to_string());
+    lines.push("- Always enforce high-priority-b mutual TLS authentication across services.".to_string());
+    let block = lines.join("\n");
+
+    let outcomes = eng
+        .ingest_ugate_text_block(ns, &block, "sess-2", IngestOrigin::Eval, None, "2026-11-02T10:00:00Z")
+        .unwrap();
+    assert_eq!(outcomes.len(), 16, "{outcomes:?}");
+
+    let inserted_count = outcomes
+        .iter()
+        .filter(|o| matches!(o.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })))
+        .count();
+    assert_eq!(
+        inserted_count,
+        cortex_core::UGATE_MAX_SHADOW_INSERTS_PER_BLOCK,
+        "one text block must insert at most UGATE_MAX_SHADOW_INSERTS_PER_BLOCK novel rows"
+    );
+
+    // Original sentence order preserved:
+    // - index 10 (lower-score Session-1 rule): corroborated & promoted to HITL past burst cap;
+    // - index 11 (exact match to CliText seed): adopted in place (`Corroborated { hit_count: 1 }`);
+    // - index 12 (same-session Variant fallback): SkippedCapFull under CorroborateExistingOnly;
+    // - indices 13 & 15 (highest-score rules at bottom): inserted;
+    // - index 14 (duplicate of high-priority-a): DuplicateSameSession without burning budget.
+    assert!(
+        matches!(outcomes[10].shadow_outcome, Some(ShadowUpsertOutcome::PromotedToHitl { .. })),
+        "existing Session-1 candidate must still corroborate even past burst cap: {:?}",
+        outcomes[10]
+    );
+    assert!(
+        matches!(
+            outcomes[11].shadow_outcome,
+            Some(ShadowUpsertOutcome::Corroborated { hit_count: 1, already_promoted_mutation_id: None, .. })
+        ),
+        "existing unverified seed must adopt in place under CorroborateExistingOnly: {:?}",
+        outcomes[11]
+    );
+    assert!(
+        matches!(outcomes[12].shadow_outcome, Some(ShadowUpsertOutcome::SkippedCapFull)),
+        "same-session Variant fallback must return SkippedCapFull under CorroborateExistingOnly: {:?}",
+        outcomes[12]
+    );
+    assert!(
+        matches!(outcomes[13].shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })),
+        "highest-score rule at bottom of prompt must be retained: {:?}",
+        outcomes[13]
+    );
+    assert!(
+        matches!(outcomes[14].shadow_outcome, Some(ShadowUpsertOutcome::DuplicateSameSession { .. })),
+        "intra-block duplicate must report DuplicateSameSession: {:?}",
+        outcomes[14]
+    );
+    assert!(
+        matches!(outcomes[15].shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })),
+        "second highest-score rule at bottom of prompt must be retained: {:?}",
+        outcomes[15]
+    );
+    let skipped_low = outcomes[..10]
+        .iter()
+        .filter(|o| matches!(o.shadow_outcome, Some(ShadowUpsertOutcome::SkippedCapFull)))
+        .count();
+    assert_eq!(skipped_low, 4, "4 lowest-score plan bullets must be SkippedCapFull");
+
+    // Subagent quarantine in >8 burst path: 0 shadow rows inserted in a fresh namespace.
+    let ns_sub = "ws:burst-subagent";
+    let sub_outcomes = eng
+        .ingest_ugate_text_block(
+            ns_sub,
+            &block,
+            "sess-sub",
+            IngestOrigin::Eval,
+            Some("subagent-burst-trace"),
+            "2026-11-02T10:05:00Z",
+        )
+        .unwrap();
+    assert!(sub_outcomes.iter().all(|o| matches!(
+        o.shadow_outcome,
+        Some(ShadowUpsertOutcome::SubagentQuarantined)
+    )));
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(list_shadow_candidates(&conn, ns_sub, None, 20).unwrap().is_empty());
+    }
+
+    // Cooperative `abort_flag` + `yield_for_foreground` in >8 burst path fail closed cleanly.
+    let abort = std::sync::atomic::AtomicBool::new(false);
+    let yields = std::sync::atomic::AtomicUsize::new(0);
+    let yield_cb = || {
+        if yields.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+            abort.store(true, std::sync::atomic::Ordering::Release);
+        }
+    };
+    let aborted = eng
+        .ingest_ugate_text_block_with_guard(
+            "ws:burst-abort",
+            &block,
+            "sess-abort",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-02T10:06:00Z",
+            &UGateIngestGuard {
+                abort_flag: Some(&abort),
+                deadline: None,
+                yield_for_foreground: Some(&yield_cb),
+            },
+        )
+        .expect_err("cooperative abort in burst path must fail closed");
+    assert!(is_shadow_cooldown_scan_deferred_error(&aborted), "{aborted}");
+    assert!(yields.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
