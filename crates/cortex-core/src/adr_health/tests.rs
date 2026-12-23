@@ -1677,3 +1677,1093 @@ fn review_hardening_covers_probes_interior_dots_inline_fences_and_glob_dedup() {
         } if file_path == "src/auth.ts" && o == "authservice" && ident_lower == "verifytoken"
     )));
 }
+
+#[test]
+fn historical_amends_to_superseded_by_evolution_chronology_and_fail_closed_guards() {
+    use crate::adr_lifecycle::solo_pin::write_solo_lifecycle_pin;
+    use crate::adr_lifecycle::{
+        AdrContestStatus, AdrLifecycleEntry, AdrLifecycleLedger, AdrLifecycleStatus,
+        AdrRevocationKind, write_adr_lifecycle_ledger_atomic_nofollow,
+    };
+    use std::collections::BTreeMap;
+
+    let ws = scratch_dir("historical-amends-evolution");
+    init_git_repo(&ws);
+    let ch = scratch_dir("historical-amends-ch");
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/live.rs"), "pub fn live() {}\n").unwrap();
+
+    let seal_custom_ts = |fm_extra: &str, stamped_at: Option<&str>, body: &str| -> String {
+        let draft = format!("---\n{fm_extra}\n---\n\n{body}\n");
+        let parsed = parse_markdown_adr(&draft).expect("parse draft");
+        let body_hash = compute_adr_body_blake3(&draft);
+        let bound_hash = adr_frontmatter_signing_digest(&parsed.frontmatter, &body_hash);
+        let ts_line = stamped_at
+            .map(|t| format!("stamped_at: {t}\n"))
+            .unwrap_or_default();
+        format!(
+            "---\n{fm_extra}\ncortex_stamp: {body_hash}\nstamped_blake3: {body_hash}\n{ts_line}cortex_bound_blake3: {bound_hash}\n---\n\n{body}\n"
+        )
+    };
+
+    let write_adr = |name: &str, content: &str| {
+        fs::write(ws.join("docs/adr").join(name), content).unwrap();
+    };
+
+    let target_body = "# Target\n\n## Decision\n\n- Keep `src/live.rs` intact.";
+    let adr0005 = seal_custom_ts(
+        "uid: ADR-0005\ntitle: \"Evolved Base\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0006 = seal_custom_ts(
+        "uid: ADR-0006\ntitle: \"Failed Base\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0007 = seal_custom_ts(
+        "uid: ADR-0007\ntitle: \"Dangling Successor Base\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0008 = seal_custom_ts(
+        "uid: ADR-0008\ntitle: \"Local Only Base\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: local_only\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0010 = seal_custom_ts(
+        "uid: ADR-0010\ntitle: \"Replacement\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-10\nsupersedes:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-06-10T11:59:00Z"),
+        target_body,
+    );
+    let adr0011 = seal_custom_ts(
+        "uid: ADR-0011\ntitle: \"Missing Superseded By Field\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0012 = seal_custom_ts(
+        "uid: ADR-0012\ntitle: \"Provisional Successor Base\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0013 = seal_custom_ts(
+        "uid: ADR-0013\ntitle: \"Cycle A\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0014 = seal_custom_ts(
+        "uid: ADR-0014\ntitle: \"Cycle B\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0015 = seal_custom_ts(
+        "uid: ADR-0015\ntitle: \"Two Hop Base\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0016 = seal_custom_ts(
+        "uid: ADR-0016\ntitle: \"Local Successor Base\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+    let adr0017 = seal_custom_ts(
+        "uid: ADR-0017\ntitle: \"Local Only Successor\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: local_only\nvalid_from: 2026-06-10\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-06-10T11:59:00Z"),
+        target_body,
+    );
+    let adr0018 = seal_custom_ts(
+        "uid: ADR-0018\ntitle: \"Amender Is Successor Base\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-05-01\npath_globs:\n  - \"src/live.rs\"",
+        Some("2026-05-01T00:00:00Z"),
+        target_body,
+    );
+
+    write_adr("ADR-0005-evolved.md", &adr0005);
+    write_adr("ADR-0006-failed.md", &adr0006);
+    write_adr("ADR-0007-dangling.md", &adr0007);
+    write_adr("ADR-0008-local.md", &adr0008);
+    write_adr("ADR-0010-replacement.md", &adr0010);
+    write_adr("ADR-0011-no-sup.md", &adr0011);
+    write_adr("ADR-0012-prov-sup-base.md", &adr0012);
+    write_adr("ADR-0013-cycle-a.md", &adr0013);
+    write_adr("ADR-0014-cycle-b.md", &adr0014);
+    write_adr("ADR-0015-two-hop-base.md", &adr0015);
+    write_adr("ADR-0016-local-sup-base.md", &adr0016);
+    write_adr("ADR-0017-local-sup.md", &adr0017);
+    write_adr("ADR-0018-amender-is-sup-base.md", &adr0018);
+    // Unsealed PROVISIONAL target used as a bogus successor for ADR-0012.
+    write_adr(
+        "ADR-0099-prov-successor.md",
+        "---\nuid: ADR-0099\ntitle: \"Unsealed Successor\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: public\nvalid_from: 2026-06-10\npath_globs:\n  - \"src/live.rs\"\n---\n\n# Draft\n\n## Decision\n\n- Unsealed replacement.\n",
+    );
+
+    // Historical sealed ADR stamped same day strictly before deprecation -> exempt.
+    write_adr(
+        "ADR-2001-hist-stamped.md",
+        &seal_custom_ts(
+            "uid: ADR-2001\ntitle: \"Historical Stamped\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-10\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-10T11:59:59Z"),
+            target_body,
+        ),
+    );
+    // Sealed ADR stamped AFTER deprecation -> must warn.
+    write_adr(
+        "ADR-2002-post-stamped.md",
+        &seal_custom_ts(
+            "uid: ADR-2002\ntitle: \"Post Deprecation Stamped\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-09\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-10T12:00:01Z"),
+            target_body,
+        ),
+    );
+    // Sealed ADR without stamped_at, strictly prior date-only valid_from -> exempt.
+    write_adr(
+        "ADR-2003-prior-date.md",
+        &seal_custom_ts(
+            "uid: ADR-2003\ntitle: \"Prior Date Fallback\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-09\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            None,
+            target_body,
+        ),
+    );
+    // Sealed ADR without stamped_at, same-day date-only valid_from -> must fail closed and warn.
+    write_adr(
+        "ADR-2004-sameday-date.md",
+        &seal_custom_ts(
+            "uid: ADR-2004\ntitle: \"Same Day Date Fallback\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-10\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            None,
+            target_body,
+        ),
+    );
+    // Sealed ADR with malformed stamped_at (must fail closed, never falling back to valid_from).
+    write_adr(
+        "ADR-2005-bad-stamped.md",
+        &seal_custom_ts(
+            "uid: ADR-2005\ntitle: \"Bad Stamped At\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            Some("not-a-utc-timestamp"),
+            target_body,
+        ),
+    );
+    // Sealed ADR missing both stamped_at and valid_from -> must fail closed and warn.
+    write_adr(
+        "ADR-2006-no-timestamps.md",
+        &seal_custom_ts(
+            "uid: ADR-2006\ntitle: \"No Timestamps\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            None,
+            target_body,
+        ),
+    );
+    // PROVISIONAL draft amending evolved ADR -> must always warn.
+    write_adr(
+        "ADR-2007-provisional.md",
+        "---\nuid: ADR-2007\ntitle: \"Provisional Draft\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"\n---\n\n# Draft\n\n## Decision\n\n- Draft amendment.\n",
+    );
+    // Historical sealed ADR amending a `failed_in_production` ADR -> must still warn.
+    write_adr(
+        "ADR-2008-amends-failed.md",
+        &seal_custom_ts(
+            "uid: ADR-2008\ntitle: \"Amends Failed\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0006\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Historical sealed ADR amending a target whose `superseded_by` does not resolve -> must still warn.
+    write_adr(
+        "ADR-2009-amends-unresolved-sup.md",
+        &seal_custom_ts(
+            "uid: ADR-2009\ntitle: \"Amends Unresolved Successor\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0007\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Retired sealed ADR (superseded by ADR-2011) amending a failed ADR -> retired ADRs stay silent.
+    write_adr(
+        "ADR-2010-retired-amender.md",
+        &seal_custom_ts(
+            "uid: ADR-2010\ntitle: \"Retired Amender\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0006\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    write_adr(
+        "ADR-2011-supersedes-retired.md",
+        &seal_custom_ts(
+            "uid: ADR-2011\ntitle: \"Supersedes Retired Amender\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-05\nsupersedes:\n  - ADR-2010\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-05T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Public ADR amending a local_only ledger-deprecated target -> under cloud_llm must emit
+    // unresolved-target warning (zero H12 deprecation oracle); under strictly_local exempts.
+    write_adr(
+        "ADR-2012-amends-local.md",
+        &seal_custom_ts(
+            "uid: ADR-2012\ntitle: \"Amends Local Target\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0008\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Exact-equal UTC timestamp -> fails closed and warns.
+    write_adr(
+        "ADR-2013-equal-ts.md",
+        &seal_custom_ts(
+            "uid: ADR-2013\ntitle: \"Exact Equal Timestamp\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-10\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-10T12:00:00Z"),
+            target_body,
+        ),
+    );
+    // Timezone-naive datetime -> must fail closed and warn.
+    write_adr(
+        "ADR-2014-naive-ts.md",
+        &seal_custom_ts(
+            "uid: ADR-2014\ntitle: \"Naive Datetime\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-10T11:30:00"),
+            target_body,
+        ),
+    );
+    // Explicit non-UTC offset -> must fail closed and warn.
+    write_adr(
+        "ADR-2015-non-utc-offset.md",
+        &seal_custom_ts(
+            "uid: ADR-2015\ntitle: \"Non UTC Offset\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-10T08:00:00-05:00"),
+            target_body,
+        ),
+    );
+    // PROVISIONAL draft whose UID is superseded on disk -> must STILL warn (never treated as retired).
+    write_adr(
+        "ADR-2016-prov-superseded.md",
+        "---\nuid: ADR-2016\ntitle: \"Provisional Superseded Draft\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0005\npath_globs:\n  - \"src/live.rs\"\n---\n\n# Draft\n\n## Decision\n\n- Provisional draft.\n",
+    );
+    write_adr(
+        "ADR-2017-supersedes-prov.md",
+        &seal_custom_ts(
+            "uid: ADR-2017\ntitle: \"Supersedes Provisional UID\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-05\nsupersedes:\n  - ADR-2016\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-05T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Historical sealed ADR amending ADR-0011 (superseded_by: None) -> must warn.
+    write_adr(
+        "ADR-2018-amends-no-sup.md",
+        &seal_custom_ts(
+            "uid: ADR-2018\ntitle: \"Amends Missing Superseded By\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0011\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Historical sealed ADR amending ADR-0012 (PROVISIONAL successor ADR-0099) -> must warn.
+    write_adr(
+        "ADR-2019-amends-prov-sup.md",
+        &seal_custom_ts(
+            "uid: ADR-2019\ntitle: \"Amends Provisional Successor\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0012\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Historical sealed ADR amending ADR-0013 (2-node cycle ADR-0013 <-> ADR-0014) -> must warn.
+    write_adr(
+        "ADR-2020-amends-cycle.md",
+        &seal_custom_ts(
+            "uid: ADR-2020\ntitle: \"Amends Cycle\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0013\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Historical sealed ADR amending ADR-0015 (valid 2-hop chain ADR-0015 -> ADR-0005 -> ADR-0010) -> exempt.
+    write_adr(
+        "ADR-2021-amends-two-hop.md",
+        &seal_custom_ts(
+            "uid: ADR-2021\ntitle: \"Amends Two Hop Chain\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0015\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Post-deprecation sealed ADR amending local_only ADR-0008 -> warns "is deprecated" under strictly_local.
+    write_adr(
+        "ADR-2022-post-amends-local.md",
+        &seal_custom_ts(
+            "uid: ADR-2022\ntitle: \"Post Amends Local\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-11\namends:\n  - ADR-0008\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-11T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Historical sealed ADR amending public ADR-0016 whose successor is local_only ADR-0017 ->
+    // warns under cloud_llm (zero H12 oracle), exempts under strictly_local.
+    write_adr(
+        "ADR-2023-amends-local-sup.md",
+        &seal_custom_ts(
+            "uid: ADR-2023\ntitle: \"Amends Local Successor\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0016\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+    // Historical sealed ADR that is itself designated as ADR-0018's `superseded_by` -> must warn.
+    write_adr(
+        "ADR-2024-amender-is-sup.md",
+        &seal_custom_ts(
+            "uid: ADR-2024\ntitle: \"Amender Is Successor\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\namends:\n  - ADR-0018\npath_globs:\n  - \"src/live.rs\"",
+            Some("2026-06-01T00:00:00Z"),
+            target_body,
+        ),
+    );
+
+    let bound_for = |raw: &str| -> String {
+        let parsed = parse_markdown_adr(raw).unwrap();
+        parsed.frontmatter.cortex_bound_blake3.unwrap()
+    };
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "ADR-0005".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0005),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-0010".to_string()),
+            reason: Some("evolved".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0006".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0006),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::FailedInProduction),
+            superseded_by: Some("ADR-0010".to_string()),
+            reason: Some("failed".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0007".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0007),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-9999-MISSING".to_string()),
+            reason: Some("missing successor".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0008".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0008),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-0010".to_string()),
+            reason: Some("local evolved".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0011".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0011),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: None,
+            reason: Some("no successor recorded".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0012".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0012),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-0099".to_string()),
+            reason: Some("provisional successor".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0013".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0013),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-0014".to_string()),
+            reason: Some("cycle a".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0014".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0014),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-0013".to_string()),
+            reason: Some("cycle b".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0015".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0015),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-0005".to_string()),
+            reason: Some("hop 1".to_string()),
+            updated_at: "2026-06-08T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0016".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0016),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-0017".to_string()),
+            reason: Some("local_only successor".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    entries.insert(
+        "ADR-0018".to_string(),
+        AdrLifecycleEntry {
+            revision: 1,
+            target_bound_digest: bound_for(&adr0018),
+            status: AdrLifecycleStatus::Deprecated,
+            last_reviewed_at: None,
+            contest_status: AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: Some(AdrRevocationKind::SupersededByEvolution),
+            superseded_by: Some("ADR-2024".to_string()),
+            reason: Some("superseded by amender".to_string()),
+            updated_at: "2026-06-10T12:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    let ledger = AdrLifecycleLedger {
+        schema_version: "1.0".to_string(),
+        ledger_id: "0123456789abcdef0123456789abcdef".to_string(),
+        revision: 1,
+        entries,
+    };
+    let (raw_ledger, _) = write_adr_lifecycle_ledger_atomic_nofollow(&ws, &ledger).unwrap();
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    write_solo_lifecycle_pin(&ch, &canon_ws, &raw_ledger, 1).unwrap();
+
+    git_ok(&ws, &["add", "."]);
+    git_ok(&ws, &["commit", "-m", "seed historical amends matrix"]);
+
+    let mut cfg = base_config(&ws, "cloud_llm");
+    cfg.cortex_home = Some(ch.clone());
+    let rep = evaluate_adr_health(&cfg).expect("evaluate");
+    assert_eq!(rep.summary.error_count, 0, "{:?}", rep.findings);
+
+    let has_dep_warn_in = |report: &AdrHealthReport, uid: &str, target: &str| {
+        report.findings.iter().any(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some(uid)
+                && f.related_uid.as_deref() == Some(target)
+                && f.message.contains("is deprecated in `_cortex/adr_lifecycle.json`")
+        })
+    };
+
+    // Exempt cases under cloud_llm:
+    assert!(
+        !has_dep_warn_in(&rep, "ADR-2001", "ADR-0005"),
+        "same-day strictly earlier UTC stamped_at must exempt"
+    );
+    assert!(
+        !has_dep_warn_in(&rep, "ADR-2003", "ADR-0005"),
+        "strictly prior date-only valid_from must exempt"
+    );
+    assert!(
+        !has_dep_warn_in(&rep, "ADR-2010", "ADR-0006"),
+        "retired sealed amender must not warn"
+    );
+    assert!(
+        !has_dep_warn_in(&rep, "ADR-2021", "ADR-0015"),
+        "valid 2-hop evolution chain ADR-0015 -> ADR-0005 -> ADR-0010 must exempt"
+    );
+
+    // Must-warn fail-closed cases under cloud_llm:
+    for (uid, target, reason) in [
+        ("ADR-2002", "ADR-0005", "post-deprecation stamped_at"),
+        ("ADR-2004", "ADR-0005", "same-day date-only valid_from"),
+        ("ADR-2005", "ADR-0005", "malformed stamped_at"),
+        ("ADR-2006", "ADR-0005", "missing stamped_at and valid_from"),
+        ("ADR-2007", "ADR-0005", "PROVISIONAL draft"),
+        ("ADR-2008", "ADR-0006", "failed_in_production target"),
+        ("ADR-2009", "ADR-0007", "unresolved superseded_by target"),
+        ("ADR-2013", "ADR-0005", "exact-equal UTC timestamp"),
+        ("ADR-2014", "ADR-0005", "timezone-naive datetime"),
+        ("ADR-2015", "ADR-0005", "non-UTC timezone offset"),
+        ("ADR-2016", "ADR-0005", "PROVISIONAL draft superseded on disk"),
+        ("ADR-2018", "ADR-0011", "superseded_by absent"),
+        ("ADR-2019", "ADR-0012", "unsealed PROVISIONAL successor"),
+        ("ADR-2020", "ADR-0013", "2-node superseded_by cycle"),
+        ("ADR-2023", "ADR-0016", "local_only successor invisible under cloud_llm"),
+        ("ADR-2024", "ADR-0018", "amender is itself designated successor"),
+    ] {
+        assert!(
+            has_dep_warn_in(&rep, uid, target),
+            "expected deprecated-target ADR_DANGLING_LINK for {uid} -> {target} ({reason}): {:?}",
+            rep.findings
+        );
+    }
+
+    // H12 check under cloud_llm: ADR-2012 -> local_only ADR-0008 must NOT reveal deprecation.
+    assert!(
+        !has_dep_warn_in(&rep, "ADR-2012", "ADR-0008"),
+        "cloud_llm must not leak local_only ledger deprecation status"
+    );
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some("ADR-2012")
+                && f.related_uid.as_deref() == Some("ADR-0008")
+                && f.message.contains("does not resolve")
+        }),
+        "expected unresolved target warning for ADR-2012 -> ADR-0008 under cloud_llm: {:?}",
+        rep.findings
+    );
+
+    // strictly_local parity: local_only evolved targets and successors are visible.
+    let mut local_cfg = base_config(&ws, "strictly_local");
+    local_cfg.cortex_home = Some(ch.clone());
+    let local_rep = evaluate_adr_health(&local_cfg).expect("evaluate strictly_local");
+    assert_eq!(local_rep.summary.error_count, 0, "{:?}", local_rep.findings);
+    assert!(
+        !has_dep_warn_in(&local_rep, "ADR-2012", "ADR-0008"),
+        "historical amendment to local_only evolved ADR-0008 must exempt under strictly_local"
+    );
+    assert!(
+        has_dep_warn_in(&local_rep, "ADR-2022", "ADR-0008"),
+        "post-deprecation amendment to local_only ADR-0008 must warn under strictly_local"
+    );
+    assert!(
+        !has_dep_warn_in(&local_rep, "ADR-2023", "ADR-0016"),
+        "public target with local_only sealed successor ADR-0017 must exempt under strictly_local"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&ch);
+}
+
+#[test]
+fn polyglot_module_splits_parity_across_citations_glob_hygiene_and_steelman_drift() {
+    use std::os::unix::fs::symlink;
+
+    let ws = scratch_dir("polyglot-module-splits");
+    init_git_repo(&ws);
+
+    // Tracked module-directory entrypoints across Rust, Python, and JS/TS.
+    for rel in [
+        "src/live.rs",
+        "src/maintainers/mod.rs",
+        "src/path_policy_glob/mod.rs",
+        "src/rule_packs/mod.rs",
+        "src/rule_packs/helper.rs",
+        "src/mod/mod.rs",
+        "src/lib/mod.rs",
+        "pkg/auth/__init__.py",
+        "pkg/__init__/__init__.py",
+        "web/router/index.tsx",
+        "web/untracked_mod/sibling.mjs",
+        "web/html_only/index.html",
+        "web/index/index.ts",
+        "web/types.d/index.ts",
+        "scripts/keep.sh",
+    ] {
+        let p = ws.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "// live\n").unwrap();
+    }
+
+    // ADR-3001: Covered Rust, Python, and JS/TS module splits + valid citations (all clear)
+    //           plus untracked regular-file JS split (added post-commit for O_NOFOLLOW parity).
+    let adr_covered_body = "# Covered Polyglot Splits\n\n\
+        ## Decision\n\n\
+        - Split citations `src/maintainers.rs`, `src/path_policy_glob.rs`, `pkg/auth.py`, \
+          `web/router.ts`, and `web/untracked_mod.js` must resolve.\n";
+    let adr_covered = seal_adr_md(
+        "uid: ADR-3001\ntitle: \"Covered Polyglot Splits\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/rule_packs.rs\"\n  - \"src/rule_packs/**\"\n  - \"pkg/auth.py\"\n  - \"pkg/auth/**\"\n  - \"web/router.ts\"\n  - \"web/router/**\"\n  - \"web/untracked_mod.js\"\n  - \"web/untracked_mod/**\"",
+        adr_covered_body,
+    );
+
+    // ADR-3002: Uncovered Rust split (no sibling `src/path_policy_glob/**`) -> dead glob MUST flag,
+    //           while citation to `src/path_policy_glob.rs` clears.
+    let adr_uncovered_body = "# Uncovered Split\n\n\
+        ## Decision\n\n\
+        - Enforce `src/path_policy_glob.rs`.\n";
+    let adr_uncovered = seal_adr_md(
+        "uid: ADR-3002\ntitle: \"Uncovered Split\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/path_policy_glob.rs\"\n  - \"src/live.rs\"",
+        adr_uncovered_body,
+    );
+
+    // ADR-3003: Sibling glob exists, but `exclude_path_globs` excludes `src/rule_packs/mod.rs` ->
+    //           dead glob MUST still flag.
+    let adr_excluded_body = "# Excluded Split\n\n## Decision\n\n- Keep `src/live.rs`.\n";
+    let adr_excluded = seal_adr_md(
+        "uid: ADR-3003\ntitle: \"Excluded Split\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/rule_packs.rs\"\n  - \"src/rule_packs/**\"\nexclude_path_globs:\n  - \"src/rule_packs/mod.rs\"",
+        adr_excluded_body,
+    );
+
+    // ADR-3004: Unverifiable `exclude_path_globs` -> fails closed, dead glob MUST still flag.
+    let adr_unverif_exc = seal_adr_md(
+        "uid: ADR-3004\ntitle: \"Unverifiable Exclude\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/rule_packs.rs\"\n  - \"src/rule_packs/**\"\nexclude_path_globs:\n  - \"src/{a,{b,c}}/*.rs\"",
+        adr_excluded_body,
+    );
+
+    // ADR-3005: Negative cases — entrypoint roots, `.d.ts`, non-JS `index.html`, deleted `.sh`,
+    //           and symlinked untracked `src/symlink_mod/mod.rs` MUST all still flag.
+    let adr_negative_body = "# Negative Cases\n\n\
+        ## Decision\n\n\
+        - Reject `src/mod.rs`, `src/lib.rs`, `pkg/__init__.py`, `web/index.ts`, \
+          `web/types.d.ts`, `web/html_only.ts`, `src/symlink_mod.rs`, and \
+          `scripts/cortex-toolchain-install.sh`.\n";
+    let adr_negative = seal_adr_md(
+        "uid: ADR-3005\ntitle: \"Negative Cases\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/symlink_mod.rs\"\n  - \"src/symlink_mod/**\"\n  - \"scripts/cortex-toolchain-install.sh\"\n  - \"src/live.rs\"",
+        adr_negative_body,
+    );
+
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::write(ws.join("docs/adr/ADR-3001-covered.md"), &adr_covered).unwrap();
+    fs::write(ws.join("docs/adr/ADR-3002-uncovered.md"), &adr_uncovered).unwrap();
+    fs::write(ws.join("docs/adr/ADR-3003-excluded.md"), &adr_excluded).unwrap();
+    fs::write(ws.join("docs/adr/ADR-3004-unverif-exc.md"), &adr_unverif_exc).unwrap();
+    fs::write(ws.join("docs/adr/ADR-3005-negative.md"), &adr_negative).unwrap();
+
+    git_ok(&ws, &["add", "."]);
+    git_ok(&ws, &["commit", "-m", "seed polyglot module splits"]);
+
+    // Untracked working-tree regular file (should resolve via O_NOFOLLOW) and untracked symlink
+    // (must fail closed via O_NOFOLLOW).
+    fs::create_dir_all(ws.join("web/untracked_mod")).unwrap();
+    fs::write(ws.join("web/untracked_mod/index.mjs"), "export {};\n").unwrap();
+    fs::create_dir_all(ws.join("src/symlink_mod")).unwrap();
+    symlink(ws.join("src/live.rs"), ws.join("src/symlink_mod/mod.rs")).unwrap();
+
+    let rep = evaluate_adr_health(&base_config(&ws, "cloud_llm")).expect("evaluate");
+    assert_eq!(rep.summary.error_count, 0, "{:?}", rep.findings);
+
+    let findings_for = |uid: &str, code: &str| -> Vec<&AdrHealthFinding> {
+        rep.findings
+            .iter()
+            .filter(|f| f.uid.as_deref() == Some(uid) && f.code == code)
+            .collect()
+    };
+
+    // ADR-3001: 0 dead globs, 0 broken citations.
+    assert!(
+        findings_for("ADR-3001", CODE_ADR_DEAD_PATH_GLOBS).is_empty(),
+        "covered polyglot splits must clear ADR_DEAD_PATH_GLOBS: {:?}",
+        rep.findings
+    );
+    assert!(
+        findings_for("ADR-3001", CODE_ADR_BROKEN_FILE_CITATION).is_empty(),
+        "polyglot split citations must clear ADR_BROKEN_FILE_CITATION: {:?}",
+        rep.findings
+    );
+
+    // ADR-3002: dead glob STILL fires (no sibling `path_policy_glob/**`), citation clears.
+    let f3002_dead = findings_for("ADR-3002", CODE_ADR_DEAD_PATH_GLOBS);
+    assert_eq!(f3002_dead.len(), 1, "{:?}", rep.findings);
+    assert!(f3002_dead[0].message.contains("src/path_policy_glob.rs"));
+    assert!(findings_for("ADR-3002", CODE_ADR_BROKEN_FILE_CITATION).is_empty());
+
+    // ADR-3003 & ADR-3004: excluded or unverifiable exclude -> only `src/rule_packs.rs` flags dead
+    // while sibling `src/rule_packs/**` stays alive via `src/rule_packs/helper.rs`.
+    let f3003_dead = findings_for("ADR-3003", CODE_ADR_DEAD_PATH_GLOBS);
+    assert_eq!(f3003_dead.len(), 1, "{:?}", rep.findings);
+    assert!(f3003_dead[0].message.contains("src/rule_packs.rs"));
+    assert!(!f3003_dead[0].message.contains("src/rule_packs/**"));
+    let f3004_dead = findings_for("ADR-3004", CODE_ADR_DEAD_PATH_GLOBS);
+    assert_eq!(f3004_dead.len(), 1, "{:?}", rep.findings);
+    assert!(f3004_dead[0].message.contains("src/rule_packs.rs"));
+    assert!(!f3004_dead[0].message.contains("src/rule_packs/**"));
+
+    // ADR-3005: all negative citations and symlinked/deleted dead globs MUST still flag.
+    let f3005_cit = findings_for("ADR-3005", CODE_ADR_BROKEN_FILE_CITATION);
+    assert_eq!(f3005_cit.len(), 1, "{:?}", rep.findings);
+    for expected in [
+        "src/mod.rs",
+        "src/lib.rs",
+        "pkg/__init__.py",
+        "web/index.ts",
+        "web/types.d.ts",
+        "web/html_only.ts",
+        "src/symlink_mod.rs",
+        "scripts/cortex-toolchain-install.sh",
+    ] {
+        assert!(
+            f3005_cit[0].message.contains(expected),
+            "expected `{expected}` to remain broken in: {}",
+            f3005_cit[0].message
+        );
+    }
+    let f3005_dead = findings_for("ADR-3005", CODE_ADR_DEAD_PATH_GLOBS);
+    assert_eq!(f3005_dead.len(), 1, "{:?}", rep.findings);
+    assert!(f3005_dead[0].message.contains("src/symlink_mod.rs"));
+    assert!(f3005_dead[0].message.contains("scripts/cortex-toolchain-install.sh"));
+
+    // Steelman drift bridge parity across covered, uncovered, and excluded targets.
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let git_snap = super::steelman_drift::collect_git_tracked_files_bounded(&canon_ws, deadline);
+
+    let g3001: Vec<String> = [
+        "src/rule_packs.rs",
+        "src/rule_packs/**",
+        "pkg/auth.py",
+        "pkg/auth/**",
+        "web/router.ts",
+        "web/router/**",
+        "web/untracked_mod.js",
+        "web/untracked_mod/**",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let g3002: Vec<String> = ["src/path_policy_glob.rs", "src/live.rs"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let g3003: Vec<String> = ["src/rule_packs.rs", "src/rule_packs/**"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let exc3003: Vec<String> = vec!["src/rule_packs/mod.rs".to_string()];
+
+    let sdrift = super::steelman_drift::evaluate_steelman_drift_bounded(
+        &canon_ws,
+        &git_snap,
+        None,
+        "ws:test",
+        "cloud_llm",
+        "2026-06-15T12:00:00Z",
+        current_euid_for_test(),
+        &[
+            super::steelman_drift::SteelmanDriftTarget {
+                uid: "ADR-3001",
+                body: adr_covered_body,
+                valid_from: "2026-06-01",
+                last_reviewed_at: None,
+                path_globs: &g3001,
+                exclude_path_globs: &[],
+            },
+            super::steelman_drift::SteelmanDriftTarget {
+                uid: "ADR-3002",
+                body: adr_uncovered_body,
+                valid_from: "2026-06-01",
+                last_reviewed_at: None,
+                path_globs: &g3002,
+                exclude_path_globs: &[],
+            },
+            super::steelman_drift::SteelmanDriftTarget {
+                uid: "ADR-3003",
+                body: adr_excluded_body,
+                valid_from: "2026-06-01",
+                last_reviewed_at: None,
+                path_globs: &g3003,
+                exclude_path_globs: &exc3003,
+            },
+        ],
+        deadline,
+    );
+    assert!(
+        !sdrift.by_uid.contains_key("ADR-3001"),
+        "steelman_drift must clear ADR-3001: {:?}",
+        sdrift.by_uid
+    );
+    let s3002 = sdrift.by_uid.get("ADR-3002").expect("ADR-3002 dead glob");
+    assert_eq!(s3002.dead_globs, vec!["src/path_policy_glob.rs".to_string()]);
+    assert!(s3002.broken_citations.is_empty());
+    let s3003 = sdrift.by_uid.get("ADR-3003").expect("ADR-3003 excluded split");
+    assert_eq!(s3003.dead_globs, vec!["src/rule_packs.rs".to_string()]);
+
+    // Steelman drift parity for ADR-3004 (unverifiable exclude), ADR-3005 (negative + symlinked
+    // leaf), plus symlinked intermediate directory (`src/sym_dir -> src/rule_packs`), brace
+    // expansion (`src/{rule_packs,missing}.rs`), and JS/TS sibling extension mismatch.
+    symlink(ws.join("src/rule_packs"), ws.join("src/sym_dir")).unwrap();
+    let exc3004: Vec<String> = vec!["src/{a,{b,c}}/*.rs".to_string()];
+    let g3005: Vec<String> = [
+        "src/symlink_mod.rs",
+        "src/symlink_mod/**",
+        "src/sym_dir.rs",
+        "src/sym_dir/**",
+        "scripts/cortex-toolchain-install.sh",
+        "src/live.rs",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let g_edge: Vec<String> = [
+        "src/{rule_packs,missing}.rs",
+        "src/rule_packs/**",
+        "web/router.ts",
+        "web/router/*.ts",
+        "web/router/index.tsx",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let adr_symdir_body = "# Symlink Dir\n\n## Decision\n\n- Reject `src/sym_dir.rs` and `src/symlink_mod.rs`.\n";
+    let sdrift_extra = super::steelman_drift::evaluate_steelman_drift_bounded(
+        &canon_ws,
+        &git_snap,
+        None,
+        "ws:test",
+        "cloud_llm",
+        "2026-06-15T12:00:00Z",
+        current_euid_for_test(),
+        &[
+            super::steelman_drift::SteelmanDriftTarget {
+                uid: "ADR-3004",
+                body: adr_excluded_body,
+                valid_from: "2026-06-01",
+                last_reviewed_at: None,
+                path_globs: &g3003,
+                exclude_path_globs: &exc3004,
+            },
+            super::steelman_drift::SteelmanDriftTarget {
+                uid: "ADR-3005",
+                body: adr_symdir_body,
+                valid_from: "2026-06-01",
+                last_reviewed_at: None,
+                path_globs: &g3005,
+                exclude_path_globs: &[],
+            },
+            super::steelman_drift::SteelmanDriftTarget {
+                uid: "ADR-3006",
+                body: adr_excluded_body,
+                valid_from: "2026-06-01",
+                last_reviewed_at: None,
+                path_globs: &g_edge,
+                exclude_path_globs: &[],
+            },
+        ],
+        deadline,
+    );
+    let s3004 = sdrift_extra.by_uid.get("ADR-3004").expect("ADR-3004 unverifiable exclude");
+    assert_eq!(s3004.dead_globs, vec!["src/rule_packs.rs".to_string()]);
+    let s3005 = sdrift_extra.by_uid.get("ADR-3005").expect("ADR-3005 symlinks");
+    assert!(s3005.dead_globs.contains(&"src/symlink_mod.rs".to_string()));
+    assert!(s3005.dead_globs.contains(&"src/sym_dir.rs".to_string()));
+    assert!(s3005.dead_globs.contains(&"scripts/cortex-toolchain-install.sh".to_string()));
+    assert!(s3005.broken_citations.contains(&"src/sym_dir.rs".to_string()));
+    assert!(s3005.broken_citations.contains(&"src/symlink_mod.rs".to_string()));
+    let s3006 = sdrift_extra.by_uid.get("ADR-3006").expect("ADR-3006 js/ts mismatch");
+    // Brace expansion `src/{rule_packs,missing}.rs` resolves via covered `rule_packs/mod.rs`,
+    // whereas `web/router.ts` has sibling `web/router/*.ts` which does NOT match `index.tsx`
+    // (sibling `web/router/index.tsx` DOES match, so test mismatch cleanly without `index.tsx`).
+    assert!(
+        !s3006.dead_globs.contains(&"src/{rule_packs,missing}.rs".to_string()),
+        "brace-expanded covered split must clear: {:?}",
+        s3006.dead_globs
+    );
+    let dead_js_mismatch = super::glob_hygiene::find_dead_path_globs(
+        &[
+            "web/router.ts".to_string(),
+            "web/router/*.ts".to_string(),
+        ],
+        &[],
+        &git_snap.tracked_files,
+        &canon_ws,
+        current_euid_for_test(),
+    );
+    assert!(
+        dead_js_mismatch.contains("web/router.ts"),
+        "sibling `web/router/*.ts` does not cover `index.tsx`, so `web/router.ts` must stay dead: {dead_js_mismatch:?}"
+    );
+
+    // Unstaged working-tree deletion (reusing stale pre-deletion `git_snap` to simulate 30s cache):
+    // both direct file (`src/live.rs`) and split entrypoint (`src/rule_packs/mod.rs`) MUST flag
+    // immediately across both `evaluate_adr_health` and `evaluate_steelman_drift_bounded`.
+    fs::remove_file(ws.join("src/live.rs")).unwrap();
+    fs::remove_file(ws.join("src/rule_packs/mod.rs")).unwrap();
+    let rep_deleted = evaluate_adr_health(&base_config(&ws, "cloud_llm")).expect("eval deleted");
+    assert!(
+        rep_deleted.findings.iter().any(|f| {
+            f.uid.as_deref() == Some("ADR-3001")
+                && f.code == CODE_ADR_DEAD_PATH_GLOBS
+                && f.message.contains("src/rule_packs.rs")
+        }),
+        "unstaged deletion of src/rule_packs/mod.rs must flag ADR-3001 dead glob: {:?}",
+        rep_deleted.findings
+    );
+    assert!(
+        rep_deleted.findings.iter().any(|f| {
+            f.uid.as_deref() == Some("ADR-3003")
+                && f.code == CODE_ADR_BROKEN_FILE_CITATION
+                && f.message.contains("src/live.rs")
+        }),
+        "unstaged deletion of src/live.rs must flag ADR-3003 broken citation: {:?}",
+        rep_deleted.findings
+    );
+    let sdrift_deleted = super::steelman_drift::evaluate_steelman_drift_bounded(
+        &canon_ws,
+        &git_snap,
+        None,
+        "ws:test",
+        "cloud_llm",
+        "2026-06-15T12:00:00Z",
+        current_euid_for_test(),
+        &[
+            super::steelman_drift::SteelmanDriftTarget {
+                uid: "ADR-3001",
+                body: adr_covered_body,
+                valid_from: "2026-06-01",
+                last_reviewed_at: None,
+                path_globs: &g3001,
+                exclude_path_globs: &[],
+            },
+            super::steelman_drift::SteelmanDriftTarget {
+                uid: "ADR-3003",
+                body: adr_excluded_body,
+                valid_from: "2026-06-01",
+                last_reviewed_at: None,
+                path_globs: &["src/live.rs".to_string()],
+                exclude_path_globs: &[],
+            },
+        ],
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    );
+    let sd_3001 = sdrift_deleted.by_uid.get("ADR-3001").expect("stale cache must catch deletion");
+    assert!(sd_3001.dead_globs.contains(&"src/rule_packs.rs".to_string()));
+    let sd_3003 = sdrift_deleted.by_uid.get("ADR-3003").expect("stale cache must catch deleted live.rs");
+    assert!(sd_3003.dead_globs.contains(&"src/live.rs".to_string()));
+    assert!(sd_3003.broken_citations.contains(&"src/live.rs".to_string()));
+
+    // Tracked file replaced by a symlink in the working tree: must fail closed via O_NOFOLLOW
+    // even when `git_snap` still lists it as a `100644` tracked blob.
+    symlink(
+        ws.join("src/rule_packs/helper.rs"),
+        ws.join("src/rule_packs/mod.rs"),
+    )
+    .unwrap();
+    let rep_sym_replace =
+        evaluate_adr_health(&base_config(&ws, "cloud_llm")).expect("eval symlink replacement");
+    assert!(
+        rep_sym_replace.findings.iter().any(|f| {
+            f.uid.as_deref() == Some("ADR-3001")
+                && f.code == CODE_ADR_DEAD_PATH_GLOBS
+                && f.message.contains("src/rule_packs.rs")
+        }),
+        "tracked file replaced by symlink must fail O_NOFOLLOW in adr_health: {:?}",
+        rep_sym_replace.findings
+    );
+    let sdrift_sym_replace = super::steelman_drift::evaluate_steelman_drift_bounded(
+        &canon_ws,
+        &git_snap,
+        None,
+        "ws:test",
+        "cloud_llm",
+        "2026-06-15T12:00:00Z",
+        current_euid_for_test(),
+        &[super::steelman_drift::SteelmanDriftTarget {
+            uid: "ADR-3001",
+            body: "# Replaced\n\n## Decision\n\n- Keep `src/rule_packs.rs`.\n",
+            valid_from: "2026-06-01",
+            last_reviewed_at: None,
+            path_globs: &g3001,
+            exclude_path_globs: &[],
+        }],
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    );
+    let ssr_3001 = sdrift_sym_replace
+        .by_uid
+        .get("ADR-3001")
+        .expect("symlink replacement must fail closed in steelman_drift");
+    assert!(ssr_3001.dead_globs.contains(&"src/rule_packs.rs".to_string()));
+    assert!(ssr_3001.broken_citations.contains(&"src/rule_packs.rs".to_string()));
+
+    // Direct unit checks on `module_split_candidates` edge cases.
+    assert_eq!(
+        super::citations::module_split_candidates("./src/foo.rs"),
+        vec!["src/foo/mod.rs".to_string()]
+    );
+    assert_eq!(
+        super::citations::module_split_candidates("./pkg/auth.py"),
+        vec!["pkg/auth/__init__.py".to_string()]
+    );
+    let ts_cands = super::citations::module_split_candidates("web/router.tsx");
+    assert_eq!(ts_cands.first().map(String::as_str), Some("web/router/index.tsx"));
+    assert_eq!(ts_cands.len(), 8);
+    assert!(!ts_cands.iter().any(|c| c.ends_with(".html") || c.ends_with(".md")));
+    for rejected in [
+        "src/mod.rs",
+        "src/MOD.rs",
+        "src/lib.rs",
+        "src/main.rs",
+        "build.rs",
+        "src/build.rs",
+        "pkg/__init__.py",
+        "pkg/__main__.py",
+        "web/index.ts",
+        "web/INDEX.ts",
+        "web/types.d.ts",
+        "web/types.D.ts",
+        "web/types.d.mts",
+        "web/types.d.cts",
+        "../src/foo.rs",
+        "src/../foo.rs",
+        "src/./foo.rs",
+        ".git/config.rs",
+        ".env.ts",
+        "scripts/install.sh",
+    ] {
+        assert!(
+            super::citations::module_split_candidates(rejected).is_empty(),
+            "expected empty module_split_candidates for `{rejected}`"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}

@@ -4,18 +4,152 @@
 #![forbid(unsafe_code)]
 
 use super::db_sync::DbSyncOutcome;
+use super::lifecycle::LedgerDeprecatedMeta;
 use super::workspace_files::WorkspaceContext;
 use super::{
     AdrHealthFinding, AdrHealthSeverity, CODE_ADR_DANGLING_LINK, DbSyncStatus, ParsedLocalAdr,
 };
+use crate::adr_lifecycle::AdrRevocationKind;
 use crate::schema::Sensitivity;
-use std::collections::HashSet;
+use crate::util::{parse_canonical_utc_sort_key, parse_iso_epoch_days};
+use std::collections::{HashMap, HashSet};
+
+fn has_explicit_utc_tz(ts: &str) -> bool {
+    ts.ends_with(['Z', 'z']) || ts.ends_with("+00:00") || ts.ends_with("-00:00")
+}
+
+/// Compare an ADR timestamp (`stamped_at` or `valid_from`) against a ledger entry's `updated_at`
+/// fail-closed: full UTC timestamps require an explicit UTC timezone suffix and strictly predate
+/// deprecation (`adr_key < dep_key`), while date-only `YYYY-MM-DD` values require a strictly
+/// earlier UTC calendar day so same-day or naive-local timestamps cannot slip past the guard.
+fn timestamp_predates_deprecation(raw_adr_ts: &str, dep_updated_at: &str) -> bool {
+    let dep_ts = dep_updated_at.trim();
+    let adr_ts = raw_adr_ts.trim();
+    if dep_ts.len() == 10 || !has_explicit_utc_tz(dep_ts) {
+        return false;
+    }
+    let Some(dep_key) = parse_canonical_utc_sort_key(dep_ts) else {
+        return false;
+    };
+    let Some(adr_key) = parse_canonical_utc_sort_key(adr_ts) else {
+        return false;
+    };
+    if adr_ts.len() == 10 {
+        let Some(adr_days) = parse_iso_epoch_days(adr_ts) else {
+            return false;
+        };
+        let Some(dep_days) = parse_iso_epoch_days(dep_ts) else {
+            return false;
+        };
+        return adr_days < dep_days;
+    }
+    if !has_explicit_utc_tz(adr_ts) {
+        return false;
+    }
+    adr_key < dep_key
+}
+
+struct EvolutionLinkContext<'a> {
+    sealed_visible_docs_uids: &'a HashSet<String>,
+    unsealed_or_broken_docs_uids: &'a HashSet<String>,
+    ledger_deprecated_visible_meta: &'a HashMap<String, LedgerDeprecatedMeta>,
+    ws_ctx: &'a WorkspaceContext,
+    db_outcome: &'a DbSyncOutcome,
+}
+
+/// Walk `superseded_by` hops through visible `superseded_by_evolution` ledger entries, rejecting
+/// missing successors, cycles, self/amender loops, non-evolution hops, and unsealed/broken targets.
+fn evolved_successor_resolves_acyclic(
+    own_up: &str,
+    target_up: &str,
+    ctx: &EvolutionLinkContext<'_>,
+) -> bool {
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(target_up.to_string());
+    let mut cur = target_up;
+
+    loop {
+        let Some(meta) = ctx.ledger_deprecated_visible_meta.get(cur) else {
+            return !ctx.unsealed_or_broken_docs_uids.contains(cur)
+                && (ctx.sealed_visible_docs_uids.contains(cur)
+                    || ctx.ws_ctx.external_decision_uids.contains(cur)
+                    || ctx.ws_ctx.constitution_axiom_ids.contains(cur)
+                    || ctx.db_outcome.known_db_uids.contains(cur));
+        };
+        if meta.revocation_kind != Some(AdrRevocationKind::SupersededByEvolution) {
+            return false;
+        }
+        let Some(next_raw) = meta
+            .superseded_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let next_up = next_raw.to_ascii_uppercase();
+        if next_up == own_up || !visited.insert(next_up.clone()) {
+            return false;
+        }
+        // Look up next hop by reference to the map key when continuing, or verify terminal UID.
+        if let Some((key, _)) = ctx.ledger_deprecated_visible_meta.get_key_value(&next_up) {
+            cur = key.as_str();
+        } else {
+            return !ctx.unsealed_or_broken_docs_uids.contains(&next_up)
+                && (ctx.sealed_visible_docs_uids.contains(&next_up)
+                    || ctx.ws_ctx.external_decision_uids.contains(&next_up)
+                    || ctx.ws_ctx.constitution_axiom_ids.contains(&next_up)
+                    || ctx.db_outcome.known_db_uids.contains(&next_up));
+        }
+    }
+}
+
+/// Return `true` only when an active sealed ADR historically amended a target that was later
+/// deprecated via `superseded_by_evolution` with an acyclic, sealed, resolvable successor.
+/// `PROVISIONAL` drafts, non-evolution revocations, missing/unparseable/naive timestamps, and
+/// post-deprecation amendments fail closed (`false`).
+fn is_historical_amendment_to_evolved_target(
+    adr: &ParsedLocalAdr,
+    own_up: &str,
+    target_up: &str,
+    dep_meta: &LedgerDeprecatedMeta,
+    ctx: &EvolutionLinkContext<'_>,
+) -> bool {
+    if !adr.is_active_sealed {
+        return false;
+    }
+    if dep_meta.revocation_kind != Some(AdrRevocationKind::SupersededByEvolution) {
+        return false;
+    }
+    if !evolved_successor_resolves_acyclic(own_up, target_up, ctx) {
+        return false;
+    }
+    if let Some(raw_stamped) = adr
+        .frontmatter
+        .stamped_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return timestamp_predates_deprecation(raw_stamped, &dep_meta.updated_at);
+    }
+    if let Some(raw_valid_from) = adr
+        .frontmatter
+        .valid_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return timestamp_predates_deprecation(raw_valid_from, &dep_meta.updated_at);
+    }
+    false
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_dangling_links(
     parsed_adrs: &[ParsedLocalAdr],
     visible_docs_adr_uids: &HashSet<String>,
-    ledger_deprecated_uids: &HashSet<String>,
+    ledger_deprecated_visible_meta: &HashMap<String, LedgerDeprecatedMeta>,
     ledger_superseded_by: &[(String, String, String)],
     ws_ctx: &WorkspaceContext,
     db_outcome: &DbSyncOutcome,
@@ -23,6 +157,28 @@ pub(crate) fn check_dangling_links(
     findings: &mut Vec<AdrHealthFinding>,
 ) {
     let db_checked = db_outcome.status == DbSyncStatus::Checked;
+    let mut sealed_visible_docs_uids: HashSet<String> = HashSet::new();
+    let mut unsealed_or_broken_docs_uids: HashSet<String> = HashSet::new();
+    for item in parsed_adrs {
+        if !strictly_local && item.effective_sensitivity == Sensitivity::LocalOnly {
+            continue;
+        }
+        let up = item.uid.to_ascii_uppercase();
+        if !item.has_broken_stamp
+            && item.frontmatter.epistemic_status == Some(crate::schema::EpistemicStatus::HumanVerified)
+        {
+            sealed_visible_docs_uids.insert(up);
+        } else {
+            unsealed_or_broken_docs_uids.insert(up);
+        }
+    }
+    let evolution_ctx = EvolutionLinkContext {
+        sealed_visible_docs_uids: &sealed_visible_docs_uids,
+        unsealed_or_broken_docs_uids: &unsealed_or_broken_docs_uids,
+        ledger_deprecated_visible_meta,
+        ws_ctx,
+        db_outcome,
+    };
     for adr in parsed_adrs {
         if !strictly_local && adr.effective_sensitivity == Sensitivity::LocalOnly {
             continue;
@@ -74,7 +230,8 @@ pub(crate) fn check_dangling_links(
         }
 
         // 2. `amends:` targets (rejects self-amend, `amends ∩ supersedes`, `CONSTITUTIONAL`
-        //    axioms, and unresolved UIDs).
+        //    axioms, ledger-deprecated targets except historical sealed evolution chains, and
+        //    unresolved UIDs).
         for raw_target in &adr.frontmatter.amends {
             let target = raw_target.trim();
             if target.is_empty() {
@@ -118,7 +275,16 @@ pub(crate) fn check_dangling_links(
                 });
                 continue;
             }
-            if adr.is_active_sealed && ledger_deprecated_uids.contains(&target_up) {
+            if !adr.is_retired
+                && let Some(dep_meta) = ledger_deprecated_visible_meta.get(&target_up)
+                && !is_historical_amendment_to_evolved_target(
+                    adr,
+                    &own_up,
+                    &target_up,
+                    dep_meta,
+                    &evolution_ctx,
+                )
+            {
                 findings.push(AdrHealthFinding {
                     code: CODE_ADR_DANGLING_LINK.to_string(),
                     severity: AdrHealthSeverity::Warning,

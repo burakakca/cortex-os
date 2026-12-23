@@ -216,6 +216,7 @@ pub(crate) struct ParsedLocalAdr {
     pub(crate) path_globs: Vec<String>,
     pub(crate) effective_sensitivity: Sensitivity,
     pub(crate) is_active_sealed: bool,
+    pub(crate) is_retired: bool,
     pub(crate) has_broken_stamp: bool,
 }
 
@@ -494,6 +495,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
                     path_globs,
                     effective_sensitivity,
                     is_active_sealed: false,
+                    is_retired: false,
                     has_broken_stamp,
                 });
             }
@@ -617,6 +619,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
             || db_outcome.deprecated_or_archived_uids.contains(&up)
             || lc_outcome.ledger_deprecated_uids.contains(&up);
         if retired {
+            adr.is_retired = true;
             superseded_or_deprecated_adrs += 1;
             continue;
         }
@@ -630,7 +633,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     links::check_dangling_links(
         &parsed_adrs,
         &visible_docs_adr_uids,
-        &lc_outcome.ledger_deprecated_uids,
+        &lc_outcome.ledger_deprecated_visible_meta,
         &lc_outcome.ledger_superseded_by,
         &ws_ctx,
         &db_outcome,

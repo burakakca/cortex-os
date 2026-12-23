@@ -74,7 +74,6 @@ pub(crate) struct WorkspaceContext {
     pub(crate) constitution_axiom_ids: HashSet<String>,
     pub(crate) constitution_axioms: Vec<ConstitutionAxiom>,
     pub(crate) tracked_files: Vec<String>,
-    pub(crate) tracked_set: HashSet<String>,
     pub(crate) tracked_top_dirs: HashSet<String>,
     pub(crate) tracked_dirs: HashSet<String>,
     pub(crate) tracked_file_stems_lower: HashSet<String>,
@@ -429,12 +428,10 @@ pub(crate) fn collect_workspace_context(
         collect_workspace_files_walk_fallback(&canon_ws_root)
     };
 
-    let mut tracked_set = HashSet::with_capacity(tracked_files.len());
     let mut tracked_top_dirs = HashSet::new();
     let mut tracked_dirs = HashSet::new();
     let mut tracked_file_stems_lower = HashSet::new();
     for rel in &tracked_files {
-        tracked_set.insert(rel.clone());
         if let Some((top, _)) = rel.split_once('/') {
             tracked_top_dirs.insert(top.to_string());
         }
@@ -465,7 +462,6 @@ pub(crate) fn collect_workspace_context(
         constitution_axiom_ids,
         constitution_axioms,
         tracked_files,
-        tracked_set,
         tracked_top_dirs,
         tracked_dirs,
         tracked_file_stems_lower,

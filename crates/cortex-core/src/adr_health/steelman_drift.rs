@@ -8,19 +8,18 @@
 #![forbid(unsafe_code)]
 
 use super::citations::{
-    extract_anchored_file_citation_with_dirs, extract_decision_lines, for_each_inline_backtick_span,
+    extract_anchored_file_citation_with_dirs, extract_decision_lines,
+    for_each_inline_backtick_span, workspace_file_or_module_split_exists,
 };
+use super::glob_hygiene::find_dead_path_globs;
 use super::scip_drift::{
     SQL_HAS_CLOUD_VISIBLE_SCIP, SQL_HAS_LOCAL_ONLY_SCIP, ScipLookupCache, commit_shas_match,
     extract_symbol_probes_from_line_with_dirs, probe_drifted_display, query_scip_meta,
 };
-use super::workspace_files::{
-    GitCaptureOutcome, path_exists_under_ws_nofollow, path_is_secret_or_git,
-    regular_file_exists_under_ws_nofollow, run_git_bounded_capture,
-};
+use super::workspace_files::{GitCaptureOutcome, path_is_secret_or_git, run_git_bounded_capture};
 use super::{
     DEFAULT_CHURN_COMMIT_THRESHOLD, DEFAULT_CHURN_MIN_AGE_DAYS, GlobExpansion,
-    expand_normalized_glob, is_literal_non_wildcard_glob,
+    expand_normalized_glob,
 };
 use crate::bpe_budget::truncate_utf8_word_boundary_ellipsis;
 use crate::critic::glob_matches_path;
@@ -286,34 +285,18 @@ pub fn evaluate_steelman_drift_bounded(
 
     // Stage A: Dead `path_globs` & broken backticked citations (< 2 ms in memory + literal stat).
     for (idx, t) in capped.iter().enumerate() {
-        let expanded_excludes: Vec<String> = t
-            .exclude_path_globs
-            .iter()
-            .flat_map(|g| match expand_normalized_glob(g) {
-                GlobExpansion::Patterns(ps) => ps,
-                GlobExpansion::Unverifiable => Vec::new(),
-            })
-            .collect();
-        for raw_glob in t.path_globs {
-            let GlobExpansion::Patterns(pats) = expand_normalized_glob(raw_glob) else {
-                continue;
-            };
-            let matches_any = pats.iter().any(|pat| {
-                if git_snap.tracked_files.iter().any(|fp| {
-                    glob_matches_path(pat, fp)
-                        && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, fp))
-                }) {
-                    return true;
-                }
-                is_literal_non_wildcard_glob(pat)
-                    && !path_is_secret_or_git(pat)
-                    && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, pat))
-                    && path_exists_under_ws_nofollow(canon_ws_root, pat, expected_euid)
-            });
-            if !matches_any && !summaries[idx].dead_globs.contains(raw_glob) {
-                summaries[idx].dead_globs.push(raw_glob.clone());
-            }
+        if Instant::now() >= deadline {
+            break;
         }
+        summaries[idx].dead_globs = find_dead_path_globs(
+            t.path_globs,
+            t.exclude_path_globs,
+            &git_snap.tracked_files,
+            canon_ws_root,
+            expected_euid,
+        )
+        .into_iter()
+        .collect();
 
         let mut broken = BTreeSet::new();
         for line in extract_decision_lines(t.body) {
@@ -325,7 +308,7 @@ pub fn evaluate_steelman_drift_bounded(
                 ) else {
                     return;
                 };
-                if !regular_file_exists_under_ws_nofollow(canon_ws_root, &cand, expected_euid) {
+                if !workspace_file_or_module_split_exists(&cand, canon_ws_root, expected_euid) {
                     broken.insert(cand);
                 }
             });

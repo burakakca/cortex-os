@@ -11,8 +11,9 @@ use super::{
 use crate::adr_id::derive_canonical_adr_fallback_uid;
 use crate::adr_lifecycle::{
     ADR_LIFECYCLE_LEDGER_REL_PATH, AdrContestStatus, AdrLifecycleEntry, AdrLifecycleLedger,
-    AdrLifecycleStatus, SoloPinOutcome, load_adr_lifecycle_ledger_nofollow_with_raw,
-    verify_adr_lifecycle_entry_against_policy, verify_solo_lifecycle_pin,
+    AdrLifecycleStatus, AdrRevocationKind, SoloPinOutcome,
+    load_adr_lifecycle_ledger_nofollow_with_raw, verify_adr_lifecycle_entry_against_policy,
+    verify_solo_lifecycle_pin,
 };
 use crate::ipc_auth::constant_time_eq;
 use crate::maintainers::{DecisionScopeTarget, SignatureDecision, verify_adr_veto_sshsig};
@@ -28,8 +29,18 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
+/// Verified lifecycle metadata for a visible deprecated ADR entry used to distinguish
+/// historical amendments to a later-evolved ADR from fresh or non-evolution deprecations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LedgerDeprecatedMeta {
+    pub(crate) revocation_kind: Option<AdrRevocationKind>,
+    pub(crate) superseded_by: Option<String>,
+    pub(crate) updated_at: String,
+}
+
 pub(crate) struct LifecycleHealthOutcome {
     pub(crate) ledger_deprecated_uids: HashSet<String>,
+    pub(crate) ledger_deprecated_visible_meta: HashMap<String, LedgerDeprecatedMeta>,
     pub(crate) ledger_superseded_by: Vec<(String, String, String)>,
     pub(crate) ledger_last_reviewed_by_upper: HashMap<String, String>,
     pub(crate) ledger_contested_uids: HashSet<String>,
@@ -195,6 +206,7 @@ pub(crate) fn evaluate_lifecycle_ledger_health(
 ) -> Result<LifecycleHealthOutcome, AdrHealthError> {
     let mut out = LifecycleHealthOutcome {
         ledger_deprecated_uids: HashSet::new(),
+        ledger_deprecated_visible_meta: HashMap::new(),
         ledger_superseded_by: Vec::new(),
         ledger_last_reviewed_by_upper: HashMap::new(),
         ledger_contested_uids: HashSet::new(),
@@ -453,12 +465,22 @@ fn record_verified_entry(
         AdrLifecycleStatus::Deprecated => {
             out.ledger_deprecated_uids.insert(up.to_string());
             out.rotated_signer_deprecated_ok.insert(up.to_string());
-            if visible && let Some(ref sup) = entry.superseded_by {
-                out.ledger_superseded_by.push((
-                    uid.to_string(),
-                    target_rel_path.to_string(),
-                    sup.clone(),
-                ));
+            if visible {
+                out.ledger_deprecated_visible_meta.insert(
+                    up.to_string(),
+                    LedgerDeprecatedMeta {
+                        revocation_kind: entry.revocation_kind,
+                        superseded_by: entry.superseded_by.clone(),
+                        updated_at: entry.updated_at.clone(),
+                    },
+                );
+                if let Some(ref sup) = entry.superseded_by {
+                    out.ledger_superseded_by.push((
+                        uid.to_string(),
+                        target_rel_path.to_string(),
+                        sup.clone(),
+                    ));
+                }
             }
         }
         AdrLifecycleStatus::Active => {

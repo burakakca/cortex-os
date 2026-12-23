@@ -11,8 +11,12 @@ use super::{
 };
 use crate::bpe_budget::is_markdown_table_or_rule;
 use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
 const MAX_BROKEN_CITATIONS_REPORTED: usize = 10;
+
+/// JS/TS module extensions eligible for `<stem>.<ext>` -> `<stem>/index.<ext>` split resolution.
+const JS_TS_MODULE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 /// Canonical polyglot code, config, schema, and documentation extensions.
 const POLYGLOT_FILE_EXTENSIONS: &[&str] = &[
@@ -284,6 +288,84 @@ pub(crate) fn extract_anchored_file_citation(
     )
 }
 
+/// Generate candidate polyglot module-directory entrypoints for a single-file module path:
+/// - `<stem>.rs` -> `<stem>/mod.rs` (excluding `mod.rs`, `lib.rs`, `main.rs`, `build.rs`)
+/// - `<stem>.py` -> `<stem>/__init__.py` (excluding `__init__.py`, `__main__.py`)
+/// - `<stem>.{ts,tsx,mts,cts,js,jsx,mjs,cjs}` -> `<stem>/index.{ts,tsx,mts,cts,js,jsx,mjs,cjs}`
+///   (prioritizing the same extension first; excluding `index.*` and `.d.{ts,mts,cts}`).
+pub(crate) fn module_split_candidates(rel_path: &str) -> Vec<String> {
+    let norm = rel_path.trim().replace('\\', "/");
+    let mut clean = norm.as_str();
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest;
+    }
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.ends_with('/')
+        || clean.contains("//")
+        || clean
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        || path_is_secret_or_git(clean)
+    {
+        return Vec::new();
+    }
+    let (dir_prefix, leaf) = match clean.rsplit_once('/') {
+        Some((d, l)) => (Some(d), l),
+        None => (None, clean),
+    };
+    let Some((stem, ext)) = leaf.rsplit_once('.') else {
+        return Vec::new();
+    };
+    if stem.is_empty() || stem.starts_with('.') {
+        return Vec::new();
+    }
+    let stem_lower = stem.to_ascii_lowercase();
+    let ext_lower = ext.to_ascii_lowercase();
+    let make_path = |entry_leaf: &str| match dir_prefix {
+        Some(d) => format!("{d}/{stem}/{entry_leaf}"),
+        None => format!("{stem}/{entry_leaf}"),
+    };
+
+    let mut out = Vec::new();
+    if ext_lower == "rs" {
+        if !stem.contains('.') && !matches!(stem_lower.as_str(), "mod" | "lib" | "main" | "build") {
+            out.push(make_path("mod.rs"));
+        }
+    } else if ext_lower == "py" {
+        if !stem.contains('.') && !matches!(stem_lower.as_str(), "__init__" | "__main__") {
+            out.push(make_path("__init__.py"));
+        }
+    } else if JS_TS_MODULE_EXTENSIONS.contains(&ext_lower.as_str())
+        && stem_lower != "index"
+        && !stem_lower.ends_with(".d")
+    {
+        out.push(make_path(&format!("index.{ext_lower}")));
+        for &alt_ext in JS_TS_MODULE_EXTENSIONS {
+            if alt_ext != ext_lower {
+                out.push(make_path(&format!("index.{alt_ext}")));
+            }
+        }
+    }
+    out.retain(|cand| !path_is_secret_or_git(cand));
+    out
+}
+
+/// Return `true` when `rel_path` exists directly as a regular `O_NOFOLLOW` file on disk or
+/// resolves to an existing polyglot module-directory split entrypoint via `O_NOFOLLOW`.
+pub(crate) fn workspace_file_or_module_split_exists(
+    rel_path: &str,
+    canon_ws_root: &Path,
+    expected_euid: u32,
+) -> bool {
+    if regular_file_exists_under_ws_nofollow(canon_ws_root, rel_path, expected_euid) {
+        return true;
+    }
+    module_split_candidates(rel_path)
+        .iter()
+        .any(|cand| regular_file_exists_under_ws_nofollow(canon_ws_root, cand, expected_euid))
+}
+
 /// Inspect active sealed ADRs for broken backticked file citations in normative decision sections.
 pub(crate) fn check_broken_file_citations(
     adrs: &[ParsedLocalAdr],
@@ -301,13 +383,11 @@ pub(crate) fn check_broken_file_citations(
                 let Some(candidate) = extract_anchored_file_citation(span, ws_ctx) else {
                     return;
                 };
-                if ws_ctx.tracked_set.contains(&candidate)
-                    || regular_file_exists_under_ws_nofollow(
-                        &ws_ctx.canon_ws_root,
-                        &candidate,
-                        expected_euid,
-                    )
-                {
+                if workspace_file_or_module_split_exists(
+                    &candidate,
+                    &ws_ctx.canon_ws_root,
+                    expected_euid,
+                ) {
                     return;
                 }
                 broken.insert(candidate);

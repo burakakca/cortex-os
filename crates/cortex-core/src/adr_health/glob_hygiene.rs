@@ -3,8 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::citations::module_split_candidates;
 use super::workspace_files::{
     WorkspaceContext, path_exists_under_ws_nofollow, path_is_secret_or_git,
+    regular_file_exists_under_ws_nofollow,
 };
 use super::{
     AdrHealthFinding, AdrHealthSeverity, CODE_ADR_DEAD_PATH_GLOBS, GlobExpansion, ParsedLocalAdr,
@@ -13,6 +15,7 @@ use super::{
 use crate::critic::glob_matches_path;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
 /// Non-blocking `adr health` code emitted when an ADR's `path_globs` fan out over an excessively
 /// large share of tracked workspace files (after subtracting `exclude_path_globs`).
@@ -137,6 +140,94 @@ pub fn evaluate_glob_fanout(
     })
 }
 
+/// Collect dead `path_globs` for a single ADR against tracked workspace files, `O_NOFOLLOW`
+/// literal disk existence, and sibling-covered polyglot module-split subsumption.
+///
+/// Literal non-wildcard globs verify existence directly via `O_NOFOLLOW` (detecting unstaged
+/// working-tree deletions and symlink replacements even under cached tracked-file snapshots).
+/// A dead literal module file glob (e.g. `foo.rs`) is exempted only when its module-directory
+/// entrypoint (e.g. `foo/mod.rs`) is not excluded by `exclude_path_globs` (failing closed when
+/// any exclude glob is unverifiable), is already matched by a distinct sibling glob in the same
+/// ADR's `path_globs` (e.g. `foo/**`), AND exists on disk as a regular `O_NOFOLLOW` file.
+pub(crate) fn find_dead_path_globs(
+    path_globs: &[String],
+    exclude_path_globs: &[String],
+    tracked_files: &[String],
+    canon_ws_root: &Path,
+    expected_euid: u32,
+) -> BTreeSet<String> {
+    let mut expanded_excludes: Vec<String> = Vec::new();
+    let mut has_unverifiable_exclude = false;
+    for g in exclude_path_globs {
+        let trimmed = g.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match expand_normalized_glob(trimmed) {
+            GlobExpansion::Patterns(ps) => expanded_excludes.extend(ps),
+            GlobExpansion::Unverifiable => has_unverifiable_exclude = true,
+        }
+    }
+
+    let expanded_entries: Vec<Option<Vec<String>>> = path_globs
+        .iter()
+        .map(|raw_glob| match expand_normalized_glob(raw_glob) {
+            GlobExpansion::Patterns(ps) => Some(ps),
+            GlobExpansion::Unverifiable => None,
+        })
+        .collect();
+
+    let mut dead: BTreeSet<String> = BTreeSet::new();
+    for (idx, raw_glob) in path_globs.iter().enumerate() {
+        let Some(patterns) = expanded_entries[idx].as_deref() else {
+            continue;
+        };
+        let matches_any = patterns.iter().any(|pat| {
+            if is_literal_non_wildcard_glob(pat) {
+                if path_is_secret_or_git(pat) {
+                    return false;
+                }
+                if !expanded_excludes.iter().any(|ex| glob_matches_path(ex, pat))
+                    && path_exists_under_ws_nofollow(canon_ws_root, pat, expected_euid)
+                {
+                    return true;
+                }
+                if has_unverifiable_exclude {
+                    return false;
+                }
+                return module_split_candidates(pat).iter().any(|entrypoint| {
+                    !expanded_excludes
+                        .iter()
+                        .any(|ex| glob_matches_path(ex, entrypoint))
+                        && expanded_entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(other_idx, _)| *other_idx != idx)
+                            .filter_map(|(_, pats_opt)| pats_opt.as_deref())
+                            .any(|other_pats| {
+                                other_pats
+                                    .iter()
+                                    .any(|other_pat| glob_matches_path(other_pat, entrypoint))
+                            })
+                        && regular_file_exists_under_ws_nofollow(
+                            canon_ws_root,
+                            entrypoint,
+                            expected_euid,
+                        )
+                });
+            }
+            tracked_files.iter().any(|fp| {
+                glob_matches_path(pat, fp)
+                    && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, fp))
+            })
+        });
+        if !matches_any {
+            dead.insert(raw_glob.clone());
+        }
+    }
+    dead
+}
+
 /// Inspect active sealed ADRs for `path_globs` matching zero workspace files.
 pub(crate) fn check_dead_path_globs(
     adrs: &[ParsedLocalAdr],
@@ -148,36 +239,13 @@ pub(crate) fn check_dead_path_globs(
         if !adr.is_active_sealed || adr.path_globs.is_empty() {
             continue;
         }
-        let expanded_excludes: Vec<String> = adr
-            .frontmatter
-            .exclude_path_globs
-            .iter()
-            .flat_map(|g| match expand_normalized_glob(g) {
-                GlobExpansion::Patterns(ps) => ps,
-                _ => Vec::new(),
-            })
-            .collect();
-        let mut dead: BTreeSet<String> = BTreeSet::new();
-        for raw_glob in &adr.path_globs {
-            let GlobExpansion::Patterns(patterns) = expand_normalized_glob(raw_glob) else {
-                continue;
-            };
-            let matches_any = patterns.iter().any(|pat| {
-                if ws_ctx.tracked_files.iter().any(|fp| {
-                    glob_matches_path(pat, fp)
-                        && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, fp))
-                }) {
-                    return true;
-                }
-                is_literal_non_wildcard_glob(pat)
-                    && !path_is_secret_or_git(pat)
-                    && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, pat))
-                    && path_exists_under_ws_nofollow(&ws_ctx.canon_ws_root, pat, expected_euid)
-            });
-            if !matches_any {
-                dead.insert(raw_glob.clone());
-            }
-        }
+        let dead = find_dead_path_globs(
+            &adr.path_globs,
+            &adr.frontmatter.exclude_path_globs,
+            &ws_ctx.tracked_files,
+            &ws_ctx.canon_ws_root,
+            expected_euid,
+        );
         if !dead.is_empty() {
             let shown: Vec<String> = dead.iter().take(MAX_DEAD_GLOBS_REPORTED).cloned().collect();
             let extra = dead.len().saturating_sub(shown.len());
