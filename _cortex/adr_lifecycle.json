@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "ledger_id": "4ab5b3b8486e84c4c83cf3e1740c663f",
+  "revision": 1,
+  "entries": {
+    "ADR-0017": {
+      "revision": 1,
+      "status": "deprecated",
+      "target_bound_digest": "fe396fc9cf67e0c6af5f137da69e4d2e8bbabb1f376fa14a9872969cf7f2345b",
+      "contest_status": "none",
+      "revocation_kind": "superseded_by_evolution",
+      "superseded_by": "ADR-0019",
+      "reason": "Replaced by ADR-0019 and ADR-0022",
+      "updated_at": "2026-12-23T19:45:19.211501000Z"
+    }
+  }
+}
