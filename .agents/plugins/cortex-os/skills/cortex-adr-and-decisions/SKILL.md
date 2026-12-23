@@ -1,6 +1,6 @@
 ---
 name: cortex-adr-and-decisions
-description: Workflow for irreversible (one_way_door) architectural decisions, running cortex_steelman_challenge, drafting atomic PROVISIONAL ADRs in docs/adr/ without modifying sealed HUMAN_VERIFIED ADRs, distinguishing narrow amendment from full supersession, and preparing human /dev/tty cortex decide and cortex adr stamp/veto/supersede/amend/review commands.
+description: Workflow for irreversible (one_way_door) architectural decisions, running cortex_steelman_challenge, drafting atomic PROVISIONAL ADRs in docs/adr/ without modifying sealed HUMAN_VERIFIED ADRs, distinguishing narrow amendment from full supersession, and preparing human /dev/tty cortex decide and cortex adr stamp/veto/supersede/amend/review/conflict commands.
 ---
 
 # CORTEX-OS ADR & Architectural Decision Workflow
@@ -17,7 +17,7 @@ description: Workflow for irreversible (one_way_door) architectural decisions, r
 - **Explicit `path_globs`, `risk_tags` & Optional Epistemic Metadata:** Declare targeted `path_globs` in YAML frontmatter (enabling `recall_context`'s `1.25x` path-scope boost and domain-RBAC scoping) alongside accurate `risk_tags` (e.g., `security`, `governance`, `one_way_door`). Optional signed frontmatter fields include `amends: [ADR-YYYY]`, `assumptions: [...]`, `revisit_if: [...]`, `exclude_path_globs: [...]` (strictly recall-only; never narrows RBAC), and `verified_by: [<rule_id>]`.
 - **Durable-Contract Principle:** Write ADRs as timeless, repo-agnostic architectural contracts. Omit volatile source line numbers, scratch/plan/board/dogfood IDs, implementation task checklists, and one-off sealing shell commands from ADR body prose.
 - **Never Write `_cortex/decisions/**`:** Protected by `EXIT 78`. Create `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md` with `epistemic_status: "PROVISIONAL"` in YAML frontmatter. Track sealing status strictly via YAML frontmatter using `- **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter (epistemic_status, stamped_blake3, cortex_sig / cortex_sigs).` — never hardcode `- **Status:** Provisional` in body prose (`cortex adr lint` flags stale status prose and missing sections as non-blocking `[WARN]` hints).
-- **Agent-Callable Read-Only Verification:** Agents can directly run read-only `cortex adr new-id` (or `cortex adr new-id --json` to mint a collision-safe UID), `cortex adr lint docs/adr` (to verify frontmatter schema, durable-contract hygiene, and Trojan-Source safety), `cortex adr health` (or `cortex adr health --json` / `--strict` to detect dead `path_globs`, broken file/symbol citations, review-horizon/churn staleness, sync drift, contested/invalid lifecycle ledger state, and decision unit conflicts), and `cortex adr audit` (when `_cortex/adr.lock` exists) before stopping for human `/dev/tty` sealing. Mutating `cortex adr stamp|veto|supersede|amend|review|revoke|add|update` remain human `/dev/tty`-only.
+- **Agent-Callable Read-Only Verification:** Agents can directly run read-only `cortex adr new-id` (or `cortex adr new-id --json` to mint a collision-safe UID), `cortex adr lint docs/adr` (to verify frontmatter schema, durable-contract hygiene, and Trojan-Source safety), `cortex adr health` (or `cortex adr health --json` / `--strict` to detect dead `path_globs`, broken file/symbol citations, review-horizon/churn staleness, sync drift, contested/invalid lifecycle ledger state, active `CONFLICTS_WITH` edges, and decision unit conflicts), and `cortex adr audit` (when `_cortex/adr.lock` exists) before stopping for human `/dev/tty` sealing. Mutating `cortex adr stamp|veto|supersede|amend|review|conflict|revoke|add|update` remain human `/dev/tty`-only.
 - **Hard Stop Before Coding (`one_way_door` Gate):** After drafting `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md` (`PROVISIONAL`), **STOP** and obtain explicit human approval before writing implementation code. Unstamped `PROVISIONAL` ADRs are intentionally ignored by stateless recall and `md_sync` until sealed by a human.
 
 ## 3. Full Supersession vs. Narrow Amendment
@@ -50,5 +50,10 @@ description: Workflow for irreversible (one_way_door) architectural decisions, r
   cortex adr review ADR-XXXX --deprecate --kind superseded_by_evolution --superseded-by ADR-YYYY --reason '<REASON>'
   cortex adr review ADR-XXXX --co-sign --signer <HANDLE> --sign-key <SSH_KEY>
   cortex adr review --import-ledger
+  ```
+- **Operational Conflict Graph (`cortex adr conflict`, Human `/dev/tty` Only):** To declare or resolve a symmetric SQLite-local `CONFLICTS_WITH` link between two active `HUMAN_VERIFIED` Decision ADRs (surfaced via bounded 1-hop recall, `conflicts_with` tags, Steelman/Socratic prompts, `adr health`, and `adr site`; for team-wide Git-tracked multi-sig disputes use `cortex adr review --contest`), provide the exact human `/dev/tty` handoff command:
+  ```sh
+  cortex adr conflict ADR-XXXX ADR-YYYY --declare --reason '<REASON>'
+  cortex adr conflict ADR-XXXX ADR-YYYY --resolve --reason '<REASON>'
   ```
 - **Deferred Seal:** Only commit an unstamped `PROVISIONAL` ADR when the human explicitly approves deferring `/dev/tty` sealing (e.g., until post-release); `cortex doctor` (`DOC-10`) and `cortex status` will passively remind the human about pending `PROVISIONAL` ADRs.

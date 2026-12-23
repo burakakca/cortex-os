@@ -28,7 +28,7 @@
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "ed0585304e6ce0edaa563432718d86995deef5d3362f01b91098fcef8a4901d2",
+      "template_hash": "09dead7ea9fc5a6737bf55c2769780d992089ca7a6e4fc26ca62f541ade3b982",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
@@ -38,7 +38,7 @@
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "7d26322cc8be4ab46e79013725437e8edc3582e767432807988bbdd169afbeb8",
+      "template_hash": "7f5a7ca77ea1063e239049c27d0b6c0693eb3425753bc144edc762fdcb4dd975",
       "mode": "FullTemplate"
     },
     ".container-use/environment.json": {
@@ -58,7 +58,7 @@
     },
     ".opencode/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "ed0585304e6ce0edaa563432718d86995deef5d3362f01b91098fcef8a4901d2",
+      "template_hash": "09dead7ea9fc5a6737bf55c2769780d992089ca7a6e4fc26ca62f541ade3b982",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-diagnostics/SKILL.md": {
@@ -68,7 +68,7 @@
     },
     ".opencode/skills/cortex-workflow/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "7d26322cc8be4ab46e79013725437e8edc3582e767432807988bbdd169afbeb8",
+      "template_hash": "7f5a7ca77ea1063e239049c27d0b6c0693eb3425753bc144edc762fdcb4dd975",
       "mode": "FullTemplate"
     },
     "AGENTS.md": {

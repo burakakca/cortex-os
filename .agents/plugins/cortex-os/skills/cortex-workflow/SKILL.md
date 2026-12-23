@@ -19,13 +19,13 @@ description: CORTEX-OS governance workflow for handling PreToolUse/Stop hook den
 ## 3. Human-in-the-Loop (`HITL`) Rule Capture & Promotion
 - **Primary Capture Channel (All 6/6 Harnesses):** Whenever the user states a standing engineering rule or updates/revokes an existing one in **any language**, proactively call MCP `cortex_teach_rule` (`Antigravity`, `Claude`, `Cursor`, `Gemini CLI`, `OpenCode`, `Pi`).
 - **Passive `Stop`-Hook Safety Net Only:** Passive transcript harvesting acts only as a secondary safety net on supported harnesses and fails closed when real `multilingual-e5-small` weights are unavailable; never rely on passive hooks instead of calling `cortex_teach_rule`.
-1. Call MCP `cortex_teach_rule` (`title`, `body`, `reversibility`, plus optional `supersedes_uid` and `polarity_hint` — `"affirmative"`, `"negative"`, or `"revocation"` — when replacing or revoking an existing rule) to stage the candidate as `PROVISIONAL` and inspect any returned `related_candidates`.
-2. Present the returned `mutation_id` (and any conflicting `related_candidates`) to the user and ask them to run in their interactive terminal:
+1. Call MCP `cortex_teach_rule` (`title`, `body`, `reversibility`, plus optional `supersedes_uid` and `polarity_hint` — `"affirmative"`, `"negative"`, or `"revocation"` — when replacing or revoking an existing rule) to stage the candidate as `PROVISIONAL` and inspect any returned `related_candidates` and `adr_unit_conflicts`.
+2. Present the returned `mutation_id` (and any conflicting `related_candidates` or active-ADR `adr_unit_conflicts`) to the user and ask them to run in their interactive terminal:
    ```sh
    cortex approve <MUTATION_ID> --sensitivity shareable
    ```
    (`cortex approve <MUTATION_ID>` defaults fail-closed to `sensitivity=local_only`, which hides the rule from default `cloud_llm` harnesses; pass `--sensitivity shareable` or `public` when cloud-harness agents should recall it, and `--supersede <EXISTING_UID>` to atomically deprecate a conflicting verified rule during approval.)
-3. Never invoke mutating governance CLI commands (`cortex approve`, `cortex decide`, `cortex adr stamp|veto|supersede|amend|review|revoke|add|update`, `cortex grant`, `cortex policy`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, `cortex calibrate`, or `gh pr edit --add-label`) from an agent shell tool. Read-only inspection commands (`cortex adr lint`, `cortex adr audit`, `cortex adr health`, `cortex rules lint`, `cortex rules pack verify`, `cortex status`, `cortex doctor`, `cortex ci-check`) are agent-callable.
+3. Never invoke mutating governance CLI commands (`cortex approve`, `cortex decide`, `cortex adr stamp|veto|supersede|amend|review|conflict|revoke|add|update`, `cortex grant`, `cortex policy`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, `cortex calibrate`, or `gh pr edit --add-label`) from an agent shell tool. Read-only inspection commands (`cortex adr lint`, `cortex adr audit`, `cortex adr health`, `cortex rules lint`, `cortex rules pack verify`, `cortex status`, `cortex doctor`, `cortex ci-check`) are agent-callable.
 
 ## 4. Loop-Free `Stop` Gate Remediation
 - If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.
