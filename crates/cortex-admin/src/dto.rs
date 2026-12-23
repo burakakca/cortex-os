@@ -63,6 +63,14 @@ pub struct AdminNodeItem {
     pub wal_seq: i64,
     pub valid_from: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_horizon_days: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contest_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

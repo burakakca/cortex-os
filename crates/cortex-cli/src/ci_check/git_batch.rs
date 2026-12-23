@@ -276,6 +276,100 @@ impl GitBatchBlobReader {
             .cloned())
     }
 
+    pub(crate) fn list_markdown_files_in_dir(
+        &mut self,
+        tree_or_commit: &str,
+        dir_rel: &str,
+    ) -> Result<Vec<String>, (u8, String)> {
+        let clean_dir = dir_rel.trim_matches('/');
+        let mut scope_specs = Vec::new();
+        let mut anc_spec = String::new();
+        for seg in clean_dir.split('/').filter(|s| !s.is_empty()) {
+            if !anc_spec.is_empty() {
+                anc_spec.push('/');
+            }
+            anc_spec.push_str(seg);
+            scope_specs.push(anc_spec.clone());
+        }
+        let scope_refs: Vec<&str> = scope_specs.iter().map(String::as_str).collect();
+        self.ensure_index_for_paths(tree_or_commit, &scope_refs)?;
+        let prefix = format!("{clean_dir}/");
+        let mut out = Vec::new();
+        if let Some(cache) = self.tree_indices.get(tree_or_commit) {
+            for path in cache.entries.keys() {
+                if path.starts_with(&prefix)
+                    && path
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                {
+                    out.push(path.clone());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    pub(crate) fn find_case_variants_in_tree(
+        &mut self,
+        tree_or_commit: &str,
+        dir_rel: &str,
+        canonical_rel: &str,
+    ) -> Result<Vec<String>, (u8, String)> {
+        // Reuse cached `Full` tree index without spawning an extra `git ls-tree -z` subprocess.
+        let already_full = matches!(
+            self.tree_indices.get(tree_or_commit),
+            Some(c) if matches!(c.coverage, TreeIndexCoverage::Full)
+        );
+        if !already_full {
+            // List root-level tree entries (non-recursive) so uppercase/mixed-case sibling
+            // directories such as `_CORTEX/` are discovered without a full recursive `ls-tree -r`.
+            let root_out = Command::new("git")
+                .arg("-C")
+                .arg(&self.workspace)
+                .args([
+                    "--literal-pathspecs",
+                    "-c",
+                    "core.quotePath=false",
+                    "ls-tree",
+                    "-z",
+                    tree_or_commit,
+                ])
+                .output()
+                .map_err(|e| {
+                    (
+                        CORTEX_ERR_SHALLOW_REPO,
+                        format!("git ls-tree -z `{tree_or_commit}` failed: {e}"),
+                    )
+                })?;
+            let mut matching_dirs: Vec<String> = vec![dir_rel.to_string()];
+            if root_out.status.success() {
+                for rec in split_nul_terminated_records(&root_out.stdout) {
+                    if let Some(tab) = rec.iter().position(|&b| b == b'\t')
+                        && let Ok(name) = std::str::from_utf8(&rec[tab + 1..])
+                        && name.eq_ignore_ascii_case(dir_rel)
+                        && !matching_dirs.iter().any(|d| d == name)
+                    {
+                        matching_dirs.push(name.to_string());
+                    }
+                }
+            }
+            let dir_refs: Vec<&str> = matching_dirs.iter().map(String::as_str).collect();
+            self.ensure_index_for_paths(tree_or_commit, &dir_refs)?;
+        }
+        let mut out = Vec::new();
+        if let Some(cache) = self.tree_indices.get(tree_or_commit) {
+            for path in cache.entries.keys() {
+                if path.eq_ignore_ascii_case(canonical_rel) && path != canonical_rel {
+                    out.push(path.clone());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     pub fn list_yaml_files(
         &mut self,
         tree_or_commit: &str,
@@ -353,7 +447,7 @@ impl GitBatchBlobReader {
             .unwrap_or_default())
     }
 
-    fn read_blob_via_batch(
+    pub(crate) fn read_blob_via_batch(
         &mut self,
         blob_oid: &str,
         max_bytes: usize,

@@ -8,16 +8,46 @@ use crate::rcu::ActiveSnapshot;
 use crate::tensor::Embedder;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn is_review_horizon_due(
+/// Return `(anchor_iso, anchored_to_last_reviewed)` using exact UTC civil-day arithmetic
+/// (`max(valid_from, last_reviewed_at)`), ignoring untrusted future `last_reviewed_at` values
+/// more than 1 day ahead of `now_iso_opt`.
+pub fn effective_review_anchor_iso<'a>(
+    valid_from: &'a str,
+    last_reviewed_at: Option<&'a str>,
+    now_iso_opt: Option<&str>,
+) -> (&'a str, bool) {
+    let valid_days = crate::util::parse_iso_epoch_days(valid_from);
+    let today_days = now_iso_opt.and_then(crate::util::parse_iso_epoch_days);
+    if let Some(lr) = last_reviewed_at
+        && let Some(lr_d) = crate::util::parse_iso_epoch_days(lr)
+    {
+        if today_days.is_some_and(|td| lr_d > td.saturating_add(1)) {
+            return (valid_from, false);
+        }
+        if valid_days.is_none_or(|vd| lr_d >= vd) {
+            return (lr, true);
+        }
+    }
+    (valid_from, false)
+}
+
+/// Evaluate whether `horizon_days` has elapsed since `max(valid_from, last_reviewed_at)` using
+/// exact UTC civil-day arithmetic (`>=` boundary).
+pub fn is_review_horizon_due_with_last_reviewed(
     valid_from: &str,
+    last_reviewed_at: Option<&str>,
     horizon_days: i64,
     now_iso_opt: Option<&str>,
 ) -> bool {
+    if horizon_days <= 0 {
+        return false;
+    }
     let Some(now_iso) = now_iso_opt else {
         return false;
     };
+    let (anchor_iso, _) = effective_review_anchor_iso(valid_from, last_reviewed_at, now_iso_opt);
     let (Some(start_d), Some(now_d)) = (
-        crate::util::parse_iso_epoch_days(valid_from),
+        crate::util::parse_iso_epoch_days(anchor_iso),
         crate::util::parse_iso_epoch_days(now_iso),
     ) else {
         return false;

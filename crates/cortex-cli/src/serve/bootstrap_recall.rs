@@ -71,6 +71,8 @@ impl CortexCoreBackend {
                 valid_from,
                 review_due: ax.review_due,
                 amended_by,
+                last_reviewed_at: ax.last_reviewed_at,
+                contest_status: ax.contest_status,
             });
         }
 
@@ -109,6 +111,8 @@ impl CortexCoreBackend {
                 valid_from,
                 review_due: rule.review_due,
                 amended_by,
+                last_reviewed_at: rule.last_reviewed_at,
+                contest_status: rule.contest_status,
             });
         }
 
@@ -132,16 +136,24 @@ impl CortexCoreBackend {
                 &rev_uids,
             )
             .unwrap_or_default();
+            let kind_map = cortex_core::db::adr_epistemic_ops::resolve_revocation_kind_map(
+                &conn,
+                &params.namespace,
+                &revoked_rows,
+            )
+            .unwrap_or_default();
             revoked_rows
                 .into_iter()
                 .map(|r| {
                     let superseded_by = sup_map.get(&r.uid).cloned();
+                    let revocation_kind = kind_map.get(&r.uid).cloned();
                     RevokedDecisionItem {
                         uid: r.uid,
                         title: r.title,
                         body: r.body,
                         sensitivity: r.sensitivity.as_str().to_string(),
                         superseded_by,
+                        revocation_kind,
                     }
                 })
                 .collect()

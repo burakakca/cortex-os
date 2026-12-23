@@ -420,10 +420,11 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
         if let Ok(n) = engine.sync_constitution_axioms(&ns, &now_iso) {
             synced_nodes += n;
         }
+        let ch = super::common::try_resolve_cortex_home_dir().ok();
         for adr_rel in ["_cortex/decisions", "docs/adr"] {
             let dir = ws.join(adr_rel);
             if dir.is_dir()
-                && let Ok(items) = engine.sync_markdown_dir(&dir, &ns, &now_iso)
+                && let Ok(items) = engine.sync_markdown_dir_with_home(&dir, &ns, &now_iso, ch.as_deref())
             {
                 synced_nodes += items.len();
             }

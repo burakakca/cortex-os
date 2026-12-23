@@ -1,0 +1,291 @@
+//! Architectural Decision Record (`cortex adr ...`) CLI argument structs (`ADR-0022` strict, zero aliases).
+
+#![forbid(unsafe_code)]
+
+use clap::{ArgGroup, Args, Subcommand, ValueEnum};
+use cortex_core::adr_lifecycle::AdrRevocationKind;
+use std::path::PathBuf;
+
+/// Canonical ADR deprecation/revocation reason taxonomy (`ADR-20261222-9807F7`, zero aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AdrRevocationKindArg {
+    #[value(name = "superseded_by_evolution")]
+    SupersededByEvolution,
+    #[value(name = "failed_in_production")]
+    FailedInProduction,
+    #[value(name = "vetoed_security")]
+    VetoedSecurity,
+    #[value(name = "out_of_scope")]
+    OutOfScope,
+}
+
+impl From<AdrRevocationKindArg> for AdrRevocationKind {
+    fn from(arg: AdrRevocationKindArg) -> Self {
+        match arg {
+            AdrRevocationKindArg::SupersededByEvolution => Self::SupersededByEvolution,
+            AdrRevocationKindArg::FailedInProduction => Self::FailedInProduction,
+            AdrRevocationKindArg::VetoedSecurity => Self::VetoedSecurity,
+            AdrRevocationKindArg::OutOfScope => Self::OutOfScope,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AdrArgs {
+    #[command(subcommand)]
+    pub action: AdrSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AdrSubcommand {
+    /// Stamp staged `.md` ADR files with `O_NOFOLLOW` and partial-staging (`git add -p`) protection.
+    Stamp {
+        #[arg(long)]
+        staged: bool,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key (or test-ring key) path to attach `cortex_sig`.
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Explicitly allow intentional in-place re-stamping of a modified `HUMAN_VERIFIED` ADR (`ADR-20261215-2C9408`).
+        #[arg(long = "allow-restamp")]
+        allow_restamp: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Generate a collision-safe `ADR-YYYYMMDD-<6HEX>` identifier strictly read-only (`StatelessZeroDb`).
+    NewId {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Promote an external `PROVISIONAL` ADR (by UID or `.md` path) to `HUMAN_VERIFIED` after human presence check.
+    Adopt {
+        uid: String,
+        #[arg(long, default_value = "local_only")]
+        sensitivity: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke (`DEPRECATE`) an active ADR (by UID or `.md` path) after human presence check.
+    Revoke {
+        uid: String,
+        #[arg(long)]
+        reason: String,
+        /// Optional active `HUMAN_VERIFIED` or `CONSTITUTIONAL` replacement ADR/rule UID in the same namespace (`ADR-0009`).
+        #[arg(long = "superseded-by")]
+        superseded_by: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import an external ADR path or shallow Git URL strictly under `PROVISIONAL` quarantine.
+    Add {
+        source: String,
+        #[arg(long = "dest-dir")]
+        dest_dir: Option<PathBuf>,
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lint ADR Markdown files for Trojan-Source Bidi chars, prompt injection, and UID format.
+    Lint {
+        #[arg(default_value = "docs/adr")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refresh external ADRs tracked in `_cortex/adr.lock` under `PROVISIONAL` quarantine.
+    Update {
+        #[arg(long)]
+        uid: Option<String>,
+        #[arg(long = "dest-dir")]
+        dest_dir: Option<PathBuf>,
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify locked ADRs against `_cortex/adr.lock` BLAKE3 digests and lint checks (`EXIT 78`).
+    Audit {
+        #[arg(long = "dest-dir")]
+        dest_dir: Option<PathBuf>,
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit local `docs/adr/` reality drift, dead `path_globs`, SCIP symbol drift, churn staleness,
+    /// SQLite sync drift, and deterministic clause-level unit conflicts (`StatelessZeroDb`).
+    Health {
+        /// Exit non-zero (`EXIT 1`) when warnings are present in addition to errors.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build a zero-server static HTML/JSON ADR portal (`shareable`/`public` only, `O_NOFOLLOW`).
+    Site {
+        #[arg(long = "out", default_value = "target/cortex-portal")]
+        out: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign and record a domain-separated Git ADR veto (`cortex-adr-veto-v1`) on a staged or explicit ADR file (`ADR-0004`).
+    Veto {
+        /// Explicit ADR Markdown file path (mutually exclusive with `--staged`).
+        target: Option<PathBuf>,
+        /// Veto staged `.md` ADR files in the Git index.
+        #[arg(long)]
+        staged: bool,
+        /// Maintainer signer ID from `_genesis/maintainers.toml` holding an authorized veto role.
+        #[arg(long)]
+        signer: String,
+        /// Ed25519 SSH private key path used to sign the domain-separated `cortex-adr-veto-v1` veto.
+        #[arg(long = "sign-key")]
+        sign_key: PathBuf,
+        /// Optional concise rationale recorded with the veto signature.
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record an ADR supersession (`--by <NEW_UID>` supersedes `<OLD_UID>`) in frontmatter and/or SQLite.
+    Supersede {
+        /// Superseded (older) ADR UID (e.g. `ADR-0001`).
+        old_uid: String,
+        /// Superseding (newer) ADR UID (e.g. `ADR-0002`).
+        #[arg(long = "by")]
+        by: String,
+        /// Optional superseding ADR Markdown file path whose YAML `supersedes:` list is updated idempotently.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to co-sign the superseding ADR or SQLite edge.
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record a non-deprecating ADR amendment (`--by <NEW_UID>` amends `<OLD_UID>`) in frontmatter and/or SQLite (`ADR-20261222-BD73E9`).
+    Amend {
+        /// Amended (existing active `HUMAN_VERIFIED`) ADR UID (e.g. `ADR-0001`).
+        old_uid: String,
+        /// Amending (newer) ADR UID (e.g. `ADR-0002`).
+        #[arg(long = "by")]
+        by: String,
+        /// Optional amending ADR Markdown file path whose YAML `amends:` list is updated idempotently.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Optional concise amendment rationale recorded in `adr_amendments` / `audit_ledger`.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to co-sign the amending ADR or SQLite amendment.
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record an ADR lifecycle review action (`--reaffirm`, `--contest`, `--resolve-contest`,
+    /// `--deprecate`, `--co-sign`, or `--import-ledger`) via `/dev/tty` human confirmation
+    /// (`ADR-20261222-9807F7`).
+    #[command(group(
+        ArgGroup::new("review_mode")
+            .required(true)
+            .multiple(false)
+            .args([
+                "reaffirm",
+                "contest",
+                "resolve_contest",
+                "deprecate",
+                "co_sign",
+                "import_ledger",
+            ])
+    ))]
+    Review {
+        /// Target ADR or decision UID (required for all modes except `--import-ledger`).
+        uid: Option<String>,
+        /// Reaffirm an uncontested active `HUMAN_VERIFIED` ADR and reset its review/churn anchor.
+        #[arg(long)]
+        reaffirm: bool,
+        /// Flag an active `HUMAN_VERIFIED` ADR as contested with a mandatory `--reason`.
+        #[arg(long)]
+        contest: bool,
+        /// Resolve an active contested `HUMAN_VERIFIED` ADR and reset its review/churn anchor.
+        #[arg(long = "resolve-contest")]
+        resolve_contest: bool,
+        /// Deprecate a `HUMAN_VERIFIED` ADR (or attach `--superseded-by` to an already-deprecated ADR).
+        #[arg(long)]
+        deprecate: bool,
+        /// Append a maintainer co-signature to an existing `_cortex/adr_lifecycle.json` entry without bumping revision.
+        #[arg(long = "co-sign")]
+        co_sign: bool,
+        /// Verify and reconcile `_cortex/adr_lifecycle.json` into local SQLite and (in solo mode) write the host pin.
+        #[arg(long = "import-ledger")]
+        import_ledger: bool,
+        /// Concise rationale (required for `--contest`, optional for `--resolve-contest` and `--deprecate`).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Structured revocation taxonomy for `--deprecate`.
+        #[arg(long, value_enum)]
+        kind: Option<AdrRevocationKindArg>,
+        /// Replacement verified ADR UID linked via `SUPERSEDES` during `--deprecate`.
+        #[arg(long = "superseded-by")]
+        superseded_by: Option<String>,
+        /// Maintainer signer ID from `_genesis/maintainers.toml` (required in team repos).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Ed25519 SSH private key path used to sign `cortex-adr-lifecycle-v1` payloads.
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}

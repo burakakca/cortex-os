@@ -313,6 +313,12 @@ where
         );
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
+    if let Err((code, msg)) = super::adr_review_helpers::ensure_not_deprecated_in_verified_ledger(
+        &ws, old_trimmed, reg_opt.as_ref(), policy_lock_opt.as_ref(), &now_iso,
+    ) {
+        eprintln!("{msg}");
+        return ExitCode::from(code);
+    }
     let gov_binding = GovernanceDigestBinding::from_loaded(policy_lock_opt.as_ref(), maint_blake3);
 
     let pre_file = if let Some(ref fp) = file {

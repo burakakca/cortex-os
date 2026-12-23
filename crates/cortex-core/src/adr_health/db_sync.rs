@@ -28,6 +28,10 @@ const SQL_SELECT_ACTIVE_SUPERSEDES_EDGES: &str = "SELECT src_uid, dst_uid
        AND relation = 'SUPERSEDES'
        AND stage_status = 'ACTIVE'";
 
+const SQL_SELECT_EPISTEMIC_LIFECYCLE: &str = "SELECT uid, last_reviewed_at, contest_status
+     FROM adr_epistemic_meta
+     WHERE namespace = ?1";
+
 struct VisibleDbNode {
     uid: String,
     title: String,
@@ -43,6 +47,8 @@ pub(crate) struct DbSyncOutcome {
     pub(crate) detail: Option<String>,
     pub(crate) known_db_uids: HashSet<String>,
     pub(crate) deprecated_or_archived_uids: HashSet<String>,
+    pub(crate) db_last_reviewed_by_upper: HashMap<String, String>,
+    pub(crate) db_contested_uids: HashSet<String>,
     pub(crate) findings: Vec<AdrHealthFinding>,
 }
 
@@ -89,16 +95,20 @@ fn has_table(conn: &Connection, table_name: &str) -> rusqlite::Result<bool> {
 pub(crate) fn inspect_db_sync_and_superseded(
     adrs: &[ParsedLocalAdr],
     superseded_on_disk: &HashSet<String>,
+    ledger_deprecated_uids: &HashSet<String>,
     config: &AdrHealthConfig,
 ) -> Result<DbSyncOutcome, AdrHealthError> {
+    let empty_outcome = |status: DbSyncStatus, detail: Option<String>| DbSyncOutcome {
+        status,
+        detail,
+        known_db_uids: HashSet::new(),
+        deprecated_or_archived_uids: HashSet::new(),
+        db_last_reviewed_by_upper: HashMap::new(),
+        db_contested_uids: HashSet::new(),
+        findings: Vec::new(),
+    };
     let Some(db_path) = config.db_path.as_deref() else {
-        return Ok(DbSyncOutcome {
-            status: DbSyncStatus::Absent,
-            detail: None,
-            known_db_uids: HashSet::new(),
-            deprecated_or_archived_uids: HashSet::new(),
-            findings: Vec::new(),
-        });
+        return Ok(empty_outcome(DbSyncStatus::Absent, None));
     };
 
     let conn = match open_sqlite_readonly_wal_safe(
@@ -107,32 +117,12 @@ pub(crate) fn inspect_db_sync_and_superseded(
         config.allow_shm_create,
     ) {
         OpenRoOutcome::Opened(c) => c,
-        OpenRoOutcome::Absent => {
-            return Ok(DbSyncOutcome {
-                status: DbSyncStatus::Absent,
-                detail: None,
-                known_db_uids: HashSet::new(),
-                deprecated_or_archived_uids: HashSet::new(),
-                findings: Vec::new(),
-            });
-        }
+        OpenRoOutcome::Absent => return Ok(empty_outcome(DbSyncStatus::Absent, None)),
         OpenRoOutcome::SandboxRestricted(msg) => {
-            return Ok(DbSyncOutcome {
-                status: DbSyncStatus::SandboxRestricted,
-                detail: Some(msg),
-                known_db_uids: HashSet::new(),
-                deprecated_or_archived_uids: HashSet::new(),
-                findings: Vec::new(),
-            });
+            return Ok(empty_outcome(DbSyncStatus::SandboxRestricted, Some(msg)));
         }
         OpenRoOutcome::Unreadable(msg) => {
-            return Ok(DbSyncOutcome {
-                status: DbSyncStatus::Unreadable,
-                detail: Some(msg),
-                known_db_uids: HashSet::new(),
-                deprecated_or_archived_uids: HashSet::new(),
-                findings: Vec::new(),
-            });
+            return Ok(empty_outcome(DbSyncStatus::Unreadable, Some(msg)));
         }
         OpenRoOutcome::Tamper(msg) => return Err(AdrHealthError::Tamper(msg)),
     };
@@ -140,23 +130,17 @@ pub(crate) fn inspect_db_sync_and_superseded(
     let nodes_exists = match has_table(&conn, "nodes") {
         Ok(v) => v,
         Err(e) => {
-            return Ok(DbSyncOutcome {
-                status: DbSyncStatus::Unreadable,
-                detail: Some(format!("SQLite schema probe failed: {e}")),
-                known_db_uids: HashSet::new(),
-                deprecated_or_archived_uids: HashSet::new(),
-                findings: Vec::new(),
-            });
+            return Ok(empty_outcome(
+                DbSyncStatus::Unreadable,
+                Some(format!("SQLite schema probe failed: {e}")),
+            ));
         }
     };
     if !nodes_exists {
-        return Ok(DbSyncOutcome {
-            status: DbSyncStatus::Absent,
-            detail: Some("nodes table absent in cortex.sqlite".to_string()),
-            known_db_uids: HashSet::new(),
-            deprecated_or_archived_uids: HashSet::new(),
-            findings: Vec::new(),
-        });
+        return Ok(empty_outcome(
+            DbSyncStatus::Absent,
+            Some("nodes table absent in cortex.sqlite".to_string()),
+        ));
     }
 
     let egress = normalize_retrieval_egress(&config.effective_egress);
@@ -165,18 +149,17 @@ pub(crate) fn inspect_db_sync_and_superseded(
     let mut nodes_by_upper: HashMap<String, VisibleDbNode> = HashMap::new();
     let mut known_db_uids = HashSet::new();
     let mut deprecated_or_archived_uids = HashSet::new();
+    let mut db_last_reviewed_by_upper: HashMap<String, String> = HashMap::new();
+    let mut db_contested_uids: HashSet<String> = HashSet::new();
 
     {
         let mut stmt = match conn.prepare(SQL_SELECT_VISIBLE_NODES) {
             Ok(s) => s,
             Err(e) => {
-                return Ok(DbSyncOutcome {
-                    status: DbSyncStatus::Unreadable,
-                    detail: Some(format!("SQLite nodes query prepare failed: {e}")),
-                    known_db_uids,
-                    deprecated_or_archived_uids,
-                    findings: Vec::new(),
-                });
+                return Ok(empty_outcome(
+                    DbSyncStatus::Unreadable,
+                    Some(format!("SQLite nodes query prepare failed: {e}")),
+                ));
             }
         };
         let rows_res = stmt.query_map(params![&config.namespace, egress], |r| {
@@ -193,13 +176,10 @@ pub(crate) fn inspect_db_sync_and_superseded(
         let rows = match rows_res {
             Ok(iter) => iter,
             Err(e) => {
-                return Ok(DbSyncOutcome {
-                    status: DbSyncStatus::Unreadable,
-                    detail: Some(format!("SQLite nodes query failed: {e}")),
-                    known_db_uids,
-                    deprecated_or_archived_uids,
-                    findings: Vec::new(),
-                });
+                return Ok(empty_outcome(
+                    DbSyncStatus::Unreadable,
+                    Some(format!("SQLite nodes query failed: {e}")),
+                ));
             }
         };
         for row_res in rows {
@@ -230,10 +210,40 @@ pub(crate) fn inspect_db_sync_and_superseded(
         }
     }
 
+    // Read-only `adr_epistemic_meta` lifecycle fields (`H12`-filtered via `nodes_by_upper`, v5-safe).
+    if matches!(has_table(&conn, "adr_epistemic_meta"), Ok(true))
+        && let Ok(mut stmt) = conn.prepare(SQL_SELECT_EPISTEMIC_LIFECYCLE)
+        && let Ok(rows) = stmt.query_map(params![&config.namespace], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+    {
+        for row_res in rows {
+            let Ok((uid, last_reviewed, contest_status)) = row_res else {
+                continue;
+            };
+            let up = uid.trim().to_ascii_uppercase();
+            if !nodes_by_upper.contains_key(&up) {
+                continue;
+            }
+            if let Some(lr) = last_reviewed.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            {
+                db_last_reviewed_by_upper.insert(up.clone(), lr);
+            }
+            if contest_status.trim() == "contested" {
+                db_contested_uids.insert(up);
+            }
+        }
+    }
+
     let mut findings = Vec::new();
     let mut emitted_superseded_pairs: HashSet<(String, String)> = HashSet::new();
 
-    // 1. `ADR_SYNC_DRIFT` across egress-eligible active sealed on-disk ADRs.
+    // 1. `ADR_SYNC_DRIFT` across egress-eligible active sealed on-disk ADRs (plus ledger-deprecated
+    //    ADRs that are still `ACTIVE` in SQLite).
     for adr in adrs {
         if adr.has_broken_stamp
             || adr.frontmatter.epistemic_status != Some(EpistemicStatus::HumanVerified)
@@ -244,6 +254,21 @@ pub(crate) fn inspect_db_sync_and_superseded(
             continue;
         }
         let upper = adr.uid.to_ascii_uppercase();
+        if ledger_deprecated_uids.contains(&upper) {
+            if let Some(db_node) = nodes_by_upper.get(&upper)
+                && db_node.stage_status == Some(StageStatus::Active)
+            {
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_SYNC_DRIFT.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(adr.uid.clone()),
+                    related_uid: None,
+                    path: Some(adr.rel_path.clone()),
+                    message: "ledger-deprecated ADR is still ACTIVE in cortex.sqlite".to_string(),
+                });
+            }
+            continue;
+        }
         if superseded_on_disk.contains(&upper) || deprecated_or_archived_uids.contains(&upper) {
             continue;
         }
@@ -403,6 +428,8 @@ pub(crate) fn inspect_db_sync_and_superseded(
         detail: edges_note,
         known_db_uids,
         deprecated_or_archived_uids,
+        db_last_reviewed_by_upper,
+        db_contested_uids,
         findings,
     })
 }

@@ -38,7 +38,12 @@ use cortex_core::db::{
     request_hitl_mutation_for_namespace,
 };
 use cortex_core::schema_v5::SHADOW_MAX_ROWS_PER_NAMESPACE;
+use cortex_core::db::adr_epistemic_ops::list_adr_epistemic_meta_for_namespace;
+use cortex_core::retrieval::{
+    effective_review_anchor_iso, is_review_horizon_due_with_last_reviewed,
+};
 use cortex_core::util::truncate_utf8_word_boundary;
+pub use cortex_core::util::parse_iso_epoch_days;
 use cortex_core::{
     DeterministicEmbedder, Embedder, EpistemicStatus, HitlAction, NodeRecord, NodeType,
     Reversibility, Sensitivity, StageStatus,
@@ -78,27 +83,6 @@ pub struct ConsolidateReport {
     pub now_iso: String,
 }
 
-/// Convert `YYYY-MM-DD...` into days since `1970-01-01` using Howard Hinnant's civil calendar algorithm.
-pub fn parse_iso_epoch_days(iso: &str) -> Option<i64> {
-    let date_part = iso.trim().get(..10)?;
-    let bytes = date_part.as_bytes();
-    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
-        return None;
-    }
-    let y: i64 = date_part.get(0..4)?.parse().ok()?;
-    let m: u32 = date_part.get(5..7)?.parse().ok()?;
-    let d: u32 = date_part.get(8..10)?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y_adj = y - if m <= 2 { 1 } else { 0 };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = (y_adj - era * 400) as u32;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + (doe as i64) - 719_468)
-}
-
 fn normalized_cosine_f64(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -135,6 +119,25 @@ pub fn analyze_consolidation_candidates(
 /// Analyze `nodes` using an explicit [`Embedder`] instance.
 pub fn analyze_consolidation_candidates_with_embedder(
     nodes: &[NodeRecord],
+    embedder: &dyn Embedder,
+    now_iso: &str,
+    sim_threshold: f64,
+) -> Vec<ConsolidateCandidate> {
+    analyze_consolidation_candidates_with_embedder_and_reviews(
+        nodes,
+        &std::collections::HashMap::new(),
+        embedder,
+        now_iso,
+        sim_threshold,
+    )
+}
+
+/// Analyze `nodes` using an explicit [`Embedder`] and per-UID `last_reviewed_at` map from
+/// `adr_epistemic_meta`, honoring `max(valid_from, last_reviewed_at)` with unified `>=` horizon
+/// semantics (`ADR-20261222-9807F7`).
+pub fn analyze_consolidation_candidates_with_embedder_and_reviews(
+    nodes: &[NodeRecord],
+    last_reviewed_by_uid: &std::collections::HashMap<String, String>,
     embedder: &dyn Embedder,
     now_iso: &str,
     sim_threshold: f64,
@@ -188,15 +191,23 @@ pub fn analyze_consolidation_candidates_with_embedder(
                 EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
             ) {
                 let horizon = n.review_horizon_days.max(1);
-                if vf_days.saturating_add(horizon) < now_days {
-                    let age = now_days - vf_days;
+                let base_iso = if parse_iso_epoch_days(&n.valid_from).is_some() {
+                    n.valid_from.as_str()
+                } else {
+                    n.created_at.as_str()
+                };
+                let lr = last_reviewed_by_uid.get(&n.uid).map(String::as_str);
+                if is_review_horizon_due_with_last_reviewed(base_iso, lr, horizon, Some(now_iso)) {
+                    let (anchor_iso, _) = effective_review_anchor_iso(base_iso, lr, Some(now_iso));
+                    let anchor_days = parse_iso_epoch_days(anchor_iso).unwrap_or(vf_days);
+                    let age = now_days - anchor_days;
                     out.push(ConsolidateCandidate {
                         kind: "expired_review_horizon".to_string(),
                         primary_uid: n.uid.clone(),
                         secondary_uid: None,
                         similarity: None,
                         reason: format!(
-                            "Active node `{}` age ({age}d) exceeded review_horizon_days ({horizon}d)",
+                            "Active node `{}` age ({age}d) reached or exceeded review_horizon_days ({horizon}d)",
                             n.uid
                         ),
                     });
@@ -361,8 +372,15 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
     // Compute CPU-bound pairwise duplicate analysis and `--stage-shadow` prior-rejection neural
     // scans strictly outside the SQLite write transaction (`BEGIN IMMEDIATE`).
     let nodes = read_active_nodes_from_conn(&conn, &namespace).map_err(|e| e.to_string())?;
-    let mut candidates = analyze_consolidation_candidates_with_embedder(
+    let last_reviewed_by_uid: std::collections::HashMap<String, String> =
+        list_adr_epistemic_meta_for_namespace(&conn, &namespace)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| m.last_reviewed_at.map(|lr| (m.uid, lr)))
+            .collect();
+    let mut candidates = analyze_consolidation_candidates_with_embedder_and_reviews(
         &nodes,
+        &last_reviewed_by_uid,
         embedder,
         &canon_now,
         threshold,

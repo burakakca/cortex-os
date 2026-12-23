@@ -485,12 +485,215 @@ pub fn list_adr_epistemic_meta_since_wal_seq(
     conn: &Connection,
     since_wal_seq: i64,
 ) -> rusqlite::Result<Vec<AdrEpistemicMetaRecord>> {
-    if !sqlite_table_exists(conn, "adr_epistemic_meta")? { return Ok(Vec::new()); }
+    if !sqlite_table_exists(conn, "adr_epistemic_meta")? {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn.prepare(
         "SELECT namespace, uid, assumptions_json, revisit_if_json, exclude_path_globs_json,
                 verified_by_json, last_reviewed_at, contest_status, contest_reason,
                 revocation_kind, wal_seq, updated_at
          FROM adr_epistemic_meta WHERE wal_seq > ?1 ORDER BY wal_seq ASC, namespace ASC, uid ASC",
     )?;
-    stmt.query_map(params![since_wal_seq], row_to_epistemic_meta)?.collect()
+    stmt.query_map(params![since_wal_seq], row_to_epistemic_meta)?
+        .collect()
+}
+
+/// List `adr_epistemic_meta` rows for live recallable nodes only, alongside the global
+/// `MAX(wal_seq)` across all `adr_epistemic_meta` rows (for cold RCU rebuild).
+pub fn list_live_adr_epistemic_meta_and_max_wal(
+    conn: &Connection,
+) -> rusqlite::Result<(Vec<AdrEpistemicMetaRecord>, u64)> {
+    if !sqlite_table_exists(conn, "adr_epistemic_meta")? {
+        return Ok((Vec::new(), 0));
+    }
+    let max_wal: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(wal_seq), 0) FROM adr_epistemic_meta",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT m.namespace, m.uid, m.assumptions_json, m.revisit_if_json,
+                m.exclude_path_globs_json, m.verified_by_json, m.last_reviewed_at,
+                m.contest_status, m.contest_reason, m.revocation_kind, m.wal_seq, m.updated_at
+         FROM adr_epistemic_meta m
+         JOIN nodes n ON n.namespace = m.namespace AND n.uid = m.uid
+         WHERE n.stage_status = 'ACTIVE'
+           AND n.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+         ORDER BY m.wal_seq ASC, m.namespace ASC, m.uid ASC",
+    )?;
+    let rows = stmt
+        .query_map([], row_to_epistemic_meta)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((rows, max_wal.max(0) as u64))
+}
+
+/// List all `adr_epistemic_meta` rows scoped to `namespace` (v5 DB safe).
+pub fn list_adr_epistemic_meta_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+) -> rusqlite::Result<Vec<AdrEpistemicMetaRecord>> {
+    if !sqlite_table_exists(conn, "adr_epistemic_meta")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT namespace, uid, assumptions_json, revisit_if_json, exclude_path_globs_json,
+                verified_by_json, last_reviewed_at, contest_status, contest_reason,
+                revocation_kind, wal_seq, updated_at
+         FROM adr_epistemic_meta
+         WHERE namespace = ?1
+         ORDER BY uid ASC",
+    )?;
+    stmt.query_map(params![namespace], row_to_epistemic_meta)?
+        .collect()
+}
+
+fn validate_contest_status_sql(status: &str) -> rusqlite::Result<&str> {
+    match status.trim() {
+        "none" => Ok("none"),
+        "contested" => Ok("contested"),
+        "resolved" => Ok("resolved"),
+        other => Err(msg_err_to_sqlite(format!(
+            "invalid adr_epistemic_meta.contest_status `{other}`"
+        ))),
+    }
+}
+
+fn validate_revocation_kind_sql(kind: Option<&str>) -> rusqlite::Result<Option<&str>> {
+    match kind.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("superseded_by_evolution") => Ok(Some("superseded_by_evolution")),
+        Some("failed_in_production") => Ok(Some("failed_in_production")),
+        Some("vetoed_security") => Ok(Some("vetoed_security")),
+        Some("out_of_scope") => Ok(Some("out_of_scope")),
+        Some(other) => Err(msg_err_to_sqlite(format!(
+            "invalid adr_epistemic_meta.revocation_kind `{other}`"
+        ))),
+    }
+}
+
+/// Upsert the 4 lifecycle columns on `adr_epistemic_meta` while preserving all 4 frontmatter list
+/// columns (`assumptions_json`, `revisit_if_json`, `exclude_path_globs_json`, `verified_by_json`)
+/// and using a 4-column `WHERE` diff guard so no-op updates cause zero WAL churn.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_adr_epistemic_lifecycle(
+    conn: &Connection,
+    namespace: &str,
+    uid: &str,
+    last_reviewed_at: Option<&str>,
+    contest_status: &str,
+    contest_reason: Option<&str>,
+    revocation_kind: Option<&str>,
+    now_iso: &str,
+) -> rusqlite::Result<Option<AdrEpistemicMetaRecord>> {
+    if !sqlite_table_exists(conn, "adr_epistemic_meta")? {
+        return Ok(None);
+    }
+    let clean_status = validate_contest_status_sql(contest_status)?;
+    let clean_kind = validate_revocation_kind_sql(revocation_kind)?;
+    let clean_lr = last_reviewed_at.map(str::trim).filter(|s| !s.is_empty());
+    let clean_cr = contest_reason.map(str::trim).filter(|s| !s.is_empty());
+
+    let changed = conn.execute(
+        "INSERT INTO adr_epistemic_meta (
+             namespace, uid, last_reviewed_at, contest_status, contest_reason,
+             revocation_kind, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(namespace, uid) DO UPDATE SET
+             last_reviewed_at = excluded.last_reviewed_at,
+             contest_status = excluded.contest_status,
+             contest_reason = excluded.contest_reason,
+             revocation_kind = excluded.revocation_kind,
+             updated_at = excluded.updated_at
+         WHERE adr_epistemic_meta.last_reviewed_at IS NOT excluded.last_reviewed_at
+            OR adr_epistemic_meta.contest_status IS NOT excluded.contest_status
+            OR adr_epistemic_meta.contest_reason IS NOT excluded.contest_reason
+            OR adr_epistemic_meta.revocation_kind IS NOT excluded.revocation_kind",
+        params![
+            namespace,
+            uid,
+            clean_lr,
+            clean_status,
+            clean_cr,
+            clean_kind,
+            now_iso
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+
+    get_adr_epistemic_meta(conn, namespace, uid)
+}
+
+/// Record `revocation_kind` on `adr_epistemic_meta` only when inserting or when currently `NULL`
+/// (preserving an explicit `revocation_kind` already recorded by a lifecycle review). Safe on v5 DBs.
+pub fn set_adr_revocation_kind_if_unset_in_tx(
+    conn: &Connection,
+    namespace: &str,
+    uid: &str,
+    revocation_kind: &str,
+    now_iso: &str,
+) -> rusqlite::Result<Option<AdrEpistemicMetaRecord>> {
+    if !sqlite_table_exists(conn, "adr_epistemic_meta")? {
+        return Ok(None);
+    }
+    let clean_kind = validate_revocation_kind_sql(Some(revocation_kind))?.ok_or_else(|| {
+        msg_err_to_sqlite("revocation_kind must not be empty".to_string())
+    })?;
+    let changed = conn.execute(
+        "INSERT INTO adr_epistemic_meta (
+             namespace, uid, revocation_kind, updated_at
+         ) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(namespace, uid) DO UPDATE SET
+             revocation_kind = excluded.revocation_kind,
+             updated_at = excluded.updated_at
+         WHERE adr_epistemic_meta.revocation_kind IS NULL",
+        params![namespace, uid, clean_kind, now_iso],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_adr_epistemic_meta(conn, namespace, uid)
+}
+
+/// Resolve `revocation_kind` for revoked decisions in `namespace`: reads `adr_epistemic_meta`
+/// when present (`v5` DB safe) and defaults `H8` `PROVISIONAL + DEPRECATED` verified-veto rows
+/// to `"vetoed_security"` when `revocation_kind IS NULL` without altering ordinary `HUMAN_VERIFIED`
+/// rows (`ADR-20261222-9807F7` §3.2).
+pub fn resolve_revocation_kind_map(
+    conn: &Connection,
+    namespace: &str,
+    revoked: &[crate::schema::NodeRecord],
+) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    if revoked.is_empty() {
+        return Ok(out);
+    }
+    if sqlite_table_exists(conn, "adr_epistemic_meta")? {
+        let wanted: std::collections::HashSet<&str> =
+            revoked.iter().map(|r| r.uid.as_str()).collect();
+        let mut stmt = conn.prepare(
+            "SELECT uid, revocation_kind
+             FROM adr_epistemic_meta
+             WHERE namespace = ?1 AND revocation_kind IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![namespace], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (uid, kind) = row?;
+            let clean = kind.trim();
+            if !clean.is_empty() && wanted.contains(uid.as_str()) {
+                out.insert(uid, clean.to_string());
+            }
+        }
+    }
+    for rec in revoked {
+        if !out.contains_key(&rec.uid)
+            && rec.epistemic_status == crate::schema::EpistemicStatus::Provisional
+        {
+            out.insert(rec.uid.clone(), "vetoed_security".to_string());
+        }
+    }
+    Ok(out)
 }

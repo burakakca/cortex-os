@@ -154,6 +154,7 @@ impl CortexCoreBackend {
                 body: r.body,
                 sensitivity: r.sensitivity.as_str().to_string(),
                 superseded_by: r.superseded_by,
+                revocation_kind: r.revocation_kind,
             })
             .collect();
 
@@ -188,6 +189,8 @@ impl CortexCoreBackend {
                     valid_from,
                     review_due: h.review_due,
                     amended_by: h.amended_by,
+                    last_reviewed_at: h.last_reviewed_at,
+                    contest_status: h.contest_status,
                 };
                 if h.total_clauses > 0 || !h.matched_bullet_flags.is_empty() || h.stage1_incomplete {
                     let explicit_uid_mentioned =
@@ -331,6 +334,8 @@ impl CortexCoreBackend {
                         valid_from,
                         review_due: rule.review_due,
                         amended_by,
+                        last_reviewed_at: rule.last_reviewed_at,
+                        contest_status: rule.contest_status,
                     });
                 }
             }

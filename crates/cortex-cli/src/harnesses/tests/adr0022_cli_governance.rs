@@ -233,6 +233,33 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
     assert!(mut_set.contains(&vec!["policy".to_string(), "external-host".to_string()]));
     assert!(mut_set.contains(&vec!["policy".to_string(), "git-local-write".to_string()]));
 
+    // `ADR-20261222-9807F7`: `adr review` is strictly `MutatingForbidden` with zero subcommand or
+    // flag aliases across all modes.
+    assert!(mut_set.contains(&vec!["adr".to_string(), "review".to_string()]));
+    let adr_review_node = find_clap_node(&root, &["adr", "review"])
+        .expect("missing Clap node for `adr review`");
+    assert!(adr_review_node.get_all_aliases().next().is_none());
+    for arg in adr_review_node.get_arguments() {
+        assert!(
+            arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+            "ADR-20261222-9807F7 invariant violated: `adr review` arg `{}` must not declare aliases",
+            arg.get_id()
+        );
+    }
+    for mode_argv in [
+        &["adr", "review", "ADR-0005", "--reaffirm"][..],
+        &["adr", "review", "ADR-0005", "--contest", "--reason", "x"][..],
+        &["adr", "review", "ADR-0005", "--resolve-contest"][..],
+        &["adr", "review", "ADR-0005", "--deprecate"][..],
+        &["adr", "review", "ADR-0005", "--co-sign"][..],
+        &["adr", "review", "--import-ledger"][..],
+    ] {
+        assert!(matches!(
+            classify_cortex_cli_tokens(mode_argv),
+            CortexCliClass::MutatingForbidden(_)
+        ));
+    }
+
     // `ADR-0027`: `grant reauth-session` is strictly `MutatingForbidden` with zero subcommand/flag
     // aliases, and `--allow-subagents` on `grant approve`/`add` is strictly boolean with zero aliases.
     assert!(mut_set.contains(&vec!["grant".to_string(), "reauth-session".to_string()]));

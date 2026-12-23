@@ -46,11 +46,12 @@ pub use adr_frontmatter_lint::{
 pub mod adr_health;
 pub use adr_health::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthReport, AdrHealthSeverity,
-    AdrHealthSummary, CODE_AXIOM_DUPLICATE_ID, CODE_AXIOM_NEAR_DUPLICATE, CODE_AXIOM_UNIT_CONFLICT,
-    DbSyncStatus, OpenRoOutcome, ScipHealthStatus, evaluate_adr_health,
-    open_sqlite_readonly_wal_safe,
+    AdrHealthSummary, CODE_ADR_CONTESTED, CODE_ADR_LIFECYCLE_INVALID, CODE_ADR_LIFECYCLE_UNPINNED,
+    CODE_AXIOM_DUPLICATE_ID, CODE_AXIOM_NEAR_DUPLICATE, CODE_AXIOM_UNIT_CONFLICT, DbSyncStatus,
+    OpenRoOutcome, ScipHealthStatus, evaluate_adr_health, open_sqlite_readonly_wal_safe,
 };
 pub mod adr_id;
+pub mod adr_lifecycle;
 pub mod adr_registry;
 pub mod adr_registry_local;
 pub use adr_registry_local::{LocalAdrLintContext, lint_local_adr_markdown};
@@ -79,6 +80,8 @@ pub mod jsonl_delta;
 pub mod maintainers;
 pub mod md_sync;
 pub mod md_sync_edges;
+pub mod md_sync_lifecycle;
+mod md_sync_lifecycle_h8;
 pub mod orchestrate_core;
 pub mod path_globs;
 pub mod path_policy_glob;
@@ -313,9 +316,10 @@ pub use md_sync::{
     SupersedesAuthorizationContext, adr_frontmatter_signing_digest, compute_adr_body_blake3,
     epistemic_meta_matches_frontmatter, is_adr_edge_authorized_for_pair, parse_markdown_adr,
     stamp_staged_adr_files, sync_adr_amendments_authorized, sync_adr_epistemic_meta_for_node,
-    sync_markdown_dir_readonly, sync_markdown_dir_readonly_with_audit, sync_markdown_file_readonly,
-    sync_markdown_file_readonly_with_audit, sync_supersedes_edges_authorized,
-    sync_supersedes_edges_idempotent,
+    sync_markdown_dir_readonly, sync_markdown_dir_readonly_with_audit,
+    sync_markdown_dir_readonly_with_audit_and_home, sync_markdown_file_readonly,
+    sync_markdown_file_readonly_with_audit, sync_markdown_file_readonly_with_audit_and_home,
+    sync_supersedes_edges_authorized, sync_supersedes_edges_idempotent,
 };
 pub use orchestrate_core::{
     DEFAULT_ORCHESTRATE_MAX_RETRIES, ORCHESTRATE_EXIT_HITL_BYPASS_REVIEW,
@@ -385,12 +389,12 @@ pub use rcu::snapshot_codec::read_verified_snapshot_model_id;
 pub use rcu::{
     ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IVF_ACTIVATION_THRESHOLD,
     IndexedAmendment, IndexedEdge, IndexedEpistemicMeta, IndexedNode, IvfIndex,
-    MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS, PagedAtomicCounter, RcuIndex,
-    SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36,
-    SnapshotEpistemicState, format_amended_by_attr_xml_escaped, format_amended_by_entry,
-    load_or_create_snapshot_key, read_verified_snapshot, recover_rcu_index_from_wal,
-    search_ivf_cosine_top_k_with_floor, search_snapshot_cosine_top_k_with_floor,
-    write_snapshot_atomic, write_verified_snapshot,
+    MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS, NodeLifecycleView, PagedAtomicCounter,
+    RcuIndex, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36,
+    SNAPSHOT_MAGIC_V37, SnapshotEpistemicState, format_amended_by_attr_xml_escaped,
+    format_amended_by_entry, load_or_create_snapshot_key, read_verified_snapshot,
+    recover_rcu_index_from_wal, search_ivf_cosine_top_k_with_floor,
+    search_snapshot_cosine_top_k_with_floor, write_snapshot_atomic, write_verified_snapshot,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use rcu::write_legacy_cxsnap33_snapshot;
@@ -1002,6 +1006,29 @@ impl CortexEngine {
         )
     }
 
+    /// Dirty-buffer safe read-only `.md` file sync with explicit `$CORTEX_HOME` for solo host-pin verification.
+    pub fn sync_markdown_file_with_home(
+        &self,
+        md_path: &Path,
+        namespace: &str,
+        now_iso: &str,
+        cortex_home: Option<&Path>,
+    ) -> anyhow::Result<MdSyncResult> {
+        let c = self.constitution.load_full();
+        let audit_path = self.sibling_events_db_path();
+        sync_markdown_file_readonly_with_audit_and_home(
+            md_path,
+            namespace,
+            &c,
+            &self.cortex_pool,
+            &self.rcu,
+            self.embedder.as_ref(),
+            now_iso,
+            audit_path.as_deref(),
+            cortex_home,
+        )
+    }
+
     /// Dirty-buffer safe read-only directory scan for `.md` ADRs (`AC-02.3`, `M7`).
     pub fn sync_markdown_dir(
         &self,
@@ -1013,6 +1040,29 @@ impl CortexEngine {
         let audit_path = self.sibling_events_db_path();
         sync_markdown_dir_readonly_with_audit(
             dir_path, namespace, &c, &self.cortex_pool, &self.rcu, self.embedder.as_ref(), now_iso, audit_path.as_deref(),
+        )
+    }
+
+    /// Dirty-buffer safe read-only directory scan for `.md` ADRs with explicit `$CORTEX_HOME` for solo host-pin verification.
+    pub fn sync_markdown_dir_with_home(
+        &self,
+        dir_path: &Path,
+        namespace: &str,
+        now_iso: &str,
+        cortex_home: Option<&Path>,
+    ) -> anyhow::Result<Vec<MdSyncResult>> {
+        let c = self.constitution.load_full();
+        let audit_path = self.sibling_events_db_path();
+        sync_markdown_dir_readonly_with_audit_and_home(
+            dir_path,
+            namespace,
+            &c,
+            &self.cortex_pool,
+            &self.rcu,
+            self.embedder.as_ref(),
+            now_iso,
+            audit_path.as_deref(),
+            cortex_home,
         )
     }
 

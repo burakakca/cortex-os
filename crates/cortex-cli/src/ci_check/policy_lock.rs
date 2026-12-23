@@ -53,7 +53,7 @@ pub(super) struct RatchetQuorumCtx<'a> {
     pub(super) candidate_is_worktree: bool,
 }
 
-enum MaintainersLookup {
+pub(super) enum MaintainersLookup {
     Team(MaintainersRegistry),
     SoloMissing,
     Tampered(String),
@@ -63,7 +63,7 @@ enum MaintainersLookup {
 /// on `NotFound` to `<effective_base>:_genesis/maintainers.toml`). Solo mode activates ONLY when
 /// absent (`NotFound` / `GitTreeBlobOutcome::Missing`); any symlink, non-regular object, oversize,
 /// corrupt UTF-8/TOML, or git error fails closed (`ADR-0011` §3).
-fn load_base_maintainers_registry(
+pub(super) fn load_base_maintainers_registry(
     batch: &mut GitBatchBlobReader,
     policy_dir_opt: Option<&Path>,
     effective_base: &str,

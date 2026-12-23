@@ -265,20 +265,21 @@ pub(crate) fn scan_external_decisions_uids_nofollow(
     canon_ws_root: &Path,
     expected_euid: u32,
     strictly_local: bool,
-) -> Result<(HashSet<String>, bool), AdrHealthError> {
+) -> Result<(HashSet<String>, Vec<RawAdrFile>, bool), AdrHealthError> {
     let ext_dir = match verify_subdir_chain_nofollow(
         canon_ws_root,
         &["_cortex", "decisions"],
         expected_euid,
     ) {
         Ok(Some(d)) => d,
-        Ok(None) => return Ok((HashSet::new(), false)),
+        Ok(None) => return Ok((HashSet::new(), Vec::new(), false)),
         Err(AdrHealthError::UsageOrLimit(msg)) if msg.contains("sandbox EPERM") => {
-            return Ok((HashSet::new(), true));
+            return Ok((HashSet::new(), Vec::new(), true));
         }
         Err(e) => return Err(e),
     };
     let mut uids = HashSet::new();
+    let mut raw_files = Vec::new();
     let mut sandbox_restricted = false;
     let mut scanned = 0usize;
     let mut stack: Vec<(PathBuf, usize)> = vec![(ext_dir, 0)];
@@ -356,7 +357,16 @@ pub(crate) fn scan_external_decisions_uids_nofollow(
                 }
                 Err(e) => return Err(e),
             };
+            let rel_path = path
+                .strip_prefix(canon_ws_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             let parsed_opt = parse_markdown_adr(&raw).ok();
+            raw_files.push(RawAdrFile {
+                rel_path,
+                content: Ok(raw),
+            });
             // Fail closed under `cloud_llm`: only expose external decision UIDs/stems when
             // frontmatter explicitly declares `public` or `shareable` sensitivity (`H12`).
             if !strictly_local {
@@ -391,5 +401,6 @@ pub(crate) fn scan_external_decisions_uids_nofollow(
             }
         }
     }
-    Ok((uids, sandbox_restricted))
+    raw_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok((uids, raw_files, sandbox_restricted))
 }

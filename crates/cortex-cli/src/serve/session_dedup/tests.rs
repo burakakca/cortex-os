@@ -26,6 +26,7 @@ fn sample_envelope() -> RecallEnvelopeData {
             body: "Superseded due to injection risk.".into(),
             sensitivity: "shareable".into(),
             superseded_by: None,
+            revocation_kind: None,
         }],
         code_symbols: vec![CodeSymbolItem {
             file_path: "src/db.rs".into(),
@@ -1686,6 +1687,8 @@ fn review_due_flip_with_unchanged_wal_seq_invalidates_full_delivery_dedup() {
             valid_from: Some("2026-01-01T00:00:00Z".to_string()),
             review_due,
             amended_by: Vec::new(),
+            last_reviewed_at: None,
+            contest_status: None,
         }],
         ..RecallEnvelopeData::default()
     };
@@ -1743,6 +1746,8 @@ fn review_due_flip_with_unchanged_wal_seq_invalidates_full_delivery_dedup() {
             valid_from: Some("2026-01-01T00:00:00Z".to_string()),
             review_due,
             amended_by: Vec::new(),
+            last_reviewed_at: None,
+            contest_status: None,
         }],
         ..RecallEnvelopeData::default()
     };

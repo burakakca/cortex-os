@@ -41,11 +41,21 @@ impl RecallResponse {
                     Some(sup) => format!(" superseded_by=\"{}\"", xml_escape(sup)),
                     None => String::new(),
                 };
+                let kind_attr = match rev
+                    .revocation_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(kind) => format!(" revocation_kind=\"{}\"", xml_escape(kind)),
+                    None => String::new(),
+                };
                 buf.push_str(&format!(
-                    "  <revoked uid=\"{}\" since=\"{}\"{}>{}</revoked>\n",
+                    "  <revoked uid=\"{}\" since=\"{}\"{}{}>{}</revoked>\n",
                     xml_escape(&rev.uid),
                     xml_escape(&rev.valid_from),
                     sup_attr,
+                    kind_attr,
                     xml_escape_text(&title_snippet),
                 ));
             }
@@ -74,6 +84,16 @@ impl RecallResponse {
                     buf.push_str(&esc);
                     buf.push(']');
                 }
+            }
+            if let Some(lr_ymd) = hit
+                .last_reviewed_at
+                .as_deref()
+                .and_then(crate::util::extract_iso_ymd_date)
+            {
+                buf.push_str(&format!(" [last_reviewed={lr_ymd}]"));
+            }
+            if hit.contest_status.as_deref() == Some("contested") {
+                buf.push_str(" [CONTESTED]");
             }
             if hit.omitted_clauses > 0 {
                 buf.push_str(&format!(" [omitted_clauses={}]", hit.omitted_clauses));
@@ -177,6 +197,8 @@ mod tests {
                     bullet_uncondensed_flags: Vec::new(),
                     stage1_incomplete: false,
                     amended_by: Vec::new(),
+                    last_reviewed_at: None,
+                    contest_status: None,
                 },
                 RecallNodeHit {
                     uid: "RULE-COMPACT".to_string(),
@@ -199,6 +221,8 @@ mod tests {
                     bullet_uncondensed_flags: Vec::new(),
                     stage1_incomplete: false,
                     amended_by: Vec::new(),
+                    last_reviewed_at: None,
+                    contest_status: None,
                 },
             ],
             revoked_decisions: vec![
@@ -209,6 +233,7 @@ mod tests {
                     sensitivity: Sensitivity::Public,
                     valid_from: "2025-01-01".to_string(),
                     superseded_by: Some("ADR-0006\"<&".to_string()),
+                    revocation_kind: None,
                 },
                 RevokedDecisionHit {
                     uid: "ADR-OLD-2".to_string(),
@@ -217,6 +242,7 @@ mod tests {
                     sensitivity: Sensitivity::Public,
                     valid_from: "2025-02-01".to_string(),
                     superseded_by: None,
+                    revocation_kind: None,
                 },
             ],
             code_symbols: vec![CodeContextSymbolHit {

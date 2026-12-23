@@ -1,12 +1,12 @@
 //! RCU in-memory storage, `H12`-filtered `amended_by` formatting, bidirectional eviction,
-//! `CXSNAP36` binary sub-codec, and WAL recovery helpers for Schema v6 `adr_amendments`
-//! and `adr_epistemic_meta` (`ADR-20261222-BD73E9`).
+//! and WAL recovery helpers for Schema v6 `adr_amendments` and `adr_epistemic_meta`
+//! (`ADR-20261222-BD73E9`, `ADR-20261222-9807F7`).
 
 #![forbid(unsafe_code)]
 
 use crate::db::adr_epistemic_ops::{
     list_active_adr_amendments, list_adr_amendments_since_wal_seq,
-    list_adr_epistemic_meta_since_wal_seq, list_all_adr_epistemic_meta,
+    list_adr_epistemic_meta_since_wal_seq, list_live_adr_epistemic_meta_and_max_wal,
 };
 use crate::rcu::{ActiveSnapshot, CompactionCoordinator, IndexedNode, RcuIndex};
 use crate::schema::StageStatus;
@@ -14,7 +14,6 @@ use crate::schema_v6::{AdrAmendmentOrigin, AdrAmendmentRecord, AdrEpistemicMetaR
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io;
 use std::sync::Arc;
 
 /// Maximum number of active amending ADRs surfaced per target node in `amended_by`.
@@ -22,9 +21,6 @@ pub const MAX_AMENDED_BY_ITEMS: usize = 3;
 
 /// Maximum UTF-8 byte length of the post-XML-escaped `amended_by` attribute value (`ADR-20261222-BD73E9`).
 pub const MAX_AMENDED_BY_ATTR_BYTES: usize = 160;
-
-const MAX_SNAPSHOT_STR_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SNAPSHOT_LIST_ITEMS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedAmendment {
@@ -57,7 +53,27 @@ pub struct IndexedEpistemicMeta {
     pub revisit_if: Vec<String>,
     pub exclude_path_globs: Vec<String>,
     pub verified_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at: Option<String>,
+    #[serde(default = "default_contest_status_none")]
+    pub contest_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contest_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_kind: Option<String>,
     pub wal_seq: u64,
+}
+
+fn default_contest_status_none() -> String {
+    "none".to_string()
+}
+
+/// Snapshot-derived lifecycle summary for a single active recallable node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeLifecycleView {
+    pub review_due: bool,
+    pub last_reviewed_at: Option<String>,
+    pub contest_status: Option<String>,
 }
 
 impl IndexedEpistemicMeta {
@@ -69,6 +85,10 @@ impl IndexedEpistemicMeta {
             revisit_if: rec.revisit_if.clone(),
             exclude_path_globs: rec.exclude_path_globs.clone(),
             verified_by: rec.verified_by.clone(),
+            last_reviewed_at: rec.last_reviewed_at.clone(),
+            contest_status: rec.contest_status.clone(),
+            contest_reason: rec.contest_reason.clone(),
+            revocation_kind: rec.revocation_kind.clone(),
             wal_seq: rec.wal_seq.max(0) as u64,
         }
     }
@@ -78,6 +98,10 @@ impl IndexedEpistemicMeta {
             && self.revisit_if.is_empty()
             && self.exclude_path_globs.is_empty()
             && self.verified_by.is_empty()
+            && self.last_reviewed_at.is_none()
+            && (self.contest_status.is_empty() || self.contest_status == "none")
+            && self.contest_reason.is_none()
+            && self.revocation_kind.is_none()
     }
 }
 
@@ -170,6 +194,19 @@ impl SnapshotEpistemicState {
         }
     }
 
+    pub fn remove_meta(&mut self, namespace: &str, uid: &str) -> bool {
+        self.epistemic_meta
+            .remove(&(namespace.to_string(), uid.to_string()))
+            .is_some()
+    }
+
+    pub fn evict_node_meta(&mut self, namespace: Option<&str>, uid: &str) -> bool {
+        let before = self.epistemic_meta.len();
+        self.epistemic_meta
+            .retain(|(ns, u), _| !(u == uid && namespace.is_none_or(|want| ns == want)));
+        self.epistemic_meta.len() != before
+    }
+
     pub fn load_all_from_conn(conn: &Connection) -> rusqlite::Result<(Self, u64)> {
         let mut state = Self::default();
         let mut max_wal = 0u64;
@@ -177,8 +214,9 @@ impl SnapshotEpistemicState {
             max_wal = max_wal.max(rec.wal_seq.max(0) as u64);
             state.insert_amendment(IndexedAmendment::from_record(&rec));
         }
-        for rec in list_all_adr_epistemic_meta(conn)? {
-            max_wal = max_wal.max(rec.wal_seq.max(0) as u64);
+        let (live_metas, meta_max_wal) = list_live_adr_epistemic_meta_and_max_wal(conn)?;
+        max_wal = max_wal.max(meta_max_wal);
+        for rec in live_metas {
             state.upsert_meta(IndexedEpistemicMeta::from_record(&rec));
         }
         Ok((state, max_wal))
@@ -299,6 +337,33 @@ impl ActiveSnapshot {
             .unwrap_or(&[])
     }
 
+    /// Resolve review-horizon status (`max(valid_from, last_reviewed_at)`), `last_reviewed_at`,
+    /// and active `contest_status` (`Some("contested")` only when contested) for a live node.
+    pub fn node_lifecycle_for(
+        &self,
+        namespace: &str,
+        uid: &str,
+        valid_from: &str,
+        horizon_days: i64,
+        now_iso_opt: Option<&str>,
+    ) -> NodeLifecycleView {
+        let meta = self.epistemic_meta_for(namespace, uid);
+        let last_reviewed_at = meta.and_then(|m| m.last_reviewed_at.clone());
+        let contest_status =
+            meta.and_then(|m| (m.contest_status == "contested").then(|| "contested".to_string()));
+        let review_due = crate::retrieval::normative_rescue::is_review_horizon_due_with_last_reviewed(
+            valid_from,
+            last_reviewed_at.as_deref(),
+            horizon_days,
+            now_iso_opt,
+        );
+        NodeLifecycleView {
+            review_due,
+            last_reviewed_at,
+            contest_status,
+        }
+    }
+
     /// Return active incoming `adr_amendments` for `(namespace, dst_uid)` whose amending source
     /// node is live-recallable and permitted under `effective_egress` (`H12` privacy wall),
     /// ordered deterministically by `(valid_from DESC, wal_seq DESC, src_uid ASC)`.
@@ -379,11 +444,17 @@ impl RcuIndex {
     }
 
     /// Apply an `adr_epistemic_meta` row mutation to the live `ActiveSnapshot` and advance `wal_seq`.
+    /// Caches metadata strictly for live recallable nodes while unconditionally advancing `last_wal_seq`
+    /// so `QueryLruCache` invalidates even for deprecated nodes (`ADR-20261222-9807F7` §3.1).
     pub fn apply_epistemic_meta_mutation(&self, rec: &AdrEpistemicMetaRecord) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         let snap = self.snapshot.load_full();
         let mut next_ep = (*snap.epistemic).clone();
-        next_ep.upsert_meta(IndexedEpistemicMeta::from_record(rec));
+        if snap.get_live_node_in_namespace(&rec.namespace, &rec.uid).is_some() {
+            next_ep.upsert_meta(IndexedEpistemicMeta::from_record(rec));
+        } else {
+            let _ = next_ep.remove_meta(&rec.namespace, &rec.uid);
+        }
         let target_wal = coord
             .record_visible_wal(rec.wal_seq.max(0) as u64)
             .unwrap_or(snap.last_wal_seq);
@@ -400,8 +471,8 @@ impl RcuIndex {
         self.snapshot.store(Arc::new(updated));
     }
 
-    /// Evict both outgoing and incoming amendments touching `uid` from `self.snapshot` under
-    /// `coord` lock, publishing a shallow clone unconditionally whenever any amendment entry
+    /// Evict both outgoing/incoming amendments AND cached `epistemic_meta` touching `uid` from
+    /// `self.snapshot` under `coord` lock, publishing a shallow clone whenever any epistemic entry
     /// was removed (and advancing `last_wal_seq` whenever `record_visible_wal` permits).
     pub(super) fn evict_amendments_for_node_locked(
         &self,
@@ -413,8 +484,9 @@ impl RcuIndex {
         let snap = self.snapshot.load_full();
         let pub_wal = coord.record_visible_wal(wal_seq);
         let mut next_ep = (*snap.epistemic).clone();
-        let removed = next_ep.evict_node_amendments(namespace, uid);
-        if removed {
+        let removed_am = next_ep.evict_node_amendments(namespace, uid);
+        let removed_meta = next_ep.evict_node_meta(namespace, uid);
+        if removed_am || removed_meta {
             let target_wal = pub_wal.unwrap_or(snap.last_wal_seq);
             let mut updated = Self::shallow_clone_snapshot(
                 &snap,
@@ -446,210 +518,4 @@ impl RcuIndex {
         }
         Ok(())
     }
-}
-
-fn put_str_v36(buf: &mut Vec<u8>, s: &str) -> io::Result<()> {
-    let len = u32::try_from(s.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "snapshot string > u32::MAX"))?;
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(s.as_bytes());
-    Ok(())
-}
-
-fn put_str_vec_v36(buf: &mut Vec<u8>, items: &[String]) -> io::Result<()> {
-    let count = u32::try_from(items.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "snapshot list > u32::MAX"))?;
-    buf.extend_from_slice(&count.to_le_bytes());
-    for item in items {
-        put_str_v36(buf, item)?;
-    }
-    Ok(())
-}
-
-fn read_bytes_v36<'a>(buf: &'a [u8], cursor: &mut usize, n: usize) -> io::Result<&'a [u8]> {
-    let end = cursor
-        .checked_add(n)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot cursor overflow"))?;
-    if end > buf.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin truncated epistemic payload",
-        ));
-    }
-    let slice = &buf[*cursor..end];
-    *cursor = end;
-    Ok(slice)
-}
-
-fn read_u8_v36(buf: &[u8], cursor: &mut usize) -> io::Result<u8> {
-    Ok(read_bytes_v36(buf, cursor, 1)?[0])
-}
-
-fn read_u32_v36(buf: &[u8], cursor: &mut usize) -> io::Result<u32> {
-    let b = read_bytes_v36(buf, cursor, 4)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-fn read_u64_v36(buf: &[u8], cursor: &mut usize) -> io::Result<u64> {
-    let b = read_bytes_v36(buf, cursor, 8)?;
-    Ok(u64::from_le_bytes(b.try_into().unwrap()))
-}
-
-fn read_str_v36(buf: &[u8], cursor: &mut usize) -> io::Result<String> {
-    let len = read_u32_v36(buf, cursor)? as usize;
-    if len > MAX_SNAPSHOT_STR_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin string exceeds safety cap",
-        ));
-    }
-    let raw = read_bytes_v36(buf, cursor, len)?;
-    std::str::from_utf8(raw)
-        .map(ToOwned::to_owned)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn read_str_vec_v36(buf: &[u8], cursor: &mut usize) -> io::Result<Vec<String>> {
-    let count = read_u32_v36(buf, cursor)? as usize;
-    if count > MAX_SNAPSHOT_LIST_ITEMS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin epistemic list count exceeds cap",
-        ));
-    }
-    let remaining = buf.len().saturating_sub(*cursor);
-    if count.saturating_mul(4) > remaining {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin declared epistemic list count exceeds payload length",
-        ));
-    }
-    let mut out = Vec::with_capacity(count.min(256));
-    for _ in 0..count {
-        out.push(read_str_v36(buf, cursor)?);
-    }
-    Ok(out)
-}
-
-/// Deterministic `CXSNAP36` binary sub-encoder for active `adr_amendments` and `adr_epistemic_meta`.
-pub(crate) fn encode_epistemic_state_v36(
-    buf: &mut Vec<u8>,
-    state: &SnapshotEpistemicState,
-) -> io::Result<()> {
-    let mut amendments: Vec<&IndexedAmendment> = state
-        .amendments_by_src
-        .values()
-        .flat_map(|v| v.iter())
-        .collect();
-    amendments.sort_by(|a, b| {
-        a.namespace
-            .cmp(&b.namespace)
-            .then_with(|| a.src_uid.cmp(&b.src_uid))
-            .then_with(|| a.dst_uid.cmp(&b.dst_uid))
-    });
-    let am_count = u32::try_from(amendments.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "amendment count > u32::MAX"))?;
-    buf.extend_from_slice(&am_count.to_le_bytes());
-    for am in amendments {
-        put_str_v36(buf, &am.namespace)?;
-        put_str_v36(buf, &am.src_uid)?;
-        put_str_v36(buf, &am.dst_uid)?;
-        buf.push(match am.origin {
-            AdrAmendmentOrigin::Frontmatter => 0,
-            AdrAmendmentOrigin::CliDb => 1,
-        });
-        put_str_v36(buf, &am.valid_from)?;
-        buf.extend_from_slice(&am.wal_seq.to_le_bytes());
-    }
-
-    let mut metas: Vec<&IndexedEpistemicMeta> = state.epistemic_meta.values().collect();
-    metas.sort_by(|a, b| a.namespace.cmp(&b.namespace).then_with(|| a.uid.cmp(&b.uid)));
-    let meta_count = u32::try_from(metas.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "epistemic count > u32::MAX"))?;
-    buf.extend_from_slice(&meta_count.to_le_bytes());
-    for m in metas {
-        put_str_v36(buf, &m.namespace)?;
-        put_str_v36(buf, &m.uid)?;
-        put_str_vec_v36(buf, &m.assumptions)?;
-        put_str_vec_v36(buf, &m.revisit_if)?;
-        put_str_vec_v36(buf, &m.exclude_path_globs)?;
-        put_str_vec_v36(buf, &m.verified_by)?;
-        buf.extend_from_slice(&m.wal_seq.to_le_bytes());
-    }
-    Ok(())
-}
-
-/// Bounded `CXSNAP36` binary sub-decoder for active `adr_amendments` and `adr_epistemic_meta`.
-pub(crate) fn decode_epistemic_state_v36(
-    body: &[u8],
-    cursor: &mut usize,
-) -> io::Result<SnapshotEpistemicState> {
-    let mut state = SnapshotEpistemicState::default();
-    let am_count = read_u32_v36(body, cursor)? as usize;
-    let remaining = body.len().saturating_sub(*cursor);
-    let min_am_bytes = am_count
-        .checked_mul(25)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "amendment count overflow"))?;
-    if min_am_bytes > remaining {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin declared amendment count exceeds payload length",
-        ));
-    }
-    for _ in 0..am_count {
-        let namespace = read_str_v36(body, cursor)?;
-        let src_uid = read_str_v36(body, cursor)?;
-        let dst_uid = read_str_v36(body, cursor)?;
-        let origin = match read_u8_v36(body, cursor)? {
-            0 => AdrAmendmentOrigin::Frontmatter,
-            1 => AdrAmendmentOrigin::CliDb,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid amendment origin tag in CXSNAP36",
-                ));
-            }
-        };
-        let valid_from = read_str_v36(body, cursor)?;
-        let wal_seq = read_u64_v36(body, cursor)?;
-        state.insert_amendment(IndexedAmendment {
-            namespace,
-            src_uid,
-            dst_uid,
-            origin,
-            valid_from,
-            wal_seq,
-        });
-    }
-
-    let meta_count = read_u32_v36(body, cursor)? as usize;
-    let remaining_after_am = body.len().saturating_sub(*cursor);
-    let min_meta_bytes = meta_count
-        .checked_mul(32)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "epistemic meta count overflow"))?;
-    if min_meta_bytes > remaining_after_am {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin declared epistemic_meta count exceeds payload length",
-        ));
-    }
-    for _ in 0..meta_count {
-        let namespace = read_str_v36(body, cursor)?;
-        let uid = read_str_v36(body, cursor)?;
-        let assumptions = read_str_vec_v36(body, cursor)?;
-        let revisit_if = read_str_vec_v36(body, cursor)?;
-        let exclude_path_globs = read_str_vec_v36(body, cursor)?;
-        let verified_by = read_str_vec_v36(body, cursor)?;
-        let wal_seq = read_u64_v36(body, cursor)?;
-        state.upsert_meta(IndexedEpistemicMeta {
-            namespace,
-            uid,
-            assumptions,
-            revisit_if,
-            exclude_path_globs,
-            verified_by,
-            wal_seq,
-        });
-    }
-    Ok(state)
 }

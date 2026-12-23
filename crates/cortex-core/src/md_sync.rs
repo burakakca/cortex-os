@@ -129,7 +129,7 @@ pub struct ParsedAdrDocument {
 
 /// Extract the raw Markdown body slice after optional `--- ... ---` YAML frontmatter
 /// without stripping trailing newlines, matching `cortex-cli/src/adr.rs::split_markdown_frontmatter`.
-fn raw_body_after_frontmatter(raw_md: &str) -> &str {
+pub fn raw_body_after_frontmatter(raw_md: &str) -> &str {
     let normalized = raw_md.strip_prefix('\u{feff}').unwrap_or(raw_md);
     let mut lines_iter = normalized.split_inclusive('\n');
     let Some(first_line) = lines_iter.next() else {
@@ -446,7 +446,7 @@ pub fn sync_markdown_file_readonly_with_audit(
     now_iso: &str,
     audit_ledger_path: Option<&Path>,
 ) -> anyhow::Result<MdSyncResult> {
-    let (res, _) = sync_markdown_file_readonly_inner(
+    sync_markdown_file_readonly_with_audit_and_home(
         md_path,
         namespace,
         constitution,
@@ -455,6 +455,34 @@ pub fn sync_markdown_file_readonly_with_audit(
         embedder,
         now_iso,
         audit_ledger_path,
+        None,
+    )
+}
+
+/// Audit- and solo-lifecycle-pin-enabled variant of [`sync_markdown_file_readonly`].
+#[allow(clippy::too_many_arguments)]
+pub fn sync_markdown_file_readonly_with_audit_and_home(
+    md_path: &Path,
+    namespace: &str,
+    constitution: &Constitution,
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    now_iso: &str,
+    audit_ledger_path: Option<&Path>,
+    cortex_home: Option<&Path>,
+) -> anyhow::Result<MdSyncResult> {
+    let (res, _, _) = sync_markdown_file_readonly_inner(
+        md_path,
+        namespace,
+        constitution,
+        cortex_pool,
+        rcu,
+        embedder,
+        now_iso,
+        audit_ledger_path,
+        cortex_home,
+        None,
     )?;
     Ok(res)
 }
@@ -481,7 +509,13 @@ fn sync_markdown_file_readonly_inner(
     embedder: &dyn Embedder,
     now_iso: &str,
     audit_ledger_path: Option<&Path>,
-) -> anyhow::Result<(MdSyncResult, Option<DeferredEdgeSync>)> {
+    cortex_home: Option<&Path>,
+    dir_ctx: Option<&crate::md_sync_lifecycle::MdSyncDirContext>,
+) -> anyhow::Result<(
+    MdSyncResult,
+    Option<DeferredEdgeSync>,
+    Option<crate::md_sync_lifecycle::DeferredLifecycleSupersedes>,
+)> {
     let raw_md = read_markdown_readonly_nofollow(md_path)?;
     let parsed = parse_markdown_adr(&raw_md).map_err(anyhow::Error::msg)?;
     let fm = parsed.frontmatter;
@@ -567,6 +601,7 @@ fn sync_markdown_file_readonly_inner(
     let mut hitl_allows_promotion = false;
     let mut policy_lock_for_file: Option<PolicyLockfile> = None;
     let mut maintainers_for_file: Option<MaintainersRegistry> = None;
+    let mut verified_body_stamp_lower: Option<String> = None;
 
     let existing_is_hv = existing_opt
         .as_ref()
@@ -582,25 +617,31 @@ fn sync_markdown_file_readonly_inner(
         || existing_is_hv
         || has_veto_sig_entry
     {
-        policy_lock_for_file = match find_ancestor_policy_lock_nofollow(md_path) {
-            Ok(lock) => lock,
-            Err(msg) => anyhow::bail!("{msg}"),
-        };
-        maintainers_for_file = find_ancestor_maintainers_nofollow(md_path)?;
+        if let Some(ctx) = dir_ctx {
+            policy_lock_for_file = ctx.policy_lock.clone();
+            maintainers_for_file = ctx.maintainers.clone();
+        } else {
+            policy_lock_for_file = match find_ancestor_policy_lock_nofollow(md_path) {
+                Ok(lock) => lock,
+                Err(msg) => anyhow::bail!("{msg}"),
+            };
+            maintainers_for_file = find_ancestor_maintainers_nofollow(md_path)?;
+        }
     }
 
+    let lock_quorum_floor = policy_lock_for_file
+        .as_ref()
+        .map(|lock| effective_quorum_floor(&lock.effective_controls, is_high_risk))
+        .unwrap_or(1);
+    let scope_target = DecisionScopeTarget {
+        path_globs: &frontmatter_globs,
+        risk_tags: &fm.risk_tags,
+        is_high_risk,
+        is_constitutional,
+    };
+
     if claimed == EpistemicStatus::HumanVerified || has_veto_sig_entry {
-        let lock_quorum_floor = policy_lock_for_file
-            .as_ref()
-            .map(|lock| effective_quorum_floor(&lock.effective_controls, is_high_risk))
-            .unwrap_or(1);
         let maintainers_opt = maintainers_for_file.as_ref();
-        let scope_target = DecisionScopeTarget {
-            path_globs: &frontmatter_globs,
-            risk_tags: &fm.risk_tags,
-            is_high_risk,
-            is_constitutional,
-        };
 
         let sb = fm.stamped_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let cs = fm.cortex_stamp.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -643,6 +684,7 @@ fn sync_markdown_file_readonly_inner(
                     || constant_time_eq(stripped_nl_blake3.as_bytes(), stamp_lower.as_bytes())
                     || constant_time_eq(trimmed_blake3.as_bytes(), stamp_lower.as_bytes()));
             if hash_matches {
+                verified_body_stamp_lower = Some(stamp_lower.clone());
                 Some(stamp_lower)
             } else {
                 if claimed == EpistemicStatus::HumanVerified {
@@ -806,7 +848,63 @@ fn sync_markdown_file_readonly_inner(
     let reversibility = fm.reversibility.unwrap_or(Reversibility::TwoWayDoor);
     let review_horizon_days = fm.review_horizon_days.unwrap_or(180).max(1);
 
+    // Check verified `_cortex/adr_lifecycle.json` BEFORE active neural embedding / RCU upsert.
+    let verified_lifecycle_opt =
+        crate::md_sync_lifecycle::resolve_verified_lifecycle_entry_for_file(
+            md_path,
+            &uid,
+            &fm,
+            verified_body_stamp_lower.as_deref(),
+            &scope_target,
+            lock_quorum_floor,
+            maintainers_for_file.as_ref(),
+            &verified_vetoers,
+            now_iso,
+            cortex_home,
+            dir_ctx,
+        )?;
+    if let Some(ref matched) = verified_lifecycle_opt
+        && matched.entry.status == crate::adr_lifecycle::AdrLifecycleStatus::Deprecated
+        && !is_constitutional
+    {
+        let (dep_node, deferred_lc) = if adr_vetoed {
+            let veto_pairs: Vec<(String, Option<String>)> = verified_vetoers
+                .iter()
+                .map(|v| (v.clone(), find_veto_signature_for_signer(&fm, v).map(ToOwned::to_owned)))
+                .collect();
+            crate::md_sync_lifecycle::apply_verified_lifecycle_veto_h8(
+                &mut conn, rcu, namespace, &uid, &title, &body, node_type, reversibility,
+                fm.sensitivity, &valid_from, review_horizon_days, embedder.model_id(),
+                matched, &veto_pairs, now_iso, audit_ledger_path,
+            )?
+        } else {
+            crate::md_sync_lifecycle::apply_verified_lifecycle_deprecation(
+                &mut conn, rcu, namespace, &uid, &title, &body, node_type, reversibility,
+                fm.sensitivity, &valid_from, review_horizon_days, embedder.model_id(),
+                matched, now_iso, audit_ledger_path,
+            )?
+        };
+        let eff_epistemic = dep_node.epistemic_status;
+        return Ok((
+            MdSyncResult {
+                node: dep_node,
+                claimed_epistemic_status: claimed,
+                effective_epistemic_status: eff_epistemic,
+                downgraded_to_provisional: eff_epistemic == EpistemicStatus::Provisional,
+            },
+            None,
+            deferred_lc,
+        ));
+    }
+
     let node_rec = if let Some(existing) = existing_opt {
+        let preserve_verified_deprecated = existing.epistemic_status
+            == EpistemicStatus::HumanVerified
+            && existing.stage_status == StageStatus::Deprecated
+            && existing.title == title
+            && existing.body == body
+            && !adr_vetoed
+            && !signature_invalid;
         let promo_ts = if valid_from.as_str() > existing.valid_from.as_str() {
             Some(valid_from.as_str())
         } else if now_iso > existing.valid_from.as_str() {
@@ -886,6 +984,7 @@ fn sync_markdown_file_readonly_inner(
             )?;
             promoted
         } else if existing.epistemic_status == EpistemicStatus::HumanVerified
+            && !preserve_verified_deprecated
             && (adr_vetoed || effective == EpistemicStatus::Provisional)
         {
             // `H8` (`ADR-0005` §2.1): Atomically downgrade an already-synced `HUMAN_VERIFIED` ADR
@@ -995,6 +1094,13 @@ fn sync_markdown_file_readonly_inner(
                          change_reason = ?4
                      WHERE namespace = ?1 AND uid = ?2",
                     rusqlite::params![namespace, uid, downgrade_ts, change_reason],
+                )?;
+                let _ = crate::db::adr_epistemic_ops::set_adr_revocation_kind_if_unset_in_tx(
+                    &tx,
+                    namespace,
+                    &uid,
+                    "vetoed_security",
+                    &downgrade_ts,
                 )?;
             } else {
                 db::record_hitl_approval(
@@ -1199,6 +1305,14 @@ fn sync_markdown_file_readonly_inner(
         let _ = sync_adr_epistemic_meta_for_node(&conn, rcu, &node_rec, &fm, now_iso)?;
     }
 
+    let deferred_lifecycle_sup = if let Some(ref matched) = verified_lifecycle_opt {
+        crate::md_sync_lifecycle::apply_verified_lifecycle_post_sync(
+            &conn, rcu, &node_rec, matched, now_iso,
+        )?
+    } else {
+        None
+    };
+
     let deferred = if edges_and_meta_authorized && (!fm.supersedes.is_empty() || !fm.amends.is_empty()) {
         Some(DeferredEdgeSync {
             node: node_rec.clone(),
@@ -1223,6 +1337,7 @@ fn sync_markdown_file_readonly_inner(
             downgraded_to_provisional: downgraded,
         },
         deferred,
+        deferred_lifecycle_sup,
     ))
 }
 
@@ -1236,7 +1351,7 @@ pub fn sync_markdown_dir_readonly(
     embedder: &dyn Embedder,
     now_iso: &str,
 ) -> anyhow::Result<Vec<MdSyncResult>> {
-    sync_markdown_dir_readonly_with_audit(
+    sync_markdown_dir_readonly_with_audit_and_home(
         dir_path,
         namespace,
         constitution,
@@ -1244,6 +1359,7 @@ pub fn sync_markdown_dir_readonly(
         rcu,
         embedder,
         now_iso,
+        None,
         None,
     )
 }
@@ -1259,6 +1375,32 @@ pub fn sync_markdown_dir_readonly_with_audit(
     embedder: &dyn Embedder,
     now_iso: &str,
     audit_ledger_path: Option<&Path>,
+) -> anyhow::Result<Vec<MdSyncResult>> {
+    sync_markdown_dir_readonly_with_audit_and_home(
+        dir_path,
+        namespace,
+        constitution,
+        cortex_pool,
+        rcu,
+        embedder,
+        now_iso,
+        audit_ledger_path,
+        None,
+    )
+}
+
+/// Audit- and solo-lifecycle-pin-enabled variant of [`sync_markdown_dir_readonly`].
+#[allow(clippy::too_many_arguments)]
+pub fn sync_markdown_dir_readonly_with_audit_and_home(
+    dir_path: &Path,
+    namespace: &str,
+    constitution: &Constitution,
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    now_iso: &str,
+    audit_ledger_path: Option<&Path>,
+    cortex_home: Option<&Path>,
 ) -> anyhow::Result<Vec<MdSyncResult>> {
     match fs::symlink_metadata(dir_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1288,10 +1430,19 @@ pub fn sync_markdown_dir_readonly_with_audit(
     }
     md_paths.sort();
 
+    let dir_ctx = if let Some(probe) = md_paths.first() {
+        let dir_lock = find_ancestor_policy_lock_nofollow(probe).map_err(anyhow::Error::msg)?;
+        let dir_maint = find_ancestor_maintainers_nofollow(probe)?;
+        Some(crate::md_sync_lifecycle::MdSyncDirContext::load_for_dir(dir_path, dir_lock, dir_maint, cortex_home)?)
+    } else {
+        None
+    };
+
     let mut results = Vec::with_capacity(md_paths.len());
     let mut deferred_edges: Vec<DeferredEdgeSync> = Vec::new();
+    let mut deferred_lc_supersedes = Vec::new();
     for p in md_paths {
-        let (res, deferred_opt) = sync_markdown_file_readonly_inner(
+        let (res, deferred_opt, deferred_lc_opt) = sync_markdown_file_readonly_inner(
             &p,
             namespace,
             constitution,
@@ -1300,6 +1451,8 @@ pub fn sync_markdown_dir_readonly_with_audit(
             embedder,
             now_iso,
             audit_ledger_path,
+            cortex_home,
+            dir_ctx.as_ref(),
         )?;
         if let Some(deferred) = deferred_opt
             && !res.downgraded_to_provisional
@@ -1315,12 +1468,15 @@ pub fn sync_markdown_dir_readonly_with_audit(
         {
             deferred_edges.push(deferred);
         }
+        if let Some(lc_sup) = deferred_lc_opt {
+            deferred_lc_supersedes.push(lc_sup);
+        }
         results.push(res);
     }
 
     // Second idempotent pass so ADRs referencing target UIDs ingested later in directory order
-    // connect both `SUPERSEDES` and `adr_amendments` edges while enforcing `src ∪ dst` RBAC.
-    if !deferred_edges.is_empty() {
+    // connect `SUPERSEDES`, `adr_amendments`, and lifecycle `superseded_by` edges cleanly.
+    if !deferred_edges.is_empty() || !deferred_lc_supersedes.is_empty() {
         let conn = cortex_pool.acquire()?;
         for item in deferred_edges {
             let auth_ctx = SupersedesAuthorizationContext {
@@ -1351,6 +1507,13 @@ pub fn sync_markdown_dir_readonly_with_audit(
                     &auth_ctx,
                 )?;
             }
+        }
+        if !deferred_lc_supersedes.is_empty() {
+            crate::md_sync_lifecycle::reconcile_deferred_lifecycle_supersedes(
+                &conn,
+                rcu,
+                &deferred_lc_supersedes,
+            )?;
         }
     }
 

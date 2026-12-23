@@ -260,14 +260,15 @@ pub(crate) fn evaluate_adr_stamp_collision_on_conn(
         )
         .map_err(|e| CollisionError::Storage(format!("SQLite epistemic meta lookup failed: {e}")))?
         {
-            Some(meta) => {
+            Some(meta) if !meta.is_empty_frontmatter_meta() => {
                 meta.assumptions != incoming.assumptions
                     || meta.revisit_if != incoming.revisit_if
                     || meta.exclude_path_globs != incoming.exclude_path_globs
                     || meta.verified_by != incoming.verified_by
             }
-            // Initial backfill when no `adr_epistemic_meta` row exists yet does not require `--allow-restamp`.
-            None => false,
+            // Initial frontmatter-list backfill (no row yet, or lifecycle-only row from `adr review`)
+            // does not require `--allow-restamp`.
+            Some(_) | None => false,
         }
     } else {
         false
@@ -449,6 +450,9 @@ pub(crate) fn downgrade_existing_verified_node_on_tx(
              WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?5",
             params![current.namespace, current.uid, demote_ts, reason, current.rev_seq],
         ).map_err(|e| e.to_string())?;
+        let _ = cortex_core::db::adr_epistemic_ops::set_adr_revocation_kind_if_unset_in_tx(
+            tx, &current.namespace, &current.uid, "vetoed_security", &demote_ts,
+        );
     } else {
         tx.execute(
             "UPDATE nodes SET epistemic_status = 'PROVISIONAL',

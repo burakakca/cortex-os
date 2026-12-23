@@ -10,8 +10,8 @@ use super::types::{
 };
 #[cfg(test)]
 use super::types::{
-    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_RULE_PACK_V1_1_SIG_PREFIX,
-    TEST_RING_SIG_PREFIX, TEST_RING_VETO_SIG_PREFIX,
+    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_LIFECYCLE_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX,
+    TEST_RING_RULE_PACK_V1_1_SIG_PREFIX, TEST_RING_SIG_PREFIX, TEST_RING_VETO_SIG_PREFIX,
 };
 #[cfg(test)]
 use crate::ipc_auth::constant_time_eq;
@@ -245,7 +245,7 @@ pub fn sign_rule_pack_v1_1_test_ring(
     )
 }
 
-fn sign_payload_ssh_keygen(
+pub(crate) fn sign_payload_ssh_keygen(
     privkey_path: &Path,
     namespace: &str,
     payload: &str,
@@ -406,6 +406,7 @@ pub(crate) fn extract_embedded_signer_id(sig_trimmed: &str) -> Option<&str> {
         TEST_RING_VETO_SIG_PREFIX,
         TEST_RING_HITL_REJECT_SIG_PREFIX,
         TEST_RING_RULE_PACK_V1_1_SIG_PREFIX,
+        TEST_RING_LIFECYCLE_SIG_PREFIX,
     ] {
         if let Some(rest) = sig_trimmed.strip_prefix(prefix) {
             return rest.split_once(':').map(|(id, _)| id.trim()).filter(|s| !s.is_empty());

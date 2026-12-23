@@ -107,7 +107,24 @@ pub(super) fn fallback_revoked_version_tag(revoked: &RevokedDecisionItem) -> u64
         revoked.title.as_bytes(),
         revoked.body.as_bytes(),
         revoked.sensitivity.as_bytes(),
+        revoked.superseded_by.as_deref().unwrap_or("").as_bytes(),
+        revoked.revocation_kind.as_deref().unwrap_or("").as_bytes(),
     ])
+}
+
+/// Combine optional `node_wal_seqs` with [`fallback_revoked_version_tag`] so changes to
+/// `superseded_by` or `revocation_kind` ALWAYS invalidate `sent_revoked`, even when `wal_seq > 0`.
+pub(super) fn revoked_dedup_version_tag(
+    revoked: &RevokedDecisionItem,
+    node_wal_seqs: &HashMap<String, u64>,
+) -> u64 {
+    let wal_seq = node_wal_seqs.get(&revoked.uid).copied().unwrap_or(0);
+    let content_tag = fallback_revoked_version_tag(revoked);
+    if wal_seq > 0 {
+        hash_u64_nonzero(&[&wal_seq.to_le_bytes(), &content_tag.to_le_bytes()])
+    } else {
+        content_tag
+    }
 }
 
 /// Per-symbol session dedup state distinguishing full deliveries from header-only or

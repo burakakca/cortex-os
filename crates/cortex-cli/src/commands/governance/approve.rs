@@ -571,6 +571,19 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                     rec.sensitivity,
                     locked_egress_mode,
                 );
+            } else if pre_row.requested_action == "DEPRECATE" && registry_opt.is_some() {
+                crate::commands::adr_review_helpers::handle_post_supersede_or_approve_ledger_sync(
+                    &ws,
+                    true,
+                    &rec.uid,
+                    rec.sensitivity == Sensitivity::LocalOnly,
+                    rec.epistemic_status == cortex_core::EpistemicStatus::Constitutional,
+                    recorded_supersedes,
+                    false,
+                    Some(&reason),
+                    &apply_ts,
+                    args.json,
+                );
             }
             if args.json {
                 println!(

@@ -6,9 +6,12 @@
 use super::workspace_files::{GitCaptureOutcome, WorkspaceContext, run_git_bounded_capture};
 use super::{
     AdrHealthConfig, AdrHealthFinding, AdrHealthSeverity, CODE_ADR_CHURN_STALE,
-    CODE_ADR_REVIEW_DUE, ParsedLocalAdr, adr_effective_globs_match_path,
+    CODE_ADR_REVIEW_DUE, GlobExpansion, ParsedLocalAdr, expand_normalized_glob,
 };
+use crate::critic::glob_matches_path;
+use crate::retrieval::normative_rescue::effective_review_anchor_iso;
 use crate::util::{extract_iso_ymd_date, parse_canonical_utc_sort_key, parse_iso_epoch_days};
+use std::collections::HashMap;
 use std::time::Duration;
 
 const DEFAULT_REVIEW_HORIZON_DAYS: i64 = 180;
@@ -87,6 +90,7 @@ fn parse_git_log_commits(bytes: &[u8]) -> Vec<CommitFiles> {
 pub(crate) fn check_review_and_churn(
     adrs: &[ParsedLocalAdr],
     ws_ctx: &WorkspaceContext,
+    last_reviewed_by_upper: &HashMap<String, String>,
     config: &AdrHealthConfig,
 ) -> ChurnOutcome {
     let mut findings = Vec::new();
@@ -111,9 +115,14 @@ pub(crate) fn check_review_and_churn(
         if !adr.is_active_sealed {
             continue;
         }
-        let Some(anchor_iso) = anchor_iso_for_adr(adr) else {
+        let Some(base_anchor_iso) = anchor_iso_for_adr(adr) else {
             continue;
         };
+        let lr_opt = last_reviewed_by_upper
+            .get(&adr.uid.to_ascii_uppercase())
+            .map(String::as_str);
+        let (anchor_iso, anchored_to_review) =
+            effective_review_anchor_iso(base_anchor_iso, lr_opt, Some(&config.now_iso));
         let Some(anchor_days) = parse_iso_epoch_days(anchor_iso) else {
             continue;
         };
@@ -127,6 +136,11 @@ pub(crate) fn check_review_and_churn(
             && age_days >= horizon
         {
             let ymd = extract_iso_ymd_date(anchor_iso).unwrap_or(anchor_iso);
+            let anchor_label = if anchored_to_review {
+                "last_reviewed_at"
+            } else {
+                "valid_from"
+            };
             findings.push(AdrHealthFinding {
                 code: CODE_ADR_REVIEW_DUE.to_string(),
                 severity: AdrHealthSeverity::Warning,
@@ -134,7 +148,7 @@ pub(crate) fn check_review_and_churn(
                 related_uid: None,
                 path: Some(adr.rel_path.clone()),
                 message: format!(
-                    "review horizon reached (valid_from={ymd}, age={age_days}d >= horizon={horizon}d)"
+                    "review horizon reached ({anchor_label}={ymd}, age={age_days}d >= horizon={horizon}d)"
                 ),
             });
         }
@@ -189,16 +203,33 @@ pub(crate) fn check_review_and_churn(
                     git_log_truncated = true;
                 }
                 for cand in churn_candidates {
+                    // Pre-expand include & exclude globs once per ADR before scanning commits/files.
+                    let inc_pats: Vec<String> = cand
+                        .adr
+                        .path_globs
+                        .iter()
+                        .flat_map(|g| match expand_normalized_glob(g) {
+                            GlobExpansion::Patterns(ps) => ps,
+                            _ => Vec::new(),
+                        })
+                        .collect();
+                    let exc_pats: Vec<String> = cand
+                        .adr
+                        .frontmatter
+                        .exclude_path_globs
+                        .iter()
+                        .flat_map(|g| match expand_normalized_glob(g) {
+                            GlobExpansion::Patterns(ps) => ps,
+                            _ => Vec::new(),
+                        })
+                        .collect();
                     let count = commits
                         .iter()
                         .filter(|c| {
                             c.epoch_secs > cand.anchor_secs
                                 && c.files.iter().any(|fp| {
-                                    adr_effective_globs_match_path(
-                                        &cand.adr.path_globs,
-                                        &cand.adr.frontmatter.exclude_path_globs,
-                                        fp,
-                                    )
+                                    inc_pats.iter().any(|p| glob_matches_path(p, fp))
+                                        && !exc_pats.iter().any(|p| glob_matches_path(p, fp))
                                 })
                         })
                         .count();

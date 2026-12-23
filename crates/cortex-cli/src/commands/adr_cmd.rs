@@ -191,6 +191,8 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
         } => super::adr_amend::cmd_adr_amend(
             old_uid, by, file, reason, signer, sign_key, workspace, db, json,
         ),
+        AdrSubcommand::Review { uid, reaffirm, contest, resolve_contest, deprecate, co_sign, import_ledger, reason, kind, superseded_by, signer, sign_key, workspace, db, json } =>
+            super::adr_review_cmd::cmd_adr_review(super::adr_review_cmd::AdrReviewParams { uid, reaffirm, contest, resolve_contest, deprecate, co_sign, import_ledger, reason, kind, superseded_by, signer, sign_key, workspace, explicit_db: db, emit_json: json, cortex_home_override: None }),
     }
 }
 
@@ -337,6 +339,10 @@ fn run_adr_stamp_cli(
                     return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
                 }
             }
+            if allow_restamp {
+                let uids: Vec<String> = stamped_docs.iter().map(|d| d.item.uid.clone()).collect();
+                super::adr_review_helpers::warn_if_restamped_uids_in_ledger(&ws, &uids);
+            }
             println!(
                 "cortex adr stamp --staged: stamped {} ADR file(s)",
                 stamped_docs.len()
@@ -372,8 +378,9 @@ pub(super) fn resolve_uid_or_md_path(
         None
     };
     if let Some(md_path) = md_path_opt {
+        let ch = super::common::try_resolve_cortex_home_dir().ok();
         let res = engine
-            .sync_markdown_file(&md_path, ns, now_iso)
+            .sync_markdown_file_with_home(&md_path, ns, now_iso, ch.as_deref())
             .map_err(|e| format!("failed syncing ADR {}: {e}", md_path.display()))?;
         return Ok(res.node.uid);
     }
@@ -685,6 +692,9 @@ fn propagate_adr_veto_to_sqlite(
             &change_reason,
         )
         .map_err(|e| e.to_string())?;
+        let _ = cortex_core::db::adr_epistemic_ops::set_adr_revocation_kind_if_unset_in_tx(
+            &tx, &existing.namespace, &existing.uid, "vetoed_security", &demote_ts,
+        );
         let updated = cortex_core::db::get_node_by_namespace_and_uid(&tx, &existing.namespace, &existing.uid)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("vetoed ADR `{uid}` vanished after downgrade"))?;
@@ -1850,6 +1860,10 @@ fn cmd_adr_supersede_inner(
                 );
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
+            if file.is_none() && let Err((c, m)) = super::adr_review_helpers::preflight_solo_node_ledger(&ws, &old_node, &now_iso) {
+                eprintln!("{m}");
+                return ExitCode::from(c);
+            }
         }
 
         let mut_nonce = match cortex_core::generate_csprng_nonce_hex() {
@@ -1893,6 +1907,7 @@ fn cmd_adr_supersede_inner(
             reason: &supersede_reason,
             approvals: &approvals,
             forbid_constitutional_target: true,
+            revocation_kind: Some(cortex_core::adr_lifecycle::AdrRevocationKind::SupersededByEvolution),
         };
         match super::adr_supersede_link::execute_atomic_revoke_tx(&mut conn, &tx_req) {
             Ok(outcome) => {
@@ -1917,10 +1932,10 @@ fn cmd_adr_supersede_inner(
                 for rec in &outcome.deprecated_amendments {
                     engine.rcu().apply_amendment_mutation(rec);
                 }
+                if let Some(meta) = outcome.updated_epistemic_meta.as_ref() { engine.rcu().apply_epistemic_meta_mutation(meta); }
                 let _ = engine.persist_snapshot();
-                if !uses_explicit_db {
-                    notify_running_daemon_wal_sync(&ws);
-                }
+                if !uses_explicit_db { notify_running_daemon_wal_sync(&ws); }
+                if file.is_none() { super::adr_review_helpers::sync_post_supersede_nodes(&ws, reg_opt.is_some(), &old_node, &by_node, &supersede_reason, &outcome.apply_ts, emit_json); }
             }
             Err((code, msg)) => {
                 eprintln!("{msg}");

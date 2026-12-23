@@ -9,6 +9,7 @@ mod approve_evidence;
 mod approve_tx;
 pub mod calibrate_cmd;
 pub mod decide;
+pub mod lifecycle_sig;
 pub mod sig_verify;
 
 pub use approve::run_approve_cli_with_quorum;

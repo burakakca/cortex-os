@@ -17,7 +17,8 @@
 
 use cortex_core::db::edges_ops::{insert_edge_for_namespace, list_active_edges, list_edges_since_wal_seq};
 use cortex_core::rcu::snapshot_codec::{
-    SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36, read_verified_snapshot_model_id,
+    SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36, SNAPSHOT_MAGIC_V37,
+    read_verified_snapshot_model_id,
 };
 use cortex_core::retrieval::expand_2hop_neighbors;
 use cortex_core::{
@@ -434,18 +435,18 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         engine.persist_snapshot().expect("persist CXSNAP35 snapshot");
     }
 
-    // 2. Verify on-disk snapshot uses `CXSNAP36` magic and roundtrips `IndexedEdge.namespace` verbatim!
-    let raw_v36 = fs::read(&snap_path).expect("read CXSNAP36 snapshot.bin");
-    assert_eq!(&raw_v36[..8], SNAPSHOT_MAGIC_V36);
+    // 2. Verify on-disk snapshot uses `CXSNAP37` magic and roundtrips `IndexedEdge.namespace` verbatim!
+    let raw_v37 = fs::read(&snap_path).expect("read CXSNAP37 snapshot.bin");
+    assert_eq!(&raw_v37[..8], SNAPSHOT_MAGIC_V37);
     let mac_key = load_or_create_snapshot_key(&key_path).expect("load mac key");
     let embedder = DeterministicEmbedder::default();
     assert_eq!(
-        read_verified_snapshot_model_id(&snap_path, &mac_key).expect("v36 model_id"),
+        read_verified_snapshot_model_id(&snap_path, &mac_key).expect("v37 model_id"),
         embedder.model_id()
     );
-    let loaded_v36 =
-        read_verified_snapshot(&snap_path, &mac_key, embedder.model_id()).expect("read CXSNAP36");
-    let rt_edge = loaded_v36
+    let loaded_v37 =
+        read_verified_snapshot(&snap_path, &mac_key, embedder.model_id()).expect("read CXSNAP37");
+    let rt_edge = loaded_v37
         .edges_by_id
         .get("EDGE-SNAP-A-1")
         .expect("roundtripped edge present");
@@ -454,18 +455,18 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
     assert_eq!(rt_edge.dst_uid, "ADR-0002");
     assert!(
         expand_2hop_neighbors(
-            &loaded_v36,
+            &loaded_v37,
             &["ADR-0009".to_string()],
             "ws:repo-b",
             "cloud_llm",
             MAX_GRAPH_DEGREE,
         )
         .is_empty(),
-        "roundtripped CXSNAP36 snapshot must keep ws:repo-b isolated from ws:repo-a edges"
+        "roundtripped CXSNAP37 snapshot must keep ws:repo-b isolated from ws:repo-a edges"
     );
     assert_eq!(
         expand_2hop_neighbors(
-            &loaded_v36,
+            &loaded_v37,
             &["ADR-0009".to_string()],
             "ws:repo-a",
             "cloud_llm",
@@ -475,10 +476,10 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         1
     );
 
-    // 3. Overwrite `snapshot.bin` with validly MAC-authenticated legacy `CXSNAP34` and `CXSNAP35` payloads
+    // 3. Overwrite `snapshot.bin` with validly MAC-authenticated legacy `CXSNAP34`, `CXSNAP35`, and `CXSNAP36` payloads
     //    and prove BOTH direct rejection AND deterministic SQLite rebuild via `recover_rcu_index_from_wal`!
     let legacy_snap_path = tmp.path().join("legacy_v34.bin");
-    write_framed_legacy_snapshot(&legacy_snap_path, SNAPSHOT_MAGIC_V34, &mac_key, &raw_v36[48..]);
+    write_framed_legacy_snapshot(&legacy_snap_path, SNAPSHOT_MAGIC_V34, &mac_key, &raw_v37[48..]);
 
     let v34_err = read_verified_snapshot(&legacy_snap_path, &mac_key, embedder.model_id())
         .err()
@@ -490,7 +491,7 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
     );
 
     let legacy_v35_path = tmp.path().join("legacy_v35.bin");
-    write_framed_legacy_snapshot(&legacy_v35_path, SNAPSHOT_MAGIC_V35, &mac_key, &raw_v36[48..]);
+    write_framed_legacy_snapshot(&legacy_v35_path, SNAPSHOT_MAGIC_V35, &mac_key, &raw_v37[48..]);
     let v35_err = read_verified_snapshot(&legacy_v35_path, &mac_key, embedder.model_id())
         .err()
         .expect("CXSNAP35 payload must be rejected");
@@ -500,6 +501,17 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         "read_verified_snapshot_model_id must reject CXSNAP35 so CortexEngine triggers rebuild"
     );
 
+    let legacy_v36_path = tmp.path().join("legacy_v36.bin");
+    write_framed_legacy_snapshot(&legacy_v36_path, SNAPSHOT_MAGIC_V36, &mac_key, &raw_v37[48..]);
+    let v36_err = read_verified_snapshot(&legacy_v36_path, &mac_key, embedder.model_id())
+        .err()
+        .expect("CXSNAP36 payload must be rejected");
+    assert_eq!(v36_err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        read_verified_snapshot_model_id(&legacy_v36_path, &mac_key).is_err(),
+        "read_verified_snapshot_model_id must reject CXSNAP36 so CortexEngine triggers rebuild"
+    );
+
     // Direct `recover_rcu_index_from_wal` must fall back cleanly to SQLite with full edge namespaces.
     {
         let pool = cortex_core::SqlitePool::open_cortex(&db_path, 2).expect("open sqlite pool");
@@ -507,10 +519,10 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         let recovered = recover_rcu_index_from_wal(
             &conn,
             &embedder,
-            Some(&legacy_v35_path),
+            Some(&legacy_v36_path),
             Some(&mac_key),
         )
-        .expect("recover_rcu_index_from_wal must rebuild cleanly from SQLite on CXSNAP35");
+        .expect("recover_rcu_index_from_wal must rebuild cleanly from SQLite on CXSNAP36");
         let rec_snap = recovered.load_snapshot();
         assert_eq!(rec_snap.active_node_count(), 4);
         assert_eq!(
@@ -532,17 +544,17 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         );
     }
 
-    // 4. End-to-end `CortexEngine::open` with a legacy `CXSNAP35` `snapshot.bin` must rebuild
-    //    deterministically from SQLite AND upgrade `snapshot.bin` on disk to `CXSNAP36`!
-    write_framed_legacy_snapshot(&snap_path, SNAPSHOT_MAGIC_V35, &mac_key, &raw_v36[48..]);
-    assert_eq!(&fs::read(&snap_path).unwrap()[..8], SNAPSHOT_MAGIC_V35);
+    // 4. End-to-end `CortexEngine::open` with a legacy `CXSNAP36` `snapshot.bin` must rebuild
+    //    deterministically from SQLite AND upgrade `snapshot.bin` on disk to `CXSNAP37`!
+    write_framed_legacy_snapshot(&snap_path, SNAPSHOT_MAGIC_V36, &mac_key, &raw_v37[48..]);
+    assert_eq!(&fs::read(&snap_path).unwrap()[..8], SNAPSHOT_MAGIC_V36);
 
     let upgraded = CortexEngine::open(&db_path, None, Some(&snap_path), Some(&key_path), 2)
-        .expect("CortexEngine::open must cleanly upgrade legacy CXSNAP35 snapshot");
+        .expect("CortexEngine::open must cleanly upgrade legacy CXSNAP36 snapshot");
     assert_eq!(
         &fs::read(&snap_path).unwrap()[..8],
-        SNAPSHOT_MAGIC_V36,
-        "CortexEngine::open must atomically rewrite rejected CXSNAP35 snapshot as CXSNAP36"
+        SNAPSHOT_MAGIC_V37,
+        "CortexEngine::open must atomically rewrite rejected CXSNAP36 snapshot as CXSNAP37"
     );
     let up_snap = upgraded.rcu().load_snapshot();
     assert_eq!(

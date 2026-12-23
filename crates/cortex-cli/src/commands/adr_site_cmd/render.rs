@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::lifecycle::{
+    ApprovedPortalAdrMeta, NonActivePortalAdrMeta, apply_verified_lifecycle_ledger_to_portal,
+    load_and_check_portal_ledger,
+};
 use super::rules_io::{
     escape_html, tamper_err, usage_err,
 };
@@ -204,17 +208,6 @@ pub(super) struct CollectedMarkdownAdrs {
     pub amendment_edges: Vec<PortalEdgeItem>,
 }
 
-struct ApprovedPortalAdrMeta {
-    path_globs: Vec<String>,
-    risk_tags: Vec<String>,
-    is_high_risk: bool,
-    is_constitutional: bool,
-    verified_approvers: Vec<String>,
-    verified_vetoers: Vec<String>,
-    amends: Vec<String>,
-    supersedes: Vec<String>,
-}
-
 pub(super) fn collect_markdown_adrs_nofollow(
     ws: &Path,
     constitution: &Constitution,
@@ -240,6 +233,8 @@ pub(super) fn collect_markdown_adrs_nofollow(
     } else {
         None
     };
+    let (loaded_ledger, solo_ledger_verified) =
+        load_and_check_portal_ledger(ws, maintainers_opt.as_ref())?;
     let mut md_paths = Vec::new();
     for rel_dir in [&["docs", "adr"][..], &["_cortex", "decisions"][..]] {
         if !verify_dir_chain_nofollow(ws, rel_dir).map_err(tamper_err)? {
@@ -268,7 +263,7 @@ pub(super) fn collect_markdown_adrs_nofollow(
             }
         }
     }
-    if md_paths.is_empty() {
+    if md_paths.is_empty() && loaded_ledger.is_none() {
         return Ok(CollectedMarkdownAdrs::default());
     }
     md_paths.sort();
@@ -277,6 +272,8 @@ pub(super) fn collect_markdown_adrs_nofollow(
     let mut out = Vec::new();
     let mut blocked_uids = std::collections::BTreeSet::new();
     let mut approved_meta: std::collections::BTreeMap<String, ApprovedPortalAdrMeta> =
+        std::collections::BTreeMap::new();
+    let mut non_active_meta: std::collections::BTreeMap<String, NonActivePortalAdrMeta> =
         std::collections::BTreeMap::new();
     for path in md_paths {
         let raw = read_nofollow_utf8_with_tamper_code(&path, MAX_ADR_FILE_BYTES as u64)?;
@@ -366,9 +363,17 @@ pub(super) fn collect_markdown_adrs_nofollow(
                     let is_hr = is_const
                         || fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
                             == Reversibility::OneWayDoor;
+                    let bound_opt = fm
+                        .stamped_blake3
+                        .as_deref()
+                        .or(fm.cortex_stamp.as_deref())
+                        .map(str::trim)
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map(|st| adr_frontmatter_signing_digest(&fm, &st.to_ascii_lowercase()));
                     approved_meta.insert(
-                        uid.clone(),
+                        uid.to_ascii_uppercase(),
                         ApprovedPortalAdrMeta {
+                            uid: uid.clone(),
                             path_globs: fg,
                             risk_tags: fm.risk_tags.clone(),
                             is_high_risk: is_hr,
@@ -377,6 +382,7 @@ pub(super) fn collect_markdown_adrs_nofollow(
                             verified_vetoers,
                             amends: fm.amends.clone(),
                             supersedes: fm.supersedes.clone(),
+                            target_bound_digest: bound_opt,
                         },
                     );
                     (
@@ -390,6 +396,37 @@ pub(super) fn collect_markdown_adrs_nofollow(
                     verified_approvers,
                     required_quorum,
                 } => {
+                    if let Some(st) = fm
+                        .stamped_blake3
+                        .as_deref()
+                        .or(fm.cortex_stamp.as_deref())
+                        .map(str::trim)
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    {
+                        let fg = if !fm.path_globs.is_empty() {
+                            fm.path_globs.clone()
+                        } else {
+                            parsed
+                                .raw_frontmatter_yaml
+                                .as_deref()
+                                .map(extract_path_globs_from_text)
+                                .unwrap_or_default()
+                        };
+                        let is_hr = fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
+                            == Reversibility::OneWayDoor;
+                        non_active_meta.insert(
+                            uid.to_ascii_uppercase(),
+                            NonActivePortalAdrMeta {
+                                path_globs: fg,
+                                risk_tags: fm.risk_tags.clone(),
+                                is_high_risk: is_hr,
+                                target_bound_digest: adr_frontmatter_signing_digest(
+                                    &fm,
+                                    &st.to_ascii_lowercase(),
+                                ),
+                            },
+                        );
+                    }
                     blocked_uids.insert(uid.clone());
                     (
                         "VETOED".to_string(),
@@ -402,6 +439,48 @@ pub(super) fn collect_markdown_adrs_nofollow(
                 }
                 MarkdownAdrVerification::UnverifiedSolo => continue,
                 MarkdownAdrVerification::Denied => {
+                    // Retain digest-verified non-active metadata (e.g. rotated original signer)
+                    // strictly for verifying `status: deprecated` ledger entries fail-closed.
+                    if let Some(st) = fm
+                        .stamped_blake3
+                        .as_deref()
+                        .or(fm.cortex_stamp.as_deref())
+                        .map(str::trim)
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    {
+                        let (_, raw_body_after_fm) = split_markdown_frontmatter(&raw);
+                        let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
+                        let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
+                        let st_low = st.to_ascii_lowercase();
+                        let h1 = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
+                        let h2 = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
+                        let h3 = blake3::hash(parsed.body.trim().as_bytes()).to_hex().to_string();
+                        if constant_time_eq(h1.as_bytes(), st_low.as_bytes())
+                            || constant_time_eq(h2.as_bytes(), st_low.as_bytes())
+                            || constant_time_eq(h3.as_bytes(), st_low.as_bytes())
+                        {
+                            let fg = if !fm.path_globs.is_empty() {
+                                fm.path_globs.clone()
+                            } else {
+                                parsed
+                                    .raw_frontmatter_yaml
+                                    .as_deref()
+                                    .map(extract_path_globs_from_text)
+                                    .unwrap_or_default()
+                            };
+                            let is_hr = fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
+                                == Reversibility::OneWayDoor;
+                            non_active_meta.insert(
+                                uid.to_ascii_uppercase(),
+                                NonActivePortalAdrMeta {
+                                    path_globs: fg,
+                                    risk_tags: fm.risk_tags.clone(),
+                                    is_high_risk: is_hr,
+                                    target_bound_digest: adr_frontmatter_signing_digest(&fm, &st_low),
+                                },
+                            );
+                        }
+                    }
                     blocked_uids.insert(uid);
                     continue;
                 }
@@ -428,19 +507,43 @@ pub(super) fn collect_markdown_adrs_nofollow(
             valid_from: fm.valid_from.unwrap_or_default(),
             review_horizon_days: fm.review_horizon_days.unwrap_or(180),
             source: effective_source,
+            last_reviewed_at: None,
+            contest_status: None,
         });
     }
 
+    if let Some(ref ledger) = loaded_ledger {
+        apply_verified_lifecycle_ledger_to_portal(
+            ledger,
+            maintainers_opt.as_ref(),
+            policy_lock_opt.as_ref(),
+            solo_ledger_verified,
+            &approved_meta,
+            &non_active_meta,
+            &now_iso,
+            &mut out,
+            &mut blocked_uids,
+        )?;
+    }
+
+    let blocked_upper: std::collections::BTreeSet<String> = blocked_uids
+        .iter()
+        .map(|u| u.to_ascii_uppercase())
+        .collect();
+    blocked_uids = blocked_upper;
+
     let mut amendment_edges = Vec::new();
-    for (src_uid, src_meta) in &approved_meta {
-        if blocked_uids.contains(src_uid) {
+    for (src_upper, src_meta) in &approved_meta {
+        if blocked_uids.contains(src_upper) {
             continue;
         }
+        let src_uid = src_meta.uid.as_str();
         for raw_dst in &src_meta.amends {
             let dst_uid = raw_dst.trim();
+            let dst_upper = dst_uid.to_ascii_uppercase();
             if dst_uid.is_empty()
                 || src_uid.eq_ignore_ascii_case(dst_uid)
-                || blocked_uids.contains(dst_uid)
+                || blocked_uids.contains(&dst_upper)
                 || src_meta
                     .supersedes
                     .iter()
@@ -448,7 +551,7 @@ pub(super) fn collect_markdown_adrs_nofollow(
             {
                 continue;
             }
-            let Some(dst_meta) = approved_meta.get(dst_uid) else {
+            let Some(dst_meta) = approved_meta.get(&dst_upper) else {
                 continue;
             };
             if dst_meta.is_constitutional
@@ -490,9 +593,9 @@ pub(super) fn collect_markdown_adrs_nofollow(
                 }
             }
             amendment_edges.push(PortalEdgeItem {
-                edge_id: format!("AMENDS:{src_uid}->{dst_uid}"),
-                src_uid: src_uid.clone(),
-                dst_uid: dst_uid.to_string(),
+                edge_id: format!("AMENDS:{src_uid}->{}", dst_meta.uid),
+                src_uid: src_uid.to_string(),
+                dst_uid: dst_meta.uid.clone(),
                 relation: "AMENDS".to_string(),
                 stage_status: "ACTIVE".to_string(),
             });
@@ -522,6 +625,23 @@ pub(super) fn render_portal_html(data: &PortalData, safe_json: &str) -> String {
             .map(|e| e.src_uid.as_str())
             .collect();
         let mut amend_badges = String::new();
+        if let Some(lr_ymd) = adr
+            .last_reviewed_at
+            .as_deref()
+            .and_then(cortex_core::util::extract_iso_ymd_date)
+        {
+            amend_badges.push_str(&format!(
+                "<span class=\"badge ok\">Reviewed: {}</span>",
+                escape_html(lr_ymd)
+            ));
+        }
+        if adr
+            .contest_status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("contested"))
+        {
+            amend_badges.push_str("<span class=\"badge warn\">CONTESTED</span>");
+        }
         if !amends_str.is_empty() {
             amend_badges.push_str(&format!(
                 "<span class=\"badge\">Amends: {}</span>",
@@ -553,7 +673,7 @@ r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewpo
 <div class="controls"><input id="q" type="search" size="34" placeholder="Filter ADRs, axioms, rules..."><select id="st"><option value="">All Epistemic</option><option value="CONSTITUTIONAL">CONSTITUTIONAL</option><option value="HUMAN_VERIFIED">HUMAN_VERIFIED</option><option value="VETOED">VETOED</option></select></div>
 <main id="app"><section id="static-summary"><h2>Decisions &amp; ADRs</h2>{fallback}</section></main>
 <script id="portal-data" type="application/json">{safe_json}</script>
-<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,a.epistemic_status==="VETOED"?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,a.stage_status==="VETOED"?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path,"k"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
+<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,a.epistemic_status==="VETOED"?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,a.stage_status==="VETOED"?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));if(a.last_reviewed_at)m.appendChild(el("span","Reviewed: "+String(a.last_reviewed_at).slice(0,10),"badge ok"));if(a.contest_status==="contested")m.appendChild(el("span","CONTESTED","badge warn"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path,"k"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
 </body></html>
 "#
     )

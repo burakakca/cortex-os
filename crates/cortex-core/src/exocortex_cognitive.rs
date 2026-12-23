@@ -71,15 +71,33 @@ pub(crate) fn format_steelman_summary_snippet(raw: &str, max_chars: usize) -> St
 
 fn format_hit_brief(h: &RecallNodeHit, query: &str) -> String {
     let snippet = crate::bpe_budget::distill_stage2_body_bytes(&h.body, 260, query);
-    if h.review_due {
-        let due_tag = match crate::util::extract_iso_ymd_date(&h.valid_from) {
-            Some(ymd) => format!(" [REVIEW_DUE; valid_from={ymd}]"),
-            None => " [REVIEW_DUE]".to_string(),
-        };
-        format!("[{}] {}{}: {}", h.uid, h.title, due_tag, snippet)
-    } else {
-        format!("[{}] {}: {}", h.uid, h.title, snippet)
+    let mut tags = String::new();
+    if let Some(lr_ymd) = h
+        .last_reviewed_at
+        .as_deref()
+        .and_then(crate::util::extract_iso_ymd_date)
+    {
+        tags.push_str(&format!(" [last_reviewed={lr_ymd}]"));
     }
+    if h.contest_status.as_deref() == Some("contested") {
+        tags.push_str(" [CONTESTED]");
+    }
+    if h.review_due {
+        let anchor_ymd = h
+            .last_reviewed_at
+            .as_deref()
+            .and_then(crate::util::extract_iso_ymd_date)
+            .map(|ymd| format!("last_reviewed={ymd}"))
+            .or_else(|| {
+                crate::util::extract_iso_ymd_date(&h.valid_from)
+                    .map(|ymd| format!("valid_from={ymd}"))
+            });
+        match anchor_ymd {
+            Some(a) => tags.push_str(&format!(" [REVIEW_DUE; {a}]")),
+            None => tags.push_str(" [REVIEW_DUE]"),
+        }
+    }
+    format!("[{}] {}{}: {}", h.uid, h.title, tags, snippet)
 }
 
 pub fn execute_steelman_challenge(
@@ -257,13 +275,20 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
         ));
     }
     if let Some(rev) = matched_revoked {
+        let kind_note = rev
+            .revocation_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|k| format!(" [{k}]"))
+            .unwrap_or_default();
         let sup_note = rev
             .superseded_by
             .as_deref()
             .map(|s| format!(" (superseded by {s})"))
             .unwrap_or_default();
         counter_parts.push(format!(
-            "Matched revoked precedent: [{}] {}{sup_note}.",
+            "Matched revoked precedent: [{}] {}{kind_note}{sup_note}.",
             rev.uid, rev.title
         ));
     }

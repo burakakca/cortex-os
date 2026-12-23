@@ -11,9 +11,12 @@ use super::{
 use crate::schema::Sensitivity;
 use std::collections::HashSet;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_dangling_links(
     parsed_adrs: &[ParsedLocalAdr],
     visible_docs_adr_uids: &HashSet<String>,
+    ledger_deprecated_uids: &HashSet<String>,
+    ledger_superseded_by: &[(String, String, String)],
     ws_ctx: &WorkspaceContext,
     db_outcome: &DbSyncOutcome,
     strictly_local: bool,
@@ -115,6 +118,19 @@ pub(crate) fn check_dangling_links(
                 });
                 continue;
             }
+            if adr.is_active_sealed && ledger_deprecated_uids.contains(&target_up) {
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_DANGLING_LINK.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(adr.uid.clone()),
+                    related_uid: Some(target.to_string()),
+                    path: Some(adr.rel_path.clone()),
+                    message: format!(
+                        "amends target `{target}` is deprecated in `_cortex/adr_lifecycle.json`"
+                    ),
+                });
+                continue;
+            }
             let exists = visible_docs_adr_uids.contains(&target_up)
                 || ws_ctx.external_decision_uids.contains(&target_up)
                 || db_outcome.known_db_uids.contains(&target_up);
@@ -150,6 +166,30 @@ pub(crate) fn check_dangling_links(
                     ),
                 });
             }
+        }
+    }
+
+    // 4. Ledger `superseded_by` targets in `_cortex/adr_lifecycle.json`.
+    for (uid, rel_path, sup_target) in ledger_superseded_by {
+        let target_up = sup_target.trim().to_ascii_uppercase();
+        if target_up.is_empty() {
+            continue;
+        }
+        let exists = visible_docs_adr_uids.contains(&target_up)
+            || ws_ctx.external_decision_uids.contains(&target_up)
+            || ws_ctx.constitution_axiom_ids.contains(&target_up)
+            || db_outcome.known_db_uids.contains(&target_up);
+        if !exists && (db_checked || target_up.starts_with("ADR-")) {
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_DANGLING_LINK.to_string(),
+                severity: AdrHealthSeverity::Warning,
+                uid: Some(uid.clone()),
+                related_uid: Some(sup_target.clone()),
+                path: Some(rel_path.clone()),
+                message: format!(
+                    "lifecycle ledger superseded_by target `{sup_target}` does not resolve to any known ADR, rule, or axiom"
+                ),
+            });
         }
     }
 }

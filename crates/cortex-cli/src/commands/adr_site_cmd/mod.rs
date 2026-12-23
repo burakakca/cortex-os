@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod lifecycle;
 mod render;
 mod rules_io;
 
@@ -14,8 +15,10 @@ use super::common::{
     validate_safe_cli_output_path,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::current_euid;
 use crate::serve::monotonic_iso8601_utc;
-use cortex_admin::{AdminNodeItem, AdminReadStore, AdminRuleItem};
+use cortex_admin::AdminRuleItem;
+use cortex_core::adr_health::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
 use render::{collect_markdown_adrs_nofollow, render_portal_html};
 use rules_io::{
     collect_portal_rules_nofollow, escape_json_html_breakers, is_portal_visible_epistemic,
@@ -60,6 +63,10 @@ pub struct PortalAdrItem {
     pub valid_from: String,
     pub review_horizon_days: i64,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contest_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,21 +129,100 @@ fn verify_and_prepare_out_dir(ws: &Path, out_dir: &Path) -> Result<(), (ExitCode
     Ok(())
 }
 
-fn convert_admin_node(item: AdminNodeItem) -> Option<PortalAdrItem> {
-    let eligible = item.stage_status.eq_ignore_ascii_case("ACTIVE")
-        && is_portal_visible_epistemic(&item.epistemic_status)
-        && is_portal_visible_sensitivity(&item.sensitivity);
+struct SqlitePortalRow {
+    uid: String,
+    title: String,
+    body: String,
+    epistemic_status: String,
+    stage_status: String,
+    reversibility: String,
+    sensitivity: String,
+    valid_from: String,
+    review_horizon_days: i64,
+    last_reviewed_at: Option<String>,
+    contest_status: Option<String>,
+}
+
+fn load_sqlite_portal_rows(
+    conn: &rusqlite::Connection,
+    ns: &str,
+) -> rusqlite::Result<Vec<SqlitePortalRow>> {
+    let has_nodes: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_nodes {
+        return Ok(Vec::new());
+    }
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'adr_epistemic_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    // Public portal privacy guard: select ONLY `last_reviewed_at` and `contest_status`,
+    // NEVER `contest_reason` or raw deprecation `reason`.
+    let sql = if has_meta {
+        "SELECT n.uid, n.title, n.body, n.epistemic_status, n.stage_status, n.reversibility,
+                n.sensitivity, n.valid_from, n.review_horizon_days,
+                m.last_reviewed_at, m.contest_status
+         FROM nodes n
+         LEFT JOIN adr_epistemic_meta m
+           ON m.namespace = n.namespace AND m.uid = n.uid
+         WHERE n.namespace = ?1
+         ORDER BY n.rowid_id ASC"
+    } else {
+        "SELECT n.uid, n.title, n.body, n.epistemic_status, n.stage_status, n.reversibility,
+                n.sensitivity, n.valid_from, n.review_horizon_days,
+                NULL AS last_reviewed_at, NULL AS contest_status
+         FROM nodes n
+         WHERE n.namespace = ?1
+         ORDER BY n.rowid_id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(rusqlite::params![ns], |r| {
+        let cs_raw: Option<String> = r.get(10)?;
+        let contest_status = cs_raw
+            .as_deref()
+            .filter(|s| s.eq_ignore_ascii_case("contested"))
+            .map(|_| "contested".to_string());
+        Ok(SqlitePortalRow {
+            uid: r.get(0)?,
+            title: r.get(1)?,
+            body: r.get(2)?,
+            epistemic_status: r.get(3)?,
+            stage_status: r.get(4)?,
+            reversibility: r.get(5)?,
+            sensitivity: r.get(6)?,
+            valid_from: r.get(7)?,
+            review_horizon_days: r.get::<_, i64>(8).unwrap_or(180).max(1),
+            last_reviewed_at: r
+                .get::<_, Option<String>>(9)?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            contest_status,
+        })
+    })?;
+    rows.collect()
+}
+
+fn convert_sqlite_portal_row(row: SqlitePortalRow) -> Option<PortalAdrItem> {
+    let eligible = row.stage_status.eq_ignore_ascii_case("ACTIVE")
+        && is_portal_visible_epistemic(&row.epistemic_status)
+        && is_portal_visible_sensitivity(&row.sensitivity);
     eligible.then_some(PortalAdrItem {
-        uid: item.uid,
-        title: item.title,
-        body: item.body,
-        epistemic_status: item.epistemic_status,
-        stage_status: item.stage_status,
-        reversibility: item.reversibility,
-        sensitivity: item.sensitivity,
-        valid_from: item.valid_from,
-        review_horizon_days: 180,
+        uid: row.uid,
+        title: row.title,
+        body: row.body,
+        epistemic_status: row.epistemic_status,
+        stage_status: row.stage_status,
+        reversibility: row.reversibility,
+        sensitivity: row.sensitivity,
+        valid_from: row.valid_from,
+        review_horizon_days: row.review_horizon_days,
         source: "sqlite".to_string(),
+        last_reviewed_at: row.last_reviewed_at,
+        contest_status: row.contest_status,
     })
 }
 
@@ -165,10 +251,12 @@ pub fn run_adr_site_cli_impl(
         }
     };
     let mut by_uid: BTreeMap<String, PortalAdrItem> = BTreeMap::new();
-    let mut excluded_uids: BTreeSet<String> = BTreeSet::new();
+    let mut excluded_upper_uids: BTreeSet<String> = BTreeSet::new();
     let md_amendment_edges = match collect_markdown_adrs_nofollow(&ws, &constitution) {
         Ok(collected) => {
-            excluded_uids.extend(collected.blocked_uids);
+            for b in collected.blocked_uids {
+                excluded_upper_uids.insert(b.to_ascii_uppercase());
+            }
             for item in collected.items {
                 by_uid.insert(item.uid.clone(), item);
             }
@@ -187,49 +275,72 @@ pub fn run_adr_site_cli_impl(
         }
     };
 
+    let euid = current_euid();
     let default_db = resolve_cortex_home_dir().join("cortex.sqlite");
-    let store_opt = match db_opt {
-        Some(ref p) => {
-            if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-                eprintln!("POLICY_TAMPER_DETECTED: refusing symlinked db `{}`", p.display());
+    let conn_opt = match db_opt {
+        Some(ref p) => match open_sqlite_readonly_wal_safe(p, euid, true) {
+            OpenRoOutcome::Opened(c) => Some(c),
+            OpenRoOutcome::Tamper(msg) => {
+                eprintln!("POLICY_TAMPER_DETECTED: {msg}");
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
-            match AdminReadStore::open(p, None, Some(&ws)) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!("cortex adr site db open failed: {e}");
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                }
+            OpenRoOutcome::Absent
+            | OpenRoOutcome::SandboxRestricted(_)
+            | OpenRoOutcome::Unreadable(_) => {
+                eprintln!("cortex adr site db open failed for `{}`", p.display());
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
             }
-        }
-        None => fs::symlink_metadata(&default_db)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-            .then(|| AdminReadStore::open(&default_db, None, Some(&ws)).ok())
-            .flatten(),
+        },
+        None => match open_sqlite_readonly_wal_safe(&default_db, euid, false) {
+            OpenRoOutcome::Opened(c) => Some(c),
+            OpenRoOutcome::Tamper(msg) => {
+                eprintln!("POLICY_TAMPER_DETECTED: {msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            OpenRoOutcome::Absent
+            | OpenRoOutcome::SandboxRestricted(_)
+            | OpenRoOutcome::Unreadable(_) => None,
+        },
     };
 
     let ns = resolve_workspace_namespace(&ws, None);
     let mut edges = Vec::new();
     let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
 
-    if let Some(ref store) = store_opt {
-        if let Ok(nodes) = store.list_nodes(Some(&ns), None, None, 1000) {
-            for node in nodes {
-                if node.namespace != ns {
+    if let Some(ref conn) = conn_opt {
+        if let Ok(rows) = load_sqlite_portal_rows(conn, &ns) {
+            for row in rows {
+                let upper = row.uid.to_ascii_uppercase();
+                if excluded_upper_uids.contains(&upper) {
                     continue;
                 }
-                if excluded_uids.contains(&node.uid) {
-                    continue;
-                }
-                if let Some(c) = convert_admin_node(node.clone()) {
-                    by_uid.entry(c.uid.clone()).or_insert(c);
+                let row_uid = row.uid.clone();
+                let row_lr = row.last_reviewed_at.clone();
+                let row_cs = row.contest_status.clone();
+                let row_horizon = row.review_horizon_days;
+                if let Some(c) = convert_sqlite_portal_row(row) {
+                    match by_uid.get_mut(&row_uid) {
+                        Some(existing) => {
+                            if existing.last_reviewed_at.is_none() {
+                                existing.last_reviewed_at = row_lr;
+                            }
+                            if existing.contest_status.is_none() {
+                                existing.contest_status = row_cs;
+                            }
+                            if existing.review_horizon_days == 180 && row_horizon != 180 {
+                                existing.review_horizon_days = row_horizon;
+                            }
+                        }
+                        None => {
+                            by_uid.insert(c.uid.clone(), c);
+                        }
+                    }
                 } else {
-                    excluded_uids.insert(node.uid.clone());
-                    by_uid.remove(&node.uid);
+                    excluded_upper_uids.insert(upper);
+                    by_uid.retain(|k, _| !k.eq_ignore_ascii_case(&row_uid));
                 }
             }
         }
-        let conn = store.cortex_conn();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT edge_id, src_uid, dst_uid, relation, stage_status
              FROM edges
@@ -245,8 +356,8 @@ pub fn run_adr_site_cli_impl(
             })
         }) {
             for edge in rows.flatten() {
-                if !excluded_uids.contains(&edge.src_uid)
-                    && !excluded_uids.contains(&edge.dst_uid)
+                if !excluded_upper_uids.contains(&edge.src_uid.to_ascii_uppercase())
+                    && !excluded_upper_uids.contains(&edge.dst_uid.to_ascii_uppercase())
                     && by_uid.contains_key(&edge.src_uid)
                     && by_uid.contains_key(&edge.dst_uid)
                     && seen_edges.insert((
@@ -259,7 +370,7 @@ pub fn run_adr_site_cli_impl(
                 }
             }
         }
-        // Union v5-safe SQLite `adr_amendments`, strictly enforcing `by_uid` & `!excluded_uids` (`H12`).
+        // Union v5-safe SQLite `adr_amendments`, strictly enforcing `by_uid` & `!excluded_upper_uids` (`H12`).
         let has_amendments_table: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'adr_amendments')",
@@ -288,8 +399,8 @@ pub fn run_adr_site_cli_impl(
             })
         {
             for edge in rows.flatten() {
-                if !excluded_uids.contains(&edge.src_uid)
-                    && !excluded_uids.contains(&edge.dst_uid)
+                if !excluded_upper_uids.contains(&edge.src_uid.to_ascii_uppercase())
+                    && !excluded_upper_uids.contains(&edge.dst_uid.to_ascii_uppercase())
                     && by_uid.contains_key(&edge.src_uid)
                     && by_uid.contains_key(&edge.dst_uid)
                     && seen_edges.insert((
@@ -304,8 +415,8 @@ pub fn run_adr_site_cli_impl(
         }
     }
     for edge in md_amendment_edges {
-        if !excluded_uids.contains(&edge.src_uid)
-            && !excluded_uids.contains(&edge.dst_uid)
+        if !excluded_upper_uids.contains(&edge.src_uid.to_ascii_uppercase())
+            && !excluded_upper_uids.contains(&edge.dst_uid.to_ascii_uppercase())
             && by_uid.contains_key(&edge.src_uid)
             && by_uid.contains_key(&edge.dst_uid)
             && seen_edges.insert((

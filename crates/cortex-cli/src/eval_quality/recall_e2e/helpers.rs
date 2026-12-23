@@ -251,6 +251,8 @@ pub(super) fn build_envelope_data_from_recall(
                 valid_from: (!h.valid_from.trim().is_empty()).then(|| h.valid_from.clone()),
                 review_due: h.review_due,
                 amended_by: h.amended_by.clone(),
+                last_reviewed_at: h.last_reviewed_at.clone(),
+                contest_status: h.contest_status.clone(),
             })
             .collect(),
         revoked_decisions: resp
@@ -262,6 +264,7 @@ pub(super) fn build_envelope_data_from_recall(
                 body: r.body.clone(),
                 sensitivity: r.sensitivity.as_str().to_string(),
                 superseded_by: r.superseded_by.clone(),
+                revocation_kind: r.revocation_kind.clone(),
             })
             .collect(),
         review_reminders: resp

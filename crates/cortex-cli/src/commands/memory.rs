@@ -624,7 +624,8 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
         } else {
             ws.join(md_path)
         };
-        return match engine.sync_markdown_file(&target, &ns, &now_iso) {
+        let ch = super::common::try_resolve_cortex_home_dir().ok();
+        return match engine.sync_markdown_file_with_home(&target, &ns, &now_iso, ch.as_deref()) {
             Ok(res) => {
                 let _ = engine.persist_snapshot();
                 if args.json {

@@ -24,7 +24,9 @@
 
 #![forbid(unsafe_code)]
 
-pub mod git_batch;
+pub mod adr_lifecycle;
+mod adr_lifecycle_git;
+pub(crate) mod git_batch;
 pub(crate) mod git_diff;
 pub mod policy_lock;
 pub mod protected;
@@ -467,6 +469,23 @@ fn execute_unborn_head_ci_check(
         );
         tampered.extend(hard_hits);
         custom_tier2a_audit.extend(audit_hits);
+    }
+    match adr_lifecycle::verify_adr_lifecycle_unborn(
+        &opts.workspace,
+        &worktree_files,
+        opts.policy_dir.as_deref(),
+        unborn_lock.as_ref(),
+        &mut tampered,
+        &crate::serve::monotonic_iso8601_utc(),
+    ) {
+        Ok(lc_warnings) => report.policy_warnings.extend(lc_warnings),
+        Err((code, msg)) => {
+            return report.fail_with(
+                code,
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                msg,
+            );
+        }
     }
     report.tampered_paths = tampered.into_iter().collect();
     report.custom_tier2a_audit_paths = custom_tier2a_audit.into_iter().collect();
@@ -1204,11 +1223,13 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         }
     }
 
+    let mut gitignored_hard_hits: BTreeSet<String> = BTreeSet::new();
     if head_is_tree && !opts.skip_worktree_ignored_probe {
         let (hard_hits, audit_hits) = collect_gitignored_protected_paths_in_worktree_with_policy(
             &opts.workspace,
             &base_repo_policy,
         );
+        gitignored_hard_hits.extend(hard_hits.iter().cloned());
         tampered.extend(hard_hits);
         custom_tier2a_audit.extend(audit_hits);
     }
@@ -1262,6 +1283,35 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     report.policy_warnings = std::mem::take(&mut resolved_locks.policy_warnings);
     let is_local_worktree_head_check =
         effective_base == head_oid && !head_is_tree && opts.policy_dir.is_none();
+
+    let lc_input = adr_lifecycle::VerifyAdrLifecycleDiffInput {
+        workspace: &opts.workspace,
+        effective_base: &effective_base,
+        head_oid: &head_oid,
+        is_local_worktree_head_check,
+        policy_dir: opts.policy_dir.as_deref(),
+        base_lock: resolved_locks.base_policy_lock.as_ref(),
+        touched_paths: &touched_paths_for_tamper,
+        gitignored_hard_hits: &gitignored_hard_hits,
+        now_iso: &crate::serve::monotonic_iso8601_utc(),
+    };
+    match adr_lifecycle::verify_adr_lifecycle_diff(&mut batch_reader, &lc_input) {
+        Ok(lc_out) => {
+            if lc_out.exempt_canonical_ledger {
+                report
+                    .tampered_paths
+                    .retain(|p| p != cortex_core::adr_lifecycle::ADR_LIFECYCLE_LEDGER_REL_PATH);
+            }
+            report.policy_warnings.extend(lc_out.policy_warnings);
+        }
+        Err((code, msg)) => {
+            return report.fail_with(
+                code,
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                msg,
+            );
+        }
+    }
 
     if !report.tampered_paths.is_empty() && !opts.policy_approved {
         let joined = report.tampered_paths.join(", ");

@@ -116,8 +116,17 @@ fn render_revoked_section(
             ),
             None => (String::new(), String::new()),
         };
+        let kind_attr = match item
+            .revocation_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+        {
+            Some(kind) => format!(" revocation_kind=\"{}\"", escape_xml(kind)),
+            None => String::new(),
+        };
         let entry = format!(
-            "  <decision uid=\"{esc_uid_attr}\"{sup_attr}>\nRevoked [{esc_uid_text}]: {esc_title}{sup_note}\nDetail: {esc_body}\n  </decision>\n\n",
+            "  <decision uid=\"{esc_uid_attr}\"{sup_attr}{kind_attr}>\nRevoked [{esc_uid_text}]: {esc_title}{sup_note}\nDetail: {esc_body}\n  </decision>\n\n",
         );
         let projected_sec = section.len() + entry.len() + "</revoked_decisions>\n".len();
         if projected_sec <= revoked_quota_bytes && inner.len() + projected_sec <= max_body_bytes {
@@ -183,6 +192,22 @@ fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, u
         open_attrs.push_str(" valid_from=\"");
         open_attrs.push_str(&escape_xml(ymd));
         open_attrs.push('"');
+    }
+    if let Some(lr_ymd) = node
+        .last_reviewed_at
+        .as_deref()
+        .and_then(cortex_core::util::extract_iso_ymd_date)
+    {
+        open_attrs.push_str(" last_reviewed=\"");
+        open_attrs.push_str(&escape_xml(lr_ymd));
+        open_attrs.push('"');
+    }
+    if node
+        .contest_status
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("contested"))
+    {
+        open_attrs.push_str(" contest_status=\"contested\"");
     }
     if node.review_due {
         open_attrs.push_str(" review_due=\"true\"");

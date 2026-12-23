@@ -598,10 +598,14 @@ pub fn run_init_with_template(
     }
 
     let mut synced_adrs = 0usize;
+    let effective_ch = args
+        .cortex_home
+        .clone()
+        .or_else(|| super::common::try_resolve_cortex_home_dir().ok());
     for adr_rel in ["docs/adr", "_cortex/decisions"] {
         let dir = ws.join(adr_rel);
         if dir.is_dir()
-            && let Ok(items) = engine.sync_markdown_dir(&dir, &ns, &now_iso)
+            && let Ok(items) = engine.sync_markdown_dir_with_home(&dir, &ns, &now_iso, effective_ch.as_deref())
         {
             synced_adrs += items.len();
         }

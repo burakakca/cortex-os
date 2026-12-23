@@ -55,6 +55,9 @@ pub const CORTEX_HITL_REJECT_SSHSIG_NAMESPACE: &str = "cortex-hitl-reject-v1";
 /// Domain-separated OpenSSH `SSHSIG` namespace for `RulePackManifest` v1.1 signatures (`ADR-0025`).
 pub const RULE_PACK_V1_1_SSHSIG_NAMESPACE: &str = "cortex-rule-pack-v1.1";
 
+/// Domain-separated OpenSSH `SSHSIG` namespace for Git ADR lifecycle ledger entries (`ADR-20261222-9807F7`).
+pub const CORTEX_ADR_LIFECYCLE_SSHSIG_NAMESPACE: &str = "cortex-adr-lifecycle-v1";
+
 /// Hermetic deterministic keyed-BLAKE3 test-ring public-key prefix for sandboxed unit tests.
 #[cfg(test)]
 pub const TEST_RING_PUBKEY_PREFIX: &str = "test-blake3-v1:";
@@ -74,6 +77,10 @@ pub const TEST_RING_HITL_REJECT_SIG_PREFIX: &str = "test-blake3-hitl-reject-sig-
 /// Hermetic deterministic keyed-BLAKE3 RulePack v1.1 signature prefix (`test-blake3-rule-pack-v1.1-sig:<id>:<64-hex>`).
 #[cfg(test)]
 pub const TEST_RING_RULE_PACK_V1_1_SIG_PREFIX: &str = "test-blake3-rule-pack-v1.1-sig:";
+
+/// Hermetic deterministic keyed-BLAKE3 ADR lifecycle ledger signature prefix (`test-blake3-lifecycle-sig-v1:<id>:<64-hex>`).
+#[cfg(test)]
+pub const TEST_RING_LIFECYCLE_SIG_PREFIX: &str = "test-blake3-lifecycle-sig-v1:";
 
 static SSHSIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

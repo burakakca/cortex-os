@@ -139,6 +139,7 @@ pub fn run_adr_health_cli(
         namespace,
         db_path,
         code_db_path,
+        cortex_home: try_resolve_cortex_home_dir().ok(),
         effective_egress,
         now_iso: monotonic_iso8601_utc(),
         expected_euid: current_euid(),

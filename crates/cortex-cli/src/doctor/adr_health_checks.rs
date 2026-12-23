@@ -40,6 +40,7 @@ pub fn run_doc14_adr_health_check(opts: &DoctorOptions) -> Doc14Result {
         namespace,
         db_path: Some(opts.cortex_home.join("cortex.sqlite")),
         code_db_path: Some(opts.cortex_home.join("cortex_code.sqlite")),
+        cortex_home: Some(opts.cortex_home.clone()),
         effective_egress,
         now_iso: monotonic_iso8601_utc(),
         expected_euid: current_euid(),

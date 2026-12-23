@@ -69,6 +69,7 @@ pub(crate) struct WorkspaceContext {
     pub(crate) docs_adr_present: bool,
     pub(crate) adr_files: Vec<RawAdrFile>,
     pub(crate) external_decision_uids: HashSet<String>,
+    pub(crate) external_decision_files: Vec<RawAdrFile>,
     pub(crate) rule_ids: HashSet<String>,
     pub(crate) constitution_axiom_ids: HashSet<String>,
     pub(crate) constitution_axioms: Vec<ConstitutionAxiom>,
@@ -373,7 +374,7 @@ pub(crate) fn collect_workspace_context(
     };
 
     let (docs_adr_present, adr_files) = scan_docs_adr_files_nofollow(&canon_ws_root, expected_euid)?;
-    let (external_decision_uids, ext_sandbox_restricted) =
+    let (external_decision_uids, external_decision_files, ext_sandbox_restricted) =
         scan_external_decisions_uids_nofollow(&canon_ws_root, expected_euid, strictly_local)?;
 
     let mut governance_sandbox_restricted = ext_sandbox_restricted;
@@ -459,6 +460,7 @@ pub(crate) fn collect_workspace_context(
         docs_adr_present,
         adr_files,
         external_decision_uids,
+        external_decision_files,
         rule_ids,
         constitution_axiom_ids,
         constitution_axioms,

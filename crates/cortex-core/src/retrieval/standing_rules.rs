@@ -11,7 +11,6 @@
 
 #![forbid(unsafe_code)]
 
-use super::normative_rescue::is_review_horizon_due;
 use super::{collect_live_namespace_nodes, normalize_retrieval_egress};
 use crate::rcu::{ActiveSnapshot, IndexedNode};
 use crate::schema::{EpistemicStatus, NodeType, Reversibility, Sensitivity};
@@ -42,6 +41,8 @@ pub struct StandingWorkflowRule {
     pub wal_seq: u64,
     pub review_horizon_days: i64,
     pub review_due: bool,
+    pub last_reviewed_at: Option<String>,
+    pub contest_status: Option<String>,
     pub estimated_tokens: usize,
 }
 
@@ -115,7 +116,13 @@ pub fn collect_standing_workflow_rules(
         if used_tokens.saturating_add(est_tokens) > max_tokens {
             continue;
         }
-        let review_due = is_review_horizon_due(&n.valid_from, n.review_horizon_days, now_iso_opt);
+        let lc = snap.node_lifecycle_for(
+            &n.namespace,
+            &n.uid,
+            &n.valid_from,
+            n.review_horizon_days,
+            now_iso_opt,
+        );
         used_tokens = used_tokens.saturating_add(est_tokens);
         out.push(StandingWorkflowRule {
             uid: n.uid.clone(),
@@ -129,7 +136,9 @@ pub fn collect_standing_workflow_rules(
             valid_from: n.valid_from.clone(),
             wal_seq: n.wal_seq.max(1),
             review_horizon_days: n.review_horizon_days,
-            review_due,
+            review_due: lc.review_due,
+            last_reviewed_at: lc.last_reviewed_at,
+            contest_status: lc.contest_status,
             estimated_tokens: est_tokens,
         });
     }
@@ -170,8 +179,13 @@ pub fn collect_bootstrap_constitutional_axioms(
         .into_iter()
         .take(max_axioms)
         .map(|(n, cleaned_body, est_tokens)| {
-            let review_due =
-                is_review_horizon_due(&n.valid_from, n.review_horizon_days, now_iso_opt);
+            let lc = snap.node_lifecycle_for(
+                &n.namespace,
+                &n.uid,
+                &n.valid_from,
+                n.review_horizon_days,
+                now_iso_opt,
+            );
             StandingWorkflowRule {
                 uid: n.uid.clone(),
                 namespace: n.namespace.clone(),
@@ -184,7 +198,9 @@ pub fn collect_bootstrap_constitutional_axioms(
                 valid_from: n.valid_from.clone(),
                 wal_seq: n.wal_seq.max(1),
                 review_horizon_days: n.review_horizon_days,
-                review_due,
+                review_due: lc.review_due,
+                last_reviewed_at: lc.last_reviewed_at,
+                contest_status: lc.contest_status,
                 estimated_tokens: est_tokens,
             }
         })

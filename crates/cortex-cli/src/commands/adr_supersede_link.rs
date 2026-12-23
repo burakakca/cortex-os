@@ -17,8 +17,10 @@ use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use crate::tui::sanitize::sanitize_terminal_text;
+use cortex_core::adr_lifecycle::AdrRevocationKind;
 use cortex_core::db::adr_epistemic_ops::{
-    soft_deprecate_amendments_for_node_in_tx, soft_deprecate_conflicting_amendment_in_tx,
+    set_adr_revocation_kind_if_unset_in_tx, soft_deprecate_amendments_for_node_in_tx,
+    soft_deprecate_conflicting_amendment_in_tx,
 };
 use cortex_core::db::edges_ops::{
     get_edge_by_id, insert_edge_for_namespace, log_pending_compaction_op,
@@ -72,6 +74,7 @@ pub(super) struct RevokeTxRequest<'a> {
     pub(super) reason: &'a str,
     pub(super) approvals: &'a [RevokeApproval<'a>],
     pub(super) forbid_constitutional_target: bool,
+    pub(super) revocation_kind: Option<AdrRevocationKind>,
 }
 
 pub(super) struct RevokeTxOutcome {
@@ -80,6 +83,7 @@ pub(super) struct RevokeTxOutcome {
     pub(super) supersedes_edge_id: Option<String>,
     pub(super) inserted_edge: Option<EdgeRecord>,
     pub(super) deprecated_amendments: Vec<cortex_core::AdrAmendmentRecord>,
+    pub(super) updated_epistemic_meta: Option<cortex_core::AdrEpistemicMetaRecord>,
     pub(super) apply_ts: String,
     pub(super) already_deprecated: bool,
 }
@@ -372,6 +376,22 @@ pub(super) fn execute_atomic_revoke_tx(
         (None, None, None)
     };
 
+    let effective_revocation_kind = req.revocation_kind.unwrap_or_else(|| {
+        if superseded_by_uid.is_some() {
+            AdrRevocationKind::SupersededByEvolution
+        } else {
+            AdrRevocationKind::OutOfScope
+        }
+    });
+    let updated_epistemic_meta = set_adr_revocation_kind_if_unset_in_tx(
+        &tx,
+        &updated_node.namespace,
+        &updated_node.uid,
+        effective_revocation_kind.as_str(),
+        &apply_ts,
+    )
+    .map_err(|e| usage_err(format!("cortex adr revoke failed recording revocation_kind: {e}")))?;
+
     tx.commit()
         .map_err(|e| usage_err(format!("cortex adr revoke commit failed: {e}")))?;
 
@@ -381,6 +401,7 @@ pub(super) fn execute_atomic_revoke_tx(
         supersedes_edge_id,
         inserted_edge,
         deprecated_amendments,
+        updated_epistemic_meta,
         apply_ts,
         already_deprecated,
     })
@@ -438,8 +459,8 @@ fn stage_pending_adr_revoke(
         );
     } else {
         println!(
-            "cortex adr revoke: staged {} for {} (quorum_pending, required_quorum={}); approve with `cortex approve {} --sig`",
-            mut_id, existing.uid, required_quorum, mut_id
+            "cortex adr revoke: staged {} for {} (quorum_pending, required_quorum={}); approve with `cortex approve {} --sig` and sync `_cortex/adr_lifecycle.json` via `cortex adr review {} --deprecate --kind out_of_scope --signer <ID> --sign-key <KEY>`",
+            mut_id, existing.uid, required_quorum, mut_id, existing.uid
         );
     }
     Ok(())
@@ -603,6 +624,13 @@ where
             "POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {required_floor} > 1 but `_genesis/maintainers.toml` is absent"
         )));
     }
+    super::adr_review_helpers::preflight_solo_deprecation_ledger_if_eligible(
+        &ws,
+        &existing.uid,
+        existing.sensitivity == cortex_core::Sensitivity::LocalOnly,
+        existing.epistemic_status == EpistemicStatus::Constitutional,
+        &now_iso,
+    )?;
 
     let (outcome, events_db) = {
         let mut conn = engine
@@ -623,6 +651,7 @@ where
             reason: &params.reason,
             approvals: &approvals,
             forbid_constitutional_target: false,
+            revocation_kind: None,
         };
         let outcome = execute_atomic_revoke_tx(&mut conn, &tx_req)?;
         if !outcome.already_deprecated {
@@ -644,6 +673,9 @@ where
         for rec in &outcome.deprecated_amendments {
             engine.rcu().apply_amendment_mutation(rec);
         }
+        if let Some(meta) = outcome.updated_epistemic_meta.as_ref() {
+            engine.rcu().apply_epistemic_meta_mutation(meta);
+        }
         let events_db = resolve_events_db_path_for_conn(&conn);
         (outcome, events_db)
     };
@@ -653,6 +685,25 @@ where
     if !uses_explicit_db {
         super::adr_cmd::notify_running_daemon_wal_sync(&ws);
     }
+    let rev_kind = if outcome.superseded_by_uid.is_some() {
+        AdrRevocationKind::SupersededByEvolution
+    } else {
+        AdrRevocationKind::OutOfScope
+    };
+    let sup_is_local_only = by_node_opt
+        .as_ref()
+        .is_some_and(|n| n.sensitivity == cortex_core::Sensitivity::LocalOnly);
+    let ledger_sync_res = super::adr_review_helpers::sync_solo_deprecation_to_ledger_if_eligible(
+        &ws,
+        &outcome.updated_node.uid,
+        outcome.updated_node.sensitivity == cortex_core::Sensitivity::LocalOnly,
+        outcome.updated_node.epistemic_status == EpistemicStatus::Constitutional,
+        rev_kind,
+        outcome.superseded_by_uid.as_deref(),
+        sup_is_local_only,
+        Some(&params.reason),
+        &outcome.apply_ts,
+    );
     append_governance_audit_entry(
         events_db.as_deref(),
         "local_human_adr_revoke",
@@ -672,6 +723,12 @@ where
         &outcome.apply_ts,
     )
     .map_err(tamper_err)?;
+    let (_ledger_synced, ledger_note) = ledger_sync_res?;
+    if !params.emit_json
+        && let Some(note) = ledger_note
+    {
+        eprintln!("note: {note}");
+    }
 
     emit_revoke_output(&outcome, &mut_id, edges_inserted, params.emit_json);
     Ok(())
@@ -1322,6 +1379,7 @@ pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForRevokeTest000000000
                 reason: "attempt supersede axiom",
                 approvals: &approvals,
                 forbid_constitutional_target: true,
+                revocation_kind: None,
             },
         )
         .err()
@@ -1341,6 +1399,7 @@ pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForRevokeTest000000000
                 reason: "superseded by ADR-NEW-M2",
                 approvals: &approvals,
                 forbid_constitutional_target: true,
+                revocation_kind: None,
             },
         )
         .expect("atomic revoke+supersede");

@@ -72,6 +72,7 @@ fn base_config(ws: &Path, egress: &str) -> AdrHealthConfig {
         namespace: "ws:test".to_string(),
         db_path: None,
         code_db_path: None,
+        cortex_home: None,
         effective_egress: egress.to_string(),
         now_iso: "2026-06-15T12:00:00Z".to_string(),
         expected_euid: current_euid_for_test(),

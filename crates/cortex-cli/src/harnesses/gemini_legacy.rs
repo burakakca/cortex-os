@@ -352,6 +352,8 @@ pub fn run_hook_gemini_self_test() -> Result<(), String> {
             valid_from: None,
             review_due: false,
             amended_by: Vec::new(),
+            last_reviewed_at: None,
+            contest_status: None,
         }],
         ..RecallEnvelopeData::default()
     };

@@ -14,6 +14,7 @@ mod churn;
 mod citations;
 mod conflicts;
 mod db_sync;
+mod lifecycle;
 mod links;
 pub mod review_support;
 mod scip_drift;
@@ -51,6 +52,9 @@ pub const CODE_ADR_DRIFTED_SYMBOLS: &str = "ADR_DRIFTED_SYMBOLS";
 pub const CODE_ADR_REVIEW_DUE: &str = "ADR_REVIEW_DUE";
 pub const CODE_ADR_CHURN_STALE: &str = "ADR_CHURN_STALE";
 pub const CODE_ADR_UNIT_PARAM_CONFLICT: &str = "ADR_UNIT_PARAM_CONFLICT";
+pub const CODE_ADR_CONTESTED: &str = "ADR_CONTESTED";
+pub const CODE_ADR_LIFECYCLE_INVALID: &str = "ADR_LIFECYCLE_INVALID";
+pub const CODE_ADR_LIFECYCLE_UNPINNED: &str = "ADR_LIFECYCLE_UNPINNED";
 pub const CODE_AXIOM_DUPLICATE_ID: &str = "AXIOM_DUPLICATE_ID";
 pub const CODE_AXIOM_UNIT_CONFLICT: &str = "AXIOM_UNIT_CONFLICT";
 pub const CODE_AXIOM_NEAR_DUPLICATE: &str = "AXIOM_NEAR_DUPLICATE";
@@ -168,6 +172,7 @@ pub struct AdrHealthConfig {
     pub namespace: String,
     pub db_path: Option<PathBuf>,
     pub code_db_path: Option<PathBuf>,
+    pub cortex_home: Option<PathBuf>,
     pub effective_egress: String,
     pub now_iso: String,
     pub expected_euid: u32,
@@ -334,6 +339,15 @@ fn check_dead_path_globs(
         if !adr.is_active_sealed || adr.path_globs.is_empty() {
             continue;
         }
+        let expanded_excludes: Vec<String> = adr
+            .frontmatter
+            .exclude_path_globs
+            .iter()
+            .flat_map(|g| match expand_normalized_glob(g) {
+                GlobExpansion::Patterns(ps) => ps,
+                _ => Vec::new(),
+            })
+            .collect();
         let mut dead: BTreeSet<String> = BTreeSet::new();
         for raw_glob in &adr.path_globs {
             let GlobExpansion::Patterns(patterns) = expand_normalized_glob(raw_glob) else {
@@ -342,15 +356,13 @@ fn check_dead_path_globs(
             let matches_any = patterns.iter().any(|pat| {
                 if ws_ctx.tracked_files.iter().any(|fp| {
                     glob_matches_path(pat, fp)
-                        && (adr.frontmatter.exclude_path_globs.is_empty()
-                            || !adr_globs_match_path(&adr.frontmatter.exclude_path_globs, fp))
+                        && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, fp))
                 }) {
                     return true;
                 }
                 is_literal_non_wildcard_glob(pat)
                     && !path_is_secret_or_git(pat)
-                    && (adr.frontmatter.exclude_path_globs.is_empty()
-                        || !adr_globs_match_path(&adr.frontmatter.exclude_path_globs, pat))
+                    && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, pat))
                     && path_exists_under_ws_nofollow(&ws_ctx.canon_ws_root, pat, expected_euid)
             });
             if !matches_any {
@@ -620,9 +632,23 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         }
     }
 
+    // 3b. Verify `_cortex/adr_lifecycle.json` (team SSHSIG or solo host-local keyed-MAC pin).
+    let mut lc_outcome =
+        lifecycle::evaluate_lifecycle_ledger_health(&parsed_adrs, &ws_ctx, config, strictly_local)?;
+    lifecycle::suppress_rotated_deprecated_stamp_errors(
+        &lc_outcome.rotated_signer_deprecated_ok,
+        &mut parsed_adrs,
+        &mut findings,
+    );
+    findings.extend(std::mem::take(&mut lc_outcome.findings));
+
     // 4. Inspect read-only `cortex.sqlite` (`ADR_SYNC_DRIFT` & `ADR_ACTIVE_SUPERSEDED`).
-    let mut db_outcome =
-        db_sync::inspect_db_sync_and_superseded(&parsed_adrs, &superseded_on_disk, config)?;
+    let mut db_outcome = db_sync::inspect_db_sync_and_superseded(
+        &parsed_adrs,
+        &superseded_on_disk,
+        &lc_outcome.ledger_deprecated_uids,
+        config,
+    )?;
     findings.extend(std::mem::take(&mut db_outcome.findings));
 
     // 5. Finalize active-sealed eligibility (skip retired, provisional, broken, and cloud-hidden).
@@ -640,8 +666,9 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         {
             continue;
         }
-        let retired =
-            superseded_on_disk.contains(&up) || db_outcome.deprecated_or_archived_uids.contains(&up);
+        let retired = superseded_on_disk.contains(&up)
+            || db_outcome.deprecated_or_archived_uids.contains(&up)
+            || lc_outcome.ledger_deprecated_uids.contains(&up);
         if retired {
             superseded_or_deprecated_adrs += 1;
             continue;
@@ -652,15 +679,26 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         }
     }
 
-    // 6. `ADR_DANGLING_LINK` across `supersedes:`, `amends:`, and `verified_by:` rule IDs.
+    // 6. `ADR_DANGLING_LINK` across `supersedes:`, `amends:`, `verified_by:`, and ledger `superseded_by`.
     links::check_dangling_links(
         &parsed_adrs,
         &visible_docs_adr_uids,
+        &lc_outcome.ledger_deprecated_uids,
+        &lc_outcome.ledger_superseded_by,
         &ws_ctx,
         &db_outcome,
         strictly_local,
         &mut findings,
     );
+
+    // 6b. Merge `last_reviewed_at` & `contested` across verified ledger and read-only SQLite.
+    let merged_last_reviewed = lifecycle::merge_last_reviewed_maps(
+        db_outcome.db_last_reviewed_by_upper,
+        lc_outcome.ledger_last_reviewed_by_upper,
+    );
+    let mut merged_contested = db_outcome.db_contested_uids;
+    merged_contested.extend(lc_outcome.ledger_contested_uids);
+    lifecycle::emit_contested_findings(&parsed_adrs, &merged_contested, &mut findings);
 
     // 7. Reality-drift checks on active sealed ADRs.
     check_dead_path_globs(&parsed_adrs, &ws_ctx, config.expected_euid, &mut findings);
@@ -673,7 +711,8 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     let scip_outcome = scip_drift::check_scip_symbol_drift(&parsed_adrs, &ws_ctx, config)?;
     findings.extend(scip_outcome.findings);
 
-    let churn_outcome = churn::check_review_and_churn(&parsed_adrs, &ws_ctx, config);
+    let churn_outcome =
+        churn::check_review_and_churn(&parsed_adrs, &ws_ctx, &merged_last_reviewed, config);
     findings.extend(churn_outcome.findings);
 
     conflicts::check_unit_param_conflicts(&parsed_adrs, &ws_ctx, &mut findings);
@@ -704,12 +743,17 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         .count();
     let ok = error_count == 0 && (!config.strict || warning_count == 0);
 
-    let db_detail = match (db_outcome.detail, ws_ctx.governance_sandbox_restricted) {
-        (Some(d), true) => Some(format!("{d}; governance lockfile sandbox_restricted")),
-        (Some(d), false) => Some(d),
-        (None, true) => Some("governance lockfile sandbox_restricted".to_string()),
-        (None, false) => None,
-    };
+    let mut db_detail_parts: Vec<String> = Vec::new();
+    if let Some(d) = db_outcome.detail {
+        db_detail_parts.push(d);
+    }
+    if ws_ctx.governance_sandbox_restricted {
+        db_detail_parts.push("governance lockfile sandbox_restricted".to_string());
+    }
+    if lc_outcome.pin_sandbox_restricted {
+        db_detail_parts.push("lifecycle pin sandbox_restricted".to_string());
+    }
+    let db_detail = (!db_detail_parts.is_empty()).then(|| db_detail_parts.join("; "));
 
     Ok(AdrHealthReport {
         ok,

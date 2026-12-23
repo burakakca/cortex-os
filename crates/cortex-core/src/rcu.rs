@@ -7,20 +7,22 @@
 
 pub mod amendments;
 pub mod counter;
+pub(crate) mod epistemic_codec;
 pub mod ivf;
 pub mod snapshot_codec;
 pub mod topk;
 
 pub use amendments::{
     IndexedAmendment, IndexedEpistemicMeta, MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS,
-    SnapshotEpistemicState, format_amended_by_attr_xml_escaped, format_amended_by_entry,
+    NodeLifecycleView, SnapshotEpistemicState, format_amended_by_attr_xml_escaped,
+    format_amended_by_entry,
 };
 pub use counter::PagedAtomicCounter;
 pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
 pub use snapshot_codec::{
     MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35,
-    SNAPSHOT_MAGIC_V36, load_or_create_snapshot_key, read_verified_snapshot, write_snapshot_atomic,
-    write_verified_snapshot,
+    SNAPSHOT_MAGIC_V36, SNAPSHOT_MAGIC_V37, load_or_create_snapshot_key, read_verified_snapshot,
+    write_snapshot_atomic, write_verified_snapshot,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot_codec::write_legacy_cxsnap33_snapshot;

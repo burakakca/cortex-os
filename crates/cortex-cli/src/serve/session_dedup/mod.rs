@@ -28,8 +28,8 @@ use clauses::{
 use cortex_core::estimate_bpe_tokens;
 use keys::{
     SymbolDedupState, advance_symbol_dedup_state, build_synthetic_rendered_report,
-    estimate_suppressed_symbol_tokens, fallback_revoked_version_tag, generate_daemon_boot_secret,
-    grant_version_tag, insert_bounded, symbol_version_tag,
+    estimate_suppressed_symbol_tokens, generate_daemon_boot_secret, grant_version_tag,
+    insert_bounded, revoked_dedup_version_tag, symbol_version_tag,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -215,11 +215,7 @@ impl SessionDedupCache {
 
         let mut kept_revoked = Vec::with_capacity(envelope.revoked_decisions.len());
         for revoked in envelope.revoked_decisions {
-            let ver = node_wal_seqs
-                .get(&revoked.uid)
-                .copied()
-                .filter(|&seq| seq > 0)
-                .unwrap_or_else(|| fallback_revoked_version_tag(&revoked));
+            let ver = revoked_dedup_version_tag(&revoked, node_wal_seqs);
             if entry.sent_revoked.get(&revoked.uid) == Some(&ver) {
                 saved_tokens = saved_tokens.saturating_add(
                     (estimate_bpe_tokens(&revoked.title) + estimate_bpe_tokens(&revoked.body))
@@ -403,11 +399,7 @@ impl SessionDedupCache {
         }
         for revoked in &candidate_envelope.revoked_decisions {
             if revoked_set.contains(revoked.uid.as_str()) {
-                let ver = node_wal_seqs
-                    .get(&revoked.uid)
-                    .copied()
-                    .filter(|&seq| seq > 0)
-                    .unwrap_or_else(|| fallback_revoked_version_tag(revoked));
+                let ver = revoked_dedup_version_tag(revoked, node_wal_seqs);
                 insert_bounded(&mut entry.sent_revoked, revoked.uid.clone(), ver);
             }
         }

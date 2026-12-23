@@ -118,6 +118,8 @@ fn active_node_metadata_tag(node: &RecallNodeItem) -> u64 {
         node.valid_from.as_deref().unwrap_or("").as_bytes(),
         &review_flag,
         &amended_tag,
+        node.last_reviewed_at.as_deref().unwrap_or("").as_bytes(),
+        node.contest_status.as_deref().unwrap_or("").as_bytes(),
     ])
 }
 
@@ -132,11 +134,14 @@ fn fallback_node_version_tag(node: &RecallNodeItem) -> u64 {
         node.valid_from.as_deref().unwrap_or("").as_bytes(),
         &review_flag,
         &amended_tag,
+        node.last_reviewed_at.as_deref().unwrap_or("").as_bytes(),
+        node.contest_status.as_deref().unwrap_or("").as_bytes(),
     ])
 }
 
 /// Compute `(wal_seq_or_0, body_tag)` for an active node in `SessionDedupCache`:
-/// `body_tag` hashes `(wal_seq, uid, title, body, epistemic_status, valid_from, review_due, amended_by)`.
+/// `body_tag` hashes `(wal_seq, uid, title, body, epistemic_status, valid_from, review_due,
+/// amended_by, last_reviewed_at, contest_status)`.
 pub(super) fn active_node_dedup_key(
     node: &RecallNodeItem,
     node_wal_seqs: &HashMap<String, u64>,
@@ -155,6 +160,8 @@ pub(super) fn active_node_dedup_key(
             node.valid_from.as_deref().unwrap_or("").as_bytes(),
             &review_flag,
             &amended_tag,
+            node.last_reviewed_at.as_deref().unwrap_or("").as_bytes(),
+            node.contest_status.as_deref().unwrap_or("").as_bytes(),
         ]);
         (wal_seq, tag)
     } else {

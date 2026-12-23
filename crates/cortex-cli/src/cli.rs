@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod args_adr;
 pub mod args_analysis;
 pub mod args_daemon;
 pub mod args_governance;
@@ -13,6 +14,7 @@ pub mod args_policy;
 pub mod args_rules;
 pub mod args_upgrade;
 
+pub use args_adr::*;
 pub use args_analysis::*;
 pub use args_daemon::*;
 pub use args_governance::*;
@@ -97,7 +99,7 @@ pub enum Commands {
     Grant(GrantArgs),
     /// Manage repository path policy, lockfile verification, resealing, and ratchet co-signing (`policy.lock.json`).
     Policy(PolicyArgs),
-    /// Architectural Decision Record (ADR) utilities (`stamp`, `new-id`, `health`, `veto`, `supersede`, `amend`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
+    /// Architectural Decision Record (ADR) utilities (`stamp`, `new-id`, `health`, `review`, `veto`, `supersede`, `amend`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
     Adr(AdrArgs),
     /// Convert EARS Markdown specifications to `PROVISIONAL` ADRs (`cortex spec to-adr`).
     Spec(SpecArgs),
@@ -200,6 +202,11 @@ impl Commands {
             Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::SqliteOnlyZeroModel,
             Self::Adr(adr) => match &adr.action {
                 AdrSubcommand::Stamp { db: None, .. }
+                | AdrSubcommand::Review {
+                    co_sign: true,
+                    db: None,
+                    ..
+                }
                 | AdrSubcommand::Supersede {
                     file: Some(_),
                     db: None,
@@ -217,6 +224,7 @@ impl Commands {
                 | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
                 AdrSubcommand::Site { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
                 AdrSubcommand::Stamp { db: Some(_), .. }
+                | AdrSubcommand::Review { .. }
                 | AdrSubcommand::Veto { .. }
                 | AdrSubcommand::Supersede { file: None, .. }
                 | AdrSubcommand::Supersede {
@@ -1559,5 +1567,117 @@ mod tests {
             .expect("--stage-shadow arg present");
         assert!(flag.get_action().takes_values());
         assert!(flag.get_all_aliases().is_none_or(|a| a.is_empty()));
+    }
+
+    #[test]
+    fn adr_review_cli_parses_all_modes_enforces_mutual_exclusion_and_init_policy() {
+        // `--co-sign` without `--db` MUST remain strictly `StatelessZeroDb`.
+        let cosign_stateless = Cli::try_parse_from([
+            "cortex",
+            "adr",
+            "review",
+            "ADR-0005",
+            "--co-sign",
+            "--signer",
+            "bob",
+            "--sign-key",
+            "/tmp/bob_ed25519",
+        ])
+        .expect("parse stateless --co-sign");
+        assert_eq!(
+            cosign_stateless.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroDb
+        );
+
+        // `--co-sign` WITH `--db` upgrades to `LazyStatefulAllowed`.
+        let cosign_with_db = Cli::try_parse_from([
+            "cortex",
+            "adr",
+            "review",
+            "ADR-0005",
+            "--co-sign",
+            "--signer",
+            "bob",
+            "--sign-key",
+            "/tmp/bob_ed25519",
+            "--db",
+            "/tmp/cortex.sqlite",
+        ])
+        .expect("parse stateful --co-sign --db");
+        assert_eq!(
+            cosign_with_db.command.unwrap().init_policy(),
+            CommandInitPolicy::LazyStatefulAllowed
+        );
+
+        // All other modes use `LazyStatefulAllowed`.
+        for argv in [
+            &["cortex", "adr", "review", "ADR-0005", "--reaffirm"][..],
+            &[
+                "cortex",
+                "adr",
+                "review",
+                "ADR-0005",
+                "--contest",
+                "--reason",
+                "drift observed",
+            ][..],
+            &["cortex", "adr", "review", "ADR-0005", "--resolve-contest"][..],
+            &[
+                "cortex",
+                "adr",
+                "review",
+                "ADR-0005",
+                "--deprecate",
+                "--kind",
+                "superseded_by_evolution",
+                "--superseded-by",
+                "ADR-0006",
+                "--reason",
+                "replaced",
+            ][..],
+            &["cortex", "adr", "review", "--import-ledger"][..],
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("parse {argv:?}: {e}"));
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::LazyStatefulAllowed,
+                "expected LazyStatefulAllowed for {argv:?}"
+            );
+        }
+
+        // Missing mode or conflicting modes MUST fail Clap parsing (`ArgGroup` required + exclusive).
+        for bad in [
+            &["cortex", "adr", "review", "ADR-0005"][..],
+            &[
+                "cortex",
+                "adr",
+                "review",
+                "ADR-0005",
+                "--reaffirm",
+                "--contest",
+            ][..],
+            &[
+                "cortex",
+                "adr",
+                "review",
+                "ADR-0005",
+                "--reaffirm",
+                "--deprecate",
+            ][..],
+            &[
+                "cortex",
+                "adr",
+                "review",
+                "ADR-0005",
+                "--co-sign",
+                "--import-ledger",
+            ][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad).is_err(),
+                "expected Clap parse failure for {bad:?}"
+            );
+        }
     }
 }

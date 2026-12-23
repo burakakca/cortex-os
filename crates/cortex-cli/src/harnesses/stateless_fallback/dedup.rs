@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use super::dedup_hash::{
+    compute_grant_state_hash, compute_revoked_key_and_hash, compute_uid_key_and_hash,
+};
 use super::{
     StatelessCandidatesOutcome, build_policy_tamper_warning_xml,
     collect_stateless_fallback_candidates_mode, load_stateless_recall_grants_with_visibility,
@@ -9,7 +12,7 @@ use super::{
 };
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::ipc::{constant_time_eq, current_euid};
-use crate::xml_envelope::{ActiveGrantItem, RecallGrantsVisibility, RecallNodeItem};
+use crate::xml_envelope::{ActiveGrantItem, RecallGrantsVisibility};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -92,48 +95,6 @@ pub(super) fn compute_session_scope_hex(canonical_ws: &Path, sid: &str, origin_t
 pub(super) fn compute_seen_entry_mac(key: &[u8; 32], scope_hex: &str, k: &str, h: &str, ts: u64) -> String {
     let msg = format!("{scope_hex}\0{k}\0{h}\0{ts}");
     blake3::keyed_hash(key, msg.as_bytes()).to_hex().as_str()[..32].to_string()
-}
-
-fn compute_uid_key_and_hash(canonical_ws: &Path, item: &RecallNodeItem) -> (String, String) {
-    let uid_key = blake3::hash(item.uid.as_bytes()).to_hex().as_str()[..24].to_string();
-    let ws = canonical_ws.to_string_lossy();
-    let mut h = blake3::Hasher::new();
-    let review_flag = [u8::from(item.review_due)];
-    for f in [
-        ws.as_bytes(), item.uid.as_bytes(), item.node_type.as_bytes(), item.title.as_bytes(),
-        item.body.as_bytes(), item.epistemic_status.as_bytes(), item.reversibility.as_bytes(),
-        item.sensitivity.as_bytes(), item.valid_from.as_deref().unwrap_or("").as_bytes(),
-        &review_flag,
-    ] {
-        h.update(f);
-        h.update(b"\0");
-    }
-    for ab in &item.amended_by {
-        h.update(ab.as_bytes());
-        h.update(b"\x1f");
-    }
-    (uid_key, h.finalize().to_hex().as_str()[..32].to_string())
-}
-
-fn compute_grant_state_hash(canonical_ws: &Path, item: &ActiveGrantItem) -> String {
-    let ws = canonical_ws.to_string_lossy();
-    let subagent_flag = [u8::from(item.allow_subagents)];
-    let mut h = blake3::Hasher::new();
-    for f in [
-        ws.as_bytes(),
-        item.grant_id.as_bytes(),
-        item.tier.as_bytes(),
-        item.cap.as_bytes(),
-        item.scope.as_bytes(),
-        item.mode.as_bytes(),
-        item.expires_at.as_deref().unwrap_or("").as_bytes(),
-        item.status.as_bytes(),
-        &subagent_flag,
-    ] {
-        h.update(f);
-        h.update(b"\0");
-    }
-    h.finalize().to_hex().as_str()[..32].to_string()
 }
 
 fn verify_private_dir(dir: &Path, euid: u32) -> io::Result<()> {
@@ -629,7 +590,7 @@ fn build_stateless_offline_xml_fallback_deduped_inner(
     now_secs_override: Option<u64>,
     bootstrap_mode: bool,
 ) -> StatelessFallbackOutcome {
-    let node_candidates =
+    let (node_candidates, revoked_candidates) =
         match collect_stateless_fallback_candidates_mode(workspace_root, query, bootstrap_mode) {
         StatelessCandidatesOutcome::PolicyTamper(reason) => {
             return StatelessFallbackOutcome::Emit(build_policy_tamper_warning_xml(&reason));
@@ -639,8 +600,8 @@ fn build_stateless_offline_xml_fallback_deduped_inner(
                 crate::commands::hooks_common::build_strictly_local_suppressed_notice_xml(),
             );
         }
-        StatelessCandidatesOutcome::Ready(items) => items,
-        StatelessCandidatesOutcome::Empty => Vec::new(),
+        StatelessCandidatesOutcome::Ready { active, revoked } => (active, revoked),
+        StatelessCandidatesOutcome::Empty => (Vec::new(), Vec::new()),
     };
     let (wall_secs, now_nanos) = current_unix_time();
     let now_secs = now_secs_override.unwrap_or(wall_secs);
@@ -657,16 +618,17 @@ fn build_stateless_offline_xml_fallback_deduped_inner(
     let grants_visible = grants_visibility != RecallGrantsVisibility::None;
 
     let Some(sid) = sid_opt else {
-        if node_candidates.is_empty() && loaded_grants.active.is_empty() {
+        if node_candidates.is_empty() && revoked_candidates.is_empty() && loaded_grants.active.is_empty() {
             return StatelessFallbackOutcome::NoLocalSnapshot;
         }
         return render_stateless_fallback_xml_with_report(
             node_candidates,
+            revoked_candidates,
             loaded_grants.active,
             query,
             bootstrap_mode,
         )
-            .map_or(StatelessFallbackOutcome::NoLocalSnapshot, |(xml, _, _)| {
+            .map_or(StatelessFallbackOutcome::NoLocalSnapshot, |(xml, _, _, _)| {
                 StatelessFallbackOutcome::Emit(xml)
             });
     };
@@ -710,7 +672,11 @@ fn build_stateless_offline_xml_fallback_deduped_inner(
             .iter()
             .any(|(k, (h, _))| k.starts_with("grt:") && h.starts_with("active:"));
 
-    if node_candidates.is_empty() && loaded_grants.active.is_empty() && !has_seen_active_grants {
+    if node_candidates.is_empty()
+        && revoked_candidates.is_empty()
+        && loaded_grants.active.is_empty()
+        && !has_seen_active_grants
+    {
         return StatelessFallbackOutcome::NoLocalSnapshot;
     }
 
@@ -720,6 +686,14 @@ fn build_stateless_offline_xml_fallback_deduped_inner(
         if !seen.get(&k).is_some_and(|(sh, _)| constant_time_eq(sh.as_bytes(), h.as_bytes())) {
             delta_by_uid.insert(item.uid.clone(), (k, h));
             delta_items.push(item);
+        }
+    }
+    let (mut delta_revoked, mut delta_revoked_by_uid) = (Vec::new(), HashMap::new());
+    for item in revoked_candidates {
+        let (k, h) = compute_revoked_key_and_hash(&canonical_ws, &item);
+        if !seen.get(&k).is_some_and(|(sh, _)| constant_time_eq(sh.as_bytes(), h.as_bytes())) {
+            delta_revoked_by_uid.insert(item.uid.clone(), (k, h));
+            delta_revoked.push(item);
         }
     }
 
@@ -770,12 +744,18 @@ fn build_stateless_offline_xml_fallback_deduped_inner(
         }
     }
 
-    if delta_items.is_empty() && delta_grants.is_empty() {
+    if delta_items.is_empty() && delta_revoked.is_empty() && delta_grants.is_empty() {
         return StatelessFallbackOutcome::AlreadyEmittedForSession;
     }
 
-    let Some((rendered, rendered_active_uids, rendered_grant_ids)) =
-        render_stateless_fallback_xml_with_report(delta_items, delta_grants, query, bootstrap_mode)
+    let Some((rendered, rendered_active_uids, rendered_revoked_uids, rendered_grant_ids)) =
+        render_stateless_fallback_xml_with_report(
+            delta_items,
+            delta_revoked,
+            delta_grants,
+            query,
+            bootstrap_mode,
+        )
     else {
         return if has_seen_active_grants {
             StatelessFallbackOutcome::AlreadyEmittedForSession
@@ -785,6 +765,11 @@ fn build_stateless_offline_xml_fallback_deduped_inner(
     };
     for uid in &rendered_active_uids {
         if let Some((k, h)) = delta_by_uid.get(uid) {
+            seen.insert(k.clone(), (h.clone(), now_secs));
+        }
+    }
+    for uid in &rendered_revoked_uids {
+        if let Some((k, h)) = delta_revoked_by_uid.get(uid) {
             seen.insert(k.clone(), (h.clone(), now_secs));
         }
     }

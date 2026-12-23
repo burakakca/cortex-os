@@ -592,6 +592,7 @@ pub fn is_explicit_user_data_path(rel_path: &str) -> bool {
         || low.starts_with("_cortex/packs/")
         || low == "_cortex/pack-receipt.json"
         || low == "_cortex/adr.lock"
+        || low == "_cortex/adr_lifecycle.json"
         || low.starts_with(".cortex-pack/")
         || low.starts_with("docs/adr/")
         || (low.starts_with(".cortex/rules/") && (low.ends_with(".yml") || low.ends_with(".yaml")))
@@ -662,6 +663,7 @@ pub fn discover_user_data_paths(workspace_root: &Path) -> Vec<String> {
     for candidate in [
         "_cortex/pack-receipt.json",
         "_cortex/adr.lock",
+        "_cortex/adr_lifecycle.json",
         "maintainers.toml",
         "maintainers.yaml",
         "_genesis/maintainers.toml",

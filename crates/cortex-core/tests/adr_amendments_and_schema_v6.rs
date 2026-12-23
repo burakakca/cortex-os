@@ -687,6 +687,7 @@ fn adr_health_handles_v5_and_v6_dbs_suppresses_amended_unit_conflicts_and_checks
         namespace: "ws:health-v6".into(),
         db_path,
         code_db_path: None,
+        cortex_home: None,
         effective_egress: egress.into(),
         now_iso: "2026-12-22T12:00:00Z".into(),
         expected_euid: cortex_sys::uid::current_euid(),

@@ -7,9 +7,13 @@
 
 mod adr_verify;
 mod dedup;
+mod dedup_hash;
 mod step_fast_path;
 
-use adr_verify::{collect_stamped_adrs_in_dir, resolve_offline_amended_by};
+use adr_verify::{
+    OfflineAdrScanState, apply_offline_lifecycle_ledger, collect_stamped_adrs_in_dir,
+    resolve_offline_amended_by,
+};
 
 pub use dedup::{
     build_stateless_offline_xml_fallback_deduped,
@@ -37,7 +41,8 @@ use crate::ipc::peer_process::{
 use crate::serve::monotonic_iso8601_utc;
 use crate::xml_envelope::{
     ActiveGrantItem, LoadedRecallGrants, RecallEnvelopeData, RecallGrantsVisibility,
-    RecallNodeItem, generate_csprng_nonce_128, load_recall_grants_for_workspace_with_visibility,
+    RecallNodeItem, RevokedDecisionItem, generate_csprng_nonce_128,
+    load_recall_grants_for_workspace_with_visibility,
     render_cortex_context_xml_with_report_for_query,
 };
 use cortex_core::{
@@ -104,6 +109,19 @@ fn count_keyword_hits(node: &RecallNodeItem, keywords: &[String]) -> usize {
     keywords.iter().filter(|kw| node_tokens.contains(kw.as_str())).count()
 }
 
+fn count_revoked_keyword_hits(item: &RevokedDecisionItem, keywords: &[String]) -> usize {
+    if keywords.is_empty() {
+        return 0;
+    }
+    let mut node_tokens: HashSet<String> = tokenize_words(&item.uid).collect();
+    node_tokens.extend(tokenize_words(&item.title));
+    node_tokens.extend(tokenize_words(&item.body));
+    keywords
+        .iter()
+        .filter(|kw| node_tokens.contains(kw.as_str()))
+        .count()
+}
+
 /// Loud fail-closed security alert emitted when `policy.lock.json` is tampered or drifted (`H12`).
 pub const STATELESS_POLICY_TAMPER_BANNER: &str =
     "[CORTEX-OS SECURITY ALERT: POLICY_TAMPER_DETECTED — workspace constitution/ADR injection suppressed fail-closed]";
@@ -120,7 +138,10 @@ pub fn build_policy_tamper_warning_xml(reason: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub(super) enum StatelessCandidatesOutcome {
-    Ready(Vec<RecallNodeItem>),
+    Ready {
+        active: Vec<RecallNodeItem>,
+        revoked: Vec<RevokedDecisionItem>,
+    },
     Empty,
     PolicyTamper(String),
     StrictlyLocalSuppressed,
@@ -206,6 +227,8 @@ pub(super) fn collect_stateless_fallback_candidates_with_paths(
                         valid_from: None,
                         review_due: false,
                         amended_by: Vec::new(),
+                        last_reviewed_at: None,
+                        contest_status: None,
                     });
                 }
             }
@@ -238,45 +261,73 @@ pub(super) fn collect_stateless_fallback_candidates_with_paths(
         );
     }
 
-    // 2. Read BLAKE3-stamped `HUMAN_VERIFIED` ADRs (`docs/adr/*.md` and `_cortex/decisions/*.md`).
-    if matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true))
-        && let Ok(Some(reg)) = MaintainersRegistry::load_from_workspace_nofollow(ws)
-    {
-        let now_iso = monotonic_iso8601_utc();
-        let mut verified_adrs = Vec::new();
-        collect_stamped_adrs_in_dir(
-            ws,
-            &["docs", "adr"],
-            &reg,
-            policy_lock_opt.as_ref(),
-            &now_iso,
-            &mut verified_adrs,
-        );
-        collect_stamped_adrs_in_dir(
-            ws,
-            &["_cortex", "decisions"],
-            &reg,
-            policy_lock_opt.as_ref(),
-            &now_iso,
-            &mut verified_adrs,
-        );
-        resolve_offline_amended_by(&mut verified_adrs, &reg, policy_lock_opt.as_ref(), &now_iso);
-        for adr in verified_adrs {
-            if !active_paths.is_empty()
-                && !cortex_core::retrieval::query_explicitly_mentions_uid(query, &adr.item.uid)
-                && cortex_core::evaluate_node_path_scope_with_excludes(
-                    &adr.item.body,
-                    &adr.exclude_path_globs,
-                    active_paths,
-                )
-                .explicitly_excluded
-            {
-                continue;
+    // 2. Read BLAKE3-stamped `HUMAN_VERIFIED` ADRs (`docs/adr/*.md` and `_cortex/decisions/*.md`)
+    // and verified `_cortex/adr_lifecycle.json` entries (fail closed on corrupt maintainers or ledger!).
+    let mut raw_revoked = Vec::new();
+    if matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true)) {
+        match MaintainersRegistry::load_from_workspace_nofollow(ws) {
+            Ok(Some(reg)) => {
+                let now_iso = monotonic_iso8601_utc();
+                let mut scan_state = OfflineAdrScanState::new();
+                collect_stamped_adrs_in_dir(
+                    ws,
+                    &["docs", "adr"],
+                    &reg,
+                    policy_lock_opt.as_ref(),
+                    &now_iso,
+                    &mut scan_state,
+                );
+                collect_stamped_adrs_in_dir(
+                    ws,
+                    &["_cortex", "decisions"],
+                    &reg,
+                    policy_lock_opt.as_ref(),
+                    &now_iso,
+                    &mut scan_state,
+                );
+                match apply_offline_lifecycle_ledger(
+                    ws,
+                    &mut scan_state,
+                    &reg,
+                    policy_lock_opt.as_ref(),
+                    &now_iso,
+                ) {
+                    Ok(revoked_list) => raw_revoked = revoked_list,
+                    Err(tamper_msg) => return StatelessCandidatesOutcome::PolicyTamper(tamper_msg),
+                }
+                resolve_offline_amended_by(
+                    &mut scan_state.active,
+                    &reg,
+                    policy_lock_opt.as_ref(),
+                    &now_iso,
+                );
+                for adr in scan_state.active {
+                    if !active_paths.is_empty()
+                        && !cortex_core::retrieval::query_explicitly_mentions_uid(
+                            query,
+                            &adr.item.uid,
+                        )
+                        && cortex_core::evaluate_node_path_scope_with_excludes(
+                            &adr.item.body,
+                            &adr.exclude_path_globs,
+                            active_paths,
+                        )
+                        .explicitly_excluded
+                    {
+                        continue;
+                    }
+                    candidates.push(adr.item);
+                }
             }
-            candidates.push(adr.item);
+            Ok(None) => {}
+            Err(e) => {
+                return StatelessCandidatesOutcome::PolicyTamper(format!(
+                    "POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}"
+                ));
+            }
         }
     }
-    if candidates.is_empty() {
+    if candidates.is_empty() && raw_revoked.is_empty() {
         return StatelessCandidatesOutcome::Empty;
     }
 
@@ -288,7 +339,8 @@ pub(super) fn collect_stateless_fallback_candidates_with_paths(
 
     if bootstrap_mode {
         // Language-agnostic session bootstrap: emit verified constitutional axioms first
-        // (uid ASC), followed by verified stamped non-`local_only` ADRs (recency DESC, uid ASC).
+        // (uid ASC), followed by verified stamped non-`local_only` ADRs (recency DESC, uid ASC),
+        // plus up to 3 most recently deprecated ADRs from verified `_cortex/adr_lifecycle.json`.
         candidates.sort_by(|a, b| {
             let a_non_const = a.epistemic_status != "CONSTITUTIONAL";
             let b_non_const = b.epistemic_status != "CONSTITUTIONAL";
@@ -304,7 +356,20 @@ pub(super) fn collect_stateless_fallback_candidates_with_paths(
                 .then_with(|| a.uid.cmp(&b.uid))
         });
         candidates.truncate(8);
-        return StatelessCandidatesOutcome::Ready(candidates);
+        raw_revoked.sort_by(|a, b| {
+            let ka = cortex_core::util::parse_canonical_utc_sort_key(&a.updated_at);
+            let kb = cortex_core::util::parse_canonical_utc_sort_key(&b.updated_at);
+            kb.cmp(&ka).then_with(|| a.item.uid.cmp(&b.item.uid))
+        });
+        let revoked: Vec<RevokedDecisionItem> = raw_revoked
+            .into_iter()
+            .take(3)
+            .map(|c| c.item)
+            .collect();
+        return StatelessCandidatesOutcome::Ready {
+            active: candidates,
+            revoked,
+        };
     }
 
     let keywords = tokenize_query_keywords(query);
@@ -316,9 +381,6 @@ pub(super) fn collect_stateless_fallback_candidates_with_paths(
             (hits >= 1).then_some((hits * 4 + usize::from(is_const) * 2, item))
         })
         .collect();
-    if scored.is_empty() {
-        return StatelessCandidatesOutcome::Empty;
-    }
 
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
@@ -326,9 +388,46 @@ pub(super) fn collect_stateless_fallback_candidates_with_paths(
             .then_with(|| a.1.uid.cmp(&b.1.uid))
     });
     scored.truncate(8);
+    let selected_active: Vec<RecallNodeItem> = scored.into_iter().map(|(_, item)| item).collect();
 
-    let selected: Vec<RecallNodeItem> = scored.into_iter().map(|(_, item)| item).collect();
-    StatelessCandidatesOutcome::Ready(selected)
+    let mut scored_revoked: Vec<(usize, String, RevokedDecisionItem)> = raw_revoked
+        .into_iter()
+        .filter_map(|cand| {
+            let kw_hits = count_revoked_keyword_hits(&cand.item, &keywords);
+            let uid_mentioned =
+                cortex_core::retrieval::query_explicitly_mentions_uid(query, &cand.item.uid);
+            let path_matched = !active_paths.is_empty()
+                && !cand.path_globs.is_empty()
+                && active_paths.iter().any(|ap| {
+                    cand.path_globs
+                        .iter()
+                        .any(|g| cortex_core::critic::glob_matches_path(g, ap))
+                });
+            let score = kw_hits * 4 + usize::from(uid_mentioned) * 8 + usize::from(path_matched) * 4;
+            (score >= 1).then_some((score, cand.updated_at, cand.item))
+        })
+        .collect();
+    scored_revoked.sort_by(|a, b| {
+        let ka = cortex_core::util::parse_canonical_utc_sort_key(&a.1);
+        let kb = cortex_core::util::parse_canonical_utc_sort_key(&b.1);
+        b.0.cmp(&a.0)
+            .then_with(|| kb.cmp(&ka))
+            .then_with(|| a.2.uid.cmp(&b.2.uid))
+    });
+    let selected_revoked: Vec<RevokedDecisionItem> = scored_revoked
+        .into_iter()
+        .take(3)
+        .map(|(_, _, item)| item)
+        .collect();
+
+    if selected_active.is_empty() && selected_revoked.is_empty() {
+        return StatelessCandidatesOutcome::Empty;
+    }
+
+    StatelessCandidatesOutcome::Ready {
+        active: selected_active,
+        revoked: selected_revoked,
+    }
 }
 
 pub(super) fn resolve_workspace_namespace_readonly(workspace: &Path) -> String {
@@ -452,15 +551,19 @@ pub(super) fn load_stateless_recall_grants_with_visibility(
     (visibility, resolved_trace, loaded)
 }
 
+pub(super) type RenderedStatelessFallback = (String, Vec<String>, Vec<String>, Vec<String>);
+
 pub(super) fn render_stateless_fallback_xml_with_report(
     candidates: Vec<RecallNodeItem>,
+    revoked_decisions: Vec<RevokedDecisionItem>,
     active_grants: Vec<ActiveGrantItem>,
     query: &str,
     bootstrap_mode: bool,
-) -> Option<(String, Vec<String>, Vec<String>)> {
+) -> Option<RenderedStatelessFallback> {
     let nonce = generate_csprng_nonce_128().ok()?;
     let env_data = RecallEnvelopeData {
         active_nodes: candidates,
+        revoked_decisions,
         active_grants,
         ..RecallEnvelopeData::default()
     };
@@ -472,12 +575,16 @@ pub(super) fn render_stateless_fallback_xml_with_report(
     let query_opt = (!bootstrap_mode && !query.trim().is_empty()).then_some(query);
     let report =
         render_cortex_context_xml_with_report_for_query(&nonce, &env_data, budget, query_opt).ok()?;
-    if report.rendered_active_uids.is_empty() && report.rendered_grant_ids.is_empty() {
+    if report.rendered_active_uids.is_empty()
+        && report.rendered_revoked_uids.is_empty()
+        && report.rendered_grant_ids.is_empty()
+    {
         return None;
     }
     Some((
         format!("{STATELESS_OFFLINE_BANNER}\n{}", report.xml),
         report.rendered_active_uids,
+        report.rendered_revoked_uids,
         report.rendered_grant_ids,
     ))
 }
@@ -511,15 +618,15 @@ pub fn build_stateless_offline_xml_fallback_with_origin(
     query: &str,
     origin_trace_override: Option<&str>,
 ) -> Option<String> {
-    let candidates = match collect_stateless_fallback_candidates(workspace_root, query) {
+    let (candidates, revoked_decisions) = match collect_stateless_fallback_candidates(workspace_root, query) {
         StatelessCandidatesOutcome::PolicyTamper(reason) => {
             return Some(build_policy_tamper_warning_xml(&reason));
         }
         StatelessCandidatesOutcome::StrictlyLocalSuppressed => {
             return Some(crate::commands::hooks_common::build_strictly_local_suppressed_notice_xml());
         }
-        StatelessCandidatesOutcome::Ready(items) => items,
-        StatelessCandidatesOutcome::Empty => Vec::new(),
+        StatelessCandidatesOutcome::Ready { active, revoked } => (active, revoked),
+        StatelessCandidatesOutcome::Empty => (Vec::new(), Vec::new()),
     };
     let now_unix = crate::grants::current_unix_secs();
     let (_visibility, _resolved_trace, grants) = load_stateless_recall_grants_with_visibility(
@@ -530,11 +637,17 @@ pub fn build_stateless_offline_xml_fallback_with_origin(
         None,
         origin_trace_override,
     );
-    if candidates.is_empty() && grants.active.is_empty() {
+    if candidates.is_empty() && revoked_decisions.is_empty() && grants.active.is_empty() {
         return None;
     }
-    render_stateless_fallback_xml_with_report(candidates, grants.active, query, false)
-        .map(|(xml, _, _)| xml)
+    render_stateless_fallback_xml_with_report(
+        candidates,
+        revoked_decisions,
+        grants.active,
+        query,
+        false,
+    )
+    .map(|(xml, _, _, _)| xml)
 }
 
 #[cfg(test)]

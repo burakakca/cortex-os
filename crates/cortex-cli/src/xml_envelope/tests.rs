@@ -72,6 +72,7 @@ fn eight_huge_revoked_decisions_never_starve_active_decisions_and_preserve_turki
             body: huge_revoked_body.clone(),
             sensitivity: "shareable".to_string(),
             superseded_by: None,
+            revocation_kind: None,
         })
         .collect();
 
@@ -333,6 +334,7 @@ fn active_grants_budget_cap_never_starves_active_or_revoked_decisions() {
             body: huge_revoked.clone(),
             sensitivity: "shareable".to_string(),
             superseded_by: None,
+            revocation_kind: None,
         })
         .collect();
     let active_nodes: Vec<RecallNodeItem> = (1..=4)
@@ -465,6 +467,7 @@ fn df03_xml_envelope_truncates_revoked_and_active_bodies_on_word_boundaries() {
             body: revoked_body,
             sensitivity: "shareable".to_string(),
             superseded_by: None,
+            revocation_kind: None,
         }],
         active_nodes: vec![RecallNodeItem {
             uid: "ACT-DF03".to_string(),
@@ -665,6 +668,7 @@ fn p01_tag_stripped_envelope_separates_decisions_and_avoids_title_body_mashup() 
             body: "Superseded legacy wrapper design.".to_string(),
             sensitivity: "public".to_string(),
             superseded_by: Some("ADR-0011".to_string()),
+            revocation_kind: None,
         }],
         active_nodes: vec![
             RecallNodeItem {
@@ -1027,6 +1031,7 @@ fn df317_04_revoked_20pct_clamp_preserves_65pct_active_floor_under_3_targets() {
                 .repeat(8),
             sensitivity: "public".to_string(),
             superseded_by: Some("ADR-0013".to_string()),
+            revocation_kind: None,
         })
         .collect();
     let active_nodes: Vec<RecallNodeItem> = (1..=3)
@@ -1740,6 +1745,7 @@ fn budget_opt_compact_xml_omits_default_attributes_and_preserves_security_and_re
             body: "Retired polling implementation.".to_string(),
             sensitivity: "public".to_string(),
             superseded_by: Some("ADR-NEW-100".to_string()),
+            revocation_kind: None,
         }],
         active_nodes: vec![
             RecallNodeItem {
@@ -2372,6 +2378,7 @@ Residual draft text that must never appear mid-sentence truncated."
                 body: body.to_string(),
                 sensitivity: "public".to_string(),
                 superseded_by: Some("ADR-0003".to_string()),
+                revocation_kind: None,
             }],
             ..RecallEnvelopeData::default()
         };
@@ -2510,6 +2517,7 @@ fn fix5_full_pipeline_never_emits_empty_bullets_or_vs_fragments() {
                     body: body.clone(),
                     sensitivity: "public".to_string(),
                     superseded_by: None,
+                    revocation_kind: None,
                 }],
                 ..RecallEnvelopeData::default()
             };
@@ -3045,6 +3053,8 @@ fn inline_valid_from_and_review_due_render_when_set_and_preamble_stays_compact()
                 valid_from: Some("2026-01-15T12:00:00Z".to_string()),
                 review_due: true,
                 amended_by: Vec::new(),
+                last_reviewed_at: None,
+                contest_status: None,
             },
             RecallNodeItem {
                 uid: "RULE-MIN".to_string(),
@@ -3058,6 +3068,8 @@ fn inline_valid_from_and_review_due_render_when_set_and_preamble_stays_compact()
                 valid_from: None,
                 review_due: false,
                 amended_by: Vec::new(),
+                last_reviewed_at: None,
+                contest_status: None,
             },
         ],
         ..RecallEnvelopeData::default()

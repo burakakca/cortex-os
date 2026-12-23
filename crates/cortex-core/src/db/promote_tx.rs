@@ -274,6 +274,13 @@ pub fn promote_teach_rule_in_tx(
             &apply_ts,
             &dep_reason,
         )?;
+        let _ = crate::db::adr_epistemic_ops::set_adr_revocation_kind_if_unset_in_tx(
+            tx,
+            ns,
+            &old_node.uid,
+            "superseded_by_evolution",
+            &apply_ts,
+        )?;
         let deprecated_node = get_node_by_namespace_and_uid(tx, ns, &old_node.uid)?
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let edge_id = deterministic_supersedes_edge_id(ns, &promoted_node.uid, &deprecated_node.uid, req.mutation_id);

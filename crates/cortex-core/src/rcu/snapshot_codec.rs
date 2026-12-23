@@ -1,15 +1,16 @@
-//! Authenticated RCU snapshot persistence (`CXSNAP35` compact binary + backward-compatible
-//! `CXSNAP33` JSON reader) protected by a `0600` 256-bit BLAKE3 MAC key (`D3`).
+//! Authenticated RCU snapshot persistence (`CXSNAP37` compact binary) protected by a `0600`
+//! 256-bit BLAKE3 MAC key (`D3`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::ipc_auth::{constant_time_eq, fill_os_csprng_bytes};
-use crate::rcu::amendments::{decode_epistemic_state_v36, encode_epistemic_state_v36};
+use crate::rcu::epistemic_codec::{decode_epistemic_state_v37, encode_epistemic_state_v37};
 use crate::rcu::{ActiveSnapshot, DeltaOverlay, IndexedEdge, IndexedNode};
 use crate::schema::{
     CORTEX_SCHEMA_VERSION, EdgeRelation, EpistemicStatus, NodeType, Reversibility, Sensitivity,
     StageStatus,
 };
+#[cfg(any(test, feature = "test-support"))]
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -18,20 +19,22 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Legacy `v3.3` JSON-bodied snapshot magic (`read_verified_snapshot` retains full read support).
+/// Legacy `v3.3` JSON-bodied snapshot magic (cleanly rejected on read so startup rebuilds from SQLite).
 pub const SNAPSHOT_MAGIC_V33: &[u8; 8] = b"CXSNAP33";
 
-/// Legacy `v3.4`–`v3.10.0` binary snapshot magic (edges omitted `namespace`; cleanly rejected on
-/// read so startup performs a one-time deterministic rebuild from SQLite).
+/// Legacy `v3.4`–`v3.10.0` binary snapshot magic (cleanly rejected on read for SQLite rebuild).
 pub const SNAPSHOT_MAGIC_V34: &[u8; 8] = b"CXSNAP34";
 
-/// Legacy Schema v5 binary snapshot magic (omitted `adr_amendments` and `adr_epistemic_meta`;
-/// cleanly rejected on read so startup performs a one-time deterministic rebuild from SQLite).
+/// Legacy Schema v5 binary snapshot magic (cleanly rejected on read for SQLite rebuild).
 pub const SNAPSHOT_MAGIC_V35: &[u8; 8] = b"CXSNAP35";
 
-/// Compact Schema v6 little-endian binary snapshot magic (encodes `IndexedEdge.namespace`,
-/// active `adr_amendments`, and `adr_epistemic_meta`) written by `write_verified_snapshot`.
+/// Legacy Schema v6 binary snapshot magic (omitted lifecycle columns on `IndexedEpistemicMeta`;
+/// cleanly rejected on read so startup performs a one-time deterministic rebuild from SQLite).
 pub const SNAPSHOT_MAGIC_V36: &[u8; 8] = b"CXSNAP36";
+
+/// Compact Schema v6 little-endian binary snapshot magic (encodes `IndexedEdge.namespace`,
+/// active `adr_amendments`, and all 8 `adr_epistemic_meta` fields) written by `write_verified_snapshot`.
+pub const SNAPSHOT_MAGIC_V37: &[u8; 8] = b"CXSNAP37";
 
 /// Hard upper bound (`256 MiB`) on `snapshot.bin` reads (`#14`).
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
@@ -39,6 +42,7 @@ const SNAPSHOT_HEADER_BYTES: usize = 48;
 const MAX_SNAPSHOT_STR_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SNAPSHOT_DIM: usize = 4096;
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Serialize, Deserialize)]
 struct LegacySnapshotPayloadV33 {
     schema_version: String,
@@ -182,7 +186,7 @@ fn read_str(buf: &[u8], cursor: &mut usize) -> io::Result<String> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn encode_cxsnap36_body(
+fn encode_cxsnap37_body(
     snap: &ActiveSnapshot,
     entries: &[(IndexedNode, Vec<f32>)],
     edges: &[IndexedEdge],
@@ -266,12 +270,12 @@ fn encode_cxsnap36_body(
         buf.extend_from_slice(&e.wal_seq.to_le_bytes());
     }
 
-    encode_epistemic_state_v36(&mut buf, &snap.epistemic)?;
+    encode_epistemic_state_v37(&mut buf, &snap.epistemic)?;
 
     Ok(buf)
 }
 
-fn decode_cxsnap36_body(body: &[u8], expected_model_id: &str) -> io::Result<ActiveSnapshot> {
+fn decode_cxsnap37_body(body: &[u8], expected_model_id: &str) -> io::Result<ActiveSnapshot> {
     let mut cursor = 0usize;
     let schema_version = read_str(body, &mut cursor)?;
     if schema_version != CORTEX_SCHEMA_VERSION {
@@ -451,12 +455,12 @@ fn decode_cxsnap36_body(body: &[u8], expected_model_id: &str) -> io::Result<Acti
         });
     }
 
-    let epistemic_state = decode_epistemic_state_v36(body, &mut cursor)?;
+    let epistemic_state = decode_epistemic_state_v37(body, &mut cursor)?;
 
     if cursor != body.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "snapshot.bin trailing unconsumed bytes in CXSNAP36 payload",
+            "snapshot.bin trailing unconsumed bytes in CXSNAP37 payload",
         ));
     }
 
@@ -473,9 +477,9 @@ fn decode_cxsnap36_body(body: &[u8], expected_model_id: &str) -> io::Result<Acti
     Ok(snap)
 }
 
-fn compute_cxsnap36_mac(mac_key: &[u8; 32], body: &[u8]) -> blake3::Hash {
+fn compute_cxsnap37_mac(mac_key: &[u8; 32], body: &[u8]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new_keyed(mac_key);
-    hasher.update(SNAPSHOT_MAGIC_V36);
+    hasher.update(SNAPSHOT_MAGIC_V37);
     hasher.update(body);
     hasher.finalize()
 }
@@ -525,19 +529,19 @@ fn write_framed_atomic(
     Ok(())
 }
 
-/// Persist `ActiveSnapshot` + `DeltaOverlay` in compact binary `CXSNAP36` framing with keyed BLAKE3 MAC.
+/// Persist `ActiveSnapshot` + `DeltaOverlay` in compact binary `CXSNAP37` framing with keyed BLAKE3 MAC.
 pub fn write_verified_snapshot(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
     snap: &ActiveSnapshot,
 ) -> io::Result<()> {
     let (entries, edges) = collect_sorted_live_entries_and_edges(snap);
-    let body_bytes = encode_cxsnap36_body(snap, &entries, &edges)?;
-    let mac = compute_cxsnap36_mac(mac_key, &body_bytes);
-    write_framed_atomic(snapshot_path, SNAPSHOT_MAGIC_V36, mac.as_bytes(), &body_bytes)
+    let body_bytes = encode_cxsnap37_body(snap, &entries, &edges)?;
+    let mac = compute_cxsnap37_mac(mac_key, &body_bytes);
+    write_framed_atomic(snapshot_path, SNAPSHOT_MAGIC_V37, mac.as_bytes(), &body_bytes)
 }
 
-/// Canonical atomic snapshot writer (delegates to [`write_verified_snapshot`] `CXSNAP36`).
+/// Canonical atomic snapshot writer (delegates to [`write_verified_snapshot`] `CXSNAP37`).
 pub fn write_snapshot_atomic(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
@@ -546,7 +550,7 @@ pub fn write_snapshot_atomic(
     write_verified_snapshot(snapshot_path, mac_key, snap)
 }
 
-/// Legacy `CXSNAP33` JSON snapshot writer used to verify backward-compatible upgrades in tests.
+/// Legacy `CXSNAP33` JSON snapshot writer used to verify clean rejection & rebuild in tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn write_legacy_cxsnap33_snapshot(
     snapshot_path: &Path,
@@ -569,9 +573,8 @@ pub fn write_legacy_cxsnap33_snapshot(
     write_framed_atomic(snapshot_path, SNAPSHOT_MAGIC_V33, mac.as_bytes(), &body_bytes)
 }
 
-/// Read, bound-check, and MAC-authenticate a `snapshot.bin` frame (`CXSNAP36` or `CXSNAP33`),
-/// rejecting legacy `CXSNAP34`/`CXSNAP35` frames cleanly so startup rebuilds deterministically
-/// from SQLite, and returning `(magic, verified_body_bytes)`.
+/// Read, bound-check, and MAC-authenticate a `CXSNAP37` `snapshot.bin` frame, cleanly rejecting
+/// legacy `CXSNAP33`..`CXSNAP36` frames so startup rebuilds deterministically from SQLite.
 fn read_and_authenticate_snapshot_frame(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
@@ -603,13 +606,17 @@ fn read_and_authenticate_snapshot_frame(
     let mut header = [0u8; SNAPSHOT_HEADER_BYTES];
     file.read_exact(&mut header)?;
     let magic: [u8; 8] = header[0..8].try_into().unwrap();
-    if &magic == SNAPSHOT_MAGIC_V34 || &magic == SNAPSHOT_MAGIC_V35 {
+    if &magic == SNAPSHOT_MAGIC_V33
+        || &magic == SNAPSHOT_MAGIC_V34
+        || &magic == SNAPSHOT_MAGIC_V35
+        || &magic == SNAPSHOT_MAGIC_V36
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "snapshot.bin legacy CXSNAP34/CXSNAP35 format requires deterministic SQLite rebuild",
+            "snapshot.bin legacy CXSNAP33..CXSNAP36 format requires deterministic SQLite rebuild",
         ));
     }
-    if &magic != SNAPSHOT_MAGIC_V36 && &magic != SNAPSHOT_MAGIC_V33 {
+    if &magic != SNAPSHOT_MAGIC_V37 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "snapshot.bin magic mismatch",
@@ -653,14 +660,8 @@ fn read_and_authenticate_snapshot_frame(
         ));
     }
 
-    let mac_ok = if &magic == SNAPSHOT_MAGIC_V36 {
-        let computed = compute_cxsnap36_mac(mac_key, &body);
-        constant_time_eq(stored_mac, computed.as_bytes())
-    } else {
-        let computed = blake3::keyed_hash(mac_key, &body);
-        constant_time_eq(stored_mac, computed.as_bytes())
-    };
-    if !mac_ok {
+    let computed = compute_cxsnap37_mac(mac_key, &body);
+    if !constant_time_eq(stored_mac, computed.as_bytes()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "snapshot.bin keyed BLAKE3 MAC verification failed",
@@ -676,74 +677,28 @@ pub fn read_verified_snapshot_model_id(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
 ) -> io::Result<String> {
-    let (magic, body) = read_and_authenticate_snapshot_frame(snapshot_path, mac_key)?;
-    if &magic == SNAPSHOT_MAGIC_V36 {
-        let mut cursor = 0usize;
-        let schema_version = read_str(&body, &mut cursor)?;
-        if schema_version != CORTEX_SCHEMA_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot.bin schema_version mismatch",
-            ));
-        }
-        read_str(&body, &mut cursor)
-    } else {
-        #[derive(Deserialize)]
-        struct LegacyHeader {
-            schema_version: String,
-            model_id: String,
-        }
-        let header: LegacyHeader = serde_json::from_slice(&body)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if header.schema_version != CORTEX_SCHEMA_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot.bin schema_version mismatch",
-            ));
-        }
-        Ok(header.model_id)
+    let (_magic, body) = read_and_authenticate_snapshot_frame(snapshot_path, mac_key)?;
+    let mut cursor = 0usize;
+    let schema_version = read_str(&body, &mut cursor)?;
+    if schema_version != CORTEX_SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot.bin schema_version mismatch",
+        ));
     }
+    read_str(&body, &mut cursor)
 }
 
-/// Read and authenticate `snapshot.bin`, accepting compact `CXSNAP36` binary frames and
-/// legacy `CXSNAP33` JSON frames (pre-`CXSNAP35` `CXSNAP33` payloads containing edges without
-/// `namespace` fail closed with `InvalidData` to trigger a deterministic SQLite rebuild),
-/// rejecting legacy `CXSNAP34`/`CXSNAP35` frames for SQLite rebuild, and enforcing
+/// Read and authenticate compact `CXSNAP37` binary `snapshot.bin` frames, cleanly rejecting
+/// legacy `CXSNAP33`..`CXSNAP36` frames for deterministic SQLite rebuild and enforcing
 /// `MAX_SNAPSHOT_BYTES` bounded reads (`#14`), keyed BLAKE3 MAC, `schema_version`, and `model_id`.
 pub fn read_verified_snapshot(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
     expected_model_id: &str,
 ) -> io::Result<ActiveSnapshot> {
-    let (magic, body) = read_and_authenticate_snapshot_frame(snapshot_path, mac_key)?;
-
-    if &magic == SNAPSHOT_MAGIC_V36 {
-        decode_cxsnap36_body(&body, expected_model_id)
-    } else {
-        let payload: LegacySnapshotPayloadV33 = serde_json::from_slice(&body)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if payload.schema_version != CORTEX_SCHEMA_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot.bin schema_version mismatch",
-            ));
-        }
-        if payload.model_id != expected_model_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot.bin model_id mismatch (re-embedding required)",
-            ));
-        }
-        Ok(ActiveSnapshot::build(
-            payload.snapshot_epoch,
-            payload.last_wal_seq,
-            payload.model_id,
-            payload.dim,
-            payload.entries,
-            payload.edges,
-            Arc::new(DeltaOverlay::new()),
-        ))
-    }
+    let (_magic, body) = read_and_authenticate_snapshot_frame(snapshot_path, mac_key)?;
+    decode_cxsnap37_body(&body, expected_model_id)
 }
 
 #[cfg(test)]
@@ -810,32 +765,59 @@ mod tests {
             revisit_if: vec!["multi-region".to_string()],
             exclude_path_globs: vec!["tests/**".to_string()],
             verified_by: vec!["AX-001-RAW-SQL-RS".to_string()],
+            last_reviewed_at: Some("2026-12-22T10:00:00Z".to_string()),
+            contest_status: "contested".to_string(),
+            contest_reason: Some("drift under review".to_string()),
+            revocation_kind: None,
             wal_seq: 12,
+        });
+        // Legacy ADR with empty frontmatter lists + reaffirmation MUST NOT be evicted!
+        ep.upsert_meta(crate::rcu::IndexedEpistemicMeta {
+            namespace: "ns".to_string(),
+            uid: "DEC-LEGACY-01".to_string(),
+            assumptions: Vec::new(),
+            revisit_if: Vec::new(),
+            exclude_path_globs: Vec::new(),
+            verified_by: Vec::new(),
+            last_reviewed_at: Some("2026-12-22T12:00:00Z".to_string()),
+            contest_status: "none".to_string(),
+            contest_reason: None,
+            revocation_kind: None,
+            wal_seq: 13,
         });
         snap.epistemic = Arc::new(ep);
 
-        let p36 = dir.join("snap36.bin");
+        let p37 = dir.join("snap37.bin");
         let p33 = dir.join("snap33.bin");
-        write_verified_snapshot(&p36, &key, &snap).expect("write v36");
+        write_verified_snapshot(&p37, &key, &snap).expect("write v37");
         write_legacy_cxsnap33_snapshot(&p33, &key, &snap).expect("write v33");
 
-        assert_eq!(&fs::read(&p36).unwrap()[..8], SNAPSHOT_MAGIC_V36);
-        assert!(fs::metadata(&p36).unwrap().len() < fs::metadata(&p33).unwrap().len());
+        assert_eq!(&fs::read(&p37).unwrap()[..8], SNAPSHOT_MAGIC_V37);
+        assert!(fs::metadata(&p37).unwrap().len() < fs::metadata(&p33).unwrap().len());
 
-        let r36 = read_verified_snapshot(&p36, &key, "m1").expect("read v36");
-        let r33 = read_verified_snapshot(&p33, &key, "m1").expect("read v33");
-        assert_eq!(read_verified_snapshot_model_id(&p36, &key).expect("v36 mid"), "m1");
-        assert_eq!(read_verified_snapshot_model_id(&p33, &key).expect("v33 mid"), "m1");
-        assert_eq!(r36.active_node_count(), 1);
-        assert_eq!(r33.active_node_count(), 1);
-        assert_eq!(r36.edges_by_id.get("EDGE-SNAP-01"), Some(&edge));
-        assert_eq!(r36.epistemic.as_ref(), snap.epistemic.as_ref());
-        assert!(r36.ivf.is_none(), "IVF must remain disabled below 50k threshold");
-        assert!(r33.ivf.is_none(), "IVF must remain disabled below 50k threshold");
-        assert!(read_verified_snapshot(&p36, &key, "wrong-model").is_err());
+        let r37 = read_verified_snapshot(&p37, &key, "m1").expect("read v37");
+        assert_eq!(read_verified_snapshot_model_id(&p37, &key).expect("v37 mid"), "m1");
+        assert_eq!(r37.active_node_count(), 1);
+        assert_eq!(r37.edges_by_id.get("EDGE-SNAP-01"), Some(&edge));
+        assert_eq!(r37.epistemic.as_ref(), snap.epistemic.as_ref());
+        assert!(r37.epistemic_meta_for("ns", "DEC-LEGACY-01").is_some());
+        assert!(r37.ivf.is_none(), "IVF must remain disabled below 50k threshold");
+        assert!(read_verified_snapshot(&p37, &key, "wrong-model").is_err());
 
-        // Legacy CXSNAP34 and CXSNAP35 payloads must be cleanly rejected for deterministic SQLite rebuild.
-        for (name, magic) in [("legacy_snap34.bin", SNAPSHOT_MAGIC_V34), ("legacy_snap35.bin", SNAPSHOT_MAGIC_V35)] {
+        // Legacy CXSNAP33..CXSNAP36 payloads must all be cleanly rejected for deterministic SQLite rebuild.
+        assert_eq!(
+            read_verified_snapshot(&p33, &key, "m1")
+                .err()
+                .expect("CXSNAP33 must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(read_verified_snapshot_model_id(&p33, &key).is_err());
+        for (name, magic) in [
+            ("legacy_snap34.bin", SNAPSHOT_MAGIC_V34),
+            ("legacy_snap35.bin", SNAPSHOT_MAGIC_V35),
+            ("legacy_snap36.bin", SNAPSHOT_MAGIC_V36),
+        ] {
             let p_old = dir.join(name);
             let mut h_old = blake3::Hasher::new_keyed(&key);
             h_old.update(magic);
@@ -850,12 +832,12 @@ mod tests {
             assert!(read_verified_snapshot_model_id(&p_old, &key).is_err());
         }
 
-        let mut bytes = fs::read(&p36).unwrap();
+        let mut bytes = fs::read(&p37).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0x55;
-        fs::write(&p36, bytes).unwrap();
-        assert!(read_verified_snapshot(&p36, &key, "m1").is_err());
-        assert!(read_verified_snapshot_model_id(&p36, &key).is_err());
+        fs::write(&p37, bytes).unwrap();
+        assert!(read_verified_snapshot(&p37, &key, "m1").is_err());
+        assert!(read_verified_snapshot_model_id(&p37, &key).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -882,7 +864,7 @@ mod tests {
         // 2. Declared `body_len = u64::MAX` in 48-byte header rejected cleanly without overflow.
         let bad_len_path = dir.join("bad_len.bin");
         let mut hdr = Vec::with_capacity(48);
-        hdr.extend_from_slice(SNAPSHOT_MAGIC_V36);
+        hdr.extend_from_slice(SNAPSHOT_MAGIC_V37);
         hdr.extend_from_slice(&[0u8; 32]);
         hdr.extend_from_slice(&u64::MAX.to_le_bytes());
         fs::write(&bad_len_path, &hdr).expect("write bad hdr");
@@ -891,7 +873,7 @@ mod tests {
             .expect("overflowing body_len must fail");
         assert_eq!(bad_len_err.kind(), io::ErrorKind::InvalidData);
 
-        // 3. Valid-MAC CXSNAP36 payload claiming `node_count = u32::MAX` rejected before allocating.
+        // 3. Valid-MAC CXSNAP37 payload claiming `node_count = u32::MAX` rejected before allocating.
         let mut forged_body = Vec::new();
         put_str(&mut forged_body, CORTEX_SCHEMA_VERSION).unwrap();
         put_str(&mut forged_body, "m1").unwrap();
@@ -900,9 +882,9 @@ mod tests {
         forged_body.extend_from_slice(&384u32.to_le_bytes()); // dim
         forged_body.extend_from_slice(&u32::MAX.to_le_bytes()); // node_count
         forged_body.extend_from_slice(&0u32.to_le_bytes()); // edge_count
-        let mac = compute_cxsnap36_mac(&key, &forged_body);
+        let mac = compute_cxsnap37_mac(&key, &forged_body);
         let forged_path = dir.join("forged_counts.bin");
-        write_framed_atomic(&forged_path, SNAPSHOT_MAGIC_V36, mac.as_bytes(), &forged_body)
+        write_framed_atomic(&forged_path, SNAPSHOT_MAGIC_V37, mac.as_bytes(), &forged_body)
             .expect("write forged");
         let count_err = read_verified_snapshot(&forged_path, &key, "m1")
             .err()

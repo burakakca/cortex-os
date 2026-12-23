@@ -10,8 +10,9 @@ pub(crate) mod fts_filter;
 pub(crate) mod fts_match;
 pub(crate) mod fts_tokens;
 mod graph;
-mod normative_rescue;
+pub(crate) mod normative_rescue;
 pub mod standing_rules;
+pub mod types;
 mod vector_standout;
 mod xml_render;
 
@@ -25,16 +26,21 @@ pub use graph::{
 pub(crate) use normative_rescue::should_skip_scip_for_chatter_with_head;
 #[cfg(test)]
 use normative_rescue::count_normative_piercing_matches;
-use normative_rescue::{is_review_horizon_due, should_skip_scip_for_chatter_opt};
+pub use normative_rescue::{
+    effective_review_anchor_iso, is_review_horizon_due_with_last_reviewed,
+};
+use normative_rescue::should_skip_scip_for_chatter_opt;
 pub use standing_rules::{
     MAX_STANDING_RULE_BODY_BYTES, MAX_STANDING_WORKFLOW_RULES, MAX_STANDING_WORKFLOW_TOKENS,
     StandingWorkflowRule, collect_bootstrap_constitutional_axioms, collect_standing_workflow_rules,
     estimate_standing_rule_tokens,
 };
+pub use types::{FtsSearchHit, RecallNodeHit, RecallRequest, RecallResponse, RevokedDecisionHit};
 pub(crate) use vector_standout::collect_live_namespace_nodes;
 
+use crate::db::adr_epistemic_ops::resolve_revocation_kind_map;
 use crate::db::revoked::resolve_superseded_by_map;
-use crate::db::{CodeContextSymbolHit, SqlitePool};
+use crate::db::SqlitePool;
 use crate::path_globs::PathGlobMatch;
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::schema::{
@@ -44,16 +50,9 @@ use crate::tensor::Embedder;
 use cache::CacheKey;
 use fts_filter::{filter_fts_hits_with_rare_code_metadata, filter_revoked_rows_by_semantics};
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone)]
-pub struct FtsSearchHit {
-    pub node: IndexedNode,
-    pub bm25_score: f64,
-}
 
 /// Fail-closed normalization for retrieval egress filtering: anything other than exact
 /// `"strictly_local"` is treated as `"cloud_llm"` (`local_only` nodes strictly excluded).
@@ -164,89 +163,6 @@ pub fn fts5_joined_search(
 }
 
 pub use crate::xml_safe::{generate_csprng_nonce_hex, xml_escape};
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RecallNodeHit {
-    pub uid: String,
-    pub namespace: String,
-    pub node_type: NodeType,
-    pub title: String,
-    pub body: String,
-    pub reversibility: Reversibility,
-    pub epistemic_status: EpistemicStatus,
-    pub sensitivity: Sensitivity,
-    pub rrf_score: f64,
-    #[serde(default)]
-    pub valid_from: String,
-    #[serde(default)]
-    pub wal_seq: u64,
-    pub review_horizon_days: i64,
-    pub review_due: bool,
-    #[serde(default)]
-    pub omitted_clauses: usize,
-    #[serde(default, skip_serializing)]
-    pub total_clauses: usize,
-    #[serde(default, skip_serializing)]
-    pub matched_bullet_flags: Vec<bool>,
-    #[serde(default, skip_serializing)]
-    pub bullet_source_indices: Vec<usize>,
-    #[serde(default, skip_serializing)] pub bullet_uncondensed_flags: Vec<bool>,
-    #[serde(default, skip_serializing)] pub stage1_incomplete: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub amended_by: Vec<String>,
-}
-
-impl RecallNodeHit {
-    fn apply_stage1_distilled(&mut self, d: crate::bpe_budget::DistilledBody) {
-        self.body = d.text;
-        self.omitted_clauses = d.omitted_clauses;
-        self.total_clauses = d.total_clauses;
-        self.matched_bullet_flags = d.matched_bullet_flags;
-        self.bullet_source_indices = d.bullet_source_indices;
-        self.bullet_uncondensed_flags = d.bullet_uncondensed_flags;
-        self.stage1_incomplete = d.stage1_incomplete;
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevokedDecisionHit {
-    pub uid: String,
-    pub title: String,
-    pub body: String,
-    pub sensitivity: Sensitivity,
-    pub valid_from: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub superseded_by: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RecallResponse {
-    pub namespace: String,
-    pub effective_egress_mode: String,
-    pub snapshot_epoch: u64,
-    pub cache_hit: bool,
-    #[serde(default)]
-    pub chatter_abstained: bool,
-    pub total_latency_micros: u64,
-    pub code_db_latency_micros: u64,
-    #[serde(default)]
-    pub code_db_timed_out: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_db_timeout_cause: Option<crate::db::code_search_store::CodeDbTimeoutCause>,
-    pub active_hits: Vec<RecallNodeHit>,
-    pub revoked_decisions: Vec<RevokedDecisionHit>,
-    pub code_symbols: Vec<CodeContextSymbolHit>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RecallRequest<'a> {
-    pub query: &'a str,
-    pub namespace: &'a str,
-    pub egress_mode: &'a str,
-    pub top_k: usize,
-    pub token_budget: usize,
-    /// Optional `YYYY-MM-DD...` timestamp to evaluate `review_horizon_days` non-destructively.
-    pub now_iso_opt: Option<&'a str>,
-}
 
 /// Execute end-to-end hybrid `recall_context` (`ArcSwap` cosine + `FTS5 JOIN` BM25 + `2-hop` graph +
 /// weighted `RRF k=60` + `<revoked_decisions>` + optional `cortex_code.sqlite` symbol lookup + `LRU-4096`).
@@ -440,7 +356,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         );
     let vec_bg_median = vec_bg_stats.map(|s| s.median);
 
-    let (raw_fts_hits, raw_revoked_rows, superseded_by_map) = {
+    let (raw_fts_hits, raw_revoked_rows, superseded_by_map, revocation_kind_map) = {
         let conn = cortex_pool.acquire()?;
         let fts = fts5_joined_search(
             &conn,
@@ -460,9 +376,10 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             )?;
             let rev_uids: Vec<String> = revoked.iter().map(|r| r.uid.clone()).collect();
             let sup_map = resolve_superseded_by_map(&conn, req.namespace, &rev_uids)?;
-            (fts, revoked, sup_map)
+            let kind_map = resolve_revocation_kind_map(&conn, req.namespace, &revoked)?;
+            (fts, revoked, sup_map, kind_map)
         } else {
-            (fts, Vec::new(), HashMap::new())
+            (fts, Vec::new(), HashMap::new(), HashMap::new())
         }
     };
     let vec_uid_set = vector_standout::primary_vec_uid_set(&raw_vec_hits, embedder.is_neural_e5());
@@ -583,8 +500,13 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         {
             continue;
         }
-        let review_due =
-            is_review_horizon_due(&node.valid_from, node.review_horizon_days, req.now_iso_opt);
+        let lc = snap.node_lifecycle_for(
+            req.namespace,
+            &node.uid,
+            &node.valid_from,
+            node.review_horizon_days,
+            req.now_iso_opt,
+        );
         candidates.push(RecallNodeHit {
             uid: node.uid.clone(),
             namespace: node.namespace.clone(),
@@ -598,7 +520,9 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             valid_from: node.valid_from.clone(),
             wal_seq: node.wal_seq,
             review_horizon_days: node.review_horizon_days,
-            review_due,
+            review_due: lc.review_due,
+            last_reviewed_at: lc.last_reviewed_at,
+            contest_status: lc.contest_status,
             omitted_clauses: 0,
             total_clauses: 0,
             matched_bullet_flags: Vec::new(), bullet_source_indices: Vec::new(),
@@ -734,6 +658,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         .into_iter()
         .map(|r: NodeRecord| {
             let superseded_by = superseded_by_map.get(&r.uid).cloned();
+            let revocation_kind = revocation_kind_map.get(&r.uid).cloned();
             RevokedDecisionHit {
                 uid: r.uid,
                 title: r.title,
@@ -741,6 +666,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
                 sensitivity: r.sensitivity,
                 valid_from: r.valid_from,
                 superseded_by,
+                revocation_kind,
             }
         })
         .collect();
@@ -2718,6 +2644,8 @@ path_globs: [\"services/legacy/**\"]\n\
             bullet_uncondensed_flags: Vec::new(),
             stage1_incomplete: false,
             amended_by: Vec::new(),
+            last_reviewed_at: None,
+            contest_status: None,
         };
         let empty_df = HashMap::new();
         let m_subtok = count_normative_piercing_matches(

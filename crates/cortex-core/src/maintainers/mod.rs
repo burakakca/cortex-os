@@ -25,7 +25,8 @@ pub use sigs::{
     sign_hitl_reject_test_ring, sign_rule_pack_v1_1_test_ring,
 };
 pub use types::{
-    AdrSignatureAuditResult, AdrSignatureEntry, ApprovalPolicy, CORTEX_ADR_VETO_SSHSIG_NAMESPACE,
+    AdrSignatureAuditResult, AdrSignatureEntry, ApprovalPolicy,
+    CORTEX_ADR_LIFECYCLE_SSHSIG_NAMESPACE, CORTEX_ADR_VETO_SSHSIG_NAMESPACE,
     CORTEX_HITL_REJECT_SSHSIG_NAMESPACE, CORTEX_SSHSIG_NAMESPACE, DecisionScopeTarget,
     EffectiveApprovalPolicy, GovernanceVerdict, MAX_ADR_SIGNATURES, MAX_APPROVAL_POLICIES,
     MAX_MAINTAINERS_TOML_BYTES, MAX_POLICY_LIST_ITEMS, MAX_SSH_PUBKEY_BLOB_LEN, MaintainerEntry,
@@ -36,8 +37,8 @@ pub use types::{
 };
 #[cfg(test)]
 pub use types::{
-    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_RULE_PACK_V1_1_SIG_PREFIX,
-    TEST_RING_SIG_PREFIX, TEST_RING_VETO_SIG_PREFIX,
+    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_LIFECYCLE_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX,
+    TEST_RING_RULE_PACK_V1_1_SIG_PREFIX, TEST_RING_SIG_PREFIX, TEST_RING_VETO_SIG_PREFIX,
 };
 
 use sigs::{extract_embedded_signer_id, is_valid_64_hex, verify_sshsig_with_namespace};

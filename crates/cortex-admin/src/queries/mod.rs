@@ -295,19 +295,40 @@ impl AdminReadStore {
         let cap = limit.clamp(1, 1000) as i64;
         let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
         let conn = self.cortex_conn();
-        let mut stmt = conn.prepare(
-            "SELECT uid, namespace, node_type, title, body, epistemic_status,
-                    stage_status, reversibility, sensitivity, rev_seq, wal_seq,
-                    valid_from, updated_at
-             FROM nodes
-             WHERE (?1 IS NULL OR namespace = ?1
-                    OR (LENGTH(namespace) > LENGTH(?1) + 2
-                        AND SUBSTR(namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
-               AND (?2 IS NULL OR epistemic_status = ?2)
-               AND (?3 IS NULL OR stage_status = ?3)
-             ORDER BY wal_seq DESC, rowid_id DESC
-             LIMIT ?4",
-        )?;
+        let has_epistemic_meta = sqlite_table_exists(&conn, "adr_epistemic_meta")?;
+        let mut stmt = if has_epistemic_meta {
+            conn.prepare(
+                "SELECT n.uid, n.namespace, n.node_type, n.title, n.body, n.epistemic_status,
+                        n.stage_status, n.reversibility, n.sensitivity, n.rev_seq, n.wal_seq,
+                        n.valid_from, n.updated_at, n.review_horizon_days,
+                        m.last_reviewed_at, m.contest_status, m.revocation_kind
+                 FROM nodes n
+                 LEFT JOIN adr_epistemic_meta m
+                   ON m.namespace = n.namespace AND m.uid = n.uid
+                 WHERE (?1 IS NULL OR n.namespace = ?1
+                        OR (LENGTH(n.namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(n.namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                   AND (?2 IS NULL OR n.epistemic_status = ?2)
+                   AND (?3 IS NULL OR n.stage_status = ?3)
+                 ORDER BY n.wal_seq DESC, n.rowid_id DESC
+                 LIMIT ?4",
+            )?
+        } else {
+            conn.prepare(
+                "SELECT uid, namespace, node_type, title, body, epistemic_status,
+                        stage_status, reversibility, sensitivity, rev_seq, wal_seq,
+                        valid_from, updated_at, review_horizon_days,
+                        NULL, NULL, NULL
+                 FROM nodes
+                 WHERE (?1 IS NULL OR namespace = ?1
+                        OR (LENGTH(namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                   AND (?2 IS NULL OR epistemic_status = ?2)
+                   AND (?3 IS NULL OR stage_status = ?3)
+                 ORDER BY wal_seq DESC, rowid_id DESC
+                 LIMIT ?4",
+            )?
+        };
         let rows = stmt
             .query_map(params![ns_opt, epistemic_status, stage_status, cap], |r| {
                 let sensitivity: String = r.get(8)?;
@@ -317,6 +338,8 @@ impl AdminReadStore {
                 } else {
                     raw_body
                 };
+                let contest_raw: Option<String> = r.get(15)?;
+                let contest_status = contest_raw.filter(|s| s == "contested" || s == "resolved");
                 Ok(AdminNodeItem {
                     uid: r.get(0)?,
                     namespace: r.get(1)?,
@@ -331,6 +354,10 @@ impl AdminReadStore {
                     wal_seq: r.get(10)?,
                     valid_from: r.get(11)?,
                     updated_at: r.get(12)?,
+                    review_horizon_days: r.get(13)?,
+                    last_reviewed_at: r.get(14)?,
+                    contest_status,
+                    revocation_kind: r.get(16)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

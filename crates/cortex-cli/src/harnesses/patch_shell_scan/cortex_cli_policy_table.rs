@@ -244,7 +244,7 @@ pub(crate) const MUTATING_FORBIDDEN_CLI_PATHS: &[&[&str]] = &[
     &["outbox", "list"],
     &["outbox", "resolve"],
     &["toolchain", "install"],
-    // Mutating leaves inside conditional parents (15)
+    // Mutating leaves inside conditional parents (16)
     &["adr", "stamp"],
     &["adr", "adopt"],
     &["adr", "revoke"],
@@ -254,6 +254,7 @@ pub(crate) const MUTATING_FORBIDDEN_CLI_PATHS: &[&[&str]] = &[
     &["adr", "veto"],
     &["adr", "supersede"],
     &["adr", "amend"],
+    &["adr", "review"],
     &["rules", "pack", "install"],
     &["rules", "pack", "uninstall"],
     &["rules", "pack", "sign"],
