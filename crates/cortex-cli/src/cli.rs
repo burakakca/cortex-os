@@ -156,9 +156,11 @@ impl Commands {
     ///   `toolchain`, `spec`, `devcontainer`, `service`, `serve --detach|--stop`,
     ///   `adr lint`/`audit`/`add`/`stamp` without `--db`, and all tool/prompt/`--self-test` hooks).
     /// - `SqliteOnlyZeroModel`: SQLite read/write allowed, strictly 0 ML model loads (`upgrade`,
-    ///   `grant`, `audit`, `stats`, `tui --snapshot|--json`, `adr site`, `mcp-stdio`).
+    ///   `grant`, `audit`, `stats`, `tui --snapshot|--json`,
+    ///   `consolidate --show-shadow|--dismiss-shadow`, `adr site`, `adr conflict`, `mcp-stdio`).
     /// - `LazyStatefulAllowed`: full SQLite + lazy single-load neural embedding runtime (`serve`,
-    ///   `eval`, `consolidate`, `recall`, `status`, `export-rule`, `adr veto`, governance mutations, etc.).
+    ///   `eval`, `consolidate` other modes, `recall`, `status`, `export-rule`, `adr veto`,
+    ///   governance mutations, etc.).
     pub fn init_policy(&self) -> CommandInitPolicy {
         match self {
             Self::CiCheck(_)
@@ -200,6 +202,11 @@ impl Commands {
                 } => CommandInitPolicy::StatelessZeroDb,
             },
             Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::SqliteOnlyZeroModel,
+            Self::Consolidate(args)
+                if args.show_shadow.is_some() || !args.dismiss_shadow.is_empty() =>
+            {
+                CommandInitPolicy::SqliteOnlyZeroModel
+            }
             Self::Adr(adr) => match &adr.action {
                 AdrSubcommand::Stamp { db: None, .. }
                 | AdrSubcommand::Review {
@@ -1617,6 +1624,65 @@ mod tests {
             .expect("--stage-shadow arg present");
         assert!(flag.get_action().takes_values());
         assert!(flag.get_all_aliases().is_none_or(|a| a.is_empty()));
+
+        // Verify `--all-shadow`, `--show-shadow`, and `--dismiss-shadow` parsing, conflicts,
+        // zero aliases (`ADR-0022`), and `CommandInitPolicy`.
+        for flag_name in ["all-shadow", "show-shadow", "dismiss-shadow"] {
+            let arg = cons
+                .get_arguments()
+                .find(|a| a.get_long() == Some(flag_name))
+                .unwrap_or_else(|| panic!("--{flag_name} arg present"));
+            assert!(
+                arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+                "--{flag_name} must declare zero aliases"
+            );
+        }
+
+        let show_parsed = Cli::try_parse_from(["cortex", "consolidate", "--show-shadow", "SHAD-1"])
+            .expect("parse --show-shadow");
+        let show_cmd = show_parsed.command.expect("command present");
+        assert_eq!(
+            show_cmd.init_policy(),
+            CommandInitPolicy::SqliteOnlyZeroModel,
+            "--show-shadow must remain strictly SqliteOnlyZeroModel"
+        );
+        for conflicting in [
+            &["cortex", "consolidate", "--show-shadow", "SHAD-1", "--stage"][..],
+            &["cortex", "consolidate", "--show-shadow", "SHAD-1", "--stage-shadow", "SHAD-2"][..],
+            &["cortex", "consolidate", "--show-shadow", "SHAD-1", "--all-shadow"][..],
+            &["cortex", "consolidate", "--show-shadow", "SHAD-1", "--threshold", "0.9"][..],
+            &["cortex", "consolidate", "--show-shadow", "SHAD-1", "--dismiss-shadow", "SHAD-2"][..],
+            &["cortex", "consolidate", "--stage-shadow", "SHAD-1", "--dismiss-shadow", "SHAD-2"][..],
+            &["cortex", "consolidate", "--dismiss-shadow", "SHAD-1", "--stage"][..],
+            &["cortex", "consolidate", "--dismiss-shadow", "SHAD-1", "--all-shadow"][..],
+            &["cortex", "consolidate", "--dismiss-shadow", "SHAD-1", "--threshold", "0.9"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(conflicting).is_err(),
+                "conflicting flags must fail Clap parse: {conflicting:?}"
+            );
+        }
+
+        let dismiss_parsed = Cli::try_parse_from([
+            "cortex",
+            "consolidate",
+            "--dismiss-shadow",
+            "SHAD-1,SHAD-2",
+        ])
+        .expect("parse --dismiss-shadow");
+        let dismiss_cmd = dismiss_parsed.command.expect("command present");
+        assert_eq!(
+            dismiss_cmd.init_policy(),
+            CommandInitPolicy::SqliteOnlyZeroModel,
+            "--dismiss-shadow must remain strictly SqliteOnlyZeroModel"
+        );
+        match dismiss_cmd {
+            Commands::Consolidate(a) => {
+                assert!(!a.all_shadow);
+                assert_eq!(a.dismiss_shadow, vec!["SHAD-1".to_string(), "SHAD-2".to_string()]);
+            }
+            other => panic!("expected Consolidate, got {other:?}"),
+        }
     }
 
     #[test]

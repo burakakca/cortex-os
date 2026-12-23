@@ -293,24 +293,30 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
         ));
     }
 
-    // `consolidate --stage-shadow` is strictly value-taking with zero aliases and stays `MutatingForbidden`.
+    // `consolidate --stage-shadow`, `--dismiss-shadow`, `--show-shadow`, and `--all-shadow`
+    // declare zero aliases and stay `MutatingForbidden` in agent shells.
     let consolidate_node =
         find_clap_node(&root, &["consolidate"]).expect("missing Clap node for `consolidate`");
-    let stage_shadow_arg = consolidate_node
-        .get_arguments()
-        .find(|a| a.get_long() == Some("stage-shadow"))
-        .expect("missing `--stage-shadow` on `consolidate`");
-    assert!(stage_shadow_arg.get_action().takes_values());
-    assert!(
-        stage_shadow_arg
-            .get_all_aliases()
-            .is_none_or(|a| a.is_empty()),
-        "`--stage-shadow` on `consolidate` must not declare aliases"
-    );
-    assert!(matches!(
-        classify_cortex_cli_tokens(&["consolidate", "--stage-shadow", "SHAD-01"]),
-        CortexCliClass::MutatingForbidden(_)
-    ));
+    for (flag_name, takes_values, sample_argv) in [
+        ("stage-shadow", true, &["consolidate", "--stage-shadow", "SHAD-01"][..]),
+        ("dismiss-shadow", true, &["consolidate", "--dismiss-shadow", "SHAD-01"][..]),
+        ("show-shadow", true, &["consolidate", "--show-shadow", "SHAD-01"][..]),
+        ("all-shadow", false, &["consolidate", "--all-shadow"][..]),
+    ] {
+        let arg = consolidate_node
+            .get_arguments()
+            .find(|a| a.get_long() == Some(flag_name))
+            .unwrap_or_else(|| panic!("missing `--{flag_name}` on `consolidate`"));
+        assert_eq!(arg.get_action().takes_values(), takes_values);
+        assert!(
+            arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+            "`--{flag_name}` on `consolidate` must not declare aliases"
+        );
+        assert!(matches!(
+            classify_cortex_cli_tokens(sample_argv),
+            CortexCliClass::MutatingForbidden(_)
+        ));
+    }
 
     // `serve --detach/--stop/--replace/--json` are strictly boolean with zero aliases and stay `MutatingForbidden`.
     let serve_node = find_clap_node(&root, &["serve"]).expect("missing Clap node for `serve`");

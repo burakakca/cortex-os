@@ -3,20 +3,27 @@
 
 #![forbid(unsafe_code)]
 
+use super::common::{
+    compute_workspace_namespace_readonly, guard_default_db_migration_while_daemon_active,
+};
 use cortex_core::Embedder;
+use cortex_core::db::SqlitePool;
 use cortex_core::db::shadow_ops::{
     MAX_SHADOW_GENERATIONS, PriorLifecycleVerdict, RejectedBodyEmbeddingCache,
     SHADOW_RECENT_REJECTED_SCAN_LIMIT, SemanticRejectedMatch, ShadowCandidateRow,
     ShadowPromotionRequest, ShadowPromotionResult, UGateIngestGuard, canonicalize_shadow_utc_iso,
     get_shadow_candidate_by_namespace_and_id, get_unpromoted_active_shadow_candidate_by_id,
-    list_recent_rejected_provisional_nodes, resolve_prior_lifecycle_in_tx,
+    list_recent_rejected_provisional_nodes, list_shadow_candidates,
+    prune_expired_shadow_candidates, resolve_prior_lifecycle_in_tx,
     scan_semantic_rejected_matches_out_of_lock, stage_shadow_promotion,
 };
-use cortex_core::schema_v5::SHADOW_PROMOTE_HIT_THRESHOLD;
+use cortex_core::is_unverified_shadow_session_id;
+use cortex_core::schema_v5::{SHADOW_MAX_ROWS_PER_NAMESPACE, SHADOW_PROMOTE_HIT_THRESHOLD};
 use cortex_core::util::parse_iso8601_unix_secs_and_nanos;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 pub const MAX_STAGE_SHADOW_IDS: usize = 16;
 pub const SHADOW_REVIEW_OUTCOMES_WINDOW_DAYS: i64 = 30;
@@ -48,12 +55,10 @@ impl Default for ShadowReviewOutcomes {
     }
 }
 
-/// Validate and normalize explicit `--stage-shadow` candidate IDs before opening SQLite.
-/// Enforces the per-run cap (`<= 16`), rejects empty/whitespace-only IDs, and rejects duplicates.
-pub fn validate_stage_shadow_ids(raw_ids: &[String]) -> Result<Vec<String>, String> {
+fn validate_shadow_id_list(raw_ids: &[String], flag_name: &str) -> Result<Vec<String>, String> {
     if raw_ids.len() > MAX_STAGE_SHADOW_IDS {
         return Err(format!(
-            "too many --stage-shadow candidate IDs ({}; maximum {MAX_STAGE_SHADOW_IDS} per run)",
+            "too many {flag_name} candidate IDs ({}; maximum {MAX_STAGE_SHADOW_IDS} per run)",
             raw_ids.len()
         ));
     }
@@ -62,21 +67,34 @@ pub fn validate_stage_shadow_ids(raw_ids: &[String]) -> Result<Vec<String>, Stri
     for raw in raw_ids {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("invalid empty --stage-shadow candidate ID".to_string());
+            return Err(format!("invalid empty {flag_name} candidate ID"));
         }
         if !seen.insert(trimmed) {
-            return Err(format!("duplicate --stage-shadow candidate ID `{trimmed}`"));
+            return Err(format!("duplicate {flag_name} candidate ID `{trimmed}`"));
         }
         out.push(trimmed.to_string());
     }
     Ok(out)
 }
 
-pub(super) fn fetch_stageable_shadow_candidate_in_tx(
+/// Validate and normalize explicit `--stage-shadow` candidate IDs before opening SQLite.
+/// Enforces the per-run cap (`<= 16`), rejects empty/whitespace-only IDs, and rejects duplicates.
+pub fn validate_stage_shadow_ids(raw_ids: &[String]) -> Result<Vec<String>, String> {
+    validate_shadow_id_list(raw_ids, "--stage-shadow")
+}
+
+/// Validate and normalize explicit `--dismiss-shadow` candidate IDs before opening SQLite.
+/// Enforces the per-run cap (`<= 16`), rejects empty/whitespace-only IDs, and rejects duplicates.
+pub fn validate_dismiss_shadow_ids(raw_ids: &[String]) -> Result<Vec<String>, String> {
+    validate_shadow_id_list(raw_ids, "--dismiss-shadow")
+}
+
+fn fetch_active_unpromoted_shadow_candidate_in_tx(
     conn: &Connection,
     namespace: &str,
     candidate_id: &str,
     canon_now: &str,
+    flag_name: &str,
 ) -> Result<ShadowCandidateRow, String> {
     if let Some(row) =
         get_unpromoted_active_shadow_candidate_by_id(conn, namespace, candidate_id, canon_now)
@@ -89,20 +107,228 @@ pub(super) fn fetch_stageable_shadow_candidate_in_tx(
         .map_err(|e| e.to_string())?
     {
         None => Err(format!(
-            "unknown or out-of-namespace --stage-shadow candidate ID `{candidate_id}`"
+            "unknown or out-of-namespace {flag_name} candidate ID `{candidate_id}`"
         )),
         Some(row) if row.promoted_mutation_id.is_some() => Err(format!(
-            "already-promoted --stage-shadow candidate ID `{candidate_id}` (promoted_mutation_id=`{}`)",
+            "already-promoted {flag_name} candidate ID `{candidate_id}` (promoted_mutation_id=`{}`)",
             row.promoted_mutation_id.as_deref().unwrap_or_default()
         )),
         Some(row) if row.expires_at.as_str() <= canon_now => Err(format!(
-            "expired --stage-shadow candidate ID `{candidate_id}` (expires_at=`{}` <= `{canon_now}`)",
+            "expired {flag_name} candidate ID `{candidate_id}` (expires_at=`{}` <= `{canon_now}`)",
             row.expires_at
         )),
         Some(_) => Err(format!(
-            "candidate ID `{candidate_id}` is not eligible for --stage-shadow"
+            "candidate ID `{candidate_id}` is not eligible for {flag_name}"
         )),
     }
+}
+
+pub(super) fn fetch_stageable_shadow_candidate_in_tx(
+    conn: &Connection,
+    namespace: &str,
+    candidate_id: &str,
+    canon_now: &str,
+) -> Result<ShadowCandidateRow, String> {
+    fetch_active_unpromoted_shadow_candidate_in_tx(
+        conn,
+        namespace,
+        candidate_id,
+        canon_now,
+        "--stage-shadow",
+    )
+}
+
+pub(super) fn fetch_dismissable_shadow_candidate_in_tx(
+    conn: &Connection,
+    namespace: &str,
+    candidate_id: &str,
+    canon_now: &str,
+) -> Result<ShadowCandidateRow, String> {
+    fetch_active_unpromoted_shadow_candidate_in_tx(
+        conn,
+        namespace,
+        candidate_id,
+        canon_now,
+        "--dismiss-shadow",
+    )
+}
+
+/// Atomically delete validated active unpromoted shadow candidates inside the active transaction,
+/// refusing any promoted row (`promoted_mutation_id IS NULL`) and returning an error if any
+/// expected row disappears concurrently so the transaction rolls back all-or-nothing.
+pub(super) fn dismiss_selected_shadow_candidates_in_tx(
+    conn: &Connection,
+    namespace: &str,
+    selected: &[ShadowCandidateRow],
+) -> Result<Vec<String>, String> {
+    let mut dismissed_ids = Vec::with_capacity(selected.len());
+    for row in selected {
+        let changed = conn
+            .execute(
+                "DELETE FROM shadow_rule_candidates
+                 WHERE candidate_id = ?1 AND namespace = ?2 AND promoted_mutation_id IS NULL",
+                params![row.candidate_id, namespace],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err(format!(
+                "concurrent --dismiss-shadow state change for candidate ID `{}`; rolled back",
+                row.candidate_id
+            ));
+        }
+        dismissed_ids.push(row.candidate_id.clone());
+    }
+    Ok(dismissed_ids)
+}
+
+/// Compact SQLite-only summary returned by `cortex consolidate --dismiss-shadow` (`SqliteOnlyZeroModel`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DismissShadowReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub dismissed_shadow_ids: Vec<String>,
+    pub shadow_pruned: usize,
+    pub shadow_active: usize,
+    pub shadow_unpromoted: usize,
+    pub now_iso: String,
+}
+
+/// Fast SQLite-only (`SqliteOnlyZeroModel`) handler for `cortex consolidate --dismiss-shadow`.
+/// Validates every requested ID inside one `BEGIN IMMEDIATE` transaction before mutating or
+/// pruning, atomically deletes strictly active unpromoted (`promoted_mutation_id IS NULL`) rows,
+/// prunes expired shadow entries, and checkpoints WAL without loading any embedding model or
+/// running pairwise Tier-1 node analysis.
+pub fn execute_dismiss_shadow_for_workspace(
+    workspace: &Path,
+    db_path: &Path,
+    dismiss_shadow_ids: &[String],
+    now_iso: &str,
+) -> Result<DismissShadowReport, String> {
+    let requested_dismiss_ids = validate_dismiss_shadow_ids(dismiss_shadow_ids)?;
+    if requested_dismiss_ids.is_empty() {
+        return Err("invalid empty --dismiss-shadow candidate ID list".to_string());
+    }
+    let canon_now = canonicalize_shadow_utc_iso(now_iso).map_err(|e| e.to_string())?;
+    let namespace = compute_workspace_namespace_readonly(workspace);
+    guard_default_db_migration_while_daemon_active(db_path)?;
+    let pool = SqlitePool::open_cortex(db_path, 1).map_err(|e| e.to_string())?;
+    let conn = pool.acquire().map_err(|e| e.to_string())?;
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("failed starting dismiss-shadow tx: {e}"))?;
+    let tx_res: Result<(Vec<String>, usize, usize, usize), String> = (|| {
+        let mut selected: Vec<ShadowCandidateRow> =
+            Vec::with_capacity(requested_dismiss_ids.len());
+        for cand_id in &requested_dismiss_ids {
+            selected.push(fetch_dismissable_shadow_candidate_in_tx(
+                &conn,
+                &namespace,
+                cand_id,
+                &canon_now,
+            )?);
+        }
+        let dismissed_ids =
+            dismiss_selected_shadow_candidates_in_tx(&conn, &namespace, &selected)?;
+        let shadow_pruned = prune_expired_shadow_candidates(&conn, Some(&namespace), &canon_now)
+            .map_err(|e| e.to_string())?;
+        let active_shadow = list_shadow_candidates(
+            &conn,
+            &namespace,
+            Some(&canon_now),
+            SHADOW_MAX_ROWS_PER_NAMESPACE,
+        )
+        .map_err(|e| e.to_string())?;
+        let shadow_active = active_shadow.len();
+        let shadow_unpromoted = active_shadow
+            .iter()
+            .filter(|r| r.promoted_mutation_id.is_none())
+            .count();
+        Ok((dismissed_ids, shadow_pruned, shadow_active, shadow_unpromoted))
+    })();
+
+    let (dismissed_shadow_ids, shadow_pruned, shadow_active, shadow_unpromoted) = match tx_res {
+        Ok(res) => {
+            if let Err(err) = conn.execute_batch("COMMIT;") {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(format!("failed committing dismiss-shadow tx: {err}"));
+            }
+            res
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(err);
+        }
+    };
+
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+
+    Ok(DismissShadowReport {
+        ok: true,
+        dry_run: false,
+        dismissed_shadow_ids,
+        shadow_pruned,
+        shadow_active,
+        shadow_unpromoted,
+        now_iso: canon_now,
+    })
+}
+
+/// Sanitized read-only projection of one `shadow_rule_candidates` row for `--show-shadow`.
+/// Deliberately omits raw session IDs (`first_session_id`/`last_session_id`) and `embedding_q8`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowCandidateView {
+    pub candidate_id: String,
+    pub text: String,
+    pub hits: i64,
+    pub verified: bool,
+    pub provenance: String,
+    pub decision_score: f64,
+    pub expired: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promoted_mutation_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub expires_at: String,
+}
+
+/// Fetch one namespace-scoped shadow candidate for read-only inspection (`--show-shadow`).
+/// Reports expired same-namespace rows with `expired: true` while returning an identical
+/// `"unknown or out-of-namespace"` diagnostic for missing and foreign-namespace IDs.
+pub(super) fn fetch_shadow_candidate_for_show(
+    conn: &Connection,
+    namespace: &str,
+    candidate_id: &str,
+    canon_now: &str,
+) -> Result<ShadowCandidateView, String> {
+    let trimmed = candidate_id.trim();
+    if trimmed.is_empty() {
+        return Err("invalid empty --show-shadow candidate ID".to_string());
+    }
+    let Some(row) = get_shadow_candidate_by_namespace_and_id(conn, namespace, trimmed)
+        .map_err(|e| e.to_string())?
+    else {
+        return Err(format!(
+            "unknown or out-of-namespace --show-shadow candidate ID `{trimmed}`"
+        ));
+    };
+    let verified = !is_unverified_shadow_session_id(&row.first_session_id);
+    Ok(ShadowCandidateView {
+        candidate_id: row.candidate_id,
+        text: row.text,
+        hits: row.hit_count,
+        verified,
+        provenance: if verified {
+            "verified".to_string()
+        } else {
+            "unverified".to_string()
+        },
+        decision_score: (row.decision_score * 10_000.0).round() / 10_000.0,
+        expired: row.expires_at.as_str() <= canon_now,
+        promoted_mutation_id: row.promoted_mutation_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        expires_at: row.expires_at,
+    })
 }
 
 pub(super) struct StageShadowPrecomputed {

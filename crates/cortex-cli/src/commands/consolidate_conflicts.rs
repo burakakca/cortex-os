@@ -193,6 +193,8 @@ pub(crate) fn analyze_pairwise_conflicts_and_duplicates(
                         primary_uid: a.node.uid.clone(),
                         secondary_uid: Some(b.node.uid.clone()),
                         similarity: Some(rounded_sim),
+                        shadow_hits: None,
+                        shadow_verified: None,
                         reason: format!(
                             "Conflicting physical-unit clauses between `{}` and `{}` ({}); adjudicate via `cortex adr conflict {} {} --declare --reason '<REASON>'` or update the superseded record",
                             a.node.uid,
@@ -221,6 +223,8 @@ pub(crate) fn analyze_pairwise_conflicts_and_duplicates(
                     primary_uid: primary.uid.clone(),
                     secondary_uid: Some(secondary.uid.clone()),
                     similarity: Some(rounded_sim.max(1.0)),
+                    shadow_hits: None,
+                    shadow_verified: None,
                     reason: format!(
                         "Active verified nodes `{}` and `{}` have identical canonicalized normative text and scope (cosine {:.3})",
                         primary.uid, secondary.uid, sim
@@ -236,6 +240,8 @@ pub(crate) fn analyze_pairwise_conflicts_and_duplicates(
                     primary_uid: a.node.uid.clone(),
                     secondary_uid: Some(b.node.uid.clone()),
                     similarity: Some(rounded_sim),
+                    shadow_hits: None,
+                    shadow_verified: None,
                     reason: format!(
                         "Active verified nodes `{}` and `{}` have high normative overlap (cosine {:.3} >= {:.3}) without exact verbatim equivalence; review manually via `cortex adr conflict --declare`, `cortex adr review --contest`, or `cortex adr supersede`",
                         a.node.uid, b.node.uid, sim, sim_threshold

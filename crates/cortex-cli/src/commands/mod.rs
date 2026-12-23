@@ -25,6 +25,7 @@ pub mod audit_pack_cmd;
 pub mod common;
 pub mod consolidate_cmd;
 pub(crate) mod consolidate_conflicts;
+pub(crate) mod consolidate_display;
 pub(crate) mod consolidate_shadow;
 pub mod daemon;
 pub mod daemon_detach;
@@ -384,15 +385,12 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             }
         }
         Commands::Consolidate(args) => {
-            let _ = heavy_gate.get_or_try_init(|| Ok(()));
-            consolidate_cmd::run_consolidate_cli_impl(
-                args.workspace,
-                args.db,
-                args.threshold,
-                args.stage,
-                args.stage_shadow,
-                args.json,
-            )
+            if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {
+                let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            } else {
+                debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+            }
+            consolidate_cmd::run_consolidate_cli_args(args)
         }
         Commands::Outbox(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));

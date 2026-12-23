@@ -426,6 +426,25 @@ pub struct ConsolidateArgs {
         num_args = 1..
     )]
     pub stage_shadow: Vec<String>,
+    /// Show every uncorroborated single-hit shadow candidate in human stdout instead of a compact preview.
+    #[arg(long = "all-shadow")]
+    pub all_shadow: bool,
+    /// Inspect full untruncated text and provenance metadata for one shadow candidate (read-only, zero model load).
+    #[arg(
+        long = "show-shadow",
+        value_name = "CANDIDATE_ID",
+        conflicts_with_all = ["stage", "stage_shadow", "dismiss_shadow", "all_shadow", "threshold"]
+    )]
+    pub show_shadow: Option<String>,
+    /// Explicitly dismiss (delete) selected active unpromoted shadow candidate IDs (max `16` per run; repeatable or comma-separated; zero model load; blocks subagents).
+    #[arg(
+        long = "dismiss-shadow",
+        value_name = "CANDIDATE_ID",
+        value_delimiter = ',',
+        num_args = 1..,
+        conflicts_with_all = ["stage", "stage_shadow", "show_shadow", "all_shadow", "threshold"]
+    )]
+    pub dismiss_shadow: Vec<String>,
     #[arg(long)]
     pub json: bool,
 }
