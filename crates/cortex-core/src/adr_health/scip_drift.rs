@@ -4,10 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::citations::{
-    extract_anchored_file_citation_with_dirs, extract_decision_lines, for_each_inline_backtick_span,
-    is_polyglot_file_extension,
-};
+use super::citations::extract_decision_lines;
+pub(super) use super::scip_probes::{SymbolProbe, extract_symbol_probes_from_line_with_dirs};
 use super::workspace_files::{
     GitCaptureOutcome, OpenRoOutcome, WorkspaceContext, open_sqlite_readonly_wal_safe,
     run_git_bounded_capture,
@@ -16,10 +14,8 @@ use super::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthSeverity,
     CODE_ADR_DRIFTED_SYMBOLS, ParsedLocalAdr, ScipHealthStatus,
 };
-use crate::adr_registry::is_valid_adr_uid;
 use crate::retrieval::normalize_retrieval_egress;
 use crate::scip_prune::strip_scip_symbol_prefix;
-use crate::scip_query::analyze_code_search_query;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -43,7 +39,7 @@ pub(super) const SQL_HAS_LOCAL_ONLY_SCIP: &str = "SELECT EXISTS(
  )";
 
 /// Exact 3-column index seek over `idx_scip_sym_ns_kind_lower_dn(namespace, kind, lower(display_name))`.
-pub(super) const SQL_FIND_SCIP_DEF_BY_LOWER_DN: &str = "SELECT symbol, kind, display_name
+pub(super) const SQL_FIND_SCIP_DEF_BY_LOWER_DN: &str = "SELECT symbol, kind, display_name, file_path
      FROM scip_symbols
      WHERE namespace = ?1
        AND kind IN (
@@ -57,6 +53,55 @@ pub(super) const SQL_FIND_SCIP_DEF_BY_LOWER_DN: &str = "SELECT symbol, kind, dis
        AND lower(display_name) = ?2
        AND (?3 = 'strictly_local' OR sensitivity IN ('public', 'shareable'))
      LIMIT 64";
+
+/// File-scoped fallback over `scip_symbols` PK `(namespace, file_path, symbol)` for ubiquitous
+/// display names exceeding `SCIP_DN_CACHE_LIMIT`, pushing optional `owner_lower` (`?5`) into SQL.
+pub(super) const SQL_FIND_SCIP_DEF_IN_FILE_BY_LOWER_DN: &str = "SELECT symbol, display_name
+     FROM scip_symbols
+     WHERE namespace = ?1
+       AND file_path = ?2
+       AND kind IN (
+         'Function','Method','Struct','Class','Trait','Interface','Protocol',
+         'TypeClass','Enum','Union','Type','TypeAlias','AssociatedType','Macro',
+         'Constructor','EnumMember','Property','Constant','Field','Module',
+         'Namespace','Package','Object','StaticMethod','TraitMethod',
+         'AbstractMethod','ExtensionMethod','SingletonMethod','Variable',
+         'Symbol','UnspecifiedKind'
+       )
+       AND lower(display_name) = ?3
+       AND (?4 = 'strictly_local' OR sensitivity IN ('public', 'shareable'))
+       AND (?5 = '' OR instr(lower(symbol), ?5) > 0)
+     LIMIT 16";
+
+/// Single-query outgoing `scip_relationships` check from `src_file_path` to any visible
+/// definition-kind `dst` matching `lower(dst.display_name) = ?3` and optional `owner_lower` (`?5`),
+/// enforcing `H12` sensitivity on both `src` and `dst`.
+pub(super) const SQL_FIND_SCIP_OUTGOING_REL_BY_LOWER_DN: &str = "SELECT dst.symbol, dst.display_name
+     FROM scip_relationships r
+     INNER JOIN scip_symbols src
+       ON src.namespace = r.namespace
+      AND src.file_path = r.src_file_path
+      AND src.symbol = r.src_symbol
+     INNER JOIN scip_symbols dst
+       ON dst.namespace = r.namespace
+      AND dst.file_path = r.dst_file_path
+      AND dst.symbol = r.dst_symbol
+     WHERE r.namespace = ?1
+       AND r.src_file_path = ?2
+       AND dst.kind IN (
+         'Function','Method','Struct','Class','Trait','Interface','Protocol',
+         'TypeClass','Enum','Union','Type','TypeAlias','AssociatedType','Macro',
+         'Constructor','EnumMember','Property','Constant','Field','Module',
+         'Namespace','Package','Object','StaticMethod','TraitMethod',
+         'AbstractMethod','ExtensionMethod','SingletonMethod','Variable',
+         'Symbol','UnspecifiedKind'
+       )
+       AND lower(dst.display_name) = ?3
+       AND (?4 = 'strictly_local'
+            OR (src.sensitivity IN ('public', 'shareable')
+                AND dst.sensitivity IN ('public', 'shareable')))
+       AND (?5 = '' OR instr(lower(dst.symbol), ?5) > 0)
+     LIMIT 16";
 
 const SQL_FIND_SCIP_DEF_BY_LOWER_DN_AND_OWNER: &str = "SELECT symbol, kind, display_name
      FROM scip_symbols
@@ -144,188 +189,11 @@ pub(super) fn query_scip_meta(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SymbolProbe {
-    /// Qualified `Owner::member` or `Owner.member` (only verified if `owner` is workspace-defined).
-    Qualified {
-        display: String,
-        owner_lower: String,
-        member_lower: String,
-        has_outer_path_prefix: bool,
-    },
-    /// Standalone call-form function or file-paired symbol identifier.
-    Direct { display: String, ident_lower: String },
-}
-
-fn is_valid_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn is_all_caps_or_uid(s: &str) -> bool {
-    if is_valid_adr_uid(s) && s.contains('-') {
-        return true;
-    }
-    let has_alpha = s.chars().any(|c| c.is_ascii_alphabetic());
-    has_alpha && !s.chars().any(|c| c.is_ascii_lowercase())
-}
-
-fn is_snake_or_camel_callable(ident: &str) -> bool {
-    if ident.len() < 6 || is_all_caps_or_uid(ident) || !is_valid_ident(ident) {
-        return false;
-    }
-    let has_lower = ident.chars().any(|c| c.is_ascii_lowercase());
-    if !has_lower {
-        return false;
-    }
-    if ident.contains('_') {
-        return !ident.starts_with('_') && !ident.ends_with('_');
-    }
-    // Lowercase-leading camelCase (`verifySession`, `globMatchesPath`).
-    ident.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-        && ident.chars().skip(1).any(|c| c.is_ascii_uppercase())
-}
-
-fn strip_call_parens(span: &str) -> (&str, bool) {
-    let trimmed = span.trim();
-    if let Some(open) = trimmed.find('(')
-        && trimmed.ends_with(')')
-    {
-        let callee = trimmed[..open].trim();
-        if !callee.is_empty() && !callee.chars().any(char::is_whitespace) {
-            return (callee, true);
-        }
-    }
-    (trimmed, false)
-}
-
-pub(super) fn extract_symbol_probes_from_line_with_dirs(
-    line: &str,
-    tracked_top_dirs: &HashSet<String>,
-    tracked_dirs: &HashSet<String>,
-    out: &mut BTreeSet<SymbolProbe>,
-) {
-    let mut spans: Vec<&str> = Vec::new();
-    for_each_inline_backtick_span(line, |s| spans.push(s));
-    let mut has_verified_file_on_line = false;
-
-    for &raw_span in &spans {
-        let trimmed = raw_span.trim();
-        if trimmed.is_empty() || trimmed.len() > 160 {
-            continue;
-        }
-        // Check `path/to/file.ext::SymbolName` syntax first.
-        if let Some((path_part, sym_part)) = trimmed.split_once("::")
-            && path_part.contains('/')
-            && extract_anchored_file_citation_with_dirs(path_part, tracked_top_dirs, tracked_dirs)
-                .is_some()
-        {
-            has_verified_file_on_line = true;
-            let (sym_clean, _) = strip_call_parens(sym_part);
-            let leaf = sym_clean.rsplit("::").next().unwrap_or(sym_clean);
-            if is_valid_ident(leaf) && leaf.len() >= 4 && !is_all_caps_or_uid(leaf) {
-                out.insert(SymbolProbe::Direct {
-                    display: format!("{path_part}::{leaf}"),
-                    ident_lower: leaf.to_ascii_lowercase(),
-                });
-            }
-            continue;
-        }
-        if extract_anchored_file_citation_with_dirs(trimmed, tracked_top_dirs, tracked_dirs)
-            .is_some()
-        {
-            has_verified_file_on_line = true;
-            continue;
-        }
-        // Skip paths, flags, attributes, YAML key-values, quotes, and multi-word prose/CLI commands.
-        let (core, is_call) = strip_call_parens(trimmed);
-        if core.contains('/')
-            || core.contains('\\')
-            || core.starts_with('-')
-            || core.starts_with('#')
-            || core.starts_with('@')
-            || core.chars().any(|c| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}' | '=' | '$' | ';')
-            })
-        {
-            continue;
-        }
-
-        // Analyze shape via `scip_query::analyze_code_search_query`.
-        let spec = analyze_code_search_query(core, &[]);
-        if spec.code_shaped_cores.is_empty()
-            && spec.explicit_code_idents.is_empty()
-            && spec.camel_code_idents.is_empty()
-        {
-            continue;
-        }
-
-        // 1. Qualified `Owner::member` (Rust/C++) or `Owner.member` (TS/JS/Java/Py/Go/C#).
-        if let Some((lhs, rhs)) = core.rsplit_once("::") {
-            let has_outer_path_prefix = lhs.contains("::");
-            let owner = lhs.rsplit("::").next().unwrap_or(lhs);
-            if is_valid_ident(owner)
-                && is_valid_ident(rhs)
-                && owner.len() >= 3
-                && rhs.len() >= 4
-                && !is_all_caps_or_uid(rhs)
-            {
-                out.insert(SymbolProbe::Qualified {
-                    display: format!("{owner}::{rhs}"),
-                    owner_lower: owner.to_ascii_lowercase(),
-                    member_lower: rhs.to_ascii_lowercase(),
-                    has_outer_path_prefix,
-                });
-            }
-            continue;
-        }
-        if let Some((lhs, rhs)) = core.rsplit_once('.') {
-            let has_outer_path_prefix = lhs.contains('.');
-            let owner = lhs.rsplit('.').next().unwrap_or(lhs);
-            // Require a PascalCase Type/Class owner (excluding lowercase local receivers like
-            // `body.trim()` or `meta.is_file()`) and exclude filenames like `Cargo.toml`.
-            let owner_pascal = owner.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                && owner.chars().any(|c| c.is_ascii_lowercase());
-            if owner_pascal
-                && !is_polyglot_file_extension(rhs)
-                && is_valid_ident(owner)
-                && is_valid_ident(rhs)
-                && owner.len() >= 3
-                && rhs.len() >= 4
-                && !is_all_caps_or_uid(rhs)
-            {
-                out.insert(SymbolProbe::Qualified {
-                    display: format!("{owner}.{rhs}"),
-                    owner_lower: owner.to_ascii_lowercase(),
-                    member_lower: rhs.to_ascii_lowercase(),
-                    has_outer_path_prefix,
-                });
-            }
-            continue;
-        }
-
-        // 2. File-paired call-form function (`fn_name(...)` on a line that cites a verified
-        // workspace file). Unanchored standalone calls (`starts_with()`, `current_dir()`) and
-        // bare non-call prose/config tokens (`cloud_llm`, `denyWrite`) are skipped to avoid
-        // stdlib and schema-value false positives.
-        if has_verified_file_on_line && is_call && is_snake_or_camel_callable(core) {
-            out.insert(SymbolProbe::Direct {
-                display: format!("{core}()"),
-                ident_lower: core.to_ascii_lowercase(),
-            });
-        }
-    }
-}
-
 pub(super) struct ScipLookupCache<'a> {
     conn: &'a Connection,
     namespace: &'a str,
     egress: &'a str,
-    rows_by_dn: HashMap<String, Vec<(String, String, String)>>,
+    rows_by_dn: HashMap<String, Vec<(String, String, String, String)>>,
     owner_def_cache: HashMap<String, bool>,
 }
 
@@ -359,7 +227,7 @@ impl<'a> ScipLookupCache<'a> {
         found
     }
 
-    fn lookup_lower(&mut self, lower_dn: &str) -> &[(String, String, String)] {
+    fn lookup_lower(&mut self, lower_dn: &str) -> &[(String, String, String, String)] {
         if !self.rows_by_dn.contains_key(lower_dn) {
             let mut rows = Vec::new();
             if let Ok(mut stmt) = self.conn.prepare_cached(SQL_FIND_SCIP_DEF_BY_LOWER_DN)
@@ -368,6 +236,7 @@ impl<'a> ScipLookupCache<'a> {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 })
             {
@@ -401,7 +270,7 @@ impl<'a> ScipLookupCache<'a> {
         if rows.is_empty() {
             return false;
         }
-        if rows.iter().any(|(sym, _, dn)| {
+        if rows.iter().any(|(sym, _, dn, _)| {
             dn.eq_ignore_ascii_case(member_lower) && Self::descriptor_has_owner(sym, owner_lower)
         }) {
             return true;
@@ -426,6 +295,98 @@ impl<'a> ScipLookupCache<'a> {
             }
         }
         false
+    }
+
+    pub(super) fn has_file_anchored_symbol(
+        &mut self,
+        file_path: &str,
+        owner_lower: Option<&str>,
+        ident_lower: &str,
+    ) -> bool {
+        let rows_len = {
+            let rows = self.lookup_lower(ident_lower);
+            if rows.is_empty() {
+                return false;
+            }
+            for (sym, _, dn, fp) in rows {
+                if fp == file_path
+                    && dn.eq_ignore_ascii_case(ident_lower)
+                    && owner_lower.is_none_or(|o| Self::descriptor_has_owner(sym, o))
+                {
+                    return true;
+                }
+            }
+            rows.len()
+        };
+
+        let owner_filter = owner_lower.unwrap_or("");
+        let matches_sql = |sql: &str| -> bool {
+            if let Ok(mut stmt) = self.conn.prepare_cached(sql)
+                && let Ok(iter) = stmt.query_map(
+                    params![
+                        self.namespace,
+                        file_path,
+                        ident_lower,
+                        self.egress,
+                        owner_filter
+                    ],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+            {
+                for (sym, dn) in iter.flatten() {
+                    if dn.eq_ignore_ascii_case(ident_lower)
+                        && owner_lower.is_none_or(|o| Self::descriptor_has_owner(&sym, o))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        // Check same-file definition first when the 64-row cache hit its cap (1 PK seek), then
+        // check outgoing relationships in a single bounded query (`<= 2` queries worst case).
+        if rows_len >= SCIP_DN_CACHE_LIMIT && matches_sql(SQL_FIND_SCIP_DEF_IN_FILE_BY_LOWER_DN) {
+            return true;
+        }
+        matches_sql(SQL_FIND_SCIP_OUTGOING_REL_BY_LOWER_DN)
+    }
+}
+
+/// Evaluate a single extracted [`SymbolProbe`] against `cache` and return its display string when
+/// drifted (missing or disconnected from its anchored file).
+pub(super) fn probe_drifted_display(
+    cache: &mut ScipLookupCache<'_>,
+    probe: &SymbolProbe,
+    tracked_file_stems_lower: &HashSet<String>,
+) -> Option<String> {
+    match probe {
+        SymbolProbe::Qualified {
+            display,
+            owner_lower,
+            member_lower,
+            has_outer_path_prefix,
+        } => {
+            let owner_in_ws = if *has_outer_path_prefix {
+                cache.has_owner_def(owner_lower)
+            } else {
+                cache.has_owner_def(owner_lower)
+                    || (display.contains("::") && tracked_file_stems_lower.contains(owner_lower))
+            };
+            (owner_in_ws && !cache.has_qualified_member(owner_lower, member_lower))
+                .then(|| display.clone())
+        }
+        SymbolProbe::FileAnchored {
+            display,
+            file_path,
+            owner_lower,
+            ident_lower,
+        } => (!cache.has_file_anchored_symbol(file_path, owner_lower.as_deref(), ident_lower))
+            .then(|| display.clone()),
+        SymbolProbe::Direct {
+            display,
+            ident_lower,
+        } => (!cache.has_symbol(ident_lower)).then(|| display.clone()),
     }
 }
 
@@ -599,38 +560,10 @@ pub(crate) fn check_scip_symbol_drift(
                 break;
             }
             total_probes += 1;
-            match probe {
-                SymbolProbe::Qualified {
-                    display,
-                    owner_lower,
-                    member_lower,
-                    has_outer_path_prefix,
-                } => {
-                    // Verify `Owner` is a workspace-indexed Type/Module/Namespace (never a Field
-                    // or Variable). For single-segment `module::fn` calls (`!has_outer_path_prefix`),
-                    // also accept tracked workspace file stems (`guard_core::fn`).
-                    let owner_in_ws = if has_outer_path_prefix {
-                        cache.has_owner_def(&owner_lower)
-                    } else {
-                        cache.has_owner_def(&owner_lower)
-                            || (display.contains("::")
-                                && ws_ctx.tracked_file_stems_lower.contains(&owner_lower))
-                    };
-                    if !owner_in_ws {
-                        continue;
-                    }
-                    if !cache.has_qualified_member(&owner_lower, &member_lower) {
-                        drifted.insert(display);
-                    }
-                }
-                SymbolProbe::Direct {
-                    display,
-                    ident_lower,
-                } => {
-                    if !cache.has_symbol(&ident_lower) {
-                        drifted.insert(display);
-                    }
-                }
+            if let Some(display) =
+                probe_drifted_display(&mut cache, &probe, &ws_ctx.tracked_file_stems_lower)
+            {
+                drifted.insert(display);
             }
         }
 

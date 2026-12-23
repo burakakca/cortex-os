@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+pub use crate::adr_frontmatter_lint::{
+    ADR_WARN_AMENDS_TABLE_MISMATCH, ADR_WARN_BODY_SIZE_BLOAT, ADR_WARN_UMBRELLA_AMENDS,
+};
 use crate::adr_frontmatter_lint::{
     collect_adr_hygiene_warnings as collect_hygiene_warnings,
     validate_epistemic_frontmatter_invariants,
@@ -143,8 +146,11 @@ pub fn lint_adr_markdown(raw: &str, source_hint: &str) -> AdrLintReport {
         Ok(parsed) => {
             let fm = parsed.frontmatter;
             claimed_status = fm.epistemic_status;
-            match fm.uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(u) if is_valid_adr_uid(u) => uid_out = Some(u.to_string()),
+            let valid_uid = match fm.uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(u) if is_valid_adr_uid(u) => {
+                    uid_out = Some(u.to_string());
+                    Some(u.to_string())
+                }
                 Some(bad) => {
                     uid_out = Some(bad.to_string());
                     findings.push(AdrLintFinding {
@@ -153,14 +159,18 @@ pub fn lint_adr_markdown(raw: &str, source_hint: &str) -> AdrLintReport {
                         message: format!("{source_hint}: invalid `uid` `{bad}` (expected `^[A-Z][A-Z0-9_-]{{1,63}}$`)"),
                         line: Some(1),
                     });
+                    None
                 }
-                None => findings.push(AdrLintFinding {
-                    code: "INVALID_ADR_UID".to_string(),
-                    severity: AdrLintSeverity::Error,
-                    message: format!("{source_hint}: missing required frontmatter `uid`"),
-                    line: Some(1),
-                }),
-            }
+                None => {
+                    findings.push(AdrLintFinding {
+                        code: "INVALID_ADR_UID".to_string(),
+                        severity: AdrLintSeverity::Error,
+                        message: format!("{source_hint}: missing required frontmatter `uid`"),
+                        line: Some(1),
+                    });
+                    None
+                }
+            };
             if let Some(st @ (EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional)) = claimed_status {
                 unapproved_status_flagged = true;
                 findings.push(AdrLintFinding {
@@ -172,15 +182,15 @@ pub fn lint_adr_markdown(raw: &str, source_hint: &str) -> AdrLintReport {
             }
             validate_epistemic_frontmatter_invariants(
                 &fm,
-                uid_out.as_deref(),
+                valid_uid.as_deref(),
                 source_hint,
                 &mut findings,
             );
             collect_hygiene_warnings(
                 raw,
                 source_hint,
-                fm.reversibility,
-                fm.epistemic_status,
+                &fm,
+                valid_uid.as_deref(),
                 &mut findings,
             );
         }

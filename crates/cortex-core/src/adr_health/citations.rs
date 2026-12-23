@@ -34,6 +34,25 @@ const EXTENSIONLESS_REPO_FILENAMES: &[&str] = &[
     "Procfile",
 ];
 
+/// Mode-optional singleton CORTEX governance manifests whose absence is a valid operational
+/// state (solo repository, zero lifecycle overrides, zero external ADR imports, zero installed
+/// rule packs, or unbootstrapped template lockfile).
+const OPTIONAL_CORTEX_GOVERNANCE_ARTIFACTS: &[&str] = &[
+    "_genesis/maintainers.toml",
+    "_cortex/adr_lifecycle.json",
+    "_cortex/adr.lock",
+    "_cortex/pack-receipt.json",
+    ".cortex/managed.lock.json",
+];
+
+/// Return `true` when `norm` matches a canonical mode-optional singleton CORTEX governance
+/// manifest (ASCII case-insensitive).
+pub(crate) fn is_optional_cortex_governance_artifact(norm: &str) -> bool {
+    OPTIONAL_CORTEX_GOVERNANCE_ARTIFACTS
+        .iter()
+        .any(|artifact| norm.eq_ignore_ascii_case(artifact))
+}
+
 /// Return `true` when `ext` matches a known polyglot source/config/doc file extension.
 pub(crate) fn is_polyglot_file_extension(ext: &str) -> bool {
     POLYGLOT_FILE_EXTENSIONS
@@ -48,7 +67,15 @@ fn fence_marker(trimmed: &str) -> Option<(u8, usize)> {
         return None;
     }
     let len = bytes.iter().take_while(|&&b| b == first).count();
-    (len >= 3).then_some((first, len))
+    if len < 3 {
+        return None;
+    }
+    // CommonMark §4.5: backtick code fence info strings cannot contain backticks (prevents
+    // line-leading inline code spans such as ```foo.rs``` from opening an unclosed fence).
+    if first == b'`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((first, len))
 }
 
 /// Extract non-fence, non-table lines strictly inside normative decision sections.
@@ -202,10 +229,11 @@ pub(crate) fn extract_anchored_file_citation_with_dirs(
         return None;
     }
     let stripped = strip_line_col_anchor(trimmed);
-    let norm = stripped
-        .strip_prefix("./")
-        .unwrap_or(stripped)
-        .trim_end_matches('/');
+    let mut norm = stripped;
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest;
+    }
+    let norm = norm.trim_end_matches('/');
     if !norm.contains('/')
         || norm.starts_with('/')
         || norm.starts_with('~')
@@ -214,6 +242,7 @@ pub(crate) fn extract_anchored_file_citation_with_dirs(
         || norm.contains("://")
         || norm.contains('\\')
         || norm.contains("..")
+        || norm.split('/').any(|s| s == ".")
         || norm
             .chars()
             .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '<' | '>' | '$' | '|' | ';' | '"' | '\''))
@@ -225,7 +254,7 @@ pub(crate) fn extract_anchored_file_citation_with_dirs(
         return None;
     }
     // Secret & `.git` exclusion strictly before any workspace/FS lookup.
-    if path_is_secret_or_git(norm) {
+    if path_is_secret_or_git(norm) || is_optional_cortex_governance_artifact(norm) {
         return None;
     }
     let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();

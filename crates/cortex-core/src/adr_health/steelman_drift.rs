@@ -11,8 +11,8 @@ use super::citations::{
     extract_anchored_file_citation_with_dirs, extract_decision_lines, for_each_inline_backtick_span,
 };
 use super::scip_drift::{
-    SQL_HAS_CLOUD_VISIBLE_SCIP, SQL_HAS_LOCAL_ONLY_SCIP, ScipLookupCache, SymbolProbe,
-    commit_shas_match, extract_symbol_probes_from_line_with_dirs, query_scip_meta,
+    SQL_HAS_CLOUD_VISIBLE_SCIP, SQL_HAS_LOCAL_ONLY_SCIP, ScipLookupCache, commit_shas_match,
+    extract_symbol_probes_from_line_with_dirs, probe_drifted_display, query_scip_meta,
 };
 use super::workspace_files::{
     GitCaptureOutcome, path_exists_under_ws_nofollow, path_is_secret_or_git,
@@ -496,33 +496,12 @@ pub fn evaluate_steelman_drift_bounded(
                         break;
                     }
                     total_probes += 1;
-                    match probe {
-                        SymbolProbe::Qualified {
-                            display,
-                            owner_lower,
-                            member_lower,
-                            has_outer_path_prefix,
-                        } => {
-                            let owner_in_ws = if has_outer_path_prefix {
-                                cache.has_owner_def(&owner_lower)
-                            } else {
-                                cache.has_owner_def(&owner_lower)
-                                    || (display.contains("::")
-                                        && git_snap.tracked_file_stems_lower.contains(&owner_lower))
-                            };
-                            if owner_in_ws && !cache.has_qualified_member(&owner_lower, &member_lower)
-                            {
-                                drifted.insert(display);
-                            }
-                        }
-                        SymbolProbe::Direct {
-                            display,
-                            ident_lower,
-                        } => {
-                            if !cache.has_symbol(&ident_lower) {
-                                drifted.insert(display);
-                            }
-                        }
+                    if let Some(display) = probe_drifted_display(
+                        &mut cache,
+                        &probe,
+                        &git_snap.tracked_file_stems_lower,
+                    ) {
+                        drifted.insert(display);
                     }
                 }
                 summaries[idx].drifted_symbols = drifted.into_iter().take(4).collect();

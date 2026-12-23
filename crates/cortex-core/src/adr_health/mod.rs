@@ -11,17 +11,20 @@
 mod adr_scan;
 mod axiom_coherence;
 mod churn;
-mod citations;
+pub(crate) mod citations;
 pub(crate) mod conflicts;
 mod db_sync;
+pub(crate) mod glob_hygiene;
 mod lifecycle;
 mod links;
 pub mod review_support;
 mod scip_drift;
+mod scip_probes;
 mod sqlite_ro;
 pub mod steelman_drift;
 mod workspace_files;
 
+pub use glob_hygiene::CODE_ADR_BROAD_PATH_GLOBS;
 pub use sqlite_ro::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
 pub use workspace_files::{is_os_sandbox_eperm_io, is_os_sandbox_eperm_msg};
 
@@ -37,10 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use workspace_files::{
-    AdrReadFailure, WorkspaceContext, collect_workspace_context, path_exists_under_ws_nofollow,
-    path_is_secret_or_git,
-};
+use workspace_files::{AdrReadFailure, collect_workspace_context};
 
 pub use links::ActiveConflictPreviewItem;
 pub use conflicts::{
@@ -73,7 +73,6 @@ pub const DEFAULT_CHURN_COMMIT_THRESHOLD: usize = 25;
 pub const DEFAULT_MAX_GIT_LOG_COMMITS: usize = 500;
 
 const MAX_BRACE_EXPANSIONS: usize = 16;
-const MAX_DEAD_GLOBS_REPORTED: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -291,7 +290,10 @@ fn expand_braces_once(pat: &str) -> GlobExpansion {
 /// brace groups (`src/**/*.{ts,tsx}`), marking malformed/nested/`> 16` expansions unverifiable.
 pub(crate) fn expand_normalized_glob(raw_glob: &str) -> GlobExpansion {
     let trimmed = raw_glob.trim().replace('\\', "/");
-    let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
+    let mut stripped = trimmed.as_str();
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
     if stripped.is_empty() {
         return GlobExpansion::Unverifiable;
     }
@@ -336,70 +338,6 @@ fn derive_fallback_title(body: &str, uid: &str) -> String {
 
 pub(crate) fn is_literal_non_wildcard_glob(pat: &str) -> bool {
     !pat.contains('*') && !pat.contains('?') && !pat.contains('[') && !pat.contains('{')
-}
-
-fn check_dead_path_globs(
-    adrs: &[ParsedLocalAdr],
-    ws_ctx: &WorkspaceContext,
-    expected_euid: u32,
-    findings: &mut Vec<AdrHealthFinding>,
-) {
-    for adr in adrs {
-        if !adr.is_active_sealed || adr.path_globs.is_empty() {
-            continue;
-        }
-        let expanded_excludes: Vec<String> = adr
-            .frontmatter
-            .exclude_path_globs
-            .iter()
-            .flat_map(|g| match expand_normalized_glob(g) {
-                GlobExpansion::Patterns(ps) => ps,
-                _ => Vec::new(),
-            })
-            .collect();
-        let mut dead: BTreeSet<String> = BTreeSet::new();
-        for raw_glob in &adr.path_globs {
-            let GlobExpansion::Patterns(patterns) = expand_normalized_glob(raw_glob) else {
-                continue;
-            };
-            let matches_any = patterns.iter().any(|pat| {
-                if ws_ctx.tracked_files.iter().any(|fp| {
-                    glob_matches_path(pat, fp)
-                        && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, fp))
-                }) {
-                    return true;
-                }
-                is_literal_non_wildcard_glob(pat)
-                    && !path_is_secret_or_git(pat)
-                    && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, pat))
-                    && path_exists_under_ws_nofollow(&ws_ctx.canon_ws_root, pat, expected_euid)
-            });
-            if !matches_any {
-                dead.insert(raw_glob.clone());
-            }
-        }
-        if !dead.is_empty() {
-            let shown: Vec<String> = dead.iter().take(MAX_DEAD_GLOBS_REPORTED).cloned().collect();
-            let extra = dead.len().saturating_sub(shown.len());
-            let suffix = if extra > 0 {
-                format!(" (+{extra} more)")
-            } else {
-                String::new()
-            };
-            findings.push(AdrHealthFinding {
-                code: CODE_ADR_DEAD_PATH_GLOBS.to_string(),
-                severity: AdrHealthSeverity::Warning,
-                uid: Some(adr.uid.clone()),
-                related_uid: None,
-                path: Some(adr.rel_path.clone()),
-                message: format!(
-                    "path_globs match 0 workspace files: {}{}",
-                    shown.join(", "),
-                    suffix
-                ),
-            });
-        }
-    }
 }
 
 /// Evaluate local ADR health and codebase-reality drift strictly read-only (`StatelessZeroDb`).
@@ -710,7 +648,8 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     lifecycle::emit_contested_findings(&parsed_adrs, &merged_contested, &mut findings);
 
     // 7. Reality-drift checks on active sealed ADRs.
-    check_dead_path_globs(&parsed_adrs, &ws_ctx, config.expected_euid, &mut findings);
+    glob_hygiene::check_dead_path_globs(&parsed_adrs, &ws_ctx, config.expected_euid, &mut findings);
+    glob_hygiene::check_broad_path_globs(&parsed_adrs, &ws_ctx, &mut findings);
     citations::check_broken_file_citations(
         &parsed_adrs,
         &ws_ctx,

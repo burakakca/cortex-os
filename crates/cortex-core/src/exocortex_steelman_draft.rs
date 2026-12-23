@@ -395,6 +395,13 @@ fn static_lint_warning_hint(code: &str) -> &'static str {
         "ADR_STALE_PROVISIONAL_STATUS_PROSE" => {
             "remove prose Status line; track lifecycle in YAML frontmatter"
         }
+        "ADR_BODY_SIZE_BLOAT" => "ADR exceeds recommended 32 KiB budget; consider splitting scope",
+        "ADR_UMBRELLA_AMENDS_BLOAT" => {
+            "ADR declares >= 5 amends targets; consider splitting unrelated axes"
+        }
+        "ADR_AMENDS_TABLE_MISMATCH" => {
+            "relationship table lists prior ADRs omitted from YAML amends"
+        }
         _ => "review ADR lint warning via `cortex adr lint docs/adr`",
     }
 }
@@ -667,6 +674,27 @@ pub fn evaluate_draft_audit_blind_spots(
     effective_egress: &str,
     active_hits: &[&RecallNodeHit],
 ) -> (Vec<String>, bool) {
+    evaluate_draft_audit_blind_spots_with_tracked_files(
+        draft,
+        snap_opt,
+        namespace,
+        effective_egress,
+        active_hits,
+        None,
+    )
+}
+
+/// Evaluate Stage 5 draft audit blind spots including optional workspace tracked-file fanout
+/// analysis (emitting at most one sanitized `[Draft Audit: Scope]` bullet strictly after unit
+/// conflict and link-target alerts).
+pub fn evaluate_draft_audit_blind_spots_with_tracked_files(
+    draft: &ValidatedDraftAdr,
+    snap_opt: Option<&ActiveSnapshot>,
+    namespace: &str,
+    effective_egress: &str,
+    active_hits: &[&RecallNodeHit],
+    tracked_files_opt: Option<&[String]>,
+) -> (Vec<String>, bool) {
     let egress = normalize_retrieval_egress(effective_egress);
     let mut bullets: Vec<String> = Vec::new();
     let mut has_unit_conflict = false;
@@ -739,7 +767,21 @@ pub fn evaluate_draft_audit_blind_spots(
         }
     }
 
-    // 3. Static ADR lint hygiene warnings (never raw draft prose).
+    // 3. Optional broad `path_globs` fanout check (capped to 1 sanitized bullet, strictly after
+    //    higher-priority unit-conflict and target-resolution alerts).
+    if let Some(tracked_files) = tracked_files_opt
+        && let Some(msg) = crate::adr_health::glob_hygiene::format_draft_scope_blind_spot(
+            &draft.uid,
+            &draft.path_globs,
+            &draft.exclude_path_globs,
+            tracked_files,
+            |raw| sanitize_single_line_label(raw, 40),
+        )
+    {
+        push_capped(&mut bullets, msg);
+    }
+
+    // 4. Static ADR lint hygiene warnings (never raw draft prose).
     for hint in &draft.lint_warning_hints {
         push_capped(&mut bullets, format!("[Draft Audit: Lint] {hint}"));
     }
@@ -885,5 +927,163 @@ mod tests {
         assert!(draft.untrusted_display_label().starts_with("[untrusted draft:"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn draft_audit_scope_sanitizes_untrusted_globs_and_respects_priority_order() {
+        let tracked: Vec<String> = (0..100).map(|i| format!("src/mod_{i:02}.rs")).collect();
+        let draft = ValidatedDraftAdr {
+            rel_path: "docs/adr/ADR-20261223-EE0001-scope.md".to_string(),
+            uid: "ADR-20261223-EE0001".to_string(),
+            sanitized_heading: "Broad Scope".to_string(),
+            sensitivity: Sensitivity::Shareable,
+            declared_reversibility: Some(Reversibility::OneWayDoor),
+            path_globs: vec!["src/**".to_string(), "src/<script>".to_string()],
+            exclude_path_globs: Vec::new(),
+            amends: Vec::new(),
+            supersedes: Vec::new(),
+            assumptions: Vec::new(),
+            revisit_if: Vec::new(),
+            distilled_decision_text: String::new(),
+            raw_body_for_unit_check: "## Decision\n\nTimeout is 500ms.\n".to_string(),
+            lint_warning_hints: vec![
+                "[ADR_BODY_SIZE_BLOAT] ADR exceeds recommended 32 KiB budget; consider splitting scope"
+                    .to_string(),
+            ],
+        };
+        let (bullets, has_conflict) = evaluate_draft_audit_blind_spots_with_tracked_files(
+            &draft,
+            None,
+            "ws:test",
+            "cloud_llm",
+            &[],
+            Some(&tracked),
+        );
+        assert!(!has_conflict);
+        assert!(
+            bullets.iter().any(|b| b.starts_with("[Draft Audit: Scope]")),
+            "expected scope bullet: {bullets:?}"
+        );
+        assert!(
+            bullets.iter().any(|b| b.contains("ADR_BODY_SIZE_BLOAT")),
+            "expected static lint hint: {bullets:?}"
+        );
+
+        // Exclude carving brings fanout below threshold -> 0 Scope bullets.
+        let mut carved = draft.clone();
+        carved.exclude_path_globs = vec!["src/mod_{1,2,3,4,5,6,7,8,9}*.rs".to_string()];
+        let (carved_bullets, _) = evaluate_draft_audit_blind_spots_with_tracked_files(
+            &carved,
+            None,
+            "ws:test",
+            "cloud_llm",
+            &[],
+            Some(&tracked),
+        );
+        assert!(
+            !carved_bullets
+                .iter()
+                .any(|b| b.starts_with("[Draft Audit: Scope]")),
+            "exclude_path_globs carving must clear scope bullet: {carved_bullets:?}"
+        );
+
+        // Untrusted glob carrying XML/bidi chars is sanitized before emission.
+        let mut nasty = draft.clone();
+        nasty.path_globs = vec!["src/\u{202E}*".to_string()];
+        let tracked_bidi: Vec<String> = (0..100)
+            .map(|i| format!("src/\u{202E}f{i:02}.rs"))
+            .collect();
+        let (nasty_bullets, _) = evaluate_draft_audit_blind_spots_with_tracked_files(
+            &nasty,
+            None,
+            "ws:test",
+            "cloud_llm",
+            &[],
+            Some(&tracked_bidi),
+        );
+        let scope_b = nasty_bullets
+            .iter()
+            .find(|b| b.starts_with("[Draft Audit: Scope]"))
+            .expect("expected scope bullet");
+        assert!(!scope_b.contains('\u{202E}'), "bidi char leaked: {scope_b}");
+        assert!(
+            scope_b.chars().count() <= MAX_DRAFT_AUDIT_BULLET_CHARS
+                && scope_b.contains("exclude_path_globs"),
+            "scope bullet must fit within 160 chars with remediation intact: {scope_b}"
+        );
+
+        // Priority ordering at MAX_DRAFT_AUDIT_BLIND_SPOTS = 4:
+        // Unit Conflict > Target Resolution > Scope > Lint.
+        let peer_a = RecallNodeHit {
+            uid: "ADR-20260101-AAA001".to_string(),
+            namespace: "ws:test".to_string(),
+            node_type: crate::schema::NodeType::Decision,
+            title: "Timeout A".to_string(),
+            body: "## Decision\n\nRPC request timeout must be 100ms.\n".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            sensitivity: Sensitivity::Public,
+            rrf_score: 1.0,
+            valid_from: "2026-01-01".to_string(),
+            wal_seq: 1,
+            review_horizon_days: 180,
+            review_due: false,
+            last_reviewed_at: None,
+            contest_status: None,
+            omitted_clauses: 0,
+            total_clauses: 1,
+            matched_bullet_flags: Vec::new(),
+            bullet_source_indices: Vec::new(),
+            bullet_uncondensed_flags: Vec::new(),
+            stage1_incomplete: false,
+            amended_by: Vec::new(),
+            conflicts_with: Vec::new(),
+        };
+        let mut peer_b = peer_a.clone();
+        peer_b.uid = "ADR-20260101-BBB002".to_string();
+        peer_b.body = "## Decision\n\nRPC request timeout must be 900ms.\n".to_string();
+
+        let snap = ActiveSnapshot::empty("test");
+        let mut prio_draft = draft.clone();
+        prio_draft.raw_body_for_unit_check =
+            "## Decision\n\nRPC request timeout must be 500ms.\n".to_string();
+        prio_draft.amends = vec!["ADR-20260101-CCC003".to_string()];
+        prio_draft.lint_warning_hints = vec![
+            "[ADR_BODY_SIZE_BLOAT] hint 1".to_string(),
+            "[ADR_UMBRELLA_AMENDS_BLOAT] hint 2".to_string(),
+        ];
+        // 2 Unit Conflicts + 1 Target + 1 Scope = 4 (evicting both Lint hints).
+        let (prio_4, has_u) = evaluate_draft_audit_blind_spots_with_tracked_files(
+            &prio_draft,
+            Some(&snap),
+            "ws:test",
+            "cloud_llm",
+            &[&peer_a, &peer_b],
+            Some(&tracked),
+        );
+        assert!(has_u);
+        assert_eq!(prio_4.len(), MAX_DRAFT_AUDIT_BLIND_SPOTS);
+        assert!(prio_4[0].starts_with("[Draft Audit: Unit Conflict]"));
+        assert!(prio_4[1].starts_with("[Draft Audit: Unit Conflict]"));
+        assert!(prio_4[2].starts_with("[Draft Audit: Target]"));
+        assert!(prio_4[3].starts_with("[Draft Audit: Scope]"));
+
+        // 2 Unit Conflicts + 2 Targets = 4 -> Scope must NOT crowd out Target or Unit Conflict.
+        prio_draft.amends.push("ADR-20260101-DDD004".to_string());
+        let (prio_full, _) = evaluate_draft_audit_blind_spots_with_tracked_files(
+            &prio_draft,
+            Some(&snap),
+            "ws:test",
+            "cloud_llm",
+            &[&peer_a, &peer_b],
+            Some(&tracked),
+        );
+        assert_eq!(prio_full.len(), MAX_DRAFT_AUDIT_BLIND_SPOTS);
+        assert!(
+            !prio_full
+                .iter()
+                .any(|b| b.starts_with("[Draft Audit: Scope]")),
+            "Scope must never crowd out Unit Conflict or Target alerts: {prio_full:?}"
+        );
     }
 }

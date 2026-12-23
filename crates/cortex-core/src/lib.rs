@@ -46,9 +46,10 @@ pub use adr_frontmatter_lint::{
 pub mod adr_health;
 pub use adr_health::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthReport, AdrHealthSeverity,
-    AdrHealthSummary, CODE_ADR_CONTESTED, CODE_ADR_LIFECYCLE_INVALID, CODE_ADR_LIFECYCLE_UNPINNED,
-    CODE_AXIOM_DUPLICATE_ID, CODE_AXIOM_NEAR_DUPLICATE, CODE_AXIOM_UNIT_CONFLICT, DbSyncStatus,
-    OpenRoOutcome, ScipHealthStatus, evaluate_adr_health, open_sqlite_readonly_wal_safe,
+    AdrHealthSummary, CODE_ADR_BROAD_PATH_GLOBS, CODE_ADR_CONTESTED, CODE_ADR_LIFECYCLE_INVALID,
+    CODE_ADR_LIFECYCLE_UNPINNED, CODE_AXIOM_DUPLICATE_ID, CODE_AXIOM_NEAR_DUPLICATE,
+    CODE_AXIOM_UNIT_CONFLICT, DbSyncStatus, OpenRoOutcome, ScipHealthStatus, evaluate_adr_health,
+    open_sqlite_readonly_wal_safe,
 };
 pub mod adr_id;
 pub mod adr_lifecycle;
@@ -125,8 +126,9 @@ pub use adr_id::{
     validate_utc_yyyymmdd,
 };
 pub use adr_registry::{
-    ADR_LOCKFILE_SCHEMA_VERSION, ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT,
-    ADR_WARN_STALE_STATUS_PROSE, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,
+    ADR_LOCKFILE_SCHEMA_VERSION, ADR_WARN_AMENDS_TABLE_MISMATCH, ADR_WARN_BODY_SIZE_BLOAT,
+    ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT, ADR_WARN_STALE_STATUS_PROSE,
+    ADR_WARN_UMBRELLA_AMENDS, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,
     AdrLintSeverity, AdrLockEntry, AdrLockfile, AdrRegistryError, MAX_ADR_FILE_BYTES,
     MAX_ADR_LOCKFILE_BYTES, audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, is_valid_adr_uid,
     lint_adr_markdown, normalize_external_adr_to_provisional, read_adr_bytes_nofollow,

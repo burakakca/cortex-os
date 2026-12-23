@@ -336,8 +336,8 @@ pub fn lint_local_adr_markdown(
             collect_adr_hygiene_warnings(
                 raw,
                 source_hint,
-                fm.reversibility,
-                fm.epistemic_status,
+                &fm,
+                valid_uid.as_deref(),
                 &mut findings,
             );
         }

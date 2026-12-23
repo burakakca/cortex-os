@@ -334,12 +334,15 @@ pub fn execute_steelman_challenge_with_options(
         .unwrap_or_default();
 
     let (draft_audit_blind_spots, draft_has_unit_conflict) = match opts.draft {
-        Some(draft) => crate::exocortex_steelman_draft::evaluate_draft_audit_blind_spots(
+        Some(draft) => crate::exocortex_steelman_draft::evaluate_draft_audit_blind_spots_with_tracked_files(
             draft,
             opts.live_snapshot_for_draft.then_some(snap.as_ref()),
             req.namespace,
             req.egress_mode,
             &active_hits,
+            opts.drift_ctx
+                .as_ref()
+                .map(|d| d.git_snap.tracked_files.as_slice()),
         ),
         None => (Vec::new(), false),
     };

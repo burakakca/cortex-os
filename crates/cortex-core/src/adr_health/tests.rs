@@ -1014,4 +1014,666 @@ fn real_repo_docs_adr_has_zero_integrity_or_unit_conflict_false_positives() {
         unit_conflicts.is_empty(),
         "real repo should have 0 spurious ADR_UNIT_PARAM_CONFLICT findings: {unit_conflicts:?}"
     );
+    let maintainers_fp: Vec<&AdrHealthFinding> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.code == CODE_ADR_BROKEN_FILE_CITATION
+                && f.message.contains("_genesis/maintainers.toml")
+        })
+        .collect();
+    assert!(
+        maintainers_fp.is_empty(),
+        "real repo must have 0 optional _genesis/maintainers.toml broken-citation false positives: {maintainers_fp:?}"
+    );
+}
+
+#[test]
+fn optional_cortex_governance_manifests_are_excluded_while_other_missing_paths_still_flag() {
+    let ws = scratch_dir("opt-gov-citations");
+    init_git_repo(&ws);
+    for rel in [
+        "_genesis/constitution.yaml",
+        "_cortex/decisions/existing.md",
+        ".cortex/rules/existing.yml",
+        "scripts/existing.sh",
+    ] {
+        let p = ws.join(rel);
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par).unwrap();
+        }
+        fs::write(&p, "# live\n").unwrap();
+    }
+
+    let adr_body = "# Governance References\n\n\
+        ## Decision\n\n\
+        - Optional manifests `_genesis/maintainers.toml`, `_GENESIS/Maintainers.toml:12`, \
+          `././_genesis/maintainers.toml#L4-L8`, `_cortex/adr_lifecycle.json`, \
+          `./_cortex/adr.lock`, `_cortex/pack-receipt.json`, and `././.cortex/managed.lock.json` \
+          are absent by design in solo workspaces and must not trigger broken citations.\n\
+        - Missing non-manifest files `_genesis/custom_missing.rs`, `_cortex/decisions/deleted.md`, \
+          `.cortex/rules/gone.yml`, and `scripts/cortex-toolchain-install.sh` MUST still flag.\n";
+    let adr = seal_adr_md(
+        "uid: ADR-20260601-AA22CC\ntitle: \"Optional governance manifests\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\npath_globs:\n  - \"scripts/existing.sh\"",
+        adr_body,
+    );
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::write(ws.join("docs/adr/ADR-20260601-AA22CC-opt-gov.md"), adr).unwrap();
+    git_ok(&ws, &["add", "."]);
+    git_ok(&ws, &["commit", "-m", "optional gov seed"]);
+
+    let report = evaluate_adr_health(&base_config(&ws, "cloud_llm")).expect("evaluate");
+    assert_eq!(report.summary.error_count, 0, "{:?}", report.findings);
+
+    let broken = report
+        .findings
+        .iter()
+        .find(|f| f.code == CODE_ADR_BROKEN_FILE_CITATION)
+        .expect("expected broken citations for non-optional missing files");
+    for expected in [
+        "_genesis/custom_missing.rs",
+        "_cortex/decisions/deleted.md",
+        ".cortex/rules/gone.yml",
+        "scripts/cortex-toolchain-install.sh",
+    ] {
+        assert!(
+            broken.message.contains(expected),
+            "expected missing `{expected}` in: {}",
+            broken.message
+        );
+    }
+    for ignored in [
+        "maintainers.toml",
+        "adr_lifecycle.json",
+        "adr.lock",
+        "pack-receipt.json",
+        "managed.lock.json",
+    ] {
+        assert!(
+            !broken.message.contains(ignored),
+            "optional governance manifest `{ignored}` must not trigger: {}",
+            broken.message
+        );
+    }
+
+    // Steelman drift bridge shares the same extractor: ADR citing ONLY optional manifests produces 0 bullets.
+    let clean_only_body = "# Solo Contract\n\n## Decision\n\n\
+        - Enforce `_genesis/maintainers.toml`, `_cortex/adr_lifecycle.json`, `_cortex/adr.lock`, \
+          `_cortex/pack-receipt.json`, and `././.cortex/managed.lock.json` when present.\n";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let git_snap = super::steelman_drift::collect_git_tracked_files_bounded(&ws, deadline);
+    let globs = vec!["scripts/existing.sh".to_string()];
+    let target = super::steelman_drift::SteelmanDriftTarget {
+        uid: "ADR-20260601-AA22CC",
+        body: clean_only_body,
+        valid_from: "2026-06-01",
+        last_reviewed_at: None,
+        path_globs: &globs,
+        exclude_path_globs: &[],
+    };
+    let drift = super::steelman_drift::evaluate_steelman_drift_bounded(
+        &ws,
+        &git_snap,
+        None,
+        "ws:test",
+        "cloud_llm",
+        "2026-06-02T00:00:00Z",
+        current_euid_for_test(),
+        &[target],
+        deadline,
+    );
+    assert!(
+        drift.bullets.is_empty(),
+        "optional governance manifests must not inject Steelman drift bullets: {:?}",
+        drift.bullets
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn broad_path_globs_honors_small_repo_floor_per_glob_union_exclude_and_h12() {
+    // 1. Pure unit checks: small repo (< 25 files) never triggers even at 100% coverage.
+    let small: Vec<String> = (0..20).map(|i| format!("src/f{i:02}.rs")).collect();
+    assert!(
+        super::glob_hygiene::evaluate_glob_fanout(&["src/**".to_string()], &[], &small).is_none()
+    );
+
+    // 2. Per-glob > 10% && >= 25 triggers; exclude_path_globs carving clears it.
+    let mut large: Vec<String> = (0..30).map(|i| format!("src/core/f{i:02}.rs")).collect();
+    large.extend((0..70).map(|i| format!("src/other/f{i:02}.rs")));
+    let per_glob =
+        super::glob_hygiene::evaluate_glob_fanout(&["src/core/**".to_string()], &[], &large)
+            .expect("30/100 single glob must trigger");
+    assert_eq!(per_glob.broad_single_globs.len(), 1);
+    assert_eq!(per_glob.broad_single_globs[0].1, 30);
+    assert!(per_glob.union_exceeds_threshold);
+
+    let carved = super::glob_hygiene::evaluate_glob_fanout(
+        &["src/core/**".to_string()],
+        &["src/core/f{1,2}*.rs".to_string()],
+        &large,
+    );
+    assert!(
+        carved.is_none(),
+        "exclude_path_globs carving to 10/100 must clear broad glob warning: {carved:?}"
+    );
+
+    // 3. Union > 20% with narrow per-globs (<= 10% each) triggers union check, while 15% stays clean.
+    let mut union_15: Vec<String> = Vec::new();
+    for i in 0..15 {
+        union_15.push(format!("src/core/f{i:02}.rs"));
+    }
+    assert!(super::glob_hygiene::evaluate_glob_fanout(&union_15, &[], &large).is_none());
+
+    let mut union_26: Vec<String> = Vec::new();
+    for i in 0..26 {
+        union_26.push(format!("src/core/f{i:02}.rs"));
+    }
+    let rep_union = super::glob_hygiene::evaluate_glob_fanout(&union_26, &[], &large)
+        .expect("26/100 union must trigger > 20% threshold");
+    assert!(rep_union.broad_single_globs.is_empty());
+    assert!(rep_union.union_exceeds_threshold);
+    assert_eq!(rep_union.union_matched_files, 26);
+
+    // 4. End-to-end `evaluate_adr_health` emits ADR_BROAD_PATH_GLOBS for public ADR and skips local_only under cloud_llm.
+    let ws = scratch_dir("broad-globs");
+    init_git_repo(&ws);
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    for i in 0..40 {
+        fs::write(ws.join(format!("src/m{i:02}.rs")), "pub fn x() {}\n").unwrap();
+    }
+    let pub_adr = seal_adr_md(
+        "uid: ADR-20260601-BB1101\ntitle: \"Public broad\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: public\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/**\"",
+        "# Public Broad\n\n## Decision\n\nApplies broadly.\n",
+    );
+    let local_adr = seal_adr_md(
+        "uid: ADR-20260601-BB1102\ntitle: \"Secret broad\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: local_only\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/**\"",
+        "# Secret Broad\n\n## Decision\n\nApplies secretly.\n",
+    );
+    fs::write(ws.join("docs/adr/ADR-20260601-BB1101-pub.md"), pub_adr).unwrap();
+    fs::write(ws.join("docs/adr/ADR-20260601-BB1102-sec.md"), local_adr).unwrap();
+    git_ok(&ws, &["add", "."]);
+    git_ok(&ws, &["commit", "-m", "broad seed"]);
+
+    let cloud_rep = evaluate_adr_health(&base_config(&ws, "cloud_llm")).expect("cloud eval");
+    let broad_cloud: Vec<&AdrHealthFinding> = cloud_rep
+        .findings
+        .iter()
+        .filter(|f| f.code == CODE_ADR_BROAD_PATH_GLOBS)
+        .collect();
+    assert_eq!(broad_cloud.len(), 1, "{broad_cloud:?}");
+    assert_eq!(broad_cloud[0].uid.as_deref(), Some("ADR-20260601-BB1101"));
+
+    let local_rep = evaluate_adr_health(&base_config(&ws, "strictly_local")).expect("local eval");
+    let broad_local: Vec<&AdrHealthFinding> = local_rep
+        .findings
+        .iter()
+        .filter(|f| f.code == CODE_ADR_BROAD_PATH_GLOBS)
+        .collect();
+    assert_eq!(broad_local.len(), 2, "{broad_local:?}");
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn file_anchored_scip_drift_checks_file_scope_outgoing_edges_cap_fallback_and_query_plans() {
+    let ws = scratch_dir("scip-file-anchored");
+    init_git_repo(&ws);
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/auth.rs"), "pub struct AuthService;\n").unwrap();
+    fs::write(ws.join("src/orchestrate.rs"), "pub fn run_session() {}\n").unwrap();
+    fs::write(ws.join("src/pi.rs"), "pub fn verify_pi_layout() {}\n").unwrap();
+    fs::write(ws.join("src/other.rs"), "pub fn helper() {}\n").unwrap();
+
+    let adr_body = "# Orchestrate Anchored Symbols\n\n\
+        ## Decision\n\n\
+        - Anchored same-file def `src/auth.rs::check_session` and owner-qualified `./src/auth.rs::AuthService::verify_token` must pass.\n\
+        - Anchored wrong-owner `./src/auth.rs::AuthService::removed_method` must drift.\n\
+        - Anchored phantom `src/orchestrate.rs::verify_pi_layout` must drift when `src/pi.rs` defines it with no outgoing edge from `src/orchestrate.rs`.\n\
+        - Anchored ubiquitous def `src/other.rs::common_fn` and ubiquitous outgoing edge `src/orchestrate.rs::common_fn` must pass past the 64-row cache cap.\n";
+    let adr = seal_adr_md(
+        "uid: ADR-20260601-CC33EE\ntitle: \"File-anchored SCIP\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\nvalid_from: 2026-06-01\npath_globs:\n  - \"src/orchestrate.rs\"\n  - \"src/auth.rs\"",
+        adr_body,
+    );
+    fs::write(ws.join("docs/adr/ADR-20260601-CC33EE-anchored.md"), adr).unwrap();
+    git_ok(&ws, &["add", "."]);
+    git_ok(&ws, &["commit", "-m", "file anchored scip seed"]);
+    let head_sha = git_ok(&ws, &["rev-parse", "HEAD"]);
+
+    let db_path = ws.join("cortex.sqlite");
+    let code_db = ws.join("cortex_code.sqlite");
+    let engine = CortexEngine::open(&db_path, Some(&code_db), None, None, 2).expect("open");
+
+    // 1. Verify EXPLAIN QUERY PLAN uses indexed seeks (zero table SCAN) on all file-anchored SQLs
+    //    both before and after ANALYZE.
+    let assert_indexed_plans = |conn: &Connection| {
+        let checks: [(&str, [&str; 5], &[&str]); 2] = [
+            (
+                super::scip_drift::SQL_FIND_SCIP_DEF_IN_FILE_BY_LOWER_DN,
+                ["ws:test", "src/auth.rs", "check_session", "cloud_llm", ""],
+                &["sqlite_autoindex_scip_symbols_1", "idx_scip_sym_ns_kind_lower_dn"],
+            ),
+            (
+                super::scip_drift::SQL_FIND_SCIP_OUTGOING_REL_BY_LOWER_DN,
+                ["ws:test", "src/orchestrate.rs", "common_fn", "cloud_llm", ""],
+                &["sqlite_autoindex_scip_relationships_1", "idx_scip_sym_ns_kind_lower_dn"],
+            ),
+        ];
+        for (sql, bind, expected_idxs) in checks {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plans: Vec<String> = stmt
+                .query_map(params![bind[0], bind[1], bind[2], bind[3], bind[4]], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            let joined = plans.join(" | ");
+            assert!(
+                expected_idxs.iter().any(|idx| joined.contains(idx)) && !joined.contains("SCAN "),
+                "expected indexed seek ({expected_idxs:?}) with zero SCAN, got: {joined}"
+            );
+        }
+    };
+    {
+        let conn = Connection::open(&code_db).unwrap();
+        assert_indexed_plans(&conn);
+    }
+
+    // 2. Build a fresh SCIP index where:
+    //    - `src/pi.rs` defines `verify_pi_layout` AND even calls `src/orchestrate.rs::run_session` (reverse edge must NOT satisfy `src/orchestrate.rs::verify_pi_layout`!).
+    //    - 70 files define `common_fn` (> SCIP_DN_CACHE_LIMIT = 64), with `src/other.rs` at the end, and `src/orchestrate.rs` calls `src/other.rs::common_fn`.
+    let mut docs = vec![
+        serde_json::json!({
+            "relative_path": "src/auth.rs",
+            "language": "rust",
+            "symbols": [
+                { "symbol": "rust-analyzer cargo app 0.1.0 auth/AuthService#", "kind": "Struct", "display_name": "AuthService" },
+                { "symbol": "rust-analyzer cargo app 0.1.0 auth/AuthService#verify_token().", "kind": "Method", "display_name": "verify_token" },
+                { "symbol": "rust-analyzer cargo app 0.1.0 auth/OtherService#removed_method().", "kind": "Method", "display_name": "removed_method" },
+                { "symbol": "rust-analyzer cargo app 0.1.0 auth/check_session().", "kind": "Function", "display_name": "check_session" }
+            ],
+            "relationships": []
+        }),
+        serde_json::json!({
+            "relative_path": "src/pi.rs",
+            "language": "rust",
+            "symbols": [
+                { "symbol": "rust-analyzer cargo app 0.1.0 pi/verify_pi_layout().", "kind": "Function", "display_name": "verify_pi_layout" }
+            ],
+            "relationships": [
+                {
+                    "src_symbol": "rust-analyzer cargo app 0.1.0 pi/verify_pi_layout().",
+                    "dst_file_path": "src/orchestrate.rs",
+                    "dst_symbol": "rust-analyzer cargo app 0.1.0 orchestrate/run_session().",
+                    "rel_kind": "CALLS"
+                }
+            ]
+        }),
+    ];
+    for i in 0..70 {
+        docs.push(serde_json::json!({
+            "relative_path": format!("src/gen_{i:02}.rs"),
+            "language": "rust",
+            "symbols": [
+                {
+                    "symbol": format!("rust-analyzer cargo app 0.1.0 gen_{i:02}/common_fn()."),
+                    "kind": "Function",
+                    "display_name": "common_fn"
+                }
+            ],
+            "relationships": [
+                {
+                    "src_symbol": format!("rust-analyzer cargo app 0.1.0 gen_{i:02}/common_fn()."),
+                    "dst_file_path": "src/auth.rs",
+                    "dst_symbol": "rust-analyzer cargo app 0.1.0 auth/check_session().",
+                    "rel_kind": "CALLS"
+                }
+            ]
+        }));
+    }
+    docs.push(serde_json::json!({
+        "relative_path": "src/other.rs",
+        "language": "rust",
+        "symbols": [
+            { "symbol": "rust-analyzer cargo app 0.1.0 other/common_fn().", "kind": "Function", "display_name": "common_fn" }
+        ],
+        "relationships": []
+    }));
+    docs.push(serde_json::json!({
+        "relative_path": "src/orchestrate.rs",
+        "language": "rust",
+        "symbols": [
+            { "symbol": "rust-analyzer cargo app 0.1.0 orchestrate/run_session().", "kind": "Function", "display_name": "run_session" }
+        ],
+        "relationships": [
+            {
+                "src_symbol": "rust-analyzer cargo app 0.1.0 orchestrate/run_session().",
+                "dst_file_path": "src/other.rs",
+                "dst_symbol": "rust-analyzer cargo app 0.1.0 other/common_fn().",
+                "rel_kind": "CALLS"
+            }
+        ]
+    }));
+
+    let scip_json_before = serde_json::json!({ "documents": docs }).to_string();
+    engine
+        .ingest_scip_json_for_namespace(
+            "ws:test",
+            Sensitivity::Shareable,
+            &scip_json_before,
+            &head_sha,
+            "2026-06-15T00:00:00Z",
+        )
+        .unwrap();
+
+    let mut cfg = base_config(&ws, "cloud_llm");
+    cfg.code_db_path = Some(code_db.clone());
+    let rep_before = evaluate_adr_health(&cfg).unwrap();
+    assert_eq!(rep_before.summary.scip_status, ScipHealthStatus::Fresh);
+    let drifted = rep_before
+        .findings
+        .iter()
+        .find(|f| f.code == CODE_ADR_DRIFTED_SYMBOLS)
+        .expect("expected drifted file-anchored symbols");
+    assert!(
+        drifted.message.contains("src/orchestrate.rs::verify_pi_layout"),
+        "phantom cross-file symbol must drift: {}",
+        drifted.message
+    );
+    assert!(
+        drifted
+            .message
+            .contains("src/auth.rs::AuthService::removed_method"),
+        "wrong-owner file-anchored symbol must drift: {}",
+        drifted.message
+    );
+    for clean in [
+        "src/auth.rs::check_session",
+        "src/auth.rs::AuthService::verify_token",
+        "src/other.rs::common_fn",
+        "src/orchestrate.rs::common_fn",
+    ] {
+        assert!(
+            !drifted.message.contains(clean),
+            "valid file-anchored symbol `{clean}` false-positived in: {}",
+            drifted.message
+        );
+    }
+
+    // Steelman drift parity check before adding outgoing CALLS edge.
+    {
+        let code_pool = crate::db::SqlitePool::open_code(&code_db, 1).expect("open code pool");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let git_snap = super::steelman_drift::collect_git_tracked_files_bounded(&ws, deadline);
+        let globs = vec![
+            "src/orchestrate.rs".to_string(),
+            "src/auth.rs".to_string(),
+        ];
+        let target = super::steelman_drift::SteelmanDriftTarget {
+            uid: "ADR-20260601-CC33EE",
+            body: adr_body,
+            valid_from: "2026-06-01",
+            last_reviewed_at: None,
+            path_globs: &globs,
+            exclude_path_globs: &[],
+        };
+        let sdrift = super::steelman_drift::evaluate_steelman_drift_bounded(
+            &ws,
+            &git_snap,
+            Some(&code_pool),
+            "ws:test",
+            "cloud_llm",
+            "2026-06-02T00:00:00Z",
+            current_euid_for_test(),
+            &[target],
+            deadline,
+        );
+        let sum = sdrift
+            .by_uid
+            .get("ADR-20260601-CC33EE")
+            .expect("expected steelman drift summary");
+        assert!(
+            sum.drifted_symbols
+                .iter()
+                .any(|s| s == "src/orchestrate.rs::verify_pi_layout"),
+            "steelman_drift must flag phantom cross-file symbol: {:?}",
+            sum.drifted_symbols
+        );
+        assert!(
+            !sum.drifted_symbols
+                .iter()
+                .any(|s| s == "src/other.rs::common_fn" || s == "src/orchestrate.rs::common_fn"),
+            "steelman_drift must respect >64 cap fallback: {:?}",
+            sum.drifted_symbols
+        );
+    }
+
+    // 3. Once `src/orchestrate.rs` gains a real outgoing CALLS edge to `verify_pi_layout`,
+    //    `src/orchestrate.rs::verify_pi_layout` clears in both `adr_health` and `steelman_drift`.
+    let orch_doc = docs.last_mut().unwrap();
+    orch_doc["relationships"].as_array_mut().unwrap().push(serde_json::json!({
+        "src_symbol": "rust-analyzer cargo app 0.1.0 orchestrate/run_session().",
+        "dst_file_path": "src/pi.rs",
+        "dst_symbol": "rust-analyzer cargo app 0.1.0 pi/verify_pi_layout().",
+        "rel_kind": "CALLS"
+    }));
+    let scip_json_after = serde_json::json!({ "documents": docs }).to_string();
+    engine
+        .ingest_scip_json_for_namespace(
+            "ws:test",
+            Sensitivity::Shareable,
+            &scip_json_after,
+            &head_sha,
+            "2026-06-15T00:01:00Z",
+        )
+        .unwrap();
+
+    let rep_after = evaluate_adr_health(&cfg).unwrap();
+    let drifted_after = rep_after
+        .findings
+        .iter()
+        .find(|f| f.code == CODE_ADR_DRIFTED_SYMBOLS)
+        .expect("AuthService::removed_method still drifts");
+    assert!(
+        !drifted_after
+            .message
+            .contains("src/orchestrate.rs::verify_pi_layout"),
+        "connected outgoing CALLS edge must clear drift: {}",
+        drifted_after.message
+    );
+    assert!(
+        drifted_after
+            .message
+            .contains("src/auth.rs::AuthService::removed_method"),
+        "wrong-owner symbol must still drift: {}",
+        drifted_after.message
+    );
+
+    // 4. Direct H12, Parameter-stub rejection, owner-pushdown (>16 types), and post-ANALYZE plan tests.
+    {
+        let conn = Connection::open(&code_db).unwrap();
+        // Parameter stub must never satisfy outgoing definition lookup.
+        conn.execute(
+            "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+             VALUES ('ws:test', 'src/pi.rs', 'rust-analyzer cargo app 0.1.0 pi/param_only.(cfg)', 'Parameter', 'param_only', 'shareable')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO scip_relationships (namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind)
+             VALUES ('ws:test', 'src/orchestrate.rs', 'rust-analyzer cargo app 0.1.0 orchestrate/run_session().', 'src/pi.rs', 'rust-analyzer cargo app 0.1.0 pi/param_only.(cfg)', 'REFERENCES')",
+            [],
+        )
+        .unwrap();
+        // 20 types defining `make_item` in `src/auth.rs` + outgoing calls from `src/orchestrate.rs` (> LIMIT 16).
+        for i in 0..20 {
+            let sym = format!("rust-analyzer cargo app 0.1.0 auth/Type{i:02}#make_item().");
+            conn.execute(
+                "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+                 VALUES ('ws:test', 'src/auth.rs', ?1, 'Method', 'make_item', 'shareable')",
+                params![sym],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO scip_relationships (namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind)
+                 VALUES ('ws:test', 'src/orchestrate.rs', 'rust-analyzer cargo app 0.1.0 orchestrate/run_session().', 'src/auth.rs', ?1, 'CALLS')",
+                params![sym],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("ANALYZE;").unwrap();
+        assert_indexed_plans(&conn);
+
+        {
+            let mut cache = super::scip_drift::ScipLookupCache::new(&conn, "ws:test", "cloud_llm");
+            assert!(
+                !cache.has_file_anchored_symbol("src/orchestrate.rs", None, "param_only"),
+                "Parameter stub must never validate outgoing file-anchored symbol"
+            );
+            assert!(
+                cache.has_file_anchored_symbol("src/orchestrate.rs", Some("type19"), "make_item"),
+                "owner pushdown must resolve 20th type past LIMIT 16"
+            );
+        }
+
+        conn.execute(
+            "UPDATE scip_symbols SET sensitivity = 'local_only' WHERE namespace = 'ws:test' AND file_path = 'src/orchestrate.rs'",
+            [],
+        )
+        .unwrap();
+        let mut cloud_cache = super::scip_drift::ScipLookupCache::new(&conn, "ws:test", "cloud_llm");
+        assert!(
+            !cloud_cache.has_file_anchored_symbol("src/orchestrate.rs", None, "verify_pi_layout"),
+            "H12 violation: local_only src edge must not validate under cloud_llm"
+        );
+        let mut local_cache =
+            super::scip_drift::ScipLookupCache::new(&conn, "ws:test", "strictly_local");
+        assert!(
+            local_cache.has_file_anchored_symbol("src/orchestrate.rs", None, "verify_pi_layout"),
+            "strictly_local must allow local_only src edge"
+        );
+    }
+
+    drop(engine);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn review_hardening_covers_probes_interior_dots_inline_fences_and_glob_dedup() {
+    use std::collections::{BTreeSet, HashSet};
+
+    // 1. `citations.rs`: interior `/./` rejected; line-leading ```inline``` code never opens a fence.
+    let top: HashSet<String> = ["_genesis", "src"].into_iter().map(String::from).collect();
+    let dirs: HashSet<String> = ["_genesis", "src"].into_iter().map(String::from).collect();
+    assert!(
+        super::citations::extract_anchored_file_citation_with_dirs(
+            "_genesis/./maintainers.toml",
+            &top,
+            &dirs
+        )
+        .is_none()
+    );
+    let body = "## Decision\n\n```src/inline_code.rs``` is mentioned inline.\n- Missing `src/really_deleted.rs` must still be extracted.\n";
+    let lines = super::citations::extract_decision_lines(body);
+    assert!(
+        lines.iter().any(|l| l.contains("src/really_deleted.rs")),
+        "line-leading inline triple-backtick code must not swallow decision lines: {lines:?}"
+    );
+
+    // 2. `glob_hygiene.rs`: Unverifiable exclude fails safe (None); duplicate normalized globs dedup;
+    //    fractional percentages format cleanly with 1 decimal place.
+    let files_250: Vec<String> = (0..250).map(|i| format!("src/mod/f{i:03}.rs")).collect();
+    assert!(
+        super::glob_hygiene::evaluate_glob_fanout(
+            &["src/mod/**".to_string()],
+            &["src/mod/{a,{b,c}}/*.rs".to_string()],
+            &files_250,
+        )
+        .is_none(),
+        "unverifiable exclude_path_globs must fail safe to None"
+    );
+    let dup_rep = super::glob_hygiene::evaluate_glob_fanout(
+        &[
+            "src/mod/".to_string(),
+            "././src/mod/**".to_string(),
+            "src/mod/**".to_string(),
+        ],
+        &[],
+        &files_250,
+    )
+    .expect("expected broad glob report");
+    assert_eq!(
+        dup_rep.broad_single_globs.len(),
+        1,
+        "equivalent normalized globs must dedup to 1 entry: {:?}",
+        dup_rep.broad_single_globs
+    );
+    let mut files_250_split: Vec<String> = (0..26).map(|i| format!("src/hot/f{i:02}.rs")).collect();
+    files_250_split.extend((0..224).map(|i| format!("src/cold/f{i:03}.rs")));
+    let scope_msg = super::glob_hygiene::format_draft_scope_blind_spot(
+        "ADR-20261223-FF0001",
+        &["src/hot/**".to_string()],
+        &[],
+        &files_250_split,
+        |g| g.to_string(),
+    )
+    .expect("26/250 = 10.4% > 10% must trigger");
+    assert!(scope_msg.contains("10.4%"), "expected 10.4% in: {scope_msg}");
+
+    // 3. `scip_probes.rs`: rejects prose parentheticals, compound expressions, and malformed owners;
+    //    supports balanced generics, 2-char owners, and polyglot `Class.method`.
+    let mut probes = BTreeSet::new();
+    super::scip_probes::extract_symbol_probes_from_line_with_dirs(
+        "In `src/auth.rs`, reject `bad_token (deprecated)`, `foo_bar() && baz_qux()`, \
+         `src/auth.rs::foo bar::verify_token`, while keeping `src/auth.rs::AuthService<T>::verify_token()`, \
+         `src/auth.rs::db::open_pool`, and `src/auth.ts::AuthService.verifyToken()`.",
+        &top,
+        &dirs,
+        &mut probes,
+    );
+    let displays: Vec<String> = probes
+        .iter()
+        .map(|p| match p {
+            super::scip_probes::SymbolProbe::Direct { display, .. }
+            | super::scip_probes::SymbolProbe::Qualified { display, .. }
+            | super::scip_probes::SymbolProbe::FileAnchored { display, .. } => display.clone(),
+        })
+        .collect();
+    for bad in ["bad_token()", "foo_bar()", "foo bar"] {
+        assert!(
+            !displays.iter().any(|d| d.contains(bad)),
+            "unexpected malformed probe `{bad}` in: {displays:?}"
+        );
+    }
+    assert!(probes.iter().any(|p| matches!(
+        p,
+        super::scip_probes::SymbolProbe::FileAnchored {
+            file_path,
+            owner_lower: Some(o),
+            ident_lower,
+            ..
+        } if file_path == "src/auth.rs" && o == "authservice" && ident_lower == "verify_token"
+    )));
+    assert!(probes.iter().any(|p| matches!(
+        p,
+        super::scip_probes::SymbolProbe::FileAnchored {
+            file_path,
+            owner_lower: Some(o),
+            ident_lower,
+            ..
+        } if file_path == "src/auth.rs" && o == "db" && ident_lower == "open_pool"
+    )));
+    assert!(probes.iter().any(|p| matches!(
+        p,
+        super::scip_probes::SymbolProbe::FileAnchored {
+            file_path,
+            owner_lower: Some(o),
+            ident_lower,
+            ..
+        } if file_path == "src/auth.ts" && o == "authservice" && ident_lower == "verifytoken"
+    )));
 }
