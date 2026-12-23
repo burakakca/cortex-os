@@ -28,17 +28,17 @@
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "09dead7ea9fc5a6737bf55c2769780d992089ca7a6e4fc26ca62f541ade3b982",
+      "template_hash": "bf6f7b3d211906678437bc639c0b278b69883d6eed7ae3b9c38f10e0980c5b72",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "901ad6219c9a11f2b4c41bd51b3f26956ea0a0cf6c865e85a311b0c307aa9268",
+      "template_hash": "2fd9beff83ec9ebc666e51d90be45549e301c42ba1bdc1ca9ae14925239f9778",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "7f5a7ca77ea1063e239049c27d0b6c0693eb3425753bc144edc762fdcb4dd975",
+      "template_hash": "7265d40b7b6c33307060fa16dd96bf7479fcd055e26d0e391b067276dad02645",
       "mode": "FullTemplate"
     },
     ".container-use/environment.json": {
@@ -58,17 +58,17 @@
     },
     ".opencode/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "09dead7ea9fc5a6737bf55c2769780d992089ca7a6e4fc26ca62f541ade3b982",
+      "template_hash": "bf6f7b3d211906678437bc639c0b278b69883d6eed7ae3b9c38f10e0980c5b72",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-diagnostics/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "901ad6219c9a11f2b4c41bd51b3f26956ea0a0cf6c865e85a311b0c307aa9268",
+      "template_hash": "2fd9beff83ec9ebc666e51d90be45549e301c42ba1bdc1ca9ae14925239f9778",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-workflow/SKILL.md": {
       "managed_version": "3.22.0",
-      "template_hash": "7f5a7ca77ea1063e239049c27d0b6c0693eb3425753bc144edc762fdcb4dd975",
+      "template_hash": "7265d40b7b6c33307060fa16dd96bf7479fcd055e26d0e391b067276dad02645",
       "mode": "FullTemplate"
     },
     "AGENTS.md": {
