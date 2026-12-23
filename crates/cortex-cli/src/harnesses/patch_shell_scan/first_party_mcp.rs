@@ -45,6 +45,7 @@ const TEACH_RULE_SCALAR_KEYS: &[&str] = &[
     "supersedes_uid",
     "polarity_hint",
 ];
+const ADR_HEALTH_SCALAR_KEYS: &[&str] = &["strict", "namespace"];
 
 pub(crate) fn is_first_party_cortex_server(server: &str) -> bool {
     matches!(
@@ -64,13 +65,17 @@ pub(super) enum FirstPartyMcpTool {
     RecallContext,
     Steelman,
     Socratic,
+    AdrHealth,
     RequestAccess,
     TeachRule,
 }
 
 impl FirstPartyMcpTool {
     pub(super) fn is_read_only_epistemic(self) -> bool {
-        matches!(self, Self::RecallContext | Self::Steelman | Self::Socratic)
+        matches!(
+            self,
+            Self::RecallContext | Self::Steelman | Self::Socratic | Self::AdrHealth
+        )
     }
 
     pub(super) fn is_staging(self) -> bool {
@@ -83,6 +88,7 @@ fn classify_first_party_mcp_tool_name(tool: &str) -> Option<FirstPartyMcpTool> {
         "recall_context" => Some(FirstPartyMcpTool::RecallContext),
         "cortex_steelman_challenge" => Some(FirstPartyMcpTool::Steelman),
         "cortex_socratic_explain" => Some(FirstPartyMcpTool::Socratic),
+        "cortex_adr_health" => Some(FirstPartyMcpTool::AdrHealth),
         "cortex_request_access" => Some(FirstPartyMcpTool::RequestAccess),
         "cortex_teach_rule" => Some(FirstPartyMcpTool::TeachRule),
         _ => None,
@@ -462,6 +468,7 @@ pub(super) fn has_strict_first_party_schema_args(
         FirstPartyMcpTool::RecallContext => (RECALL_SCALAR_KEYS, RECALL_ARRAY_KEYS),
         FirstPartyMcpTool::Steelman => (STEELMAN_SCALAR_KEYS, STEELMAN_ARRAY_KEYS),
         FirstPartyMcpTool::Socratic => (SOCRATIC_SCALAR_KEYS, &[]),
+        FirstPartyMcpTool::AdrHealth => (ADR_HEALTH_SCALAR_KEYS, &[]),
         FirstPartyMcpTool::RequestAccess => (REQUEST_ACCESS_SCALAR_KEYS, &[]),
         FirstPartyMcpTool::TeachRule => (TEACH_RULE_SCALAR_KEYS, &[]),
     };

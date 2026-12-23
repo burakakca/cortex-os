@@ -1,11 +1,12 @@
-//! Canonical MCP `tools/list` schema manifest for the 5 CORTEX-OS Exocortex tools (`§5.2`, `ADR-0002`),
-//! extracted from `mcp_stdio/dispatch.rs`.
+//! Canonical MCP `tools/list` schema manifest for the 6 CORTEX-OS Exocortex tools (`§5.2`, `ADR-0002`,
+//! `ADR-20261223-98F827`), extracted from `mcp_stdio/dispatch.rs`.
 
 #![forbid(unsafe_code)]
 
 use serde_json::{json, Value};
 
-/// Canonical MCP `tools/list` schema for the 5 CORTEX-OS Exocortex tools (`§5.2`, `ADR-0002`).
+/// Canonical MCP `tools/list` schema for the 6 CORTEX-OS Exocortex tools (`§5.2`, `ADR-0002`,
+/// `ADR-20261223-98F827`).
 pub fn mcp_tools_manifest() -> Value {
     json!({
         "tools": [
@@ -85,6 +86,19 @@ pub fn mcp_tools_manifest() -> Value {
                         "request_subagent_read": { "type": "boolean", "default": false, "description": "Optional advisory hint requesting human --allow-subagents confirmation for read-only Tier-2A paths (holds zero authority without human /dev/tty --allow-subagents approval)." }
                     },
                     "required": ["target", "capability", "reason"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "cortex_adr_health",
+                "description": "Run a read-only daemon-backed ADR reality-drift audit (dead path_globs, broken citations, SQLite sync/supersession drift, active CONFLICTS_WITH edges, verified lifecycle ledger & solo pins, and DOC-05 fresh SCIP symbol drift) with fail-closed H12 cloud_llm isolation and zero filesystem writes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "strict": { "type": "boolean", "default": false, "description": "When true, report.ok becomes false if any warning finding is present." },
+                        "namespace": { "type": "string", "description": "Optional exact workspace namespace (sub-namespaces and foreign namespaces are rejected)." }
+                    },
+                    "required": [],
                     "additionalProperties": false
                 }
             }

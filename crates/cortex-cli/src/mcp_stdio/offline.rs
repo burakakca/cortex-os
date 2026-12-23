@@ -7,6 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::adr_health_args::{
+    HostPathSanitizeCtx, adr_health_tool_ok, finalize_adr_health_response,
+    sanitize_host_paths_for_cloud_llm, validate_exact_workspace_namespace,
+};
 use super::dispatch::tool_ok;
 use super::framing::jsonrpc_err;
 use super::steelman_args::{check_draft_peer_ancestry_allowed, map_draft_adr_error_to_jsonrpc};
@@ -23,10 +27,14 @@ use crate::ipc::peer_process::{
     PeerAncestryTier, classify_peer_ancestry_tier, inspect_current_process_ancestry,
 };
 use crate::ipc::{
-    SocraticRequest, SteelmanRequest, current_euid, resolve_authorized_namespace,
-    resolve_client_egress_mode, verify_local_endpoint_from_config,
+    AdrHealthRequest, AdrHealthResponse, SocraticRequest, SteelmanRequest, current_euid,
+    resolve_authorized_namespace, resolve_client_egress_mode, verify_local_endpoint_from_config,
 };
 use crate::quality_metrics::inspect_recall_xml_metrics;
+use cortex_core::adr_health::{
+    AdrHealthConfig, AdrHealthError, DEFAULT_CHURN_COMMIT_THRESHOLD, DEFAULT_CHURN_MIN_AGE_DAYS,
+    DEFAULT_MAX_GIT_LOG_COMMITS, evaluate_adr_health,
+};
 use cortex_core::exocortex_steelman_draft::load_and_validate_draft_adr;
 use cortex_core::{
     Constitution, CortexPack, DeterministicEmbedder, QueryLruCache, RcuIndex, Reversibility,
@@ -44,6 +52,7 @@ use std::time::Instant;
 pub const OFFLINE_RECALL_ADVISORY: &str = "Daemon offline: serving verified stateless Git/constitution snapshot only (0 SQLite/SCIP/neural recall). Run `cortex serve` or `cortex service install` for full hybrid recall.";
 pub const OFFLINE_STEELMAN_ADVISORY: &str = "Daemon offline: serving stateless constitution/pack Steelman challenge only (0 SQLite/SCIP/neural precedent recall). Run `cortex serve` or `cortex service install` for full precedent-grounded review.";
 pub const OFFLINE_SOCRATIC_ADVISORY: &str = "Daemon offline: serving stateless constitution Socratic bridge only (0 SQLite/SCIP/neural symbol or ADR recall). Run `cortex serve` or `cortex service install` for full grounded explanations.";
+pub const OFFLINE_ADR_HEALTH_ADVISORY: &str = "Daemon offline: serving stateless zero-DB ADR health audit only (0 SQLite sync, CONFLICTS_WITH, SCIP symbol drift, or solo `_cortex/adr_lifecycle.json` pin verification; solo ledger deprecations/contests remain unverified and may report `ADR_LIFECYCLE_UNPINNED`). Run `cortex serve` or `cortex service install` for full daemon-backed checks.";
 
 struct OfflineContext {
     canon_ws_root: PathBuf,
@@ -97,6 +106,16 @@ fn prepare_offline_context(
 
     if let Some(ref lock) = lock_opt {
         if let Err(err) = check_egress_allowed(&lock.effective_controls, effective_egress) {
+            let code = if err.starts_with("POLICY_TAMPER_DETECTED") {
+                "POLICY_TAMPER_DETECTED"
+            } else {
+                "POLICY_EGRESS_DENIED"
+            };
+            return Err(offline_denied(id.clone(), code, err));
+        }
+        if let Some(ref floor) = lock.parent_controls_floor
+            && let Err(err) = check_egress_allowed(floor, effective_egress)
+        {
             let code = if err.starts_with("POLICY_TAMPER_DETECTED") {
                 "POLICY_TAMPER_DETECTED"
             } else {
@@ -412,6 +431,110 @@ pub(crate) fn offline_socratic_explain(
         ctx.constitution_on_disk,
         &resp.synthesis_prompt,
     )
+}
+
+/// Stateless zero-DB offline fallback for `cortex_adr_health` (`ADR-20261223-98F827`):
+/// executes strictly on `HookConnectError::DaemonOffline` with `0` SQLite opens and `0`
+/// `$CORTEX_HOME` reads (`db_path: None`, `code_db_path: None`, `cortex_home: None`).
+pub(crate) fn offline_adr_health(id: Value, req: AdrHealthRequest, cfg: &McpBridgeConfig) -> Value {
+    let started = Instant::now();
+    let ch_env = std::env::var_os("CORTEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let ctx = match prepare_offline_context(&id, cfg, None, false) {
+        Ok(c) => c,
+        Err(mut reply) => {
+            if cfg.effective_egress_mode() != "strictly_local"
+                && let Some(msg) = reply.pointer("/error/message").and_then(Value::as_str)
+            {
+                let clean = sanitize_host_paths_for_cloud_llm(
+                    msg,
+                    HostPathSanitizeCtx {
+                        cortex_home: ch_env.as_deref(),
+                        workspace: Some(&cfg.workspace_dir),
+                        ..Default::default()
+                    },
+                );
+                if let Some(slot) = reply.pointer_mut("/error/message") {
+                    *slot = Value::String(clean);
+                }
+            }
+            return reply;
+        }
+    };
+    let is_cloud_llm = ctx.effective_egress != "strictly_local";
+    let sanitize_ctx = HostPathSanitizeCtx {
+        cortex_home: ch_env.as_deref(),
+        workspace: Some(&ctx.canon_ws_root),
+        ..Default::default()
+    };
+    let sanitize_err = |msg: String| -> String {
+        if is_cloud_llm {
+            sanitize_host_paths_for_cloud_llm(&msg, sanitize_ctx)
+        } else {
+            msg
+        }
+    };
+
+    if let Err((code, msg)) =
+        validate_exact_workspace_namespace(&ctx.authorized_ns, req.namespace.as_deref())
+    {
+        let rpc_code = if code == "CLI_USAGE_ERROR" {
+            JSONRPC_INVALID_PARAMS
+        } else {
+            JSONRPC_PERMISSION_DENIED
+        };
+        return jsonrpc_err(
+            id,
+            rpc_code,
+            sanitize_err(msg),
+            Some(json!({ "code": code, "offline_stateless": true })),
+        );
+    }
+
+    let health_cfg = AdrHealthConfig {
+        workspace: ctx.canon_ws_root.clone(),
+        namespace: ctx.authorized_ns.clone(),
+        db_path: None,
+        code_db_path: None,
+        cortex_home: None,
+        effective_egress: ctx.effective_egress.to_string(),
+        now_iso: crate::serve::monotonic_iso8601_utc(),
+        expected_euid: current_euid(),
+        strict: req.strict,
+        allow_shm_create: false,
+        churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
+        churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
+        max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+    };
+
+    let report = match evaluate_adr_health(&health_cfg) {
+        Ok(r) => r,
+        Err(AdrHealthError::Tamper(msg)) => {
+            return offline_denied(id, "POLICY_TAMPER_DETECTED", sanitize_err(msg));
+        }
+        Err(AdrHealthError::UsageOrLimit(msg)) => {
+            return jsonrpc_err(
+                id,
+                JSONRPC_INVALID_PARAMS,
+                format!("CLI_USAGE_ERROR: {}", sanitize_err(msg)),
+                Some(json!({ "code": "CLI_USAGE_ERROR", "offline_stateless": true })),
+            );
+        }
+    };
+
+    let resp = AdrHealthResponse {
+        report,
+        effective_egress_mode: ctx.effective_egress.to_string(),
+        bound_namespace: ctx.authorized_ns,
+        findings_truncated: false,
+        total_findings_before_cap: 0,
+        offline_stateless: true,
+        offline_advisory: Some(OFFLINE_ADR_HEALTH_ADVISORY.to_string()),
+        total_latency_us: started.elapsed().as_micros() as u64,
+    };
+    let finalized = finalize_adr_health_response(resp, is_cloud_llm, sanitize_ctx);
+    adr_health_tool_ok(id, &finalized)
 }
 
 #[cfg(test)]

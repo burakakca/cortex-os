@@ -266,7 +266,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      Steps:\n\
                      1. Call `recall_context` and `cortex_steelman_challenge` first.\n\
                      2. Write `docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter.\n\
-                     3. Run read-only `cortex adr lint docs/adr` and `cortex adr health` to verify schema and codebase-reality hygiene.\n\
+                     3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health`) to verify schema and codebase-reality hygiene.\n\
                      4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (and `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` when stamping without `--db`) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
                 )
             } else {
@@ -275,7 +275,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      Steps:\n\
                      1. Call `recall_context` and `cortex_steelman_challenge` first; use the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) returned by `cortex_steelman_challenge`, or run read-only `cortex adr new-id`.\n\
                      2. Write `docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter.\n\
-                     3. Run read-only `cortex adr lint docs/adr` and `cortex adr health` to verify schema and codebase-reality hygiene.\n\
+                     3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health`) to verify schema and codebase-reality hygiene.\n\
                      4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (and `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` when stamping without `--db`) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
                 )
             };
@@ -302,7 +302,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                 format!(
                     "Audit architectural memory hygiene for workspace `{ws}` (cosine threshold `{thresh}`).\n\n\
                      Steps:\n\
-                     1. Run read-only `cortex adr health --json` to inspect codebase-reality ADR drift, dead `path_globs`, broken file/symbol citations, and review horizons.\n\
+                     1. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/conflict/lifecycle-pin checks, or run read-only `cortex adr health --json` in unsandboxed shells) to inspect codebase-reality ADR drift, dead `path_globs`, broken file/symbol citations, and review horizons.\n\
                      2. Provide the human `/dev/tty` dry-run handoff command `cortex consolidate --json` so the operator can inspect `duplicate_pair`, `expired_review_horizon`, and `stale_provisional` candidates (never invoke mutating governance CLI commands from an agent shell).\n\
                      3. Summarize recommended human `/dev/tty` handoff commands (such as `cortex adr review <UID> --reaffirm|--contest|--deprecate`) for human approval; never auto-mutate `HUMAN_VERIFIED` nodes."
                 ),
@@ -349,7 +349,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      Steps:\n\
                      1. Call `cortex_steelman_challenge` with `draft_adr_path: \"{draft_path}\"` and `reversibility: \"one_way_door\"` to audit the draft against active canon, risk lenses, unit conflicts, and bounded codebase drift.\n\
                      2. Call `recall_context` for the draft's target subsystem and referenced ADRs to verify active, amended, contested, and revoked precedents within egress visibility.\n\
-                     3. Run read-only `cortex adr lint docs/adr` and `cortex adr health --json` to verify frontmatter hygiene, citations, and codebase reality.\n\
+                     3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/conflict/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health --json`) to verify frontmatter hygiene, citations, and codebase reality.\n\
                      4. Critique both directions explicitly: (a) blind spots, unstated assumptions, reversibility hazards, and unaddressed conflicts in `{draft_path}`, and (b) stale, overdue, contested, or reality-drifted premises in prior ADRs.\n\
                      5. Report severity-ranked findings and exact human `/dev/tty` handoff commands (`cortex adr stamp --staged --db ~/.cortex/cortex.sqlite`, `cortex adr amend`, or `cortex adr review`); never modify sealed `HUMAN_VERIFIED` ADRs or invoke mutating `cortex` CLI commands."
                 ),

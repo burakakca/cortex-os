@@ -209,6 +209,10 @@ fn df314_27_daemon_offline_fallback_and_cloud_llm_privacy_wall() {
             "cortex_socratic_explain",
             json!({ "concept": "Rust systems" }),
         ),
+        (
+            "cortex_adr_health",
+            json!({ "strict": false }),
+        ),
     ] {
         let denied = rt
             .block_on(handle_mcp_request(
@@ -348,6 +352,10 @@ fn df314_27_tampered_policy_lock_fails_closed_across_all_offline_tools() {
             "cortex_socratic_explain",
             json!({ "concept": "UNIQUE_TAMPER_GUARD_AXIOM_NEVER_LEAK" }),
         ),
+        (
+            "cortex_adr_health",
+            json!({ "strict": true }),
+        ),
     ] {
         let reply = rt
             .block_on(handle_mcp_request(
@@ -402,6 +410,10 @@ fn df314_27_offline_rejects_cross_namespace_bola_override() {
         (
             "cortex_socratic_explain",
             json!({ "concept": "Rust systems", "namespace": "ws:foreign-tenant" }),
+        ),
+        (
+            "cortex_adr_health",
+            json!({ "namespace": "ws:foreign-tenant" }),
         ),
     ] {
         let reply = rt
@@ -608,6 +620,283 @@ fn reserved_internal_prefix_downgrades_even_when_env_origin_trace_is_set() {
     assert_eq!(
         cfg.effective_origin_trace_id(None).as_deref(),
         Some(expected)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn offline_adr_health_zero_db_enforces_h12_solo_pin_caveat_and_exact_namespace() {
+    let (root, ws) = fresh_ws("adr-health-off");
+    let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("off-ah"));
+    c.write_to_workspace_nofollow(&ws).unwrap();
+
+    // Seed docs/adr with a solo-stamped public ADR, a local_only ADR, and a solo
+    // `_cortex/adr_lifecycle.json` ledger (so offline `cortex_home: None` must surface the
+    // `ADR_LIFECYCLE_UNPINNED` advisory and explicit solo-pin caveat without opening any DB).
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("_cortex")).unwrap();
+    let (pub_adr, _, _) = stamp_markdown_document_with_sig(
+        "---\nuid: ADR-OFF-PUB1\ntitle: Offline Public Decision\nnode_type: DECISION\nreversibility: two_way_door\nsensitivity: public\n---\n\n# Decision\n\nKeep zero-DB offline health clean.\n",
+        "docs/adr/ADR-OFF-PUB1.md",
+        "2026-12-01T00:00:00Z",
+        None,
+        None,
+    )
+    .unwrap();
+    fs::write(ws.join("docs/adr/ADR-OFF-PUB1.md"), &pub_adr).unwrap();
+
+    let (loc_adr, _, _) = stamp_markdown_document_with_sig(
+        "---\nuid: ADR-OFF-SECRET\ntitle: Private Local ADR\nnode_type: DECISION\nreversibility: two_way_door\nsensitivity: local_only\n---\n\n# Decision\n\nSECRET_LOCAL_ONLY_ADR_TOKEN_MUST_NOT_LEAK.\n",
+        "docs/adr/ADR-OFF-SECRET.md",
+        "2026-12-01T00:00:00Z",
+        None,
+        None,
+    )
+    .unwrap();
+    fs::write(ws.join("docs/adr/ADR-OFF-SECRET.md"), loc_adr).unwrap();
+
+    // Real valid schema 1.0 solo lifecycle ledger (`ADR-OFF-PUB1` reaffirmed).
+    let parsed_pub = cortex_core::md_sync::parse_markdown_adr(&pub_adr).unwrap();
+    let bound_digest = parsed_pub
+        .frontmatter
+        .cortex_bound_blake3
+        .clone()
+        .expect("bound digest");
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(
+        "ADR-OFF-PUB1".to_string(),
+        cortex_core::adr_lifecycle::AdrLifecycleEntry {
+            revision: 1,
+            status: cortex_core::adr_lifecycle::AdrLifecycleStatus::Active,
+            target_bound_digest: bound_digest,
+            last_reviewed_at: Some("2026-12-10T00:00:00Z".to_string()),
+            contest_status: cortex_core::adr_lifecycle::AdrContestStatus::None,
+            contest_reason: None,
+            revocation_kind: None,
+            superseded_by: None,
+            reason: Some("Offline solo pin check".to_string()),
+            updated_at: "2026-12-10T00:00:00Z".to_string(),
+            signatures: Vec::new(),
+        },
+    );
+    let ledger = cortex_core::adr_lifecycle::AdrLifecycleLedger {
+        schema_version: cortex_core::adr_lifecycle::ADR_LIFECYCLE_LEDGER_SCHEMA_VERSION.to_string(),
+        ledger_id: "11111111111111111111111111111111".to_string(),
+        revision: 1,
+        entries,
+    };
+    let ledger_json = cortex_core::adr_lifecycle::serialize_adr_lifecycle_ledger(&ledger).unwrap();
+    fs::write(ws.join("_cortex/adr_lifecycle.json"), ledger_json).unwrap();
+
+    let rt = build_tokio_runtime(1).expect("tokio rt");
+    let gate = SubcommandLazyResource::<()>::new(CommandInitPolicy::SqliteOnlyZeroModel);
+    let _scoped = gate.enter_scoped_policy();
+    let cfg = offline_cfg(&root, &ws, Some("strictly_local"), false);
+
+    // 1. Offline `cortex_adr_health` runs with zero DB opens, hides `local_only` ADR identity/prose,
+    //    sets `offline_stateless: true` + solo-pin `offline_advisory`, and permits subagent `_meta`.
+    let reply = rt
+        .block_on(handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "cortex_adr_health",
+                    "arguments": { "strict": false },
+                    "_meta": { "origin_trace_id": "subagent-audit-1" }
+                }
+            }),
+            &cfg,
+        ))
+        .expect("offline adr_health reply");
+    assert!(reply.get("error").is_none(), "unexpected error: {reply}");
+    let sc = reply.pointer("/result/structuredContent").unwrap();
+    assert_eq!(sc["offline_stateless"], json!(true));
+    assert_eq!(sc["effective_egress_mode"], json!("cloud_llm"));
+    let adv = sc["offline_advisory"].as_str().unwrap_or("");
+    assert!(adv.contains("cortex serve"), "advisory={adv}");
+    assert!(
+        adv.contains("ADR_LIFECYCLE_UNPINNED") || adv.contains("solo"),
+        "offline advisory must surface solo-pin caveat: {adv}"
+    );
+    assert_eq!(
+        sc["report"]["summary"]["local_only_skipped_adrs"],
+        json!(1)
+    );
+    let findings = sc["report"]["findings"].as_array().expect("findings array");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["code"] == cortex_core::adr_health::CODE_ADR_LIFECYCLE_UNPINNED),
+        "offline solo ledger without cortex_home must emit ADR_LIFECYCLE_UNPINNED: {findings:?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["code"] == cortex_core::adr_health::CODE_ADR_LIFECYCLE_INVALID),
+        "valid solo ledger must not be marked invalid: {findings:?}"
+    );
+    let raw_reply = reply.to_string();
+    assert!(!raw_reply.contains("ADR-OFF-SECRET"), "leaked local_only UID: {raw_reply}");
+    assert!(
+        !raw_reply.contains("SECRET_LOCAL_ONLY_ADR_TOKEN_MUST_NOT_LEAK"),
+        "leaked local_only prose: {raw_reply}"
+    );
+    assert!(
+        !raw_reply.contains(&ws.display().to_string()),
+        "leaked raw workspace path under cloud_llm: {raw_reply}"
+    );
+    assert!(!ws.join("cortex.sqlite").exists());
+    assert!(!ws.join("cortex_code.sqlite").exists());
+
+    // 2. Exact bound workspace namespace succeeds; `<bound_ns>::sub` fails with `-32602`
+    //    `CLI_USAGE_ERROR`; foreign namespace fails with `-32001` `NAMESPACE_BOLA_DENIED`.
+    let bound_ns = sc["bound_namespace"].as_str().unwrap().to_string();
+    let exact_ok = rt
+        .block_on(handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "cortex_adr_health",
+                    "arguments": { "namespace": bound_ns }
+                }
+            }),
+            &cfg,
+        ))
+        .expect("exact ns reply");
+    assert!(exact_ok.get("error").is_none(), "exact ns must pass: {exact_ok}");
+
+    let sub_err = rt
+        .block_on(handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "cortex_adr_health",
+                    "arguments": { "namespace": format!("{bound_ns}::payments") }
+                }
+            }),
+            &cfg,
+        ))
+        .expect("sub ns reply");
+    assert_eq!(sub_err["error"]["code"], JSONRPC_INVALID_PARAMS, "{sub_err}");
+    assert_eq!(sub_err["error"]["data"]["code"], json!("CLI_USAGE_ERROR"));
+
+    let bola_err = rt
+        .block_on(handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "cortex_adr_health",
+                    "arguments": { "namespace": "ws:foreign-tenant-99" }
+                }
+            }),
+            &cfg,
+        ))
+        .expect("bola reply");
+    assert_eq!(bola_err["error"]["code"], JSONRPC_PERMISSION_DENIED, "{bola_err}");
+    assert_eq!(
+        bola_err["error"]["data"]["code"],
+        json!("NAMESPACE_BOLA_DENIED")
+    );
+
+    // 3. Unknown parameter keys and wrong JSON types fail closed with `-32602`.
+    for bad_args in [
+        json!({ "workspace": "/etc" }),
+        json!({ "db": "/tmp/evil.sqlite" }),
+        json!({ "strict": "true" }),
+        json!({ "namespace": 42 }),
+    ] {
+        let err = rt
+            .block_on(handle_mcp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 104,
+                    "method": "tools/call",
+                    "params": { "name": "cortex_adr_health", "arguments": bad_args }
+                }),
+                &cfg,
+            ))
+            .expect("bad args reply");
+        assert_eq!(
+            err["error"]["code"], JSONRPC_INVALID_PARAMS,
+            "bad args {bad_args} must fail -32602: {err}"
+        );
+    }
+
+    // 4. Non-vacuous path-bearing `AdrHealthError::Tamper` offline: symlink inside `docs/adr/`
+    //    must fail closed with `-32001` `POLICY_TAMPER_DETECTED` and replace raw workspace path
+    //    with `$WORKSPACE`.
+    let outside = root.join("outside_secret.md");
+    fs::write(&outside, "# outside\n").unwrap();
+    let sym = ws.join("docs/adr/evil_offline_sym.md");
+    std::os::unix::fs::symlink(&outside, &sym).unwrap();
+    let sym_err = rt
+        .block_on(handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": { "name": "cortex_adr_health", "arguments": {} }
+            }),
+            &cfg,
+        ))
+        .expect("symlink tamper reply");
+    assert_eq!(sym_err["error"]["code"], JSONRPC_PERMISSION_DENIED, "{sym_err}");
+    assert_eq!(
+        sym_err["error"]["data"]["code"],
+        json!("POLICY_TAMPER_DETECTED")
+    );
+    let sym_msg = sym_err["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        sym_msg.contains("$WORKSPACE/docs/adr/evil_offline_sym.md"),
+        "expected $WORKSPACE redaction in offline tamper error: {sym_msg}"
+    );
+    assert!(
+        !sym_msg.contains(&ws.display().to_string()),
+        "raw workspace path leaked in offline tamper error: {sym_msg}"
+    );
+    let _ = fs::remove_file(&sym);
+
+    // 5. `parent_controls_floor` locking `strictly_local` denies offline `cloud_llm` even when
+    //    `effective_controls.egress_mode` is `cloud_llm`.
+    let mut child_controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    child_controls.egress_mode = "cloud_llm".to_string();
+    let mut parent_floor = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    parent_floor.egress_mode = "strictly_local".to_string();
+    let floor_lock = cortex_core::policy_ratchet::compute_policy_lock_with_parent_floor(
+        &ws,
+        &child_controls,
+        &[],
+        Some(&parent_floor),
+    )
+    .unwrap();
+    write_policy_lock_nofollow(&ws, &floor_lock).unwrap();
+    let floor_err = rt
+        .block_on(handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 106,
+                "method": "tools/call",
+                "params": { "name": "cortex_adr_health", "arguments": {} }
+            }),
+            &cfg,
+        ))
+        .expect("parent floor reply");
+    assert_eq!(
+        floor_err["error"]["code"], JSONRPC_PERMISSION_DENIED,
+        "parent_controls_floor must deny cloud_llm offline: {floor_err}"
+    );
+    assert_eq!(
+        floor_err["error"]["data"]["code"],
+        json!("POLICY_EGRESS_DENIED")
     );
 
     let _ = fs::remove_dir_all(&root);

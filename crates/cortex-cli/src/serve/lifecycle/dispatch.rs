@@ -293,6 +293,37 @@ pub(crate) fn dispatch_authenticated_request(
             };
             (resp, false)
         }
+        IpcRequest::AdrHealth(r) => {
+            let resp = match crate::mcp_stdio::adr_health_args::validate_exact_workspace_namespace(
+                &sess.bound_namespace,
+                r.namespace.as_deref(),
+            ) {
+                Ok(()) => match state.backend.adr_health(
+                    &sess.canonical_workspace_root,
+                    &sess.bound_namespace,
+                    sess.effective_egress_mode,
+                    &r,
+                ) {
+                    Ok(ok) => IpcResponse::AdrHealth(ok),
+                    Err(message) => {
+                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
+                            "POLICY_TAMPER_DETECTED"
+                        } else if message.starts_with("POLICY_EGRESS_DENIED") {
+                            "POLICY_EGRESS_DENIED"
+                        } else if message.starts_with("NAMESPACE_BOLA_DENIED") {
+                            "NAMESPACE_BOLA_DENIED"
+                        } else if message.starts_with("CLI_USAGE_ERROR") {
+                            "CLI_USAGE_ERROR"
+                        } else {
+                            "ADR_HEALTH_BACKEND_ERROR"
+                        };
+                        err_resp(code, message)
+                    }
+                },
+                Err((code, msg)) => err_resp(code, msg),
+            };
+            (resp, false)
+        }
         IpcRequest::Status => {
             if let Some(cb) = state.backend.as_cortex_backend() {
                 let _ = cb.sync_verified_workspace_constitution(

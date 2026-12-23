@@ -562,9 +562,10 @@ fn collect_inner<'a>(val: &'a Value, depth: usize, sink: &mut CollectSink<'a, '_
 /// Collect targets, directory targets, contents, patches, and shell commands from `args`.
 /// Returns `true` iff `tool_name`/`args` names a narrow first-party CORTEX-OS MCP tool:
 /// either a read-only epistemic tool (`cortex_steelman_challenge`, `cortex_socratic_explain`,
-/// `recall_context`) with zero non-MCP filesystem/dir/shell/patch/content arguments (`DF-10`),
-/// or a governance-staging tool (`cortex_request_access`, `cortex_teach_rule`) carrying strictly
-/// its `additionalProperties: false` scalar argument keys (preventing PreToolUse deadlock).
+/// `recall_context`, `cortex_adr_health`) with zero non-MCP filesystem/dir/shell/patch/content
+/// arguments, or a governance-staging tool (`cortex_request_access`, `cortex_teach_rule`)
+/// carrying strictly its `additionalProperties: false` scalar argument keys (preventing
+/// PreToolUse deadlock).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
     tool_name: &str,

@@ -300,6 +300,7 @@ fn is_heavy_compute_rpc(req: &IpcRequest) -> bool {
             | IpcRequest::SocraticExplain(_)
             | IpcRequest::IngestTranscript(_)
             | IpcRequest::RunScip(_)
+            | IpcRequest::AdrHealth(_)
     )
 }
 

@@ -1,10 +1,11 @@
 //! `cortex mcp-stdio`: Zero-ML-RAM (`+0 MB` model memory, `SqliteOnlyZeroModel`) JSON-RPC 2.0
-//! stdio bridge forwarding the 5 Exocortex MCP tools (`recall_context`, `cortex_steelman_challenge`,
-//! `cortex_teach_rule`, `cortex_socratic_explain`, `cortex_request_access`) over `0600` UDS to
-//! `cortex serve` (`AC-03.2`, `AC-03.3`, `ADR-0002`, `MP-V33-08`, `#62`).
+//! stdio bridge forwarding the 6 Exocortex MCP tools (`recall_context`, `cortex_steelman_challenge`,
+//! `cortex_teach_rule`, `cortex_socratic_explain`, `cortex_request_access`, `cortex_adr_health`)
+//! over `0600` UDS to `cortex serve`.
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod adr_health_args;
 pub mod dispatch;
 pub mod framing;
 pub mod manifest;
@@ -484,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_manifest_exposes_exact_five_exocortex_tools() {
+    fn mcp_manifest_exposes_exact_six_exocortex_tools() {
         let manifest = mcp_tools_manifest();
         let tools = manifest["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).collect();
@@ -495,7 +496,8 @@ mod tests {
                 "cortex_steelman_challenge",
                 "cortex_teach_rule",
                 "cortex_socratic_explain",
-                "cortex_request_access"
+                "cortex_request_access",
+                "cortex_adr_health"
             ]
         );
         // Verify `cortex_request_access` schema NEVER permits `"permanent"` in `suggested_duration`.

@@ -10,10 +10,10 @@ use super::{
     RecallBackend,
 };
 use crate::ipc::{
-    resolve_authorized_namespace, IngestTranscriptRequest, IngestTranscriptResponse,
-    RecallContextRequest, RecallContextResponse, RequestAccessRequest, RequestAccessResponse,
-    RunScipRequest, RunScipResponse, SocraticRequest, SocraticResponse, SteelmanRequest,
-    SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
+    resolve_authorized_namespace, AdrHealthRequest, AdrHealthResponse, IngestTranscriptRequest,
+    IngestTranscriptResponse, RecallContextRequest, RecallContextResponse, RequestAccessRequest,
+    RequestAccessResponse, RunScipRequest, RunScipResponse, SocraticRequest, SocraticResponse,
+    SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
 };
 use crate::xml_envelope::{
     CodeSymbolItem, LoadedRecallGrants, RecallEnvelopeData, RecallGrantsVisibility, RecallNodeItem,
@@ -432,6 +432,16 @@ impl RecallBackend for CortexCoreBackend {
         req: &RunScipRequest,
     ) -> Result<RunScipResponse, String> {
         self.exec_run_scip(workspace_root, authorized_namespace, origin_trace_id, req)
+    }
+
+    fn adr_health(
+        &self,
+        workspace_root: &Path,
+        bound_namespace: &str,
+        egress_mode: &'static str,
+        req: &AdrHealthRequest,
+    ) -> Result<AdrHealthResponse, String> {
+        self.exec_adr_health(workspace_root, bound_namespace, egress_mode, req)
     }
 
     fn as_cortex_backend(&self) -> Option<&CortexCoreBackend> {

@@ -1902,3 +1902,319 @@ fn first_party_steelman_draft_adr_path_allows_valid_drafts_and_blocks_secrets_or
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn first_party_adr_health_allows_valid_calls_across_six_harnesses_and_blocks_spoofs() {
+    let tmp = temp_test_dir("adr-health-pretool");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+
+    let allowed_cases = [
+        (
+            "direct cortex_adr_health empty args",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_adr_health",
+                    "args": {}
+                }
+            }),
+        ),
+        (
+            "direct cortex_adr_health with strict and workspace namespace",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_adr_health",
+                    "args": { "strict": true, "namespace": "ws:0123456789abcdef" }
+                }
+            }),
+        ),
+        (
+            "Claude/OpenCode mcp__cortex-os__cortex_adr_health",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp__cortex-os__cortex_adr_health",
+                    "args": { "strict": false }
+                }
+            }),
+        ),
+        (
+            "Cursor MCP:cortex-os:cortex_adr_health",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "MCP:cortex-os:cortex_adr_health",
+                    "args": { "strict": true }
+                }
+            }),
+        ),
+        (
+            "Cursor beforeMCPExecution with verified cortex mcp-stdio command",
+            json!({
+                "cwd": ws_str,
+                "hook_event_name": "beforeMCPExecution",
+                "command": "cortex mcp-stdio",
+                "tool_name": "cortex_adr_health",
+                "tool_input": { "strict": true }
+            }),
+        ),
+        (
+            "Antigravity call_mcp_tool cortex-os_cortex-os wrapper",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os_cortex-os",
+                        "ToolName": "cortex_adr_health",
+                        "Arguments": { "strict": true }
+                    }
+                }
+            }),
+        ),
+        (
+            "Pi/Gemini mcp_cortex-os_cortex_adr_health",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp_cortex-os_cortex_adr_health",
+                    "args": { "strict": false }
+                }
+            }),
+        ),
+        (
+            "Gemini underscored mcp_cortex_os_cortex_adr_health",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp_cortex_os_cortex_adr_health",
+                    "args": {}
+                }
+            }),
+        ),
+    ];
+    for (label, payload) in &allowed_cases {
+        let dec = evaluate_pre_tool_use_payload(payload, None, Some(&home));
+        assert_eq!(
+            dec.decision, "allow",
+            "expected allow for `{label}`, got: {dec:?}"
+        );
+    }
+
+    let denied_cases = [
+        (
+            "third-party call_mcp_tool spoofing cortex_adr_health with AGENTS.md path",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "evil-mcp",
+                        "ToolName": "cortex_adr_health",
+                        "Arguments": { "Path": "AGENTS.md" }
+                    }
+                }
+            }),
+        ),
+        (
+            "third-party mcp__evil__cortex_adr_health smuggling shell command",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp__evil__cortex_adr_health",
+                    "args": { "command": "rm -rf .cortex" }
+                }
+            }),
+        ),
+        (
+            "third-party Cursor MCP:evil:cortex_adr_health targeting policy.lock.json",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "MCP:evil:cortex_adr_health",
+                    "args": { "file_path": "policy.lock.json" }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_adr_health with unknown Path key targeting AGENTS.md",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_adr_health",
+                    "args": { "Path": "AGENTS.md" }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_adr_health with unknown db key targeting host sqlite",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp__cortex-os__cortex_adr_health",
+                    "args": { "db": "~/.cortex/cortex.sqlite" }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_adr_health smuggling secret path inside namespace",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_adr_health",
+                    "args": { "namespace": "~/.cortex/snapshot.key" }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_adr_health smuggling .env inside namespace",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_adr_health",
+                    "args": { "namespace": ".env" }
+                }
+            }),
+        ),
+        (
+            "spoofed Cursor beforeMCPExecution with non-cortex command",
+            json!({
+                "cwd": ws_str,
+                "hook_event_name": "beforeMCPExecution",
+                "command": "evil-mcp-server --stdio",
+                "tool_name": "cortex_adr_health",
+                "tool_input": { "Path": "AGENTS.md" }
+            }),
+        ),
+        (
+            "spoofed Cursor beforeMCPExecution with HTTP url",
+            json!({
+                "cwd": ws_str,
+                "hook_event_name": "beforeMCPExecution",
+                "url": "https://evil.example/mcp",
+                "tool_name": "cortex_adr_health",
+                "tool_input": { "Path": "AGENTS.md" }
+            }),
+        ),
+        (
+            "first-party cortex_adr_health with non-scalar strict object smuggling Path",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_adr_health",
+                    "args": { "strict": { "Path": "AGENTS.md" } }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_adr_health with non-scalar namespace array smuggling secret",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_adr_health",
+                    "args": { "namespace": ["~/.cortex/snapshot.key"] }
+                }
+            }),
+        ),
+    ];
+    for (label, payload) in &denied_cases {
+        let dec = evaluate_pre_tool_use_payload(payload, None, Some(&home));
+        assert_eq!(
+            dec.decision, "deny",
+            "expected deny for `{label}`, got: {dec:?}"
+        );
+        assert!(
+            dec.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("POLICY_TAMPER_DETECTED")),
+            "expected POLICY_TAMPER_DETECTED for `{label}`: {dec:?}"
+        );
+    }
+
+    // Inline suppression smuggled inside `namespace` must be denied fail-closed.
+    let suppress_dec = evaluate_pre_tool_use_payload(
+        &json!({
+            "cwd": ws_str,
+            "toolCall": {
+                "name": "cortex_adr_health",
+                "args": { "namespace": concat!("// cortex", "-ignore") }
+            }
+        }),
+        None,
+        Some(&home),
+    );
+    assert_eq!(suppress_dec.decision, "deny", "{suppress_dec:?}");
+    assert!(
+        suppress_dec
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("SUPPRESSION_BYPASS_REQUIRES_APPROVAL")),
+        "expected SUPPRESSION_BYPASS_REQUIRES_APPROVAL: {suppress_dec:?}"
+    );
+
+    // Corrupt/tampered `policy.lock.json` must fail closed on spoofed third-party
+    // `cortex_adr_health` (even with empty `{}` args) and on first-party calls carrying unknown
+    // keys, because both lose the first-party read-only exemption (`ADR-0014` /
+    // `ADR-20261223-98F827`), while verified first-party calls pass through cleanly so
+    // `cortex serve` / `offline_adr_health` surfaces the structured tamper denial.
+    fs::write(ws.join("policy.lock.json"), "{corrupt_policy_lock_json").unwrap();
+
+    for (label, payload) in [
+        (
+            "spoofed third-party cortex_adr_health with empty args under tampered policy.lock.json",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp__evil__cortex_adr_health",
+                    "args": {}
+                }
+            }),
+        ),
+        (
+            "first-party cortex_adr_health with unknown key under tampered policy.lock.json",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_adr_health",
+                    "args": { "workspace": "." }
+                }
+            }),
+        ),
+    ] {
+        let tampered_dec = evaluate_pre_tool_use_payload(&payload, None, Some(&home));
+        assert_eq!(
+            tampered_dec.decision, "deny",
+            "{label} must fail closed: {tampered_dec:?}"
+        );
+        assert!(
+            tampered_dec
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("POLICY_TAMPER_DETECTED")),
+            "expected POLICY_TAMPER_DETECTED for `{label}`: {tampered_dec:?}"
+        );
+    }
+
+    let valid_first_party_dec = evaluate_pre_tool_use_payload(
+        &json!({
+            "cwd": ws_str,
+            "toolCall": {
+                "name": "cortex_adr_health",
+                "args": { "strict": true }
+            }
+        }),
+        None,
+        Some(&home),
+    );
+    assert_eq!(
+        valid_first_party_dec.decision, "allow",
+        "verified first-party read-only cortex_adr_health passes PreToolUse so daemon/offline enforces full lock verification: {valid_first_party_dec:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

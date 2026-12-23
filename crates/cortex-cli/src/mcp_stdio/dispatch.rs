@@ -638,6 +638,32 @@ where
                 }
             }
         }
+        "cortex_adr_health" => {
+            let req = match super::adr_health_args::parse_adr_health_call_args(args) {
+                Ok(parsed) => parsed,
+                Err(msg) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None),
+            };
+            let rpc_res = pool
+                .call_idempotent_no_timeout_retry(cfg, effective_trace, |mut client| {
+                    let req_c = req.clone();
+                    async move {
+                        let res = client.adr_health(req_c).await;
+                        (client, res)
+                    }
+                })
+                .await;
+            match rpc_res {
+                Err(HookConnectError::DaemonOffline(_)) => super::offline::offline_adr_health(id, req, cfg),
+                Err(HookConnectError::AuthOrProtocol(e)) => {
+                    super::adr_health_args::sanitize_jsonrpc_error_for_cloud_llm(
+                        format_auth_or_protocol_error_with_hash_probe(id, &e, false, on_disk_hash_probe),
+                        cfg,
+                    )
+                }
+                Ok(Ok(resp)) => super::adr_health_args::adr_health_tool_ok(id, &resp),
+                Ok(Err(e)) => super::adr_health_args::adr_health_uds_error_to_jsonrpc(id, &e, cfg),
+            }
+        }
         unknown => jsonrpc_err(id, JSONRPC_METHOD_NOT_FOUND, format!("unknown MCP tool: {unknown}"), None),
     }
 }
@@ -922,7 +948,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(1),
         };
 
-        // 1. Unknown argument keys rejected with JSONRPC_INVALID_PARAMS across all 5 tools.
+        // 1. Unknown argument keys rejected with JSONRPC_INVALID_PARAMS across all 6 tools.
         for (tool, bad_args) in [
             (
                 "recall_context",
@@ -952,6 +978,10 @@ mod tests {
                     "reason": "test",
                     "session_id": "spoofed"
                 }),
+            ),
+            (
+                "cortex_adr_health",
+                json!({ "strict": false, "workspace": "/etc" }),
             ),
         ] {
             let reply = rt
@@ -1337,6 +1367,7 @@ mod tests {
                 "cortex_socratic_explain",
                 json!({ "concept": "Rust systems" }),
             ),
+            ("cortex_adr_health", json!({ "strict": false })),
         ] {
             let reply = rt
                 .block_on(handle_mcp_request(

@@ -65,13 +65,14 @@ Naive memory tools that save every chat sentence turn into noise within weeks: a
 - **Human Authority Lock:** No AI agent can write permanent team rules. Agent-proposed conventions stay in `PROVISIONAL` + `local_only` quarantine until a real human approves them at `/dev/tty` with a 4-digit PIN (`cortex approve`) or signs a team ADR verified against `_genesis/maintainers.toml`.
 - **Revoked Decision Memory & Offline Fallback:** Deprecated rules are never deleted (`PHYSICAL_DELETE_FORBIDDEN`) and surface in `<revoked_decisions>` (`<= 20%` of body budget) so agents do not resurrect retired anti-patterns. If `cortex serve` is stopped, hooks fall back cleanly to **Stateless Read-Only** mode from `_genesis/constitution.yaml` and stamped `docs/adr/*.md`.
 
-### Pillar 2 — Active Cognitive Partner (`Exocortex`: Steelman, Socratic Bridge, Teach Rule, Access Requests & Prompts)
-CORTEX-OS equips your agent with **5 MCP tools** and **5 MCP workflow prompts** over `+0 MB` extra-RAM `cortex mcp-stdio` (see [Features & Full CLI Reference](./features-and-cli-guide.md)):
+### Pillar 2 — Active Cognitive Partner (`Exocortex`: Steelman, Socratic Bridge, Teach Rule, Access Requests, ADR Health & Prompts)
+CORTEX-OS equips your agent with **6 MCP tools** and **6 MCP workflow prompts** over `+0 MB` extra-RAM `cortex mcp-stdio` (see [Features & Full CLI Reference](./features-and-cli-guide.md)):
 - **Devil's Advocate (`cortex_steelman_challenge`):** Challenges `one_way_door` designs (database schemas, auth boundaries, payment flows) with your constitution, past incidents, and egress-safe 1-hop SCIP blast-radius blind spots before code is written.
 - **Proactive Socratic Bridge (`cortex_socratic_explain` — ON by default):** Guides developers through unfamiliar or `active_growth` domains using analogies anchored to their existing `mastery` skills and `SCIP` symbols (use `--profile lean` during bootstrap for minimal directive overhead).
 - **Zero-Clutter Rule Teaching (`cortex_teach_rule` -> `cortex approve`):** Stages natural-language rules safely inside `cortex.sqlite` without dirtying `.cortex/rules/`, propagating live with zero daemon restart once approved at `/dev/tty`.
 - **Scoped Access Requests & Repo Path Policy (`cortex_request_access` -> `cortex grant approve` & `cortex policy`):** When an agent legitimately needs temporary write access to a grantable Tier-2 operational path or bounded local Git command, it stages a `PROVISIONAL` request for human `/dev/tty` approval while keeping Tier-1 invariants and repo-custom `policy.lock.json` rules strictly protected (see [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) and [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md)).
-- **5 Reusable MCP Prompt Workflows (`prompts/list` & `prompts/get`):** Exposes `cortex-steelman`, `cortex-teach-rule`, `cortex-adr-draft`, `cortex-socratic`, and `cortex-consolidate-review` across IDE/CLI clients.
+- **Read-Only ADR Health Bridge (`cortex_adr_health`):** Gives sandboxed agents full daemon-backed SQLite sync, `HEAD`-fresh SCIP symbol drift, active `CONFLICTS_WITH`, and verified solo lifecycle pin visibility without exposing `$CORTEX_HOME` to agent shells (degrading cleanly to zero-DB offline checks when `cortex serve` is stopped).
+- **6 Reusable MCP Prompt Workflows (`prompts/list` & `prompts/get`):** Exposes `cortex-steelman`, `cortex-teach-rule`, `cortex-adr-draft`, `cortex-socratic`, `cortex-consolidate-review`, and `cortex-adr-adversarial-review` across IDE/CLI clients.
 
 ### Pillar 3 — Smart PR & Code Gate (`ci-check` & `3-Hop` Chess Critic)
 - **Legacy-Friendly `Tier 1` Gate:** Uses a `git cat-file --batch` pipeline (`< 120 MB` RSS, `P95 <= 8s` local warm binary) to inspect only net-new AST patterns in the PR diff, tolerating legitimate refactors via Kuhn-Munkres reconciliation while blocking short-wrapper disguises.
@@ -198,7 +199,7 @@ git commit -s -m 'chore: initialize CORTEX-OS constitution and 5-harness setup'
 cortex doctor
 ```
 
-Open **`agy`**, **Claude Code**, **Cursor**, **OpenCode**, or **Pi**—your agent immediately sees the currency rule, protects `.env*` and governance paths, and exposes all **5 Exocortex MCP tools** (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`, and `cortex_request_access`).
+Open **`agy`**, **Claude Code**, **Cursor**, **OpenCode**, or **Pi**—your agent immediately sees the currency rule, protects `.env*` and governance paths, and exposes all **6 Exocortex MCP tools** (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`, `cortex_request_access`, and `cortex_adr_health`).
 
 ### How Are Rules Added Day-to-Day?
 

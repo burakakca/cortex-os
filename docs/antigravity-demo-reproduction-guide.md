@@ -32,7 +32,7 @@ flowchart TD
         PI["PreInvocation (5s) -> cortex hook-agy pre-invocation"]
         PTU["PreToolUse (5s) -> cortex hook-agy pre-tool-use (4-Tier + Grants)"]
         STP["Stop (20s) -> cortex hook-agy stop (HEAD Receipts + Tier 1)"]
-        MCP["cortex mcp-stdio (/mcp: cortex-os, 5 tools, cloud_llm default)"]
+        MCP["cortex mcp-stdio (/mcp: cortex-os, 6 tools, cloud_llm default)"]
     end
 
     subgraph Daemon["Terminal 1: cortex serve / cortex service (0600 UDS + RCU + Dual-SQLite)"]

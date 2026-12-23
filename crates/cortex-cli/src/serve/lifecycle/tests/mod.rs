@@ -4,9 +4,10 @@
 
 use super::*;
 use crate::ipc::{
-    ClientConnectOptions, IngestTranscriptRequest, IngestTranscriptResponse, IpcClient,
-    PROTOCOL_VERSION, RecallContextRequest, RequestAccessRequest, RunScipRequest, SocraticRequest,
-    SteelmanRequest, TeachRuleRequest, compute_binary_build_hash, ensure_ws_cap_token_at_path,
+    AdrHealthRequest, AdrHealthResponse, ClientConnectOptions, IngestTranscriptRequest,
+    IngestTranscriptResponse, IpcClient, PROTOCOL_VERSION, RecallContextRequest,
+    RequestAccessRequest, RunScipRequest, SocraticRequest, SteelmanRequest, TeachRuleRequest,
+    compute_binary_build_hash, ensure_ws_cap_token_at_path,
 };
 use crate::runtime_init::build_tokio_runtime;
 use crate::serve::{BackendRecallOutput, BackendRecallParams, CortexCoreBackend, RecallBackend};
@@ -65,10 +66,51 @@ impl RecallBackend for BlockingGateBackend {
             ..IngestTranscriptResponse::default()
         })
     }
+
+    fn adr_health(
+        &self,
+        _workspace_root: &Path,
+        bound_namespace: &str,
+        egress_mode: &'static str,
+        req: &AdrHealthRequest,
+    ) -> Result<AdrHealthResponse, String> {
+        self.wait_gate("adr_health");
+        Ok(AdrHealthResponse {
+            report: cortex_core::adr_health::AdrHealthReport {
+                ok: true,
+                strict: req.strict,
+                summary: cortex_core::adr_health::AdrHealthSummary {
+                    docs_adr_present: true,
+                    total_files: 0,
+                    active_sealed_adrs: 0,
+                    provisional_adrs: 0,
+                    superseded_or_deprecated_adrs: 0,
+                    local_only_skipped_adrs: 0,
+                    error_count: 0,
+                    warning_count: 0,
+                    info_count: 0,
+                    db_sync_status: cortex_core::adr_health::DbSyncStatus::Checked,
+                    scip_status: cortex_core::adr_health::ScipHealthStatus::NotIndexed,
+                    git_log_truncated: false,
+                    shallow_repo: false,
+                    scip_detail: None,
+                    db_detail: None,
+                },
+                findings: Vec::new(),
+            },
+            effective_egress_mode: egress_mode.to_string(),
+            bound_namespace: bound_namespace.to_string(),
+            findings_truncated: false,
+            total_findings_before_cap: 0,
+            offline_stateless: false,
+            offline_advisory: None,
+            total_latency_us: 1,
+        })
+    }
 }
 
 #[test]
-fn offload_classifier_routes_all_six_heavy_rpcs_to_spawn_blocking() {
+fn offload_classifier_routes_all_seven_heavy_rpcs_to_spawn_blocking() {
     assert!(is_heavy_compute_rpc(&IpcRequest::RecallContext(
         RecallContextRequest {
             query: "q".into(),
@@ -117,6 +159,9 @@ fn offload_classifier_routes_all_six_heavy_rpcs_to_spawn_blocking() {
     )));
     assert!(is_heavy_compute_rpc(&IpcRequest::RunScip(
         RunScipRequest::default()
+    )));
+    assert!(is_heavy_compute_rpc(&IpcRequest::AdrHealth(
+        AdrHealthRequest::default()
     )));
 
     assert!(!is_heavy_compute_rpc(&IpcRequest::Status));
@@ -290,6 +335,138 @@ fn concurrent_status_stays_under_10ms_while_recall_and_ingest_block_on_spawn_blo
             .expect("ingest task join")
             .expect("ingest rpc ok");
         assert_eq!(ingest_resp.accepted_count, 1);
+
+        state.shutdown_flag.store(true, Ordering::SeqCst);
+        server_handle.await.expect("server join");
+    });
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn concurrent_status_stays_under_10ms_while_adr_health_blocks_on_spawn_blocking() {
+    let base_tmp = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = base_tmp.join(format!("cx-ah-sb-{}", &nonce[..10]));
+    let _ = fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    let git_cortex = ws.join(".git").join("cortex");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&git_cortex)
+        .expect("mkdir git cortex");
+    let canon_ws = fs::canonicalize(&ws).expect("canon ws");
+    let token_path = canon_ws.join(".git").join("cortex").join("ws_cap.token");
+    let _ = ensure_ws_cap_token_at_path(&token_path).expect("provision token");
+    let sock_path = base.join("d.sock");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let backend = Arc::new(BlockingGateBackend {
+        entered_tx: Mutex::new(entered_tx),
+        gate: Arc::clone(&gate),
+    });
+
+    let resolver_ws = canon_ws.clone();
+    let resolver_tok = token_path.clone();
+    let git_resolver: Arc<crate::serve::GitTokenResolver> =
+        Arc::new(move |_: &Path| Ok((resolver_ws.clone(), resolver_tok.clone())));
+
+    let cfg = DaemonConfig {
+        socket_path: sock_path.clone(),
+        expected_build_hash: compute_binary_build_hash().to_string(),
+        ..DaemonConfig::default()
+    };
+    let state = Arc::new(DaemonState::new(cfg, backend, git_resolver));
+
+    let rt = build_tokio_runtime(2).expect("build 2-worker tokio runtime");
+    rt.block_on(async move {
+        let listener = acquire_daemon_listener(&state.config).expect("bind uds listener");
+        let server_state = Arc::clone(&state);
+        let server_handle = tokio::spawn(async move {
+            serve_with_listener(listener, server_state)
+                .await
+                .expect("serve loop");
+        });
+
+        let make_opts = || ClientConnectOptions {
+            socket_path: sock_path.clone(),
+            workspace_dir: canon_ws.clone(),
+            requested_egress_mode: None,
+            local_endpoint_verified: false,
+            origin_trace_id: None,
+            timeout: Duration::from_secs(3),
+        };
+        let resolve_fn = |ws_p: PathBuf, tok_p: PathBuf| move |_: &Path| Ok((ws_p, tok_p));
+
+        let mut health_client_a = IpcClient::connect_and_handshake(
+            &make_opts(),
+            resolve_fn(canon_ws.clone(), token_path.clone()),
+        )
+        .await
+        .expect("connect health client a");
+        let mut health_client_b = IpcClient::connect_and_handshake(
+            &make_opts(),
+            resolve_fn(canon_ws.clone(), token_path.clone()),
+        )
+        .await
+        .expect("connect health client b");
+        let mut ping_client = IpcClient::connect_and_handshake(
+            &make_opts(),
+            resolve_fn(canon_ws.clone(), token_path.clone()),
+        )
+        .await
+        .expect("connect status client");
+
+        let _ = ping_client.status().await.expect("warmup status");
+
+        let t_a = tokio::spawn(async move {
+            health_client_a
+                .adr_health(AdrHealthRequest {
+                    strict: true,
+                    namespace: None,
+                })
+                .await
+        });
+        let t_b = tokio::spawn(async move {
+            health_client_b
+                .adr_health(AdrHealthRequest::default())
+                .await
+        });
+
+        for _ in 0..2 {
+            assert_eq!(
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("adr_health must enter spawn_blocking backend"),
+                "adr_health"
+            );
+        }
+
+        let t0 = Instant::now();
+        let st = ping_client
+            .status()
+            .await
+            .expect("Status must not block behind AdrHealth");
+        let elapsed = t0.elapsed();
+        assert_eq!(st.active_nodes, 7);
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "concurrent Status took {elapsed:?} (>= 10 ms) while 2 AdrHealth RPCs blocked"
+        );
+
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().expect("release gate") = true;
+            cvar.notify_all();
+        }
+        assert!(t_a.await.unwrap().unwrap().report.strict);
+        assert!(!t_b.await.unwrap().unwrap().report.strict);
 
         state.shutdown_flag.store(true, Ordering::SeqCst);
         server_handle.await.expect("server join");

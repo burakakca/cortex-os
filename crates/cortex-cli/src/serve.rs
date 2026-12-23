@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod adr_health_ops;
 mod backend_ops;
 mod backend_ops_policy;
 mod backend_ops_scip;
@@ -25,9 +26,9 @@ pub use session_dedup::{
 };
 
 use crate::ipc::{
-    compute_binary_build_hash, IngestTranscriptRequest, IngestTranscriptResponse, RunScipRequest,
-    RunScipResponse, SocraticRequest, SocraticResponse, SteelmanRequest, SteelmanResponse,
-    TeachRuleRequest, TeachRuleResponse, PROTOCOL_VERSION,
+    compute_binary_build_hash, AdrHealthRequest, AdrHealthResponse, IngestTranscriptRequest,
+    IngestTranscriptResponse, RunScipRequest, RunScipResponse, SocraticRequest, SocraticResponse,
+    SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse, PROTOCOL_VERSION,
 };
 use crate::scip_runner::{WorkspaceScipCoordinator, DEFAULT_DEBOUNCE_WINDOW};
 use crate::xml_envelope::RecallEnvelopeData;
@@ -187,6 +188,16 @@ pub trait RecallBackend: Send + Sync + 'static {
         _req: &RunScipRequest,
     ) -> Result<RunScipResponse, String> {
         Err("run_scip not implemented on this backend".to_string())
+    }
+
+    fn adr_health(
+        &self,
+        _workspace_root: &Path,
+        _bound_namespace: &str,
+        _egress_mode: &'static str,
+        _req: &AdrHealthRequest,
+    ) -> Result<AdrHealthResponse, String> {
+        Err("adr_health not implemented on this backend".to_string())
     }
 
     fn as_cortex_backend(&self) -> Option<&CortexCoreBackend> {

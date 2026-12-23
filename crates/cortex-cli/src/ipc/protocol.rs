@@ -343,6 +343,31 @@ pub struct RequestAccessResponse {
     pub warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdrHealthRequest {
+    #[serde(default)]
+    pub strict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdrHealthResponse {
+    pub report: cortex_core::AdrHealthReport,
+    pub effective_egress_mode: String,
+    pub bound_namespace: String,
+    #[serde(default)]
+    pub findings_truncated: bool,
+    #[serde(default)]
+    pub total_findings_before_cap: usize,
+    #[serde(default)]
+    pub offline_stateless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_advisory: Option<String>,
+    #[serde(default)]
+    pub total_latency_us: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -354,6 +379,7 @@ pub enum IpcRequest {
     RequestAccess(RequestAccessRequest),
     IngestTranscript(IngestTranscriptRequest),
     RunScip(RunScipRequest),
+    AdrHealth(AdrHealthRequest),
     Status,
     Shutdown,
 }
@@ -369,6 +395,7 @@ pub enum IpcResponse {
     RequestAccess(RequestAccessResponse),
     IngestTranscript(IngestTranscriptResponse),
     RunScip(RunScipResponse),
+    AdrHealth(AdrHealthResponse),
     Status(DaemonStatusResponse),
     ShuttingDown,
     Error { code: String, message: String },
@@ -542,5 +569,72 @@ mod tests {
         let round: RequestAccessRequest =
             serde_json::from_str(&serde_json::to_string(&hinted).unwrap()).unwrap();
         assert_eq!(round, hinted);
+    }
+
+    #[test]
+    fn adr_health_wire_frames_default_and_roundtrip_compatibly() {
+        let default_req: AdrHealthRequest = serde_json::from_str("{}").expect("empty req");
+        assert!(!default_req.strict);
+        assert!(default_req.namespace.is_none());
+
+        let req = IpcRequest::AdrHealth(AdrHealthRequest {
+            strict: true,
+            namespace: Some("ws:abc123".to_string()),
+        });
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert!(req_json.contains("\"op\":\"adr_health\""), "{req_json}");
+        let req_round: IpcRequest = serde_json::from_str(&req_json).unwrap();
+        match req_round {
+            IpcRequest::AdrHealth(r) => {
+                assert!(r.strict);
+                assert_eq!(r.namespace.as_deref(), Some("ws:abc123"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let resp = IpcResponse::AdrHealth(AdrHealthResponse {
+            report: cortex_core::adr_health::AdrHealthReport {
+                ok: true,
+                strict: false,
+                summary: cortex_core::adr_health::AdrHealthSummary {
+                    docs_adr_present: true,
+                    total_files: 1,
+                    active_sealed_adrs: 1,
+                    provisional_adrs: 0,
+                    superseded_or_deprecated_adrs: 0,
+                    local_only_skipped_adrs: 0,
+                    error_count: 0,
+                    warning_count: 0,
+                    info_count: 0,
+                    db_sync_status: cortex_core::adr_health::DbSyncStatus::Checked,
+                    scip_status: cortex_core::adr_health::ScipHealthStatus::Fresh,
+                    git_log_truncated: false,
+                    shallow_repo: false,
+                    scip_detail: None,
+                    db_detail: None,
+                },
+                findings: Vec::new(),
+            },
+            effective_egress_mode: "cloud_llm".to_string(),
+            bound_namespace: "ws:abc123".to_string(),
+            findings_truncated: false,
+            total_findings_before_cap: 0,
+            offline_stateless: false,
+            offline_advisory: None,
+            total_latency_us: 42,
+        });
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        assert!(resp_json.contains("\"kind\":\"adr_health\""), "{resp_json}");
+        assert!(!resp_json.contains("offline_advisory"), "{resp_json}");
+        let resp_round: IpcResponse = serde_json::from_str(&resp_json).unwrap();
+        match resp_round {
+            IpcResponse::AdrHealth(r) => {
+                assert!(r.report.ok);
+                assert_eq!(r.effective_egress_mode, "cloud_llm");
+                assert_eq!(r.bound_namespace, "ws:abc123");
+                assert!(r.offline_advisory.is_none());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

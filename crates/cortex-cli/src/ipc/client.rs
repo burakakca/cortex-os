@@ -15,6 +15,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+/// Minimum UDS read deadline for `IpcClient::adr_health` (`git ls-files` / `git log` / RO SQLite).
+pub(crate) const MIN_ADR_HEALTH_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Compute the bounded UDS read timeout for `IpcClient::adr_health` (`base.max(15 s)`).
+#[inline]
+pub(crate) fn effective_adr_health_timeout(base: Duration) -> Duration {
+    base.max(MIN_ADR_HEALTH_RPC_TIMEOUT)
+}
+
 /// Hard upper bound on UDS `connect(2)` wait so offline or hung daemons fail fast even when
 /// callers pass a longer RPC timeout (e.g., `1500 ms` for cold neural recalls).
 pub const MAX_UDS_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -471,6 +480,37 @@ impl IpcClient {
         }
     }
 
+    pub async fn adr_health(&mut self, req: AdrHealthRequest) -> io::Result<AdrHealthResponse> {
+        let rpc_timeout = effective_adr_health_timeout(self.timeout);
+        match self.call_rpc(IpcRequest::AdrHealth(req), rpc_timeout).await? {
+            IpcResponse::AdrHealth(out) => Ok(out),
+            IpcResponse::Error { code, message } => {
+                let kind = if code.contains("PERMISSION_DENIED")
+                    || code.contains("BOLA")
+                    || code.contains("TAMPER")
+                    || code.contains("EGRESS_DENIED")
+                {
+                    io::ErrorKind::PermissionDenied
+                } else if code.contains("USAGE")
+                    || code.contains("INVALID_PARAMS")
+                    || code.contains("INVALID_REQUEST")
+                {
+                    io::ErrorKind::InvalidInput
+                } else {
+                    io::ErrorKind::Other
+                };
+                Err(io::Error::new(
+                    kind,
+                    format!("adr_health failed ({code}): {message}"),
+                ))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected adr_health response: {other:?}"),
+            )),
+        }
+    }
+
     pub async fn send_raw_request(&mut self, req: IpcRequest) -> io::Result<IpcResponse> {
         self.call_rpc(req, self.timeout).await
     }
@@ -511,6 +551,14 @@ mod tests {
         assert_eq!(
             effective_connect_timeout(Duration::from_millis(50)),
             Duration::from_millis(50)
+        );
+        assert_eq!(
+            effective_adr_health_timeout(Duration::from_secs(5)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            effective_adr_health_timeout(Duration::from_secs(30)),
+            Duration::from_secs(30)
         );
     }
 
