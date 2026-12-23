@@ -1,8 +1,18 @@
 {
   "schema_version": "1.0",
   "ledger_id": "4ab5b3b8486e84c4c83cf3e1740c663f",
-  "revision": 2,
+  "revision": 3,
   "entries": {
+    "ADR-0002": {
+      "revision": 1,
+      "status": "deprecated",
+      "target_bound_digest": "f9561f3a2a0d0346127ff624f8759195dc40841d3b82eb51ed53399ef9ab1e75",
+      "contest_status": "none",
+      "revocation_kind": "superseded_by_evolution",
+      "superseded_by": "ADR-20261223-812C58",
+      "reason": "Superseded by ADR-20261223-812C58",
+      "updated_at": "2026-12-23T20:42:08.601221000Z"
+    },
     "ADR-0005": {
       "revision": 1,
       "status": "deprecated",
