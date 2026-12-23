@@ -7,7 +7,8 @@ description: Workflow for irreversible (one_way_door) architectural decisions, r
 
 ## 1. Pre-Decision Recall & Steelman Gate
 1. Call `recall_context` with the subsystem/topic to inspect active `HUMAN_VERIFIED` / `CONSTITUTIONAL` rules and `<revoked_decisions>`.
-2. For any `one_way_door` decision (schema, auth, cryptography, public API, multi-tenancy), call `cortex_steelman_challenge` FIRST, address every returned blind spot explicitly, and reuse its collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) when drafting a new ADR.
+2. For any `one_way_door` decision (schema, auth, cryptography, public API, multi-tenancy), call `cortex_steelman_challenge` FIRST, address every returned blind spot explicitly (evaluating both active invariants and any overdue, contested, or drifted precedents), and reuse its collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) when drafting a new ADR.
+3. After drafting a `PROVISIONAL` ADR under `docs/adr/<leaf>.md`, pass `draft_adr_path` to `cortex_steelman_challenge` (or invoke the `cortex-adr-adversarial-review` MCP prompt in an unprimed review pass) to audit declared `amends:`/`supersedes:` targets, protected-path globs, unit conflicts, and lint hygiene before human `/dev/tty` sealing.
 
 ## 2. Sealed-ADR Immutability, Atomic Scope & Durable-Contract Hygiene
 - **Never Modify Sealed `HUMAN_VERIFIED` ADRs:** Already-sealed ADRs (`epistemic_status: HUMAN_VERIFIED` with `stamped_blake3` / `cortex_sig`) are append-only historical records. Never edit a sealed ADR's body or bound frontmatter (`path_globs`, `risk_tags`) to "update" it; draft a new `PROVISIONAL` ADR (`docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md`) instead.
