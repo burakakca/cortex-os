@@ -352,6 +352,7 @@ fn xml_amended_by_post_escape_cap_and_all_three_session_dedup_sites_invalidate_c
             valid_from: Some("2026-12-22T10:00:00Z".into()),
             review_due: false,
             amended_by,
+            conflicts_with: Vec::new(),
             last_reviewed_at: None,
             contest_status: None,
         }],

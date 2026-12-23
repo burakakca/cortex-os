@@ -101,6 +101,30 @@ pub fn has_active_supersedes_edge_between(
     )
 }
 
+/// Return `true` iff an `ACTIVE` `adr_amendments` row already exists between `uid_a` and `uid_b`
+/// (in either direction, case-insensitively) inside `namespace`.
+pub fn has_active_amendment_between(
+    conn: &Connection,
+    namespace: &str,
+    uid_a: &str,
+    uid_b: &str,
+) -> rusqlite::Result<bool> {
+    if !sqlite_table_exists(conn, "adr_amendments")? {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM adr_amendments
+             WHERE namespace = ?1
+               AND stage_status = 'ACTIVE'
+               AND ((lower(src_uid) = lower(?2) AND lower(dst_uid) = lower(?3))
+                 OR (lower(src_uid) = lower(?3) AND lower(dst_uid) = lower(?2)))
+         )",
+        params![namespace, uid_a, uid_b],
+        |r| r.get(0),
+    )
+}
+
 /// Insert or reactivate an `ACTIVE` `adr_amendments` row with monotonic `origin` preservation:
 /// - Already-`ACTIVE` `'frontmatter'` rows never downgrade to `'cli_db'` (zero WAL churn on no-op).
 /// - Already-`ACTIVE` `'cli_db'` rows upgrade cleanly to `'frontmatter'`.

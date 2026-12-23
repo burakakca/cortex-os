@@ -108,9 +108,25 @@ fn amended_by_digest_bytes(amended_by: &[String]) -> [u8; 8] {
     out
 }
 
+fn conflicts_with_digest_bytes(conflicts_with: &[String]) -> [u8; 8] {
+    if conflicts_with.is_empty() {
+        return [0u8; 8];
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"cortex-dedup-conflicts-with-v1\0");
+    for entry in conflicts_with {
+        h.update(&(entry.len() as u64).to_le_bytes());
+        h.update(entry.as_bytes());
+    }
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&h.finalize().as_bytes()[..8]);
+    out
+}
+
 fn active_node_metadata_tag(node: &RecallNodeItem) -> u64 {
     let review_flag = [u8::from(node.review_due)];
     let amended_tag = amended_by_digest_bytes(&node.amended_by);
+    let conflicts_tag = conflicts_with_digest_bytes(&node.conflicts_with);
     hash_u64_nonzero(&[
         node.uid.as_bytes(),
         node.title.as_bytes(),
@@ -118,6 +134,7 @@ fn active_node_metadata_tag(node: &RecallNodeItem) -> u64 {
         node.valid_from.as_deref().unwrap_or("").as_bytes(),
         &review_flag,
         &amended_tag,
+        &conflicts_tag,
         node.last_reviewed_at.as_deref().unwrap_or("").as_bytes(),
         node.contest_status.as_deref().unwrap_or("").as_bytes(),
     ])
@@ -126,6 +143,7 @@ fn active_node_metadata_tag(node: &RecallNodeItem) -> u64 {
 fn fallback_node_version_tag(node: &RecallNodeItem) -> u64 {
     let review_flag = [u8::from(node.review_due)];
     let amended_tag = amended_by_digest_bytes(&node.amended_by);
+    let conflicts_tag = conflicts_with_digest_bytes(&node.conflicts_with);
     hash_u64_nonzero(&[
         node.uid.as_bytes(),
         node.title.as_bytes(),
@@ -134,6 +152,7 @@ fn fallback_node_version_tag(node: &RecallNodeItem) -> u64 {
         node.valid_from.as_deref().unwrap_or("").as_bytes(),
         &review_flag,
         &amended_tag,
+        &conflicts_tag,
         node.last_reviewed_at.as_deref().unwrap_or("").as_bytes(),
         node.contest_status.as_deref().unwrap_or("").as_bytes(),
     ])
@@ -141,7 +160,7 @@ fn fallback_node_version_tag(node: &RecallNodeItem) -> u64 {
 
 /// Compute `(wal_seq_or_0, body_tag)` for an active node in `SessionDedupCache`:
 /// `body_tag` hashes `(wal_seq, uid, title, body, epistemic_status, valid_from, review_due,
-/// amended_by, last_reviewed_at, contest_status)`.
+/// amended_by, conflicts_with, last_reviewed_at, contest_status)`.
 pub(super) fn active_node_dedup_key(
     node: &RecallNodeItem,
     node_wal_seqs: &HashMap<String, u64>,
@@ -151,6 +170,7 @@ pub(super) fn active_node_dedup_key(
         let wal_bytes = wal_seq.to_le_bytes();
         let review_flag = [u8::from(node.review_due)];
         let amended_tag = amended_by_digest_bytes(&node.amended_by);
+        let conflicts_tag = conflicts_with_digest_bytes(&node.conflicts_with);
         let tag = hash_u64_nonzero(&[
             &wal_bytes,
             node.uid.as_bytes(),
@@ -160,6 +180,7 @@ pub(super) fn active_node_dedup_key(
             node.valid_from.as_deref().unwrap_or("").as_bytes(),
             &review_flag,
             &amended_tag,
+            &conflicts_tag,
             node.last_reviewed_at.as_deref().unwrap_or("").as_bytes(),
             node.contest_status.as_deref().unwrap_or("").as_bytes(),
         ]);

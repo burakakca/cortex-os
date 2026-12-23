@@ -470,6 +470,10 @@ impl CortexCoreBackend {
             .cortex_pool()
             .acquire()
             .map_err(|e| format!("sqlite pool acquire failed: {e}"))?;
+        let has_mutations = !prepared_nodes.is_empty()
+            || !delta_edges.is_empty()
+            || !delta_amendments.is_empty()
+            || !delta_epistemic_metas.is_empty();
         for (rec, indexed, vec_opt) in prepared_nodes {
             if let Some(vec) = vec_opt {
                 self.engine
@@ -490,16 +494,17 @@ impl CortexCoreBackend {
                     .map_err(|e| format!("rcu mark_deprecated_in_namespace failed: {e}"))?;
             }
         }
-        for edge_rec in delta_edges {
-            self.engine.rcu().apply_edge_mutation(&edge_rec);
-        }
+        let edge_clamped = self.engine.rcu().apply_edge_mutations(&delta_edges);
         for amend_rec in delta_amendments {
             self.engine.rcu().apply_amendment_mutation(&amend_rec);
         }
         for meta_rec in delta_epistemic_metas {
             self.engine.rcu().apply_epistemic_meta_mutation(&meta_rec);
         }
-        self.engine.rcu().advance_wal_seq(committed_head);
+        let wal_clamped = self.engine.rcu().advance_wal_seq_checked(committed_head);
+        if has_mutations && (edge_clamped || wal_clamped) {
+            self.engine.cache().clear_recall_responses();
+        }
         if self.engine.rcu().load_snapshot().delta.active_count()
             >= (cortex_core::DELTA_OVERLAY_CAPACITY * 3) / 4
         {
@@ -509,9 +514,9 @@ impl CortexCoreBackend {
                 .compact(Some(&conn))
                 .map_err(|e| format!("rcu compact failed: {e}"))?;
         }
-        *guard = committed_head;
-        self.synced_wal_atomic
-            .store(committed_head, Ordering::Release);
+        let final_wal = committed_head.max(self.engine.rcu().load_snapshot().last_wal_seq);
+        *guard = final_wal;
+        self.synced_wal_atomic.store(final_wal, Ordering::Release);
         Ok(())
     }
 

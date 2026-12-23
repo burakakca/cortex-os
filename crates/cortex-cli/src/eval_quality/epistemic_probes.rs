@@ -437,6 +437,7 @@ pub(super) fn probe_drift_and_multilingual_parity() -> Result<(), String> {
         bullet_uncondensed_flags: Vec::new(),
         stage1_incomplete: false,
         amended_by: Vec::new(),
+        conflicts_with: Vec::new(),
     };
     let (audit_bullets, _) =
         evaluate_draft_audit_blind_spots(&loaded, None, "ws:drift", "cloud_llm", &[&peer_hit]);

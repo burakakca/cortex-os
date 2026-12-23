@@ -222,7 +222,9 @@ impl Commands {
                 | AdrSubcommand::Health { .. }
                 | AdrSubcommand::Lint { .. }
                 | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
-                AdrSubcommand::Site { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
+                AdrSubcommand::Site { .. } | AdrSubcommand::Conflict(_) => {
+                    CommandInitPolicy::SqliteOnlyZeroModel
+                }
                 AdrSubcommand::Stamp { db: Some(_), .. }
                 | AdrSubcommand::Review { .. }
                 | AdrSubcommand::Veto { .. }
@@ -461,6 +463,26 @@ mod tests {
             ][..],
             &["cortex", "grant", "revoke", "--all"][..],
             &["cortex", "grant", "prune"][..],
+            &[
+                "cortex",
+                "adr",
+                "conflict",
+                "ADR-0001",
+                "ADR-0002",
+                "--declare",
+                "--reason",
+                "incompatible timeouts",
+            ][..],
+            &[
+                "cortex",
+                "adr",
+                "conflict",
+                "ADR-0001",
+                "ADR-0002",
+                "--resolve",
+                "--reason",
+                "reconciled",
+            ][..],
         ] {
             let parsed = Cli::try_parse_from(sqlite_only_cmd).expect("parse sqlite-only cmd");
             assert_eq!(
@@ -469,6 +491,34 @@ mod tests {
                 "expected SqliteOnlyZeroModel for {sqlite_only_cmd:?}"
             );
         }
+        assert!(
+            Cli::try_parse_from([
+                "cortex",
+                "adr",
+                "conflict",
+                "ADR-0001",
+                "ADR-0002",
+                "--declare",
+                "--resolve",
+                "--reason",
+                "both flags invalid",
+            ])
+            .is_err(),
+            "--declare and --resolve must be mutually exclusive"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "cortex",
+                "adr",
+                "conflict",
+                "ADR-0001",
+                "ADR-0002",
+                "--reason",
+                "missing mode",
+            ])
+            .is_err(),
+            "one of --declare or --resolve must be required"
+        );
 
         let boot = Cli::try_parse_from([
             "cortex",

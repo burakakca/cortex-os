@@ -224,7 +224,7 @@ fn insert_supersedes_edge_scoped(
         },
     )?;
     rcu.apply_edge_mutation(&edge_rec);
-    // Preserve `amends ∩ supersedes == ∅` unconditionally when a `SUPERSEDES` edge is recorded.
+    // Preserve `SUPERSEDES > AMENDS > CONFLICTS_WITH` precedence unconditionally.
     let conflict_reason = format!("superseded by {} ({})", src_node.uid, edge_rec.edge_id);
     for dep_am in soft_deprecate_conflicting_amendment_in_tx(
         conn,
@@ -236,6 +236,15 @@ fn insert_supersedes_edge_scoped(
     )? {
         rcu.apply_amendment_mutation(&dep_am);
     }
+    let dep_conflicts = crate::db::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(
+        conn,
+        &src_node.namespace,
+        &src_node.uid,
+        dst_uid,
+        edge_ts,
+        &conflict_reason,
+    )?;
+    let _ = rcu.apply_edge_mutations(&dep_conflicts);
     Ok(true)
 }
 
@@ -403,6 +412,15 @@ pub fn sync_adr_amendments_authorized(
             "md_sync_frontmatter_amend",
         )?;
         rcu.apply_amendment_mutation(&rec);
+        let dep_conflicts = crate::db::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(
+            conn,
+            &src_node.namespace,
+            &src_node.uid,
+            &dst_node.uid,
+            edge_ts,
+            "superseded_by_frontmatter_amends",
+        )?;
+        let _ = rcu.apply_edge_mutations(&dep_conflicts);
         synced_count += 1;
     }
 

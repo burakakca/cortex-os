@@ -483,10 +483,11 @@ use crate::exocortex_cognitive::{
 
 pub use crate::exocortex_teach::{
     DEFAULT_TEACH_REVIEW_HORIZON_DAYS, DETERMINISTIC_TEACH_RELATED_COSINE_FLOOR,
-    NEURAL_TEACH_RELATED_COSINE_FLOOR, RelatedRuleCandidate, TeachRuleContext, TeachRuleError,
-    TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
-    execute_approve_teach_rule, execute_approve_teach_rule_with_options, execute_teach_rule,
-    execute_teach_rule_with_context, execute_teach_rule_with_options, validate_polarity_hint,
+    NEURAL_TEACH_RELATED_COSINE_FLOOR, RelatedRuleCandidate, TeachAdrUnitConflict,
+    TeachRuleContext, TeachRuleError, TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest,
+    TeachRuleResult, execute_approve_teach_rule, execute_approve_teach_rule_with_options,
+    execute_teach_rule, execute_teach_rule_with_context, execute_teach_rule_with_options,
+    validate_polarity_hint,
 };
 
 #[derive(Debug, Clone)]

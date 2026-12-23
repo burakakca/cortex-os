@@ -277,6 +277,7 @@ fn verify_stamped_adr_markdown_with_policy(
             valid_from,
             review_due: false,
             amended_by: Vec::new(),
+            conflicts_with: Vec::new(),
             last_reviewed_at: None,
             contest_status: None,
         },

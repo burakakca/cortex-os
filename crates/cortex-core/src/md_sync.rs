@@ -1121,7 +1121,7 @@ fn sync_markdown_file_readonly_inner(
                     rusqlite::params![namespace, uid, downgrade_ts, change_reason],
                 )?;
             }
-            let _ = crate::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+            let _ = crate::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
                 &tx,
                 namespace,
                 &uid,

@@ -192,6 +192,27 @@ fn dc6_revision_history_reads_node_and_edge_revisions_with_namespace_and_redacti
                 &att,
             )
             .unwrap();
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "NODE-A3".into(),
+                    namespace: "ws:ns_a".into(),
+                    node_type: NodeType::Decision,
+                    title: "Shareable Peer A3".into(),
+                    body: "SHAREABLE_PEER".into(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                },
+                &att,
+            )
+            .unwrap();
         // Deprecate NODE-A1 so `trg_nodes_archive_revision` writes a row to `node_revisions`.
         engine
             .deprecate_node_with_approval(
@@ -203,7 +224,8 @@ fn dc6_revision_history_reads_node_and_edge_revisions_with_namespace_and_redacti
             )
             .unwrap();
 
-        // Insert an edge and mutate it so `trg_edges_archive_revision` writes to `edge_revisions`.
+        // Insert a LocalOnly-incident edge (EDGE-A1) and a Shareable<->Shareable edge (EDGE-A2),
+        // then mutate both so `trg_edges_archive_revision` writes rows to `edge_revisions`.
         engine
             .insert_edge(&NewEdge {
                 edge_id: "EDGE-A1".into(),
@@ -216,32 +238,85 @@ fn dc6_revision_history_reads_node_and_edge_revisions_with_namespace_and_redacti
                 updated_at: "2026-01-01T00:00:00Z".into(),
             })
             .unwrap();
+        engine
+            .insert_edge(&NewEdge {
+                edge_id: "EDGE-A2".into(),
+                src_uid: "NODE-A2".into(),
+                dst_uid: "NODE-A3".into(),
+                relation: EdgeRelation::ConflictsWith,
+                weight: 1.0,
+                stage_status: StageStatus::Active,
+                valid_from: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
         let conn = engine.cortex_pool().acquire().unwrap();
         conn.execute(
             "UPDATE edges
              SET weight = 0.5, valid_from = '2026-01-03T00:00:00Z',
-                 change_reason = 'reweighted in dc6 test', updated_at = '2026-01-03T00:00:00Z'
+                 change_reason = 'local-only secret conflict reason', updated_at = '2026-01-03T00:00:00Z'
              WHERE edge_id = 'EDGE-A1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE edges
+             SET stage_status = 'DEPRECATED', valid_from = '2026-01-04T00:00:00Z',
+                 change_reason = 'resolved shareable conflict', updated_at = '2026-01-04T00:00:00Z'
+             WHERE edge_id = 'EDGE-A2'",
             [],
         )
         .unwrap();
     }
 
     let store = AdminReadStore::open(&cortex_db, None, None).unwrap();
+    // Under H12 redaction (`redact_local_only_body = true`), EDGE-A1 (incident to LocalOnly NODE-A1)
+    // is omitted completely while shareable EDGE-A2 remains visible.
     let revs_a = store
         .list_entity_revisions_for_namespace(Some("ws:ns_a"), None, true, 50)
         .unwrap();
-    assert_eq!(revs_a.len(), 2, "expected 1 node revision + 1 edge revision");
+    assert_eq!(revs_a.len(), 2, "expected 1 shareable edge revision + 1 redacted node revision");
     assert_eq!(revs_a[0].entity_kind, "edge");
-    assert_eq!(revs_a[0].entity_id, "EDGE-A1");
-    assert_eq!(revs_a[0].change_reason, "reweighted in dc6 test");
+    assert_eq!(revs_a[0].entity_id, "EDGE-A2");
+    assert_eq!(revs_a[0].sensitivity.as_deref(), Some("shareable"));
+    assert_eq!(revs_a[0].change_reason, "resolved shareable conflict");
     assert_eq!(revs_a[1].entity_kind, "node");
     assert_eq!(revs_a[1].entity_id, "NODE-A1");
     assert_eq!(revs_a[1].title_or_relation, REDACTED_LOCAL_ONLY_BODY);
     assert_eq!(revs_a[1].body_or_weight, REDACTED_LOCAL_ONLY_BODY);
     assert_eq!(revs_a[1].change_reason, REDACTED_LOCAL_ONLY_BODY);
 
-    // Unredacted local query exposes archived node title, body, and change_reason.
+    // Direct `--entity-id` probe for LocalOnly-incident edge yields 0 rows under H12 redaction
+    // across both namespace-scoped and unscoped (`None`) queries (zero existence oracle).
+    assert!(
+        store
+            .list_entity_revisions_for_namespace(Some("ws:ns_a"), Some("EDGE-A1"), true, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_entity_revisions_for_namespace(None, Some("EDGE-A1"), true, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Unredacted local query (`redact_local_only_body = false`) exposes both EDGE-A1 and EDGE-A2
+    // across scoped and unscoped queries, plus archived node fields.
+    let all_unredacted = store
+        .list_entity_revisions_for_namespace(None, None, false, 50)
+        .unwrap();
+    assert!(all_unredacted.iter().any(|r| {
+        r.entity_kind == "edge"
+            && r.entity_id == "EDGE-A1"
+            && r.sensitivity.as_deref() == Some("local_only")
+            && r.change_reason == "local-only secret conflict reason"
+    }));
+    assert!(all_unredacted.iter().any(|r| {
+        r.entity_kind == "edge"
+            && r.entity_id == "EDGE-A2"
+            && r.sensitivity.as_deref() == Some("shareable")
+    }));
     let node_only = store
         .list_entity_revisions_for_namespace(Some("ws:ns_a"), Some("NODE-A1"), false, 50)
         .unwrap();

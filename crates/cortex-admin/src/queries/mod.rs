@@ -448,16 +448,24 @@ impl AdminReadStore {
         }
 
         if sqlite_table_exists(&conn, "edge_revisions")? {
+            let redact_flag: i64 = if redact_local_only_body { 1 } else { 0 };
             let mut stmt = if ns_opt.is_some() {
                 conn.prepare(
                     "SELECT e.namespace, r.edge_id, r.rev_seq, r.relation, r.weight,
                             r.stage_status, r.valid_from, r.valid_until, r.wal_seq,
-                            r.change_reason, r.archived_at
+                            r.change_reason, r.archived_at,
+                            COALESCE(s.sensitivity, 'local_only'),
+                            COALESCE(d.sensitivity, 'local_only')
                      FROM edge_revisions r
                      INNER JOIN edges e ON e.edge_id = r.edge_id
+                     LEFT JOIN nodes s ON s.namespace = e.namespace AND s.uid = e.src_uid
+                     LEFT JOIN nodes d ON d.namespace = e.namespace AND d.uid = e.dst_uid
                      WHERE (e.namespace = ?1
                             OR (LENGTH(e.namespace) > LENGTH(?1) + 2
                                 AND SUBSTR(e.namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                       AND (?4 = 0 OR (e.edge_id IS NOT NULL
+                                   AND s.sensitivity IN ('public', 'shareable')
+                                   AND d.sensitivity IN ('public', 'shareable')))
                        AND (?2 IS NULL OR r.edge_id = ?2)
                      ORDER BY r.archived_at DESC, r.wal_seq DESC, r.rev_seq DESC
                      LIMIT ?3",
@@ -466,18 +474,38 @@ impl AdminReadStore {
                 conn.prepare(
                     "SELECT COALESCE(e.namespace, ''), r.edge_id, r.rev_seq, r.relation, r.weight,
                             r.stage_status, r.valid_from, r.valid_until, r.wal_seq,
-                            r.change_reason, r.archived_at
+                            r.change_reason, r.archived_at,
+                            COALESCE(s.sensitivity, 'local_only'),
+                            COALESCE(d.sensitivity, 'local_only')
                      FROM edge_revisions r
                      LEFT JOIN edges e ON e.edge_id = r.edge_id
+                     LEFT JOIN nodes s ON s.namespace = e.namespace AND s.uid = e.src_uid
+                     LEFT JOIN nodes d ON d.namespace = e.namespace AND d.uid = e.dst_uid
                      WHERE (?1 IS NULL OR 1 = 1)
+                       AND (?4 = 0 OR (e.edge_id IS NOT NULL
+                                   AND s.sensitivity IN ('public', 'shareable')
+                                   AND d.sensitivity IN ('public', 'shareable')))
                        AND (?2 IS NULL OR r.edge_id = ?2)
                      ORDER BY r.archived_at DESC, r.wal_seq DESC, r.rev_seq DESC
                      LIMIT ?3",
                 )?
             };
             let edge_rows = stmt
-                .query_map(params![ns_opt, id_opt, cap_i64], |r| {
+                .query_map(params![ns_opt, id_opt, cap_i64, redact_flag], |r| {
                     let weight: f64 = r.get(4)?;
+                    let src_sens: String = r.get(11)?;
+                    let dst_sens: String = r.get(12)?;
+                    let eff_sens = if src_sens.eq_ignore_ascii_case("local_only")
+                        || dst_sens.eq_ignore_ascii_case("local_only")
+                    {
+                        "local_only"
+                    } else if src_sens.eq_ignore_ascii_case("shareable")
+                        || dst_sens.eq_ignore_ascii_case("shareable")
+                    {
+                        "shareable"
+                    } else {
+                        "public"
+                    };
                     Ok(AdminEntityRevisionItem {
                         entity_kind: "edge".to_string(),
                         entity_id: r.get(1)?,
@@ -487,7 +515,7 @@ impl AdminReadStore {
                         body_or_weight: format!("{weight:.3}"),
                         epistemic_status: None,
                         stage_status: r.get(5)?,
-                        sensitivity: None,
+                        sensitivity: Some(eff_sens.to_string()),
                         valid_from: r.get(6)?,
                         valid_until: r.get(7)?,
                         wal_seq: r.get(8)?,

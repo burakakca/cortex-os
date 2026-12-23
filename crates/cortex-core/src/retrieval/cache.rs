@@ -171,7 +171,7 @@ impl QueryLruCache {
     /// `CortexEngine::set_decision_head` swaps the active classifier) so concurrent in-flight
     /// recalls started under a previous head cannot repopulate stale entries, while preserving
     /// expensive passage embedding caches.
-    pub(crate) fn clear_recall_responses(&self) {
+    pub fn clear_recall_responses(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.recall_generation.fetch_add(1, Ordering::AcqRel);
         guard.0.clear();

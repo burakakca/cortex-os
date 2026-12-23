@@ -413,6 +413,23 @@ impl CortexCoreBackend {
                 };
             let related_candidates = tag_candidates(res.related_candidates);
             let overlapping_axioms = tag_candidates(res.overlapping_axioms);
+            let adr_unit_conflicts = res
+                .adr_unit_conflicts
+                .into_iter()
+                .map(|c| {
+                    let sens = snap
+                        .find_live_node_in_namespace(authorized_namespace, &c.uid)
+                        .map(|n| n.sensitivity.as_str().to_string())
+                        .unwrap_or_else(|| Sensitivity::LocalOnly.as_str().to_string());
+                    crate::ipc::TeachAdrUnitConflictDto {
+                        uid: c.uid,
+                        title: c.title,
+                        dimension: c.dimension,
+                        detail: c.detail,
+                        sensitivity: Some(sens),
+                    }
+                })
+                .collect();
             Ok(TeachRuleResponse {
                 staged_uid: res.node.uid,
                 mutation_id: res.mutation_id,
@@ -424,6 +441,7 @@ impl CortexCoreBackend {
                 polarity_hint: res.polarity_hint,
                 related_candidates,
                 overlapping_axioms,
+                adr_unit_conflicts,
             })
         })
     }
@@ -514,6 +532,15 @@ impl CortexCoreBackend {
                     }
                     if !d.amended_by.is_empty() {
                         tags.push(format!("[amended_by={}]", d.amended_by.join(",")));
+                    }
+                    if !d.conflicts_with.is_empty() {
+                        let cf = cortex_core::format_conflicts_with_attr_xml_escaped(
+                            &d.conflicts_with,
+                            cortex_core::MAX_CONFLICTS_WITH_ATTR_BYTES,
+                        );
+                        if !cf.is_empty() {
+                            tags.push(format!("[conflicts_with={cf}]"));
+                        }
                     }
                     let tag_prefix = if tags.is_empty() {
                         String::new()

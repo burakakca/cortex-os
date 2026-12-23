@@ -106,6 +106,7 @@ pub fn apply_verified_lifecycle_veto_h8(
 
     let mut did_transition = false;
     let mut dep_ams: Vec<AdrAmendmentRecord> = Vec::new();
+    let mut dep_conflicts: Vec<crate::schema::EdgeRecord> = Vec::new();
     let dep_reason = matched
         .entry
         .reason
@@ -164,15 +165,16 @@ pub fn apply_verified_lifecycle_veto_h8(
              WHERE namespace = ?1 AND uid = ?2",
             rusqlite::params![namespace, uid, veto_ts],
         )?;
-        dep_ams.extend(
-            crate::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+        let retired =
+            crate::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
                 &tx,
                 namespace,
                 uid,
                 &veto_ts,
                 &dep_reason,
-            )?,
-        );
+            )?;
+        dep_ams.extend(retired.deprecated_amendments);
+        dep_conflicts.extend(retired.deprecated_conflict_edges);
         current = db::get_node_by_namespace_and_uid(&tx, namespace, uid)?
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         did_transition = true;
@@ -183,14 +185,28 @@ pub fn apply_verified_lifecycle_veto_h8(
     } else {
         now_iso.to_string()
     };
-    let (new_edge, sup_dep_ams, needs_pass2) = try_link_lifecycle_superseded_by_in_tx(
+    if !did_transition {
+        let retired =
+            crate::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
+                &tx,
+                namespace,
+                uid,
+                &meta_ts,
+                "lifecycle_veto_h8_link_cleanup",
+            )?;
+        dep_ams.extend(retired.deprecated_amendments);
+        dep_conflicts.extend(retired.deprecated_conflict_edges);
+    }
+    let link_res = try_link_lifecycle_superseded_by_in_tx(
         &tx,
         namespace,
         uid,
         matched.entry.superseded_by.as_deref(),
         &meta_ts,
     )?;
-    dep_ams.extend(sup_dep_ams);
+    dep_ams.extend(link_res.dep_ams);
+    dep_conflicts.extend(link_res.dep_conflicts);
+    let needs_pass2 = link_res.needs_pass2;
 
     let effective_kind = matched
         .entry
@@ -209,7 +225,15 @@ pub fn apply_verified_lifecycle_veto_h8(
     )?;
     tx.commit()?;
 
-    apply_deprecated_rcu_updates(conn, rcu, &current, new_edge, dep_ams, meta_opt.as_ref())?;
+    apply_deprecated_rcu_updates(
+        conn,
+        rcu,
+        &current,
+        link_res.new_edge,
+        dep_ams,
+        &dep_conflicts,
+        meta_opt.as_ref(),
+    )?;
 
     if did_transition && let Some(audit_path) = audit_ledger_path {
         let ledger = AuditLedgerStore::open(audit_path)?;

@@ -13,6 +13,10 @@ pub const MAX_GRAPH_DEGREE: usize = 32;
 /// RRF weight applied to 2-hop graph neighbors so transitive links augment direct semantic/lexical
 /// hits instead of matching rank-1 direct hits (`P1.2`).
 pub const GRAPH_RRF_WEIGHT: f64 = 0.35;
+/// Bounded 1-hop `CONFLICTS_WITH` co-recall caps and RRF weight (`ADR-20261223-63CB25`).
+pub const MAX_CONFLICT_CO_RECALL_PER_SEED: usize = 2;
+pub const MAX_CONFLICT_CO_RECALL_TOTAL: usize = 4;
+pub const CONFLICT_RRF_WEIGHT: f64 = 0.25;
 
 /// Parameterless Reciprocal Rank Fusion (`k = 60`, unweighted sum across ranked lists).
 /// Each input slice is an ordered list of candidate `uid`s (`index 0 == 1-based rank 1`).
@@ -138,10 +142,54 @@ pub(super) fn append_amending_source_nodes(
     }
 }
 
+/// Append up to [`MAX_CONFLICT_CO_RECALL_PER_SEED`] per seed and [`MAX_CONFLICT_CO_RECALL_TOTAL`]
+/// total active, live-recallable, `H12`-egress-allowed 1-hop `CONFLICTS_WITH` peer ADRs into
+/// `node_lookup` and `conflict_ranked` (`CONFLICT_RRF_WEIGHT = 0.25x`).
+pub(super) fn append_conflicting_peer_nodes(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    seed_uids: &[String],
+    node_lookup: &mut HashMap<String, IndexedNode>,
+    conflict_ranked: &mut Vec<String>,
+) {
+    if seed_uids.is_empty() || snap.edges_by_id.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = conflict_ranked.iter().cloned().collect();
+    let mut total_added = 0usize;
+    for seed_uid in seed_uids {
+        if total_added >= MAX_CONFLICT_CO_RECALL_TOTAL {
+            break;
+        }
+        let mut per_seed_added = 0usize;
+        for (_, peer) in snap.active_conflicting_peers_for(namespace, seed_uid, effective_egress) {
+            if per_seed_added >= MAX_CONFLICT_CO_RECALL_PER_SEED
+                || total_added >= MAX_CONFLICT_CO_RECALL_TOTAL
+            {
+                break;
+            }
+            if !peer.is_live_recallable()
+                || !peer.sensitivity.is_allowed_for_egress(effective_egress)
+            {
+                continue;
+            }
+            let uid = peer.uid.clone();
+            node_lookup.entry(uid.clone()).or_insert(peer);
+            if seen.insert(uid.clone()) {
+                conflict_ranked.push(uid);
+                per_seed_added += 1;
+                total_added += 1;
+            }
+        }
+    }
+}
+
 /// Bounded `2-hop` graph expansion (`max_degree = 32`) over `ActiveSnapshot` adjacency lists,
-/// relation-aware so outgoing `SUPERSEDES` edges never pull superseded targets back into active
-/// recall while incoming `SUPERSEDES` edges surface active replacements, sorted deterministically
-/// by `(weight DESC, canonical valid_from DESC, wal_seq DESC, uid ASC)`.
+/// excluding outgoing `SUPERSEDES` and bidirectional `CONFLICTS_WITH` (handled strictly as
+/// bounded 1-hop co-recall), pre-filtering liveness and `H12` egress visibility BEFORE consuming
+/// neighbor degree budgets, and sorting deterministically by
+/// `(weight DESC, canonical valid_from DESC, wal_seq DESC, uid ASC)`.
 pub fn expand_2hop_neighbors(
     snap: &ActiveSnapshot,
     seed_uids: &[String],
@@ -174,7 +222,11 @@ pub fn expand_2hop_neighbors(
             .map(|edges| {
                 edges
                     .iter()
-                    .filter(|e| e.namespace == namespace && e.relation != EdgeRelation::Supersedes)
+                    .filter(|e| {
+                        e.namespace == namespace
+                            && e.relation != EdgeRelation::Supersedes
+                            && e.relation != EdgeRelation::ConflictsWith
+                    })
                     .map(|e| {
                         let (vf, ws) = recency_key(e.dst_uid.as_str());
                         (sanitize_weight(e.weight), vf, ws, e.dst_uid.as_str())
@@ -195,7 +247,9 @@ pub fn expand_2hop_neighbors(
             .map(|edges| {
                 edges
                     .iter()
-                    .filter(|e| e.namespace == namespace)
+                    .filter(|e| {
+                        e.namespace == namespace && e.relation != EdgeRelation::ConflictsWith
+                    })
                     .map(|e| {
                         let (vf, ws) = recency_key(e.src_uid.as_str());
                         (sanitize_weight(e.weight), vf, ws, e.src_uid.as_str())
@@ -210,7 +264,7 @@ pub fn expand_2hop_neighbors(
                 .then_with(|| a.3.cmp(b.3))
         });
 
-        let mut selected: Vec<&str> = Vec::with_capacity(out_budget + in_budget);
+        let mut selected: Vec<IndexedNode> = Vec::with_capacity(out_budget + in_budget);
         let mut picked_local: HashSet<&str> = HashSet::with_capacity(out_budget + in_budget);
 
         let mut out_taken = 0usize;
@@ -218,8 +272,15 @@ pub fn expand_2hop_neighbors(
             if out_taken >= out_budget {
                 break;
             }
-            if !visited.contains(nb_uid) && picked_local.insert(nb_uid) {
-                selected.push(nb_uid);
+            if visited.contains(nb_uid) || picked_local.contains(nb_uid) {
+                continue;
+            }
+            if let Some(node) = snap.find_live_node_in_namespace(namespace, nb_uid)
+                && node.is_live_recallable()
+                && node.sensitivity.is_allowed_for_egress(effective_egress)
+            {
+                picked_local.insert(nb_uid);
+                selected.push(node.clone());
                 out_taken += 1;
             }
         }
@@ -229,26 +290,160 @@ pub fn expand_2hop_neighbors(
             if in_taken >= in_budget {
                 break;
             }
-            if !visited.contains(nb_uid) && picked_local.insert(nb_uid) {
-                selected.push(nb_uid);
-                in_taken += 1;
-            }
-        }
-
-        for nb_uid in selected {
-            if visited.contains(nb_uid) {
+            if visited.contains(nb_uid) || picked_local.contains(nb_uid) {
                 continue;
             }
-            visited.insert(nb_uid.to_string());
             if let Some(node) = snap.find_live_node_in_namespace(namespace, nb_uid)
                 && node.is_live_recallable()
                 && node.sensitivity.is_allowed_for_egress(effective_egress)
             {
-                expanded.push(node.clone());
+                picked_local.insert(nb_uid);
+                selected.push(node.clone());
+                in_taken += 1;
+            }
+        }
+
+        for node in selected {
+            if visited.insert(node.uid.clone()) {
                 queue.push_back((node.uid.clone(), hop + 1));
+                expanded.push(node);
             }
         }
     }
 
     expanded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rcu::{IndexedEdge, RcuIndex};
+    use crate::schema::{
+        EdgeRecord, EpistemicStatus, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
+    };
+
+    fn make_node(ns: &str, rowid: i64, uid: &str, sens: Sensitivity) -> IndexedNode {
+        IndexedNode::from_record(&NodeRecord {
+            rowid_id: rowid,
+            uid: uid.to_string(),
+            namespace: ns.to_string(),
+            node_type: NodeType::Decision,
+            title: format!("Title {uid}"),
+            body: format!("Body {uid}"),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: sens,
+            model_id: "det".into(),
+            rev_seq: 1,
+            wal_seq: rowid as u64 as i64,
+            valid_from: "2026-06-01T00:00:00Z".into(),
+            valid_until: None,
+            origin_trace_id: None,
+            review_horizon_days: 180,
+            change_reason: None,
+            created_at: "2026-06-01T00:00:00Z".into(),
+            updated_at: "2026-06-01T00:00:00Z".into(),
+        })
+    }
+
+    #[test]
+    fn expand_2hop_h12_hidden_edges_do_not_starve_visible_neighbor_and_exclude_conflicts_with() {
+        let rcu = RcuIndex::new("det");
+        let ns = "ws:graph-h12";
+        let vec = vec![0.0f32; 384];
+        rcu.upsert_node(
+            None,
+            make_node(ns, 1, "ADR-SEED", Sensitivity::Shareable),
+            vec.clone(),
+            "2026-06-01T00:00:00Z",
+        )
+        .unwrap();
+        let mut edges = Vec::new();
+        // 18 higher-weight `LocalOnly` DEPENDS_ON neighbors that must NOT consume `out_budget=16`.
+        for i in 1..=18 {
+            let uid = format!("ADR-LOCAL-{i:02}");
+            rcu.upsert_node(
+                None,
+                make_node(ns, 10 + i, &uid, Sensitivity::LocalOnly),
+                vec.clone(),
+                "2026-06-01T00:00:00Z",
+            )
+            .unwrap();
+            edges.push(EdgeRecord {
+                edge_id: format!("E-LOC-{i:02}"),
+                namespace: ns.into(),
+                src_uid: "ADR-SEED".into(),
+                dst_uid: uid,
+                relation: EdgeRelation::DependsOn,
+                weight: 10.0,
+                stage_status: StageStatus::Active,
+                rev_seq: 1,
+                wal_seq: 100 + i,
+                valid_from: "2026-06-01T00:00:00Z".into(),
+                valid_until: None,
+                change_reason: None,
+                updated_at: "2026-06-01T00:00:00Z".into(),
+            });
+        }
+        // Lower-weight `Shareable` neighbor MUST still be expanded under `cloud_llm`.
+        rcu.upsert_node(
+            None,
+            make_node(ns, 50, "ADR-VISIBLE", Sensitivity::Shareable),
+            vec.clone(),
+            "2026-06-01T00:00:00Z",
+        )
+        .unwrap();
+        edges.push(EdgeRecord {
+            edge_id: "E-VIS".into(),
+            namespace: ns.into(),
+            src_uid: "ADR-SEED".into(),
+            dst_uid: "ADR-VISIBLE".into(),
+            relation: EdgeRelation::DependsOn,
+            weight: 0.5,
+            stage_status: StageStatus::Active,
+            rev_seq: 1,
+            wal_seq: 200,
+            valid_from: "2026-06-01T00:00:00Z".into(),
+            valid_until: None,
+            change_reason: None,
+            updated_at: "2026-06-01T00:00:00Z".into(),
+        });
+        // `CONFLICTS_WITH` peer MUST NOT be traversed by `expand_2hop_neighbors`.
+        rcu.upsert_node(
+            None,
+            make_node(ns, 60, "ADR-CONF-PEER", Sensitivity::Shareable),
+            vec,
+            "2026-06-01T00:00:00Z",
+        )
+        .unwrap();
+        edges.push(EdgeRecord {
+            edge_id: "E-CONF".into(),
+            namespace: ns.into(),
+            src_uid: "ADR-SEED".into(),
+            dst_uid: "ADR-CONF-PEER".into(),
+            relation: EdgeRelation::ConflictsWith,
+            weight: 100.0,
+            stage_status: StageStatus::Active,
+            rev_seq: 1,
+            wal_seq: 201,
+            valid_from: "2026-06-01T00:00:00Z".into(),
+            valid_until: None,
+            change_reason: None,
+            updated_at: "2026-06-01T00:00:00Z".into(),
+        });
+        let _ = rcu.apply_edge_mutations(&edges);
+        let snap = rcu.load_snapshot();
+        let _keep: Option<&IndexedEdge> = snap.edges_by_id.get("E-VIS");
+
+        let out = expand_2hop_neighbors(
+            &snap,
+            &["ADR-SEED".to_string()],
+            ns,
+            "cloud_llm",
+            MAX_GRAPH_DEGREE,
+        );
+        let uids: Vec<&str> = out.iter().map(|n| n.uid.as_str()).collect();
+        assert_eq!(uids, vec!["ADR-VISIBLE"]);
+    }
 }

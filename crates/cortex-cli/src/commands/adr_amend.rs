@@ -559,6 +559,10 @@ where
             );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
+        if let Err(msg) = cortex_core::conflicts_ops::ensure_no_active_conflict_between(&conn, &by_node.namespace, &by_node.uid, &old_node.uid) {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
 
         // Extract scope strictly from updated in-memory `next_raw` (`exclude_path_globs` NEVER narrows RBAC).
         let (file_globs, file_risk_tags, file_is_high_risk, file_is_constitutional) =
@@ -704,6 +708,10 @@ where
                 eprintln!(
                     "AMENDS_SUPERSEDES_CONFLICT: `{by_trimmed}` has an active SUPERSEDES edge to `{old_trimmed}`"
                 );
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+            if let Err(msg) = cortex_core::conflicts_ops::ensure_no_active_conflict_between(&tx, &by_node.namespace, &by_node.uid, &old_node.uid) {
+                eprintln!("{msg}");
                 return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
             }
             let rec = match upsert_adr_amendment_active(
@@ -1172,7 +1180,7 @@ mod tests {
                 file: None,
                 reason: None,
                 signer: Some("sec".into()),
-                sign_key: Some(sec_k),
+                sign_key: Some(sec_k.clone()),
                 workspace: Some(ws.clone()),
                 explicit_db: Some(db.clone()),
                 emit_json: false,
@@ -1181,6 +1189,65 @@ mod tests {
         );
         assert_eq!(
             rc_sup_conflict,
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        );
+        // Active CONFLICTS_WITH collision rejected on DB sync (`AMENDS_CONFLICTS_WITH_COLLISION`).
+        {
+            let engine = CortexEngine::open(&db, None, None, None, 2).unwrap();
+            let att = cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "sec".into(),
+            };
+            let n_cf = engine
+                .insert_node_attested(
+                    &cortex_core::NewNode {
+                        uid: "ADR-CF-TGT".into(),
+                        namespace: ns.clone(),
+                        node_type: NodeType::Decision,
+                        title: "Conflicting Target".into(),
+                        body: "Conflicting policy.".into(),
+                        reversibility: cortex_core::Reversibility::TwoWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(cortex_core::Sensitivity::Shareable),
+                        model_id: None,
+                        valid_from: "2026-12-22T10:00:00Z".into(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(90),
+                        created_at: "2026-12-22T10:00:00Z".into(),
+                    },
+                    &att,
+                )
+                .unwrap();
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let n_by = cortex_core::db::nodes::get_node_by_namespace_and_uid(&conn, &ns, "ADR-0012")
+                .unwrap()
+                .unwrap();
+            let _ = cortex_core::conflicts_ops::upsert_conflict_edge_active_in_tx(
+                &conn,
+                &ns,
+                &n_by,
+                &n_cf,
+                "2026-12-22T10:06:00Z",
+                "active conflict",
+            )
+            .unwrap();
+        }
+        let rc_cf_conflict = cmd_adr_amend_verified(
+            AdrAmendParams {
+                old_uid: "ADR-CF-TGT".into(),
+                by_uid: "ADR-0012".into(),
+                file: None,
+                reason: None,
+                signer: Some("sec".into()),
+                sign_key: Some(sec_k),
+                workspace: Some(ws.clone()),
+                explicit_db: Some(db.clone()),
+                emit_json: false,
+            },
+            |_, _| Ok("tty_pin_verified".into()),
+        );
+        assert_eq!(
+            rc_cf_conflict,
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         );
 

@@ -189,6 +189,7 @@ impl CortexCoreBackend {
                     valid_from,
                     review_due: h.review_due,
                     amended_by: h.amended_by,
+                    conflicts_with: h.conflicts_with,
                     last_reviewed_at: h.last_reviewed_at,
                     contest_status: h.contest_status,
                 };
@@ -322,6 +323,11 @@ impl CortexCoreBackend {
                         &rule.uid,
                         effective_egress,
                     );
+                    let conflicts_with = snap.resolve_conflicts_with_for(
+                        &params.namespace,
+                        &rule.uid,
+                        effective_egress,
+                    );
                     active_nodes.push(RecallNodeItem {
                         uid: rule.uid,
                         node_type: rule.node_type.as_str().to_string(),
@@ -334,6 +340,7 @@ impl CortexCoreBackend {
                         valid_from,
                         review_due: rule.review_due,
                         amended_by,
+                        conflicts_with,
                         last_reviewed_at: rule.last_reviewed_at,
                         contest_status: rule.contest_status,
                     });

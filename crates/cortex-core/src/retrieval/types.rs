@@ -49,6 +49,8 @@ pub struct RecallNodeHit {
     pub stage1_incomplete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub amended_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts_with: Vec<String>,
 }
 
 impl RecallNodeHit {

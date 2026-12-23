@@ -20,7 +20,7 @@ use crate::serve::{
     monotonic_iso8601_after, monotonic_iso8601_utc, AuthenticatedSession, CortexCoreBackend,
     DaemonState,
 };
-use cortex_core::db::{apply_promotion_outcome_to_rcu, record_hitl_approval};
+use cortex_core::db::record_hitl_approval;
 use cortex_core::GovernanceVerdict;
 use rusqlite::TransactionBehavior;
 use std::path::Path;
@@ -471,13 +471,16 @@ pub fn handle_promote_commit_with_backend(
 
     let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
     if action_raw == "PROMOTE_TEACH_RULE" {
-        if let Some(ref po) = applied.promotion_outcome {
-            let _ = apply_promotion_outcome_to_rcu(
+        if let Some(ref po) = applied.promotion_outcome
+            && cortex_core::db::apply_promotion_outcome_to_rcu_checked(
                 Some(&conn),
                 engine.rcu(),
                 engine.embedder().as_ref(),
                 po,
-            );
+            )
+            .unwrap_or(false)
+        {
+            engine.cache().clear_recall_responses();
         }
     } else if action_raw == "DEPRECATE" || action_raw == "ARCHIVE" {
         let _ = engine.rcu().mark_deprecated_in_namespace(
@@ -488,6 +491,9 @@ pub fn handle_promote_commit_with_backend(
             updated.wal_seq.max(0) as u64,
             &apply_ts,
         );
+        if engine.rcu().advance_wal_seq_checked(updated.wal_seq.max(0) as u64) {
+            engine.cache().clear_recall_responses();
+        }
     }
     let _ = engine.persist_snapshot();
     let superseded_uid = applied

@@ -32,6 +32,13 @@ pub(super) fn compute_uid_key_and_hash(canonical_ws: &Path, item: &RecallNodeIte
         h.update(ab.as_bytes());
         h.update(b"\x1f");
     }
+    if !item.conflicts_with.is_empty() {
+        h.update(b"cortex-dedup-conflicts-with-v1\0");
+        for cw in &item.conflicts_with {
+            h.update(cw.as_bytes());
+            h.update(b"\x1e");
+        }
+    }
     (uid_key, h.finalize().to_hex().as_str()[..32].to_string())
 }
 

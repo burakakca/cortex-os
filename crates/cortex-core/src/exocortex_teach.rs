@@ -83,6 +83,16 @@ impl From<io::Error> for TeachRuleError {
     }
 }
 
+/// Active verified ADR physical-unit conflict hint returned by `cortex_teach_rule`
+/// (`ADR-20261223-63CB25`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeachAdrUnitConflict {
+    pub uid: String,
+    pub title: String,
+    pub dimension: String,
+    pub detail: String,
+}
+
 /// Top-K verified rule similarity hint returned by `cortex_teach_rule` and stored in
 /// `pending_hitl_mutations.related_candidates_json` (`ADR-0009` §3.1, §4.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +156,11 @@ pub struct TeachRuleResult {
     /// `related_candidates` (`DF-314-30`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlapping_axioms: Vec<RelatedRuleCandidate>,
+    /// Active verified `NodeType::Decision` ADRs whose normative physical-unit (`ms`/`B`) clauses
+    /// contradict the taught rule (`H12`-filtered for egress; full local matches persisted in
+    /// `related_candidates_json` for `/dev/tty` `cortex approve`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adr_unit_conflicts: Vec<TeachAdrUnitConflict>,
 }
 
 /// Alias preserving naming alignment with `ADR-0009` / Phase 2 design docs.
@@ -338,19 +353,38 @@ pub fn execute_teach_rule_with_context(
             overlapping_axioms: Vec::new(),
         },
     };
+    let (persisted_adr_unit_conflicts, returned_adr_unit_conflicts) = scan_active_adr_unit_conflicts(
+        rcu,
+        ns,
+        &uid,
+        supersedes_uid_clean.as_deref(),
+        req.title,
+        req.body,
+        ctx.egress_mode,
+    );
     let mut persisted_evidence: Vec<crate::db::ShadowRelatedEvidence> = Vec::with_capacity(
         scan.persisted_overlapping_axioms
             .len()
+            .saturating_add(persisted_adr_unit_conflicts.len())
             .saturating_add(scan.persisted_local_candidates.len()),
     );
-    // Persist governance-critical constitutional overlaps first so terminal & TUI review views
-    // surface axiom conflicts ahead of verified-rule truncation caps.
+    // Persist governance-critical constitutional overlaps and active-ADR unit conflicts first so
+    // terminal & TUI review views surface them ahead of verified-rule truncation caps.
     for ax in &scan.persisted_overlapping_axioms {
         persisted_evidence.push(crate::db::ShadowRelatedEvidence {
             uid: ax.uid.clone(),
             title: ax.title.clone(),
             cosine: ax.cosine,
             kind: Some("constitutional".to_string()),
+            mutation_id: None,
+        });
+    }
+    for uc in &persisted_adr_unit_conflicts {
+        persisted_evidence.push(crate::db::ShadowRelatedEvidence {
+            uid: uc.uid.clone(),
+            title: format!("[unit {}: {}] {}", uc.dimension, uc.detail, uc.title),
+            cosine: 0.0,
+            kind: Some("adr_unit_conflict".to_string()),
             mutation_id: None,
         });
     }
@@ -465,7 +499,82 @@ pub fn execute_teach_rule_with_context(
         polarity_hint: polarity_hint.map(ToOwned::to_owned),
         related_candidates: scan.returned_candidates,
         overlapping_axioms: scan.overlapping_axioms,
+        adr_unit_conflicts: returned_adr_unit_conflicts,
     })
+}
+
+const MAX_TEACH_ADR_UNIT_CONFLICTS: usize = 4;
+const MAX_TEACH_UNIT_CLAUSES_PER_NODE: usize = 32;
+
+/// Unconditionally scan live recallable `Active` + `HumanVerified` + `NodeType::Decision` ADRs
+/// across BOTH `snap.nodes` and `snap.delta` for deterministic physical-unit (`ms`/`B`) conflicts
+/// against the taught rule (skipping `exclude_uid` and `supersedes_uid`), returning
+/// `(persisted_local_matches, egress_visible_matches)`.
+fn scan_active_adr_unit_conflicts(
+    rcu: &RcuIndex,
+    namespace: &str,
+    exclude_uid: &str,
+    supersedes_uid: Option<&str>,
+    title: &str,
+    body: &str,
+    egress_mode: &str,
+) -> (Vec<TeachAdrUnitConflict>, Vec<TeachAdrUnitConflict>) {
+    let taught_clauses = crate::adr_health::extract_unit_bearing_clauses_for_node(
+        NodeType::Rule,
+        title,
+        body,
+        MAX_TEACH_UNIT_CLAUSES_PER_NODE,
+    );
+    if taught_clauses.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let effective_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
+    let snap = rcu.load_snapshot();
+    let mut live_decisions =
+        crate::retrieval::collect_live_namespace_nodes(&snap, namespace, "strictly_local");
+    live_decisions.sort_by(|a, b| a.uid.cmp(&b.uid));
+
+    let mut persisted = Vec::new();
+    let mut returned = Vec::new();
+    for node in live_decisions {
+        if node.node_type != NodeType::Decision
+            || node.epistemic_status != EpistemicStatus::HumanVerified
+            || node.uid.eq_ignore_ascii_case(exclude_uid)
+            || supersedes_uid.is_some_and(|s| s.eq_ignore_ascii_case(&node.uid))
+        {
+            continue;
+        }
+        let adr_clauses = crate::adr_health::extract_unit_bearing_clauses_for_node(
+            node.node_type,
+            &node.title,
+            &node.body,
+            MAX_TEACH_UNIT_CLAUSES_PER_NODE,
+        );
+        let conflicts =
+            crate::adr_health::find_unit_conflicts_for_clauses(&taught_clauses, &adr_clauses);
+        if let Some((dim, detail)) = conflicts.into_iter().next() {
+            let item = TeachAdrUnitConflict {
+                uid: node.uid.clone(),
+                title: node.title.clone(),
+                dimension: dim.to_string(),
+                detail,
+            };
+            if persisted.len() < MAX_TEACH_ADR_UNIT_CONFLICTS {
+                persisted.push(item.clone());
+            }
+            if node.sensitivity.is_allowed_for_egress(effective_egress)
+                && returned.len() < MAX_TEACH_ADR_UNIT_CONFLICTS
+            {
+                returned.push(item);
+            }
+            if persisted.len() >= MAX_TEACH_ADR_UNIT_CONFLICTS
+                && returned.len() >= MAX_TEACH_ADR_UNIT_CONFLICTS
+            {
+                break;
+            }
+        }
+    }
+    (persisted, returned)
 }
 
 /// Stage a taught rule from MCP (`cortex_teach_rule`) with optional `supersedes_uid`,

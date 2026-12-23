@@ -26,7 +26,7 @@ const EDGE_SELECT_ACTIVE_SQL: &str = "\
     WHERE stage_status = 'ACTIVE'
     ORDER BY wal_seq ASC";
 
-fn map_edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeRecord> {
+pub(crate) fn map_edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeRecord> {
     let rel_raw: String = row.get(4)?;
     let stage_raw: String = row.get(6)?;
     let parse_err = |msg: String| {

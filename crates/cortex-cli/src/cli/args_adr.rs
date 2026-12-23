@@ -288,4 +288,43 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Declare or resolve a symmetric SQLite-local `CONFLICTS_WITH` edge between two active
+    /// `HUMAN_VERIFIED` Decision ADRs via `/dev/tty` human confirmation (`ADR-20261223-63CB25`).
+    Conflict(AdrConflictArgs),
+}
+
+/// Clap arguments for `cortex adr conflict <UID_A> <UID_B> (--declare | --resolve) --reason <TEXT>`.
+#[derive(Debug, Clone, Args)]
+#[command(group(
+    ArgGroup::new("conflict_mode")
+        .required(true)
+        .multiple(false)
+        .args(["declare", "resolve"])
+))]
+pub struct AdrConflictArgs {
+    /// First ADR UID (case-insensitively resolved to stored exact case in workspace namespace).
+    pub uid_a: String,
+    /// Second ADR UID (case-insensitively resolved to stored exact case in workspace namespace).
+    pub uid_b: String,
+    /// Declare an active symmetric `CONFLICTS_WITH` edge between the two ADRs.
+    #[arg(long)]
+    pub declare: bool,
+    /// Soft-deprecate (resolve) an active `CONFLICTS_WITH` edge between the two ADRs.
+    #[arg(long)]
+    pub resolve: bool,
+    /// Mandatory rationale recorded in `edge_revisions` and governance audit log.
+    #[arg(long)]
+    pub reason: String,
+    /// Maintainer signer ID from `_genesis/maintainers.toml` (required in team repos).
+    #[arg(long)]
+    pub signer: Option<String>,
+    /// Ed25519 SSH private key path used to sign the `cortex-adr-conflict-v1` preimage.
+    #[arg(long = "sign-key")]
+    pub sign_key: Option<PathBuf>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
 }

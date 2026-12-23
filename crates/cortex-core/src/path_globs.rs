@@ -536,6 +536,7 @@ mod tests {
             bullet_uncondensed_flags: Vec::new(),
             stage1_incomplete: false,
             amended_by: Vec::new(),
+            conflicts_with: Vec::new(),
             last_reviewed_at: None,
             contest_status: None,
         }
@@ -715,6 +716,7 @@ mod tests {
             bullet_uncondensed_flags: Vec::new(),
             stage1_incomplete: false,
             amended_by: Vec::new(),
+            conflicts_with: Vec::new(),
             last_reviewed_at: None,
             contest_status: None,
         };

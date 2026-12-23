@@ -102,6 +102,7 @@ impl HitEpistemicSignals {
         hit.review_due
             || hit.contest_status.as_deref() == Some("contested")
             || !hit.amended_by.is_empty()
+            || !hit.conflicts_with.is_empty()
             || !self.assumptions.is_empty()
             || !self.revisit_if.is_empty()
             || !self.drift_tags.is_empty()
@@ -111,6 +112,9 @@ impl HitEpistemicSignals {
         let mut labels = Vec::new();
         if hit.contest_status.as_deref() == Some("contested") {
             labels.push("CONTESTED".to_string());
+        }
+        if !hit.conflicts_with.is_empty() {
+            labels.push("conflicts_with".to_string());
         }
         if hit.review_due {
             labels.push("REVIEW_DUE".to_string());
@@ -205,6 +209,15 @@ pub fn format_hit_brief_with_signals(
         let clean = sanitize_single_line_label(&joined.join("; "), 120);
         if !clean.is_empty() {
             tags.push_str(&format!(" [amended_by={clean}]"));
+        }
+    }
+    if !h.conflicts_with.is_empty() {
+        let cf = crate::rcu::format_conflicts_with_attr_xml_escaped(
+            &h.conflicts_with,
+            crate::rcu::MAX_CONFLICTS_WITH_ATTR_BYTES,
+        );
+        if !cf.is_empty() {
+            tags.push_str(&format!(" [conflicts_with={cf}]"));
         }
     }
     let mut extra_parts: Vec<String> = Vec::new();
@@ -611,6 +624,7 @@ mod tests {
             bullet_uncondensed_flags: Vec::new(),
             stage1_incomplete: false,
             amended_by: vec!["ADR-AMEND-1".to_string()],
+            conflicts_with: Vec::new(),
             rrf_score: 0.9,
         };
         let sigs = HitEpistemicSignals {

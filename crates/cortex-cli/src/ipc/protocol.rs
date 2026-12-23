@@ -155,6 +155,18 @@ pub struct RelatedRuleCandidateDto {
     pub sensitivity: Option<String>,
 }
 
+/// Active verified ADR physical-unit conflict hint returned by `cortex_teach_rule`
+/// (`ADR-20261223-63CB25`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeachAdrUnitConflictDto {
+    pub uid: String,
+    pub title: String,
+    pub dimension: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeachRuleResponse {
     pub staged_uid: String,
@@ -172,6 +184,8 @@ pub struct TeachRuleResponse {
     pub related_candidates: Vec<RelatedRuleCandidateDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlapping_axioms: Vec<RelatedRuleCandidateDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adr_unit_conflicts: Vec<TeachAdrUnitConflictDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -444,6 +458,7 @@ mod tests {
                 cosine: 0.88,
                 sensitivity: Some("public".into()),
             }],
+            adr_unit_conflicts: Vec::new(),
         };
         let v5_resp_round: TeachRuleResponse =
             serde_json::from_str(&serde_json::to_string(&v5_resp).unwrap()).unwrap();

@@ -433,25 +433,11 @@ pub(super) fn commit_review_transition(
                         revocation_kind: input.next_entry.revocation_kind,
                     },
                 )?;
-                if !outcome.already_deprecated {
-                    engine
-                        .rcu()
-                        .mark_deprecated_in_namespace(
-                            None,
-                            &outcome.updated_node.namespace,
-                            &outcome.updated_node.uid,
-                            outcome.updated_node.rowid_id,
-                            outcome.updated_node.wal_seq.max(0) as u64,
-                            &outcome.apply_ts,
-                        )
-                        .map_err(|e| usage_err(format!("RCU deprecation failed: {e}")))?;
-                }
-                if let Some(edge) = outcome.inserted_edge.as_ref() {
-                    engine.rcu().apply_edge_mutation(edge);
-                }
-                for am in &outcome.deprecated_amendments {
-                    engine.rcu().apply_amendment_mutation(am);
-                }
+                super::adr_supersede_link::apply_revoke_outcome_to_rcu(
+                    engine.rcu(),
+                    &outcome,
+                    "RCU deprecation failed",
+                )?;
                 if let Some(meta) = upsert_adr_epistemic_lifecycle(
                     &conn,
                     &existing.namespace,

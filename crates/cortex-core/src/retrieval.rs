@@ -475,11 +475,14 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         .collect();
     graph::append_revoked_successor_nodes(&snap, req.namespace, effective_egress, &revoked_rows, &superseded_by_map, &mut node_lookup, &mut graph_ranked);
     graph::append_amending_source_nodes(&snap, req.namespace, effective_egress, &seeds, &mut node_lookup, &mut graph_ranked);
+    let mut conflict_ranked: Vec<String> = Vec::new();
+    graph::append_conflicting_peer_nodes(&snap, req.namespace, effective_egress, &seeds, &mut node_lookup, &mut conflict_ranked);
 
     let weighted_lists: Vec<(&[String], f64)> = vec![
         (&vec_ranked, 1.0),
         (&fts_ranked, 1.0),
         (&graph_ranked, GRAPH_RRF_WEIGHT),
+        (&conflict_ranked, graph::CONFLICT_RRF_WEIGHT),
     ];
     let mut fused = vector_standout::apply_normative_rare_code_and_uid_rrf_bonus(
         rrf_fuse_weighted_ranked_lists(&weighted_lists, RRF_K),
@@ -528,6 +531,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             matched_bullet_flags: Vec::new(), bullet_source_indices: Vec::new(),
             bullet_uncondensed_flags: Vec::new(), stage1_incomplete: false,
             amended_by: snap.resolve_amended_by_for(req.namespace, &node.uid, effective_egress),
+            conflicts_with: snap.resolve_conflicts_with_for(req.namespace, &node.uid, effective_egress),
         });
     }
 
@@ -551,9 +555,27 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         .into_iter()
         .take(top_k)
         .map(|hit| {
-            let header_tokens = crate::bpe_budget::estimate_bpe_tokens(&hit.uid)
+            let mut header_tokens = crate::bpe_budget::estimate_bpe_tokens(&hit.uid)
                 .saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.title))
                 .saturating_add(8);
+            if !hit.amended_by.is_empty() {
+                let am_attr = crate::rcu::format_amended_by_attr_xml_escaped(
+                    &hit.amended_by,
+                    crate::rcu::MAX_AMENDED_BY_ATTR_BYTES,
+                );
+                header_tokens = header_tokens
+                    .saturating_add(crate::bpe_budget::estimate_bpe_tokens(&am_attr))
+                    .saturating_add(3);
+            }
+            if !hit.conflicts_with.is_empty() {
+                let cf_attr = crate::rcu::format_conflicts_with_attr_xml_escaped(
+                    &hit.conflicts_with,
+                    crate::rcu::MAX_CONFLICTS_WITH_ATTR_BYTES,
+                );
+                header_tokens = header_tokens
+                    .saturating_add(crate::bpe_budget::estimate_bpe_tokens(&cf_attr))
+                    .saturating_add(3);
+            }
             let cleaned_body = crate::bpe_budget::strip_node_metadata_headers(&hit.body);
             let has_adr_sections = cleaned_body.lines().any(|l| {
                 let t = l.trim();
@@ -2644,6 +2666,7 @@ path_globs: [\"services/legacy/**\"]\n\
             bullet_uncondensed_flags: Vec::new(),
             stage1_incomplete: false,
             amended_by: Vec::new(),
+            conflicts_with: Vec::new(),
             last_reviewed_at: None,
             contest_status: None,
         };

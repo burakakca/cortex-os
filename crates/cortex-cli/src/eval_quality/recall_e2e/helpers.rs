@@ -251,6 +251,7 @@ pub(super) fn build_envelope_data_from_recall(
                 valid_from: (!h.valid_from.trim().is_empty()).then(|| h.valid_from.clone()),
                 review_due: h.review_due,
                 amended_by: h.amended_by.clone(),
+                conflicts_with: h.conflicts_with.clone(),
                 last_reviewed_at: h.last_reviewed_at.clone(),
                 contest_status: h.contest_status.clone(),
             })

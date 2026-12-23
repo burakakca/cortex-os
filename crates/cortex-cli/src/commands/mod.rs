@@ -5,6 +5,8 @@
 pub mod admin_cmd;
 pub mod adr_amend;
 pub mod adr_cmd;
+pub mod adr_conflict_cmd;
+mod adr_conflict_rbac;
 pub mod adr_health_cmd;
 pub mod adr_new_id;
 pub mod adr_registry_cmd;
@@ -22,6 +24,7 @@ pub(crate) mod adr_sync_guard;
 pub mod audit_pack_cmd;
 pub mod common;
 pub mod consolidate_cmd;
+pub(crate) mod consolidate_conflicts;
 pub(crate) mod consolidate_shadow;
 pub mod daemon;
 pub mod daemon_detach;

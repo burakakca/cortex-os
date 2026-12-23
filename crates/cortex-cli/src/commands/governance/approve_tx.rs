@@ -486,14 +486,14 @@ pub(super) fn execute_approve_tx(
             row.target_uid
         )));
     }
-    cortex_core::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+    cortex_core::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
         &tx,
         &row.target_namespace,
         &row.target_uid,
         &apply_ts,
         p.reason,
     )
-    .map_err(|e| usage(format!("soft-deprecating amendments failed: {e}")))?;
+    .map_err(|e| usage(format!("soft-deprecating incident links failed: {e}")))?;
 
     let updated = get_node_by_namespace_and_uid(&tx, &row.target_namespace, &row.target_uid)
         .map_err(|e| usage(e.to_string()))?

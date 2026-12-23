@@ -461,7 +461,7 @@ pub(crate) fn downgrade_existing_verified_node_on_tx(
             params![current.namespace, current.uid, demote_ts, reason, current.rev_seq],
         ).map_err(|e| e.to_string())?;
     }
-    cortex_core::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+    cortex_core::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
         tx,
         &current.namespace,
         &current.uid,

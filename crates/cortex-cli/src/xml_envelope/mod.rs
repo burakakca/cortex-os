@@ -49,6 +49,8 @@ pub const MIN_ACTIVE_GRANTS_BYTES: usize = 160;
 pub const MAX_ACTIVE_GRANTS_BYTES: usize = 480;
 /// Maximum post-escape UTF-8 byte length for the XML `amended_by="..."` attribute value.
 pub const MAX_AMENDED_BY_ATTR_BYTES: usize = 160;
+/// Maximum post-escape UTF-8 byte length for the XML `conflicts_with="..."` attribute value.
+pub const MAX_CONFLICTS_WITH_ATTR_BYTES: usize = cortex_core::MAX_CONFLICTS_WITH_ATTR_BYTES;
 const MULTI_TARGET_MIN_TOKEN_BUDGET: usize = 600;
 
 pub(super) fn open_urandom_nofollow(path: &Path) -> io::Result<File> {
@@ -177,6 +179,8 @@ pub struct RecallNodeItem {
     pub review_due: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub amended_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts_with: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reviewed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +297,20 @@ pub fn compute_tr_aware_body_byte_budget(data: &RecallEnvelopeData, token_budget
     }
     for node in &data.active_nodes {
         sample.push(&node.title);
+        if !node.amended_by.is_empty() {
+            let am = cortex_core::format_amended_by_attr_xml_escaped(
+                &node.amended_by,
+                MAX_AMENDED_BY_ATTR_BYTES,
+            );
+            sample.push(&am);
+        }
+        if !node.conflicts_with.is_empty() {
+            let cf = cortex_core::format_conflicts_with_attr_xml_escaped(
+                &node.conflicts_with,
+                MAX_CONFLICTS_WITH_ATTR_BYTES,
+            );
+            sample.push(&cf);
+        }
         let stripped_body = cortex_core::strip_node_metadata_headers(&node.body);
         sample.push(&stripped_body);
     }

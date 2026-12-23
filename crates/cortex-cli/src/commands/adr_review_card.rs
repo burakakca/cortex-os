@@ -228,6 +228,16 @@ fn append_conflict_and_blast_lines(
         }
     }
 
+    if !preview.active_conflicts.is_empty() {
+        lines.push("  WARNING [ACTIVE CONFLICTS_WITH EDGES]:".to_string());
+        for cf in &preview.active_conflicts {
+            let (s_esc, c1) = escape_trunc(&cf.src_uid, 80);
+            let (d_esc, c2) = escape_trunc(&cf.dst_uid, 80);
+            *meta_hidden += c1 + c2;
+            lines.push(format!("    - active conflict: [{s_esc}] <-> [{d_esc}]"));
+        }
+    }
+
     if !preview.overlapping_axioms.is_empty() {
         lines.push("  overlapping CONSTITUTIONAL axioms:".to_string());
         for ax in &preview.overlapping_axioms {
@@ -593,6 +603,63 @@ pub(crate) fn build_amend_review_card_lines(
     }
     lines.push("------------------------------------------------------".to_string());
     (format!("{by_esc} amends {old_esc}"), lines)
+}
+
+/// Build lossless `<U+XXXX>`-escaped `/dev/tty` review card lines for `cortex adr conflict`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_conflict_review_card_lines(
+    namespace: &str,
+    mode: &str,
+    canon_src: &str,
+    canon_dst: &str,
+    src_title: Option<&str>,
+    dst_title: Option<&str>,
+    reason: &str,
+    signer: Option<&str>,
+) -> (String, Vec<String>) {
+    let (src_esc, c0) = escape_for_terminal_review(canon_src);
+    let (dst_esc, c1) = escape_for_terminal_review(canon_dst);
+    let (ns_esc, c2) = escape_for_terminal_review(namespace);
+    let (reason_esc, c3) = escape_trunc(reason.trim(), MAX_META_FIELD_CHARS);
+    let mut hidden = c0 + c1 + c2 + c3;
+    let signer_esc = signer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let (esc, c) = escape_trunc(s, 64);
+            hidden += c;
+            esc
+        })
+        .unwrap_or_else(|| "local_human_tty".to_string());
+    let effect = if mode == "declare" {
+        "records active symmetric SQLite-local CONFLICTS_WITH edge (1-hop recall + warnings)"
+    } else {
+        "soft-deprecates active CONFLICTS_WITH edge and archives prior state in edge_revisions"
+    };
+    let mut lines = vec![
+        "---- ADR Conflict Review Card (cortex adr conflict) ----".to_string(),
+        format!("  mode: --{mode} | pair: {src_esc} <-> {dst_esc}"),
+        format!("  namespace: {ns_esc} | signer: {signer_esc}"),
+        format!("  effect: {effect}"),
+    ];
+    if let Some(t) = src_title.map(str::trim).filter(|s| !s.is_empty()) {
+        let (t_esc, c) = escape_trunc(t, 120);
+        hidden += c;
+        lines.push(format!("  endpoint A ({src_esc}): {t_esc}"));
+    }
+    if let Some(t) = dst_title.map(str::trim).filter(|s| !s.is_empty()) {
+        let (t_esc, c) = escape_trunc(t, 120);
+        hidden += c;
+        lines.push(format!("  endpoint B ({dst_esc}): {t_esc}"));
+    }
+    lines.push(format!("  reason: {reason_esc}"));
+    if hidden > 0 {
+        lines.push(format!(
+            "  WARNING: {hidden} control/invisible character(s) found (shown as <U+XXXX>); verify no hidden instructions are present"
+        ));
+    }
+    lines.push("--------------------------------------------------------".to_string());
+    (format!("{mode} conflict {src_esc} <-> {dst_esc}"), lines)
 }
 
 /// Re-verify database symlink status and full `(Option<lock_blake3>, Option<maintainers_blake3>)`

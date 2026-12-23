@@ -278,85 +278,55 @@ fn has_active_supersedes_path(
     Ok(false)
 }
 
+pub(crate) struct LifecycleSupersedesLinkResult {
+    pub new_edge: Option<EdgeRecord>, pub dep_ams: Vec<AdrAmendmentRecord>,
+    pub dep_conflicts: Vec<EdgeRecord>, pub needs_pass2: bool,
+}
+impl LifecycleSupersedesLinkResult {
+    fn empty(needs_pass2: bool) -> Self {
+        Self { new_edge: None, dep_ams: Vec::new(), dep_conflicts: Vec::new(), needs_pass2 }
+    }
+}
+
 /// Idempotently insert an active `SUPERSEDES` edge (`superseded_by -> deprecated_uid`) inside an
 /// active transaction/connection, enforcing recall eligibility, active status, acyclicity, and
-/// `amends ∩ supersedes == ∅`.
+/// `SUPERSEDES > AMENDS > CONFLICTS_WITH` precedence.
 pub(crate) fn try_link_lifecycle_superseded_by_in_tx(
     conn: &Connection,
     namespace: &str,
     deprecated_uid: &str,
     superseded_by_opt: Option<&str>,
     edge_ts: &str,
-) -> rusqlite::Result<(Option<EdgeRecord>, Vec<AdrAmendmentRecord>, bool)> {
-    let Some(by_uid_raw) = superseded_by_opt.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((None, Vec::new(), false));
-    };
-    if by_uid_raw.eq_ignore_ascii_case(deprecated_uid) {
-        return Ok((None, Vec::new(), false));
-    }
-    let Some(by_node) = db::get_node_by_namespace_and_uid(conn, namespace, by_uid_raw)? else {
-        // Replacement ADR not yet ingested in Pass 1 -> signal Pass-2 retry!
-        return Ok((None, Vec::new(), true));
-    };
-    if !by_node.epistemic_status.is_recall_eligible() || by_node.stage_status != StageStatus::Active
-    {
-        return Ok((None, Vec::new(), false));
-    }
-    if has_active_supersedes_edge_between(conn, namespace, &by_node.uid, deprecated_uid)? {
-        return Ok((None, Vec::new(), false));
-    }
-    if has_active_supersedes_path(conn, namespace, deprecated_uid, &by_node.uid)? {
-        return Ok((None, Vec::new(), false));
-    }
+) -> rusqlite::Result<LifecycleSupersedesLinkResult> {
+    let Some(by_uid_raw) = superseded_by_opt.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(LifecycleSupersedesLinkResult::empty(false)); };
+    if by_uid_raw.eq_ignore_ascii_case(deprecated_uid) { return Ok(LifecycleSupersedesLinkResult::empty(false)); }
+    let Some(by_node) = db::get_node_by_namespace_and_uid(conn, namespace, by_uid_raw)? else { return Ok(LifecycleSupersedesLinkResult::empty(true)); };
+    if !by_node.epistemic_status.is_recall_eligible() || by_node.stage_status != StageStatus::Active { return Ok(LifecycleSupersedesLinkResult::empty(false)); }
+    if has_active_supersedes_edge_between(conn, namespace, &by_node.uid, deprecated_uid)? || has_active_supersedes_path(conn, namespace, deprecated_uid, &by_node.uid)? { return Ok(LifecycleSupersedesLinkResult::empty(false)); }
 
     let base_id = format!("EDGE-SUPERSEDES-{}-{deprecated_uid}", by_node.uid);
     let existing_owner: Option<String> = conn
-        .query_row(
-            "SELECT namespace FROM edges WHERE edge_id = ?1",
-            rusqlite::params![base_id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT namespace FROM edges WHERE edge_id = ?1", rusqlite::params![base_id], |r| r.get(0))
         .ok();
     let edge_id = match existing_owner {
         None => base_id,
-        Some(owner) if owner == namespace => return Ok((None, Vec::new(), false)),
+        Some(owner) if owner == namespace => return Ok(LifecycleSupersedesLinkResult::empty(false)),
         Some(_) => {
             let ns_hash = blake3::hash(namespace.as_bytes()).to_hex();
-            let scoped = format!(
-                "EDGE-SUPERSEDES-{}-{}-{deprecated_uid}",
-                &ns_hash.as_str()[..8],
-                by_node.uid
-            );
-            if db::get_edge_by_id(conn, &scoped)?.is_some() {
-                return Ok((None, Vec::new(), false));
-            }
+            let scoped = format!("EDGE-SUPERSEDES-{}-{}-{deprecated_uid}", &ns_hash.as_str()[..8], by_node.uid);
+            if db::get_edge_by_id(conn, &scoped)?.is_some() { return Ok(LifecycleSupersedesLinkResult::empty(false)); }
             scoped
         }
     };
-    let edge_rec = crate::db::edges_ops::insert_edge_for_namespace(
-        conn,
-        namespace,
-        &NewEdge {
-            edge_id,
-            src_uid: by_node.uid.clone(),
-            dst_uid: deprecated_uid.to_string(),
-            relation: EdgeRelation::Supersedes,
-            weight: 1.0,
-            stage_status: StageStatus::Active,
-            valid_from: edge_ts.to_string(),
-            updated_at: edge_ts.to_string(),
-        },
-    )?;
+    let edge_rec = crate::db::edges_ops::insert_edge_for_namespace(conn, namespace, &NewEdge {
+        edge_id, src_uid: by_node.uid.clone(), dst_uid: deprecated_uid.to_string(),
+        relation: EdgeRelation::Supersedes, weight: 1.0, stage_status: StageStatus::Active,
+        valid_from: edge_ts.to_string(), updated_at: edge_ts.to_string(),
+    })?;
     let reason = format!("superseded by {} ({})", by_node.uid, edge_rec.edge_id);
-    let dep_ams = soft_deprecate_conflicting_amendment_in_tx(
-        conn,
-        namespace,
-        &by_node.uid,
-        deprecated_uid,
-        edge_ts,
-        &reason,
-    )?;
-    Ok((Some(edge_rec), dep_ams, false))
+    let dep_ams = soft_deprecate_conflicting_amendment_in_tx(conn, namespace, &by_node.uid, deprecated_uid, edge_ts, &reason)?;
+    let dep_conflicts = crate::db::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(conn, namespace, &by_node.uid, deprecated_uid, edge_ts, &reason)?;
+    Ok(LifecycleSupersedesLinkResult { new_edge: Some(edge_rec), dep_ams, dep_conflicts, needs_pass2: false })
 }
 
 fn find_lifecycle_sig_for_signer<'a>(
@@ -480,6 +450,7 @@ pub(crate) fn apply_deprecated_rcu_updates(
     current: &NodeRecord,
     new_edge: Option<EdgeRecord>,
     dep_ams: Vec<AdrAmendmentRecord>,
+    dep_conflicts: &[EdgeRecord],
     meta_opt: Option<&crate::schema_v6::AdrEpistemicMetaRecord>,
 ) -> anyhow::Result<()> {
     rcu.mark_deprecated_in_namespace(
@@ -493,6 +464,7 @@ pub(crate) fn apply_deprecated_rcu_updates(
     if let Some(edge) = new_edge {
         rcu.apply_edge_mutation(&edge);
     }
+    let _ = rcu.apply_edge_mutations(dep_conflicts);
     for am in dep_ams {
         rcu.apply_amendment_mutation(&am);
     }
@@ -603,31 +575,23 @@ pub fn apply_verified_lifecycle_deprecation(
         did_deprecate = true;
     }
 
-    let meta_ts = if current.updated_at.as_str() >= now_iso {
-        current.updated_at.clone()
-    } else {
-        now_iso.to_string()
-    };
-    let (new_edge, dep_ams, needs_pass2) = try_link_lifecycle_superseded_by_in_tx(
-        &tx,
-        namespace,
-        uid,
-        matched.entry.superseded_by.as_deref(),
-        &meta_ts,
-    )?;
-    let meta_opt = upsert_adr_epistemic_lifecycle(
-        &tx,
-        namespace,
-        uid,
-        matched.entry.last_reviewed_at.as_deref(),
-        matched.entry.contest_status.as_str(),
-        matched.entry.contest_reason.as_deref(),
-        matched.entry.revocation_kind.map(|k| k.as_str()),
-        &meta_ts,
-    )?;
+    let mut retired_extra_ams = Vec::new();
+    let mut retired_extra_conflicts = Vec::new();
+    let meta_ts = if current.updated_at.as_str() >= now_iso { current.updated_at.clone() } else { now_iso.to_string() };
+    if !did_deprecate {
+        let retired = crate::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(&tx, namespace, uid, &meta_ts, "lifecycle_deprecated_link_cleanup")?;
+        retired_extra_ams = retired.deprecated_amendments;
+        retired_extra_conflicts = retired.deprecated_conflict_edges;
+    }
+    let mut link_res = try_link_lifecycle_superseded_by_in_tx(&tx, namespace, uid, matched.entry.superseded_by.as_deref(), &meta_ts)?;
+    retired_extra_ams.extend(link_res.dep_ams);
+    retired_extra_conflicts.extend(link_res.dep_conflicts);
+    let meta_opt = upsert_adr_epistemic_lifecycle(&tx, namespace, uid, matched.entry.last_reviewed_at.as_deref(), matched.entry.contest_status.as_str(), matched.entry.contest_reason.as_deref(), matched.entry.revocation_kind.map(|k| k.as_str()), &meta_ts)?;
     tx.commit()?;
 
-    apply_deprecated_rcu_updates(conn, rcu, &current, new_edge, dep_ams, meta_opt.as_ref())?;
+    let needs_pass2 = link_res.needs_pass2;
+    let new_edge = link_res.new_edge.take();
+    apply_deprecated_rcu_updates(conn, rcu, &current, new_edge, retired_extra_ams, &retired_extra_conflicts, meta_opt.as_ref())?;
 
     if did_deprecate && let Some(audit_path) = audit_ledger_path {
         let ledger = AuditLedgerStore::open(audit_path)?;
@@ -701,20 +665,21 @@ pub(crate) fn apply_verified_lifecycle_post_sync(
     }
 
     if matched.entry.status == AdrLifecycleStatus::Deprecated {
-        let (new_edge, dep_ams, needs_pass2) = try_link_lifecycle_superseded_by_in_tx(
+        let link_res = try_link_lifecycle_superseded_by_in_tx(
             conn,
             &node.namespace,
             &node.uid,
             matched.entry.superseded_by.as_deref(),
             now_iso,
         )?;
-        if let Some(edge) = new_edge {
+        if let Some(edge) = link_res.new_edge {
             rcu.apply_edge_mutation(&edge);
         }
-        for am in dep_ams {
+        let _ = rcu.apply_edge_mutations(&link_res.dep_conflicts);
+        for am in link_res.dep_ams {
             rcu.apply_amendment_mutation(&am);
         }
-        if needs_pass2 {
+        if link_res.needs_pass2 {
             return Ok(matched
                 .entry
                 .superseded_by
@@ -738,17 +703,18 @@ pub fn reconcile_deferred_lifecycle_supersedes(
     deferred: &[DeferredLifecycleSupersedes],
 ) -> rusqlite::Result<()> {
     for item in deferred {
-        let (new_edge, dep_ams, _) = try_link_lifecycle_superseded_by_in_tx(
+        let link_res = try_link_lifecycle_superseded_by_in_tx(
             conn,
             &item.namespace,
             &item.deprecated_uid,
             Some(&item.superseded_by),
             &item.now_iso,
         )?;
-        if let Some(edge) = new_edge {
+        if let Some(edge) = link_res.new_edge {
             rcu.apply_edge_mutation(&edge);
         }
-        for am in dep_ams {
+        let _ = rcu.apply_edge_mutations(&link_res.dep_conflicts);
+        for am in link_res.dep_ams {
             rcu.apply_amendment_mutation(&am);
         }
     }

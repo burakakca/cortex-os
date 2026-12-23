@@ -226,7 +226,7 @@ pub use exocortex::{
     HumanDecideRequest, IdentityProfile, MAX_CONSTITUTION_BYTES, MasteryEntry,
     NEURAL_TEACH_RELATED_COSINE_FLOOR, RelatedRuleCandidate, SocraticExplainRequest,
     SocraticExplainResponse, SteelmanChallengeOptions, SteelmanChallengeResponse,
-    SteelmanDriftContext, SteelmanRequest, TeachRuleContext,
+    SteelmanDriftContext, SteelmanRequest, TeachAdrUnitConflict, TeachRuleContext,
     TeachRuleError, TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
     calibrate_constitution_from_answers, execute_approve_teach_rule,
     execute_approve_teach_rule_with_options, execute_human_decide, execute_human_decide_attested,
@@ -389,15 +389,17 @@ pub use pread_embedder::{
     CORTEX_EMBED_WEIGHTS_ENV, PreadTableEmbedder, load_sp_tokenizer_model_nofollow,
     resolve_default_embedder_for_db_path,
 };
+pub use db::conflicts_ops;
 pub use rcu::snapshot_codec::read_verified_snapshot_model_id;
 pub use rcu::{
     ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IVF_ACTIVATION_THRESHOLD,
     IndexedAmendment, IndexedEdge, IndexedEpistemicMeta, IndexedNode, IvfIndex,
-    MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS, NodeLifecycleView, PagedAtomicCounter,
+    MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS, MAX_CONFLICTS_WITH_ATTR_BYTES,
+    MAX_CONFLICTS_WITH_ITEMS, MAX_CONFLICTS_WITH_RESOLVED, NodeLifecycleView, PagedAtomicCounter,
     RcuIndex, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36,
     SNAPSHOT_MAGIC_V37, SnapshotEpistemicState, format_amended_by_attr_xml_escaped,
-    format_amended_by_entry, load_or_create_snapshot_key, read_verified_snapshot,
-    recover_rcu_index_from_wal, search_ivf_cosine_top_k_with_floor,
+    format_amended_by_entry, format_conflicts_with_attr_xml_escaped, load_or_create_snapshot_key,
+    read_verified_snapshot, recover_rcu_index_from_wal, search_ivf_cosine_top_k_with_floor,
     search_snapshot_cosine_top_k_with_floor, write_snapshot_atomic, write_verified_snapshot,
 };
 #[cfg(any(test, feature = "test-support"))]

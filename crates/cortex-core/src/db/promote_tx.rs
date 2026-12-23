@@ -51,6 +51,8 @@ pub struct PromoteTeachRuleOutcome {
     pub promoted_node: NodeRecord,
     pub superseded_node: Option<NodeRecord>,
     pub supersedes_edge: Option<EdgeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deprecated_conflict_edges: Vec<EdgeRecord>,
     pub apply_ts: String,
     pub idempotent_replay: bool,
 }
@@ -165,6 +167,7 @@ pub fn promote_teach_rule_in_tx(
             promoted_node: target_node,
             superseded_node,
             supersedes_edge: None,
+            deprecated_conflict_edges: Vec::new(),
             idempotent_replay: true,
         });
     }
@@ -249,7 +252,7 @@ pub fn promote_teach_rule_in_tx(
         promoted_node.wal_seq.max(0) as u64, &apply_ts,
     )?;
 
-    let (superseded_node, supersedes_edge) = if let Some(old_node) = old_node_opt {
+    let (superseded_node, supersedes_edge, deprecated_conflict_edges) = if let Some(old_node) = old_node_opt {
         let dep_reason = format!("superseded by {} ({})", promoted_node.uid, req.mutation_id);
         let dep_rows = tx.execute(
             "UPDATE nodes SET stage_status = 'DEPRECATED', valid_from = ?3, change_reason = ?4, updated_at = ?3
@@ -259,13 +262,15 @@ pub fn promote_teach_rule_in_tx(
         if dep_rows != 1 {
             return Err(attestation_err(format!("SUPERSEDES_DEPRECATE_FAILED: expected 1 deprecated row for '{}', got {dep_rows}", old_node.uid)));
         }
-        let _ = crate::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
-            tx,
-            ns,
-            &old_node.uid,
-            &apply_ts,
-            &dep_reason,
-        )?;
+        let mut dep_conflicts =
+            crate::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
+                tx,
+                ns,
+                &old_node.uid,
+                &apply_ts,
+                &dep_reason,
+            )?
+            .deprecated_conflict_edges;
         let _ = crate::db::adr_epistemic_ops::soft_deprecate_conflicting_amendment_in_tx(
             tx,
             ns,
@@ -274,6 +279,16 @@ pub fn promote_teach_rule_in_tx(
             &apply_ts,
             &dep_reason,
         )?;
+        dep_conflicts.extend(
+            crate::db::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(
+                tx,
+                ns,
+                &promoted_node.uid,
+                &old_node.uid,
+                &apply_ts,
+                &dep_reason,
+            )?,
+        );
         let _ = crate::db::adr_epistemic_ops::set_adr_revocation_kind_if_unset_in_tx(
             tx,
             ns,
@@ -302,9 +317,9 @@ pub fn promote_teach_rule_in_tx(
             tx, snapshot_epoch, "TOMBSTONE_DEPRECATED", deprecated_node.rowid_id, &deprecated_node.uid,
             deprecated_node.wal_seq.max(0) as u64, &apply_ts,
         )?;
-        (Some(deprecated_node), Some(edge))
+        (Some(deprecated_node), Some(edge), dep_conflicts)
     } else {
-        (None, None)
+        (None, None, Vec::new())
     };
 
     Ok(PromoteTeachRuleOutcome {
@@ -312,6 +327,7 @@ pub fn promote_teach_rule_in_tx(
         promoted_node,
         superseded_node,
         supersedes_edge,
+        deprecated_conflict_edges,
         apply_ts,
         idempotent_replay: false,
     })
@@ -339,6 +355,36 @@ pub fn promote_teach_rule_atomic(
     }
 }
 
+/// Apply a committed [`PromoteTeachRuleOutcome`] to the live in-memory [`RcuIndex`], returning
+/// `true` iff any edge mutation was barrier-clamped by an in-flight compaction.
+pub fn apply_promotion_outcome_to_rcu_checked(
+    conn_opt: Option<&Connection>,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    outcome: &PromoteTeachRuleOutcome,
+) -> rusqlite::Result<bool> {
+    let vec = embedder.embed_passage(&outcome.promoted_node.title, &outcome.promoted_node.body);
+    rcu.upsert_node(conn_opt, IndexedNode::from_record(&outcome.promoted_node), vec, &outcome.apply_ts)?;
+    if let Some(old) = &outcome.superseded_node {
+        rcu.mark_deprecated_in_namespace(
+            conn_opt, &old.namespace, &old.uid, old.rowid_id, old.wal_seq.max(0) as u64, &outcome.apply_ts,
+        )?;
+    }
+    let mut edges: Vec<EdgeRecord> = outcome.deprecated_conflict_edges.clone();
+    if let Some(edge) = &outcome.supersedes_edge {
+        edges.push(edge.clone());
+    }
+    let edge_clamped = rcu.apply_edge_mutations(&edges);
+    let mut max_wal = outcome.promoted_node.wal_seq.max(0) as u64;
+    if let Some(old) = &outcome.superseded_node {
+        max_wal = max_wal.max(old.wal_seq.max(0) as u64);
+    }
+    for e in &edges {
+        max_wal = max_wal.max(e.wal_seq.max(0) as u64);
+    }
+    Ok(edge_clamped || rcu.advance_wal_seq_checked(max_wal))
+}
+
 /// Apply a committed [`PromoteTeachRuleOutcome`] to the live in-memory [`RcuIndex`]:
 /// upserts the promoted node, tombstones any superseded node, and applies the `SUPERSEDES` edge.
 pub fn apply_promotion_outcome_to_rcu(
@@ -347,15 +393,6 @@ pub fn apply_promotion_outcome_to_rcu(
     embedder: &dyn Embedder,
     outcome: &PromoteTeachRuleOutcome,
 ) -> rusqlite::Result<()> {
-    let vec = embedder.embed_passage(&outcome.promoted_node.title, &outcome.promoted_node.body);
-    rcu.upsert_node(conn_opt, IndexedNode::from_record(&outcome.promoted_node), vec, &outcome.apply_ts)?;
-    if let Some(old) = &outcome.superseded_node {
-        rcu.mark_deprecated_in_namespace(
-            conn_opt, &old.namespace, &old.uid, old.rowid_id, old.wal_seq.max(0) as u64, &outcome.apply_ts,
-        )?;
-    }
-    if let Some(edge) = &outcome.supersedes_edge {
-        rcu.apply_edge_mutation(edge);
-    }
+    let _ = apply_promotion_outcome_to_rcu_checked(conn_opt, rcu, embedder, outcome)?;
     Ok(())
 }

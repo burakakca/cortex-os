@@ -227,6 +227,7 @@ pub(super) fn collect_stateless_fallback_candidates_with_paths(
                         valid_from: None,
                         review_due: false,
                         amended_by: Vec::new(),
+                        conflicts_with: Vec::new(),
                         last_reviewed_at: None,
                         contest_status: None,
                     });

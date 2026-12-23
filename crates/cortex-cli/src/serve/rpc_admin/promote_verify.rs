@@ -758,7 +758,7 @@ pub(crate) fn apply_hitl_action_in_tx(
                     format!("ARCHIVE updated {rows} rows (expected 1)"),
                 ));
             }
-            cortex_core::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+            cortex_core::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
                 tx,
                 target_namespace,
                 target_uid,

@@ -11,6 +11,7 @@ pub(crate) mod code_search_rank;
 pub(crate) mod code_search_stats;
 pub(crate) mod code_search_store;
 pub(crate) mod code_search_warmup;
+pub mod conflicts_ops;
 pub mod edges_ops;
 pub mod events_store;
 pub mod maintenance;
@@ -72,7 +73,8 @@ pub use nodes::{
 };
 pub use promote_tx::{
     PromoteTeachRuleOutcome, PromoteTeachRuleRequest, apply_promotion_outcome_to_rcu,
-    promote_teach_rule_atomic, promote_teach_rule_in_tx, validate_supersedes_target_in_namespace,
+    apply_promotion_outcome_to_rcu_checked, promote_teach_rule_atomic, promote_teach_rule_in_tx,
+    validate_supersedes_target_in_namespace,
 };
 pub use runtime_guard::{
     RuntimeCapabilityTier, ScopedRuntimeCapabilityGuard, effective_runtime_capability,

@@ -19,7 +19,7 @@ use crate::tty_challenge::verify_human_tty_presence_for_db;
 use crate::tui::sanitize::sanitize_terminal_text;
 use cortex_core::adr_lifecycle::AdrRevocationKind;
 use cortex_core::db::adr_epistemic_ops::{
-    set_adr_revocation_kind_if_unset_in_tx, soft_deprecate_amendments_for_node_in_tx,
+    set_adr_revocation_kind_if_unset_in_tx,
     soft_deprecate_conflicting_amendment_in_tx,
 };
 use cortex_core::db::edges_ops::{
@@ -83,9 +83,40 @@ pub(super) struct RevokeTxOutcome {
     pub(super) supersedes_edge_id: Option<String>,
     pub(super) inserted_edge: Option<EdgeRecord>,
     pub(super) deprecated_amendments: Vec<cortex_core::AdrAmendmentRecord>,
+    pub(super) deprecated_conflict_edges: Vec<EdgeRecord>,
     pub(super) updated_epistemic_meta: Option<cortex_core::AdrEpistemicMetaRecord>,
     pub(super) apply_ts: String,
     pub(super) already_deprecated: bool,
+}
+
+pub(super) fn apply_revoke_outcome_to_rcu(
+    rcu: &cortex_core::RcuIndex,
+    outcome: &RevokeTxOutcome,
+    err_prefix: &str,
+) -> Result<(), RevokeErr> {
+    if !outcome.already_deprecated {
+        rcu.mark_deprecated_in_namespace(
+            None,
+            &outcome.updated_node.namespace,
+            &outcome.updated_node.uid,
+            outcome.updated_node.rowid_id,
+            outcome.updated_node.wal_seq.max(0) as u64,
+            &outcome.apply_ts,
+        )
+        .map_err(|e| usage_err(format!("{err_prefix}: {e}")))?;
+    }
+    let mut edges = outcome.deprecated_conflict_edges.clone();
+    if let Some(edge) = outcome.inserted_edge.as_ref() {
+        edges.push(edge.clone());
+    }
+    let _ = rcu.apply_edge_mutations(&edges);
+    for rec in &outcome.deprecated_amendments {
+        rcu.apply_amendment_mutation(rec);
+    }
+    if let Some(meta) = outcome.updated_epistemic_meta.as_ref() {
+        rcu.apply_epistemic_meta_mutation(meta);
+    }
+    Ok(())
 }
 
 fn validate_superseded_by_arg(raw: Option<&str>) -> Result<Option<String>, RevokeErr> {
@@ -338,17 +369,14 @@ pub(super) fn execute_atomic_revoke_tx(
         (old_live, true)
     };
 
-    let mut deprecated_amendments = if already_deprecated {
-        soft_deprecate_amendments_for_node_in_tx(
-            &tx,
-            &updated_node.namespace,
-            &updated_node.uid,
-            &apply_ts,
-            req.reason,
+    let (mut deprecated_amendments, mut deprecated_conflict_edges) = if already_deprecated {
+        let retired = cortex_core::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
+            &tx, &updated_node.namespace, &updated_node.uid, &apply_ts, req.reason,
         )
-        .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating amendments: {e}")))?
+        .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating links: {e}")))?;
+        (retired.deprecated_amendments, retired.deprecated_conflict_edges)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let (superseded_by_uid, supersedes_edge_id, inserted_edge) = if let Some(by_live) = by_live_opt
@@ -357,20 +385,18 @@ pub(super) fn execute_atomic_revoke_tx(
             insert_supersedes_edge_in_tx(&tx, &by_live, &updated_node.uid, &apply_ts, req.mut_id)
                 .map_err(|e| usage_err(format!("cortex adr revoke failed writing SUPERSEDES edge: {e}")))?;
         let conflict_reason = format!("superseded_by:{}", by_live.uid);
-        let conflicts = soft_deprecate_conflicting_amendment_in_tx(
-            &tx,
-            &by_live.namespace,
-            &by_live.uid,
-            &updated_node.uid,
-            &apply_ts,
-            &conflict_reason,
-        )
-        .map_err(|e| {
-            usage_err(format!(
-                "cortex adr revoke failed soft-deprecating conflicting amendment: {e}"
-            ))
-        })?;
-        deprecated_amendments.extend(conflicts);
+        deprecated_amendments.extend(
+            soft_deprecate_conflicting_amendment_in_tx(
+                &tx, &by_live.namespace, &by_live.uid, &updated_node.uid, &apply_ts, &conflict_reason,
+            )
+            .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating conflicting amendment: {e}")))?,
+        );
+        deprecated_conflict_edges.extend(
+            cortex_core::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(
+                &tx, &by_live.namespace, &by_live.uid, &updated_node.uid, &apply_ts, &conflict_reason,
+            )
+            .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating conflicting CONFLICTS_WITH edge: {e}")))?,
+        );
         (Some(by_live.uid), Some(edge_id), inserted)
     } else {
         (None, None, None)
@@ -401,6 +427,7 @@ pub(super) fn execute_atomic_revoke_tx(
         supersedes_edge_id,
         inserted_edge,
         deprecated_amendments,
+        deprecated_conflict_edges,
         updated_epistemic_meta,
         apply_ts,
         already_deprecated,
@@ -654,30 +681,8 @@ where
             revocation_kind: None,
         };
         let outcome = execute_atomic_revoke_tx(&mut conn, &tx_req)?;
-        if !outcome.already_deprecated {
-            engine
-                .rcu()
-                .mark_deprecated_in_namespace(
-                    None,
-                    &outcome.updated_node.namespace,
-                    &outcome.updated_node.uid,
-                    outcome.updated_node.rowid_id,
-                    outcome.updated_node.wal_seq.max(0) as u64,
-                    &outcome.apply_ts,
-                )
-                .map_err(|e| usage_err(format!("cortex adr revoke failed updating RCU index: {e}")))?;
-        }
-        if let Some(edge) = outcome.inserted_edge.as_ref() {
-            engine.rcu().apply_edge_mutation(edge);
-        }
-        for rec in &outcome.deprecated_amendments {
-            engine.rcu().apply_amendment_mutation(rec);
-        }
-        if let Some(meta) = outcome.updated_epistemic_meta.as_ref() {
-            engine.rcu().apply_epistemic_meta_mutation(meta);
-        }
-        let events_db = resolve_events_db_path_for_conn(&conn);
-        (outcome, events_db)
+        apply_revoke_outcome_to_rcu(engine.rcu(), &outcome, "cortex adr revoke failed updating RCU index")?;
+        (outcome, resolve_events_db_path_for_conn(&conn))
     };
 
     let edges_inserted = usize::from(outcome.inserted_edge.is_some());

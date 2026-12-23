@@ -6,7 +6,8 @@
 use super::workspace_files::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
 use super::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthSeverity,
-    CODE_ADR_ACTIVE_SUPERSEDED, CODE_ADR_SYNC_DRIFT, DbSyncStatus, ParsedLocalAdr,
+    CODE_ADR_ACTIVE_CONFLICT, CODE_ADR_ACTIVE_SUPERSEDED, CODE_ADR_SYNC_DRIFT, DbSyncStatus,
+    ParsedLocalAdr,
 };
 use crate::adr_id::adr_stored_body_matches_canonical;
 use crate::retrieval::normalize_retrieval_egress;
@@ -27,6 +28,13 @@ const SQL_SELECT_ACTIVE_SUPERSEDES_EDGES: &str = "SELECT src_uid, dst_uid
      WHERE namespace = ?1
        AND relation = 'SUPERSEDES'
        AND stage_status = 'ACTIVE'";
+
+const SQL_SELECT_ACTIVE_CONFLICTS_EDGES: &str = "SELECT src_uid, dst_uid
+     FROM edges
+     WHERE namespace = ?1
+       AND relation = 'CONFLICTS_WITH'
+       AND stage_status = 'ACTIVE'
+     ORDER BY wal_seq DESC, edge_id ASC";
 
 const SQL_SELECT_EPISTEMIC_LIFECYCLE: &str = "SELECT uid, last_reviewed_at, contest_status
      FROM adr_epistemic_meta
@@ -386,6 +394,65 @@ pub(crate) fn inspect_db_sync_and_superseded(
         },
         Ok(false) => {}
         Err(e) => edges_note = Some(format!("edges table check failed: {e}")),
+    }
+
+    // 2b. `ADR_ACTIVE_CONFLICT` from SQLite `edges` (strictly `H12` visible, live recallable,
+    //     and neither ledger-deprecated nor superseded on disk on BOTH endpoints!).
+    if matches!(has_table(&conn, "edges"), Ok(true))
+        && let Ok(mut stmt) = conn.prepare(SQL_SELECT_ACTIVE_CONFLICTS_EDGES)
+        && let Ok(rows) = stmt.query_map(params![&config.namespace], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+    {
+        let mut emitted_conflict_pairs: HashSet<(String, String)> = HashSet::new();
+        for (src_uid, dst_uid) in rows.flatten() {
+            let src_up = src_uid.trim().to_ascii_uppercase();
+            let dst_up = dst_uid.trim().to_ascii_uppercase();
+            if src_up.is_empty() || dst_up.is_empty() || src_up == dst_up {
+                continue;
+            }
+            if ledger_deprecated_uids.contains(&src_up)
+                || ledger_deprecated_uids.contains(&dst_up)
+                || superseded_on_disk.contains(&src_up)
+                || superseded_on_disk.contains(&dst_up)
+            {
+                continue;
+            }
+            let (Some(src_node), Some(dst_node)) =
+                (nodes_by_upper.get(&src_up), nodes_by_upper.get(&dst_up))
+            else {
+                continue;
+            };
+            let is_live = |n: &VisibleDbNode| {
+                n.stage_status == Some(StageStatus::Active)
+                    && matches!(
+                        n.epistemic_status,
+                        Some(EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional)
+                    )
+            };
+            if !is_live(src_node) || !is_live(dst_node) {
+                continue;
+            }
+            let pair_key = if src_up <= dst_up {
+                (src_up, dst_up)
+            } else {
+                (dst_up, src_up)
+            };
+            if emitted_conflict_pairs.insert(pair_key) {
+                let (a, b) =
+                    crate::db::conflicts_ops::canonical_conflict_pair(&src_node.uid, &dst_node.uid);
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_ACTIVE_CONFLICT.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(a.to_string()),
+                    related_uid: Some(b.to_string()),
+                    path: None,
+                    message: format!(
+                        "active CONFLICTS_WITH edge links `{a}` and `{b}`; adjudicate via `cortex adr conflict {a} {b} --resolve --reason '<REASON>'` or `cortex adr supersede`"
+                    ),
+                });
+            }
+        }
     }
 
     // 3. `ADR_ACTIVE_SUPERSEDED` from sealed on-disk `supersedes:` targeting a still-ACTIVE DB node.

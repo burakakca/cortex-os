@@ -770,7 +770,7 @@ pub fn deprecate_node_in_namespace(
         if updated == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        let _ = crate::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+        let _ = crate::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
             conn,
             namespace,
             uid,

@@ -13,6 +13,8 @@
 mod cognitive;
 mod epistemic;
 mod epistemic_probes;
+mod epistemic_probes_conflicts;
+mod epistemic_probes_consolidate;
 mod guard_redteam;
 mod recall_e2e;
 mod scip_natural;
@@ -239,7 +241,7 @@ mod tests {
         assert!(l3.socratic_zpd_verified);
         assert!(l3.epistemic_robustness_verified);
         assert_eq!(l3.epistemic_probes_passed, l3.epistemic_probes_total);
-        assert_eq!(l3.epistemic_probes_total, 7);
+        assert_eq!(l3.epistemic_probes_total, 10);
 
         let l4 = rep.guard_redteam.expect("layer 4");
         assert!(l4.passed);

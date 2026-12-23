@@ -823,6 +823,7 @@ fn session_dedup_all_4_sites_xml_zero_overhead_and_revoked_invalidation() {
         valid_from: Some("2026-01-01T00:00:00Z".into()),
         review_due: false,
         amended_by: Vec::new(),
+        conflicts_with: Vec::new(),
         last_reviewed_at: None,
         contest_status: None,
     };

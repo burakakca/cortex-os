@@ -229,3 +229,70 @@ pub(crate) fn load_sqlite_peer_exclude_globs(
         .map(|m| m.exclude_path_globs)
         .unwrap_or_default()
 }
+
+/// Active SQLite `CONFLICTS_WITH` edge preview item touching a candidate or overlapping/amended ADR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveConflictPreviewItem {
+    pub src_uid: String,
+    pub dst_uid: String,
+}
+
+const SQL_ACTIVE_CONFLICTS_FOR_PREVIEW: &str = "SELECT e.src_uid, e.dst_uid
+     FROM edges e
+     INNER JOIN nodes s ON s.namespace = e.namespace AND s.uid = e.src_uid
+     INNER JOIN nodes d ON d.namespace = e.namespace AND d.uid = e.dst_uid
+     WHERE e.namespace = ?1
+       AND e.relation = 'CONFLICTS_WITH'
+       AND e.stage_status = 'ACTIVE'
+       AND s.stage_status = 'ACTIVE' AND s.epistemic_status = 'HUMAN_VERIFIED'
+       AND d.stage_status = 'ACTIVE' AND d.epistemic_status = 'HUMAN_VERIFIED'
+       AND (?2 = 'strictly_local'
+            OR (s.sensitivity IN ('public', 'shareable')
+                AND d.sensitivity IN ('public', 'shareable')))
+     ORDER BY e.wal_seq DESC, e.edge_id ASC";
+
+/// Load up to `8` deduplicated, `H12`-filtered active `CONFLICTS_WITH` edges touching any UID
+/// in `touch_uids_upper` from a read-only SQLite connection (`ADR-20261223-63CB25`).
+pub(crate) fn load_active_conflicts_for_preview(
+    conn_opt: Option<&rusqlite::Connection>,
+    namespace: &str,
+    effective_egress: &str,
+    touch_uids_upper: &HashSet<String>,
+) -> Vec<ActiveConflictPreviewItem> {
+    if touch_uids_upper.is_empty() {
+        return Vec::new();
+    }
+    let Some(conn) = conn_opt else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(SQL_ACTIVE_CONFLICTS_FOR_PREVIEW) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![namespace, effective_egress], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for (src_uid, dst_uid) in rows.flatten() {
+        let su = src_uid.trim().to_ascii_uppercase();
+        let du = dst_uid.trim().to_ascii_uppercase();
+        if su == du || (!touch_uids_upper.contains(&su) && !touch_uids_upper.contains(&du)) {
+            continue;
+        }
+        let key = if su <= du { (su, du) } else { (du, su) };
+        if seen.insert(key) {
+            let (a, b) = crate::db::conflicts_ops::canonical_conflict_pair(&src_uid, &dst_uid);
+            out.push(ActiveConflictPreviewItem {
+                src_uid: a.to_string(),
+                dst_uid: b.to_string(),
+            });
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out.sort_by(|x, y| x.src_uid.cmp(&y.src_uid).then_with(|| x.dst_uid.cmp(&y.dst_uid)));
+    out
+}

@@ -29,6 +29,7 @@ struct DisplayRelatedEntry {
 fn is_governance_critical_kind(kind: Option<&str>) -> bool {
     kind.map(str::trim).is_some_and(|k| {
         k.eq_ignore_ascii_case("constitutional")
+            || k.eq_ignore_ascii_case("adr_unit_conflict")
             || k.eq_ignore_ascii_case("shadow_variant")
             || k.eq_ignore_ascii_case("prior_rejection")
             || k.eq_ignore_ascii_case("prior_deprecation")
@@ -110,6 +111,14 @@ fn format_approve_supersedes_context_counted(
                             "    - {uid} ({mut_prefix}cos={:.2}): {title}",
                             c.cosine
                         )),
+                        Some(k) if k.eq_ignore_ascii_case("adr_unit_conflict") => {
+                            let prefix = if mut_prefix.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", mut_prefix.trim_end_matches(", "))
+                            };
+                            other_evidence.push(format!("    - [{k}] {uid}{prefix}: {title}"));
+                        }
                         Some(k) => other_evidence.push(format!(
                             "    - [{k}] {uid} ({mut_prefix}cos={:.2}): {title}",
                             c.cosine
@@ -269,6 +278,29 @@ pub(crate) fn format_approve_review_evidence(ev: &ApproveReviewEvidence<'_>) -> 
         ));
     }
 
+    if ev.requested_action == "PROMOTE_TEACH_RULE"
+        && let Some(raw_rel) = ev.related_candidates_json.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(entries) = serde_json::from_str::<Vec<DisplayRelatedEntry>>(raw_rel)
+    {
+        let mut unit_uids = Vec::new();
+        for e in entries {
+            if e.kind
+                .as_deref()
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("adr_unit_conflict"))
+            {
+                let (u_esc, cnt) = escape_review_truncated(&e.uid, RELATED_TITLE_MAX_CHARS);
+                meta_hidden += cnt;
+                unit_uids.push(u_esc);
+            }
+        }
+        if !unit_uids.is_empty() {
+            lines.push(format!(
+                "  WARNING: This rule conflicts on physical units with active verified ADR(s): {}. Verify intentional override or update the ADR before approving.",
+                unit_uids.join(", ")
+            ));
+        }
+    }
+
     let (title_visible, title_hidden) = escape_for_terminal_review(ev.title);
     let (body_visible, body_hidden) = escape_for_terminal_review(ev.body);
     let title_body_hidden = title_hidden + body_hidden;
@@ -289,4 +321,60 @@ pub(crate) fn format_approve_review_evidence(ev: &ApproveReviewEvidence<'_>) -> 
     lines.push(format!("  body: {body_visible}"));
     lines.push("---------------------------------".to_string());
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approve_evidence_renders_cap_exempt_adr_unit_conflict_warning_and_counts_hidden() {
+        let rel = serde_json::json!([
+            {
+                "uid": "ADR-UNIT-1",
+                "title": "Gateway timeout 5000ms",
+                "cosine": 0.0,
+                "kind": "adr_unit_conflict"
+            },
+            {
+                "uid": "ADR-UNIT-\u{202E}2",
+                "title": "Hidden bidi in UID",
+                "cosine": 0.0,
+                "kind": "adr_unit_conflict"
+            },
+            {
+                "uid": "RULE-V1",
+                "title": "Verified neighbor 1",
+                "cosine": 0.91
+            }
+        ])
+        .to_string();
+
+        let lines = format_approve_review_evidence(&ApproveReviewEvidence {
+            mutation_id: "HITL-1",
+            requested_action: "PROMOTE_TEACH_RULE",
+            status: "PENDING",
+            actor: "agent",
+            reason: "staged via cortex_teach_rule",
+            target_uid: "RULE-NEW",
+            target_namespace: "ws:test",
+            target_rev_seq: 1,
+            epistemic_status: "PROVISIONAL",
+            stage_status: "ACTIVE",
+            reversibility: "one_way_door",
+            sensitivity: "local_only",
+            approval_sensitivity: "shareable",
+            title: "Use 12000ms timeout",
+            body: "Set checkout gateway timeout to 12000ms.",
+            supersedes_uid: None,
+            supersedes_title: None,
+            related_candidates_json: Some(&rel),
+        });
+        let joined = lines.join("\n");
+        assert!(joined.contains("[adr_unit_conflict] ADR-UNIT-1"));
+        assert!(!joined.contains("cos=0.00"));
+        assert!(joined.contains("WARNING: This rule conflicts on physical units with active verified ADR(s): ADR-UNIT-1, ADR-UNIT-<U+202E>2"));
+        assert!(joined.contains("control/invisible character(s) found in metadata above"));
+        assert!(joined.contains("RULE-V1 (cos=0.91)"));
+    }
 }

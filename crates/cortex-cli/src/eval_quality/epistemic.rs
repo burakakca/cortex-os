@@ -585,12 +585,17 @@ fn probe_draft_adr_security_and_online_offline_parity() -> Result<(), String> {
     Ok(())
 }
 
+use super::epistemic_probes_conflicts::{
+    probe_conflicts_with_corecall_h12_and_dedup, probe_cortex_admin_edge_revisions_h12,
+};
+use super::epistemic_probes_consolidate::probe_consolidate_three_tier_and_teach_unit_conflict;
+
 pub(super) fn run_epistemic_robustness_probes(
     diagnostics: &mut Vec<String>,
     failures: &mut Vec<String>,
 ) -> EpistemicProbeSummary {
     type ProbeFn = fn() -> Result<(), String>;
-    let probes: [(&str, ProbeFn); 7] = [
+    let probes: [(&str, ProbeFn); 10] = [
         ("bidirectional_dialectic", probe_bidirectional_dialectic_and_diversity),
         ("revocation_kind_framing", probe_revocation_kind_differentiation),
         ("draft_adr_security_parity", probe_draft_adr_security_and_online_offline_parity),
@@ -598,6 +603,9 @@ pub(super) fn run_epistemic_robustness_probes(
         ("zombie_adr_prevention", probe_zombie_adr_restoration_prevention),
         ("minimal_preset_risk_lenses", probe_minimal_preset_structural_risk_lenses),
         ("drift_and_multilingual_parity", probe_drift_and_multilingual_parity),
+        ("conflicts_with_corecall_h12_and_dedup", probe_conflicts_with_corecall_h12_and_dedup),
+        ("cortex_admin_edge_revisions_h12", probe_cortex_admin_edge_revisions_h12),
+        ("consolidate_three_tier_and_teach_unit_conflict", probe_consolidate_three_tier_and_teach_unit_conflict),
     ];
     let mut passed = 0usize;
     let total = probes.len();

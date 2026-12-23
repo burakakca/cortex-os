@@ -193,6 +193,7 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
         ),
         AdrSubcommand::Review { uid, reaffirm, contest, resolve_contest, deprecate, co_sign, import_ledger, reason, kind, superseded_by, signer, sign_key, workspace, db, json } =>
             super::adr_review_cmd::cmd_adr_review(super::adr_review_cmd::AdrReviewParams { uid, reaffirm, contest, resolve_contest, deprecate, co_sign, import_ledger, reason, kind, superseded_by, signer, sign_key, workspace, explicit_db: db, emit_json: json, cortex_home_override: None }),
+        AdrSubcommand::Conflict(args) => super::adr_conflict_cmd::cmd_adr_conflict(args),
     }
 }
 
@@ -684,7 +685,7 @@ fn propagate_adr_veto_to_sqlite(
             rusqlite::params![existing.uid, demote_ts, change_reason, existing.rev_seq, existing.namespace],
         )
         .map_err(|e| e.to_string())?;
-        cortex_core::db::adr_epistemic_ops::soft_deprecate_amendments_for_node_in_tx(
+        cortex_core::db::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
             &tx,
             &existing.namespace,
             &existing.uid,
@@ -1911,28 +1912,14 @@ fn cmd_adr_supersede_inner(
         };
         match super::adr_supersede_link::execute_atomic_revoke_tx(&mut conn, &tx_req) {
             Ok(outcome) => {
-                if !outcome.already_deprecated {
-                    old_deprecated = true;
-                    if let Err(e) = engine.rcu().mark_deprecated_in_namespace(
-                        None,
-                        &outcome.updated_node.namespace,
-                        &outcome.updated_node.uid,
-                        outcome.updated_node.rowid_id,
-                        outcome.updated_node.wal_seq.max(0) as u64,
-                        &outcome.apply_ts,
-                    ) {
-                        eprintln!("cortex adr supersede failed updating RCU index: {e}");
-                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                    }
+                if !outcome.already_deprecated { old_deprecated = true; }
+                if outcome.inserted_edge.is_some() { edges_inserted = 1; }
+                if let Err((code, msg)) = super::adr_supersede_link::apply_revoke_outcome_to_rcu(
+                    engine.rcu(), &outcome, "cortex adr supersede failed updating RCU index",
+                ) {
+                    eprintln!("{msg}");
+                    return ExitCode::from(code);
                 }
-                if let Some(edge) = outcome.inserted_edge.as_ref() {
-                    engine.rcu().apply_edge_mutation(edge);
-                    edges_inserted = 1;
-                }
-                for rec in &outcome.deprecated_amendments {
-                    engine.rcu().apply_amendment_mutation(rec);
-                }
-                if let Some(meta) = outcome.updated_epistemic_meta.as_ref() { engine.rcu().apply_epistemic_meta_mutation(meta); }
                 let _ = engine.persist_snapshot();
                 if !uses_explicit_db { notify_running_daemon_wal_sync(&ws); }
                 if file.is_none() { super::adr_review_helpers::sync_post_supersede_nodes(&ws, reg_opt.is_some(), &old_node, &by_node, &supersede_reason, &outcome.apply_ts, emit_json); }

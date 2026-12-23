@@ -282,6 +282,19 @@ pub(crate) fn redact_teach_rule_response_for_egress(
     };
     filter_list(&mut resp.related_candidates);
     filter_list(&mut resp.overlapping_axioms);
+    if !allow_local_only {
+        resp.adr_unit_conflicts.retain(|c| {
+            c.sensitivity.as_deref().is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "public" | "shareable"
+                )
+            })
+        });
+    }
+    for c in &mut resp.adr_unit_conflicts {
+        c.sensitivity = None;
+    }
 }
 
 async fn dispatch_tool_call_with_hash_probe<F>(
@@ -1187,6 +1200,22 @@ mod tests {
                     sensitivity: Some("local_only".into()),
                 },
             ],
+            adr_unit_conflicts: vec![
+                crate::ipc::TeachAdrUnitConflictDto {
+                    uid: "ADR-SHARE-TIMEOUT".into(),
+                    title: "Gateway timeout".into(),
+                    dimension: "ms".into(),
+                    detail: "5000ms vs 1000ms".into(),
+                    sensitivity: Some("shareable".into()),
+                },
+                crate::ipc::TeachAdrUnitConflictDto {
+                    uid: "ADR-LOCAL-TIMEOUT".into(),
+                    title: "Secret local timeout".into(),
+                    dimension: "ms".into(),
+                    detail: "5000ms vs 250ms".into(),
+                    sensitivity: Some("local_only".into()),
+                },
+            ],
         };
 
         // Strict parity (`DF-314-30`): under `cloud_llm`, non-public/non-shareable candidates are
@@ -1200,9 +1229,12 @@ mod tests {
         assert_eq!(cloud_resp.related_candidates[1].title, "Shareable webhook SQL rule");
         assert_eq!(cloud_resp.overlapping_axioms.len(), 1);
         assert_eq!(cloud_resp.overlapping_axioms[0].uid, "AX-001");
+        assert_eq!(cloud_resp.adr_unit_conflicts.len(), 1);
+        assert_eq!(cloud_resp.adr_unit_conflicts[0].uid, "ADR-SHARE-TIMEOUT");
+        assert!(cloud_resp.adr_unit_conflicts[0].sensitivity.is_none());
         let cloud_json = serde_json::to_value(&cloud_resp).unwrap();
         let cloud_str = cloud_json.to_string();
-        for forbidden in ["RULE-LOCAL", "RULE-UNKNOWN", "RULE-EMPTY", "RULE-UNRECOGNIZED", "AX-LOCAL-PRIV"] {
+        for forbidden in ["RULE-LOCAL", "RULE-UNKNOWN", "RULE-EMPTY", "RULE-UNRECOGNIZED", "AX-LOCAL-PRIV", "ADR-LOCAL-TIMEOUT"] {
             assert!(!cloud_str.contains(forbidden), "cloud_llm leaked {forbidden}: {cloud_str}");
         }
         for key in ["related_candidates", "overlapping_axioms"] {

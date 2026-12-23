@@ -74,6 +74,8 @@ pub struct ConsolidateReport {
     pub dry_run: bool,
     pub similarity_threshold: f64,
     pub scanned_nodes: usize,
+    #[serde(default)]
+    pub pairwise_truncated: bool,
     pub shadow_pruned: usize,
     pub shadow_active: usize,
     #[serde(default)]
@@ -81,28 +83,6 @@ pub struct ConsolidateReport {
     pub candidates: Vec<ConsolidateCandidate>,
     pub staged_mutation_ids: Vec<String>,
     pub now_iso: String,
-}
-
-fn normalized_cosine_f64(a: &[f32], b: &[f32]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let mut dot = 0.0f64;
-    let mut na = 0.0f64;
-    let mut nb = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = x as f64;
-        let yf = y as f64;
-        dot += xf * yf;
-        na += xf * xf;
-        nb += yf * yf;
-    }
-    let denom = na.sqrt() * nb.sqrt();
-    if denom <= 1e-12 {
-        0.0
-    } else {
-        (dot / denom).clamp(-1.0, 1.0)
-    }
 }
 
 /// Analyze `nodes` for duplicate active verified pairs, expired review horizons, and stale
@@ -142,42 +122,38 @@ pub fn analyze_consolidation_candidates_with_embedder_and_reviews(
     now_iso: &str,
     sim_threshold: f64,
 ) -> Vec<ConsolidateCandidate> {
-    let mut out = Vec::new();
+    let empty_links = HashSet::new();
+    let empty_excludes = std::collections::HashMap::new();
+    analyze_consolidation_candidates_with_context(
+        nodes,
+        last_reviewed_by_uid,
+        &empty_links,
+        &empty_excludes,
+        embedder,
+        now_iso,
+        sim_threshold,
+    )
+    .0
+}
+
+pub(crate) fn analyze_consolidation_candidates_with_context(
+    nodes: &[NodeRecord],
+    last_reviewed_by_uid: &std::collections::HashMap<String, String>,
+    active_link_skip_set: &HashSet<(String, String)>,
+    exclude_globs_by_uid: &std::collections::HashMap<String, Vec<String>>,
+    embedder: &dyn Embedder,
+    now_iso: &str,
+    sim_threshold: f64,
+) -> (Vec<ConsolidateCandidate>, bool) {
+    let (mut out, pairwise_truncated) =
+        super::consolidate_conflicts::analyze_pairwise_conflicts_and_duplicates(
+            nodes,
+            embedder,
+            sim_threshold,
+            active_link_skip_set,
+            exclude_globs_by_uid,
+        );
     let now_days_opt = parse_iso_epoch_days(now_iso);
-
-    let verified_active: Vec<(&NodeRecord, Vec<f32>)> = nodes
-        .iter()
-        .filter(|n| {
-            n.stage_status == StageStatus::Active
-                && matches!(
-                    n.epistemic_status,
-                    EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
-                )
-        })
-        .map(|n| (n, embedder.embed_passage(&n.title, &n.body)))
-        .collect();
-
-    for i in 0..verified_active.len() {
-        let (n1, v1) = &verified_active[i];
-        for (n2, v2) in verified_active.iter().skip(i + 1) {
-            if n1.namespace != n2.namespace {
-                continue;
-            }
-            let sim = normalized_cosine_f64(v1, v2);
-            if sim >= sim_threshold {
-                out.push(ConsolidateCandidate {
-                    kind: "duplicate_pair".to_string(),
-                    primary_uid: n1.uid.clone(),
-                    secondary_uid: Some(n2.uid.clone()),
-                    similarity: Some((sim * 10_000.0).round() / 10_000.0),
-                    reason: format!(
-                        "Active verified nodes `{}` and `{}` have cosine similarity {:.3} >= {:.3}",
-                        n1.uid, n2.uid, sim, sim_threshold
-                    ),
-                });
-            }
-        }
-    }
 
     if let Some(now_days) = now_days_opt {
         for n in nodes.iter().filter(|n| n.stage_status == StageStatus::Active) {
@@ -230,7 +206,7 @@ pub fn analyze_consolidation_candidates_with_embedder_and_reviews(
         }
     }
 
-    out
+    (out, pairwise_truncated)
 }
 
 fn read_active_nodes_from_conn(
@@ -372,15 +348,45 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
     // Compute CPU-bound pairwise duplicate analysis and `--stage-shadow` prior-rejection neural
     // scans strictly outside the SQLite write transaction (`BEGIN IMMEDIATE`).
     let nodes = read_active_nodes_from_conn(&conn, &namespace).map_err(|e| e.to_string())?;
-    let last_reviewed_by_uid: std::collections::HashMap<String, String> =
-        list_adr_epistemic_meta_for_namespace(&conn, &namespace)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|m| m.last_reviewed_at.map(|lr| (m.uid, lr)))
-            .collect();
-    let mut candidates = analyze_consolidation_candidates_with_embedder_and_reviews(
+    let ep_metas = list_adr_epistemic_meta_for_namespace(&conn, &namespace).unwrap_or_default();
+    let mut last_reviewed_by_uid: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut exclude_globs_by_uid: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for m in ep_metas {
+        if let Some(lr) = m.last_reviewed_at {
+            last_reviewed_by_uid.insert(m.uid.clone(), lr);
+        }
+        if !m.exclude_path_globs.is_empty() {
+            exclude_globs_by_uid.insert(m.uid, m.exclude_path_globs);
+        }
+    }
+    let mut active_link_skip_set: HashSet<(String, String)> = HashSet::new();
+    for am in cortex_core::db::adr_epistemic_ops::list_active_adr_amendments_for_namespace(
+        &conn,
+        &namespace,
+    )
+    .unwrap_or_default()
+    {
+        active_link_skip_set.insert(super::consolidate_conflicts::canonical_skip_pair_key(
+            &am.src_uid,
+            &am.dst_uid,
+        ));
+    }
+    for (s, d) in
+        cortex_core::conflicts_ops::list_active_supersedes_and_conflict_pairs_for_namespace(
+            &conn,
+            &namespace,
+        )
+        .unwrap_or_default()
+    {
+        active_link_skip_set.insert(super::consolidate_conflicts::canonical_skip_pair_key(&s, &d));
+    }
+    let (mut candidates, pairwise_truncated) = analyze_consolidation_candidates_with_context(
         &nodes,
         &last_reviewed_by_uid,
+        &active_link_skip_set,
+        &exclude_globs_by_uid,
         embedder,
         &canon_now,
         threshold,
@@ -470,22 +476,24 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
                     staged_in_run.insert(dedup_key);
                     continue;
                 }
-                if let Some(primary_uid) = pair_primary_uid {
-                    let primary_active =
-                        get_node_by_namespace_and_uid(&conn, &namespace, primary_uid)
-                            .map_err(|e| e.to_string())?
-                            .is_some_and(|n| {
-                                n.stage_status == StageStatus::Active
-                                    && matches!(
-                                        n.epistemic_status,
-                                        EpistemicStatus::HumanVerified
-                                            | EpistemicStatus::Constitutional
-                                    )
-                            });
-                    if !primary_active {
+                let primary_node_opt = if let Some(primary_uid) = pair_primary_uid {
+                    let p = get_node_by_namespace_and_uid(&conn, &namespace, primary_uid)
+                        .map_err(|e| e.to_string())?
+                        .filter(|n| {
+                            n.stage_status == StageStatus::Active
+                                && matches!(
+                                    n.epistemic_status,
+                                    EpistemicStatus::HumanVerified
+                                        | EpistemicStatus::Constitutional
+                                )
+                        });
+                    if p.is_none() {
                         continue;
                     }
-                }
+                    p
+                } else {
+                    None
+                };
                 let Some(live_node) =
                     get_node_by_namespace_and_uid(&conn, &namespace, target_uid)
                         .map_err(|e| e.to_string())?
@@ -494,16 +502,21 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
                                 && if require_provisional {
                                     n.epistemic_status == EpistemicStatus::Provisional
                                 } else {
-                                    matches!(
-                                        n.epistemic_status,
-                                        EpistemicStatus::HumanVerified
-                                            | EpistemicStatus::Constitutional
-                                    )
+                                    n.epistemic_status == EpistemicStatus::HumanVerified
                                 }
                         })
                 else {
                     continue;
                 };
+                // H12 guard: never stage `duplicate_pair` DEPRECATE on a Public/Shareable target
+                // when `primary_uid` is `LocalOnly` (prevents leaking `local_only` UID via reason).
+                if cand.kind == "duplicate_pair"
+                    && let Some(ref primary_node) = primary_node_opt
+                    && primary_node.sensitivity == cortex_core::Sensitivity::LocalOnly
+                    && live_node.sensitivity != cortex_core::Sensitivity::LocalOnly
+                {
+                    continue;
+                }
                 let nonce = generate_csprng_nonce_128()
                     .unwrap_or_else(|_| format!("{:032x}", staged_ids.len() + 1));
                 let mut_id = format!("MUT-CONSOL-{}", &nonce[..12]);
@@ -603,6 +616,7 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
         dry_run: !is_staging,
         similarity_threshold: threshold,
         scanned_nodes: nodes.len(),
+        pairwise_truncated,
         shadow_pruned,
         shadow_active,
         shadow_review_outcomes,

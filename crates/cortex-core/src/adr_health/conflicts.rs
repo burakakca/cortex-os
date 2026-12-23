@@ -19,11 +19,11 @@ use std::collections::{BTreeSet, HashSet};
 const MIN_SUBJECT_OVERLAP_COEFF: f64 = 0.45;
 const MIN_TOKEN_CHARS: usize = 4;
 
-pub(super) struct UnitBearingClause {
-    pub(super) tokens: HashSet<String>,
-    pub(super) code_tokens: HashSet<String>,
-    pub(super) ms_values: BTreeSet<u64>,
-    pub(super) byte_values: BTreeSet<u64>,
+pub struct UnitBearingClause {
+    pub(crate) tokens: HashSet<String>,
+    pub(crate) code_tokens: HashSet<String>,
+    pub(crate) ms_values: BTreeSet<u64>,
+    pub(crate) byte_values: BTreeSet<u64>,
 }
 
 fn is_ambiguous_unit_span(nfc: &str, start: usize, end: usize) -> bool {
@@ -196,7 +196,7 @@ fn adrs_have_overlapping_scope(
     globs_a.iter().any(|g| globs_b.contains(g))
 }
 
-pub(super) fn clauses_share_subject(a: &UnitBearingClause, b: &UnitBearingClause) -> bool {
+pub fn clauses_share_subject(a: &UnitBearingClause, b: &UnitBearingClause) -> bool {
     let min_len = a.tokens.len().min(b.tokens.len());
     if min_len == 0 {
         return false;
@@ -211,7 +211,7 @@ pub(super) fn clauses_share_subject(a: &UnitBearingClause, b: &UnitBearingClause
     (shared_count >= 2 || shared_code >= 1) && overlap_coeff >= MIN_SUBJECT_OVERLAP_COEFF
 }
 
-pub(super) fn sets_conflict_for_dimension(
+pub fn sets_conflict_for_dimension(
     base_unit: &'static str,
     vals_a: &BTreeSet<u64>,
     vals_b: &BTreeSet<u64>,
@@ -431,4 +431,250 @@ pub(crate) fn find_unit_conflicts_between_bodies(
         }
     }
     out
+}
+
+/// Extract language-agnostic normative text across all 6 `NodeType` variants (`ADR-0008`,
+/// `ADR-20261223-63CB25`):
+/// - Strips stored `path_globs:` / `risk_tags:` metadata headers first.
+/// - For `NodeType::Decision`, uses strict normative decision headings falling back to
+///   `extract_structured_clauses` (zero English-only negative-heading denylists).
+/// - For `Rule | Axiom | Convention | Gotcha | AntiPattern`, preserves `title + cleaned body`.
+pub fn extract_normative_text_for_node(
+    node_type: crate::schema::NodeType,
+    title: &str,
+    raw_body: &str,
+) -> String {
+    let cleaned = crate::bpe_budget::strip_node_metadata_headers(raw_body);
+    let title_t = title.trim();
+    if node_type == crate::schema::NodeType::Decision {
+        let strict = extract_decision_clauses_with_heading(
+            &cleaned,
+            is_strict_normative_decision_heading,
+        );
+        let body_part = if !strict.is_empty() {
+            strict
+                .into_iter()
+                .map(|c| c.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            let structured = crate::bpe_budget::extract_structured_clauses(&cleaned);
+            if !structured.is_empty() {
+                structured
+                    .into_iter()
+                    .map(|c| c.text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                cleaned
+            }
+        };
+        if title_t.is_empty() {
+            body_part
+        } else if body_part.trim().is_empty() {
+            title_t.to_string()
+        } else {
+            format!("{title_t}\n{body_part}")
+        }
+    } else if title_t.is_empty() {
+        cleaned
+    } else if cleaned.trim().is_empty() {
+        title_t.to_string()
+    } else {
+        format!("{title_t}\n{cleaned}")
+    }
+}
+
+fn attach_title_subject_tokens(clause: &mut UnitBearingClause, title: &str) {
+    if title.trim().is_empty() {
+        return;
+    }
+    let nfc = nfc_cow(title);
+    for (tok, (is_code, _)) in extract_distill_tokens_with_flags(&nfc) {
+        if is_code || tok.chars().count() >= MIN_TOKEN_CHARS {
+            if is_code {
+                clause.code_tokens.insert(tok.clone());
+            }
+            clause.tokens.insert(tok);
+        }
+    }
+}
+
+/// Extract up to `max_clauses` unit-bearing clauses across all 6 `NodeType` variants while
+/// retaining `title` subject tokens for heading-less `Decision` nodes and non-`Decision` nodes.
+pub fn extract_unit_bearing_clauses_for_node(
+    node_type: crate::schema::NodeType,
+    title: &str,
+    raw_body: &str,
+    max_clauses: usize,
+) -> Vec<UnitBearingClause> {
+    if max_clauses == 0 {
+        return Vec::new();
+    }
+    let cleaned = crate::bpe_budget::strip_node_metadata_headers(raw_body);
+    if node_type == crate::schema::NodeType::Decision {
+        let strict_decision = extract_decision_clauses_with_heading(
+            &cleaned,
+            is_strict_normative_decision_heading,
+        );
+        if !strict_decision.is_empty() {
+            return strict_decision
+                .into_iter()
+                .filter_map(|c| {
+                    let mut u = extract_unit_bearing_clause_from_text(&c.text)?;
+                    attach_title_subject_tokens(&mut u, title);
+                    Some(u)
+                })
+                .take(max_clauses)
+                .collect();
+        }
+    }
+    let mut clauses: Vec<UnitBearingClause> = crate::bpe_budget::extract_structured_clauses(&cleaned)
+        .into_iter()
+        .filter_map(|c| {
+            let mut u = extract_unit_bearing_clause_from_text(&c.text)?;
+            attach_title_subject_tokens(&mut u, title);
+            Some(u)
+        })
+        .take(max_clauses)
+        .collect();
+    if clauses.is_empty() {
+        let combined = format!("{title}\n{cleaned}");
+        if let Some(c) = extract_unit_bearing_clause_from_text(&combined) {
+            clauses.push(c);
+        }
+    }
+    clauses
+}
+
+/// Detect conflicting physical-unit (`ms` / `B`) clauses across two pre-extracted clause slices
+/// (shared by `consolidate` and `cortex_teach_rule`, preserving SI/IEC nominal equivalence).
+pub fn find_unit_conflicts_for_clauses(
+    clauses_a: &[UnitBearingClause],
+    clauses_b: &[UnitBearingClause],
+) -> Vec<(&'static str, String)> {
+    if clauses_a.is_empty() || clauses_b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut emitted_ms = false;
+    let mut emitted_bytes = false;
+    for ca in clauses_a {
+        for cb in clauses_b {
+            if !clauses_share_subject(ca, cb) {
+                continue;
+            }
+            if !emitted_ms && sets_conflict_for_dimension("ms", &ca.ms_values, &cb.ms_values) {
+                emitted_ms = true;
+                out.push((
+                    "ms",
+                    format!(
+                        "{} vs {}",
+                        format_unit_set(&ca.ms_values, "ms"),
+                        format_unit_set(&cb.ms_values, "ms")
+                    ),
+                ));
+            }
+            if !emitted_bytes && sets_conflict_for_dimension("B", &ca.byte_values, &cb.byte_values)
+            {
+                emitted_bytes = true;
+                out.push((
+                    "B",
+                    format!(
+                        "{} vs {}",
+                        format_unit_set(&ca.byte_values, "B"),
+                        format_unit_set(&cb.byte_values, "B")
+                    ),
+                ));
+            }
+            if emitted_ms && emitted_bytes {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// Convenience wrapper detecting unit conflicts between two nodes across all 6 `NodeType` variants.
+pub fn find_unit_conflicts_for_nodes(
+    node_type_a: crate::schema::NodeType,
+    title_a: &str,
+    body_a: &str,
+    node_type_b: crate::schema::NodeType,
+    title_b: &str,
+    body_b: &str,
+    max_clauses: usize,
+) -> Vec<(&'static str, String)> {
+    let ca = extract_unit_bearing_clauses_for_node(node_type_a, title_a, body_a, max_clauses);
+    if ca.is_empty() {
+        return Vec::new();
+    }
+    let cb = extract_unit_bearing_clauses_for_node(node_type_b, title_b, body_b, max_clauses);
+    find_unit_conflicts_for_clauses(&ca, &cb)
+}
+
+/// Canonicalized verbatim equivalence key: NFC + Unicode lowercase + collapsed whitespace.
+pub fn canonical_verbatim_normative_key(text: &str) -> String {
+    let nfc = nfc_cow(text);
+    nfc.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Symmetric brace-expanded glob intersection backed by [`crate::maintainers::globs_overlap`].
+pub fn globs_overlap_expanded(globs_a: &[String], globs_b: &[String]) -> bool {
+    if globs_a.is_empty() || globs_b.is_empty() {
+        return false;
+    }
+    let expand_all = |globs: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        for g in globs {
+            match expand_normalized_glob(g) {
+                GlobExpansion::Patterns(list) => out.extend(list),
+                GlobExpansion::Unverifiable => {
+                    let trimmed = g.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        out
+    };
+    let ea = expand_all(globs_a);
+    let eb = expand_all(globs_b);
+    ea.iter()
+        .any(|ga| eb.iter().any(|gb| crate::maintainers::globs_overlap(ga, gb)))
+}
+
+#[cfg(test)]
+mod node_unit_clause_tests {
+    use super::*;
+    use crate::schema::NodeType;
+
+    #[test]
+    fn structured_decision_without_decision_units_does_not_leak_context_or_alternatives_units() {
+        let body = "## Context\n\nLegacy gateway timeout was 500ms.\n\n## Decision\n\nSwitch gateway to async queues with no synchronous timeout.\n\n## Alternatives Considered\n\nRejected 100ms timeout because retries spiked.\n";
+        let clauses = extract_unit_bearing_clauses_for_node(
+            NodeType::Decision,
+            "Async Gateway Queues",
+            body,
+            32,
+        );
+        assert!(
+            clauses.is_empty(),
+            "structured Decision ADR with unit-free ## Decision must not fall through to ## Context / ## Alternatives (got {} clauses)",
+            clauses.len()
+        );
+
+        // Heading-less Decision ADR still extracts units and attaches title subject tokens.
+        let headingless = extract_unit_bearing_clauses_for_node(
+            NodeType::Decision,
+            "Gateway checkout timeout",
+            "Limit checkout RPC timeout to 5000ms.",
+            32,
+        );
+        assert_eq!(headingless.len(), 1);
+    }
 }

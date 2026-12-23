@@ -85,6 +85,17 @@ impl RecallResponse {
                     buf.push(']');
                 }
             }
+            if !hit.conflicts_with.is_empty() {
+                let esc = crate::rcu::format_conflicts_with_attr_xml_escaped(
+                    &hit.conflicts_with,
+                    crate::rcu::MAX_CONFLICTS_WITH_ATTR_BYTES,
+                );
+                if !esc.is_empty() {
+                    buf.push_str(" [conflicts_with=");
+                    buf.push_str(&esc);
+                    buf.push(']');
+                }
+            }
             if let Some(lr_ymd) = hit
                 .last_reviewed_at
                 .as_deref()
@@ -197,6 +208,7 @@ mod tests {
                     bullet_uncondensed_flags: Vec::new(),
                     stage1_incomplete: false,
                     amended_by: Vec::new(),
+                    conflicts_with: Vec::new(),
                     last_reviewed_at: None,
                     contest_status: None,
                 },
@@ -221,6 +233,7 @@ mod tests {
                     bullet_uncondensed_flags: Vec::new(),
                     stage1_incomplete: false,
                     amended_by: Vec::new(),
+                    conflicts_with: Vec::new(),
                     last_reviewed_at: None,
                     contest_status: None,
                 },

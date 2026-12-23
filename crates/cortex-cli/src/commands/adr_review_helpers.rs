@@ -695,7 +695,7 @@ pub(crate) fn ensure_not_deprecated_in_verified_ledger(
         return Err((
             CanonicalExitCode::ShallowRepoOrUsage,
             format!(
-                "cortex adr amend: amended ADR `{entry_uid}` is marked DEPRECATED in verified `{ADR_LIFECYCLE_LEDGER_REL_PATH}` and cannot be amended"
+                "LEDGER_DEPRECATED_TARGET: ADR `{entry_uid}` is marked DEPRECATED in verified `{ADR_LIFECYCLE_LEDGER_REL_PATH}`"
             ),
         ));
     }

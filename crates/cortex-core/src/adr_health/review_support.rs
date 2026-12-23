@@ -147,11 +147,14 @@ pub struct OverlappingAxiomItem {
     pub matched_terms: Vec<String>,
 }
 
+pub use super::links::ActiveConflictPreviewItem;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewConflictPreview {
     pub glob_matches: Vec<GlobMatchSummary>,
     pub overlapping_adrs: Vec<OverlappingAdrItem>,
     pub unit_conflicts: Vec<UnitConflictPreviewItem>,
+    pub active_conflicts: Vec<ActiveConflictPreviewItem>,
     pub overlapping_axioms: Vec<OverlappingAxiomItem>,
     pub scip_blast_radius: ScipBlastRadiusSummary,
 }
@@ -506,6 +509,21 @@ pub fn evaluate_candidate_review_preview_with_excludes(
             });
         }
     }
+
+    let mut touch_uids_upper: HashSet<String> = cand_amends_upper
+        .union(&db_amend_peers_upper)
+        .cloned()
+        .collect();
+    touch_uids_upper.insert(candidate_uid.trim().to_ascii_uppercase());
+    for peer in &preview.overlapping_adrs {
+        touch_uids_upper.insert(peer.uid.trim().to_ascii_uppercase());
+    }
+    preview.active_conflicts = super::links::load_active_conflicts_for_preview(
+        opened_db_conn.as_ref(),
+        namespace,
+        egress,
+        &touch_uids_upper,
+    );
 
     // 3. Overlapping `CONSTITUTIONAL` axioms (deterministic zero-model lexical/code-token match
     //    plus unit-parameter conflict check against `_genesis/constitution.yaml`).

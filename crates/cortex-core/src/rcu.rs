@@ -6,6 +6,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod amendments;
+pub mod conflicts;
 pub mod counter;
 pub(crate) mod epistemic_codec;
 pub mod ivf;
@@ -16,6 +17,10 @@ pub use amendments::{
     IndexedAmendment, IndexedEpistemicMeta, MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS,
     NodeLifecycleView, SnapshotEpistemicState, format_amended_by_attr_xml_escaped,
     format_amended_by_entry,
+};
+pub use conflicts::{
+    MAX_CONFLICTS_WITH_ATTR_BYTES, MAX_CONFLICTS_WITH_ITEMS, MAX_CONFLICTS_WITH_RESOLVED,
+    format_conflicts_with_attr_xml_escaped,
 };
 pub use counter::PagedAtomicCounter;
 pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
@@ -791,7 +796,7 @@ impl RcuIndex {
                     });
                 }
                 snap.deactivate_ns_uid(&node.namespace, &node.uid);
-                self.evict_amendments_for_node_locked(&mut coord, Some(&node.namespace), &node.uid, node_wal);
+                self.evict_epistemic_and_conflicts_for_node_locked(&mut coord, Some(&node.namespace), &node.uid, node_wal);
             } else {
                 let ns = node.namespace.clone();
                 let uid = node.uid.clone();
@@ -923,7 +928,7 @@ impl RcuIndex {
             Some(ns) => snap.deactivate_ns_uid(ns, uid),
             None => snap.deactivate_uid(uid),
         };
-        self.evict_amendments_for_node_locked(&mut coord, namespace, uid, wal_seq);
+        self.evict_epistemic_and_conflicts_for_node_locked(&mut coord, namespace, uid, wal_seq);
         Ok(())
     }
 
@@ -951,34 +956,7 @@ impl RcuIndex {
     }
 
     pub fn apply_edge_mutation(&self, edge: &EdgeRecord) {
-        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = coord.record_visible_wal(edge.wal_seq.max(0) as u64);
-        let snap = self.snapshot.load_full();
-
-        let mut edges_map = snap.edges_by_id.clone();
-        if edge.stage_status == StageStatus::Active {
-            edges_map.insert(edge.edge_id.clone(), IndexedEdge::from_record(edge));
-        } else {
-            edges_map.remove(&edge.edge_id);
-        }
-
-        let mut adj_out: HashMap<String, Vec<IndexedEdge>> = HashMap::new();
-        let mut adj_in: HashMap<String, Vec<IndexedEdge>> = HashMap::new();
-        for e in edges_map.values() {
-            adj_out.entry(e.src_uid.clone()).or_default().push(e.clone());
-            adj_in.entry(e.dst_uid.clone()).or_default().push(e.clone());
-        }
-
-        let updated = Self::shallow_clone_snapshot(
-            &snap,
-            snap.snapshot_epoch,
-            coord.published_wal_seq.max(snap.last_wal_seq),
-            edges_map,
-            adj_out,
-            adj_in,
-            Arc::clone(&snap.delta),
-        );
-        self.snapshot.store(Arc::new(updated));
+        let _ = self.apply_edge_mutations(std::slice::from_ref(edge));
     }
 
     /// Advance the tracked `last_wal_seq` without triggering a full snapshot compaction or
@@ -1274,7 +1252,8 @@ pub fn recover_rcu_index_from_wal(
                 }
             }
 
-            for edge_rec in list_edges_since_wal_seq(conn, base_wal)? { rcu.apply_edge_mutation(&edge_rec); }
+            let delta_edges = list_edges_since_wal_seq(conn, base_wal)?;
+            let _ = rcu.apply_edge_mutations(&delta_edges);
             rcu.replay_epistemic_wal_since(conn, base_wal)?;
         }
         None => {

@@ -8,7 +8,7 @@ use crate::db::adr_epistemic_ops::{
     list_active_adr_amendments, list_adr_amendments_since_wal_seq,
     list_adr_epistemic_meta_since_wal_seq, list_live_adr_epistemic_meta_and_max_wal,
 };
-use crate::rcu::{ActiveSnapshot, CompactionCoordinator, IndexedNode, RcuIndex};
+use crate::rcu::{ActiveSnapshot, IndexedNode, RcuIndex};
 use crate::schema::StageStatus;
 use crate::schema_v6::{AdrAmendmentOrigin, AdrAmendmentRecord, AdrEpistemicMetaRecord};
 use rusqlite::Connection;
@@ -469,39 +469,6 @@ impl RcuIndex {
         );
         updated.epistemic = Arc::new(next_ep);
         self.snapshot.store(Arc::new(updated));
-    }
-
-    /// Evict both outgoing/incoming amendments AND cached `epistemic_meta` touching `uid` from
-    /// `self.snapshot` under `coord` lock, publishing a shallow clone whenever any epistemic entry
-    /// was removed (and advancing `last_wal_seq` whenever `record_visible_wal` permits).
-    pub(super) fn evict_amendments_for_node_locked(
-        &self,
-        coord: &mut CompactionCoordinator,
-        namespace: Option<&str>,
-        uid: &str,
-        wal_seq: u64,
-    ) {
-        let snap = self.snapshot.load_full();
-        let pub_wal = coord.record_visible_wal(wal_seq);
-        let mut next_ep = (*snap.epistemic).clone();
-        let removed_am = next_ep.evict_node_amendments(namespace, uid);
-        let removed_meta = next_ep.evict_node_meta(namespace, uid);
-        if removed_am || removed_meta {
-            let target_wal = pub_wal.unwrap_or(snap.last_wal_seq);
-            let mut updated = Self::shallow_clone_snapshot(
-                &snap,
-                snap.snapshot_epoch,
-                target_wal,
-                snap.edges_by_id.clone(),
-                snap.adj_out.clone(),
-                snap.adj_in.clone(),
-                Arc::clone(&snap.delta),
-            );
-            updated.epistemic = Arc::new(next_ep);
-            self.snapshot.store(Arc::new(updated));
-        } else if let Some(target_wal) = pub_wal {
-            self.publish_wal_seq_locked(target_wal);
-        }
     }
 
     pub(crate) fn replay_epistemic_wal_since(

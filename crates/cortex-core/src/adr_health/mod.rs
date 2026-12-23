@@ -42,11 +42,19 @@ use workspace_files::{
     path_is_secret_or_git,
 };
 
+pub use links::ActiveConflictPreviewItem;
+pub use conflicts::{
+    UnitBearingClause, canonical_verbatim_normative_key, clauses_share_subject,
+    extract_normative_text_for_node, extract_unit_bearing_clauses_for_node,
+    find_unit_conflicts_for_clauses, find_unit_conflicts_for_nodes, globs_overlap_expanded,
+    sets_conflict_for_dimension,
+};
 pub const CODE_ADR_BROKEN_STAMP: &str = "ADR_BROKEN_STAMP";
 pub const CODE_ADR_DUPLICATE_UID: &str = "ADR_DUPLICATE_UID";
 pub const CODE_ADR_SYNC_DRIFT: &str = "ADR_SYNC_DRIFT";
 pub const CODE_ADR_DANGLING_LINK: &str = "ADR_DANGLING_LINK";
 pub const CODE_ADR_ACTIVE_SUPERSEDED: &str = "ADR_ACTIVE_SUPERSEDED";
+pub const CODE_ADR_ACTIVE_CONFLICT: &str = "ADR_ACTIVE_CONFLICT";
 pub const CODE_ADR_DEAD_PATH_GLOBS: &str = "ADR_DEAD_PATH_GLOBS";
 pub const CODE_ADR_BROKEN_FILE_CITATION: &str = "ADR_BROKEN_FILE_CITATION";
 pub const CODE_ADR_DRIFTED_SYMBOLS: &str = "ADR_DRIFTED_SYMBOLS";

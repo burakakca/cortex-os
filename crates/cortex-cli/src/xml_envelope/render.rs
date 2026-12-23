@@ -155,7 +155,35 @@ pub(super) fn escaped_xml_text_len(raw: &str) -> usize {
     cortex_core::xml_safe::escaped_xml_text_len(raw)
 }
 
-fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, usize, usize) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveNodeAttrShed {
+    Full,
+    CompactAmendedBy,
+    DropLastReviewed,
+    DropValidFrom,
+}
+
+const ACTIVE_NODE_SHED_LADDER: [ActiveNodeAttrShed; 4] = [
+    ActiveNodeAttrShed::Full,
+    ActiveNodeAttrShed::CompactAmendedBy,
+    ActiveNodeAttrShed::DropLastReviewed,
+    ActiveNodeAttrShed::DropValidFrom,
+];
+
+fn compact_amended_by_uids(entries: &[String]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let uid = e.split_whitespace().next().unwrap_or("").trim();
+            (!uid.is_empty()).then(|| uid.to_string())
+        })
+        .collect()
+}
+
+fn build_active_node_framing_with_shed(
+    node: &super::RecallNodeItem,
+    shed: ActiveNodeAttrShed,
+) -> (String, String, usize, usize) {
     let esc_uid_attr = escape_xml(&node.uid);
     let esc_uid_text = escape_xml_text(&node.uid);
     let esc_title = escape_xml_text(&node.title);
@@ -184,16 +212,20 @@ fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, u
         open_attrs.push_str(&escape_xml(sens));
         open_attrs.push('"');
     }
-    if let Some(ymd) = node
-        .valid_from
-        .as_deref()
-        .and_then(cortex_core::util::extract_iso_ymd_date)
+    if shed != ActiveNodeAttrShed::DropValidFrom
+        && let Some(ymd) = node
+            .valid_from
+            .as_deref()
+            .and_then(cortex_core::util::extract_iso_ymd_date)
     {
         open_attrs.push_str(" valid_from=\"");
         open_attrs.push_str(&escape_xml(ymd));
         open_attrs.push('"');
     }
-    if let Some(lr_ymd) = node
+    if !matches!(
+        shed,
+        ActiveNodeAttrShed::DropLastReviewed | ActiveNodeAttrShed::DropValidFrom
+    ) && let Some(lr_ymd) = node
         .last_reviewed_at
         .as_deref()
         .and_then(cortex_core::util::extract_iso_ymd_date)
@@ -212,13 +244,30 @@ fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, u
     if node.review_due {
         open_attrs.push_str(" review_due=\"true\"");
     }
-    let escaped_amended = cortex_core::format_amended_by_attr_xml_escaped(
-        &node.amended_by,
-        super::MAX_AMENDED_BY_ATTR_BYTES,
-    );
+    let escaped_amended = match shed {
+        ActiveNodeAttrShed::Full => cortex_core::format_amended_by_attr_xml_escaped(
+            &node.amended_by,
+            super::MAX_AMENDED_BY_ATTR_BYTES,
+        ),
+        ActiveNodeAttrShed::CompactAmendedBy
+        | ActiveNodeAttrShed::DropLastReviewed
+        | ActiveNodeAttrShed::DropValidFrom => {
+            let compact = compact_amended_by_uids(&node.amended_by);
+            cortex_core::format_amended_by_attr_xml_escaped(&compact, 64)
+        }
+    };
     if !escaped_amended.is_empty() {
         open_attrs.push_str(" amended_by=\"");
         open_attrs.push_str(&escaped_amended);
+        open_attrs.push('"');
+    }
+    let escaped_conflicts = cortex_core::format_conflicts_with_attr_xml_escaped(
+        &node.conflicts_with,
+        super::MAX_CONFLICTS_WITH_ATTR_BYTES,
+    );
+    if !escaped_conflicts.is_empty() {
+        open_attrs.push_str(" conflicts_with=\"");
+        open_attrs.push_str(&escaped_conflicts);
         open_attrs.push('"');
     }
     let header_line = format!("[{esc_uid_text}] {esc_title}\n");
@@ -232,73 +281,43 @@ fn build_active_node_framing(node: &super::RecallNodeItem) -> (String, String, u
     (open_attrs, header_line, base_overhead, base_omitted_len)
 }
 
-fn render_active_decisions_section(
-    data: &RecallEnvelopeData,
-    token_budget: usize,
-    max_body_bytes: usize,
-    tail_reserve_bytes: usize,
+#[allow(clippy::too_many_arguments)]
+fn try_fit_active_node_at_ceiling(
+    node: &super::RecallNodeItem,
+    idx: usize,
+    total_nodes: usize,
+    rendered_so_far: usize,
+    used_so_far: usize,
+    ceiling: usize,
+    max_distilled_slots: usize,
+    planned_slots: usize,
+    baseline_slot_bytes: usize,
+    node_demands: &[usize],
     query: &str,
-    inner: &mut String,
-) -> ActiveRenderState {
-    let mut state = ActiveRenderState {
-        rendered_active_uids: Vec::new(),
-        active_truncated_count: 0,
-        active_omitted_clauses_total: 0,
-        rendered_partial_active_uids: HashSet::new(),
-        rendered_active_nodes: HashMap::new(),
-    };
-    if data.active_nodes.is_empty() {
-        return state;
-    }
-
-    let active_ceiling = max_body_bytes.saturating_sub(tail_reserve_bytes);
-    const CLOSE_ACTIVE_TAG: &str = "</active_decisions>\n";
+) -> Option<(String, RenderedActiveNodeInfo)> {
     const MIN_EXTRA_DISTILLED_BODY_BYTES: usize = 220;
-    let mut section = String::from("<active_decisions>\n");
-    let mut added_any = false;
-    let max_distilled_slots = (token_budget / 380).clamp(2, 5);
-    let planned_slots = data.active_nodes.len().clamp(1, max_distilled_slots);
-    let initial_used = inner.len() + section.len() + CLOSE_ACTIVE_TAG.len();
-    let active_budget_total = active_ceiling.saturating_sub(initial_used);
-    let baseline_slot_bytes = (active_budget_total / planned_slots).max(320);
+    const STAGE2_ATTR_SAFETY_BYTES: usize = 72;
+    let suffix = "\n  </node>\n\n";
+    let trunc_attr = " truncated=\"true\"";
+    let avail_for_entry = ceiling.saturating_sub(used_so_far);
+    let remaining_nodes = total_nodes - idx;
 
-    let framed: Vec<(String, String, usize, usize, usize)> = data
-        .active_nodes
-        .iter()
-        .map(|node| {
-            let (open_attrs, header_line, base_overhead, base_omitted_len) =
-                build_active_node_framing(node);
-            let demand = base_overhead
-                .saturating_add(base_omitted_len)
-                .saturating_add(escaped_xml_text_len(&node.body));
-            (open_attrs, header_line, base_overhead, base_omitted_len, demand)
-        })
-        .collect();
-    let node_demands: Vec<usize> = framed.iter().map(|f| f.4).collect();
-
-    for (idx, (node, (open_attrs, header_line, base_overhead, base_omitted_len, _))) in
-        data.active_nodes.iter().zip(framed).enumerate()
-    {
-        let suffix = "\n  </node>\n\n";
-        let trunc_attr = " truncated=\"true\"";
-        let used_so_far = inner.len() + section.len() + CLOSE_ACTIVE_TAG.len();
-        let ceiling = if !added_any
-            && active_ceiling.saturating_sub(used_so_far) <= base_overhead + base_omitted_len + 32
-        {
-            max_body_bytes
+    for (shed_idx, shed) in ACTIVE_NODE_SHED_LADDER.iter().copied().enumerate() {
+        let (open_attrs, header_line, base_overhead, base_omitted_len) =
+            build_active_node_framing_with_shed(node, shed);
+        let min_headroom = if shed_idx + 1 < ACTIVE_NODE_SHED_LADDER.len() {
+            STAGE2_ATTR_SAFETY_BYTES
         } else {
-            active_ceiling
+            32
         };
-        let avail_for_entry = ceiling.saturating_sub(used_so_far);
-        if avail_for_entry <= base_overhead + base_omitted_len + 32 {
-            break;
+        if avail_for_entry <= base_overhead + base_omitted_len + min_headroom {
+            continue;
         }
         let avail_body_bytes = avail_for_entry.saturating_sub(base_overhead + base_omitted_len);
-        let remaining_nodes = data.active_nodes.len() - idx;
         let fair_body_bytes = if remaining_nodes == 1 {
             avail_body_bytes
         } else {
-            let window_end = (idx + max_distilled_slots + 2).min(data.active_nodes.len());
+            let window_end = (idx + max_distilled_slots + 2).min(total_nodes);
             let dynamic_slot_bytes = if idx < planned_slots {
                 cortex_core::bpe_budget::compute_waterfill_slot_cap(
                     avail_for_entry,
@@ -307,7 +326,7 @@ fn render_active_decisions_section(
                 )
                 .max(baseline_slot_bytes)
             } else {
-                let extra_end = (idx + max_distilled_slots).min(data.active_nodes.len());
+                let extra_end = (idx + max_distilled_slots).min(total_nodes);
                 cortex_core::bpe_budget::compute_waterfill_slot_cap(
                     avail_for_entry,
                     &node_demands[idx..extra_end],
@@ -321,13 +340,12 @@ fn render_active_decisions_section(
         };
 
         let mut cap = fair_body_bytes;
-        let mut fitted: Option<(String, RenderedActiveNodeInfo)> = None;
         for _ in 0..4 {
             if cap < 32 {
                 break;
             }
             let distilled = cortex_core::distill_stage2_body_bytes_detailed(&node.body, cap, query);
-            if state.rendered_active_uids.len() >= 2
+            if rendered_so_far >= 2
                 && distilled.truncated
                 && avail_body_bytes < MIN_EXTRA_DISTILLED_BODY_BYTES
             {
@@ -351,7 +369,7 @@ fn render_active_decisions_section(
                 + esc.len()
                 + suffix.len();
             if used_so_far + entry_len <= ceiling {
-                fitted = Some((
+                return Some((
                     format!(
                         "{open_attrs}{maybe_trunc}{maybe_omitted}>\n{header_line}{esc}{suffix}"
                     ),
@@ -362,7 +380,6 @@ fn render_active_decisions_section(
                         total_omitted_clauses: total_omitted,
                     },
                 ));
-                break;
             }
             let max_esc = ceiling.saturating_sub(
                 used_so_far + base_overhead + maybe_trunc.len() + maybe_omitted.len(),
@@ -372,6 +389,84 @@ fn render_active_decisions_section(
             }
             let ratio_cap = (cap.saturating_mul(max_esc)) / esc.len().max(1);
             cap = ratio_cap.min(cap.saturating_sub(16));
+        }
+    }
+    None
+}
+
+fn render_active_decisions_section(
+    data: &RecallEnvelopeData,
+    token_budget: usize,
+    max_body_bytes: usize,
+    tail_reserve_bytes: usize,
+    query: &str,
+    inner: &mut String,
+) -> ActiveRenderState {
+    let mut state = ActiveRenderState {
+        rendered_active_uids: Vec::new(),
+        active_truncated_count: 0,
+        active_omitted_clauses_total: 0,
+        rendered_partial_active_uids: HashSet::new(),
+        rendered_active_nodes: HashMap::new(),
+    };
+    if data.active_nodes.is_empty() {
+        return state;
+    }
+
+    let active_ceiling = max_body_bytes.saturating_sub(tail_reserve_bytes);
+    const CLOSE_ACTIVE_TAG: &str = "</active_decisions>\n";
+    let mut section = String::from("<active_decisions>\n");
+    let mut added_any = false;
+    let max_distilled_slots = (token_budget / 380).clamp(2, 5);
+    let planned_slots = data.active_nodes.len().clamp(1, max_distilled_slots);
+    let initial_used = inner.len() + section.len() + CLOSE_ACTIVE_TAG.len();
+    let active_budget_total = active_ceiling.saturating_sub(initial_used);
+    let baseline_slot_bytes = (active_budget_total / planned_slots).max(320);
+
+    let node_demands: Vec<usize> = data
+        .active_nodes
+        .iter()
+        .map(|node| {
+            let (_, _, base_overhead, base_omitted_len) =
+                build_active_node_framing_with_shed(node, ActiveNodeAttrShed::Full);
+            base_overhead
+                .saturating_add(base_omitted_len)
+                .saturating_add(escaped_xml_text_len(&node.body))
+        })
+        .collect();
+
+    for (idx, node) in data.active_nodes.iter().enumerate() {
+        let used_so_far = inner.len() + section.len() + CLOSE_ACTIVE_TAG.len();
+        // Step through progressive optional-attribute shedding against `active_ceiling` FIRST,
+        // expanding into tail reserve (`max_body_bytes`) ONLY when `!added_any` and even
+        // `DropValidFrom` cannot fit within `active_ceiling`.
+        let mut fitted = try_fit_active_node_at_ceiling(
+            node,
+            idx,
+            data.active_nodes.len(),
+            state.rendered_active_uids.len(),
+            used_so_far,
+            active_ceiling,
+            max_distilled_slots,
+            planned_slots,
+            baseline_slot_bytes,
+            &node_demands,
+            query,
+        );
+        if fitted.is_none() && !added_any && max_body_bytes > active_ceiling {
+            fitted = try_fit_active_node_at_ceiling(
+                node,
+                idx,
+                data.active_nodes.len(),
+                state.rendered_active_uids.len(),
+                used_so_far,
+                max_body_bytes,
+                max_distilled_slots,
+                planned_slots,
+                baseline_slot_bytes,
+                &node_demands,
+                query,
+            );
         }
 
         if let Some((entry, info)) = fitted {
