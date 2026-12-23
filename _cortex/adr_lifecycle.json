@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "ledger_id": "4ab5b3b8486e84c4c83cf3e1740c663f",
-  "revision": 3,
+  "revision": 4,
   "entries": {
     "ADR-0002": {
       "revision": 1,
@@ -22,6 +22,16 @@
       "superseded_by": "ADR-20261223-80D037",
       "reason": "superseded by ADR-20261223-80D037",
       "updated_at": "2026-12-23T20:22:55.536179000Z"
+    },
+    "ADR-0008": {
+      "revision": 1,
+      "status": "deprecated",
+      "target_bound_digest": "f189485dcdf8c0cdc2ce20e45b77b5f7df7cc028ff988b5a16d3e6df6fb09e8b",
+      "contest_status": "none",
+      "revocation_kind": "superseded_by_evolution",
+      "superseded_by": "ADR-20261223-DC0E2E",
+      "reason": "superseded by ADR-20261223-DC0E2E",
+      "updated_at": "2026-12-23T21:06:50.613190000Z"
     },
     "ADR-0017": {
       "revision": 1,
