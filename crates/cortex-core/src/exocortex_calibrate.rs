@@ -312,8 +312,22 @@ pub(crate) fn write_constitution_to_workspace_nofollow_for_uid(
     workspace_root: &Path,
     expected_uid: u32,
 ) -> io::Result<PathBuf> {
-    let yaml_bytes = constitution.to_yaml_string();
-    if yaml_bytes.len() > MAX_CONSTITUTION_BYTES {
+    write_constitution_yaml_to_workspace_nofollow_for_uid(
+        &constitution.to_yaml_string(),
+        workspace_root,
+        expected_uid,
+    )
+}
+
+/// Hardened atomic writer for pre-rendered `_genesis/constitution.yaml` text, sharing every
+/// ancestor, EUID, size, and atomic-rename check with
+/// [`write_constitution_to_workspace_nofollow_for_uid`]. Callers own semantic validation.
+pub(crate) fn write_constitution_yaml_to_workspace_nofollow_for_uid(
+    yaml_text: &str,
+    workspace_root: &Path,
+    expected_uid: u32,
+) -> io::Result<PathBuf> {
+    if yaml_text.len() > MAX_CONSTITUTION_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "rendered constitution.yaml exceeds 50 KiB limit",
@@ -332,7 +346,7 @@ pub(crate) fn write_constitution_to_workspace_nofollow_for_uid(
         "_genesis/constitution.yaml",
     )?;
 
-    write_atomic_nofollow_mode(&final_path, yaml_bytes.as_bytes(), 0o644, 0o755)?;
+    write_atomic_nofollow_mode(&final_path, yaml_text.as_bytes(), 0o644, 0o755)?;
     verify_path_euid_if_exists(&genesis_dir, expected_uid, true, "_genesis")?;
     if let Ok(dir_fd) = OpenOptions::new()
         .read(true)

@@ -352,10 +352,24 @@ impl Constitution {
     /// Load `<workspace_root>/_genesis/constitution.yaml` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
     /// `< 50 KB` cap, and clean default fallback if missing (`AC-03.1`).
     pub fn load_from_workspace(workspace_root: &Path) -> io::Result<(Self, bool)> {
+        match Self::read_yaml_text_from_workspace(workspace_root)? {
+            None => Ok((Self::neutral_uncalibrated_fallback(), false)),
+            Some(raw) => {
+                let parsed = Self::from_yaml_str(&raw)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+                Ok((parsed, true))
+            }
+        }
+    }
+
+    /// Read the raw UTF-8 text of `<workspace_root>/_genesis/constitution.yaml` under the same
+    /// `O_NOFOLLOW | O_NONBLOCK`, regular-file, EUID, and `< 50 KB` checks as
+    /// [`Self::load_from_workspace`], returning `None` when the file or `_genesis/` is absent.
+    pub fn read_yaml_text_from_workspace(workspace_root: &Path) -> io::Result<Option<String>> {
         let genesis_dir = workspace_root.join("_genesis");
         match fs::symlink_metadata(&genesis_dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok((Self::neutral_uncalibrated_fallback(), false));
+                return Ok(None);
             }
             Err(e) => return Err(e),
             Ok(meta) => {
@@ -371,7 +385,7 @@ impl Constitution {
         let yaml_path = genesis_dir.join("constitution.yaml");
         match fs::symlink_metadata(&yaml_path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok((Self::neutral_uncalibrated_fallback(), false));
+                return Ok(None);
             }
             Err(e) => return Err(e),
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -424,9 +438,22 @@ impl Constitution {
         }
         let raw =
             String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let parsed = Self::from_yaml_str(&raw)
-            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-        Ok((parsed, true))
+        Ok(Some(raw))
+    }
+
+    /// Atomically write operator-formatted constitution YAML through the same hardened path as
+    /// [`Self::write_to_workspace_nofollow`], preserving comments and key order. `raw` must parse
+    /// via [`Self::from_yaml_str`]; callers verify the parsed content matches their intent.
+    pub fn write_yaml_text_to_workspace_nofollow(
+        workspace_root: &Path,
+        raw: &str,
+    ) -> io::Result<PathBuf> {
+        Self::from_yaml_str(raw).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+        crate::exocortex_calibrate::write_constitution_yaml_to_workspace_nofollow_for_uid(
+            raw,
+            workspace_root,
+            cortex_sys::uid::current_euid(),
+        )
     }
 
     /// Atomically write `<workspace_root>/_genesis/constitution.yaml` with full ancestor

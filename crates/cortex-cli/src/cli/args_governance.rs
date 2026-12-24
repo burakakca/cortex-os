@@ -101,6 +101,12 @@ pub struct InitArgs {
     /// Explicitly clear any inherited workstation-scoped `--pin-bin` preference in `local_prefs.json` and render PATH-resolved `"cortex"`.
     #[arg(long = "no-pin-bin", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
     pub no_pin_bin: bool,
+    /// Full-Power Setup: PIN-confirmed `scip_sensitivity: shareable` opt-in (only when unset) plus pinned `multilingual-e5-small` install. Works with any `--target` or alone on an existing repository.
+    #[arg(long = "full-power", conflicts_with_all = ["contributor", "oss_contributor", "no_full_power"])]
+    pub full_power: bool,
+    /// Skip the interactive Full-Power Setup offer shown during `--target` bootstrap.
+    #[arg(long = "no-full-power", conflicts_with_all = ["contributor", "oss_contributor"])]
+    pub no_full_power: bool,
     /// Explicit `$CORTEX_HOME` directory override (personal profile, default SQLite store, `local_prefs.json`, and upgrade base cache).
     #[arg(long = "cortex-home")]
     pub cortex_home: Option<PathBuf>,

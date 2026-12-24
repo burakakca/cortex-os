@@ -14,7 +14,9 @@ use super::init_bootstrap::{
     BootstrapPlanInput, execute_bootstrap_plan, prepare_bootstrap_plan,
     workspace_has_constitution_nofollow,
 };
+use super::init_full_power::{Host, StartContext, SystemHost, start as start_full_power};
 use crate::cli::InitArgs;
+use crate::cli::args_hooks::BootstrapTarget;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_utc;
@@ -49,6 +51,28 @@ pub fn run_init_with_template(
     output_constitution_override: Option<&Path>,
     personal_profile_override: Option<&Path>,
 ) -> ExitCode {
+    run_init_with_template_and_host(
+        args,
+        template_name,
+        parent_policy_path,
+        write_policy_lock,
+        output_constitution_override,
+        personal_profile_override,
+        &mut SystemHost,
+    )
+}
+
+/// [`run_init_with_template`] with an injectable Full-Power Setup [`Host`] (terminal, model
+/// probe, installer) so every branch is testable without a TTY or network.
+pub(crate) fn run_init_with_template_and_host(
+    args: InitArgs,
+    template_name: Option<&str>,
+    parent_policy_path: Option<&Path>,
+    write_policy_lock: bool,
+    output_constitution_override: Option<&Path>,
+    personal_profile_override: Option<&Path>,
+    full_power_host: &mut dyn Host,
+) -> ExitCode {
     if let Err(msg) = ensure_human_non_subagent_process("cortex init") {
         eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
@@ -81,6 +105,16 @@ pub fn run_init_with_template(
     }
     if args.target.is_none() && has_target_dependent_flags {
         eprintln!("cortex init error: bootstrap flags require `--target <HARNESS>`");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    let legacy_gemini_target = matches!(
+        args.target,
+        Some(BootstrapTarget::Gemini | BootstrapTarget::GeminiLegacy)
+    );
+    if args.full_power && legacy_gemini_target {
+        eprintln!(
+            "cortex init error: `--full-power` is not available for the deprecated Legacy Gemini CLI target; use `--target antigravity` (or claude, cursor, opencode, pi, all)"
+        );
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
@@ -407,6 +441,37 @@ pub fn run_init_with_template(
         None
     };
 
+    // Plan and confirm before any workspace write so declining or aborting leaves no trace.
+    let probe_home = args
+        .cortex_home
+        .clone()
+        .or_else(|| super::common::try_resolve_cortex_home_dir().ok());
+    let mut full_power = match start_full_power(
+        &ws,
+        StartContext {
+            full_power: args.full_power,
+            no_full_power: args.no_full_power,
+            has_target: args.target.is_some(),
+            json: args.json,
+            contributor: is_contributor,
+            legacy_gemini_target,
+            custom_constitution_path: output_constitution_override.is_some(),
+            generating: constitution_write_template_opt.is_some(),
+            controls_egress: (write_policy_lock
+                || effective_template_opt.is_some()
+                || parent_policy_path.is_some())
+            .then_some(effective_controls.egress_mode.as_str()),
+            cortex_home: probe_home,
+        },
+        full_power_host,
+    ) {
+        Ok(prepared) => prepared,
+        Err(msg) => {
+            eprintln!("POLICY_TAMPER_DETECTED: {msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+
     let mut generated_managed_paths: Vec<std::path::PathBuf> = Vec::new();
     if let Some(kind) = constitution_write_template_opt {
         if output_constitution_override.is_none()
@@ -420,11 +485,17 @@ pub fn run_init_with_template(
             eprintln!("cortex init failed checking managed.lock.json: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
-        let tpl_doc = match preset_opt {
+        let mut tpl_doc = match preset_opt {
             Some(preset) => build_constitution_from_template_and_preset(kind, preset, None),
             None if auto_default_constitution => Constitution::neutral_uncalibrated_fallback(),
             None => build_constitution_from_template(kind, None),
         };
+        if let Some(prepared) = full_power.as_mut()
+            && let Err(msg) = prepared.stamp_generated(&mut tpl_doc)
+        {
+            eprintln!("POLICY_TAMPER_DETECTED: {msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
         let write_res = if let Some(out_override) = output_constitution_override {
             write_constitution_override_nofollow(out_override, &tpl_doc).map(|()| out_override.to_path_buf())
         } else if !is_contributor {
@@ -450,6 +521,15 @@ pub fn run_init_with_template(
                 return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
             }
         }
+    }
+
+    // An existing constitution changes only now, after every pre-write check; `Prepared` restores
+    // it on drop unless committed once `policy.lock.json` or the whole run has succeeded.
+    if let Some(prepared) = full_power.as_mut()
+        && let Err(msg) = prepared.apply_existing()
+    {
+        eprintln!("POLICY_TAMPER_DETECTED: {msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
     let (repo_constitution, constitution_on_disk) = if let Some(out_override) = output_constitution_override
@@ -513,6 +593,9 @@ pub fn run_init_with_template(
             }
             eprintln!("cortex init failed writing policy.lock.json: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+        if let Some(prepared) = full_power.as_mut() {
+            prepared.commit();
         }
         (
             lock.effective_controls.effective_external_host_policy(),
@@ -623,6 +706,10 @@ pub fn run_init_with_template(
     } else {
         None
     };
+    if let Some(prepared) = full_power.as_mut() {
+        prepared.commit();
+        prepared.run_model_phase(full_power_host);
+    }
 
     let has_policy_lock =
         write_policy_lock || fs::symlink_metadata(ws.join(POLICY_LOCK_FILENAME)).is_ok();
@@ -646,6 +733,9 @@ pub fn run_init_with_template(
         if let (Some(rep), Some(obj)) = (bootstrap_report.as_ref(), payload.as_object_mut()) {
             obj.insert("bootstrap_target".to_string(), json!(rep.target.as_str()));
             obj.insert("bootstrap_files_written".to_string(), json!(rep.written_files.len()));
+        }
+        if let (Some(prepared), Some(obj)) = (full_power.as_ref(), payload.as_object_mut()) {
+            obj.insert("full_power".to_string(), prepared.outcome.to_json());
         }
         println!("{payload}");
     } else {
@@ -683,6 +773,11 @@ pub fn run_init_with_template(
             println!(
                 "  next: live hooks & offline fallback are active; run `cortex service install` for the background daemon or `cortex decide ...` to record a verified decision."
             );
+        }
+        if let Some(ref prepared) = full_power {
+            for line in prepared.outcome.summary_lines() {
+                println!("{line}");
+            }
         }
     }
     ExitCode::from(EXIT_OK)

@@ -139,7 +139,7 @@ pub fn verify_tty_pin_exchange_with_context<R: BufRead, W: Write>(
 }
 
 /// Open the controlling terminal `/dev/tty` (`O_RDWR | O_NOFOLLOW`) and require a character device.
-fn open_controlling_tty(action_label: &str) -> Result<File, String> {
+pub(crate) fn open_controlling_tty(action_label: &str) -> Result<File, String> {
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
