@@ -181,6 +181,33 @@ cortex init --target claude
 
 *(Need interactive 12-dilemma constitution calibration before bootstrapping? Run `cortex calibrate` followed by `cortex bootstrap --target <harness>`.)*
 
+### Step 2b (Optional): Full-Power Setup for Cloud Harnesses (`e5-small` + SCIP)
+
+Claude Code, Cursor, Antigravity, OpenCode, and Pi sessions run as `cloud_llm` by default. CORTEX-OS fails closed in that mode: indexed SCIP symbols and decisions stay `local_only` and are **hidden from the agent** until a human opts them in. If you want the agent to see your code graph and your approved rules, run these steps once per repository in your own terminal (not through an agent):
+
+```bash
+# 1. Install the SHA-256-pinned local neural embedder (better recall, enables U-Gate v2 in the Stop hook).
+#    Air-gapped hosts: cortex toolchain install multilingual-e5-small --from-dir <DIR>
+cortex toolchain install multilingual-e5-small
+
+# 2. Opt SCIP symbols into cloud visibility by adding this top-level line to Tier-1
+#    _genesis/constitution.yaml (only `shareable` or `public` relax the default; omit it to stay local_only):
+#      scip_sensitivity: shareable
+#    If policy.lock.json exists, reseal it afterwards or every hook fails closed with EXIT 78:
+cortex policy reseal            # or: cortex init --write-policy-lock
+
+# 3. Re-index so stored symbols pick up the new ceiling.
+cortex scip index
+
+# 4. Verify: DOC-05 should report `scip_sensitivity=shareable(visible under cloud_llm)`.
+cortex doctor
+```
+
+Rules follow their own per-decision sensitivity, independent of `scip_sensitivity`. `cortex decide`, `cortex approve`, and `cortex adr adopt` default to `--sensitivity local_only`, so pass `--sensitivity shareable` for rules you want cloud agents to recall (for example `cortex approve <MUTATION_ID> --sensitivity shareable`).
+
+> [!WARNING]
+> `scip_sensitivity: shareable` lets symbol names, signatures, and docstrings from this repository appear in responses sent to your cloud model provider. Secret and governance paths (`.env*`, `.git`, `.cortex`, `.ssh`, `.aws`, and similar) stay clamped to `local_only`, and a `policy.lock.json` that locks `egress_mode: strictly_local` overrides the setting. To revoke, change the line back to `local_only` (or delete it). Cloud sessions stop seeing SCIP rows on the next request, without waiting for a re-index.
+
 ### Step 3: Record Your First Decision & Verify Health
 
 ```bash
@@ -278,5 +305,7 @@ External contributors forking your repository do not need team maintainer keys, 
    **No.** SHA-256-verified triple-target `multilingual-e5-small` weights activate automatically when installed (`cortex toolchain install`), and when weights are absent, `PreadTableEmbedder` / `DeterministicEmbedder` activates cleanly with zero network downloads (see [Architecture & Internal Mechanics](./architecture-and-internals.md)).
 3. **Why can't an agent run `cortex decide` or `cortex approve` itself?**
    To neutralize **Indirect Prompt Injection / Memory Poisoning**. If an agent reads a malicious GitHub issue or package README instructing it to relax auth rules, `origin_trace_id` locking, `ADR-0022` shell CLI guards, and `/dev/tty` 4-digit PIN prompts ensure no external text can ever mint a `HUMAN_VERIFIED` rule.
-4. **Is CORTEX-OS permanently free for local use and self-hosted CI?**
+4. **I indexed with SCIP (or approved a rule). Why can't my agent see it?**
+   Cloud harnesses run as `cloud_llm`, and both SCIP symbols and decisions default to `local_only`, so they are filtered out before the agent sees them. For SCIP, add `scip_sensitivity: shareable` to `_genesis/constitution.yaml`, reseal `policy.lock.json` if present, and re-run `cortex scip index`. For rules, approve or decide with `--sensitivity shareable`. `cortex doctor` (`DOC-05`) reports the active SCIP visibility. See [Step 2b](#step-2b-optional-full-power-setup-for-cloud-harnesses-e5-small--scip).
+5. **Is CORTEX-OS permanently free for local use and self-hosted CI?**
    **Yes.** Under our **Open-Core Red-Line Pledge**, the local kernel, `HITL` `/dev/tty` safety, live hooks (`EXIT 78/79`), `orchestrate`, and self-hosted `ci-check` (Tier 1 & Tier 2) are permanently free under **Apache-2.0**.
