@@ -13,6 +13,7 @@ use crate::model_install::{
 };
 use crate::neural_embed::artifacts::is_valid_pinned_sha256;
 use cortex_core::fs_safe::{open_read_nofollow, verify_no_symlink_chain_full};
+use cortex_core::policy_ratchet::{egress_strictness_rank_exact, policy_lock_egress_strictly_local};
 use cortex_core::{
     Constitution, Sensitivity, effective_repo_scip_ceiling, verify_policy_lock_nofollow,
 };
@@ -30,7 +31,11 @@ const GIT_HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SQL_SCIP_META_BY_NAMESPACE: &str =
     "SELECT commit_sha, indexed_at FROM scip_meta WHERE namespace = ?1";
 const SQL_SCIP_META_LEGACY: &str = "SELECT commit_sha, indexed_at FROM scip_meta LIMIT 1";
-const LOCAL_ONLY_OPTIONAL_REMEDIATION: &str = "Optional: SCIP symbols default to `local_only` (hidden under `cloud_llm`); set `scip_sensitivity: shareable` (or `public`) in `_genesis/constitution.yaml` to enable cloud visibility.";
+const LOCAL_ONLY_OPTIONAL_REMEDIATION: &str = "Optional: SCIP symbols default to `local_only` (hidden under `cloud_llm`); run `cortex init --full-power` in your terminal (or set `scip_sensitivity: shareable` in `_genesis/constitution.yaml`) to enable cloud visibility.";
+const LOCAL_ONLY_NO_CONSTITUTION_REMEDIATION: &str = "Optional: SCIP symbols default to `local_only` (hidden under `cloud_llm`); run `cortex init --target <harness> --full-power` in your terminal to create a constitution and enable cloud visibility.";
+const LOCAL_ONLY_LOCKED_REMEDIATION: &str = "Optional: SCIP symbols default to `local_only` (hidden under `cloud_llm`); `policy.lock.json` seals `_genesis/constitution.yaml`, so propose `scip_sensitivity: shareable` in a reviewed PR to enable cloud visibility.";
+const LOCAL_ONLY_TEAM_REMEDIATION: &str = "Optional: SCIP symbols default to `local_only` (hidden under `cloud_llm`); this repository is team-governed (`_genesis/maintainers.toml`), so propose `scip_sensitivity: shareable` in a reviewed PR to enable cloud visibility.";
+const LOCK_FLOOR_INCONSISTENT_REMEDIATION: &str = "`policy.lock.json` records a `strictly_local` (or invalid) `parent_controls_floor.egress_mode` but looser `effective_controls`; regenerate it from the parent policy with `cortex init --write-policy-lock --parent-policy <PATH>` in your terminal.";
 
 /// Combined read-only outcome of the `DOC-05` SCIP & lockfile advisory checks.
 #[derive(Debug, Clone, Default)]
@@ -169,11 +174,27 @@ fn resolve_git_head_sha_readonly(workspace: &Path) -> Option<String> {
 }
 
 fn inspect_scip_sensitivity_advisory(workspace: &Path, outcome: &mut Doc05AdvisoryOutcome) {
-    let locked_egress = match verify_policy_lock_nofollow(workspace) {
-        Ok(Some(lock)) => Some(lock.effective_controls.egress_mode),
-        Ok(None) => None,
+    let (locked_egress, floor_only_strict) = match verify_policy_lock_nofollow(workspace) {
+        Ok(Some(lock)) => {
+            let effective_strict = egress_strictness_rank_exact(&lock.effective_controls.egress_mode)
+                .is_ok_and(|rank| rank >= 2);
+            let any_strict = policy_lock_egress_strictly_local(&lock).unwrap_or(true);
+            (
+                Some(lock.effective_controls.egress_mode),
+                any_strict && !effective_strict,
+            )
+        }
+        Ok(None) => (None, false),
         Err(tamper_msg) => return outcome.record_tamper(tamper_msg),
     };
+    if floor_only_strict {
+        // The read-time ceiling follows `effective_controls` only, so report that truthfully and
+        // flag the inconsistent lock instead of claiming a `strictly_local` floor is enforced.
+        outcome.record_warning(
+            "policy_lock_floor=strictly_local_or_invalid(effective_controls looser; SCIP visibility follows effective_controls)".to_string(),
+            Some(LOCK_FLOOR_INCONSISTENT_REMEDIATION),
+        );
+    }
     let (constitution, on_disk) = match Constitution::load_from_workspace(workspace) {
         Ok(loaded) => loaded,
         Err(err) if is_os_sandbox_eperm_io(&err) => {
@@ -207,9 +228,16 @@ fn inspect_scip_sensitivity_advisory(workspace: &Path, outcome: &mut Doc05Adviso
     } else if on_disk && constitution.scip_sensitivity == Some(Sensitivity::LocalOnly) {
         "explicit"
     } else {
-        outcome
-            .remediation
-            .get_or_insert_with(|| LOCAL_ONLY_OPTIONAL_REMEDIATION.to_string());
+        let hint = if locked_egress.is_some() {
+            LOCAL_ONLY_LOCKED_REMEDIATION
+        } else if fs::symlink_metadata(workspace.join("_genesis/maintainers.toml")).is_ok() {
+            LOCAL_ONLY_TEAM_REMEDIATION
+        } else if on_disk {
+            LOCAL_ONLY_OPTIONAL_REMEDIATION
+        } else {
+            LOCAL_ONLY_NO_CONSTITUTION_REMEDIATION
+        };
+        outcome.remediation.get_or_insert_with(|| hint.to_string());
         "default"
     };
     outcome.note(format!(
@@ -477,6 +505,106 @@ mod tests {
             share_joined.contains("scip_sensitivity=shareable(visible under cloud_llm)"),
             "{share_joined}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc05_default_local_only_hint_tracks_constitution_and_lock_state() {
+        let root = fresh_temp_dir("cx-scip-hint");
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        let hint = |ws: &Path| {
+            let mut outcome = Doc05AdvisoryOutcome::default();
+            inspect_scip_sensitivity_advisory(ws, &mut outcome);
+            outcome.remediation.unwrap_or_default()
+        };
+        assert_eq!(hint(&ws), LOCAL_ONLY_NO_CONSTITUTION_REMEDIATION);
+        assert!(hint(&ws).contains("cortex init --target <harness> --full-power"));
+
+        let c = cortex_core::policy_ratchet::build_constitution_from_template(
+            cortex_core::policy_ratchet::PolicyTemplateKind::Balanced,
+            Some("hint/app"),
+        );
+        c.write_to_workspace_nofollow(&ws).expect("write constitution");
+        assert_eq!(hint(&ws), LOCAL_ONLY_OPTIONAL_REMEDIATION);
+        assert!(hint(&ws).contains("cortex init --full-power"));
+        fs::write(ws.join("_genesis/maintainers.toml"), "").expect("maintainers");
+        assert_eq!(hint(&ws), LOCAL_ONLY_TEAM_REMEDIATION);
+        fs::remove_file(ws.join("_genesis/maintainers.toml")).expect("rm maintainers");
+
+        let controls = cortex_core::policy_ratchet::PolicyControls::from_template(
+            cortex_core::policy_ratchet::PolicyTemplateKind::Balanced,
+        );
+        let lock = cortex_core::policy_ratchet::compute_policy_lock(
+            &ws,
+            &controls,
+            &["template:balanced".to_string()],
+        )
+        .expect("compute lock");
+        cortex_core::policy_ratchet::write_policy_lock_nofollow(&ws, &lock).expect("write lock");
+        assert_eq!(hint(&ws), LOCAL_ONLY_LOCKED_REMEDIATION);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc05_strictly_local_explicit_and_inconsistent_floor_locks() {
+        use cortex_core::policy_ratchet::{
+            PolicyControls, PolicyTemplateKind, build_constitution_from_template,
+            compute_policy_lock, compute_policy_lock_with_parent_floor, write_policy_lock_nofollow,
+        };
+        let root = fresh_temp_dir("cx-scip-locks");
+        let inspect = |ws: &Path| {
+            let mut outcome = Doc05AdvisoryOutcome::default();
+            inspect_scip_sensitivity_advisory(ws, &mut outcome);
+            outcome
+        };
+
+        // Strict lock: reported as locked, with no opt-in hint.
+        let strict_ws = root.join("strict");
+        fs::create_dir_all(&strict_ws).expect("mkdir");
+        let mut shareable = build_constitution_from_template(PolicyTemplateKind::Strict, Some("s/app"));
+        shareable.scip_sensitivity = Some(Sensitivity::Shareable);
+        shareable.write_to_workspace_nofollow(&strict_ws).expect("constitution");
+        let strict = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        let lock = compute_policy_lock(&strict_ws, &strict, &["template:strict".to_string()])
+            .expect("lock");
+        write_policy_lock_nofollow(&strict_ws, &lock).expect("write lock");
+        let out = inspect(&strict_ws);
+        assert!(out.detail_parts.join("; ").contains("locked strictly_local"), "{:?}", out.detail_parts);
+        assert!(out.remediation.is_none() && !out.warn);
+
+        // Explicit `local_only`: no hint.
+        let explicit_ws = root.join("explicit");
+        fs::create_dir_all(&explicit_ws).expect("mkdir");
+        let mut local = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("e/app"));
+        local.scip_sensitivity = Some(Sensitivity::LocalOnly);
+        local.write_to_workspace_nofollow(&explicit_ws).expect("constitution");
+        let out = inspect(&explicit_ws);
+        assert!(out.detail_parts.join("; ").contains("local_only(explicit"));
+        assert!(out.remediation.is_none());
+
+        // A `strictly_local` parent floor with looser effective controls is flagged, and the
+        // visibility line reports what the read-time ceiling actually does.
+        let floor_ws = root.join("floor");
+        fs::create_dir_all(&floor_ws).expect("mkdir");
+        shareable.write_to_workspace_nofollow(&floor_ws).expect("constitution");
+        let cloud = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let anomalous = compute_policy_lock_with_parent_floor(
+            &floor_ws,
+            &cloud,
+            &["template:balanced".to_string()],
+            Some(&strict),
+        )
+        .expect("lock");
+        write_policy_lock_nofollow(&floor_ws, &anomalous).expect("write lock");
+        let out = inspect(&floor_ws);
+        let joined = out.detail_parts.join("; ");
+        assert!(out.warn, "{joined}");
+        assert!(joined.contains("policy_lock_floor=strictly_local_or_invalid"), "{joined}");
+        assert!(joined.contains("scip_sensitivity=shareable(visible under cloud_llm)"), "{joined}");
+        assert_eq!(out.remediation.as_deref(), Some(LOCK_FLOOR_INCONSISTENT_REMEDIATION));
 
         let _ = fs::remove_dir_all(&root);
     }

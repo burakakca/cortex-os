@@ -37,6 +37,7 @@ pub(crate) mod hooks_payload;
 pub(crate) mod hooks_stop;
 pub mod init_bootstrap;
 pub mod init_cmd;
+mod init_full_power;
 pub mod memory;
 pub mod outbox_cmd;
 pub mod pack_cmd;
