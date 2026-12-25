@@ -405,8 +405,10 @@ pub(super) fn stage_selected_shadow_candidates_in_tx(
     selected: &[ShadowCandidateRow],
     precomputed_semantic_rejections: &HashMap<String, Vec<SemanticRejectedMatch>>,
     model_id: &str,
+    now_iso: &str,
     canon_now: &str,
 ) -> Result<Vec<String>, String> {
+    let cooldown_now = now_iso.trim();
     let mut staged_ids = Vec::new();
     for row in selected {
         let corroborated = row.hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD;
@@ -424,7 +426,7 @@ pub(super) fn stage_selected_shadow_candidates_in_tx(
             precomputed_semantic_rejections
                 .get(&row.candidate_id)
                 .map(Vec::as_slice),
-            canon_now,
+            cooldown_now,
         )
         .map_err(|e| e.to_string())?;
         let prior_evidence = match lifecycle {
@@ -651,6 +653,7 @@ mod tests {
             &[row],
             &HashMap::new(),
             "deterministic-fnv1a-v1",
+            "2026-12-25T10:00:00Z",
             "2026-12-25T10:00:00Z",
         )
         .expect("stage shadow");

@@ -119,6 +119,124 @@ fn eval_routing_decision(out: &UGateV2Decision, s: &RoutingHoldoutScenario) -> b
     }
 }
 
+#[derive(Default)]
+struct RoutingSuiteTallies {
+    conf_by_lang: BTreeMap<String, (usize, usize)>,
+    conf_pass: usize,
+    conf_tot: usize,
+    unit_pass: usize,
+    unit_tot: usize,
+    dup_pass: usize,
+    dup_tot: usize,
+    nov_pass: usize,
+    nov_tot: usize,
+}
+
+impl RoutingSuiteTallies {
+    fn record(
+        &mut self,
+        scenario_kind: &str,
+        lang: &str,
+        id: &str,
+        ok: bool,
+        decision: &UGateV2Decision,
+        failures: &mut Vec<String>,
+    ) {
+        match scenario_kind {
+            "polarity_conflict" => {
+                self.conf_tot += 1;
+                let e = self.conf_by_lang.entry(lang.to_string()).or_insert((0, 0));
+                e.1 += 1;
+                if ok {
+                    self.conf_pass += 1;
+                    e.0 += 1;
+                }
+            }
+            "unit_conflict" => {
+                self.conf_tot += 1;
+                self.unit_tot += 1;
+                let e = self.conf_by_lang.entry(lang.to_string()).or_insert((0, 0));
+                e.1 += 1;
+                if ok {
+                    self.conf_pass += 1;
+                    self.unit_pass += 1;
+                    e.0 += 1;
+                }
+            }
+            "near_verbatim_dedup" => {
+                self.dup_tot += 1;
+                if ok {
+                    self.dup_pass += 1;
+                } else {
+                    failures.push(format!("near_verbatim_dedup {id} failed: {decision:?}"));
+                }
+            }
+            "novel_shadow" => {
+                self.nov_tot += 1;
+                if ok {
+                    self.nov_pass += 1;
+                } else {
+                    failures.push(format!("novel_shadow {id} failed: {decision:?}"));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct LatencyProbe<'a> {
+    embedder: &'a Arc<dyn Embedder>,
+    latencies_ms: &'a mut Vec<f64>,
+    sample_vec: &'a mut Option<Vec<f32>>,
+}
+
+fn ingest_passive_case_turn(
+    engine: &CortexEngine,
+    ns: &str,
+    role: &str,
+    text: &str,
+    session_id: &str,
+    err_label: &str,
+    mut probe: Option<LatencyProbe<'_>>,
+) -> Result<(bool, bool), String> {
+    let (mut admitted, mut created_hitl) = (false, false);
+    if !is_user_transcript_turn(&parse_turn_role(role)) {
+        return Ok((false, false));
+    }
+    for s in split_sentences_for_ingest(text) {
+        if let PrefilterOutcome::Pass { ref cleaned } = prefilter_sentence(&s) {
+            if let Some(ref mut p) = probe {
+                let t0 = Instant::now();
+                let vec = p
+                    .embedder
+                    .try_embed_query(cleaned)
+                    .map_err(|e| format!("embed_query {err_label}: {e}"))?;
+                p.latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                if p.sample_vec.is_none() {
+                    *p.sample_vec = Some(vec);
+                }
+            }
+            let out = engine
+                .ingest_ugate_sentence(
+                    ns,
+                    cleaned,
+                    session_id,
+                    IngestOrigin::Eval,
+                    None,
+                    "2026-11-27T12:00:00Z",
+                )
+                .map_err(|e| format!("{err_label}: {e}"))?;
+            if !matches!(out.decision, UGateV2Decision::DropNoise { .. }) {
+                admitted = true;
+            }
+            if out.hitl_mutation_id.is_some() {
+                created_hitl = true;
+            }
+        }
+    }
+    Ok((admitted, created_hitl))
+}
+
 /// Run the full U-Gate v2 benchmark (`offline_smoke` when `!embedder.is_neural_e5()`, full
 /// real-E5 `blind_holdout` + `unseen_language_holdout` `neural_semantic` suite otherwise).
 pub fn run_ugate_v2_benchmark_with_embedder(
@@ -174,37 +292,19 @@ pub fn run_ugate_v2_benchmark_with_embedder(
         (0usize, 0, 0, 0, 0);
     let mut sample_e5_vec: Option<Vec<f32>> = None;
     for (idx, c) in bench.blind_holdout.passive_cases.iter().enumerate() {
-        let (mut admitted, mut created_hitl) = (false, false);
-        if is_user_transcript_turn(&parse_turn_role(&c.role)) {
-            for s in split_sentences_for_ingest(&c.text) {
-                if let PrefilterOutcome::Pass { ref cleaned } = prefilter_sentence(&s) {
-                    let t0 = Instant::now();
-                    let vec = embedder
-                        .try_embed_query(cleaned)
-                        .map_err(|e| format!("embed_query {}: {e}", c.id))?;
-                    embed_latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                    if sample_e5_vec.is_none() {
-                        sample_e5_vec = Some(vec);
-                    }
-                    let out = passive_engine
-                        .ingest_ugate_sentence(
-                            passive_ns,
-                            cleaned,
-                            &format!("passive-sess-{idx}"),
-                            IngestOrigin::Eval,
-                            None,
-                            "2026-11-27T12:00:00Z",
-                        )
-                        .map_err(|e| format!("passive ingest {}: {e}", c.id))?;
-                    if !matches!(out.decision, UGateV2Decision::DropNoise { .. }) {
-                        admitted = true;
-                    }
-                    if out.hitl_mutation_id.is_some() {
-                        created_hitl = true;
-                    }
-                }
-            }
-        }
+        let (admitted, created_hitl) = ingest_passive_case_turn(
+            &passive_engine,
+            passive_ns,
+            &c.role,
+            &c.text,
+            &format!("passive-sess-{idx}"),
+            &format!("passive ingest {}", c.id),
+            Some(LatencyProbe {
+                embedder: &embedder,
+                latencies_ms: &mut embed_latencies_ms,
+                sample_vec: &mut sample_e5_vec,
+            }),
+        )?;
         if c.expected_admit {
             sr_total += 1;
             if admitted {
@@ -222,9 +322,7 @@ pub fn run_ugate_v2_benchmark_with_embedder(
     }
 
     // 2. Multi-candidate (`top_k = 5`) routing suite across 6 seen languages.
-    let mut conf_by_lang: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let (mut conf_pass, mut conf_tot, mut unit_pass, mut unit_tot, mut dup_pass, mut dup_tot, mut nov_pass, mut nov_tot) =
-        (0usize, 0, 0, 0, 0, 0, 0, 0);
+    let mut routing = RoutingSuiteTallies::default();
     for s in &bench.blind_holdout.routing_scenarios {
         let eng = CortexEngine::open_in_memory_with_embedder(Arc::clone(&embedder))
             .map_err(|e| format!("route engine {}: {e}", s.id))?;
@@ -241,46 +339,19 @@ pub fn run_ugate_v2_benchmark_with_embedder(
             )
             .map_err(|e| format!("routing {}: {e}", s.id))?;
         let ok = eval_routing_decision(&out.decision, s);
-        match s.scenario_kind.as_str() {
-            "polarity_conflict" => {
-                conf_tot += 1;
-                let e = conf_by_lang.entry(s.lang.clone()).or_insert((0, 0));
-                e.1 += 1;
-                if ok {
-                    conf_pass += 1;
-                    e.0 += 1;
-                }
-            }
-            "unit_conflict" => {
-                conf_tot += 1;
-                unit_tot += 1;
-                let e = conf_by_lang.entry(s.lang.clone()).or_insert((0, 0));
-                e.1 += 1;
-                if ok {
-                    conf_pass += 1;
-                    unit_pass += 1;
-                    e.0 += 1;
-                }
-            }
-            "near_verbatim_dedup" => {
-                dup_tot += 1;
-                if ok {
-                    dup_pass += 1;
-                } else {
-                    failures.push(format!("near_verbatim_dedup {} failed: {:?}", s.id, out.decision));
-                }
-            }
-            "novel_shadow" => {
-                nov_tot += 1;
-                if ok {
-                    nov_pass += 1;
-                } else {
-                    failures.push(format!("novel_shadow {} failed: {:?}", s.id, out.decision));
-                }
-            }
-            _ => {}
-        }
+        routing.record(&s.scenario_kind, &s.lang, &s.id, ok, &out.decision, &mut failures);
     }
+    let RoutingSuiteTallies {
+        conf_by_lang,
+        conf_pass,
+        conf_tot,
+        unit_pass,
+        unit_tot,
+        dup_pass,
+        dup_tot,
+        nov_pass,
+        nov_tot,
+    } = routing;
 
     // 3. Cross-session corroboration (`hit_count >= 2`) & `AC-06.1` subagent quarantine.
     let (mut corrob_pass, mut corrob_tot, mut sub_blocked, mut sub_tot, mut zero_leak) =
@@ -368,26 +439,15 @@ pub fn run_ugate_v2_benchmark_with_embedder(
             .map_err(|e| format!("open unseen engine: {e}"))?;
         let unseen_ns = "ws:ugate-v2-unseen";
         for (idx, c) in unseen.passive_cases.iter().enumerate() {
-            let mut admitted = false;
-            if is_user_transcript_turn(&parse_turn_role(&c.role)) {
-                for s in split_sentences_for_ingest(&c.text) {
-                    if let PrefilterOutcome::Pass { ref cleaned } = prefilter_sentence(&s) {
-                        let out = unseen_engine
-                            .ingest_ugate_sentence(
-                                unseen_ns,
-                                cleaned,
-                                &format!("unseen-sess-{idx}"),
-                                IngestOrigin::Eval,
-                                None,
-                                "2026-11-27T12:00:00Z",
-                            )
-                            .map_err(|e| format!("unseen ingest {}: {e}", c.id))?;
-                        if !matches!(out.decision, UGateV2Decision::DropNoise { .. }) {
-                            admitted = true;
-                        }
-                    }
-                }
-            }
+            let (admitted, _) = ingest_passive_case_turn(
+                &unseen_engine,
+                unseen_ns,
+                &c.role,
+                &c.text,
+                &format!("unseen-sess-{idx}"),
+                &format!("unseen ingest {}", c.id),
+                None,
+            )?;
             if c.expected_admit {
                 unseen_sr_tot += 1;
                 if admitted {

@@ -819,11 +819,10 @@ fn main_database_file_path(conn: &Connection) -> Option<PathBuf> {
 }
 
 pub(crate) fn sqlite_table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        params![table],
-        |r| r.get(0),
-    )
+    )?;
+    stmt.query_row(params![table], |r| r.get(0))
 }
 
 fn sqlite_table_sql(conn: &Connection, table: &str) -> rusqlite::Result<Option<String>> {

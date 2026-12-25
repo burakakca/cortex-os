@@ -448,8 +448,15 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic_and_type(
 
     let is_filtered = epistemic_filter.is_some()
         || type_filter != crate::rcu::topk::NodeTypeFilter::All;
+    let rule_like_ns_base_total = (epistemic_filter == Some(EpistemicStatus::HumanVerified)
+        && type_filter == crate::rcu::topk::NodeTypeFilter::RuleLike)
+        .then(|| snap.rule_like_ns_counts.get(namespace).copied().unwrap_or(0));
+    let target_hits = match rule_like_ns_base_total {
+        Some(ns_base) => top_k.min(ns_base.saturating_add(delta_latest_by_uid.len())),
+        None => top_k,
+    };
 
-    if ivf.n_clusters > 0 {
+    if ivf.n_clusters > 0 && rule_like_ns_base_total != Some(0) {
         let nprobe = nprobe_opt
             .unwrap_or(ivf.default_nprobe)
             .clamp(1, ivf.n_clusters);
@@ -470,14 +477,22 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic_and_type(
         centroid_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut matched_clusters = 0usize;
+        let mut visited_ns_rule_like_slots = 0usize;
         for &(cluster_id, _) in &centroid_scores {
             let mut cluster_had_match = false;
             for &slot_u32 in &ivf.postings[cluster_id] {
                 let slot = slot_u32 as usize;
+                let node = &snap.nodes[slot];
+                if rule_like_ns_base_total.is_some()
+                    && node.namespace == namespace
+                    && node.epistemic_status == EpistemicStatus::HumanVerified
+                    && crate::rcu::topk::NodeTypeFilter::RuleLike.matches(node.node_type)
+                {
+                    visited_ns_rule_like_slots += 1;
+                }
                 if !snap.is_slot_active(slot) {
                     continue;
                 }
-                let node = &snap.nodes[slot];
                 if node.namespace == namespace
                     && node.is_live_recallable()
                     && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
@@ -505,11 +520,14 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic_and_type(
                     }
                 }
             }
+            if rule_like_ns_base_total.is_some_and(|total| visited_ns_rule_like_slots >= total) {
+                break;
+            }
             if is_filtered {
                 if cluster_had_match {
                     matched_clusters += 1;
                 }
-                if matched_clusters >= nprobe && heap.len() >= top_k {
+                if matched_clusters >= nprobe && heap.len() >= target_hits {
                     break;
                 }
             }

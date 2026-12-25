@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 use super::nodes::map_node_row;
-use crate::retrieval::fts_match::{FtsQueryMatcher, collect_query_raw_tokens};
+use crate::retrieval::fts_match::{
+    FtsQueryMatcher, PrecomputedActiveCorpusDf, collect_query_raw_tokens,
+};
 use crate::schema::NodeRecord;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
@@ -58,7 +60,7 @@ fn list_verified_vetoed_decisions(
           )
         ORDER BY n.wal_seq DESC, n.uid ASC
         LIMIT ?3";
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(
         params![namespace, effective_egress, limit as i64],
         map_node_row,
@@ -89,7 +91,7 @@ pub fn list_revoked_decisions(
           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
         ORDER BY wal_seq DESC, uid ASC
         LIMIT ?3";
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(
         params![namespace, effective_egress, limit as i64],
         map_node_row,
@@ -146,7 +148,7 @@ pub fn search_revoked_decisions_relevant(
               AND (?3 = 'strictly_local' OR n.sensitivity != 'local_only')
             ORDER BY bm25(nodes_fts, 0.0, 0.0, 2.5, 1.0) ASC, n.wal_seq DESC
             LIMIT ?4";
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map(
             params![namespace, sanitized_match, effective_egress, limit as i64],
             map_node_row,
@@ -322,7 +324,7 @@ fn load_active_corpus_df_for_tokens(
     matcher: &FtsQueryMatcher,
 ) -> rusqlite::Result<(usize, Vec<usize>)> {
     let mut acc = RevokedDfAccumulator::new(matcher.len());
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT title, body
          FROM nodes
          WHERE namespace = ?1
@@ -393,29 +395,13 @@ pub fn search_revoked_decisions_strict(
     search_revoked_decisions_strict_with_snapshot(conn, namespace, query, egress_mode, limit, None)
 }
 
-/// Strictly relevance-gated lookup of `DEPRECATED` verified decisions via `nodes_fts`, reusing
-/// an already-loaded `ActiveSnapshot` for in-memory active-corpus DF when provided (avoiding a
-/// full `nodes` table scan on hot recall paths).
-pub fn search_revoked_decisions_strict_with_snapshot(
+fn fetch_revoked_strict_candidates(
     conn: &Connection,
     namespace: &str,
-    query: &str,
-    egress_mode: &str,
+    sanitized_match: &str,
+    effective_egress: &str,
     limit: usize,
-    active_snapshot: Option<&crate::rcu::ActiveSnapshot>,
 ) -> rusqlite::Result<Vec<NodeRecord>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let effective_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
-    if query.trim().is_empty() {
-        return list_revoked_decisions(conn, namespace, effective_egress, limit);
-    }
-
-    let Some(sanitized_match) = crate::retrieval::sanitize_fts5_query(query) else {
-        return Ok(Vec::new());
-    };
-
     let sql = "SELECT
             n.rowid_id, n.uid, n.namespace, n.node_type, n.title, n.body,
             n.reversibility, n.epistemic_status, n.stage_status, n.sensitivity,
@@ -431,7 +417,7 @@ pub fn search_revoked_decisions_strict_with_snapshot(
           AND (?3 = 'strictly_local' OR n.sensitivity != 'local_only')
         ORDER BY bm25(nodes_fts, 0.0, 0.0, 2.5, 1.0) ASC, n.wal_seq DESC
         LIMIT ?4";
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let fetch_cap = limit
         .saturating_mul(3)
         .max(limit)
@@ -459,10 +445,10 @@ pub fn search_revoked_decisions_strict_with_snapshot(
             candidates.push(rec);
         }
     }
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
+    Ok(candidates)
+}
 
+fn build_revoked_eval_matcher(query: &str) -> (FtsQueryMatcher, usize) {
     let raw_all = collect_query_raw_tokens(query, true);
     let strong_raw: Vec<_> = raw_all
         .iter()
@@ -474,25 +460,271 @@ pub fn search_revoked_decisions_strict_with_snapshot(
         .collect();
     let all_matcher = FtsQueryMatcher::from_raw_tokens(raw_all);
     let direct_all_len = all_matcher.direct_len();
-    // Ignore lowercase 3-char filler tokens (`for`, `and`, `the`, `bir`) when >= 2 direct stronger
-    // tokens exist, while preserving ALL_CAPS technical acronyms (`SQL`, `JWT`, `TLS`, `RCU`).
+    // Ignore lowercase 3-char filler tokens when >= 2 direct stronger tokens exist, while
+    // preserving ALL_CAPS technical acronyms (`SQL`, `JWT`, `TLS`, `RCU`).
     let strong_matcher = FtsQueryMatcher::from_raw_tokens(strong_raw);
     let eval_matcher = if strong_matcher.direct_len() >= 2 {
         strong_matcher
     } else {
         all_matcher
     };
-    let eval_entries = eval_matcher.entries();
+    (eval_matcher, direct_all_len)
+}
 
+fn resolve_revoked_active_corpus_df(
+    conn: &Connection,
+    namespace: &str,
+    effective_egress: &str,
+    eval_matcher: &FtsQueryMatcher,
+    active_snapshot: Option<&crate::rcu::ActiveSnapshot>,
+    precomputed_df: Option<&PrecomputedActiveCorpusDf>,
+) -> rusqlite::Result<(usize, Vec<usize>)> {
+    if eval_matcher.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    if let Some(snap) = active_snapshot {
+        if let Some(resolved) =
+            precomputed_df.and_then(|c| c.resolve_for_matcher(snap, namespace, effective_egress, eval_matcher))
+        {
+            return Ok(resolved);
+        }
+        return Ok(compute_active_corpus_df_from_snapshot(
+            snap,
+            namespace,
+            effective_egress,
+            eval_matcher,
+        ));
+    }
+    load_active_corpus_df_for_tokens(conn, namespace, effective_egress, eval_matcher)
+}
+
+#[derive(Clone, Copy)]
+struct DiscEvalEntry {
+    idx: usize,
+    doc_freq: usize,
+    idf: f64,
+}
+
+fn build_revoked_disc_eval(
+    eval_matcher: &FtsQueryMatcher,
+    active_df: &[usize],
+    total_docs: usize,
+) -> Vec<DiscEvalEntry> {
+    if total_docs < 6 {
+        return Vec::new();
+    }
+    eval_matcher
+        .entries()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, qt)| {
+            if eval_matcher.is_suppressed_by_seen_parent(idx, active_df) {
+                return None;
+            }
+            let doc_freq = active_df.get(idx).copied().unwrap_or(0);
+            let char_len = qt.char_len;
+            let rare_enough = if qt.is_code || char_len >= 6 {
+                doc_freq * 5 <= total_docs * 2
+            } else {
+                doc_freq * 10 <= total_docs * 3
+            };
+            let len_ok = char_len >= 4
+                || qt.is_code
+                || (char_len == 3 && qt.is_acronym && doc_freq * 4 <= total_docs);
+            (rare_enough && len_ok).then(|| DiscEvalEntry {
+                idx,
+                doc_freq,
+                idf: crate::retrieval::fts_filter::normalized_corpus_idf(doc_freq, total_docs),
+            })
+        })
+        .collect()
+}
+
+struct RevokedCandidateFlags<'a> {
+    title: &'a [bool],
+    body: &'a [bool],
+    exact: &'a [bool],
+}
+
+struct RevokedScoreCtx<'a> {
+    eval_matcher: &'a FtsQueryMatcher,
+    active_df: &'a [usize],
+    disc_eval: &'a [DiscEvalEntry],
+    has_active_or_code_disc: bool,
+    total_docs: usize,
+    active_eval_len: usize,
+}
+
+impl RevokedScoreCtx<'_> {
+    fn score_large_corpus(&self, flags: &RevokedCandidateFlags<'_>) -> Option<f64> {
+        let eval_entries = self.eval_matcher.entries();
+        let mut disc_matched = 0usize;
+        let mut disc_title_matched = 0usize;
+        let mut disc_rare_code_or_acronym = 0usize;
+        let mut has_long_ultra_rare_title = false;
+        let mut has_ultra_rare_title_any = false;
+        let mut has_ultra_rare_body = false;
+        let mut has_rare_disc = false;
+        let mut has_ultra_rare_direct_code = false;
+        let mut matched_disc_idf_sum = 0.0f64;
+        let mut cand_denom_idf_sum = 0.0f64;
+        for &entry in self.disc_eval {
+            let qt = &eval_entries[entry.idx];
+            let in_title = flags.title[entry.idx];
+            let in_body = flags.body[entry.idx];
+            let is_rare = crate::retrieval::fts_tokens::is_rare_df(entry.doc_freq, self.total_docs);
+            let matched = (in_title || in_body) && (flags.exact[entry.idx] || is_rare);
+            if matched || entry.doc_freq > 0 || qt.is_code || qt.is_acronym || qt.char_len >= 7 {
+                cand_denom_idf_sum += entry.idf;
+            } else {
+                cand_denom_idf_sum += 0.25 * entry.idf;
+            }
+            if matched {
+                let char_len = qt.char_len;
+                let is_ultra_rare =
+                    crate::retrieval::fts_tokens::is_ultra_rare_df(entry.doc_freq, self.total_docs);
+                disc_matched += 1;
+                has_rare_disc |= is_rare;
+                if in_title {
+                    disc_title_matched += 1;
+                    has_ultra_rare_title_any |= is_ultra_rare;
+                    if (char_len >= 7 && entry.doc_freq * 5 <= self.total_docs)
+                        || (char_len >= 5 && is_ultra_rare)
+                    {
+                        has_long_ultra_rare_title = true;
+                    }
+                } else if char_len >= 5 && is_ultra_rare {
+                    has_ultra_rare_body = true;
+                }
+                if (qt.is_code || qt.is_acronym) && is_rare {
+                    disc_rare_code_or_acronym += 1;
+                }
+                if qt.is_code && is_ultra_rare {
+                    has_ultra_rare_direct_code = true;
+                }
+                matched_disc_idf_sum += entry.idf;
+            }
+        }
+        if disc_matched == 0 {
+            let exact_matched_all = (0..eval_entries.len())
+                .filter(|&idx| {
+                    !self.eval_matcher.is_suppressed_by_seen_parent(idx, self.active_df)
+                        && flags.exact[idx]
+                        && (flags.title[idx] || flags.body[idx])
+                })
+                .count();
+            let exact_title_matched_all = (0..eval_entries.len())
+                .filter(|&idx| {
+                    !self.eval_matcher.is_suppressed_by_seen_parent(idx, self.active_df)
+                        && flags.exact[idx]
+                        && flags.title[idx]
+                })
+                .count();
+            let has_long_or_code_match = eval_entries.iter().enumerate().any(|(idx, qt)| {
+                !self.eval_matcher.is_suppressed_by_seen_parent(idx, self.active_df)
+                    && flags.exact[idx]
+                    && (qt.char_len >= 7 || qt.is_code)
+                    && (flags.title[idx] || flags.body[idx])
+            });
+            let homogeneous_match = !self.has_active_or_code_disc
+                && has_long_or_code_match
+                && exact_matched_all >= 2
+                && exact_matched_all * 2 >= self.active_eval_len
+                && (exact_title_matched_all >= 2
+                    || (exact_title_matched_all >= 1 && exact_matched_all == self.active_eval_len));
+            return homogeneous_match.then_some(exact_matched_all as f64 * 0.1);
+        }
+        let matched_idf_ratio = if cand_denom_idf_sum > 0.0 {
+            matched_disc_idf_sum / cand_denom_idf_sum
+        } else {
+            0.0
+        };
+        let pass = if self.active_eval_len >= 4 {
+            (disc_matched >= 2
+                && ((matched_idf_ratio >= 0.25 && has_rare_disc)
+                    || disc_title_matched >= 1
+                    || disc_rare_code_or_acronym >= 1))
+                || (disc_title_matched >= 1 && disc_rare_code_or_acronym >= 1)
+                || has_long_ultra_rare_title
+                || has_ultra_rare_direct_code
+                || (self.active_eval_len <= 5 && has_ultra_rare_title_any)
+        } else {
+            disc_matched >= 2
+                || disc_title_matched >= 1
+                || disc_rare_code_or_acronym >= 1
+                || has_ultra_rare_body
+                || (self.active_eval_len <= 2 && has_rare_disc)
+        };
+        pass.then_some(matched_disc_idf_sum)
+    }
+}
+
+/// Strictly relevance-gated lookup of `DEPRECATED` verified decisions via `nodes_fts`, reusing
+/// an already-loaded `ActiveSnapshot` for in-memory active-corpus DF when provided (avoiding a
+/// full `nodes` table scan on hot recall paths).
+pub fn search_revoked_decisions_strict_with_snapshot(
+    conn: &Connection,
+    namespace: &str,
+    query: &str,
+    egress_mode: &str,
+    limit: usize,
+    active_snapshot: Option<&crate::rcu::ActiveSnapshot>,
+) -> rusqlite::Result<Vec<NodeRecord>> {
+    search_revoked_decisions_strict_with_snapshot_and_df(
+        conn,
+        namespace,
+        query,
+        egress_mode,
+        limit,
+        active_snapshot,
+        None,
+    )
+}
+
+/// Internal variant of [`search_revoked_decisions_strict_with_snapshot`] that reuses a
+/// [`PrecomputedActiveCorpusDf`] snapshot from active FTS filtering whenever every canonical
+/// query token matches, avoiding a duplicate full-corpus tokenization pass.
+pub(crate) fn search_revoked_decisions_strict_with_snapshot_and_df(
+    conn: &Connection,
+    namespace: &str,
+    query: &str,
+    egress_mode: &str,
+    limit: usize,
+    active_snapshot: Option<&crate::rcu::ActiveSnapshot>,
+    precomputed_df: Option<&PrecomputedActiveCorpusDf>,
+) -> rusqlite::Result<Vec<NodeRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let effective_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
+    if query.trim().is_empty() {
+        return list_revoked_decisions(conn, namespace, effective_egress, limit);
+    }
+
+    let Some(sanitized_match) = crate::retrieval::sanitize_fts5_query(query) else {
+        return Ok(Vec::new());
+    };
+
+    let candidates =
+        fetch_revoked_strict_candidates(conn, namespace, &sanitized_match, effective_egress, limit)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (eval_matcher, direct_all_len) = build_revoked_eval_matcher(query);
+    let eval_entries = eval_matcher.entries();
     let needs_non_uid_gate = candidates
         .iter()
         .any(|r| !crate::retrieval::fts_filter::query_explicitly_mentions_uid(query, &r.uid));
-    let (total_docs, active_df) = if needs_non_uid_gate && !eval_matcher.is_empty() {
-        if let Some(snap) = active_snapshot {
-            compute_active_corpus_df_from_snapshot(snap, namespace, effective_egress, &eval_matcher)
-        } else {
-            load_active_corpus_df_for_tokens(conn, namespace, effective_egress, &eval_matcher)?
-        }
+    let (total_docs, active_df) = if needs_non_uid_gate {
+        resolve_revoked_active_corpus_df(
+            conn,
+            namespace,
+            effective_egress,
+            &eval_matcher,
+            active_snapshot,
+            precomputed_df,
+        )?
     } else {
         (0, Vec::new())
     };
@@ -502,56 +734,30 @@ pub fn search_revoked_decisions_strict_with_snapshot(
     let min_distinct_matches =
         (if active_all_len >= 4 { 2usize } else { 1usize }).min(active_eval_len.max(1));
 
-    let disc_eval: Vec<(usize, usize, f64)> = if total_docs >= 6 {
-        eval_entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, qt)| {
-                if eval_matcher.is_suppressed_by_seen_parent(idx, &active_df) {
-                    return None;
-                }
-                let doc_freq = active_df.get(idx).copied().unwrap_or(0);
-                let char_len = qt.char_len;
-                let rare_enough = if qt.is_code || char_len >= 6 {
-                    doc_freq * 5 <= total_docs * 2
-                } else {
-                    doc_freq * 10 <= total_docs * 3
-                };
-                let len_ok = char_len >= 4
-                    || qt.is_code
-                    || (char_len == 3 && qt.is_acronym && doc_freq * 4 <= total_docs);
-                if rare_enough && len_ok {
-                    Some((
-                        idx,
-                        doc_freq,
-                        crate::retrieval::fts_filter::normalized_corpus_idf(doc_freq, total_docs),
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let disc_eval = build_revoked_disc_eval(&eval_matcher, &active_df, total_docs);
     let has_active_or_code_disc = disc_eval
         .iter()
-        .any(|&(idx, df, _)| df > 0 || eval_entries[idx].is_code);
+        .any(|e| e.doc_freq > 0 || eval_entries[e.idx].is_code);
+    let score_ctx = RevokedScoreCtx {
+        eval_matcher: &eval_matcher,
+        active_df: &active_df,
+        disc_eval: &disc_eval,
+        has_active_or_code_disc,
+        total_docs,
+        active_eval_len,
+    };
     let mut tok_buf = String::with_capacity(64);
     let mut fold_buf = String::with_capacity(64);
-    let mut title_matched_flags: Vec<bool> = vec![false; eval_entries.len()];
-    let mut body_matched_flags: Vec<bool> = vec![false; eval_entries.len()];
-    let mut exact_matched_flags: Vec<bool> = vec![false; eval_entries.len()];
+    let mut title_matched_flags = vec![false; eval_entries.len()];
+    let mut body_matched_flags = vec![false; eval_entries.len()];
+    let mut exact_matched_flags = vec![false; eval_entries.len()];
 
     let mut ranked: Vec<(bool, f64, usize, NodeRecord)> = Vec::with_capacity(candidates.len());
     for (orig_idx, rec) in candidates.into_iter().enumerate() {
-        let explicit_uid =
-            crate::retrieval::fts_filter::query_explicitly_mentions_uid(query, &rec.uid);
-        if explicit_uid {
+        if crate::retrieval::fts_filter::query_explicitly_mentions_uid(query, &rec.uid) {
             ranked.push((true, f64::MAX, orig_idx, rec));
             continue;
         }
-        // Reject all-short (`<= 2`-char) queries like `"is it ok"` on non-UID hits.
         if active_eval_len == 0 {
             continue;
         }
@@ -573,23 +779,23 @@ pub fn search_revoked_decisions_strict_with_snapshot(
             &mut exact_matched_flags,
         );
 
-        let title_matched_all = (0..eval_entries.len())
-            .filter(|&idx| {
-                !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
-                    && title_matched_flags[idx]
-                    && (exact_matched_flags[idx] || active_df.get(idx).copied().unwrap_or(0) <= 1)
-            })
-            .count();
-
-        let matched_all = (0..eval_entries.len())
-            .filter(|&idx| {
-                !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
-                    && (title_matched_flags[idx] || body_matched_flags[idx])
-                    && (exact_matched_flags[idx] || active_df.get(idx).copied().unwrap_or(0) <= 1)
-            })
-            .count();
-
         if total_docs < 6 {
+            let title_matched_all = (0..eval_entries.len())
+                .filter(|&idx| {
+                    !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
+                        && title_matched_flags[idx]
+                        && (exact_matched_flags[idx]
+                            || active_df.get(idx).copied().unwrap_or(0) <= 1)
+                })
+                .count();
+            let matched_all = (0..eval_entries.len())
+                .filter(|&idx| {
+                    !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
+                        && (title_matched_flags[idx] || body_matched_flags[idx])
+                        && (exact_matched_flags[idx]
+                            || active_df.get(idx).copied().unwrap_or(0) <= 1)
+                })
+                .count();
             if matched_all == 0
                 || (min_distinct_matches > 1
                     && title_matched_all == 0
@@ -601,115 +807,14 @@ pub fn search_revoked_decisions_strict_with_snapshot(
             continue;
         }
 
-        let mut disc_matched = 0usize;
-        let mut disc_title_matched = 0usize;
-        let mut disc_rare_code_or_acronym = 0usize;
-        let mut has_long_ultra_rare_title = false;
-        let mut has_ultra_rare_title_any = false;
-        let mut has_ultra_rare_body = false;
-        let mut has_rare_disc = false;
-        let mut has_ultra_rare_direct_code = false;
-        let mut matched_disc_idf_sum = 0.0f64;
-        let mut cand_denom_idf_sum = 0.0f64;
-        for &(idx, doc_freq, idf) in &disc_eval {
-            let qt = &eval_entries[idx];
-            let in_title = title_matched_flags[idx];
-            let in_body = body_matched_flags[idx];
-            let is_rare = crate::retrieval::fts_tokens::is_rare_df(doc_freq, total_docs);
-            let matched = (in_title || in_body) && (exact_matched_flags[idx] || is_rare);
-            if matched || doc_freq > 0 || qt.is_code || qt.is_acronym || qt.char_len >= 7 {
-                cand_denom_idf_sum += idf;
-            } else {
-                cand_denom_idf_sum += 0.25 * idf;
-            }
-            if matched {
-                let char_len = qt.char_len;
-                let is_ultra_rare =
-                    crate::retrieval::fts_tokens::is_ultra_rare_df(doc_freq, total_docs);
-                disc_matched += 1;
-                if is_rare {
-                    has_rare_disc = true;
-                }
-                if in_title {
-                    disc_title_matched += 1;
-                    if is_ultra_rare {
-                        has_ultra_rare_title_any = true;
-                    }
-                    if (char_len >= 7 && doc_freq * 5 <= total_docs)
-                        || (char_len >= 5 && is_ultra_rare)
-                    {
-                        has_long_ultra_rare_title = true;
-                    }
-                } else if char_len >= 5 && is_ultra_rare {
-                    has_ultra_rare_body = true;
-                }
-                if (qt.is_code || qt.is_acronym) && is_rare {
-                    disc_rare_code_or_acronym += 1;
-                }
-                if qt.is_code && is_ultra_rare {
-                    has_ultra_rare_direct_code = true;
-                }
-                matched_disc_idf_sum += idf;
-            }
-        }
-        if disc_matched == 0 {
-            let exact_matched_all = (0..eval_entries.len())
-                .filter(|&idx| {
-                    !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
-                        && exact_matched_flags[idx]
-                        && (title_matched_flags[idx] || body_matched_flags[idx])
-                })
-                .count();
-            let exact_title_matched_all = (0..eval_entries.len())
-                .filter(|&idx| {
-                    !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
-                        && exact_matched_flags[idx]
-                        && title_matched_flags[idx]
-                })
-                .count();
-            let has_long_or_code_match = eval_entries.iter().enumerate().any(|(idx, qt)| {
-                !eval_matcher.is_suppressed_by_seen_parent(idx, &active_df)
-                    && exact_matched_flags[idx]
-                    && (qt.char_len >= 7 || qt.is_code)
-                    && (title_matched_flags[idx] || body_matched_flags[idx])
-            });
-            let homogeneous_match = !has_active_or_code_disc
-                && has_long_or_code_match
-                && exact_matched_all >= 2
-                && exact_matched_all * 2 >= active_eval_len
-                && (exact_title_matched_all >= 2
-                    || (exact_title_matched_all >= 1 && exact_matched_all == active_eval_len));
-            if !homogeneous_match {
-                continue;
-            }
-            ranked.push((false, exact_matched_all as f64 * 0.1, orig_idx, rec));
-            continue;
-        }
-        let matched_idf_ratio = if cand_denom_idf_sum > 0.0 {
-            matched_disc_idf_sum / cand_denom_idf_sum
-        } else {
-            0.0
+        let flags = RevokedCandidateFlags {
+            title: &title_matched_flags,
+            body: &body_matched_flags,
+            exact: &exact_matched_flags,
         };
-        let pass = if active_eval_len >= 4 {
-            (disc_matched >= 2
-                && ((matched_idf_ratio >= 0.25 && has_rare_disc)
-                    || disc_title_matched >= 1
-                    || disc_rare_code_or_acronym >= 1))
-                || (disc_title_matched >= 1 && disc_rare_code_or_acronym >= 1)
-                || has_long_ultra_rare_title
-                || has_ultra_rare_direct_code
-                || (active_eval_len <= 5 && has_ultra_rare_title_any)
-        } else {
-            disc_matched >= 2
-                || disc_title_matched >= 1
-                || disc_rare_code_or_acronym >= 1
-                || has_ultra_rare_body
-                || (active_eval_len <= 2 && has_rare_disc)
-        };
-        if !pass {
-            continue;
+        if let Some(score) = score_ctx.score_large_corpus(&flags) {
+            ranked.push((false, score, orig_idx, rec));
         }
-        ranked.push((false, matched_disc_idf_sum, orig_idx, rec));
     }
 
     ranked.sort_by(|a, b| {
@@ -731,7 +836,7 @@ pub fn resolve_superseded_by_map(
         return Ok(HashMap::new());
     }
     let want: HashSet<&str> = revoked_uids.iter().map(String::as_str).collect();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT e.dst_uid, e.src_uid
          FROM edges e
          JOIN nodes s ON s.namespace = e.namespace AND s.uid = e.src_uid

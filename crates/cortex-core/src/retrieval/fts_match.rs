@@ -43,6 +43,9 @@ pub(crate) fn morph_equiv(a: &str, b: &str) -> bool {
 
 #[inline]
 fn prefix_5_chars(s: &str) -> Option<&str> {
+    if s.is_ascii() {
+        return (s.len() >= 5).then(|| &s[..5]);
+    }
     let mut indices = s.char_indices();
     for _ in 0..5 {
         indices.next()?;
@@ -50,6 +53,170 @@ fn prefix_5_chars(s: &str) -> Option<&str> {
     match indices.next() {
         Some((byte_idx, _)) => Some(&s[..byte_idx]),
         None => Some(s),
+    }
+}
+
+#[derive(Default)]
+struct ByteMask([u64; 4]);
+
+impl ByteMask {
+    #[inline]
+    fn set(&mut self, b: u8) {
+        self.0[(b >> 6) as usize] |= 1u64 << (b & 63);
+    }
+
+    #[inline]
+    fn contains(&self, b: u8) -> bool {
+        (self.0[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+}
+
+#[inline]
+fn fold_doc_token<'a>(doc_tok_lower: &'a str, fold_buf: &'a mut String) -> &'a str {
+    if doc_tok_lower.is_ascii() {
+        if !doc_tok_lower.bytes().any(|b| b.is_ascii_uppercase()) {
+            return doc_tok_lower;
+        }
+        fold_buf.clear();
+        fold_buf.push_str(doc_tok_lower);
+        fold_buf.make_ascii_lowercase();
+        return fold_buf.as_str();
+    }
+    fold_diacritics_for_fts_into(doc_tok_lower, fold_buf);
+    fold_buf.as_str()
+}
+
+struct MatcherPrefilters {
+    exact_first_bytes: ByteMask,
+    min_exact_len: usize,
+    max_exact_len: usize,
+    morph_first_bytes: ByteMask,
+}
+
+fn build_morph_buckets(entries: &[QueryTokenEntry]) -> HashMap<String, Vec<usize>> {
+    let mut morph_buckets: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.morph_eligible
+            && let Some(p5) = prefix_5_chars(&entry.folded)
+        {
+            morph_buckets.entry(p5.to_string()).or_default().push(idx);
+        }
+    }
+    morph_buckets
+}
+
+fn build_matcher_prefilters(
+    exact_map: &HashMap<String, usize>,
+    morph_buckets: &HashMap<String, Vec<usize>>,
+) -> MatcherPrefilters {
+    let mut exact_first_bytes = ByteMask::default();
+    let mut min_exact_len = usize::MAX;
+    let mut max_exact_len = 0usize;
+    for key in exact_map.keys() {
+        if let Some(&b0) = key.as_bytes().first() {
+            exact_first_bytes.set(b0);
+            let len = key.len();
+            if len < min_exact_len {
+                min_exact_len = len;
+            }
+            if len > max_exact_len {
+                max_exact_len = len;
+            }
+        }
+    }
+    let mut morph_first_bytes = ByteMask::default();
+    for key in morph_buckets.keys() {
+        if let Some(&b0) = key.as_bytes().first() {
+            morph_first_bytes.set(b0);
+        }
+    }
+    MatcherPrefilters {
+        exact_first_bytes,
+        min_exact_len,
+        max_exact_len,
+        morph_first_bytes,
+    }
+}
+
+struct PrecomputedDfEntry {
+    folded: String,
+    morph_eligible: bool,
+    morph_forms: Vec<String>,
+    doc_freq: usize,
+}
+
+/// Snapshot- and scope-bound active-corpus document frequencies computed during active FTS
+/// filtering, reusable by revoked-decision specificity gating strictly for the same snapshot,
+/// namespace, egress mode, and canonical query token entries.
+pub(crate) struct PrecomputedActiveCorpusDf {
+    snapshot_epoch: u64,
+    last_wal_seq: u64,
+    namespace: String,
+    effective_egress: &'static str,
+    total_docs: usize,
+    entries: Vec<PrecomputedDfEntry>,
+}
+
+impl PrecomputedActiveCorpusDf {
+    pub(crate) fn from_snapshot_matcher_df(
+        snap: &crate::rcu::ActiveSnapshot,
+        namespace: &str,
+        effective_egress: &'static str,
+        total_docs: usize,
+        matcher: &FtsQueryMatcher,
+        df: &[usize],
+    ) -> Self {
+        let entries = matcher
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| PrecomputedDfEntry {
+                folded: e.folded.clone(),
+                morph_eligible: e.morph_eligible,
+                morph_forms: e.morph_forms.clone(),
+                doc_freq: df.get(idx).copied().unwrap_or(0),
+            })
+            .collect();
+        Self {
+            snapshot_epoch: snap.snapshot_epoch,
+            last_wal_seq: snap.last_wal_seq,
+            namespace: namespace.to_string(),
+            effective_egress,
+            total_docs,
+            entries,
+        }
+    }
+
+    pub(crate) fn resolve_for_matcher(
+        &self,
+        snap: &crate::rcu::ActiveSnapshot,
+        namespace: &str,
+        effective_egress: &str,
+        matcher: &FtsQueryMatcher,
+    ) -> Option<(usize, Vec<usize>)> {
+        if self.snapshot_epoch != snap.snapshot_epoch
+            || self.last_wal_seq != snap.last_wal_seq
+            || self.namespace != namespace
+            || self.effective_egress != effective_egress
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(matcher.len());
+        for entry in matcher.entries() {
+            if (entry.is_pure_num && entry.char_len < 3)
+                || entry.morph_forms.len() >= MAX_MORPH_FORMS_PER_ENTRY
+            {
+                return None;
+            }
+            let matched = self.entries.iter().find(|e| {
+                e.folded == entry.folded
+                    && e.morph_eligible == entry.morph_eligible
+                    && e.morph_forms.len() < MAX_MORPH_FORMS_PER_ENTRY
+                    && e.morph_forms == entry.morph_forms
+            })?;
+            out.push(matched.doc_freq);
+        }
+        Some((self.total_docs, out))
     }
 }
 
@@ -201,6 +368,7 @@ pub(crate) struct FtsQueryMatcher {
     entries: Vec<QueryTokenEntry>,
     exact_map: HashMap<String, usize>,
     morph_buckets: HashMap<String, Vec<usize>>,
+    prefilters: MatcherPrefilters,
 }
 
 /// Return `true` when `entry` has an informative (non-ubiquitous, corpus-present) document
@@ -413,19 +581,13 @@ impl FtsQueryMatcher {
             }
         }
 
-        let mut morph_buckets: HashMap<String, Vec<usize>> = HashMap::new();
-        for (idx, entry) in kept_entries.iter().enumerate() {
-            if entry.morph_eligible
-                && let Some(p5) = prefix_5_chars(&entry.folded)
-            {
-                morph_buckets.entry(p5.to_string()).or_default().push(idx);
-            }
-        }
-
+        let morph_buckets = build_morph_buckets(&kept_entries);
+        let prefilters = build_matcher_prefilters(&final_exact, &morph_buckets);
         Self {
             entries: kept_entries,
             exact_map: final_exact,
             morph_buckets,
+            prefilters,
         }
     }
 
@@ -575,19 +737,34 @@ impl FtsQueryMatcher {
         fold_buf: &mut String,
         mut on_match: impl FnMut(usize, bool) -> bool,
     ) -> bool {
-        fold_diacritics_for_fts_into(doc_tok_lower, fold_buf);
-        let folded = fold_buf.as_str();
-        let exact_idx = self.exact_map.get(folded).copied();
+        let folded = fold_doc_token(doc_tok_lower, fold_buf);
+        let Some(&first_byte) = folded.as_bytes().first() else {
+            return true;
+        };
+        let exact_idx = if folded.len() >= self.prefilters.min_exact_len
+            && folded.len() <= self.prefilters.max_exact_len
+            && self.prefilters.exact_first_bytes.contains(first_byte)
+        {
+            self.exact_map.get(folded).copied()
+        } else {
+            None
+        };
         if let Some(idx) = exact_idx
             && !on_match(idx, true)
         {
             return false;
         }
         if !self.morph_buckets.is_empty()
+            && folded.len() >= 5
+            && self.prefilters.morph_first_bytes.contains(first_byte)
             && !folded.contains('_')
             && let Some(p5) = prefix_5_chars(folded)
             && let Some(bucket) = self.morph_buckets.get(p5)
-            && folded.chars().all(char::is_alphabetic)
+            && if folded.is_ascii() {
+                folded.bytes().all(|b| b.is_ascii_alphabetic())
+            } else {
+                folded.chars().all(char::is_alphabetic)
+            }
         {
             for &cand_idx in bucket {
                 if Some(cand_idx) == exact_idx {
@@ -607,35 +784,28 @@ impl FtsQueryMatcher {
     }
 
     /// Return at most one matched `(entry_idx, is_exact)` for `doc_tok_lower` (preferring
-    /// folded-exact match over bounded morphological match), ensuring a single document token
-    /// never credits multiple query slots on same-line pair checks.
+    /// folded-exact match over bounded morphological match).
+    #[cfg(test)]
     pub(crate) fn best_match(
         &self,
         doc_tok_lower: &str,
         fold_buf: &mut String,
     ) -> Option<(usize, bool)> {
-        fold_diacritics_for_fts_into(doc_tok_lower, fold_buf);
-        let folded = fold_buf.as_str();
-        if let Some(&idx) = self.exact_map.get(folded) {
-            return Some((idx, true));
-        }
-        if !self.morph_buckets.is_empty()
-            && !folded.contains('_')
-            && let Some(p5) = prefix_5_chars(folded)
-            && let Some(bucket) = self.morph_buckets.get(p5)
-            && folded.chars().all(char::is_alphabetic)
-        {
-            for &cand_idx in bucket {
-                if self.entries[cand_idx]
-                    .morph_forms
-                    .iter()
-                    .any(|form| morph_equiv(form, folded))
-                {
-                    return Some((cand_idx, false));
-                }
+        let mut best_exact: Option<usize> = None;
+        let mut best_morph: Option<usize> = None;
+        self.for_each_match(doc_tok_lower, fold_buf, |idx, is_exact| {
+            if is_exact && best_exact.is_none() {
+                best_exact = Some(idx);
+                return false;
             }
-        }
-        None
+            if !is_exact && best_morph.is_none() {
+                best_morph = Some(idx);
+            }
+            true
+        });
+        best_exact
+            .map(|i| (i, true))
+            .or_else(|| best_morph.map(|i| (i, false)))
     }
 }
 
@@ -892,5 +1062,47 @@ mod tests {
         assert!(is_informative_sibling_df(&m.entries()[idx("refund")], 5, 10));
         assert!(!is_informative_sibling_df(&m.entries()[idx("refund")], 6, 10));
         assert!(!is_informative_sibling_df(&m.entries()[idx("refund")], 10, 10));
+    }
+
+    #[test]
+    fn ascii_tokenizer_and_matcher_prefilters_match_unicode_semantics() {
+        let sample = "Check .env, /.ssh, \x0b.gemini, policy.lock.json, AND OR NOT NEAR, 42 78 404 12345, verifySession SQL JWT2 snake_case_tok Http2Server";
+        let mut ascii_query_out = Vec::new();
+        let mut ascii_doc_out = Vec::new();
+        let mut buf = String::new();
+        for_each_fts_token_cased(sample, true, &mut buf, |low, raw, c, a, n| {
+            ascii_query_out.push((low.to_string(), raw.to_string(), c, a, n));
+            true
+        });
+        for_each_fts_token_cased(sample, false, &mut buf, |low, raw, c, a, n| {
+            ascii_doc_out.push((low.to_string(), raw.to_string(), c, a, n));
+            true
+        });
+        // Appending a non-ASCII suffix forces the Unicode path on the exact same ASCII prefix.
+        let unicode_sample = format!("{sample} —");
+        let mut uni_query_out = Vec::new();
+        let mut uni_doc_out = Vec::new();
+        for_each_fts_token_cased(&unicode_sample, true, &mut buf, |low, raw, c, a, n| {
+            uni_query_out.push((low.to_string(), raw.to_string(), c, a, n));
+            true
+        });
+        for_each_fts_token_cased(&unicode_sample, false, &mut buf, |low, raw, c, a, n| {
+            uni_doc_out.push((low.to_string(), raw.to_string(), c, a, n));
+            true
+        });
+        assert_eq!(ascii_query_out, uni_query_out);
+        assert_eq!(ascii_doc_out, uni_doc_out);
+
+        let matcher = FtsQueryMatcher::from_raw_tokens(collect_query_raw_tokens(
+            "watermark SQL .env güvensiz",
+            false,
+        ));
+        let mut fold_buf = String::new();
+        assert_eq!(matcher.best_match("WATERMARK", &mut fold_buf), Some((0, true)));
+        assert_eq!(matcher.best_match("watermarks", &mut fold_buf), Some((0, false)));
+        assert_eq!(matcher.best_match("sql", &mut fold_buf), Some((1, true)));
+        assert_eq!(matcher.best_match(".env", &mut fold_buf), Some((2, true)));
+        assert_eq!(matcher.best_match("güvensizlik", &mut fold_buf), Some((3, false)));
+        assert_eq!(matcher.best_match("unrelated", &mut fold_buf), None);
     }
 }

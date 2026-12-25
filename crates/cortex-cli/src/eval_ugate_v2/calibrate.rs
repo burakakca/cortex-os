@@ -983,6 +983,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn cosine_histogram_and_tau_margin_helpers_handle_boundaries() {
         let pos = vec![
             CosineSample {

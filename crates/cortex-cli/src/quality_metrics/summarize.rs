@@ -153,6 +153,314 @@ pub fn summarize_metrics_file_nofollow_with_options(
     )
 }
 
+#[derive(Default)]
+struct QualityMetricsAccumulator {
+    pre_inv_calls: usize,
+    pre_inv_skips: usize,
+    pre_inv_abstentions: usize,
+    pre_inv_dedup_suppressed: usize,
+    pre_inv_ipc_errors: usize,
+    pre_inv_code_db_timeouts: usize,
+    scip_timeout_causes: BTreeMap<String, usize>,
+    scip_executed_calls: usize,
+    scip_latencies_ms: Vec<f64>,
+    scip_aug_calls: usize,
+    scip_aug_timeouts: usize,
+    scip_stats_incomplete_calls: usize,
+    scip_path_stats_states: BTreeMap<String, usize>,
+    scip_timeout_by_state: BTreeMap<String, usize>,
+    pre_inv_emitted: usize,
+    pre_inv_emitted_scip_only: usize,
+    pre_inv_emitted_revoked_only: usize,
+    pre_inv_offline_fallbacks: usize,
+    pre_inv_emitted_tokens_sum: usize,
+    pre_inv_outcomes: BTreeMap<String, usize>,
+    pre_inv_with_active: usize,
+    pre_inv_truncated: usize,
+    pre_inv_latencies: Vec<f64>,
+    pre_inv_fastpath_latencies: Vec<f64>,
+    pre_inv_recall_latencies: Vec<f64>,
+    pre_tool_calls: usize,
+    pre_tool_denials: usize,
+    pre_tool_latencies: Vec<f64>,
+    top_denial_rules: BTreeMap<String, usize>,
+    stop_calls: usize,
+    stop_continue_calls: usize,
+    stop_violation_calls: usize,
+    stop_total_violations: usize,
+    stop_latencies: Vec<f64>,
+    stop_outcomes: BTreeMap<String, usize>,
+    stop_transcript_sync_outcomes: BTreeMap<String, usize>,
+    stop_transcript_sync_details: BTreeMap<String, usize>,
+    stop_transcript_sync_fastpath_noop: usize,
+    stop_transcript_sync_ingested: usize,
+    stop_transcript_sync_accepted_total: usize,
+    earliest_event_ts_unix: Option<u64>,
+    latest_event_ts_unix: Option<u64>,
+    transcript_sync_completed_calls: usize,
+    transcript_sync_completed_outcomes: BTreeMap<String, usize>,
+    transcript_sync_completed_accepted_total: usize,
+    mcp_calls: usize,
+    mcp_errors: usize,
+    mcp_code_db_timeouts: usize,
+    mcp_scip_degraded_breakdown: BTreeMap<String, usize>,
+    mcp_latencies: Vec<f64>,
+    mcp_tools_breakdown: BTreeMap<String, usize>,
+    mcp_errors_breakdown: BTreeMap<String, usize>,
+    by_harness: BTreeMap<String, usize>,
+}
+
+impl QualityMetricsAccumulator {
+    fn record_scip_telemetry(&mut self, ev: &QualityMetricEvent) {
+        let scip_executed = ev.code_db_path_stats_state.is_some()
+            || ev.code_db_latency_us.is_some_and(|u| u > 0)
+            || ev.code_db_timed_out;
+        if scip_executed {
+            self.scip_executed_calls += 1;
+            if let Some(us) = ev.code_db_latency_us {
+                self.scip_latencies_ms.push((us as f64) / 1000.0);
+            }
+            if let Some(state) = ev
+                .code_db_path_stats_state
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *self.scip_path_stats_states.entry(state.to_string()).or_insert(0) += 1;
+            }
+            if ev.code_db_stats_complete == Some(false) {
+                self.scip_stats_incomplete_calls += 1;
+            }
+            if ev.code_db_timed_out {
+                let bucket = ev
+                    .code_db_path_stats_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("pre_path_stats");
+                *self.scip_timeout_by_state.entry(bucket.to_string()).or_insert(0) += 1;
+            }
+        }
+        if ev.scip_aug_us.is_some_and(|u| u > 0) || ev.scip_aug_timed_out {
+            self.scip_aug_calls += 1;
+            if ev.scip_aug_timed_out {
+                self.scip_aug_timeouts += 1;
+            }
+        }
+    }
+
+    fn record_pre_invocation(&mut self, ev: &QualityMetricEvent) {
+        self.pre_inv_calls += 1;
+        let valid_lat = ev.latency_ms.is_finite() && ev.latency_ms >= 0.0;
+        if valid_lat {
+            self.pre_inv_latencies.push(ev.latency_ms);
+        }
+        let outcome = match ev.outcome_kind.as_deref() {
+            Some(k) if !k.is_empty() => k,
+            _ if ev.fastpath_skipped => "fastpath_skipped",
+            _ if ev.active_count == 0 && ev.revoked_count == 0 && ev.scip_count == 0 => {
+                "ood_abstained"
+            }
+            _ => "emitted",
+        };
+        *self.pre_inv_outcomes.entry(outcome.to_string()).or_insert(0) += 1;
+        if outcome == "fastpath_skipped" {
+            self.pre_inv_skips += 1;
+            if valid_lat {
+                self.pre_inv_fastpath_latencies.push(ev.latency_ms);
+            }
+            return;
+        }
+        if valid_lat {
+            self.pre_inv_recall_latencies.push(ev.latency_ms);
+        }
+        self.record_scip_telemetry(ev);
+        if ev.code_db_timed_out {
+            self.pre_inv_code_db_timeouts += 1;
+            if let Some(cause) = ev
+                .code_db_timeout_cause
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *self.scip_timeout_causes.entry(cause.to_string()).or_insert(0) += 1;
+            }
+        }
+        match outcome {
+            "dedup_suppressed" => self.pre_inv_dedup_suppressed += 1,
+            "ipc_error_or_timeout" => self.pre_inv_ipc_errors += 1,
+            "ood_abstained" => self.pre_inv_abstentions += 1,
+            "offline_fallback" => self.pre_inv_offline_fallbacks += 1,
+            _ => {}
+        }
+        let has_payload = ev.active_count > 0 || ev.revoked_count > 0 || ev.scip_count > 0;
+        if has_payload || (ev.tokens_est > 0 && matches!(outcome, "emitted" | "offline_fallback")) {
+            self.pre_inv_emitted += 1;
+            self.pre_inv_emitted_tokens_sum =
+                self.pre_inv_emitted_tokens_sum.saturating_add(ev.tokens_est);
+            if ev.active_count > 0 {
+                self.pre_inv_with_active += 1;
+                if ev.active_truncated {
+                    self.pre_inv_truncated += 1;
+                }
+            } else if ev.revoked_count > 0 && ev.scip_count == 0 {
+                self.pre_inv_emitted_revoked_only += 1;
+            } else if ev.scip_count > 0 && ev.revoked_count == 0 {
+                self.pre_inv_emitted_scip_only += 1;
+            }
+        }
+    }
+
+    fn record_stop(&mut self, ev: &QualityMetricEvent) {
+        self.stop_calls += 1;
+        if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+            self.stop_latencies.push(ev.latency_ms);
+        }
+        let v = ev.stop_violations.unwrap_or(0);
+        if v > 0 {
+            self.stop_violation_calls += 1;
+            self.stop_total_violations += v;
+        }
+        if ev.stop_continue == Some(true) {
+            self.stop_continue_calls += 1;
+        }
+        let stop_outcome = match ev.outcome_kind.as_deref() {
+            Some(k) if !k.is_empty() => k,
+            _ if v > 0 => "stop_violation",
+            _ => "stop_clean",
+        };
+        *self.stop_outcomes.entry(stop_outcome.to_string()).or_insert(0) += 1;
+        if let Some(sync_outcome) = ev
+            .transcript_sync_outcome
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self
+                .stop_transcript_sync_outcomes
+                .entry(sync_outcome.to_string())
+                .or_insert(0) += 1;
+        }
+        if let Some(sync_detail) = ev
+            .transcript_sync_detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self
+                .stop_transcript_sync_details
+                .entry(sync_detail.to_string())
+                .or_insert(0) += 1;
+            let is_synced_zero_accepted = ev.transcript_sync_outcome.as_deref() == Some("synced")
+                && ev.transcript_sync_accepted.unwrap_or(0) == 0;
+            if is_synced_zero_accepted && is_stop_transcript_fastpath_noop_detail(sync_detail) {
+                self.stop_transcript_sync_fastpath_noop += 1;
+            } else if sync_detail == "sync_ingested" {
+                self.stop_transcript_sync_ingested += 1;
+            }
+        }
+        if let Some(accepted) = ev.transcript_sync_accepted {
+            self.stop_transcript_sync_accepted_total =
+                self.stop_transcript_sync_accepted_total.saturating_add(accepted);
+        }
+    }
+
+    fn record_mcp_tool(&mut self, ev: &QualityMetricEvent) {
+        self.mcp_calls += 1;
+        if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+            self.mcp_latencies.push(ev.latency_ms);
+        }
+        let name = ev.mcp_tool_name.as_deref().unwrap_or("unknown");
+        if let Some(err_code) = ev
+            .denied_rule_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.mcp_errors += 1;
+            *self
+                .mcp_errors_breakdown
+                .entry(format!("{name} ({err_code})"))
+                .or_insert(0) += 1;
+        }
+        if name == "recall_context" {
+            self.record_scip_telemetry(ev);
+        }
+        if ev.code_db_timed_out && name == "recall_context" {
+            self.mcp_code_db_timeouts += 1;
+            if let Some(cause) = ev
+                .code_db_timeout_cause
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *self.scip_timeout_causes.entry(cause.to_string()).or_insert(0) += 1;
+            }
+        }
+        if ev.scip_degraded && name != "recall_context" {
+            let key = match ev
+                .scip_degraded_cause
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(cause) => format!("{name} ({cause})"),
+                None => name.to_string(),
+            };
+            *self.mcp_scip_degraded_breakdown.entry(key).or_insert(0) += 1;
+        }
+        *self.mcp_tools_breakdown.entry(name.to_string()).or_insert(0) += 1;
+    }
+
+    fn record_event(&mut self, ev: &QualityMetricEvent) {
+        self.earliest_event_ts_unix = Some(
+            self.earliest_event_ts_unix
+                .map_or(ev.ts_unix, |lo| lo.min(ev.ts_unix)),
+        );
+        self.latest_event_ts_unix = Some(
+            self.latest_event_ts_unix
+                .map_or(ev.ts_unix, |hi| hi.max(ev.ts_unix)),
+        );
+        *self.by_harness.entry(ev.harness.clone()).or_insert(0) += 1;
+        match ev.event_kind.as_str() {
+            "pre_invocation" => self.record_pre_invocation(ev),
+            "pre_tool_use" => {
+                self.pre_tool_calls += 1;
+                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+                    self.pre_tool_latencies.push(ev.latency_ms);
+                }
+                if let Some(ref rule) = ev.denied_rule_id {
+                    self.pre_tool_denials += 1;
+                    *self.top_denial_rules.entry(rule.clone()).or_insert(0) += 1;
+                }
+            }
+            "stop" => self.record_stop(ev),
+            "transcript_sync_completed" => {
+                self.transcript_sync_completed_calls += 1;
+                if let Some(sync_outcome) = ev
+                    .transcript_sync_outcome
+                    .as_deref()
+                    .or(ev.outcome_kind.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *self
+                        .transcript_sync_completed_outcomes
+                        .entry(sync_outcome.to_string())
+                        .or_insert(0) += 1;
+                }
+                if let Some(accepted) = ev.transcript_sync_accepted {
+                    self.transcript_sync_completed_accepted_total = self
+                        .transcript_sync_completed_accepted_total
+                        .saturating_add(accepted);
+                }
+            }
+            "mcp_tool" => self.record_mcp_tool(ev),
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn summarize_metrics_file_nofollow_with_limit(
     path: &Path,
     days: u32,
@@ -189,299 +497,65 @@ pub(crate) fn summarize_metrics_file_nofollow_with_limit(
     let ugate_hitl_stats =
         hitl_stats::query_ugate_hitl_stats_readonly_windowed(path, days, now_unix)?;
 
-    let mut pre_inv_calls = 0usize;
-    let mut pre_inv_skips = 0usize;
-    let mut pre_inv_abstentions = 0usize;
-    let mut pre_inv_dedup_suppressed = 0usize;
-    let mut pre_inv_ipc_errors = 0usize;
-    let mut pre_inv_code_db_timeouts = 0usize;
-    let mut scip_timeout_causes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut scip_executed_calls = 0usize;
-    let mut scip_latencies_ms: Vec<f64> = Vec::new();
-    let mut scip_aug_calls = 0usize;
-    let mut scip_aug_timeouts = 0usize;
-    let mut scip_stats_incomplete_calls = 0usize;
-    let mut scip_path_stats_states: BTreeMap<String, usize> = BTreeMap::new();
-    let mut scip_timeout_by_state: BTreeMap<String, usize> = BTreeMap::new();
-    let mut pre_inv_emitted = 0usize;
-    let mut pre_inv_emitted_scip_only = 0usize;
-    let mut pre_inv_emitted_revoked_only = 0usize;
-    let mut pre_inv_offline_fallbacks = 0usize;
-    let mut pre_inv_emitted_tokens_sum = 0usize;
-    let mut pre_inv_outcomes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut pre_inv_with_active = 0usize;
-    let mut pre_inv_truncated = 0usize;
-    let mut pre_inv_latencies: Vec<f64> = Vec::new();
-    let mut pre_inv_fastpath_latencies: Vec<f64> = Vec::new();
-    let mut pre_inv_recall_latencies: Vec<f64> = Vec::new();
-    let mut pre_tool_calls = 0usize;
-    let mut pre_tool_denials = 0usize;
-    let mut pre_tool_latencies: Vec<f64> = Vec::new();
-    let mut top_denial_rules: BTreeMap<String, usize> = BTreeMap::new();
-    let mut stop_calls = 0usize;
-    let mut stop_continue_calls = 0usize;
-    let mut stop_violation_calls = 0usize;
-    let mut stop_total_violations = 0usize;
-    let mut stop_latencies: Vec<f64> = Vec::new();
-    let mut stop_outcomes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut stop_transcript_sync_outcomes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut stop_transcript_sync_details: BTreeMap<String, usize> = BTreeMap::new();
-    let mut stop_transcript_sync_fastpath_noop = 0usize;
-    let mut stop_transcript_sync_ingested = 0usize;
-    let mut stop_transcript_sync_accepted_total = 0usize;
-    let mut earliest_event_ts_unix: Option<u64> = None;
-    let mut latest_event_ts_unix: Option<u64> = None;
-    let mut transcript_sync_completed_calls = 0usize;
-    let mut transcript_sync_completed_outcomes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut transcript_sync_completed_accepted_total = 0usize;
-    let mut mcp_calls = 0usize;
-    let mut mcp_errors = 0usize;
-    let mut mcp_code_db_timeouts = 0usize;
-    let mut mcp_scip_degraded_breakdown: BTreeMap<String, usize> = BTreeMap::new();
-    let mut mcp_latencies: Vec<f64> = Vec::new();
-    let mut mcp_tools_breakdown: BTreeMap<String, usize> = BTreeMap::new();
-    let mut mcp_errors_breakdown: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_harness: BTreeMap<String, usize> = BTreeMap::new();
-
-    let mut record_scip_telemetry = |ev: &QualityMetricEvent| {
-        let scip_executed = ev.code_db_path_stats_state.is_some()
-            || ev.code_db_latency_us.is_some_and(|u| u > 0)
-            || ev.code_db_timed_out;
-        if scip_executed {
-            scip_executed_calls += 1;
-            if let Some(us) = ev.code_db_latency_us {
-                scip_latencies_ms.push((us as f64) / 1000.0);
-            }
-            if let Some(state) = ev
-                .code_db_path_stats_state
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                *scip_path_stats_states.entry(state.to_string()).or_insert(0) += 1;
-            }
-            if ev.code_db_stats_complete == Some(false) {
-                scip_stats_incomplete_calls += 1;
-            }
-            if ev.code_db_timed_out {
-                let bucket = ev
-                    .code_db_path_stats_state
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("pre_path_stats");
-                *scip_timeout_by_state.entry(bucket.to_string()).or_insert(0) += 1;
-            }
-        }
-        if ev.scip_aug_us.is_some_and(|u| u > 0) || ev.scip_aug_timed_out {
-            scip_aug_calls += 1;
-            if ev.scip_aug_timed_out {
-                scip_aug_timeouts += 1;
-            }
-        }
-    };
-
+    let mut acc = QualityMetricsAccumulator::default();
     for ev in &events {
-        earliest_event_ts_unix = Some(earliest_event_ts_unix.map_or(ev.ts_unix, |lo| lo.min(ev.ts_unix)));
-        latest_event_ts_unix = Some(latest_event_ts_unix.map_or(ev.ts_unix, |hi| hi.max(ev.ts_unix)));
-        *by_harness.entry(ev.harness.clone()).or_insert(0) += 1;
-        match ev.event_kind.as_str() {
-            "pre_invocation" => {
-                pre_inv_calls += 1;
-                let valid_lat = ev.latency_ms.is_finite() && ev.latency_ms >= 0.0;
-                if valid_lat {
-                    pre_inv_latencies.push(ev.latency_ms);
-                }
-                let outcome = match ev.outcome_kind.as_deref() {
-                    Some(k) if !k.is_empty() => k,
-                    _ if ev.fastpath_skipped => "fastpath_skipped",
-                    _ if ev.active_count == 0 && ev.revoked_count == 0 && ev.scip_count == 0 => {
-                        "ood_abstained"
-                    }
-                    _ => "emitted",
-                };
-                *pre_inv_outcomes.entry(outcome.to_string()).or_insert(0) += 1;
-                if outcome == "fastpath_skipped" {
-                    pre_inv_skips += 1;
-                    if valid_lat {
-                        pre_inv_fastpath_latencies.push(ev.latency_ms);
-                    }
-                } else {
-                    if valid_lat {
-                        pre_inv_recall_latencies.push(ev.latency_ms);
-                    }
-                    record_scip_telemetry(ev);
-                    if ev.code_db_timed_out {
-                        pre_inv_code_db_timeouts += 1;
-                        if let Some(cause) = ev
-                            .code_db_timeout_cause
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            *scip_timeout_causes.entry(cause.to_string()).or_insert(0) += 1;
-                        }
-                    }
-                    match outcome {
-                        "dedup_suppressed" => pre_inv_dedup_suppressed += 1,
-                        "ipc_error_or_timeout" => pre_inv_ipc_errors += 1,
-                        "ood_abstained" => pre_inv_abstentions += 1,
-                        "offline_fallback" => pre_inv_offline_fallbacks += 1,
-                        _ => {}
-                    }
-                    let has_payload =
-                        ev.active_count > 0 || ev.revoked_count > 0 || ev.scip_count > 0;
-                    // Only count `offline_fallback`/`emitted` when an actual payload was emitted
-                    // (excludes empty `NoLocalSnapshot` fallback events where `tokens_est == 0`).
-                    if has_payload
-                        || (ev.tokens_est > 0 && matches!(outcome, "emitted" | "offline_fallback"))
-                    {
-                        pre_inv_emitted += 1;
-                        pre_inv_emitted_tokens_sum =
-                            pre_inv_emitted_tokens_sum.saturating_add(ev.tokens_est);
-                        if ev.active_count > 0 {
-                            pre_inv_with_active += 1;
-                            if ev.active_truncated {
-                                pre_inv_truncated += 1;
-                            }
-                        } else if ev.revoked_count > 0 && ev.scip_count == 0 {
-                            pre_inv_emitted_revoked_only += 1;
-                        } else if ev.scip_count > 0 && ev.revoked_count == 0 {
-                            pre_inv_emitted_scip_only += 1;
-                        }
-                    }
-                }
-            }
-            "pre_tool_use" => {
-                pre_tool_calls += 1;
-                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
-                    pre_tool_latencies.push(ev.latency_ms);
-                }
-                if let Some(ref rule) = ev.denied_rule_id {
-                    pre_tool_denials += 1;
-                    *top_denial_rules.entry(rule.clone()).or_insert(0) += 1;
-                }
-            }
-            "stop" => {
-                stop_calls += 1;
-                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
-                    stop_latencies.push(ev.latency_ms);
-                }
-                let v = ev.stop_violations.unwrap_or(0);
-                if v > 0 {
-                    stop_violation_calls += 1;
-                    stop_total_violations += v;
-                }
-                if ev.stop_continue == Some(true) {
-                    stop_continue_calls += 1;
-                }
-                let stop_outcome = match ev.outcome_kind.as_deref() {
-                    Some(k) if !k.is_empty() => k,
-                    _ if v > 0 => "stop_violation",
-                    _ => "stop_clean",
-                };
-                *stop_outcomes.entry(stop_outcome.to_string()).or_insert(0) += 1;
-                if let Some(sync_outcome) = ev
-                    .transcript_sync_outcome
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    *stop_transcript_sync_outcomes
-                        .entry(sync_outcome.to_string())
-                        .or_insert(0) += 1;
-                }
-                if let Some(sync_detail) = ev
-                    .transcript_sync_detail
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    *stop_transcript_sync_details
-                        .entry(sync_detail.to_string())
-                        .or_insert(0) += 1;
-                    let is_synced_zero_accepted = ev.transcript_sync_outcome.as_deref()
-                        == Some("synced")
-                        && ev.transcript_sync_accepted.unwrap_or(0) == 0;
-                    if is_synced_zero_accepted
-                        && is_stop_transcript_fastpath_noop_detail(sync_detail)
-                    {
-                        stop_transcript_sync_fastpath_noop += 1;
-                    } else if sync_detail == "sync_ingested" {
-                        stop_transcript_sync_ingested += 1;
-                    }
-                }
-                if let Some(accepted) = ev.transcript_sync_accepted {
-                    stop_transcript_sync_accepted_total =
-                        stop_transcript_sync_accepted_total.saturating_add(accepted);
-                }
-            }
-            "transcript_sync_completed" => {
-                transcript_sync_completed_calls += 1;
-                if let Some(sync_outcome) = ev
-                    .transcript_sync_outcome
-                    .as_deref()
-                    .or(ev.outcome_kind.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    *transcript_sync_completed_outcomes
-                        .entry(sync_outcome.to_string())
-                        .or_insert(0) += 1;
-                }
-                if let Some(accepted) = ev.transcript_sync_accepted {
-                    transcript_sync_completed_accepted_total =
-                        transcript_sync_completed_accepted_total.saturating_add(accepted);
-                }
-            }
-            "mcp_tool" => {
-                mcp_calls += 1;
-                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
-                    mcp_latencies.push(ev.latency_ms);
-                }
-                let name = ev.mcp_tool_name.as_deref().unwrap_or("unknown");
-                if let Some(err_code) = ev
-                    .denied_rule_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    mcp_errors += 1;
-                    *mcp_errors_breakdown
-                        .entry(format!("{name} ({err_code})"))
-                        .or_insert(0) += 1;
-                }
-                if name == "recall_context" {
-                    record_scip_telemetry(ev);
-                }
-                if ev.code_db_timed_out && name == "recall_context" {
-                    mcp_code_db_timeouts += 1;
-                    if let Some(cause) = ev
-                        .code_db_timeout_cause
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        *scip_timeout_causes.entry(cause.to_string()).or_insert(0) += 1;
-                    }
-                }
-                if ev.scip_degraded && name != "recall_context" {
-                    let key = match ev
-                        .scip_degraded_cause
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(cause) => format!("{name} ({cause})"),
-                        None => name.to_string(),
-                    };
-                    *mcp_scip_degraded_breakdown.entry(key).or_insert(0) += 1;
-                }
-                *mcp_tools_breakdown.entry(name.to_string()).or_insert(0) += 1;
-            }
-            _ => {}
-        }
+        acc.record_event(ev);
     }
+    let QualityMetricsAccumulator {
+        pre_inv_calls,
+        pre_inv_skips,
+        pre_inv_abstentions,
+        pre_inv_dedup_suppressed,
+        pre_inv_ipc_errors,
+        pre_inv_code_db_timeouts,
+        scip_timeout_causes,
+        scip_executed_calls,
+        mut scip_latencies_ms,
+        scip_aug_calls,
+        scip_aug_timeouts,
+        scip_stats_incomplete_calls,
+        scip_path_stats_states,
+        scip_timeout_by_state,
+        pre_inv_emitted,
+        pre_inv_emitted_scip_only,
+        pre_inv_emitted_revoked_only,
+        pre_inv_offline_fallbacks,
+        pre_inv_emitted_tokens_sum,
+        pre_inv_outcomes,
+        pre_inv_with_active,
+        pre_inv_truncated,
+        mut pre_inv_latencies,
+        mut pre_inv_fastpath_latencies,
+        mut pre_inv_recall_latencies,
+        pre_tool_calls,
+        pre_tool_denials,
+        mut pre_tool_latencies,
+        top_denial_rules,
+        stop_calls,
+        stop_continue_calls,
+        stop_violation_calls,
+        stop_total_violations,
+        mut stop_latencies,
+        stop_outcomes,
+        stop_transcript_sync_outcomes,
+        stop_transcript_sync_details,
+        stop_transcript_sync_fastpath_noop,
+        stop_transcript_sync_ingested,
+        stop_transcript_sync_accepted_total,
+        earliest_event_ts_unix,
+        latest_event_ts_unix,
+        transcript_sync_completed_calls,
+        transcript_sync_completed_outcomes,
+        transcript_sync_completed_accepted_total,
+        mcp_calls,
+        mcp_errors,
+        mcp_code_db_timeouts,
+        mcp_scip_degraded_breakdown,
+        mut mcp_latencies,
+        mcp_tools_breakdown,
+        mcp_errors_breakdown,
+        by_harness,
+    } = acc;
 
     pre_inv_latencies.sort_by(|a, b| a.total_cmp(b));
     pre_inv_fastpath_latencies.sort_by(|a, b| a.total_cmp(b));

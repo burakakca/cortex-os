@@ -40,10 +40,8 @@ pub(crate) fn is_unicode_token_char(ch: char, allow_underscore: bool) -> bool {
 pub(crate) fn lower_token_into(tok: &str, buf: &mut String) {
     buf.clear();
     if tok.is_ascii() {
-        buf.reserve(tok.len());
-        for b in tok.bytes() {
-            buf.push(b.to_ascii_lowercase() as char);
-        }
+        buf.push_str(tok);
+        buf.make_ascii_lowercase();
         return;
     }
     let nfc = nfc_cow(tok);
@@ -102,10 +100,8 @@ fn is_latin_diacritic_base(ch: char) -> bool {
 fn fold_diacritics_inner(token: &str, fold_dotless_i: bool, out: &mut String) {
     out.clear();
     if token.is_ascii() {
-        out.reserve(token.len());
-        for b in token.bytes() {
-            out.push(b.to_ascii_lowercase() as char);
-        }
+        out.push_str(token);
+        out.make_ascii_lowercase();
         return;
     }
     use unicode_normalization::UnicodeNormalization;

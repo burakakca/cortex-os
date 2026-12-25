@@ -6,8 +6,8 @@
 #![forbid(unsafe_code)]
 
 use super::ingest_stage::{
-    ConflictStageResult, conflict_slot_ids, is_non_retryable_stage_constraint_error,
-    prepend_cap_exempt_evidence, stage_conflict_escalation_in_tx,
+    ConflictSlotScan, ConflictStageResult, is_non_retryable_stage_constraint_error,
+    prepend_cap_exempt_evidence, scan_conflict_slots, stage_conflict_escalation_from_slot_in_tx,
 };
 use super::route::UGateV2Decision;
 use super::UGateIngestOutcome;
@@ -17,11 +17,13 @@ use crate::db::{
     SemanticRejectedMatch, ShadowRelatedEvidence, UGateIngestGuard,
 };
 use crate::rcu::IndexedNode;
-use crate::schema::{EpistemicStatus, NodeRecord, StageStatus};
+use crate::schema::NodeRecord;
 use crate::CortexEngine;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+const MAX_REJECTION_WATERMARK_RETRIES: usize = 2;
 
 /// Maximum newly created `EscalateConflict` Tier-1 HITL mutations per ingested text block
 /// (`ADR-20261225-461687` §2; default `4` is a `two_way_door` tunable). Pre-commit suppressions
@@ -70,14 +72,6 @@ pub(super) struct DeferredConflictStage {
     pub(super) base_reason: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConflictSlotInspection {
-    AlreadyVerified,
-    ExistingPending,
-    FreeSlotAvailable,
-    Exhausted,
-}
-
 #[derive(Debug, Clone)]
 enum PreResolvedConflict {
     Suppressed(ConflictSuppressionReason),
@@ -100,56 +94,28 @@ struct PlannedConflictCreate {
     duplicates: Vec<(usize, DeferredConflictStage)>,
 }
 
+type RejectedMutationWatermark = (i64, String, i64);
+
 /// Read-only conflict plan produced before `DeferredShadow` execution and before opening any
 /// SQLite write transaction (`0` SQLite/RCU writes).
 pub(super) struct PlannedConflictBlock {
     items: Vec<PlannedConflictCreate>,
+    rejected_watermark: Option<RejectedMutationWatermark>,
 }
 
-fn inspect_conflict_slots_readonly(
+fn query_rejected_provisional_watermark(
     conn: &Connection,
     namespace: &str,
-    dedup_hex: &str,
-) -> rusqlite::Result<ConflictSlotInspection> {
-    let mut has_free_slot = false;
-    for generation in 0..=db::MAX_SHADOW_GENERATIONS {
-        let (cand_uid, mut_id) = conflict_slot_ids(namespace, dedup_hex, generation);
-        if let Some(existing) = db::get_node_by_namespace_and_uid(conn, namespace, &cand_uid)? {
-            if existing.stage_status == StageStatus::Active
-                && existing.epistemic_status.is_recall_eligible()
-            {
-                return Ok(ConflictSlotInspection::AlreadyVerified);
-            }
-            if existing.stage_status == StageStatus::Active
-                && existing.epistemic_status == EpistemicStatus::Provisional
-            {
-                let pending_mid: Option<String> = conn
-                    .query_row(
-                        "SELECT mutation_id FROM pending_hitl_mutations
-                         WHERE target_namespace = ?1 AND target_uid = ?2 AND target_rev_seq = ?3
-                           AND requested_action = 'PROMOTE_TEACH_RULE' AND status = 'PENDING'
-                         ORDER BY created_at ASC, mutation_id ASC
-                         LIMIT 1",
-                        params![namespace, existing.uid, existing.rev_seq],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if pending_mid.is_some() {
-                    return Ok(ConflictSlotInspection::ExistingPending);
-                }
-            }
-            continue;
-        }
-        if db::get_hitl_mutation_row(conn, &mut_id)?.is_some() {
-            continue;
-        }
-        has_free_slot = true;
-    }
-    Ok(if has_free_slot {
-        ConflictSlotInspection::FreeSlotAvailable
-    } else {
-        ConflictSlotInspection::Exhausted
-    })
+) -> rusqlite::Result<RejectedMutationWatermark> {
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(resolved_at), ''), COALESCE(MAX(rowid), 0)
+         FROM pending_hitl_mutations
+         WHERE target_namespace = ?1
+           AND requested_action = 'PROMOTE_TEACH_RULE'
+           AND status = 'REJECTED'",
+        params![namespace],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
 }
 
 fn make_conflict_outcome(
@@ -218,12 +184,16 @@ pub(super) fn plan_deferred_conflicts_readonly(
     mut deferred_conflicts: Vec<(usize, DeferredConflictStage)>,
     outcomes: &mut [Option<UGateIngestOutcome>],
     namespace: &str,
-    canon_now: &str,
+    now_iso: &str,
     guard: &UGateIngestGuard<'_>,
 ) -> rusqlite::Result<PlannedConflictBlock> {
     if deferred_conflicts.is_empty() {
-        return Ok(PlannedConflictBlock { items: Vec::new() });
+        return Ok(PlannedConflictBlock {
+            items: Vec::new(),
+            rejected_watermark: None,
+        });
     }
+    let cooldown_now = now_iso.trim();
     deferred_conflicts.sort_by(|a, b| {
         b.1.unit_conflict
             .cmp(&a.1.unit_conflict)
@@ -233,6 +203,7 @@ pub(super) fn plan_deferred_conflicts_readonly(
     });
 
     let mut recent_rejected_cache: Option<Vec<RecentRejectedProvisionalNode>> = None;
+    let mut rejected_watermark: Option<RejectedMutationWatermark> = None;
     let mut planned: Vec<PlannedConflictCreate> =
         Vec::with_capacity(UGATE_MAX_CONFLICT_ESCALATIONS_PER_BLOCK);
     let mut planned_by_dedup: HashMap<String, usize> = HashMap::new();
@@ -264,12 +235,13 @@ pub(super) fn plan_deferred_conflicts_readonly(
 
         let slot_status = {
             let conn = engine.cortex_pool.acquire()?;
-            let status = inspect_conflict_slots_readonly(&conn, namespace, &task.dedup_hex)?;
+            let status = scan_conflict_slots(&conn, namespace, &task.dedup_hex, false)?;
             if matches!(
                 status,
-                ConflictSlotInspection::FreeSlotAvailable | ConflictSlotInspection::Exhausted
+                ConflictSlotScan::FreeSlot { .. } | ConflictSlotScan::Exhausted
             ) && recent_rejected_cache.is_none()
             {
+                rejected_watermark = Some(query_rejected_provisional_watermark(&conn, namespace)?);
                 recent_rejected_cache = Some(db::list_recent_rejected_provisional_nodes(
                     &conn,
                     namespace,
@@ -279,21 +251,22 @@ pub(super) fn plan_deferred_conflicts_readonly(
             status
         };
 
-        match slot_status {
-            ConflictSlotInspection::AlreadyVerified => {
+        let slot_exhausted = match slot_status {
+            ConflictSlotScan::AlreadyVerified => {
                 let pre = PreResolvedConflict::Suppressed(ConflictSuppressionReason::AlreadyVerified);
                 resolved_by_dedup.insert(task.dedup_hex.clone(), pre.clone());
                 outcomes[idx] = Some(outcome_from_pre_resolved(task, &pre));
                 continue;
             }
-            ConflictSlotInspection::ExistingPending => {
+            ConflictSlotScan::ExistingPending => {
                 let pre = PreResolvedConflict::Suppressed(ConflictSuppressionReason::ExistingPending);
                 resolved_by_dedup.insert(task.dedup_hex.clone(), pre.clone());
                 outcomes[idx] = Some(outcome_from_pre_resolved(task, &pre));
                 continue;
             }
-            ConflictSlotInspection::FreeSlotAvailable | ConflictSlotInspection::Exhausted => {}
-        }
+            ConflictSlotScan::FreeSlot { .. } => false,
+            ConflictSlotScan::Exhausted => true,
+        };
 
         let recent_rejected = recent_rejected_cache.as_deref().unwrap_or(&[]);
         let semantic_matches = db::scan_semantic_rejected_matches_out_of_lock(
@@ -314,7 +287,7 @@ pub(super) fn plan_deferred_conflicts_readonly(
                 &task.dedup_hex,
                 None,
                 Some(&semantic_matches),
-                canon_now,
+                cooldown_now,
             )?
         };
 
@@ -325,7 +298,7 @@ pub(super) fn plan_deferred_conflicts_readonly(
             continue;
         }
 
-        if slot_status == ConflictSlotInspection::Exhausted {
+        if slot_exhausted {
             let pre = PreResolvedConflict::StageError(
                 "conflict_escalation_generations_exhausted".to_string(),
             );
@@ -344,25 +317,33 @@ pub(super) fn plan_deferred_conflicts_readonly(
         });
     }
 
-    Ok(PlannedConflictBlock { items: planned })
+    Ok(PlannedConflictBlock {
+        items: planned,
+        rejected_watermark,
+    })
 }
 
 /// Commit `<= UGATE_MAX_CONFLICT_ESCALATIONS_PER_BLOCK` planned conflict creates inside a single
-/// `BEGIN IMMEDIATE` write envelope with in-transaction slot/lifecycle re-verification, distinct
-/// per-item `SAVEPOINT cortex_conf_item;` fault isolation, post-commit RCU upserts strictly for
-/// newly created nodes, and deferred intra-block duplicate finalization.
+/// `BEGIN IMMEDIATE` write envelope with concurrent rejected-mutation watermark verification,
+/// single-pass in-transaction slot/lifecycle re-verification, distinct per-item
+/// `SAVEPOINT cortex_conf_item;` fault isolation, post-commit RCU upserts strictly for newly
+/// created nodes, and deferred intra-block duplicate finalization.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_planned_conflicts(
     engine: &CortexEngine,
-    plan: PlannedConflictBlock,
+    mut plan: PlannedConflictBlock,
     outcomes: &mut [Option<UGateIngestOutcome>],
     namespace: &str,
     origin_trace_id: Option<&str>,
+    now_iso: &str,
     canon_now: &str,
     guard: &UGateIngestGuard<'_>,
 ) -> rusqlite::Result<()> {
     if plan.items.is_empty() {
         return Ok(());
     }
+    let cooldown_now = now_iso.trim();
+    let normalized_origin_trace = origin_trace_id.map(str::trim).filter(|s| !s.is_empty());
 
     guard
         .check_or_yield()
@@ -380,36 +361,75 @@ pub(super) fn commit_planned_conflicts(
         })
         .collect();
 
-    let mut conn = engine.cortex_pool.acquire()?;
-    let (created_nodes, resolutions) = {
+    let mut attempt = 0usize;
+    let resolutions = loop {
+        let mut conn = engine.cortex_pool.acquire()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live_wm = query_rejected_provisional_watermark(&tx, namespace)?;
+        if plan.rejected_watermark.is_some_and(|wm| wm != live_wm) {
+            drop(tx);
+            drop(conn);
+            if attempt >= MAX_REJECTION_WATERMARK_RETRIES {
+                return Err(shadow_cooldown_deferred_sqlite_err(
+                    "concurrent_rejection_watermark_changed",
+                ));
+            }
+            attempt += 1;
+            guard
+                .check_or_yield()
+                .map_err(shadow_cooldown_deferred_sqlite_err)?;
+            let (fresh_wm, fresh_rejected) = {
+                let rconn = engine.cortex_pool.acquire()?;
+                (
+                    query_rejected_provisional_watermark(&rconn, namespace)?,
+                    db::list_recent_rejected_provisional_nodes(
+                        &rconn,
+                        namespace,
+                        SHADOW_RECENT_REJECTED_SCAN_LIMIT,
+                    )?,
+                )
+            };
+            for item in &mut plan.items {
+                item.semantic_matches = db::scan_semantic_rejected_matches_out_of_lock(
+                    &fresh_rejected,
+                    &[item.task.raw_display.as_str()],
+                    &[item.task.match_qvec.as_slice()],
+                    engine.embedder.as_ref(),
+                    &engine.rejected_body_embed_cache,
+                    guard,
+                )
+                .map_err(|reason| shadow_cooldown_deferred_sqlite_err(&reason))?;
+            }
+            plan.rejected_watermark = Some(fresh_wm);
+            continue;
+        }
+
         let mut created_nodes: Vec<NodeRecord> = Vec::with_capacity(plan.items.len());
         let mut resolutions: Vec<PlannedCommitResolution> = Vec::with_capacity(plan.items.len());
 
-        for (item, adr_unit_ev) in plan.items.iter().zip(adr_unit_evs) {
-            let slot_status =
-                inspect_conflict_slots_readonly(&tx, namespace, &item.task.dedup_hex)?;
-            match slot_status {
-                ConflictSlotInspection::AlreadyVerified => {
+        for (item, adr_unit_ev) in plan.items.iter().zip(adr_unit_evs.iter()) {
+            let slot_scan = scan_conflict_slots(&tx, namespace, &item.task.dedup_hex, true)?;
+            let (start_gen, start_uid, start_mid, prior_history) = match slot_scan {
+                ConflictSlotScan::AlreadyVerified => {
                     resolutions.push(PlannedCommitResolution::Suppressed(
                         ConflictSuppressionReason::AlreadyVerified,
                     ));
                     continue;
                 }
-                ConflictSlotInspection::ExistingPending => {
+                ConflictSlotScan::ExistingPending => {
                     resolutions.push(PlannedCommitResolution::Suppressed(
                         ConflictSuppressionReason::ExistingPending,
                     ));
                     continue;
                 }
-                ConflictSlotInspection::Exhausted => {
+                ConflictSlotScan::Exhausted => {
                     let verdict = db::resolve_prior_lifecycle_in_tx(
                         &tx,
                         namespace,
                         &item.task.dedup_hex,
                         None,
                         Some(&item.semantic_matches),
-                        canon_now,
+                        cooldown_now,
                     )?;
                     if matches!(verdict, PriorLifecycleVerdict::CooldownBlocked { .. }) {
                         resolutions.push(PlannedCommitResolution::Suppressed(
@@ -422,8 +442,13 @@ pub(super) fn commit_planned_conflicts(
                     }
                     continue;
                 }
-                ConflictSlotInspection::FreeSlotAvailable => {}
-            }
+                ConflictSlotScan::FreeSlot {
+                    generation,
+                    cand_uid,
+                    mut_id,
+                    prior_history,
+                } => (generation, cand_uid, mut_id, prior_history),
+            };
 
             let verdict = db::resolve_prior_lifecycle_in_tx(
                 &tx,
@@ -431,7 +456,7 @@ pub(super) fn commit_planned_conflicts(
                 &item.task.dedup_hex,
                 None,
                 Some(&item.semantic_matches),
-                canon_now,
+                cooldown_now,
             )?;
             let prior_evidence = match verdict {
                 PriorLifecycleVerdict::CooldownBlocked { .. } => {
@@ -447,18 +472,22 @@ pub(super) fn commit_planned_conflicts(
 
             let related_json = assemble_conflict_related_json(
                 prior_evidence,
-                adr_unit_ev,
+                adr_unit_ev.clone(),
                 &item.task.related_top3,
             );
 
             tx.execute_batch("SAVEPOINT cortex_conf_item;")?;
-            let stage_res = stage_conflict_escalation_in_tx(
+            let stage_res = stage_conflict_escalation_from_slot_in_tx(
                 &tx,
                 namespace,
                 &item.task.dedup_hex,
+                start_gen,
+                start_uid,
+                start_mid,
+                prior_history,
                 &item.task.raw_display,
                 engine.embedder.model_id(),
-                origin_trace_id,
+                normalized_origin_trace,
                 &item.task.related_uid,
                 related_json.as_deref(),
                 &item.task.base_reason,
@@ -505,17 +534,16 @@ pub(super) fn commit_planned_conflicts(
         }
 
         tx.commit()?;
-        (created_nodes, resolutions)
+        for node in &created_nodes {
+            engine.rcu.upsert_node(
+                Some(&conn),
+                IndexedNode::from_record(node),
+                Vec::new(),
+                canon_now,
+            )?;
+        }
+        break resolutions;
     };
-
-    for node in created_nodes {
-        engine.rcu.upsert_node(
-            Some(&conn),
-            IndexedNode::from_record(&node),
-            Vec::new(),
-            canon_now,
-        )?;
-    }
 
     for (item, res) in plan.items.into_iter().zip(resolutions) {
         match res {
@@ -569,6 +597,7 @@ pub(super) fn execute_single_conflict_stage(
     task: DeferredConflictStage,
     namespace: &str,
     origin_trace_id: Option<&str>,
+    now_iso: &str,
     canon_now: &str,
     guard: &UGateIngestGuard<'_>,
 ) -> rusqlite::Result<UGateIngestOutcome> {
@@ -578,7 +607,7 @@ pub(super) fn execute_single_conflict_stage(
         vec![(0, task)],
         &mut outcomes,
         namespace,
-        canon_now,
+        now_iso,
         guard,
     )?;
     commit_planned_conflicts(
@@ -587,6 +616,7 @@ pub(super) fn execute_single_conflict_stage(
         &mut outcomes,
         namespace,
         origin_trace_id,
+        now_iso,
         canon_now,
         guard,
     )?;
@@ -599,7 +629,9 @@ pub(super) fn execute_single_conflict_stage(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ingest_stage::conflict_slot_ids;
     use super::*;
+    use crate::schema::{EpistemicStatus, StageStatus};
 
     #[test]
     fn prepend_cap_exempt_evidence_filters_non_finite_and_blank_uids_in_both_inputs() {
@@ -656,6 +688,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn slot_precheck_already_verified_and_existing_pending_skip_neural_scans_and_preserve_cap() {
         use crate::schema::{HitlAction, NewNode, NodeType, Reversibility, Sensitivity};
         use crate::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16};
@@ -678,7 +711,11 @@ mod tests {
                     self.rejected_scans.fetch_add(1, Ordering::SeqCst);
                 }
                 let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
-                v[0] = 1.0;
+                if query.contains("secret credentials") {
+                    v[2] = 1.0;
+                } else {
+                    v[0] = 1.0;
+                }
                 v
             }
             fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
@@ -867,6 +904,7 @@ mod tests {
             ns,
             None,
             now,
+            now,
             &UGateIngestGuard::default(),
         )
         .unwrap();
@@ -883,8 +921,8 @@ mod tests {
             Some(ConflictSuppressionReason::BurstCapSkipped),
             "lowest rule_score on equal s_hat must be BurstCapSkipped"
         );
-        for idx in 3..=6 {
-            let oc = outcomes[idx].as_ref().unwrap();
+        for (idx, slot) in outcomes.iter().enumerate().take(7).skip(3) {
+            let oc = slot.as_ref().unwrap();
             assert!(
                 oc.hitl_mutation_id.is_some() && oc.conflict_suppression.is_none(),
                 "idx {idx} must be Created (non-starved by AlreadyVerified/ExistingPending): {oc:?}"
@@ -982,6 +1020,7 @@ mod tests {
             ns,
             None,
             now,
+            now,
             &UGateIngestGuard::default(),
         )
         .unwrap();
@@ -1004,5 +1043,198 @@ mod tests {
             "intra-block duplicate of TOCTOU CooldownSuppressed must mirror CooldownSuppressed"
         );
         assert!(toctou_out.iter().all(|o| o.as_ref().unwrap().hitl_mutation_id.is_none()));
+
+        // 4. Concurrent semantic paraphrase rejection (different UID) arriving between planning
+        //    and commit triggers rejected-watermark refresh out-of-lock and suppresses both the
+        //    planned item and its attached intra-block duplicate as CooldownSuppressed.
+        let para_planned = "Never commit secret credentials into git history.";
+        let para_rejected = "Do not commit secret credentials to git history.";
+        let mut para_qvec = vec![0.0f32; E5_HIDDEN_SIZE];
+        para_qvec[2] = 1.0;
+        let mk_para_task = || DeferredConflictStage {
+            raw_display: para_planned.to_string(),
+            dedup_hex: exact_dedup_hash(ns, para_planned),
+            related_uid: "RULE-BASE".to_string(),
+            s_hat: 0.96,
+            unit_conflict: false,
+            rule_score: 0.91,
+            match_qvec: para_qvec.clone(),
+            related_top3: Vec::new(),
+            base_reason: "test paraphrase race".to_string(),
+        };
+        let mut para_out = vec![None; 2];
+        let para_plan = plan_deferred_conflicts_readonly(
+            &eng,
+            vec![(0, mk_para_task()), (1, mk_para_task())],
+            &mut para_out,
+            ns,
+            now,
+            &UGateIngestGuard::default(),
+        )
+        .unwrap();
+        assert_eq!(para_plan.items.len(), 1);
+        {
+            let conn = eng.cortex_pool.acquire().unwrap();
+            let np = db::insert_node(
+                &conn,
+                &NewNode {
+                    uid: "PROV-PARA-RACE-1".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Rule,
+                    title: "Concurrent Paraphrase Reject".to_string(),
+                    body: para_rejected.to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                    valid_from: "2026-11-04T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-04T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+            assert!(
+                db::request_hitl_mutation_for_namespace_v5_if_absent(
+                    &conn,
+                    "HITL-PARA-RACE-1",
+                    ns,
+                    &np.uid,
+                    np.rev_seq,
+                    HitlAction::PromoteTeachRule,
+                    "test",
+                    "paraphrase race",
+                    "2026-11-04T00:00:00Z",
+                    None,
+                    None,
+                )
+                .unwrap()
+            );
+            assert!(
+                db::reject_hitl_mutation(&conn, "HITL-PARA-RACE-1", "2026-11-04T15:00:00Z", "nope")
+                    .unwrap()
+            );
+        }
+        commit_planned_conflicts(
+            &eng,
+            para_plan,
+            &mut para_out,
+            ns,
+            Some("   "),
+            now,
+            now,
+            &UGateIngestGuard::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            para_out[0].as_ref().unwrap().conflict_suppression,
+            Some(ConflictSuppressionReason::CooldownSuppressed),
+            "concurrent semantic paraphrase rejection must suppress planned conflict via watermark refresh"
+        );
+        assert_eq!(
+            para_out[1].as_ref().unwrap().conflict_suppression,
+            Some(ConflictSuppressionReason::CooldownSuppressed)
+        );
+
+        // 5. Subsecond cooldown precision (fractional UTC now_iso preserved) & blank origin_trace_id
+        //    normalization: rejection at T + 0.500s stays CooldownSuppressed at T + 30d + 0.200s
+        //    and unlocks cleanly at T + 30d + 0.500s with origin_trace_id == None.
+        let ns_ns = "ws:conflict-nanos-precision";
+        let nano_text = "Keep RPC connection timeouts bounded strictly.";
+        let nano_dedup = exact_dedup_hash(ns_ns, nano_text);
+        let (nano_uid, nano_mid) = conflict_slot_ids(ns_ns, &nano_dedup, 0);
+        {
+            let conn = eng.cortex_pool.acquire().unwrap();
+            let nn = db::insert_node(
+                &conn,
+                &NewNode {
+                    uid: nano_uid,
+                    namespace: ns_ns.to_string(),
+                    node_type: NodeType::Rule,
+                    title: "Nano Reject".to_string(),
+                    body: nano_text.to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                    valid_from: "2026-11-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-01T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+            assert!(
+                db::request_hitl_mutation_for_namespace_v5_if_absent(
+                    &conn,
+                    &nano_mid,
+                    ns_ns,
+                    &nn.uid,
+                    nn.rev_seq,
+                    HitlAction::PromoteTeachRule,
+                    "test",
+                    "nano",
+                    "2026-11-01T00:00:00Z",
+                    None,
+                    None,
+                )
+                .unwrap()
+            );
+            assert!(
+                db::reject_hitl_mutation(&conn, &nano_mid, "2026-11-01T10:00:00.500000000Z", "no")
+                    .unwrap()
+            );
+        }
+        let mk_nano_task = || DeferredConflictStage {
+            raw_display: nano_text.to_string(),
+            dedup_hex: nano_dedup.clone(),
+            related_uid: "RULE-BASE".to_string(),
+            s_hat: 0.95,
+            unit_conflict: false,
+            rule_score: 0.90,
+            match_qvec: vec![0.0; E5_HIDDEN_SIZE],
+            related_top3: Vec::new(),
+            base_reason: "test nano".to_string(),
+        };
+        let early_oc = execute_single_conflict_stage(
+            &eng,
+            mk_nano_task(),
+            ns_ns,
+            Some("   "),
+            "2026-12-01T10:00:00.200000000Z",
+            "2026-12-01T10:00:00Z",
+            &UGateIngestGuard::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            early_oc.conflict_suppression,
+            Some(ConflictSuppressionReason::CooldownSuppressed),
+            "T + 30d - 300ms must remain CooldownSuppressed"
+        );
+        let exact_oc = execute_single_conflict_stage(
+            &eng,
+            mk_nano_task(),
+            ns_ns,
+            Some("   "),
+            "2026-12-01T10:00:00.500000000Z",
+            "2026-12-01T10:00:00Z",
+            &UGateIngestGuard::default(),
+        )
+        .unwrap();
+        assert!(
+            exact_oc.hitl_mutation_id.is_some() && exact_oc.conflict_suppression.is_none(),
+            "exact T + 30d + 0ns boundary must unlock: {exact_oc:?}"
+        );
+        let stored_uid = exact_oc.staged_node_uid.as_deref().unwrap();
+        let conn = eng.cortex_pool.acquire().unwrap();
+        let stored_node = db::get_node_by_namespace_and_uid(&conn, ns_ns, stored_uid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_node.origin_trace_id, None,
+            "whitespace-only origin_trace_id must normalize to None"
+        );
     }
 }

@@ -276,6 +276,7 @@ pub struct ActiveSnapshot {
     /// lookups immune to IVF cluster crowding.
     pub constitutional_slots: Arc<[usize]>,
     pub decision_protected_slots: Arc<[usize]>,
+    pub rule_like_ns_counts: Arc<HashMap<String, usize>>,
     pub ivf: Option<Arc<IvfIndex>>,
     pub edges_by_id: HashMap<String, IndexedEdge>,
     pub adj_out: HashMap<String, Vec<IndexedEdge>>,
@@ -300,6 +301,7 @@ impl ActiveSnapshot {
             exact_dedup_slots: Arc::new(HashMap::new()),
             constitutional_slots: Arc::from(Vec::new()),
             decision_protected_slots: Arc::from(Vec::new()),
+            rule_like_ns_counts: Arc::new(HashMap::new()),
             ivf: None,
             edges_by_id: HashMap::new(),
             adj_out: HashMap::new(),
@@ -335,6 +337,7 @@ impl ActiveSnapshot {
         let mut exact_dedup_slots: HashMap<String, Vec<usize>> = HashMap::with_capacity(n);
         let mut constitutional_slots: Vec<usize> = Vec::new();
         let mut decision_protected_slots: Vec<usize> = Vec::new();
+        let mut rule_like_ns_counts: HashMap<String, usize> = HashMap::new();
 
         for (slot, (node, vec)) in live_entries.into_iter().enumerate() {
             raw_words[slot / 64] |= 1u64 << (slot % 64);
@@ -345,10 +348,12 @@ impl ActiveSnapshot {
             exact_dedup_slots.entry(dedup_key).or_default().push(slot);
             if node.epistemic_status == EpistemicStatus::Constitutional {
                 constitutional_slots.push(slot);
-            } else if node.epistemic_status == EpistemicStatus::HumanVerified
-                && NodeTypeFilter::DecisionProtected.matches(node.node_type)
-            {
-                decision_protected_slots.push(slot);
+            } else if node.epistemic_status == EpistemicStatus::HumanVerified {
+                if NodeTypeFilter::DecisionProtected.matches(node.node_type) {
+                    decision_protected_slots.push(slot);
+                } else if NodeTypeFilter::RuleLike.matches(node.node_type) {
+                    *rule_like_ns_counts.entry(node.namespace.clone()).or_insert(0) += 1;
+                }
             }
             nodes.push(node);
             vectors.extend_from_slice(&vec);
@@ -389,6 +394,7 @@ impl ActiveSnapshot {
             exact_dedup_slots: Arc::new(exact_dedup_slots),
             constitutional_slots: Arc::from(constitutional_slots),
             decision_protected_slots: Arc::from(decision_protected_slots),
+            rule_like_ns_counts: Arc::new(rule_like_ns_counts),
             ivf,
             edges_by_id,
             adj_out,
@@ -515,9 +521,13 @@ impl ActiveSnapshot {
         dedup_hex: &str,
         norm_raw: &str,
     ) -> Option<String> {
-        for entry in self.delta.iter_active() {
-            if entry.node.namespace == namespace
-                && entry.node.is_live_recallable()
+        let mut seen_delta_uids = HashSet::new();
+        for entry in self.delta.iter_active().into_iter().rev() {
+            if entry.node.namespace != namespace || !seen_delta_uids.insert(entry.node.uid.as_str())
+            {
+                continue;
+            }
+            if entry.node.is_live_recallable()
                 && crate::util::normalize_unicode_lower(&entry.node.body) == norm_raw
             {
                 return Some(entry.node.uid.clone());
@@ -528,6 +538,7 @@ impl ActiveSnapshot {
                 if self.is_slot_active(slot) {
                     let node = &self.nodes[slot];
                     if node.namespace == namespace
+                        && !seen_delta_uids.contains(node.uid.as_str())
                         && node.is_live_recallable()
                         && crate::util::normalize_unicode_lower(&node.body) == norm_raw
                     {
@@ -750,6 +761,7 @@ impl RcuIndex {
             exact_dedup_slots: Arc::clone(&snap.exact_dedup_slots),
             constitutional_slots: Arc::clone(&snap.constitutional_slots),
             decision_protected_slots: Arc::clone(&snap.decision_protected_slots),
+            rule_like_ns_counts: Arc::clone(&snap.rule_like_ns_counts),
             ivf: snap.ivf.as_ref().map(Arc::clone),
             edges_by_id,
             adj_out,

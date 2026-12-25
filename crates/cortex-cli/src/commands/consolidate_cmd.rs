@@ -287,7 +287,7 @@ pub fn execute_consolidate_for_workspace(
         ));
     }
     let requested_shadow_ids = validate_stage_shadow_ids(stage_shadow_ids)?;
-    let canon_now = canonicalize_shadow_utc_iso(now_iso).map_err(|e| e.to_string())?;
+    let _ = canonicalize_shadow_utc_iso(now_iso).map_err(|e| e.to_string())?;
 
     // Resolve embedder before opening any write transaction so slow model loading or errors
     // never hold a SQLite write lock or partially mutate state.
@@ -308,7 +308,7 @@ pub fn execute_consolidate_for_workspace(
         threshold,
         stage_hitl,
         &requested_shadow_ids,
-        &canon_now,
+        now_iso,
     )
 }
 
@@ -320,10 +320,10 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
     threshold: f64,
     stage_hitl: bool,
     requested_shadow_ids: &[String],
-    canon_now: &str,
+    raw_now: &str,
 ) -> Result<ConsolidateReport, String> {
     let requested_shadow_ids = validate_stage_shadow_ids(requested_shadow_ids)?;
-    let canon_now = canonicalize_shadow_utc_iso(canon_now).map_err(|e| e.to_string())?;
+    let canon_now = canonicalize_shadow_utc_iso(raw_now).map_err(|e| e.to_string())?;
     let namespace = resolve_workspace_namespace(workspace, None);
     super::common::guard_default_db_migration_while_daemon_active(db_path)?;
     let pool = SqlitePool::open_cortex(db_path, 1).map_err(|e| e.to_string())?;
@@ -528,6 +528,7 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
                 &selected_shadow_rows,
                 &precomputed.semantic_rejections,
                 embedder.model_id(),
+                raw_now,
                 &canon_now,
             )?);
         }
@@ -685,6 +686,7 @@ mod shadow_consolidate_tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn consolidate_prunes_expired_shadow_keeps_stage_zero_shadow_and_stages_explicit_ids_only() {
         let (dir, ws, test_cortex_home, db_path, ns) = setup_workspace("shadow-explicit");
         let foreign_ns = "ws:foreign-tenant-isolation";
@@ -2514,6 +2516,7 @@ mod shadow_consolidate_tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn consolidate_grouped_display_provenance_readonly_show_shadow_and_guarded_dismiss() {
         let (dir, ws, test_cortex_home, db_path, ns) = setup_workspace("display-show-dismiss");
         let foreign_ns = "ws:foreign-show-dismiss";

@@ -1174,5 +1174,63 @@ mod tests {
             HashSet::from(["RULE-FAR-1", "CONV-FAR-2"]),
             "RuleLike IVF lookup must skip pure-Decision clusters even at nprobe=1"
         );
+        assert_eq!(crowd_snap.rule_like_ns_counts.get("ns").copied(), Some(2));
+        assert!(
+            crowd_snap
+                .search_cosine_top_k_by_epistemic_and_type(
+                    &v_rule,
+                    "empty-rule-ns",
+                    "strictly_local",
+                    EpistemicStatus::HumanVerified,
+                    NodeTypeFilter::RuleLike,
+                    5,
+                )
+                .is_empty(),
+            "workspace with zero RuleLike base slots must short-circuit cleanly"
+        );
+        assert!(crowd_snap.deactivate_ns_uid("ns", "CONV-FAR-2"));
+        let post_deact_rules = crowd_snap.search_cosine_top_k_by_epistemic_and_type(
+            &v_rule,
+            "ns",
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            NodeTypeFilter::RuleLike,
+            5,
+        );
+        assert_eq!(
+            post_deact_rules.iter().map(|(n, _)| n.uid.as_str()).collect::<Vec<_>>(),
+            vec!["RULE-FAR-1"]
+        );
+
+        // 5. find_live_exact_body_duplicate masks stale base slots superseded by a newer delta body.
+        let mut base_rule = make_typed(500, "RULE-EDIT-1", NodeType::Rule);
+        base_rule.body = "Old exact rule body.".to_string();
+        let mut updated_rule = base_rule.clone();
+        updated_rule.body = "New updated rule body.".to_string();
+        updated_rule.wal_seq = 501;
+        let edit_delta = Arc::new(DeltaOverlay::new());
+        assert!(edit_delta.insert(updated_rule, v_rule.clone()).unwrap());
+        let edit_snap = ActiveSnapshot::build(
+            5,
+            501,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            vec![(base_rule, v_rule.clone())],
+            Vec::new(),
+            edit_delta,
+        );
+        let old_hex = crate::ugate::exact_dedup_hash("ns", "Old exact rule body.");
+        let old_norm = crate::util::normalize_unicode_lower("Old exact rule body.");
+        assert_eq!(
+            edit_snap.find_live_exact_body_duplicate("ns", &old_hex, &old_norm),
+            None,
+            "delta update for RULE-EDIT-1 must mask its stale base body in find_live_exact_body_duplicate"
+        );
+        let new_hex = crate::ugate::exact_dedup_hash("ns", "New updated rule body.");
+        let new_norm = crate::util::normalize_unicode_lower("New updated rule body.");
+        assert_eq!(
+            edit_snap.find_live_exact_body_duplicate("ns", &new_hex, &new_norm),
+            Some("RULE-EDIT-1".to_string())
+        );
     }
 }

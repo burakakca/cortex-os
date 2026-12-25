@@ -469,6 +469,130 @@ pub(crate) fn for_each_fts_token(
     );
 }
 
+#[inline]
+fn is_dotfile_boundary_punct(b: u8) -> bool {
+    matches!(
+        b,
+        b'/' | b'\\' | b'~' | b'*' | b'(' | b'[' | b'{' | b'`' | b'\'' | b'"' | b',' | b';' | b':'
+            | b'=' | b'<'
+    )
+}
+
+#[inline]
+fn is_ascii_dotfile_boundary(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0b || is_dotfile_boundary_punct(b)
+}
+
+#[inline]
+fn flush_fts_token_ascii(
+    text: &str,
+    start_idx: usize,
+    end_idx: usize,
+    is_query: bool,
+    buf: &mut String,
+    emit: &mut impl FnMut(&str, &str, bool, bool, bool) -> bool,
+) -> bool {
+    let bytes = text.as_bytes();
+    let tok = &text[start_idx..end_idx];
+    let char_len = end_idx - start_idx;
+    let is_dotfile = start_idx > 0
+        && bytes[start_idx - 1] == b'.'
+        && char_len >= 3
+        && bytes[start_idx].is_ascii_alphabetic()
+        && (start_idx < 2 || is_ascii_dotfile_boundary(bytes[start_idx - 2]));
+    if is_dotfile {
+        buf.clear();
+        buf.reserve(char_len + 1);
+        buf.push('.');
+        buf.push_str(tok);
+        buf.make_ascii_lowercase();
+        if !emit(buf.as_str(), tok, true, false, false) {
+            return false;
+        }
+        if !is_query && !emit(&buf[1..], tok, false, false, false) {
+            return false;
+        }
+        return true;
+    }
+    if char_len < 2 {
+        return true;
+    }
+    let is_pure_num =
+        (2..=4).contains(&char_len) && bytes[start_idx..end_idx].iter().all(u8::is_ascii_digit);
+    if char_len < 3 && !is_pure_num {
+        return true;
+    }
+    if is_fts5_boolean_operator(tok) {
+        return true;
+    }
+    buf.clear();
+    buf.push_str(tok);
+    buf.make_ascii_lowercase();
+    let (is_direct_code, is_acronym) = if is_query {
+        let slice = &bytes[start_idx..end_idx];
+        let mut has_under = false;
+        let mut has_digit = false;
+        let mut has_alpha = false;
+        let mut has_lower = false;
+        let mut has_tail_upper = false;
+        let mut has_upper = false;
+        let mut all_upper_or_digit = true;
+        for (i, &b) in slice.iter().enumerate() {
+            if b == b'_' {
+                has_under = true;
+                all_upper_or_digit = false;
+            } else if b.is_ascii_digit() {
+                has_digit = true;
+            } else if b.is_ascii_uppercase() {
+                has_alpha = true;
+                has_upper = true;
+                if i > 0 {
+                    has_tail_upper = true;
+                }
+            } else if b.is_ascii_lowercase() {
+                has_alpha = true;
+                has_lower = true;
+                all_upper_or_digit = false;
+            } else {
+                all_upper_or_digit = false;
+            }
+        }
+        let direct_code = char_len >= 3
+            && (has_under || (has_digit && has_alpha) || (has_lower && has_tail_upper));
+        let acronym = (3..=6).contains(&char_len) && has_upper && all_upper_or_digit;
+        (direct_code, acronym)
+    } else {
+        (false, false)
+    };
+    emit(buf.as_str(), tok, is_direct_code, is_acronym, is_pure_num)
+}
+
+fn for_each_fts_token_cased_ascii(
+    text: &str,
+    is_query: bool,
+    buf: &mut String,
+    emit: &mut impl FnMut(&str, &str, bool, bool, bool) -> bool,
+) {
+    let bytes = text.as_bytes();
+    let mut start: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_tok = b.is_ascii_alphanumeric() || b == b'_';
+        match (start, is_tok) {
+            (None, true) => start = Some(idx),
+            (Some(s), false) => {
+                start = None;
+                if !flush_fts_token_ascii(text, s, idx, is_query, buf, emit) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        let _ = flush_fts_token_ascii(text, s, bytes.len(), is_query, buf, emit);
+    }
+}
+
 /// Variant of [`for_each_fts_token`] that also yields the original cased slice (`raw_tok`) so
 /// query-side token analysis can inspect `CamelCase` word boundaries before lowercasing.
 pub(crate) fn for_each_fts_token_cased(
@@ -477,6 +601,10 @@ pub(crate) fn for_each_fts_token_cased(
     buf: &mut String,
     mut emit: impl FnMut(&str, &str, bool, bool, bool) -> bool,
 ) {
+    if text.is_ascii() {
+        for_each_fts_token_cased_ascii(text, is_query, buf, &mut emit);
+        return;
+    }
     let nfc = crate::util::nfc_cow(text);
     let text = nfc.as_ref();
     let bytes = text.as_bytes();
@@ -494,12 +622,7 @@ pub(crate) fn for_each_fts_token_cased(
             && char_len >= 3
             && tok.chars().next().is_some_and(char::is_alphabetic)
             && text[..start_idx - 1].chars().next_back().is_none_or(|c| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '/' | '\\' | '~' | '*' | '(' | '[' | '{' | '`' | '\'' | '"' | ',' | ';'
-                            | ':' | '=' | '<'
-                    )
+                c.is_whitespace() || (c.is_ascii() && is_dotfile_boundary_punct(c as u8))
             });
         if is_dotfile {
             buf.insert(0, '.');

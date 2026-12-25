@@ -53,6 +53,8 @@ pub struct PromoteTeachRuleOutcome {
     pub supersedes_edge: Option<EdgeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deprecated_conflict_edges: Vec<EdgeRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_epistemic_meta: Option<crate::schema_v6::AdrEpistemicMetaRecord>,
     pub apply_ts: String,
     pub idempotent_replay: bool,
 }
@@ -194,6 +196,10 @@ pub fn promote_teach_rule_in_tx(
             Some(old_uid) => get_node_by_namespace_and_uid(tx, ns, old_uid)?,
             None => None,
         };
+        let superseded_epistemic_meta = match &superseded_node {
+            Some(old) => crate::db::adr_epistemic_ops::get_adr_epistemic_meta(tx, ns, &old.uid)?,
+            None => None,
+        };
         return Ok(PromoteTeachRuleOutcome {
             mutation_id: row.mutation_id,
             apply_ts: target_node.valid_from.clone(),
@@ -201,6 +207,7 @@ pub fn promote_teach_rule_in_tx(
             superseded_node,
             supersedes_edge: None,
             deprecated_conflict_edges: Vec::new(),
+            superseded_epistemic_meta,
             idempotent_replay: true,
         });
     }
@@ -291,7 +298,7 @@ pub fn promote_teach_rule_in_tx(
         promoted_node.wal_seq.max(0) as u64, &apply_ts,
     )?;
 
-    let (superseded_node, supersedes_edge, deprecated_conflict_edges) = if let Some(old_node) = old_node_opt {
+    let (superseded_node, supersedes_edge, deprecated_conflict_edges, superseded_epistemic_meta) = if let Some(old_node) = old_node_opt {
         let dep_reason = format!("superseded by {} ({})", promoted_node.uid, req.mutation_id);
         let dep_rows = tx.execute(
             "UPDATE nodes SET stage_status = 'DEPRECATED', valid_from = ?3, change_reason = ?4, updated_at = ?3
@@ -328,7 +335,7 @@ pub fn promote_teach_rule_in_tx(
                 &dep_reason,
             )?,
         );
-        let _ = crate::db::adr_epistemic_ops::set_adr_revocation_kind_if_unset_in_tx(
+        let superseded_meta = crate::db::adr_epistemic_ops::set_adr_revocation_kind_if_unset_in_tx(
             tx,
             ns,
             &old_node.uid,
@@ -356,9 +363,9 @@ pub fn promote_teach_rule_in_tx(
             tx, snapshot_epoch, "TOMBSTONE_DEPRECATED", deprecated_node.rowid_id, &deprecated_node.uid,
             deprecated_node.wal_seq.max(0) as u64, &apply_ts,
         )?;
-        (Some(deprecated_node), Some(edge), dep_conflicts)
+        (Some(deprecated_node), Some(edge), dep_conflicts, superseded_meta)
     } else {
-        (None, None, Vec::new())
+        (None, None, Vec::new(), None)
     };
 
     Ok(PromoteTeachRuleOutcome {
@@ -367,6 +374,7 @@ pub fn promote_teach_rule_in_tx(
         superseded_node,
         supersedes_edge,
         deprecated_conflict_edges,
+        superseded_epistemic_meta,
         apply_ts,
         idempotent_replay: false,
     })
@@ -409,6 +417,9 @@ pub fn apply_promotion_outcome_to_rcu_checked(
             conn_opt, &old.namespace, &old.uid, old.rowid_id, old.wal_seq.max(0) as u64, &outcome.apply_ts,
         )?;
     }
+    if let Some(meta) = &outcome.superseded_epistemic_meta {
+        rcu.apply_epistemic_meta_mutation(meta);
+    }
     let mut edges: Vec<EdgeRecord> = outcome.deprecated_conflict_edges.clone();
     if let Some(edge) = &outcome.supersedes_edge {
         edges.push(edge.clone());
@@ -417,6 +428,9 @@ pub fn apply_promotion_outcome_to_rcu_checked(
     let mut max_wal = outcome.promoted_node.wal_seq.max(0) as u64;
     if let Some(old) = &outcome.superseded_node {
         max_wal = max_wal.max(old.wal_seq.max(0) as u64);
+    }
+    if let Some(meta) = &outcome.superseded_epistemic_meta {
+        max_wal = max_wal.max(meta.wal_seq.max(0) as u64);
     }
     for e in &edges {
         max_wal = max_wal.max(e.wal_seq.max(0) as u64);
@@ -591,6 +605,44 @@ mod tests {
         assert_eq!(
             ok.superseded_node.as_ref().map(|n| (n.uid.as_str(), n.stage_status)),
             Some(("ADR-OLD-1", StageStatus::Deprecated))
+        );
+        let meta = ok
+            .superseded_epistemic_meta
+            .as_ref()
+            .expect("superseded_epistemic_meta must be captured");
+        assert_eq!(
+            meta.revocation_kind.as_deref(),
+            Some("superseded_by_evolution")
+        );
+        let embedder = crate::tensor::DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        // Seed old node + cached epistemic meta before applying promotion outcome to verify both
+        // stale-meta eviction and `last_wal_seq` advancement for `QueryLruCache` invalidation.
+        let mut pre_old = ok.superseded_node.clone().unwrap();
+        pre_old.stage_status = StageStatus::Active;
+        let old_vec = embedder.embed_passage(&pre_old.title, &pre_old.body);
+        rcu.upsert_node(Some(&conn), IndexedNode::from_record(&pre_old), old_vec, &pre_old.valid_from)
+            .expect("seed old node in RCU");
+        rcu.apply_epistemic_meta_mutation(meta);
+        assert!(
+            rcu.load_snapshot()
+                .epistemic
+                .epistemic_meta
+                .contains_key(&(ns.to_string(), "ADR-OLD-1".to_string()))
+        );
+        apply_promotion_outcome_to_rcu(Some(&conn), &rcu, &embedder, &ok)
+            .expect("apply promotion outcome to RCU");
+        let snap = rcu.load_snapshot();
+        assert!(
+            !snap
+                .epistemic
+                .epistemic_meta
+                .contains_key(&(ns.to_string(), "ADR-OLD-1".to_string())),
+            "deprecated superseded node must evict stale cached epistemic_meta"
+        );
+        assert!(
+            snap.last_wal_seq >= meta.wal_seq.max(0) as u64,
+            "apply_promotion_outcome_to_rcu must advance last_wal_seq past superseded_epistemic_meta.wal_seq"
         );
     }
 }

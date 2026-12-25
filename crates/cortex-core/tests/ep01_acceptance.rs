@@ -21,6 +21,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
+/// Isolates wall-clock P95 SLO measurements from sibling multi-threaded CPU/I/O saturation
+/// stress tests within the same test binary. Stress tests acquire shared read locks while the
+/// latency measurement window acquires an exclusive write lock.
+static CPU_STRESS_OR_SLO_GATE: RwLock<()> = RwLock::new(());
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -296,6 +301,9 @@ fn ac_01_1_fairseq_token_id_parity_520_tr_en_sentences() {
 
 #[test]
 fn ac_01_1_pread_quantization_cosine_parity_200_tr_en_sentences() {
+    let _stress_guard = CPU_STRESS_OR_SLO_GATE
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("quant_parity");
     let pieces = sample_bilingual_sp_pieces();
     let sp_tok = SpFairseqTokenizer::from_sp_pieces(&pieces);
@@ -305,7 +313,9 @@ fn ac_01_1_pread_quantization_cosine_parity_200_tr_en_sentences() {
     let corpus_200 = generate_bilingual_corpus(200);
     assert_eq!(corpus_200.len(), 200);
 
-    let worker_count = 8usize;
+    let worker_count = thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 6))
+        .unwrap_or(2);
     let chunk_size = corpus_200.len().div_ceil(worker_count);
     let min_pairwise_cos = thread::scope(|s| {
         let mut handles = Vec::with_capacity(worker_count);
@@ -895,6 +905,9 @@ fn ac_01_3_orthogonal_4_block_hitl_guard_monotonic_time_and_no_physical_delete()
 
 #[test]
 fn ac_01_3_concurrent_compaction_and_deprecate_zero_leakage_stress() {
+    let _stress_guard = CPU_STRESS_OR_SLO_GATE
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("rcu_compaction_stress");
     let cortex_db = tmp.path().join("cortex.sqlite");
     let engine = Arc::new(
@@ -1581,23 +1594,29 @@ fn ac_01_4_fail_closed_egress_hello_worktree_token_xml_and_p95_latency() {
     assert!(!xml.contains("<xml>"));
 
     // Measure 100 cold/distinct queries (bypassing identical-query cache hit) for honest P95!
-    let mut total_micros = Vec::with_capacity(100);
-    let mut code_micros = Vec::with_capacity(100);
-    for q_idx in 0..100 {
-        let q = format!("verifySession SQL bound route guard probe_{q_idx}");
-        let r = engine
-            .recall_context(&RecallRequest {
-                query: &q,
-                namespace: "ns_prod",
-                egress_mode: "cloud_llm",
-                top_k: 8,
-                token_budget: 2048,
-                now_iso_opt: Some("2026-11-15T12:00:00Z"),
-            })
-            .unwrap();
-        total_micros.push(r.total_latency_micros);
-        code_micros.push(r.code_db_latency_micros);
-    }
+    let (mut total_micros, mut code_micros) = {
+        let _slo_guard = CPU_STRESS_OR_SLO_GATE
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut total_micros = Vec::with_capacity(100);
+        let mut code_micros = Vec::with_capacity(100);
+        for q_idx in 0..100 {
+            let q = format!("verifySession SQL bound route guard probe_{q_idx}");
+            let r = engine
+                .recall_context(&RecallRequest {
+                    query: &q,
+                    namespace: "ns_prod",
+                    egress_mode: "cloud_llm",
+                    top_k: 8,
+                    token_budget: 2048,
+                    now_iso_opt: Some("2026-11-15T12:00:00Z"),
+                })
+                .unwrap();
+            total_micros.push(r.total_latency_micros);
+            code_micros.push(r.code_db_latency_micros);
+        }
+        (total_micros, code_micros)
+    };
     total_micros.sort_unstable();
     code_micros.sort_unstable();
     let p95_total_ms = (total_micros[94] as f64) / 1000.0;

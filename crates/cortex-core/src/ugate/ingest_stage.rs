@@ -455,6 +455,103 @@ pub(super) fn conflict_slot_ids(
     }
 }
 
+pub(super) enum ConflictSlotScan {
+    AlreadyVerified,
+    ExistingPending,
+    FreeSlot {
+        generation: u32,
+        cand_uid: String,
+        mut_id: String,
+        prior_history: Vec<String>,
+    },
+    Exhausted,
+}
+
+/// Inspect deterministic conflict generation slots `0..=MAX_SHADOW_GENERATIONS` once for
+/// `(namespace, dedup_hex)`, returning the first blocking status (`AlreadyVerified` /
+/// `ExistingPending`) or the first free `(generation, cand_uid, mut_id)` slot. When
+/// `collect_history` is `true`, accumulates prior-generation diagnostic labels for commit-time
+/// audit reasons while keeping read-only planning free of extra `latest_mut` queries.
+pub(super) fn scan_conflict_slots(
+    conn: &Connection,
+    namespace: &str,
+    dedup_hex: &str,
+    collect_history: bool,
+) -> rusqlite::Result<ConflictSlotScan> {
+    let mut prior_history: Vec<String> = Vec::new();
+    let mut first_free: Option<(u32, String, String, Vec<String>)> = None;
+    for generation in 0..=db::MAX_SHADOW_GENERATIONS {
+        let (cand_uid, mut_id) = conflict_slot_ids(namespace, dedup_hex, generation);
+
+        if let Some(existing) = db::get_node_by_namespace_and_uid(conn, namespace, &cand_uid)? {
+            if existing.stage_status == StageStatus::Active
+                && existing.epistemic_status.is_recall_eligible()
+            {
+                return Ok(ConflictSlotScan::AlreadyVerified);
+            }
+            if existing.stage_status == StageStatus::Active
+                && existing.epistemic_status == EpistemicStatus::Provisional
+            {
+                let pending_mid: Option<String> = conn
+                    .query_row(
+                        "SELECT mutation_id FROM pending_hitl_mutations
+                         WHERE target_namespace = ?1 AND target_uid = ?2 AND target_rev_seq = ?3
+                           AND requested_action = 'PROMOTE_TEACH_RULE' AND status = 'PENDING'
+                         ORDER BY created_at ASC, mutation_id ASC
+                         LIMIT 1",
+                        params![namespace, existing.uid, existing.rev_seq],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if pending_mid.is_some() {
+                    return Ok(ConflictSlotScan::ExistingPending);
+                }
+            }
+            if collect_history && first_free.is_none() {
+                let latest_mut: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT mutation_id, status FROM pending_hitl_mutations
+                         WHERE target_namespace = ?1 AND target_uid = ?2
+                           AND requested_action = 'PROMOTE_TEACH_RULE'
+                         ORDER BY created_at DESC, mutation_id DESC
+                         LIMIT 1",
+                        params![namespace, existing.uid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let label = match latest_mut {
+                    Some((mid, st)) => {
+                        format!("{}:{}/{mid}:{st}", existing.uid, existing.stage_status.as_str())
+                    }
+                    None => format!("{}:{}", existing.uid, existing.stage_status.as_str()),
+                };
+                prior_history.push(label);
+            }
+            continue;
+        }
+
+        if let Some(existing_mut) = db::get_hitl_mutation_row(conn, &mut_id)? {
+            if collect_history && first_free.is_none() && existing_mut.target_namespace == namespace {
+                prior_history.push(format!("{}:{}", existing_mut.mutation_id, existing_mut.status));
+            }
+            continue;
+        }
+
+        if first_free.is_none() {
+            first_free = Some((generation, cand_uid, mut_id, prior_history.clone()));
+        }
+    }
+    Ok(match first_free {
+        Some((generation, cand_uid, mut_id, prior_history)) => ConflictSlotScan::FreeSlot {
+            generation,
+            cand_uid,
+            mut_id,
+            prior_history,
+        },
+        None => ConflictSlotScan::Exhausted,
+    })
+}
+
 pub(super) enum ConflictStageResult {
     Created {
         node: Box<NodeRecord>,
@@ -466,10 +563,108 @@ pub(super) enum ConflictStageResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn stage_conflict_escalation_in_tx(
+fn try_insert_conflict_slot_in_tx(
+    tx: &Connection,
+    namespace: &str,
+    generation: u32,
+    cand_uid: String,
+    mut_id: String,
+    prior_history: &[String],
+    raw_display: &str,
+    model_id: &str,
+    origin_trace_id: Option<&str>,
+    related_uid: &str,
+    related_json: Option<&str>,
+    base_reason: &str,
+    now_iso: &str,
+) -> rusqlite::Result<Option<ConflictStageResult>> {
+    let effective_reason = if !prior_history.is_empty() {
+        format!(
+            "{base_reason} [generation={generation}, prior={}]",
+            prior_history.join(",")
+        )
+    } else if generation > 0 {
+        format!("{base_reason} [generation={generation}]")
+    } else {
+        base_reason.to_string()
+    };
+
+    tx.execute_batch("SAVEPOINT cortex_conf_gen_slot;")?;
+    let slot_res = (|| -> rusqlite::Result<Option<ConflictStageResult>> {
+        let rec = db::insert_node(
+            tx,
+            &NewNode {
+                uid: cand_uid,
+                namespace: namespace.to_string(),
+                node_type: NodeType::Rule,
+                title: truncate_utf8_word_boundary(raw_display, 96),
+                body: raw_display.to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: Some(model_id.to_string()),
+                valid_from: now_iso.to_string(),
+                origin_trace_id: origin_trace_id.map(ToOwned::to_owned),
+                review_horizon_days: Some(180),
+                created_at: now_iso.to_string(),
+            },
+        )?;
+        let inserted = db::request_hitl_mutation_for_namespace_v5_if_absent(
+            tx,
+            &mut_id,
+            namespace,
+            &rec.uid,
+            rec.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "ugate_v2_escalate_conflict",
+            &effective_reason,
+            now_iso,
+            Some(related_uid),
+            related_json,
+        )?;
+        if inserted {
+            Ok(Some(ConflictStageResult::Created {
+                node: Box::new(rec),
+                mutation_id: mut_id,
+            }))
+        } else {
+            Ok(None)
+        }
+    })();
+    match slot_res {
+        Ok(Some(created)) => {
+            tx.execute_batch("RELEASE SAVEPOINT cortex_conf_gen_slot;")?;
+            Ok(Some(created))
+        }
+        Ok(None) => {
+            tx.execute_batch(
+                "ROLLBACK TO SAVEPOINT cortex_conf_gen_slot; RELEASE SAVEPOINT cortex_conf_gen_slot;",
+            )?;
+            Ok(None)
+        }
+        Err(err) => {
+            let _ = tx.execute_batch(
+                "ROLLBACK TO SAVEPOINT cortex_conf_gen_slot; RELEASE SAVEPOINT cortex_conf_gen_slot;",
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Stage a conflict escalation directly at the free slot already located by [`scan_conflict_slots`]
+/// inside the same `BEGIN IMMEDIATE` transaction, avoiding a second `0..=MAX_SHADOW_GENERATIONS`
+/// pass in the common case while still falling through to subsequent generations if an atomic
+/// mutation-ID insert collides.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_conflict_escalation_from_slot_in_tx(
     tx: &Connection,
     namespace: &str,
     dedup_hex: &str,
+    start_generation: u32,
+    start_cand_uid: String,
+    start_mut_id: String,
+    mut prior_history: Vec<String>,
     raw_display: &str,
     model_id: &str,
     origin_trace_id: Option<&str>,
@@ -478,10 +673,26 @@ pub(super) fn stage_conflict_escalation_in_tx(
     base_reason: &str,
     now_iso: &str,
 ) -> rusqlite::Result<ConflictStageResult> {
-    let mut prior_history: Vec<String> = Vec::new();
-    for generation in 0..=db::MAX_SHADOW_GENERATIONS {
-        let (cand_uid, mut_id) = conflict_slot_ids(namespace, dedup_hex, generation);
+    if let Some(created) = try_insert_conflict_slot_in_tx(
+        tx,
+        namespace,
+        start_generation,
+        start_cand_uid,
+        start_mut_id,
+        &prior_history,
+        raw_display,
+        model_id,
+        origin_trace_id,
+        related_uid,
+        related_json,
+        base_reason,
+        now_iso,
+    )? {
+        return Ok(created);
+    }
 
+    for generation in (start_generation + 1)..=db::MAX_SHADOW_GENERATIONS {
+        let (cand_uid, mut_id) = conflict_slot_ids(namespace, dedup_hex, generation);
         if let Some(existing) = db::get_node_by_namespace_and_uid(tx, namespace, &cand_uid)? {
             if existing.stage_status == StageStatus::Active
                 && existing.epistemic_status.is_recall_eligible()
@@ -506,104 +717,28 @@ pub(super) fn stage_conflict_escalation_in_tx(
                     return Ok(ConflictStageResult::ExistingPending);
                 }
             }
-            let latest_mut: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT mutation_id, status FROM pending_hitl_mutations
-                     WHERE target_namespace = ?1 AND target_uid = ?2
-                       AND requested_action = 'PROMOTE_TEACH_RULE'
-                     ORDER BY created_at DESC, mutation_id DESC
-                     LIMIT 1",
-                    params![namespace, existing.uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let label = match latest_mut {
-                Some((mid, st)) => {
-                    format!("{}:{}/{mid}:{st}", existing.uid, existing.stage_status.as_str())
-                }
-                None => format!("{}:{}", existing.uid, existing.stage_status.as_str()),
-            };
-            prior_history.push(label);
+            prior_history.push(format!("{}:{}", existing.uid, existing.stage_status.as_str()));
             continue;
         }
-
-        if let Some(existing_mut) = db::get_hitl_mutation_row(tx, &mut_id)? {
-            if existing_mut.target_namespace == namespace {
-                prior_history.push(format!("{}:{}", existing_mut.mutation_id, existing_mut.status));
-            }
+        if db::get_hitl_mutation_row(tx, &mut_id)?.is_some() {
             continue;
         }
-
-        let effective_reason = if !prior_history.is_empty() {
-            format!(
-                "{base_reason} [generation={generation}, prior={}]",
-                prior_history.join(",")
-            )
-        } else if generation > 0 {
-            format!("{base_reason} [generation={generation}]")
-        } else {
-            base_reason.to_string()
-        };
-
-        tx.execute_batch("SAVEPOINT cortex_conf_gen_slot;")?;
-        let slot_res = (|| -> rusqlite::Result<Option<ConflictStageResult>> {
-            let rec = db::insert_node(
-                tx,
-                &NewNode {
-                    uid: cand_uid,
-                    namespace: namespace.to_string(),
-                    node_type: NodeType::Rule,
-                    title: truncate_utf8_word_boundary(raw_display, 96),
-                    body: raw_display.to_string(),
-                    reversibility: Reversibility::TwoWayDoor,
-                    epistemic_status: EpistemicStatus::Provisional,
-                    stage_status: StageStatus::Active,
-                    sensitivity: Some(Sensitivity::LocalOnly),
-                    model_id: Some(model_id.to_string()),
-                    valid_from: now_iso.to_string(),
-                    origin_trace_id: origin_trace_id.map(ToOwned::to_owned),
-                    review_horizon_days: Some(180),
-                    created_at: now_iso.to_string(),
-                },
-            )?;
-            let inserted = db::request_hitl_mutation_for_namespace_v5_if_absent(
-                tx,
-                &mut_id,
-                namespace,
-                &rec.uid,
-                rec.rev_seq,
-                HitlAction::PromoteTeachRule,
-                "ugate_v2_escalate_conflict",
-                &effective_reason,
-                now_iso,
-                Some(related_uid),
-                related_json,
-            )?;
-            if inserted {
-                Ok(Some(ConflictStageResult::Created {
-                    node: Box::new(rec),
-                    mutation_id: mut_id,
-                }))
-            } else {
-                Ok(None)
-            }
-        })();
-        match slot_res {
-            Ok(Some(created)) => {
-                tx.execute_batch("RELEASE SAVEPOINT cortex_conf_gen_slot;")?;
-                return Ok(created);
-            }
-            Ok(None) => {
-                tx.execute_batch(
-                    "ROLLBACK TO SAVEPOINT cortex_conf_gen_slot; RELEASE SAVEPOINT cortex_conf_gen_slot;",
-                )?;
-            }
-            Err(err) => {
-                let _ = tx.execute_batch(
-                    "ROLLBACK TO SAVEPOINT cortex_conf_gen_slot; RELEASE SAVEPOINT cortex_conf_gen_slot;",
-                );
-                return Err(err);
-            }
+        if let Some(created) = try_insert_conflict_slot_in_tx(
+            tx,
+            namespace,
+            generation,
+            cand_uid,
+            mut_id,
+            &prior_history,
+            raw_display,
+            model_id,
+            origin_trace_id,
+            related_uid,
+            related_json,
+            base_reason,
+            now_iso,
+        )? {
+            return Ok(created);
         }
     }
     Ok(ConflictStageResult::Exhausted)

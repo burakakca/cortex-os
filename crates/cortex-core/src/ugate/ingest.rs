@@ -455,10 +455,8 @@ impl CortexEngine {
             })
             .collect();
         let decision = route_ugate_v2(&raw_display, &head_score, &head, &candidates);
-        let is_subagent = origin_trace_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some();
+        let normalized_origin_trace = origin_trace_id.map(str::trim).filter(|s| !s.is_empty());
+        let is_subagent = normalized_origin_trace.is_some();
         let (staged_node_uid, hitl_mutation_id, mut shadow_outcome, stage_error, shadow_q8_decode_skips) =
             (None, None, None, None, 0usize);
         match &decision {
@@ -508,7 +506,8 @@ impl CortexEngine {
                         self,
                         task,
                         namespace,
-                        origin_trace_id,
+                        normalized_origin_trace,
+                        now_iso,
                         &canon_now,
                         guard,
                     )?;
@@ -542,7 +541,7 @@ impl CortexEngine {
                     is_verified_sess,
                     is_subagent,
                     origin,
-                    origin_trace_id,
+                    normalized_origin_trace,
                     now_iso,
                     &canon_now,
                     ShadowInsertPolicy::AllowNovelInsert,
@@ -660,12 +659,13 @@ impl CortexEngine {
 
         if !deferred_conflicts.is_empty() || !deferred_shadows.is_empty() {
             let canon_now = db::canonicalize_shadow_utc_iso(now_iso)?;
+            let normalized_origin_trace = origin_trace_id.map(str::trim).filter(|s| !s.is_empty());
             let planned_conflicts = plan_deferred_conflicts_readonly(
                 self,
                 deferred_conflicts,
                 &mut outcomes,
                 namespace,
-                &canon_now,
+                now_iso,
                 guard,
             )?;
 
@@ -677,10 +677,7 @@ impl CortexEngine {
                 });
                 let (eff_sess, is_verified_sess) =
                     origin.resolve_effective_shadow_session(session_id);
-                let is_subagent = origin_trace_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some();
+                let is_subagent = normalized_origin_trace.is_some();
                 let mut novel_inserts = 0usize;
                 for (idx, task) in deferred_shadows {
                     guard
@@ -699,7 +696,7 @@ impl CortexEngine {
                         is_verified_sess,
                         is_subagent,
                         &origin,
-                        origin_trace_id,
+                        normalized_origin_trace,
                         now_iso,
                         &canon_now,
                         insert_policy,
@@ -717,7 +714,8 @@ impl CortexEngine {
                 planned_conflicts,
                 &mut outcomes,
                 namespace,
-                origin_trace_id,
+                normalized_origin_trace,
+                now_iso,
                 &canon_now,
                 guard,
             )?;

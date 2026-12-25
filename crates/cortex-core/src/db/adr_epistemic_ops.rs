@@ -696,7 +696,7 @@ pub fn resolve_revocation_kind_map(
     if sqlite_table_exists(conn, "adr_epistemic_meta")? {
         let wanted: std::collections::HashSet<&str> =
             revoked.iter().map(|r| r.uid.as_str()).collect();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT uid, revocation_kind
              FROM adr_epistemic_meta
              WHERE namespace = ?1 AND revocation_kind IS NOT NULL",

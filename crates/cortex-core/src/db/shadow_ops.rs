@@ -1985,6 +1985,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn shadow_per_session_quota_256_protection_and_q8_decode_skip_telemetry() {
         let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
         let conn = pool.acquire().expect("conn");

@@ -625,6 +625,7 @@ fn ingest_constraint_fault_isolated_per_sentence() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn ingest_rejected_conflict_archives_and_shadow_enforces_30d_cooldown() {
     let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(RegressionNeuralEmbedder)).unwrap();
     eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
@@ -2195,19 +2196,17 @@ fn conflict_two_stage_guard_deferral_leaves_zero_partial_writes_and_preserves_re
     assert_eq!(capped, 2);
     // All 6 tie on `(unit_conflict, s_hat, rule_score)`: `original_index ASC` must select 0..4
     // and BurstCapSkipped 4..6 deterministically.
-    for idx in 0..4 {
+    for (idx, oc) in replayed.iter().enumerate().take(4) {
         assert!(
-            replayed[idx].hitl_mutation_id.is_some() && replayed[idx].conflict_suppression.is_none(),
-            "tied conflict index {idx} must be Created by original_index ASC: {:?}",
-            replayed[idx]
+            oc.hitl_mutation_id.is_some() && oc.conflict_suppression.is_none(),
+            "tied conflict index {idx} must be Created by original_index ASC: {oc:?}"
         );
     }
-    for idx in 4..6 {
+    for (idx, oc) in replayed.iter().enumerate().take(6).skip(4) {
         assert_eq!(
-            replayed[idx].conflict_suppression,
+            oc.conflict_suppression,
             Some(ConflictSuppressionReason::BurstCapSkipped),
-            "tied conflict index {idx} must be BurstCapSkipped: {:?}",
-            replayed[idx]
+            "tied conflict index {idx} must be BurstCapSkipped: {oc:?}"
         );
     }
     // Only the 1 uncached rejected body (of 3) should need embedding on replay!

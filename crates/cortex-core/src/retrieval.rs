@@ -93,7 +93,7 @@ pub fn fts5_joined_search(
         )
     };
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT
             n.rowid_id,
             n.uid,
@@ -380,44 +380,28 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         );
     let vec_bg_median = vec_bg_stats.map(|s| s.median);
 
-    let (raw_fts_hits, raw_revoked_rows, superseded_by_map, revocation_kind_map) = {
+    let vec_uid_set = vector_standout::primary_vec_uid_set(&raw_vec_hits, embedder.is_neural_e5());
+    let (fts_out, raw_revoked_rows, superseded_by_map, revocation_kind_map) = {
         let conn = cortex_pool.acquire()?;
-        let fts = fts5_joined_search(
-            &conn,
-            req.namespace,
-            req.query,
-            effective_egress,
-            candidate_k,
-        )?;
+        let raw_fts_hits =
+            fts5_joined_search(&conn, req.namespace, req.query, effective_egress, candidate_k)?;
+        let fts_out = filter_fts_hits_with_rare_code_metadata(
+            &snap, req.namespace, effective_egress, req.query, embedder.is_neural_e5(),
+            &query_vec, vec_bg_median, &vec_uid_set, raw_fts_hits,
+        );
         if include_revoked {
-            let revoked = crate::db::revoked::search_revoked_decisions_strict_with_snapshot(
-                &conn,
-                req.namespace,
-                req.query,
-                effective_egress,
-                8,
-                Some(&snap),
+            let revoked = crate::db::revoked::search_revoked_decisions_strict_with_snapshot_and_df(
+                &conn, req.namespace, req.query, effective_egress, 8, Some(&snap),
+                fts_out.active_corpus_df.as_ref(),
             )?;
             let rev_uids: Vec<String> = revoked.iter().map(|r| r.uid.clone()).collect();
             let sup_map = resolve_superseded_by_map(&conn, req.namespace, &rev_uids)?;
             let kind_map = resolve_revocation_kind_map(&conn, req.namespace, &revoked)?;
-            (fts, revoked, sup_map, kind_map)
+            (fts_out, revoked, sup_map, kind_map)
         } else {
-            (fts, Vec::new(), HashMap::new(), HashMap::new())
+            (fts_out, Vec::new(), HashMap::new(), HashMap::new())
         }
     };
-    let vec_uid_set = vector_standout::primary_vec_uid_set(&raw_vec_hits, embedder.is_neural_e5());
-    let fts_out = filter_fts_hits_with_rare_code_metadata(
-        &snap,
-        req.namespace,
-        effective_egress,
-        req.query,
-        embedder.is_neural_e5(),
-        &query_vec,
-        vec_bg_median,
-        &vec_uid_set,
-        raw_fts_hits,
-    );
     let fts_hits = fts_out.hits;
     let fts_uid_set: HashSet<&str> = fts_hits.iter().map(|h| h.node.uid.as_str()).collect();
     let vec_hits = vector_standout::filter_vector_candidates(
@@ -735,9 +719,12 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         } else if let Some(cause) = pre_stamp_cause {
             (Vec::new(), Some(cause), false, None, None)
         } else {
+            let post_deadline = code_db_budget.and_then(|b| {
+                Instant::now().checked_add(b.saturating_sub(Duration::from_micros(pre_stamp_us)))
+            });
             crate::db::code_search_paths::run_post_embed_scip_lookup(
                 preacquired_code_conn, code_pool_opt, req.namespace, effective_egress, req.query,
-                scip_active_paths, 8, code_db_budget.and_then(|b| Instant::now().checked_add(b)),
+                scip_active_paths, 8, post_deadline,
             )?
         };
     let code_db_timed_out = code_db_timeout_cause.is_some();
@@ -778,7 +765,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         code_symbols,
     };
 
-    if allow_cache_insert && !code_db_timed_out && code_db_stats_complete {
+    if allow_cache_insert && pre_stamp_cause.is_none() && !code_db_timed_out && code_db_stats_complete {
         cache.insert_if_generation(cache_key, response.clone(), cache_gen);
     }
     Ok((response, Some(query_vec)))
@@ -5001,5 +4988,282 @@ echo ok\n\
                 .any(|h| h.uid == "ADR-NEW-LEDGER"),
             "StrictFilter must exclude out-of-scope path_globs successor when active_paths is unrelated"
         );
+    }
+
+    #[test]
+    fn pre_stamp_timeout_skips_query_lru_cache_insertion() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let code_pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(emb.model_id());
+        let cache = QueryLruCache::new(32);
+        let ns = "ws:pre-stamp-cache-guard";
+
+        {
+            let conn = code_pool.acquire().expect("code conn");
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Shareable,
+                &ScipSymbol {
+                    file_path: "src/ledger.rs".to_string(),
+                    symbol: "rust-analyzer cargo app 1.0 ledger/reconcile_ledger().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "reconcile_ledger".to_string(),
+                    doc_summary: Some("Reconciles ledger balances".to_string()),
+                },
+            )
+            .expect("seed scip symbol");
+        }
+
+        let req = RecallRequest {
+            query: "reconcile_ledger in src/ledger.rs",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 4,
+            token_budget: 1024,
+            now_iso_opt: Some("2026-12-25T12:00:00Z"),
+        };
+
+        let r_timeout = execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
+            &cortex_pool,
+            Some(&code_pool),
+            None,
+            Some(Duration::ZERO),
+            &rcu,
+            &emb,
+            None,
+            &cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+            true,
+        )
+        .expect("zero-budget recall fails soft");
+        assert!(r_timeout.code_db_timed_out);
+        assert_eq!(
+            r_timeout.code_db_timeout_cause,
+            Some(crate::CodeDbTimeoutCause::PreStampTimeout)
+        );
+        assert!(r_timeout.code_symbols.is_empty());
+
+        let r_normal = execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
+            &cortex_pool,
+            Some(&code_pool),
+            None,
+            Some(Duration::from_secs(2)),
+            &rcu,
+            &emb,
+            None,
+            &cache,
+            &req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+            true,
+        )
+        .expect("normal budgeted recall");
+        assert!(!r_normal.cache_hit, "pre-stamp timeout must not populate cache");
+        assert!(!r_normal.code_db_timed_out);
+        assert!(
+            r_normal
+                .code_symbols
+                .iter()
+                .any(|s| s.display_name == "reconcile_ledger"),
+            "subsequent budgeted recall must return live SCIP symbol: {:?}",
+            r_normal.code_symbols
+        );
+
+        // Confident neural chatter with failed pre-stamp (`code_db_timed_out == false` because
+        // SCIP was skipped, `code_db_stamp == None`) must NOT insert a `code_db_stamp: None`
+        // cache entry that would falsely serve a later `code_pool_opt = None` call as a cache hit.
+        let neural = MockNeuralE5Embedder;
+        let chatter_head = constant_bias_head(crate::ugate::IntentClass::ChatterAck);
+        let neural_rcu = RcuIndex::new(neural.model_id());
+        let neural_cache = QueryLruCache::new(32);
+        let chatter_req = RecallRequest {
+            query: "sounds good thanks",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 4,
+            token_budget: 1024,
+            now_iso_opt: Some("2026-12-25T12:00:00Z"),
+        };
+        let r_chatter_zero = execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
+            &cortex_pool,
+            Some(&code_pool),
+            None,
+            Some(Duration::ZERO),
+            &neural_rcu,
+            &neural,
+            Some(&chatter_head),
+            &neural_cache,
+            &chatter_req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+            true,
+        )
+        .expect("chatter zero-budget recall");
+        assert!(!r_chatter_zero.code_db_timed_out);
+        assert!(r_chatter_zero.chatter_abstained);
+
+        let r_chatter_no_pool = execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
+            &cortex_pool,
+            None,
+            None,
+            None,
+            &neural_rcu,
+            &neural,
+            Some(&chatter_head),
+            &neural_cache,
+            &chatter_req,
+            &[],
+            crate::path_globs::PathGlobScopeMode::StrictFilter,
+            true,
+        )
+        .expect("chatter no-pool follow-up");
+        assert!(
+            !r_chatter_no_pool.cache_hit,
+            "failed pre-stamp on confident chatter must never populate QueryLruCache with code_db_stamp=None"
+        );
+    }
+
+    #[test]
+    fn precomputed_active_corpus_df_matches_direct_snapshot_scan_on_revoked_search() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("open mem pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ns-revoked-df-parity";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "df-parity-test".to_string(),
+        };
+        let seed = |uid: &str, title: &str, body: &str, stage: StageStatus| {
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: uid.to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: title.to_string(),
+                    body: body.to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: stage,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2026-12-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed node");
+        };
+        for i in 0..8 {
+            seed(
+                &format!("ADR-ACT-{i}"),
+                &format!("Auth Guard Rule #{i} İstatistik"),
+                if i == 0 {
+                    "All route handlers check .env and watermark watermarks with exit 78 / 404.\n## Steelman Coverage\nmentions güvensizlik"
+                } else {
+                    "All route handlers must call verifySession before SQL execution."
+                },
+                StageStatus::Active,
+            );
+        }
+        seed(
+            "ADR-REV-TARGET",
+            "Legacy verifySession .env watermark güvensiz cookie fallback",
+            "Deprecated cookie session fallback replaced by signed tokens (404 / 78).",
+            StageStatus::Deprecated,
+        );
+        let active_rows = crate::db::list_active_recall_nodes(&conn).expect("active rows");
+        let entries: Vec<(IndexedNode, Vec<f32>)> = active_rows
+            .into_iter()
+            .map(|r| (IndexedNode::from_record(&r), vec![1.0, 0.0, 0.0, 0.0]))
+            .collect();
+        let snap = ActiveSnapshot::build(
+            1,
+            1,
+            "test-model".to_string(),
+            4,
+            entries,
+            Vec::new(),
+            std::sync::Arc::new(crate::rcu::DeltaOverlay::new()),
+        );
+        let stale_snap = ActiveSnapshot::build(
+            2,
+            1,
+            "test-model".to_string(),
+            4,
+            Vec::new(),
+            Vec::new(),
+            std::sync::Arc::new(crate::rcu::DeltaOverlay::new()),
+        );
+        let empty_vec_uids = HashSet::new();
+
+        for query in [
+            "verifySession cookie fallback",
+            "verifySession SQL route guard",
+            ".env watermark watermarks 78 404",
+            "güvensizlik İstatistik cookie",
+            "ADR-REV-TARGET",
+            "the for and",
+        ] {
+            let direct = crate::db::revoked::search_revoked_decisions_strict_with_snapshot(
+                &conn,
+                ns,
+                query,
+                "cloud_llm",
+                8,
+                Some(&snap),
+            )
+            .expect("direct snapshot revoked search");
+            let raw_fts =
+                fts5_joined_search(&conn, ns, query, "cloud_llm", 16).expect("fts search");
+            let fts_out = filter_fts_hits_with_rare_code_metadata(
+                &snap,
+                ns,
+                "cloud_llm",
+                query,
+                false,
+                &[1.0, 0.0, 0.0, 0.0],
+                None,
+                &empty_vec_uids,
+                raw_fts,
+            );
+            let reused =
+                crate::db::revoked::search_revoked_decisions_strict_with_snapshot_and_df(
+                    &conn,
+                    ns,
+                    query,
+                    "cloud_llm",
+                    8,
+                    Some(&snap),
+                    fts_out.active_corpus_df.as_ref(),
+                )
+                .expect("precomputed DF revoked search");
+            let direct_uids: Vec<&str> = direct.iter().map(|r| r.uid.as_str()).collect();
+            let reused_uids: Vec<&str> = reused.iter().map(|r| r.uid.as_str()).collect();
+            assert_eq!(direct_uids, reused_uids, "parity mismatch on query `{query}`");
+
+            // Verify BOLA, egress, and snapshot-epoch binding reject mismatched scope reuse.
+            if let Some(ref pre) = fts_out.active_corpus_df {
+                let eval = fts_match::FtsQueryMatcher::from_raw_tokens(
+                    fts_match::collect_query_raw_tokens(query, true),
+                );
+                assert!(
+                    pre.resolve_for_matcher(&snap, "ns-other", "cloud_llm", &eval)
+                        .is_none()
+                );
+                assert!(
+                    pre.resolve_for_matcher(&snap, ns, "strictly_local", &eval)
+                        .is_none()
+                );
+                assert!(
+                    pre.resolve_for_matcher(&stale_snap, ns, "cloud_llm", &eval)
+                        .is_none()
+                );
+            }
+        }
     }
 }
