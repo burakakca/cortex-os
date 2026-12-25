@@ -19,6 +19,7 @@ mod lifecycle;
 mod links;
 pub mod review_support;
 mod scip_drift;
+mod scip_lookup;
 mod scip_probes;
 mod sqlite_ro;
 pub mod steelman_drift;
@@ -58,6 +59,7 @@ pub const CODE_ADR_ACTIVE_CONFLICT: &str = "ADR_ACTIVE_CONFLICT";
 pub const CODE_ADR_DEAD_PATH_GLOBS: &str = "ADR_DEAD_PATH_GLOBS";
 pub const CODE_ADR_BROKEN_FILE_CITATION: &str = "ADR_BROKEN_FILE_CITATION";
 pub const CODE_ADR_DRIFTED_SYMBOLS: &str = "ADR_DRIFTED_SYMBOLS";
+pub const CODE_ADR_SCIP_CHECK_INCOMPLETE: &str = "ADR_SCIP_CHECK_INCOMPLETE";
 pub const CODE_ADR_REVIEW_DUE: &str = "ADR_REVIEW_DUE";
 pub const CODE_ADR_CHURN_STALE: &str = "ADR_CHURN_STALE";
 pub const CODE_ADR_UNIT_PARAM_CONFLICT: &str = "ADR_UNIT_PARAM_CONFLICT";
@@ -162,6 +164,10 @@ pub struct AdrHealthSummary {
     pub shallow_repo: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scip_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scip_timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip_timeout_cause: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_detail: Option<String>,
 }
@@ -724,6 +730,8 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
             git_log_truncated: churn_outcome.git_log_truncated,
             shallow_repo: ws_ctx.shallow_repo,
             scip_detail: scip_outcome.detail,
+            scip_timed_out: scip_outcome.scip_timed_out,
+            scip_timeout_cause: scip_outcome.scip_timeout_cause,
             db_detail,
         },
         findings,

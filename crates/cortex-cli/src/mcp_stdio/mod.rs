@@ -108,6 +108,8 @@ pub(crate) fn format_offline_socratic_response(out: SocraticExplainResponse) -> 
         is_active_growth_topic: out.is_active_growth_topic,
         related_axioms: format_cited_axioms(&out.related_axioms),
         related_decisions: Vec::new(),
+        scip_timed_out: out.scip_timed_out,
+        scip_timeout_cause: out.scip_timeout_cause,
     }
 }
 
@@ -754,6 +756,8 @@ mod tests {
             requires_checklist_coverage: true,
             dropped_pack_ids: vec![],
             suggested_adr_uid: None,
+            scip_timed_out: false,
+            scip_timeout_cause: None,
         };
         let capped = cap_steelman_response_axioms(raw);
         assert_eq!(capped.relevant_axioms.len(), MAX_STEELMAN_MCP_AXIOMS);

@@ -17,6 +17,7 @@ mod guards;
 mod pack_loader;
 mod routing;
 mod schema;
+mod scip_bfs;
 
 pub use enrich::{
     enrich_steelman_with_packs, enrich_steelman_with_packs_scoped,
@@ -39,16 +40,17 @@ pub use schema::{
     MAX_PACK_PROSE_LEN, MAX_PACK_RULES, MAX_PACK_TOKEN_LEN, PackRoutingGuards, PackRule,
     is_valid_cortex_pack_id, validate_cortex_pack_schema,
 };
+pub use scip_bfs::{
+    DEFAULT_STEELMAN_SCIP_DEADLINE, MAX_CRITIC_SCIP_BFS_HOPS, MAX_CRITIC_SCIP_BFS_NODES,
+    ScipThreeHopSummary, query_three_hop_scip_neighbors_scoped,
+};
+pub(crate) use scip_bfs::query_three_hop_scip_neighbors_scoped_guarded;
 
 use crate::db::SqlitePool;
 use crate::exocortex::Constitution;
-use crate::ipc_auth::validate_scip_relative_path;
-use crate::scip_ingest::{
-    SCIP_EXTERNAL_FILE_SENTINEL, ScipNeighborHit, query_one_hop_neighbors_for_files_scoped,
-};
+use crate::scip_ingest::ScipNeighborHit;
 use crate::yaml_lite::yaml_quote_string;
 use guards::keyword_matches_haystack;
-use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -56,15 +58,6 @@ use std::time::{Duration, Instant};
 
 /// Minimum confidence threshold (`0.75`) required for a `3-Hop` critic candidate to survive post-filtering.
 pub const MIN_CRITIC_CONFIDENCE: f64 = 0.75;
-
-/// Maximum total SCIP neighbor nodes explored across bounded 3-hop BFS (`M14`).
-pub const MAX_CRITIC_SCIP_BFS_NODES: usize = 64;
-
-/// Maximum hop depth for bounded Chess Critic SCIP BFS (`1..=3`, `M14`).
-pub const MAX_CRITIC_SCIP_BFS_HOPS: u8 = 3;
-
-/// Default SCIP enrichment deadline (`150 ms`) for live steelman responses (`DF-02a`).
-pub const DEFAULT_STEELMAN_SCIP_DEADLINE: Duration = Duration::from_millis(150);
 
 fn default_candidate_pack_id() -> String {
     "custom".to_string()
@@ -134,28 +127,6 @@ pub struct SynthesizedCriticRuleDraft {
     pub rule_id: String,
     pub pack_id: String,
     pub draft_yaml: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScipThreeHopSummary {
-    pub hop_1: Vec<ScipNeighborHit>,
-    pub hop_2: Vec<ScipNeighborHit>,
-    pub hop_3: Vec<ScipNeighborHit>,
-}
-
-impl ScipThreeHopSummary {
-    pub fn all_hits(&self) -> Vec<ScipNeighborHit> {
-        let mut all =
-            Vec::with_capacity(self.hop_1.len() + self.hop_2.len() + self.hop_3.len());
-        all.extend(self.hop_1.iter().cloned());
-        all.extend(self.hop_2.iter().cloned());
-        all.extend(self.hop_3.iter().cloned());
-        all
-    }
-
-    pub fn total_len(&self) -> usize {
-        self.hop_1.len() + self.hop_2.len() + self.hop_3.len()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -355,231 +326,6 @@ fn rule_matches_changes(
     }
 }
 
-/// Bounded `1..=3`-hop SCIP BFS traversal over `cortex_code.sqlite` (`MAX_NODES = 64`),
-/// strictly enforcing `namespace`, normalized `egress_mode`, and an optional wall-clock deadline (`M14`, `DF-02a`).
-pub fn query_three_hop_scip_neighbors_scoped(
-    conn: &Connection,
-    namespace: &str,
-    egress_mode: &str,
-    changed_files: &[String],
-    max_nodes: usize,
-    deadline: Option<Instant>,
-) -> rusqlite::Result<ScipThreeHopSummary> {
-    let cap = max_nodes.min(MAX_CRITIC_SCIP_BFS_NODES);
-    if changed_files.is_empty() || cap == 0 {
-        return Ok(ScipThreeHopSummary::default());
-    }
-    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return Ok(ScipThreeHopSummary::default());
-    }
-
-    let effective_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
-
-    // Deduplicate valid changed files before querying SQLite.
-    let mut unique_files: Vec<String> = Vec::with_capacity(changed_files.len());
-    let mut seen_files: HashSet<&str> = HashSet::with_capacity(changed_files.len());
-    for raw in changed_files {
-        let clean = raw.trim().trim_start_matches("./");
-        if !clean.is_empty()
-            && validate_scip_relative_path(clean).is_ok()
-            && seen_files.insert(clean)
-        {
-            unique_files.push(clean.to_string());
-        }
-    }
-    if unique_files.is_empty() {
-        return Ok(ScipThreeHopSummary::default());
-    }
-
-    let mut summary = ScipThreeHopSummary::default();
-    let mut visited_nodes: HashSet<(String, String)> = HashSet::with_capacity(cap);
-    let mut frontier: Vec<(String, String)> = Vec::new();
-    let mut frontier_queued: HashSet<(String, String)> = HashSet::new();
-    let mut total_discovered = 0usize;
-
-    // Hop 1 (`depth = 1`): query file-level 1-hop neighbors respecting deadline per file.
-    for cf in &unique_files {
-        if total_discovered >= cap || deadline.is_some_and(|dl| Instant::now() >= dl) {
-            break;
-        }
-        let rem = cap - total_discovered;
-        let file_hits = query_one_hop_neighbors_for_files_scoped(
-            conn,
-            namespace,
-            effective_egress,
-            std::slice::from_ref(cf),
-            rem,
-        )?;
-        for hit in file_hits {
-            visited_nodes.insert((hit.changed_file.clone(), hit.changed_symbol.clone()));
-            let target_key = (hit.neighbor_file.clone(), hit.neighbor_symbol.clone());
-            if hit.direction == "defined" {
-                if total_discovered < cap {
-                    summary.hop_1.push(hit);
-                    total_discovered += 1;
-                }
-                continue;
-            }
-            if visited_nodes.insert(target_key.clone()) {
-                if hit.neighbor_file != SCIP_EXTERNAL_FILE_SENTINEL
-                    && frontier_queued.insert(target_key.clone())
-                {
-                    frontier.push(target_key);
-                }
-                summary.hop_1.push(hit);
-                total_discovered += 1;
-                if total_discovered >= cap {
-                    break;
-                }
-            }
-        }
-    }
-
-    if total_discovered >= cap
-        || frontier.is_empty()
-        || deadline.is_some_and(|dl| Instant::now() >= dl)
-    {
-        return Ok(summary);
-    }
-
-    let mut out_stmt = conn.prepare(
-        "SELECT r.src_file_path, r.src_symbol, r.dst_file_path, r.dst_symbol,
-                COALESCE(dst.display_name, r.dst_symbol) AS dst_display, r.rel_kind
-         FROM scip_relationships r
-         JOIN scip_symbols src
-           ON src.namespace = r.namespace
-          AND src.file_path = r.src_file_path
-          AND src.symbol = r.src_symbol
-         LEFT JOIN scip_symbols dst
-           ON dst.namespace = r.namespace
-          AND dst.file_path = r.dst_file_path
-          AND dst.symbol = r.dst_symbol
-         WHERE r.namespace = ?1
-           AND r.src_file_path = ?2
-           AND r.src_symbol = ?3
-           AND (?4 = 'strictly_local' OR (
-               src.sensitivity IN ('public', 'shareable')
-               AND ((r.dst_file_path = '<external>' AND dst.sensitivity IS NULL)
-                    OR dst.sensitivity IN ('public', 'shareable'))
-           ))
-         LIMIT ?5",
-    )?;
-
-    let mut in_stmt = conn.prepare(
-        "SELECT r.dst_file_path, r.dst_symbol, r.src_file_path, r.src_symbol,
-                COALESCE(src.display_name, r.src_symbol) AS src_display, r.rel_kind
-         FROM scip_relationships r
-         JOIN scip_symbols src
-           ON src.namespace = r.namespace
-          AND src.file_path = r.src_file_path
-          AND src.symbol = r.src_symbol
-         LEFT JOIN scip_symbols dst
-           ON dst.namespace = r.namespace
-          AND dst.file_path = r.dst_file_path
-          AND dst.symbol = r.dst_symbol
-         WHERE r.namespace = ?1
-           AND r.dst_file_path = ?2
-           AND r.dst_symbol = ?3
-           AND (?4 = 'strictly_local' OR (
-               src.sensitivity IN ('public', 'shareable')
-               AND dst.sensitivity IN ('public', 'shareable')
-           ))
-         LIMIT ?5",
-    )?;
-
-    // Hops 2 and 3 (`depth = 2..=3`): bounded BFS expansion without cycles.
-    for depth in 2..=MAX_CRITIC_SCIP_BFS_HOPS {
-        if total_discovered >= cap
-            || frontier.is_empty()
-            || deadline.is_some_and(|dl| Instant::now() >= dl)
-        {
-            break;
-        }
-        let mut next_frontier: Vec<(String, String)> = Vec::new();
-        let hop_bucket = if depth == 2 {
-            &mut summary.hop_2
-        } else {
-            &mut summary.hop_3
-        };
-
-        for (src_file, src_sym) in &frontier {
-            if total_discovered >= cap || deadline.is_some_and(|dl| Instant::now() >= dl) {
-                break;
-            }
-            let rem = (cap - total_discovered) as i64;
-            let out_rows = out_stmt.query_map(
-                params![namespace, src_file, src_sym, effective_egress, rem],
-                |r| {
-                    Ok(ScipNeighborHit {
-                        changed_file: r.get(0)?,
-                        changed_symbol: r.get(1)?,
-                        neighbor_file: r.get(2)?,
-                        neighbor_symbol: r.get(3)?,
-                        neighbor_display_name: r.get(4)?,
-                        rel_kind: r.get(5)?,
-                        direction: "outgoing".to_string(),
-                    })
-                },
-            )?;
-            for row in out_rows {
-                let hit = row?;
-                let target_key = (hit.neighbor_file.clone(), hit.neighbor_symbol.clone());
-                if visited_nodes.insert(target_key.clone()) {
-                    if hit.neighbor_file != SCIP_EXTERNAL_FILE_SENTINEL
-                        && frontier_queued.insert(target_key.clone())
-                    {
-                        next_frontier.push(target_key);
-                    }
-                    hop_bucket.push(hit);
-                    total_discovered += 1;
-                    if total_discovered >= cap {
-                        break;
-                    }
-                }
-            }
-
-            if total_discovered >= cap || deadline.is_some_and(|dl| Instant::now() >= dl) {
-                break;
-            }
-            let rem_in = (cap - total_discovered) as i64;
-            let in_rows = in_stmt.query_map(
-                params![namespace, src_file, src_sym, effective_egress, rem_in],
-                |r| {
-                    Ok(ScipNeighborHit {
-                        changed_file: r.get(0)?,
-                        changed_symbol: r.get(1)?,
-                        neighbor_file: r.get(2)?,
-                        neighbor_symbol: r.get(3)?,
-                        neighbor_display_name: r.get(4)?,
-                        rel_kind: r.get(5)?,
-                        direction: "incoming".to_string(),
-                    })
-                },
-            )?;
-            for row in in_rows {
-                let hit = row?;
-                let target_key = (hit.neighbor_file.clone(), hit.neighbor_symbol.clone());
-                if visited_nodes.insert(target_key.clone()) {
-                    if hit.neighbor_file != SCIP_EXTERNAL_FILE_SENTINEL
-                        && frontier_queued.insert(target_key.clone())
-                    {
-                        next_frontier.push(target_key);
-                    }
-                    hop_bucket.push(hit);
-                    total_discovered += 1;
-                    if total_discovered >= cap {
-                        break;
-                    }
-                }
-            }
-        }
-
-        frontier = next_frontier;
-    }
-
-    Ok(summary)
-}
-
 /// Typed context for namespace- and egress-scoped `3-Hop` Chess Critic execution (`M14`).
 pub struct ChessCriticContext<'a> {
     pub namespace: &'a str,
@@ -593,21 +339,37 @@ pub struct ChessCriticContext<'a> {
 }
 
 /// Execute the namespace- and egress-scoped `3-Hop` Chess Critic with real bounded
-/// `1..=3`-hop SCIP BFS (`MAX_NODES = 64`) respecting the caller's actual `egress_mode` (`M14`).
+/// `1..=3`-hop SCIP BFS (`MAX_NODES = 64`) respecting the caller's actual `egress_mode` and
+/// failing soft on pool saturation or deadline interruption.
 pub fn evaluate_chess_critic_scoped(
     ctx: ChessCriticContext<'_>,
 ) -> rusqlite::Result<CriticEvaluationReport> {
     let three_hop = match ctx.code_pool {
         Some(pool) if !ctx.changed_files.is_empty() => {
-            let conn = pool.acquire()?;
-            query_three_hop_scip_neighbors_scoped(
-                &conn,
-                ctx.namespace,
-                ctx.egress_mode,
-                ctx.changed_files,
-                MAX_CRITIC_SCIP_BFS_NODES,
-                None,
-            )?
+            let deadline = Instant::now() + DEFAULT_STEELMAN_SCIP_DEADLINE;
+            match pool.acquire_timeout(Duration::from_millis(25)) {
+                Ok(Some(conn)) => query_three_hop_scip_neighbors_scoped(
+                    &conn,
+                    ctx.namespace,
+                    ctx.egress_mode,
+                    ctx.changed_files,
+                    MAX_CRITIC_SCIP_BFS_NODES,
+                    Some(deadline),
+                )?,
+                Ok(None) => ScipThreeHopSummary {
+                    timed_out: true,
+                    timeout_cause: Some("steelman_acquire_busy".to_string()),
+                    ..ScipThreeHopSummary::default()
+                },
+                Err(err) if crate::db::code_search_store::is_sqlite_interrupted_or_busy(&err) => {
+                    ScipThreeHopSummary {
+                        timed_out: true,
+                        timeout_cause: Some("steelman_acquire_busy".to_string()),
+                        ..ScipThreeHopSummary::default()
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
         _ => ScipThreeHopSummary::default(),
     };

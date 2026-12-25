@@ -588,6 +588,8 @@ impl CortexCoreBackend {
                 is_active_growth_topic: out.is_active_growth_topic,
                 related_axioms,
                 related_decisions,
+                scip_timed_out: out.scip_timed_out,
+                scip_timeout_cause: out.scip_timeout_cause,
             })
         })
     }

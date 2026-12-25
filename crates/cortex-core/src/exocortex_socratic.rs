@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::db::{CodeContextSymbolHit, SqlitePool, lookup_scip_symbol_exact_or_query};
+use crate::db::{CodeContextSymbolHit, SqlitePool};
 use crate::exocortex::{ActiveGrowthEntry, Constitution, ConstitutionAxiom, MasteryEntry};
 use crate::exocortex_cognitive::score_domain_match;
 use crate::rcu::RcuIndex;
@@ -11,6 +11,12 @@ use crate::retrieval::{QueryLruCache, RecallNodeHit, RecallRequest, normalize_re
 use crate::schema::EpistemicStatus;
 use crate::tensor::Embedder;
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+#[cfg(debug_assertions)]
+pub const DEFAULT_SOCRATIC_SCIP_DEADLINE: Duration = Duration::from_millis(500);
+#[cfg(not(debug_assertions))]
+pub const DEFAULT_SOCRATIC_SCIP_DEADLINE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub struct SocraticExplainRequest<'a> {
@@ -32,6 +38,10 @@ pub struct SocraticExplainResponse {
     pub related_decisions: Vec<RecallNodeHit>,
     pub analogy_bridge: String,
     pub guiding_questions: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scip_timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip_timeout_cause: Option<String>,
 }
 
 fn primary_domain_heading(domain: &str) -> &str {
@@ -235,19 +245,30 @@ pub fn execute_socratic_explain_grounded_with_head_at(
     };
 
     let effective_egress = normalize_retrieval_egress(req.egress_mode);
-    let mut code_symbols = match code_pool_opt {
+    let (mut code_symbols, scip_timeout_cause) = match code_pool_opt {
         Some(pool) => {
-            let conn = pool.acquire()?;
-            lookup_scip_symbol_exact_or_query(
-                &conn,
-                req.namespace,
-                effective_egress,
-                req.scip_symbol_opt,
-                req.concept,
-                8,
-            )?
+            let deadline = Instant::now() + DEFAULT_SOCRATIC_SCIP_DEADLINE;
+            let acq_budget = DEFAULT_SOCRATIC_SCIP_DEADLINE.min(Duration::from_millis(25));
+            match pool.acquire_timeout(acq_budget) {
+                Ok(Some(conn)) => crate::db::code_search_exact::lookup_scip_symbol_exact_or_query_pooled_budgeted(
+                    &conn,
+                    req.namespace,
+                    effective_egress,
+                    req.scip_symbol_opt,
+                    req.concept,
+                    8,
+                    Some(deadline),
+                )?,
+                Ok(None) => (Vec::new(), Some("socratic_acquire_busy")),
+                Err(err)
+                    if crate::db::code_search_store::is_sqlite_interrupted_or_busy(&err) =>
+                {
+                    (Vec::new(), Some("socratic_acquire_busy"))
+                }
+                Err(err) => return Err(err),
+            }
         }
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
     for sym in &mut code_symbols {
         if let Some(doc) = sym.doc_summary.as_deref() {
@@ -539,6 +560,8 @@ pub fn execute_socratic_explain_grounded_with_head_at(
         related_decisions,
         analogy_bridge,
         guiding_questions,
+        scip_timed_out: scip_timeout_cause.is_some(),
+        scip_timeout_cause: scip_timeout_cause.map(str::to_string),
     })
 }
 
@@ -957,5 +980,88 @@ mod tests {
                 .any(|s| s.display_name == "specific_regression_case"),
             "explicit bare test function name must resolve when no production symbol shares its name"
         );
+    }
+
+    #[test]
+    fn socratic_explain_fails_soft_on_acquire_busy_and_expired_deadline_without_erroring() {
+        let code_pool = SqlitePool::open_code_in_memory(1).expect("code pool");
+        {
+            let conn = code_pool.acquire().expect("seed conn");
+            crate::db::upsert_scip_symbol_for_namespace(
+                &conn,
+                "ws:soc-bound",
+                Sensitivity::Shareable,
+                &crate::schema::ScipSymbol {
+                    file_path: "src/auth.rs".to_string(),
+                    symbol: "rust-analyzer cargo app 0.1.0 auth/verify_sig().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "verify_sig".to_string(),
+                    doc_summary: Some("Verify signature".to_string()),
+                },
+            )
+            .expect("seed sym");
+        }
+
+        // 1. Holding the sole pool slot makes execute_socratic_explain fail soft with socratic_acquire_busy.
+        let held = code_pool.acquire().expect("hold sole slot");
+        let c = Constitution::default_profile();
+        let started = Instant::now();
+        let busy_resp = execute_socratic_explain(
+            Some(&code_pool),
+            &c,
+            &SocraticExplainRequest {
+                concept: "signature verification",
+                scip_symbol_opt: Some("verify_sig"),
+                namespace: "ws:soc-bound",
+                egress_mode: "cloud_llm",
+            },
+        )
+        .expect("busy pool must fail soft instead of returning Err");
+        let elapsed = started.elapsed();
+        drop(held);
+        assert!(busy_resp.scip_timed_out);
+        assert_eq!(
+            busy_resp.scip_timeout_cause.as_deref(),
+            Some("socratic_acquire_busy")
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "acquire_timeout must bound wait (took {elapsed:?})"
+        );
+
+        // 2. Expired deadline in pooled exact lookup returns socratic_scip_timeout cleanly,
+        //    and valid deadline succeeds while restoring busy_timeout cleanly.
+        let conn = code_pool.acquire().expect("conn");
+        let (expired_hits, expired_cause) =
+            crate::db::code_search_exact::lookup_scip_symbol_exact_or_query_pooled_budgeted(
+                &conn,
+                "ws:soc-bound",
+                "cloud_llm",
+                Some("verify_sig"),
+                "signature verification",
+                8,
+                Some(Instant::now()),
+            )
+            .expect("expired lookup ok");
+        assert!(expired_hits.is_empty());
+        assert_eq!(expired_cause, Some("socratic_scip_timeout"));
+
+        let (ok_hits, ok_cause) =
+            crate::db::code_search_exact::lookup_scip_symbol_exact_or_query_pooled_budgeted(
+                &conn,
+                "ws:soc-bound",
+                "cloud_llm",
+                Some("verify_sig"),
+                "signature verification",
+                8,
+                Some(Instant::now() + Duration::from_secs(1)),
+            )
+            .expect("valid lookup ok");
+        assert_eq!(ok_cause, None);
+        assert!(ok_hits.iter().any(|h| h.display_name == "verify_sig"));
+        let restored_busy: i64 = conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .expect("read busy_timeout");
+        assert_eq!(restored_busy, 5000);
     }
 }

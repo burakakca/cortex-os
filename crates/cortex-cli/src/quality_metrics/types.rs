@@ -50,6 +50,10 @@ pub struct QualityMetricEvent {
     pub code_db_stats_complete: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_db_path_stats_state: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scip_degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip_degraded_cause: Option<String>,
     #[serde(default)]
     pub tokens_est: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +195,8 @@ pub struct QualityStatsReport {
     pub mcp_error_rate: f64,
     #[serde(default)]
     pub mcp_code_db_timeouts: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_scip_degraded_breakdown: BTreeMap<String, usize>,
     #[serde(default)]
     pub mcp_latency_ms_p50: f64,
     #[serde(default)]

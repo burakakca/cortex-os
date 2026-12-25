@@ -237,6 +237,7 @@ pub(crate) fn summarize_metrics_file_nofollow_with_limit(
     let mut mcp_calls = 0usize;
     let mut mcp_errors = 0usize;
     let mut mcp_code_db_timeouts = 0usize;
+    let mut mcp_scip_degraded_breakdown: BTreeMap<String, usize> = BTreeMap::new();
     let mut mcp_latencies: Vec<f64> = Vec::new();
     let mut mcp_tools_breakdown: BTreeMap<String, usize> = BTreeMap::new();
     let mut mcp_errors_breakdown: BTreeMap<String, usize> = BTreeMap::new();
@@ -464,6 +465,18 @@ pub(crate) fn summarize_metrics_file_nofollow_with_limit(
                         *scip_timeout_causes.entry(cause.to_string()).or_insert(0) += 1;
                     }
                 }
+                if ev.scip_degraded && name != "recall_context" {
+                    let key = match ev
+                        .scip_degraded_cause
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(cause) => format!("{name} ({cause})"),
+                        None => name.to_string(),
+                    };
+                    *mcp_scip_degraded_breakdown.entry(key).or_insert(0) += 1;
+                }
                 *mcp_tools_breakdown.entry(name.to_string()).or_insert(0) += 1;
             }
             _ => {}
@@ -656,6 +669,7 @@ pub(crate) fn summarize_metrics_file_nofollow_with_limit(
         mcp_errors,
         mcp_error_rate,
         mcp_code_db_timeouts,
+        mcp_scip_degraded_breakdown,
         mcp_latency_ms_p50: mcp_p50,
         mcp_latency_ms_p95: mcp_p95,
         mcp_tools_breakdown,

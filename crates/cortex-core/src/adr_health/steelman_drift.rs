@@ -12,10 +12,11 @@ use super::citations::{
     for_each_inline_backtick_span, workspace_file_or_module_split_exists,
 };
 use super::glob_hygiene::find_dead_path_globs;
-use super::scip_drift::{
-    SQL_HAS_CLOUD_VISIBLE_SCIP, SQL_HAS_LOCAL_ONLY_SCIP, ScipLookupCache, commit_shas_match,
-    extract_symbol_probes_from_line_with_dirs, probe_drifted_display, query_scip_meta,
+use super::scip_lookup::{
+    SQL_HAS_CLOUD_VISIBLE_SCIP, SQL_HAS_LOCAL_ONLY_SCIP, ScipLookupCache, ScipMetaError,
+    ScipProbeAborted, commit_shas_match, probe_drifted_display, query_scip_meta,
 };
+use super::scip_probes::extract_symbol_probes_from_line_with_dirs;
 use super::workspace_files::{GitCaptureOutcome, path_is_secret_or_git, run_git_bounded_capture};
 use super::{
     DEFAULT_CHURN_COMMIT_THRESHOLD, DEFAULT_CHURN_MIN_AGE_DAYS, GlobExpansion,
@@ -185,6 +186,8 @@ pub struct AdrDriftSummary {
 pub struct SteelmanDriftReport {
     pub by_uid: HashMap<String, AdrDriftSummary>,
     pub bullets: Vec<String>,
+    pub scip_timed_out: bool,
+    pub scip_timeout_cause: Option<String>,
 }
 
 pub struct SteelmanDriftTarget<'a> {
@@ -428,69 +431,148 @@ pub fn evaluate_steelman_drift_bounded(
     }
 
     // Stage C: Bounded `HEAD`-fresh SCIP symbol drift check reusing daemon `code_pool_opt`
-    // via non-blocking `try_acquire()` and deadline-bounded `busy_timeout`.
-    let stage_c_rem = deadline.saturating_duration_since(Instant::now());
-    if let (Some(code_pool), Some(head_sha)) = (code_pool_opt, git_snap.head_sha.as_deref())
-        && stage_c_rem >= MIN_STAGE_BUDGET
-        && let Ok(Some(conn)) = code_pool.try_acquire()
-    {
-        let _ = conn.busy_timeout(stage_c_rem.min(Duration::from_millis(50)));
-        let egress = normalize_retrieval_egress(effective_egress);
-        let scip_eligible = query_scip_meta(&conn, namespace)
-            .ok()
-            .flatten()
-            .is_some_and(|(idx_sha, _)| commit_shas_match(&idx_sha, head_sha))
-            && (egress == "strictly_local"
-                || (conn
-                    .query_row(SQL_HAS_CLOUD_VISIBLE_SCIP, params![namespace], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .unwrap_or(0)
-                    != 0
-                    && conn
-                        .query_row(SQL_HAS_LOCAL_ONLY_SCIP, params![namespace], |r| {
-                            r.get::<_, i64>(0)
-                        })
-                        .unwrap_or(1)
-                        == 0));
-
-        if scip_eligible {
-            let mut cache = ScipLookupCache::new(&conn, namespace, egress);
-            let mut total_probes = 0usize;
-            for (idx, t) in capped.iter().enumerate() {
-                if total_probes >= MAX_STEELMAN_SCIP_PROBES || Instant::now() >= deadline {
+    // via `acquire_timeout` and `SqliteDeadlineGuard`. Pre-extract symbol probes first so ADRs
+    // with zero cited symbols never acquire SQLite or report spurious `steelman_drift_timeout`.
+    if let (Some(code_pool), Some(head_sha)) = (code_pool_opt, git_snap.head_sha.as_deref()) {
+        let mut adr_probes: Vec<(usize, BTreeSet<super::scip_probes::SymbolProbe>)> = Vec::new();
+        for (idx, t) in capped.iter().enumerate() {
+            let mut probes = BTreeSet::new();
+            for line in extract_decision_lines(t.body) {
+                extract_symbol_probes_from_line_with_dirs(
+                    line,
+                    &git_snap.tracked_top_dirs,
+                    &git_snap.tracked_dirs,
+                    &mut probes,
+                );
+                if probes.len() >= MAX_STEELMAN_SCIP_PROBES {
                     break;
                 }
-                let mut probes = BTreeSet::new();
-                for line in extract_decision_lines(t.body) {
-                    extract_symbol_probes_from_line_with_dirs(
-                        line,
-                        &git_snap.tracked_top_dirs,
-                        &git_snap.tracked_dirs,
-                        &mut probes,
-                    );
-                    if probes.len() >= MAX_STEELMAN_SCIP_PROBES {
-                        break;
-                    }
-                }
-                let mut drifted = BTreeSet::new();
-                for probe in probes {
-                    if total_probes >= MAX_STEELMAN_SCIP_PROBES || Instant::now() >= deadline {
-                        break;
-                    }
-                    total_probes += 1;
-                    if let Some(display) = probe_drifted_display(
-                        &mut cache,
-                        &probe,
-                        &git_snap.tracked_file_stems_lower,
-                    ) {
-                        drifted.insert(display);
-                    }
-                }
-                summaries[idx].drifted_symbols = drifted.into_iter().take(4).collect();
+            }
+            if !probes.is_empty() {
+                adr_probes.push((idx, probes));
             }
         }
-        let _ = conn.busy_timeout(Duration::from_millis(5000));
+        let stage_c_rem = deadline.saturating_duration_since(Instant::now());
+        if !adr_probes.is_empty() {
+            let mut mark_aborted = |aborted: ScipProbeAborted| match aborted {
+                ScipProbeAborted::Timeout => {
+                    report.scip_timed_out = true;
+                    report.scip_timeout_cause = Some("steelman_drift_timeout".to_string());
+                }
+                ScipProbeAborted::Busy => {
+                    report.scip_timed_out = true;
+                    report.scip_timeout_cause = Some("steelman_drift_busy".to_string());
+                }
+                ScipProbeAborted::Unreadable(_) => {}
+            };
+            if stage_c_rem < MIN_STAGE_BUDGET {
+                mark_aborted(ScipProbeAborted::Timeout);
+            } else {
+                let acq_budget = stage_c_rem.min(Duration::from_millis(25));
+                match code_pool.acquire_timeout(acq_budget) {
+                    Ok(Some(conn)) => {
+                        let _guard = crate::db::code_search_store::SqliteDeadlineGuard::install(
+                            &conn,
+                            Some(deadline),
+                        );
+                        let egress = normalize_retrieval_egress(effective_egress);
+                        let meta_match = match query_scip_meta(&conn, namespace) {
+                            Ok(Some((idx_sha, _))) => commit_shas_match(&idx_sha, head_sha),
+                            Ok(None) => false,
+                            Err(ScipMetaError::Aborted(aborted)) => {
+                                mark_aborted(aborted);
+                                false
+                            }
+                            Err(ScipMetaError::Other(_)) => false,
+                        };
+                        let scip_eligible = if !meta_match {
+                            false
+                        } else if egress == "strictly_local" {
+                            true
+                        } else {
+                            let cloud_ok = match conn.query_row(
+                                SQL_HAS_CLOUD_VISIBLE_SCIP,
+                                params![namespace],
+                                |r| r.get::<_, i64>(0),
+                            ) {
+                                Ok(v) => v != 0,
+                                Err(e) => {
+                                    if let Some(aborted) = ScipProbeAborted::from_rusqlite(&e) {
+                                        mark_aborted(aborted);
+                                    }
+                                    false
+                                }
+                            };
+                            if cloud_ok {
+                                match conn.query_row(
+                                    SQL_HAS_LOCAL_ONLY_SCIP,
+                                    params![namespace],
+                                    |r| r.get::<_, i64>(0),
+                                ) {
+                                    Ok(v) => v == 0,
+                                    Err(e) => {
+                                        if let Some(aborted) = ScipProbeAborted::from_rusqlite(&e) {
+                                            mark_aborted(aborted);
+                                        }
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                        };
+
+                        if scip_eligible {
+                            let mut cache = ScipLookupCache::new(&conn, namespace, egress);
+                            let mut total_probes = 0usize;
+                            'adr_loop: for (idx, probes) in adr_probes {
+                                if total_probes >= MAX_STEELMAN_SCIP_PROBES {
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    mark_aborted(ScipProbeAborted::Timeout);
+                                    break;
+                                }
+                                let mut drifted = BTreeSet::new();
+                                for probe in probes {
+                                    if total_probes >= MAX_STEELMAN_SCIP_PROBES {
+                                        break;
+                                    }
+                                    if Instant::now() >= deadline {
+                                        mark_aborted(ScipProbeAborted::Timeout);
+                                        break 'adr_loop;
+                                    }
+                                    total_probes += 1;
+                                    match probe_drifted_display(
+                                        &mut cache,
+                                        &probe,
+                                        &git_snap.tracked_file_stems_lower,
+                                    ) {
+                                        Ok(Some(display)) => {
+                                            drifted.insert(display);
+                                        }
+                                        Ok(None) => {}
+                                        Err(aborted) => {
+                                            mark_aborted(aborted);
+                                            break 'adr_loop;
+                                        }
+                                    }
+                                }
+                                summaries[idx].drifted_symbols =
+                                    drifted.into_iter().take(4).collect();
+                            }
+                        }
+                    }
+                    Ok(None) => mark_aborted(ScipProbeAborted::Busy),
+                    Err(err)
+                        if crate::db::code_search_store::is_sqlite_interrupted_or_busy(&err) =>
+                    {
+                        mark_aborted(ScipProbeAborted::Busy);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
     }
 
     // Format capped `[Codebase Drift: <UID>]` bullets (`<= 3`, `<= 160` chars each).

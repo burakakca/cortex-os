@@ -764,6 +764,8 @@ mod tests {
                     git_log_truncated: false,
                     shallow_repo: false,
                     scip_detail: Some(format!("/Users/bob/.cortex/scip {}", "s".repeat(3000))),
+                    scip_timed_out: false,
+                    scip_timeout_cause: None,
                     db_detail: Some(format!("/Users/bob/.cortex/db {}", "d".repeat(3000))),
                 },
                 findings,

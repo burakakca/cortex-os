@@ -1354,7 +1354,7 @@ pub fn query_one_hop_neighbors_for_files_scoped(
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
 
-    let mut out_stmt = conn.prepare(
+    let mut out_stmt = conn.prepare_cached(
         "SELECT r.src_file_path, r.src_symbol, r.dst_file_path, r.dst_symbol,
                 COALESCE(dst.display_name, r.dst_symbol) AS dst_display, r.rel_kind
          FROM scip_relationships r
@@ -1378,7 +1378,7 @@ pub fn query_one_hop_neighbors_for_files_scoped(
          LIMIT ?4",
     )?;
 
-    let mut in_stmt = conn.prepare(
+    let mut in_stmt = conn.prepare_cached(
         "SELECT r.dst_file_path, r.dst_symbol, r.src_file_path, r.src_symbol,
                 COALESCE(src.display_name, r.src_symbol) AS src_display, r.rel_kind
          FROM scip_relationships r
@@ -1399,7 +1399,7 @@ pub fn query_one_hop_neighbors_for_files_scoped(
          LIMIT ?4",
     )?;
 
-    let mut def_stmt = conn.prepare(
+    let mut def_stmt = conn.prepare_cached(
         "SELECT file_path, symbol, display_name, kind
          FROM scip_symbols
          WHERE namespace = ?1

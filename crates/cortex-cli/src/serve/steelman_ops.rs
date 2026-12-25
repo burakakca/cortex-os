@@ -308,6 +308,8 @@ pub(crate) fn map_steelman_challenge_to_response(
         requires_checklist_coverage: out.requires_explicit_rationale,
         dropped_pack_ids: out.dropped_pack_ids,
         suggested_adr_uid,
+        scip_timed_out: out.scip_timed_out,
+        scip_timeout_cause: out.scip_timeout_cause,
     }
 }
 
@@ -607,15 +609,15 @@ impl CortexCoreBackend {
                 } else {
                     self.engine.code_pool()
                 };
-            let drift_deadline = Instant::now() + DEFAULT_STEELMAN_DRIFT_BUDGET;
+            let git_snap_deadline = Instant::now() + DEFAULT_STEELMAN_DRIFT_BUDGET;
             let git_snap_opt =
-                self.load_cached_git_tracked_files(workspace_root, drift_deadline, expected_euid);
+                self.load_cached_git_tracked_files(workspace_root, git_snap_deadline, expected_euid);
             let drift_ctx = git_snap_opt.as_ref().map(|snap| SteelmanDriftContext {
                 canon_ws_root: workspace_root,
                 git_snap: snap.as_ref(),
                 drift_code_pool: code_pool_opt,
                 expected_euid,
-                deadline: drift_deadline,
+                budget: DEFAULT_STEELMAN_DRIFT_BUDGET,
             });
 
             let mut out = execute_steelman_challenge_with_options(

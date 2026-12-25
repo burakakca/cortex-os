@@ -1531,11 +1531,15 @@ fn file_anchored_scip_drift_checks_file_scope_outgoing_edges_cap_fallback_and_qu
         {
             let mut cache = super::scip_drift::ScipLookupCache::new(&conn, "ws:test", "cloud_llm");
             assert!(
-                !cache.has_file_anchored_symbol("src/orchestrate.rs", None, "param_only"),
+                !cache
+                    .has_file_anchored_symbol("src/orchestrate.rs", None, "param_only")
+                    .expect("param_only lookup"),
                 "Parameter stub must never validate outgoing file-anchored symbol"
             );
             assert!(
-                cache.has_file_anchored_symbol("src/orchestrate.rs", Some("type19"), "make_item"),
+                cache
+                    .has_file_anchored_symbol("src/orchestrate.rs", Some("type19"), "make_item")
+                    .expect("owner pushdown lookup"),
                 "owner pushdown must resolve 20th type past LIMIT 16"
             );
         }
@@ -1547,13 +1551,17 @@ fn file_anchored_scip_drift_checks_file_scope_outgoing_edges_cap_fallback_and_qu
         .unwrap();
         let mut cloud_cache = super::scip_drift::ScipLookupCache::new(&conn, "ws:test", "cloud_llm");
         assert!(
-            !cloud_cache.has_file_anchored_symbol("src/orchestrate.rs", None, "verify_pi_layout"),
+            !cloud_cache
+                .has_file_anchored_symbol("src/orchestrate.rs", None, "verify_pi_layout")
+                .expect("cloud lookup"),
             "H12 violation: local_only src edge must not validate under cloud_llm"
         );
         let mut local_cache =
             super::scip_drift::ScipLookupCache::new(&conn, "ws:test", "strictly_local");
         assert!(
-            local_cache.has_file_anchored_symbol("src/orchestrate.rs", None, "verify_pi_layout"),
+            local_cache
+                .has_file_anchored_symbol("src/orchestrate.rs", None, "verify_pi_layout")
+                .expect("local lookup"),
             "strictly_local must allow local_only src edge"
         );
     }
@@ -2765,5 +2773,325 @@ fn polyglot_module_splits_parity_across_citations_glob_hygiene_and_steelman_drif
         );
     }
 
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn scip_lookup_cache_propagates_interrupt_without_caching_false_and_aborts_adr_health_honestly() {
+    let ws = scratch_dir("scip-abort-honest");
+    init_git_repo(&ws);
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::write(ws.join("src/auth.rs"), "pub struct AuthSvc; impl AuthSvc { pub fn open() {} }\n")
+        .unwrap();
+    fs::write(ws.join("src/orch.rs"), "pub fn run() { AuthSvc::open(); }\n").unwrap();
+
+    let adr_body = "## Decision\n\nAlways invoke `AuthSvc::open` from `src/orch.rs::open` and `verify_guard`.\n";
+    let adr_md = seal_adr_md(
+        "uid: ADR-20261225-AA11BB\ntitle: \"SCIP Abort Honesty\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\nvalid_from: 2026-12-25\npath_globs:\n  - \"src/**\"",
+        adr_body,
+    );
+    let adr_rel = "docs/adr/ADR-20261225-AA11BB-scip-abort.md";
+    fs::write(ws.join(adr_rel), &adr_md).unwrap();
+    git_ok(&ws, &["add", "."]);
+    git_ok(&ws, &["commit", "-q", "-m", "init"]);
+    let head_after = super::scip_drift::resolve_git_head_sha(&ws).expect("head sha");
+
+    let code_db = ws.join("cortex_code.sqlite");
+    let pool = crate::db::SqlitePool::open_code(&code_db, 1).expect("open code pool");
+    {
+        let conn = pool.acquire().expect("seed conn");
+        crate::db::code_search_store::upsert_scip_meta_for_namespace(
+            &conn,
+            "ws:abort",
+            "0.4.0",
+            &head_after,
+            "2026-12-25T10:00:00Z",
+        )
+        .unwrap();
+        // Seed >64 rows named `open` so `has_qualified_member` and `has_file_anchored_symbol`
+        // both exercise their secondary cap-overflow SQL queries.
+        for i in 0..70 {
+            let sym = format!("rust-analyzer cargo app 0.1.0 mod{i}/Other{i}#open().");
+            conn.execute(
+                "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+                 VALUES ('ws:abort', 'src/other.rs', ?1, 'Method', 'open', 'shareable')",
+                params![sym],
+            )
+            .unwrap();
+        }
+        for (fp, sym, kind, dn) in [
+            ("src/auth.rs", "rust-analyzer cargo app 0.1.0 auth/AuthSvc#", "Struct", "AuthSvc"),
+            ("src/auth.rs", "rust-analyzer cargo app 0.1.0 auth/AuthSvc#open().", "Method", "open"),
+            ("src/auth.rs", "rust-analyzer cargo app 0.1.0 auth/verify_guard().", "Function", "verify_guard"),
+            ("src/orch.rs", "rust-analyzer cargo app 0.1.0 orch/run().", "Function", "run"),
+        ] {
+            conn.execute(
+                "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+                 VALUES ('ws:abort', ?1, ?2, ?3, ?4, 'shareable')",
+                params![fp, sym, kind, dn],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO scip_relationships (namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind)
+             VALUES ('ws:abort', 'src/orch.rs', 'rust-analyzer cargo app 0.1.0 orch/run().', 'src/auth.rs', 'rust-analyzer cargo app 0.1.0 auth/AuthSvc#open().', 'CALLS')",
+            [],
+        )
+        .unwrap();
+
+        // 1. Under active SQLITE_INTERRUPT, ALL ScipLookupCache query methods must return
+        //    Err(Timeout) without poisoning the cache with false/empty entries.
+        conn.progress_handler(1, Some(|| true));
+        let mut cache = super::scip_drift::ScipLookupCache::new(&conn, "ws:abort", "cloud_llm");
+        assert_eq!(
+            cache.has_owner_def("authsvc"),
+            Err(super::scip_drift::ScipProbeAborted::Timeout)
+        );
+        assert_eq!(
+            cache.has_symbol("verify_guard"),
+            Err(super::scip_drift::ScipProbeAborted::Timeout)
+        );
+        assert_eq!(
+            cache.has_qualified_member("authsvc", "open"),
+            Err(super::scip_drift::ScipProbeAborted::Timeout)
+        );
+        assert_eq!(
+            cache.has_file_anchored_symbol("src/orch.rs", Some("authsvc"), "open"),
+            Err(super::scip_drift::ScipProbeAborted::Timeout)
+        );
+
+        // Clearing interrupt must immediately resolve Ok(true) on the SAME cache instance.
+        conn.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(cache.has_owner_def("authsvc"), Ok(true));
+        assert_eq!(cache.has_symbol("verify_guard"), Ok(true));
+        assert_eq!(cache.has_qualified_member("authsvc", "open"), Ok(true));
+        assert_eq!(
+            cache.has_file_anchored_symbol("src/orch.rs", Some("authsvc"), "open"),
+            Ok(true)
+        );
+    }
+
+    // 2. Expired deadline in check_scip_symbol_drift_with_deadline returns Unreadable +
+    //    ADR_SCIP_CHECK_INCOMPLETE warning with ZERO false ADR_DRIFTED_SYMBOLS.
+    let mut cfg = base_config(&ws, "cloud_llm");
+    cfg.namespace = "ws:abort".to_string();
+    cfg.code_db_path = Some(code_db.clone());
+    cfg.strict = true;
+    let ws_ctx =
+        super::workspace_files::collect_workspace_context(&ws, cfg.expected_euid, false)
+            .expect("ws ctx");
+    let parsed_md = parse_markdown_adr(&adr_md).expect("parse adr");
+    let parsed_adrs = vec![ParsedLocalAdr {
+        rel_path: adr_rel.to_string(),
+        uid: "ADR-20261225-AA11BB".to_string(),
+        title: "SCIP Abort Honesty".to_string(),
+        parsed_body: parsed_md.body,
+        frontmatter: parsed_md.frontmatter,
+        path_globs: vec!["src/**".to_string()],
+        effective_sensitivity: Sensitivity::Shareable,
+        is_active_sealed: true,
+        is_retired: false,
+        has_broken_stamp: false,
+    }];
+    let outcome = super::scip_drift::check_scip_symbol_drift_with_deadline(
+        &parsed_adrs,
+        &ws_ctx,
+        &cfg,
+        std::time::Instant::now(),
+    )
+    .expect("aborted drift check ok");
+    assert_eq!(outcome.status, ScipHealthStatus::Unreadable);
+    assert!(outcome.scip_timed_out);
+    assert_eq!(
+        outcome.scip_timeout_cause.as_deref(),
+        Some("adr_health_scip_timeout")
+    );
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|f| f.code == CODE_ADR_SCIP_CHECK_INCOMPLETE && f.severity == AdrHealthSeverity::Warning),
+        "must emit ADR_SCIP_CHECK_INCOMPLETE warning: {:?}",
+        outcome.findings
+    );
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .all(|f| f.code != CODE_ADR_DRIFTED_SYMBOLS),
+        "aborted check must never emit false ADR_DRIFTED_SYMBOLS: {:?}",
+        outcome.findings
+    );
+
+    // 3. Steelman Stage C marks steelman_drift_busy when 1-slot pool is held, and
+    //    steelman_drift_timeout when deadline is already expired.
+    let git_snap = super::steelman_drift::GitTrackedFilesSnapshot::from_tracked_files(
+        true,
+        Some(head_after),
+        vec!["src/auth.rs".to_string(), "src/orch.rs".to_string()],
+    );
+    let target = super::steelman_drift::SteelmanDriftTarget {
+        uid: "ADR-20261225-AA11BB",
+        body: adr_body,
+        valid_from: "2026-12-25T10:00:00Z",
+        last_reviewed_at: None,
+        path_globs: &[],
+        exclude_path_globs: &[],
+    };
+    let held_conn = pool.acquire().expect("hold sole pool slot");
+    let busy_rep = super::steelman_drift::evaluate_steelman_drift_bounded(
+        &ws,
+        &git_snap,
+        Some(&pool),
+        "ws:abort",
+        "cloud_llm",
+        "2026-12-25T12:00:00Z",
+        current_euid_for_test(),
+        &[target],
+        std::time::Instant::now() + std::time::Duration::from_millis(200),
+    );
+    drop(held_conn);
+    assert!(busy_rep.scip_timed_out);
+    assert_eq!(
+        busy_rep.scip_timeout_cause.as_deref(),
+        Some("steelman_drift_busy")
+    );
+
+    let timeout_rep = super::steelman_drift::evaluate_steelman_drift_bounded(
+        &ws,
+        &git_snap,
+        Some(&pool),
+        "ws:abort",
+        "cloud_llm",
+        "2026-12-25T12:00:00Z",
+        current_euid_for_test(),
+        &[super::steelman_drift::SteelmanDriftTarget {
+            uid: "ADR-20261225-AA11BB",
+            body: adr_body,
+            valid_from: "2026-12-25T10:00:00Z",
+            last_reviewed_at: None,
+            path_globs: &[],
+            exclude_path_globs: &[],
+        }],
+        std::time::Instant::now(),
+    );
+    assert!(timeout_rep.scip_timed_out);
+    assert_eq!(
+        timeout_rep.scip_timeout_cause.as_deref(),
+        Some("steelman_drift_timeout")
+    );
+
+    // 4. Steelman Stage C with zero symbol probes in ADR body + expired deadline stays clean.
+    let no_probe_rep = super::steelman_drift::evaluate_steelman_drift_bounded(
+        &ws,
+        &git_snap,
+        Some(&pool),
+        "ws:abort",
+        "cloud_llm",
+        "2026-12-25T12:00:00Z",
+        current_euid_for_test(),
+        &[super::steelman_drift::SteelmanDriftTarget {
+            uid: "ADR-20261225-NOPROBE",
+            body: "## Decision\n\nKeep deployment documentation concise and factual.\n",
+            valid_from: "2026-12-25T10:00:00Z",
+            last_reviewed_at: None,
+            path_globs: &[],
+            exclude_path_globs: &[],
+        }],
+        std::time::Instant::now(),
+    );
+    assert!(
+        !no_probe_rep.scip_timed_out,
+        "zero-probe ADR must not report scip_timed_out even when deadline has expired: {no_probe_rep:?}"
+    );
+    assert!(no_probe_rep.scip_timeout_cause.is_none());
+
+    // 5. Zero active sealed ADRs suppresses ADR_SCIP_CHECK_INCOMPLETE and scip_timed_out on timeout.
+    let no_active_outcome = super::scip_drift::check_scip_symbol_drift_with_deadline(
+        &[],
+        &ws_ctx,
+        &cfg,
+        std::time::Instant::now(),
+    )
+    .expect("no-active drift check ok");
+    assert_eq!(no_active_outcome.status, ScipHealthStatus::Unreadable);
+    assert!(
+        !no_active_outcome.scip_timed_out,
+        "zero active sealed ADRs must not mark scip_timed_out: {:?}",
+        no_active_outcome.findings
+    );
+    assert!(no_active_outcome.findings.is_empty());
+
+    // 6. Missing scip_symbols table aborts ScipLookupCache as Unreadable without false drift.
+    let broken_db = ws.join("broken_code.sqlite");
+    {
+        let bconn = Connection::open(&broken_db).expect("open broken db");
+        bconn
+            .execute_batch(
+                "CREATE TABLE scip_meta (namespace TEXT PRIMARY KEY, scip_version TEXT, commit_sha TEXT, indexed_at TEXT);",
+            )
+            .unwrap();
+        let mut bad_cache = super::scip_drift::ScipLookupCache::new(&bconn, "ws:abort", "cloud_llm");
+        assert!(matches!(
+            bad_cache.has_symbol("verify_guard"),
+            Err(super::scip_drift::ScipProbeAborted::Unreadable(_))
+        ));
+        assert!(matches!(
+            bad_cache.has_owner_def("authsvc"),
+            Err(super::scip_drift::ScipProbeAborted::Unreadable(_))
+        ));
+    }
+
+    // 7. open_sqlite_readonly_wal_safe_bounded returns TimedOut on expired deadline and fails fast
+    //    (<< 5000ms) with Busy under an external BEGIN EXCLUSIVE lock.
+    let expired_ro = super::sqlite_ro::open_sqlite_readonly_wal_safe_bounded(
+        &code_db,
+        current_euid_for_test(),
+        true,
+        Some(std::time::Instant::now()),
+    );
+    assert!(matches!(
+        expired_ro,
+        super::sqlite_ro::OpenRoBoundedOutcome::TimedOut(_)
+    ));
+
+    let lock_db = ws.join("exclusive_lock.sqlite");
+    {
+        let lock_conn = Connection::open(&lock_db).expect("open lock db");
+        lock_conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY);
+                 INSERT INTO t VALUES (1);
+                 PRAGMA locking_mode = EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 INSERT INTO t VALUES (2);",
+            )
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let busy_ro = super::sqlite_ro::open_sqlite_readonly_wal_safe_bounded(
+            &lock_db,
+            current_euid_for_test(),
+            true,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(80)),
+        );
+        let elapsed = t0.elapsed();
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        assert!(
+            matches!(
+                busy_ro,
+                super::sqlite_ro::OpenRoBoundedOutcome::Busy(_)
+                    | super::sqlite_ro::OpenRoBoundedOutcome::TimedOut(_)
+            ),
+            "expected fast Busy/TimedOut under BEGIN EXCLUSIVE, got {busy_ro:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1000),
+            "bounded RO open must fail fast under external exclusive lock, took {elapsed:?}"
+        );
+    }
+
+    drop(pool);
     let _ = fs::remove_dir_all(&ws);
 }

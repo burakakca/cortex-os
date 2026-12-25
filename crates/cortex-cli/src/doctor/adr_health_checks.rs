@@ -66,7 +66,7 @@ pub fn run_doc14_adr_health_check(opts: &DoctorOptions) -> Doc14Result {
                     },
                 };
             }
-            if s.error_count == 0 && s.warning_count == 0 {
+            if s.error_count == 0 && s.warning_count == 0 && !s.scip_timed_out {
                 return Doc14Result {
                     summary_label: "ok".to_string(),
                     check: DoctorCheckResult {

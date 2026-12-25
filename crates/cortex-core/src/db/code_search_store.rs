@@ -241,6 +241,7 @@ impl<'a> SqliteDeadlineGuard<'a> {
         Self::install_with_restore_and_clamp(conn, deadline_opt, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn install_with_restore(
         conn: &'a Connection,
         deadline_opt: Option<std::time::Instant>,

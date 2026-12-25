@@ -336,8 +336,56 @@ pub fn evaluate_scip_fanout_risk_lens(
     changed_files: &[String],
     deadline: Option<Instant>,
 ) -> rusqlite::Result<Option<String>> {
-    if changed_files.is_empty() || deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return Ok(None);
+    evaluate_scip_fanout_risk_lens_bounded(
+        code_conn,
+        namespace,
+        effective_egress,
+        changed_files,
+        deadline,
+    )
+    .map(|(alert, _)| alert)
+}
+
+/// Bounded variant of [`evaluate_scip_fanout_risk_lens`] that installs a
+/// [`crate::db::code_search_store::SqliteDeadlineGuard`] for direct callers and returns
+/// `(alert_opt, degraded_cause)`.
+pub fn evaluate_scip_fanout_risk_lens_bounded(
+    code_conn: &Connection,
+    namespace: &str,
+    effective_egress: &str,
+    changed_files: &[String],
+    deadline: Option<Instant>,
+) -> rusqlite::Result<(Option<String>, Option<&'static str>)> {
+    if changed_files.is_empty() {
+        return Ok((None, None));
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Ok((None, Some("steelman_fanout_timeout")));
+    }
+    let _guard = crate::db::code_search_store::SqliteDeadlineGuard::install(code_conn, deadline);
+    evaluate_scip_fanout_risk_lens_guarded(
+        code_conn,
+        namespace,
+        effective_egress,
+        changed_files,
+        deadline,
+    )
+}
+
+/// Internal fanout evaluator for callers that already hold an active outer
+/// [`crate::db::code_search_store::SqliteDeadlineGuard`] on `code_conn`.
+pub(crate) fn evaluate_scip_fanout_risk_lens_guarded(
+    code_conn: &Connection,
+    namespace: &str,
+    effective_egress: &str,
+    changed_files: &[String],
+    deadline: Option<Instant>,
+) -> rusqlite::Result<(Option<String>, Option<&'static str>)> {
+    if changed_files.is_empty() {
+        return Ok((None, None));
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Ok((None, Some("steelman_fanout_timeout")));
     }
     let egress = normalize_retrieval_egress(effective_egress);
     let allow_sensitive = egress == "strictly_local";
@@ -358,28 +406,66 @@ pub fn evaluate_scip_fanout_risk_lens(
         }
     }
     if clean_files.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
 
-    let mut stmt = code_conn.prepare(SQL_SCIP_FANOUT_INCOMING)?;
+    let classify_transient = |err: &rusqlite::Error| -> Option<&'static str> {
+        if crate::db::code_search_store::is_sqlite_interrupted(err) {
+            Some("steelman_fanout_timeout")
+        } else if crate::db::code_search_store::is_sqlite_busy_or_locked(err) {
+            Some("steelman_fanout_busy")
+        } else {
+            None
+        }
+    };
+
+    let mut stmt = match code_conn.prepare_cached(SQL_SCIP_FANOUT_INCOMING) {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(cause) = classify_transient(&err) {
+                return Ok((None, Some(cause)));
+            }
+            return Err(err);
+        }
+    };
     let mut caller_files: BTreeSet<String> = BTreeSet::new();
     let mut caller_syms: BTreeSet<(String, String)> = BTreeSet::new();
     let mut samples: Vec<String> = Vec::new();
     let mut seen_samples: HashSet<(String, String)> = HashSet::new();
+    let mut degraded_cause: Option<&'static str> = None;
 
-    for cf in clean_files.iter().take(32) {
+    'files: for cf in clean_files.iter().take(32) {
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            degraded_cause = Some("steelman_fanout_timeout");
             break;
         }
-        let rows = stmt.query_map(params![namespace, cf, egress], |r| {
+        let rows = match stmt.query_map(params![namespace, cf, egress], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
             ))
-        })?;
+        }) {
+            Ok(it) => it,
+            Err(err) => {
+                if let Some(cause) = classify_transient(&err) {
+                    degraded_cause = Some(cause);
+                    break 'files;
+                }
+                return Err(err);
+            }
+        };
         for row in rows {
-            let (src_file, src_sym, src_dn) = row?;
+            let (src_file, src_sym, src_dn) = match row {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(cause) = classify_transient(&err) {
+                        degraded_cause = Some(cause);
+                        break 'files;
+                    }
+                    return Err(err);
+                }
+            };
             if clean_set.contains(&src_file)
                 || src_file == "<external>"
                 || (!allow_sensitive && is_sensitive_scip_document_path(&src_file))
@@ -398,18 +484,19 @@ pub fn evaluate_scip_fanout_risk_lens(
         }
     }
 
-    if caller_files.len() >= SCIP_FANOUT_MIN_CALLER_FILES
+    let alert = if caller_files.len() >= SCIP_FANOUT_MIN_CALLER_FILES
         || caller_syms.len() >= SCIP_FANOUT_MIN_CALLER_SYMBOLS
     {
-        Ok(Some(format!(
+        Some(format!(
             "{SCIP_FANOUT_BLIND_SPOT_PREFIX} Touched file(s) have {} incoming Type/Function caller(s) across {} external file(s) (e.g. {}) — verify downstream contract compatibility before merge.",
             caller_syms.len(),
             caller_files.len(),
             samples.join(", ")
-        )))
+        ))
     } else {
-        Ok(None)
-    }
+        None
+    };
+    Ok((alert, degraded_cause))
 }
 
 #[cfg(test)]

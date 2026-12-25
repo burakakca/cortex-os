@@ -388,6 +388,8 @@ fn df314_32_stats_quality_cli_aggregates_prev_and_rejects_prev_symlink_exit_78()
         scip_aug_timed_out: false,
         code_db_stats_complete: None,
         code_db_path_stats_state: None,
+        scip_degraded: false,
+        scip_degraded_cause: None,
         tokens_est: 220,
         denied_rule_id: None,
         mcp_tool_name: None,

@@ -137,6 +137,10 @@ pub struct SteelmanResponse {
     pub dropped_pack_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_adr_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scip_timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip_timeout_cause: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -219,6 +223,10 @@ pub struct SocraticResponse {
     pub related_axioms: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scip_timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip_timeout_cause: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -523,6 +531,8 @@ mod tests {
             is_active_growth_topic: true,
             related_axioms: vec!["[AX-001] Bound SQL".into()],
             related_decisions: vec!["[ADR-0001] RCU snapshots".into()],
+            scip_timed_out: false,
+            scip_timeout_cause: None,
         };
         let round: SocraticResponse =
             serde_json::from_str(&serde_json::to_string(&grounded).unwrap()).unwrap();
@@ -619,6 +629,8 @@ mod tests {
                     git_log_truncated: false,
                     shallow_repo: false,
                     scip_detail: None,
+                    scip_timed_out: false,
+                    scip_timeout_cause: None,
                     db_detail: None,
                 },
                 findings: Vec::new(),

@@ -94,6 +94,8 @@ impl RecallBackend for BlockingGateBackend {
                     git_log_truncated: false,
                     shallow_repo: false,
                     scip_detail: None,
+                    scip_timed_out: false,
+                    scip_timeout_cause: None,
                     db_detail: None,
                 },
                 findings: Vec::new(),

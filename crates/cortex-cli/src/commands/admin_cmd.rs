@@ -580,6 +580,12 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
             let _ = writeln!(out, "    - {err_key}: {count}");
         }
     }
+    if !report.mcp_scip_degraded_breakdown.is_empty() {
+        let _ = writeln!(out, "  MCP SCIP degraded:");
+        for (deg_key, count) in &report.mcp_scip_degraded_breakdown {
+            let _ = writeln!(out, "    - {deg_key}: {count}");
+        }
+    }
     for alert in &report.alerts {
         let _ = writeln!(out, "  ALERT: {alert}");
     }
@@ -711,6 +717,8 @@ mod tests {
                 scip_aug_timed_out: false,
                 code_db_stats_complete: None,
                 code_db_path_stats_state: None,
+                scip_degraded: false,
+                scip_degraded_cause: None,
                 tokens_est: 0,
                 denied_rule_id: None,
                 mcp_tool_name: None,
@@ -765,6 +773,8 @@ mod tests {
             scip_aug_timed_out: false,
             code_db_stats_complete: None,
             code_db_path_stats_state: None,
+            scip_degraded: false,
+            scip_degraded_cause: None,
             tokens_est: if active_count > 0 { 220 } else { 0 },
             denied_rule_id: None,
             mcp_tool_name: None,
@@ -934,6 +944,8 @@ mod tests {
                     scip_aug_timed_out: false,
                     code_db_stats_complete: None,
                     code_db_path_stats_state: None,
+                    scip_degraded: false,
+                    scip_degraded_cause: None,
                     tokens_est: 0,
                     denied_rule_id: None,
                     mcp_tool_name: None,

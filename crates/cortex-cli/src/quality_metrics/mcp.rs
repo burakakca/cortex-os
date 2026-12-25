@@ -122,6 +122,48 @@ pub(crate) fn build_mcp_tool_metric_event(
                 .filter(|&is_err| is_err)
                 .map(|_| "mcp_tool_is_error".to_string())
         });
+    let (scip_degraded, scip_degraded_cause) = if denied_rule_id.is_some() {
+        (false, None)
+    } else {
+        match tool_name {
+            "cortex_steelman_challenge" | "cortex_socratic_explain" => {
+                let sc = reply.pointer("/result/structuredContent");
+                let degraded = sc
+                    .and_then(|v| v.get("scip_timed_out"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let cause = degraded
+                    .then(|| {
+                        sc.and_then(|v| v.get("scip_timeout_cause"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+                    .flatten();
+                (degraded, cause)
+            }
+            "cortex_adr_health" => {
+                let summary = reply.pointer("/result/structuredContent/report/summary");
+                let degraded = summary
+                    .and_then(|v| v.get("scip_timed_out"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let cause = degraded
+                    .then(|| {
+                        summary
+                            .and_then(|v| v.get("scip_timeout_cause"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+                    .flatten();
+                (degraded, cause)
+            }
+            _ => (false, None),
+        }
+    };
     QualityMetricEvent {
         ts_unix: current_unix_secs(),
         event_kind: "mcp_tool".to_string(),
@@ -139,6 +181,8 @@ pub(crate) fn build_mcp_tool_metric_event(
         scip_aug_timed_out: code_db.aug_timed_out,
         code_db_stats_complete: code_db.stats_complete,
         code_db_path_stats_state: code_db.path_stats_state,
+        scip_degraded,
+        scip_degraded_cause,
         tokens_est,
         denied_rule_id,
         mcp_tool_name: Some(tool_name.to_string()),

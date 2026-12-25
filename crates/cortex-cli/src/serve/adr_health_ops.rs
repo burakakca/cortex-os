@@ -1,5 +1,5 @@
-//! Daemon `IpcRequest::AdrHealth` execution with `PRAGMA database_list` DB resolution,
-//! fail-closed `policy.lock.json`/egress verification, zero-sidecar read-only SQLite
+//! Daemon `IpcRequest::AdrHealth` execution with lock-free `SqlitePool::db_file_path`
+//! resolution, fail-closed `policy.lock.json`/egress verification, zero-sidecar read-only SQLite
 //! (`allow_shm_create: false`), and `cloud_llm` host-path sanitization (`ADR-20261223-98F827`).
 
 #![forbid(unsafe_code)]
@@ -18,27 +18,13 @@ use cortex_core::db::SqlitePool;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Resolve the on-disk file path of `main` from an open `SqlitePool` via `PRAGMA database_list;`
-/// (returns `Ok(None)` for `:memory:` pools, honors custom `--db`/`--code-db` daemon overrides
-/// without storing duplicate path fields on `CortexCoreBackend` or `CortexEngine`, and propagates
-/// pool/SQLite acquisition errors fail-closed instead of silently treating them as absent DBs).
+/// Resolve the on-disk file path of `main` from an open `SqlitePool` without acquiring a SQLite
+/// connection or taking any lock (returns `Ok(None)` for `:memory:` pools and honors custom
+/// `--db`/`--code-db` daemon overrides without risking pool-starvation stalls during busy writes).
 pub(crate) fn resolve_pool_main_file_path(
     pool: &SqlitePool,
 ) -> rusqlite::Result<Option<PathBuf>> {
-    let conn = pool.acquire()?;
-    let mut stmt = conn.prepare("PRAGMA database_list;")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == "main" {
-            let file: String = row.get(2)?;
-            if !file.is_empty() {
-                return Ok(Some(PathBuf::from(file)));
-            }
-            return Ok(None);
-        }
-    }
-    Ok(None)
+    Ok(pool.db_file_path().map(Path::to_path_buf))
 }
 
 impl CortexCoreBackend {
@@ -283,6 +269,17 @@ mod tests {
                 .map(|p| fs::canonicalize(p).unwrap()),
             Some(fs::canonicalize(&custom_code_db).unwrap())
         );
+
+        // Resolving file path must remain lock-free even when every pool permit is held.
+        let one_slot_pool = SqlitePool::open_code(&custom_code_db, 1).expect("1-slot code pool");
+        let _held = one_slot_pool.acquire().expect("hold sole permit");
+        assert_eq!(
+            resolve_pool_main_file_path(&one_slot_pool)
+                .unwrap()
+                .map(|p| fs::canonicalize(p).unwrap()),
+            Some(fs::canonicalize(&custom_code_db).unwrap())
+        );
+        drop(_held);
 
         let _ = fs::remove_dir_all(&root);
     }

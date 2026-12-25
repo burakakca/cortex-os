@@ -25,6 +25,8 @@ fn sample_event(now: u64, event_kind: &str, harness: &str, latency_ms: f64) -> Q
         scip_aug_timed_out: false,
         code_db_stats_complete: None,
         code_db_path_stats_state: None,
+        scip_degraded: false,
+        scip_degraded_cause: None,
         tokens_est: 0,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -1444,6 +1446,143 @@ fn observed_span_exact_line_cap_and_stop_noop_classification_are_accurate() {
         "trailing blank lines after 5 non-empty lines must NOT trigger false capped"
     );
     assert_eq!(utf8_fit.total_events, 4);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_scip_degraded_telemetry_tracks_non_recall_tools_without_distorting_recall_timeout_alert() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-mcp-deg-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    let steelman_reply = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [{ "type": "text", "text": "{}" }],
+            "structuredContent": {
+                "scip_timed_out": true,
+                "scip_timeout_cause": "steelman_drift_busy"
+            },
+            "isError": false
+        }
+    });
+    let socratic_reply = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "content": [{ "type": "text", "text": "{}" }],
+            "structuredContent": {
+                "scip_timed_out": true,
+                "scip_timeout_cause": "socratic_acquire_busy"
+            },
+            "isError": false
+        }
+    });
+    let adr_health_reply = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+            "content": [{ "type": "text", "text": "{}" }],
+            "structuredContent": {
+                "report": {
+                    "ok": false,
+                    "summary": {
+                        "scip_timed_out": true,
+                        "scip_timeout_cause": "adr_health_scip_timeout"
+                    }
+                }
+            },
+            "isError": false
+        }
+    });
+    let clean_recall_reply = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+            "content": [{ "type": "text", "text": "<cortex_context_aa/>" }],
+            "structuredContent": {
+                "matched_nodes": 1,
+                "revoked_count": 0,
+                "code_symbols_count": 1,
+                "code_db_latency_us": 3000,
+                "code_db_timed_out": false,
+                "code_db_path_stats_state": "warm_ready"
+            },
+            "isError": false
+        }
+    });
+
+    let ev_steel = build_mcp_tool_metric_event("cortex_steelman_challenge", &steelman_reply, 120.0);
+    let ev_soc = build_mcp_tool_metric_event("cortex_socratic_explain", &socratic_reply, 80.0);
+    let ev_ah = build_mcp_tool_metric_event("cortex_adr_health", &adr_health_reply, 400.0);
+    let ev_clean = build_mcp_tool_metric_event("recall_context", &clean_recall_reply, 50.0);
+
+    assert!(!ev_steel.code_db_timed_out && ev_steel.scip_degraded);
+    assert!(!ev_soc.code_db_timed_out && ev_soc.scip_degraded);
+    assert!(!ev_ah.code_db_timed_out && ev_ah.scip_degraded);
+    assert!(!ev_clean.scip_degraded);
+    let raw_clean = serde_json::to_string(&ev_clean).expect("serialize clean");
+    assert!(
+        !raw_clean.contains("scip_degraded"),
+        "false scip_degraded must be omitted from JSONL: {raw_clean}"
+    );
+
+    for ev in [&ev_steel, &ev_soc, &ev_ah, &ev_clean, &ev_clean, &ev_clean] {
+        append_quality_metric_to_path(&metrics_path, ev).expect("append mcp");
+    }
+
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 10).expect("summarize");
+    assert_eq!(
+        rep.mcp_code_db_timeouts, 0,
+        "non-recall SCIP degradation must never distort recall_context timeout counts"
+    );
+    assert!(
+        rep.alerts
+            .iter()
+            .all(|a| !a.contains("Elevated SCIP code-DB timeout rate")),
+        "non-recall SCIP degradation must never fire recall timeout alert: {:?}",
+        rep.alerts
+    );
+    assert_eq!(
+        rep.mcp_scip_degraded_breakdown
+            .get("cortex_steelman_challenge (steelman_drift_busy)"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep.mcp_scip_degraded_breakdown
+            .get("cortex_socratic_explain (socratic_acquire_busy)"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep.mcp_scip_degraded_breakdown
+            .get("cortex_adr_health (adr_health_scip_timeout)"),
+        Some(&1)
+    );
+
+    // An isError: true MCP reply must record denied_rule_id without double-counting scip_degraded.
+    let err_reply = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+            "content": [{ "type": "text", "text": "error" }],
+            "structuredContent": {
+                "scip_timed_out": true,
+                "scip_timeout_cause": "steelman_drift_timeout"
+            },
+            "isError": true
+        }
+    });
+    let ev_err = build_mcp_tool_metric_event("cortex_steelman_challenge", &err_reply, 12.0);
+    assert_eq!(ev_err.denied_rule_id.as_deref(), Some("mcp_tool_is_error"));
+    assert!(
+        !ev_err.scip_degraded,
+        "errored MCP tool calls must not also count as scip_degraded"
+    );
+    assert!(ev_err.scip_degraded_cause.is_none());
 
     let _ = fs::remove_dir_all(&base);
 }

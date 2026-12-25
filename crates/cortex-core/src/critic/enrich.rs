@@ -4,7 +4,7 @@
 
 use super::{
     CortexPack, DEFAULT_STEELMAN_SCIP_DEADLINE, ScipThreeHopSummary,
-    query_three_hop_scip_neighbors_scoped, route_packs_for_context_with_dropped,
+    query_three_hop_scip_neighbors_scoped_guarded, route_packs_for_context_with_dropped,
 };
 use crate::db::SqlitePool;
 use crate::exocortex::{Constitution, SteelmanChallengeResponse};
@@ -111,38 +111,90 @@ pub fn enrich_steelman_with_packs_scoped_bounded(
     }
     let eff_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
     let mut fanout_alert_opt: Option<String> = None;
+    let mut enrich_degraded_cause: Option<String> = None;
     let three_hop = match code_pool {
         Some(pool) if !changed_files.is_empty() => {
             if scip_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                ScipThreeHopSummary::default()
+                enrich_degraded_cause = Some("steelman_three_hop_timeout".to_string());
+                ScipThreeHopSummary {
+                    timed_out: true,
+                    timeout_cause: Some("steelman_three_hop_timeout".to_string()),
+                    ..ScipThreeHopSummary::default()
+                }
             } else {
-                let conn = pool.acquire()?;
-                let summary = query_three_hop_scip_neighbors_scoped(
-                    &conn,
-                    namespace,
-                    eff_egress,
-                    changed_files,
-                    32,
-                    scip_deadline,
-                )?;
-                let already_has_fanout = resp.risk_lens_blind_spots.iter().any(|s| {
-                    s.starts_with(crate::exocortex_risk_lenses::SCIP_FANOUT_BLIND_SPOT_PREFIX)
-                });
-                if !already_has_fanout {
-                    fanout_alert_opt =
-                        crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens(
+                let acq_budget = scip_deadline
+                    .map(|dl| {
+                        dl.saturating_duration_since(Instant::now())
+                            .min(std::time::Duration::from_millis(25))
+                    })
+                    .unwrap_or(std::time::Duration::from_millis(25));
+                match pool.acquire_timeout(acq_budget) {
+                    Ok(Some(conn)) => {
+                        let _guard = crate::db::code_search_store::SqliteDeadlineGuard::install(
+                            &conn,
+                            scip_deadline,
+                        );
+                        let summary = query_three_hop_scip_neighbors_scoped_guarded(
                             &conn,
                             namespace,
                             eff_egress,
                             changed_files,
+                            32,
                             scip_deadline,
                         )?;
+                        if summary.timed_out {
+                            enrich_degraded_cause = summary
+                                .timeout_cause
+                                .clone()
+                                .or_else(|| Some("steelman_three_hop_timeout".to_string()));
+                        }
+                        let already_has_fanout = resp.risk_lens_blind_spots.iter().any(|s| {
+                            s.starts_with(
+                                crate::exocortex_risk_lenses::SCIP_FANOUT_BLIND_SPOT_PREFIX,
+                            )
+                        });
+                        if !already_has_fanout && !summary.timed_out && !resp.scip_timed_out {
+                            if let Ok((alert, fanout_cause)) =
+                                crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens_guarded(
+                                    &conn,
+                                    namespace,
+                                    eff_egress,
+                                    changed_files,
+                                    scip_deadline,
+                                )
+                            {
+                                fanout_alert_opt = alert;
+                                if enrich_degraded_cause.is_none()
+                                    && let Some(fc) = fanout_cause
+                                {
+                                    enrich_degraded_cause = Some(fc.to_string());
+                                }
+                            }
+                        }
+                        summary
+                    }
+                    Ok(None) => {
+                        enrich_degraded_cause = Some("steelman_acquire_busy".to_string());
+                        ScipThreeHopSummary::default()
+                    }
+                    Err(err)
+                        if crate::db::code_search_store::is_sqlite_interrupted_or_busy(&err) =>
+                    {
+                        enrich_degraded_cause = Some("steelman_acquire_busy".to_string());
+                        ScipThreeHopSummary::default()
+                    }
+                    Err(err) => return Err(err),
                 }
-                summary
             }
         }
         _ => ScipThreeHopSummary::default(),
     };
+    if let Some(cause) = enrich_degraded_cause {
+        resp.scip_timed_out = true;
+        if resp.scip_timeout_cause.is_none() {
+            resp.scip_timeout_cause = Some(cause);
+        }
+    }
     resp.scip_impact_blind_spots =
         synthesize_one_hop_scip_impact_blind_spots(&three_hop.hop_1, changed_files, eff_egress);
     if let Some(fanout_alert) = fanout_alert_opt {
@@ -252,6 +304,8 @@ mod tests {
             risk_lens_blind_spots: Vec::new(),
             drift_blind_spots: Vec::new(),
             draft_audit_blind_spots: Vec::new(),
+            scip_timed_out: false,
+            scip_timeout_cause: None,
         }
     }
 
@@ -404,6 +458,201 @@ mod tests {
                 .all(|s| !s.contains("dangling_secret") && !s.contains("dangling_fn")),
             "cloud_llm must never surface dangling unverified SCIP targets: {:?}",
             resp_dangling.scip_impact_blind_spots
+        );
+    }
+
+    #[test]
+    fn steelman_enrich_preserves_partial_hits_and_surfaces_busy_and_timeout_degradation() {
+        let code_pool = SqlitePool::open_code_in_memory(1).expect("code pool");
+        let ns = "ws:steelman-bound";
+        {
+            let conn = code_pool.acquire().expect("seed conn");
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Shareable,
+                &ScipSymbol {
+                    file_path: "src/cache.rs".to_string(),
+                    symbol: "rust-analyzer cargo app 1.0 cache/QueryLruCache#".to_string(),
+                    kind: "Struct".to_string(),
+                    display_name: "QueryLruCache".to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("seed cache");
+        }
+        let constitution = Constitution::default_profile();
+        let changed = vec!["src/cache.rs".to_string()];
+
+        // 1. Pool slot held -> fail-soft steelman_acquire_busy without Err.
+        let held = code_pool.acquire().expect("hold sole slot");
+        let mut resp_busy = empty_steelman();
+        enrich_steelman_with_packs_scoped_bounded(
+            &mut resp_busy,
+            &[],
+            Some(&code_pool),
+            &constitution,
+            &changed,
+            ns,
+            "cloud_llm",
+            Some(Instant::now() + std::time::Duration::from_millis(200)),
+        )
+        .expect("busy enrich must fail soft");
+        drop(held);
+        assert!(resp_busy.scip_timed_out);
+        assert_eq!(
+            resp_busy.scip_timeout_cause.as_deref(),
+            Some("steelman_acquire_busy")
+        );
+
+        // 2. Expired deadline -> fail-soft steelman_three_hop_timeout.
+        let mut resp_expired = empty_steelman();
+        enrich_steelman_with_packs_scoped_bounded(
+            &mut resp_expired,
+            &[],
+            Some(&code_pool),
+            &constitution,
+            &changed,
+            ns,
+            "cloud_llm",
+            Some(Instant::now()),
+        )
+        .expect("expired enrich must fail soft");
+        assert!(resp_expired.scip_timed_out);
+        assert_eq!(
+            resp_expired.scip_timeout_cause.as_deref(),
+            Some("steelman_three_hop_timeout")
+        );
+
+        // 3. Active SQLITE_INTERRUPT fails soft in both 3-hop BFS and fanout lens without Err.
+        let conn = code_pool.acquire().expect("conn");
+        conn.progress_handler(1, Some(|| true));
+        let three_hop = query_three_hop_scip_neighbors_scoped_guarded(
+            &conn,
+            ns,
+            "cloud_llm",
+            &changed,
+            32,
+            Some(Instant::now() + std::time::Duration::from_secs(1)),
+        )
+        .expect("interrupted three_hop must fail soft");
+        assert!(three_hop.timed_out);
+        assert_eq!(
+            three_hop.timeout_cause.as_deref(),
+            Some("steelman_three_hop_timeout")
+        );
+
+        let (fanout_alert, fanout_cause) =
+            crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens_guarded(
+                &conn,
+                ns,
+                "cloud_llm",
+                &changed,
+                Some(Instant::now() + std::time::Duration::from_secs(1)),
+            )
+            .expect("interrupted fanout must fail soft");
+        assert!(fanout_alert.is_none());
+        assert_eq!(fanout_cause, Some("steelman_fanout_timeout"));
+        conn.progress_handler(0, None::<fn() -> bool>);
+
+        // 4. Mid-file Hop 1 interrupt during def_stmt preserves already-fetched outgoing edges.
+        let sym_cache = "rust-analyzer cargo app 1.0 cache/QueryLruCache#";
+        upsert_scip_relationship_for_namespace(
+            &conn,
+            ns,
+            &ScipRelationship {
+                src_file_path: "src/cache.rs".to_string(),
+                src_symbol: sym_cache.to_string(),
+                dst_file_path: "<external>".to_string(),
+                dst_symbol: "rust-analyzer cargo std 1.0 ext_partial().".to_string(),
+                rel_kind: "REFERENCES".to_string(),
+            },
+        )
+        .expect("seed external rel");
+        // Warm prepare_cached statements first so VM-op counts match across runs.
+        let _ = query_three_hop_scip_neighbors_scoped_guarded(
+            &conn,
+            ns,
+            "cloud_llm",
+            &changed,
+            32,
+            None,
+        )
+        .expect("warm hop1");
+        // Measure exact warm VM-op count for Hop 1 (out_stmt + in_stmt + def_stmt; empty Hop 2).
+        let measure_ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let measure_cb = std::sync::Arc::clone(&measure_ticks);
+        conn.progress_handler(
+            1,
+            Some(move || {
+                measure_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        );
+        let full = query_three_hop_scip_neighbors_scoped_guarded(
+            &conn,
+            ns,
+            "cloud_llm",
+            &changed,
+            32,
+            Some(Instant::now() + std::time::Duration::from_secs(1)),
+        )
+        .expect("full hop1");
+        assert!(!full.timed_out && full.hop_1.len() >= 2);
+        let total_ops = measure_ticks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(total_ops > 4, "expected >4 sqlite VM ticks, got {total_ops}");
+
+        // Interrupt strictly inside the final query (def_stmt) of the single-file Hop 1 lookup.
+        let stop_at = total_ops - 2;
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_cb = std::sync::Arc::clone(&ticks);
+        conn.progress_handler(
+            1,
+            Some(move || ticks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= stop_at),
+        );
+        let partial = query_three_hop_scip_neighbors_scoped_guarded(
+            &conn,
+            ns,
+            "cloud_llm",
+            &changed,
+            32,
+            Some(Instant::now() + std::time::Duration::from_secs(1)),
+        )
+        .expect("mid-hop partial interrupt must fail soft");
+        conn.progress_handler(0, None::<fn() -> bool>);
+        assert!(partial.timed_out, "expected mid-hop timeout: {partial:?}");
+        assert!(
+            !partial.hop_1.is_empty(),
+            "partial Hop 1 hits already fetched before mid-file interrupt must be preserved: {partial:?}"
+        );
+        drop(conn);
+
+        // 5. Prior scip_timed_out or existing fanout alert skips redundant fanout query cleanly.
+        let mut resp_skip_fanout = empty_steelman();
+        resp_skip_fanout.scip_timed_out = true;
+        resp_skip_fanout.scip_timeout_cause = Some("steelman_drift_timeout".to_string());
+        let existing_alert = format!(
+            "{} pre-existing",
+            crate::exocortex_risk_lenses::SCIP_FANOUT_BLIND_SPOT_PREFIX
+        );
+        resp_skip_fanout
+            .risk_lens_blind_spots
+            .push(existing_alert.clone());
+        enrich_steelman_with_packs_scoped_bounded(
+            &mut resp_skip_fanout,
+            &[],
+            Some(&code_pool),
+            &constitution,
+            &changed,
+            ns,
+            "cloud_llm",
+            Some(Instant::now() + std::time::Duration::from_secs(1)),
+        )
+        .expect("skip fanout enrich");
+        assert_eq!(resp_skip_fanout.risk_lens_blind_spots, vec![existing_alert]);
+        assert_eq!(
+            resp_skip_fanout.scip_timeout_cause.as_deref(),
+            Some("steelman_drift_timeout")
         );
     }
 }

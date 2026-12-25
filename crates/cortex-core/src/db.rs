@@ -567,6 +567,15 @@ impl SqlitePool {
         Ok(Self::new_default(target, true, Vec::new(), max_connections, Some(anchor)))
     }
 
+    /// Return the on-disk file path for file-backed pools (`None` for shared-memory pools)
+    /// without acquiring a SQLite connection or taking any lock.
+    pub fn db_file_path(&self) -> Option<&Path> {
+        match &self.target {
+            DbTarget::File(p) | DbTarget::ReadOnlyFile(p) => Some(p.as_path()),
+            DbTarget::SharedMemoryUri(_) => None,
+        }
+    }
+
     /// Monotonic count of pooled connections dropped outside autocommit mode
     /// (`!conn.is_autocommit()`) where `PooledConnection::drop` attempted a cleanup `ROLLBACK`.
     #[inline]
