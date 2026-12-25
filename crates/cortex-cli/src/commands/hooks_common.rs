@@ -184,13 +184,15 @@ impl HookRecallOutcome {
 fn code_db_telemetry_from_recall_response(
     out: &crate::ipc::RecallContextResponse,
 ) -> crate::quality_metrics::CodeDbTelemetry {
-    let scip_executed = out.code_db_path_stats_state.is_some()
-        || out.code_db_latency_us > 0
+    let scip_executed = ((!out.cache_hit && !out.chatter_abstained)
+        && (out.code_db_path_stats_state.is_some() || out.code_db_latency_us > 0))
         || out.code_db_timed_out;
     crate::quality_metrics::CodeDbTelemetry {
         timed_out: out.code_db_timed_out,
         timeout_cause: out.code_db_timeout_cause.clone(),
-        latency_us: scip_executed.then_some(out.code_db_latency_us),
+        latency_us: (scip_executed
+            && (out.code_db_latency_us > 0 || out.code_db_path_stats_state.is_some()))
+        .then_some(out.code_db_latency_us),
         aug_us: (out.scip_aug_us > 0 || out.scip_aug_timed_out).then_some(out.scip_aug_us),
         aug_timed_out: out.scip_aug_timed_out,
         stats_complete: out.code_db_stats_complete,

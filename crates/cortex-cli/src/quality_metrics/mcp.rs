@@ -45,16 +45,31 @@ pub(crate) fn build_mcp_tool_metric_event(
                         .map(ToOwned::to_owned)
                 })
                 .flatten();
+            let cache_hit = sc
+                .and_then(|v| v.get("cache_hit"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let chatter_abstained = sc
+                .and_then(|v| v.get("chatter_abstained"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let path_stats_state = sc
                 .and_then(|v| v.get("code_db_path_stats_state"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            let scip_executed = ((!cache_hit && !chatter_abstained)
+                && (path_stats_state.is_some()
+                    || sc
+                        .and_then(|v| v.get("code_db_latency_us"))
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|u| u > 0)))
+                || timed_out;
             let latency_us = sc
                 .and_then(|v| v.get("code_db_latency_us"))
                 .and_then(serde_json::Value::as_u64)
-                .filter(|&u| u > 0 || path_stats_state.is_some() || timed_out);
+                .filter(|&u| scip_executed && (u > 0 || path_stats_state.is_some()));
             let aug_timed_out = sc
                 .and_then(|v| v.get("scip_aug_timed_out"))
                 .and_then(serde_json::Value::as_bool)

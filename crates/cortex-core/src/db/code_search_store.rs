@@ -223,19 +223,22 @@ pub fn query_code_db_cache_stamp(
 }
 
 /// RAII guard installing a bounded synchronous SQLite `progress_handler` deadline and clamped
-/// `busy_timeout` (`<= 50 ms`) on a connection, restoring prior deadline/timeout state on drop.
+/// `busy_timeout` (`<= 50 ms`, never widening tighter existing timeouts) on a connection, restoring
+/// prior deadline/timeout state on drop. When `deadline_opt` is `None`, the guard is a strict
+/// no-op and leaves any pre-existing `progress_handler` untouched.
 pub struct SqliteDeadlineGuard<'a> {
     conn: &'a Connection,
     deadline: Option<std::time::Instant>,
     restore_deadline: Option<std::time::Instant>,
     restore_busy_timeout_ms: Option<i64>,
+    max_busy_clamp: std::time::Duration,
 }
 
 const MAX_GUARD_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl<'a> SqliteDeadlineGuard<'a> {
     pub fn install(conn: &'a Connection, deadline_opt: Option<std::time::Instant>) -> Self {
-        Self::install_with_restore(conn, deadline_opt, None)
+        Self::install_with_restore_and_clamp(conn, deadline_opt, None, None)
     }
 
     pub(crate) fn install_with_restore(
@@ -243,30 +246,41 @@ impl<'a> SqliteDeadlineGuard<'a> {
         deadline_opt: Option<std::time::Instant>,
         restore_deadline: Option<std::time::Instant>,
     ) -> Self {
-        let restore_busy_timeout_ms = if let Some(deadline) = deadline_opt {
-            let prev_ms = if restore_deadline.is_none() {
-                Some(
-                    conn.query_row("PRAGMA busy_timeout;", [], |r| r.get::<_, i64>(0))
-                        .ok()
-                        .unwrap_or(5000),
-                )
+        Self::install_with_restore_and_clamp(conn, deadline_opt, restore_deadline, None)
+    }
+
+    fn install_with_restore_and_clamp(
+        conn: &'a Connection,
+        deadline_opt: Option<std::time::Instant>,
+        restore_deadline: Option<std::time::Instant>,
+        max_busy_clamp_override: Option<std::time::Duration>,
+    ) -> Self {
+        let (restore_busy_timeout_ms, max_busy_clamp) = if let Some(deadline) = deadline_opt {
+            let (prev_ms, ceiling) = if restore_deadline.is_none() {
+                let prev = conn
+                    .query_row("PRAGMA busy_timeout;", [], |r| r.get::<_, i64>(0))
+                    .ok()
+                    .unwrap_or(5000);
+                let prev_dur = std::time::Duration::from_millis(prev.max(0) as u64);
+                (Some(prev), prev_dur.min(MAX_GUARD_BUSY_TIMEOUT))
             } else {
-                None
+                (None, max_busy_clamp_override.unwrap_or(MAX_GUARD_BUSY_TIMEOUT))
             };
             let clamp = deadline
                 .saturating_duration_since(std::time::Instant::now())
-                .min(MAX_GUARD_BUSY_TIMEOUT);
+                .min(ceiling);
             let _ = conn.busy_timeout(clamp);
             conn.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
-            prev_ms
+            (prev_ms, ceiling)
         } else {
-            None
+            (None, MAX_GUARD_BUSY_TIMEOUT)
         };
         Self {
             conn,
             deadline: deadline_opt,
             restore_deadline,
             restore_busy_timeout_ms,
+            max_busy_clamp,
         }
     }
 
@@ -290,16 +304,24 @@ impl<'a> SqliteDeadlineGuard<'a> {
             Some(outer) => inner_deadline.min(outer),
             None => inner_deadline,
         };
-        Self::install_with_restore(self.conn, Some(effective), self.deadline)
+        Self::install_with_restore_and_clamp(
+            self.conn,
+            Some(effective),
+            self.deadline,
+            Some(self.max_busy_clamp),
+        )
     }
 }
 
 impl Drop for SqliteDeadlineGuard<'_> {
     fn drop(&mut self) {
+        if self.deadline.is_none() {
+            return;
+        }
         if let Some(restore) = self.restore_deadline {
             let clamp = restore
                 .saturating_duration_since(std::time::Instant::now())
-                .min(MAX_GUARD_BUSY_TIMEOUT);
+                .min(self.max_busy_clamp);
             let _ = self.conn.busy_timeout(clamp);
             self.conn
                 .progress_handler(1000, Some(move || std::time::Instant::now() >= restore));
@@ -1117,5 +1139,37 @@ mod tests {
             assert!(read_busy_ms(&conn) <= 30);
         }
         assert_eq!(read_busy_ms(&conn), 123);
+
+        // Tighter pre-existing busy_timeout (5ms) must never be widened by outer or inner guards.
+        conn.execute_batch("PRAGMA busy_timeout = 5;")
+            .expect("set tight busy_timeout");
+        {
+            let outer = SqliteDeadlineGuard::install(
+                &conn,
+                Some(Instant::now() + Duration::from_millis(40)),
+            );
+            assert_eq!(read_busy_ms(&conn), 5);
+            {
+                let _inner = SqliteDeadlineGuard::install_inner(
+                    &outer,
+                    Instant::now() + Duration::from_millis(2),
+                );
+                assert!(read_busy_ms(&conn) <= 2);
+            }
+            assert_eq!(read_busy_ms(&conn), 5);
+        }
+        assert_eq!(read_busy_ms(&conn), 5);
+
+        // A no-op guard (`deadline_opt = None`) must not clear a caller's active progress_handler.
+        conn.progress_handler(1, Some(|| true));
+        {
+            let _noop = SqliteDeadlineGuard::install(&conn, None);
+        }
+        let interrupted = conn.query_row("SELECT 1;", [], |r| r.get::<_, i64>(0));
+        assert!(
+            matches!(interrupted, Err(ref e) if is_sqlite_interrupted(e)),
+            "None-deadline guard drop must preserve pre-existing progress_handler, got {interrupted:?}"
+        );
+        conn.progress_handler(0, None::<fn() -> bool>);
     }
 }

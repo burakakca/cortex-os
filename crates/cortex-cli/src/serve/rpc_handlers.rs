@@ -666,7 +666,9 @@ pub(crate) fn execute_recall_context(
                     !scip_aug_timed_out,
                 )
                 .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
-            out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
+            if (!out.cache_hit && !out.chatter_abstained) || out.code_db_timed_out {
+                out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
+            }
             out.scip_aug_us = scip_aug_us;
             out.scip_aug_timed_out = scip_aug_timed_out;
             if remaining_code_budget.is_zero()
@@ -674,6 +676,9 @@ pub(crate) fn execute_recall_context(
             {
                 out.code_db_timed_out = true;
                 out.code_db_timeout_cause = Some(cause.as_str().to_string());
+                if out.code_db_latency_us == 0 {
+                    out.code_db_latency_us = scip_aug_us;
+                }
             }
             out
         }
@@ -3326,6 +3331,14 @@ mod tests {
         assert!(!ok_resp.scip_aug_timed_out);
         assert!(ok_resp.code_symbols_count >= 1);
         assert!(ok_resp.code_db_path_stats_state.is_some());
+
+        // 3. Repeating the filename query hits QueryLruCache and keeps code_db_latency_us == 0
+        //    even when prose augmentation runs, preventing cache hits from diluting SCIP percentiles.
+        let cached_resp =
+            execute_recall_context(&req, &sess, &normal_state).expect("cached recall");
+        assert!(cached_resp.cache_hit);
+        assert_eq!(cached_resp.code_db_latency_us, 0);
+        assert!(cached_resp.code_db_path_stats_state.is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

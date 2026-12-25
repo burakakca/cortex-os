@@ -344,13 +344,17 @@ impl Drop for PooledConnection {
             }
 
             let (tc, sv) = if self.track_write_epoch {
-                // Clamp busy_timeout to zero during Drop so a fast-failed deadline checkout
-                // never stalls up to 5000 ms on an external exclusive lock while returning.
+                // `total_changes()` is connection-local and lock-free; read it before clamping
+                // `busy_timeout = 0` for `PRAGMA schema_version` so a busy error never returns
+                // a stale `total_changes()` to the idle pool.
+                let cur_tc = conn
+                    .query_row("SELECT total_changes();", [], |r| r.get::<_, i64>(0))
+                    .unwrap_or(self.checkout_total_changes);
                 let _ = conn.busy_timeout(Duration::ZERO);
-                let res = try_query_conn_mutation_counters(&conn);
+                let sv_res = conn.query_row("PRAGMA schema_version;", [], |r| r.get::<_, i64>(0));
                 let _ = conn.busy_timeout(Duration::from_millis(5000));
-                match res {
-                    Ok((cur_tc, cur_sv)) => {
+                match sv_res {
+                    Ok(cur_sv) => {
                         if cur_tc != self.checkout_total_changes
                             || cur_sv != self.checkout_schema_version
                         {
@@ -360,7 +364,7 @@ impl Drop for PooledConnection {
                     }
                     Err(_) => {
                         self.write_epoch.fetch_add(1, Ordering::Release);
-                        (self.checkout_total_changes, self.checkout_schema_version)
+                        (cur_tc, self.checkout_schema_version)
                     }
                 }
             } else {
@@ -618,19 +622,22 @@ impl SqlitePool {
                         apply_connection_init_hook(&conn)?;
                     }
                 }
-                let checkout_sv = if self.track_write_epoch {
+                let (checkout_tc, checkout_sv) = if self.track_write_epoch {
+                    let cur_tc = conn
+                        .query_row("SELECT total_changes();", [], |r| r.get::<_, i64>(0))
+                        .unwrap_or(tc);
                     let sv_res = {
                         let _dl_guard =
                             code_search_store::SqliteDeadlineGuard::install(&conn, deadline_opt);
                         conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))
                     };
                     match sv_res {
-                        Ok(v) => v,
+                        Ok(v) => (cur_tc, v),
                         Err(err) if code_search_store::is_sqlite_interrupted_or_busy(&err) => {
                             {
                                 let mut g =
                                     self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                g.idle.push((conn_id, tc, sv, file_id, conn));
+                                g.idle.push((conn_id, cur_tc, sv, file_id, conn));
                             }
                             slot_guard.disarm();
                             self.state.cvar.notify_one();
@@ -639,11 +646,18 @@ impl SqlitePool {
                         Err(err) => return Err(err),
                     }
                 } else {
-                    sv
+                    (tc, sv)
                 };
                 slot_guard.disarm();
                 return Ok(Some(
-                    self.wrap_connection(conn_id, is_in_memory, file_id, tc, checkout_sv, conn),
+                    self.wrap_connection(
+                        conn_id,
+                        is_in_memory,
+                        file_id,
+                        checkout_tc,
+                        checkout_sv,
+                        conn,
+                    ),
                 ));
             }
             if guard.total_created < guard.max_size {
@@ -1297,6 +1311,14 @@ mod tests {
         );
         let conn = pool.acquire().expect("initial checkout");
         let epoch_before = conn.pool_write_epoch();
+        // Commit a write on `conn` before the external exclusive lock starts so `total_changes()`
+        // advances prior to `PooledConnection::drop` hitting `SQLITE_BUSY` on `PRAGMA schema_version`.
+        conn.execute(
+            "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+             VALUES ('ns-pre', 'src/pre.rs', 'rust-analyzer cargo app 1.0 pre/fn_pre().', 'Function', 'fn_pre', 'shareable')",
+            [],
+        )
+        .expect("commit pre-lock write");
 
         // External connection grabs an exclusive DB lock that blocks readers and schema probes.
         let locker = Connection::open(&db_path).expect("open locker conn");
@@ -1366,14 +1388,35 @@ mod tests {
             .acquire_timeout(Duration::from_millis(200))
             .expect("post-unlock acquire ok")
             .expect("post-unlock handle available");
-        assert!(recovered.pool_write_epoch() >= epoch_before);
+        let epoch_after_drop = recovered.pool_write_epoch();
+        assert!(epoch_after_drop > epoch_before);
+        let live_tc: i64 = recovered
+            .query_row("SELECT total_changes();", [], |r| r.get(0))
+            .expect("read live total_changes");
+        assert_eq!(
+            recovered.checkout_total_changes(),
+            live_tc,
+            "busy drop must preserve total_changes() so the next read checkout does not bypass cache"
+        );
         let cnt: i64 = recovered
             .query_row("SELECT COUNT(*) FROM scip_symbols", [], |r| r.get(0))
             .expect("post-unlock query ok");
-        assert_eq!(cnt, 0);
+        assert_eq!(cnt, 1);
         assert_eq!(pool.dropped_poisoned_connections(), 0);
 
+        // Dropping this read-only checkout must NOT spuriously bump write_epoch a second time.
         drop(recovered);
+        let clean_next = pool
+            .acquire_timeout(Duration::from_millis(200))
+            .expect("clean next acquire")
+            .expect("clean next handle");
+        assert_eq!(
+            clean_next.pool_write_epoch(),
+            epoch_after_drop,
+            "read-only checkout after busy drop must not trigger a second write_epoch invalidation"
+        );
+
+        drop(clean_next);
         drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -302,10 +302,15 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     let top_k = req.top_k.max(1);
     let candidate_k = (top_k * 4).clamp(16, 64);
 
+    let pre_stamp_started =
+        (preacquired_code_conn.is_some() || code_pool_opt.is_some()).then(Instant::now);
     let (code_db_stamp, pre_stamp_cause) =
         crate::db::code_search_paths::query_code_db_cache_stamp_opt(
             preacquired_code_conn, code_pool_opt, req.namespace, code_db_budget,
         )?;
+    let pre_stamp_us = pre_stamp_started
+        .map(|s| s.elapsed().as_micros() as u64)
+        .unwrap_or(0);
 
     let snap = rcu.load_snapshot();
     let cache_gen = cache.recall_generation();
@@ -739,9 +744,17 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     if let Some(post_stamp) = post_stamp_opt {
         cache_key.code_db_stamp = Some(post_stamp);
     }
-    let code_db_latency_micros = code_started
-        .map(|s| s.elapsed().as_micros() as u64)
-        .unwrap_or(0);
+    let code_db_latency_micros = if scip_skipped {
+        0
+    } else if pre_stamp_cause.is_some() {
+        pre_stamp_us
+    } else {
+        pre_stamp_us.saturating_add(
+            code_started
+                .map(|s| s.elapsed().as_micros() as u64)
+                .unwrap_or(0),
+        )
+    };
     let chatter_abstained = include_revoked
         && is_confident_chatter
         && active_hits.is_empty()
