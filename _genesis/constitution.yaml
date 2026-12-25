@@ -38,7 +38,7 @@ axioms:
     weight: 0.97
     review_horizon_days: 180
   - id: "AX-004"
-    statement: "Enforce #![forbid(unsafe_code)] outside crates/cortex-sys, preserve CommandInitPolicy zero-DB/zero-model tiers, zero static stop-word lexicons, bounded I/O, queues, and token budgets, and non-test modularity ceilings (<= 500/800 LOC)."
+    statement: "Enforce #![forbid(unsafe_code)] outside crates/cortex-sys, preserve CommandInitPolicy zero-DB/zero-model tiers, zero static stop-word lexicons, bounded I/O, queues, and token budgets, and Structural Rust Modularity v2 (clippy::cognitive_complexity <= 35, cohesive <= 750/1,200 non-test file LOC, <= 100/150 prod fn LOC ratchet)."
     reversibility: "one_way_door"
     weight: 0.96
     review_horizon_days: 180

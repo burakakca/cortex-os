@@ -43,13 +43,13 @@
   "hierarchy": [
     "repo:minimal"
   ],
-  "constitution_blake3": "4ab5bc397e43cf16f6f8c44194560923826a13f565b7755577c7249eb54775e4",
+  "constitution_blake3": "61af139b3345fc21ecf237481ab7ef81d05184c343802b263f910ce0ac876c43",
   "rules_blake3": {
     "raw-sql-ban.yml": "e080faecee4d33a0c98f747e55606fa0b1a2a6f77c83bf77d48a35afe1029812",
     "repo-dogfood-adrs.yml": "7062d5e419245c429b382f51b56423313acfbd9df055605ca08023dd55cc26a5"
   },
   "packs_blake3": {
-    "rust-governance-kernel.pack": "f4373f47e19e85b95c6b38140e77d9db7e54a2ce0413e1c8052b7c76b071cc50"
+    "rust-governance-kernel.pack": "43c4d39d97855ccf2681dfa9c36f6e7f3fd3a4354c44f0da91052334cfd4f262"
   },
-  "lock_blake3": "5e35f56830e69f13782ef4d8dd42c1ab1ca47564726d4bd7a9030301e093aa73"
+  "lock_blake3": "fe341dc3d435bc5bc62e45b07478de624b19353e05f218c89095b0156a5d33eb"
 }

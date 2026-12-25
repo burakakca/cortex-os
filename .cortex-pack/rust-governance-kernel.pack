@@ -57,7 +57,7 @@
     "Verify symlink ancestor chains, O_NOFOLLOW | O_NONBLOCK opens, fstat/UID checks, and parameterized SQL fail closed on error.",
     "Verify agents/subagents cannot self-approve PROVISIONAL promotions, sealed ADRs, policy lockfiles, or access grants without /dev/tty or SSHSIG.",
     "Verify cloud_llm remains fail-closed default and local_only memory, SCIP symbols, transcripts, and audit fields never leak.",
-    "Verify zero unsafe outside crates/cortex-sys, CommandInitPolicy zero-DB/zero-model tiers, bounded I/O/queues, and <= 500/800 non-test LOC modularity.",
+    "Verify zero unsafe outside crates/cortex-sys, CommandInitPolicy zero-DB/zero-model tiers, bounded I/O/queues, and Structural Rust Modularity v2 (clippy::cognitive_complexity <= 35, <= 750/1,200 non-test file LOC, <= 100/150 prod fn LOC ratchet).",
     "Verify N-1 compatibility across SQLite migrations, policy.lock.json v1.1/v1.2/v1.3 digests, managed.lock.json, and archived template hashes."
   ],
   "hop_templates": [],
@@ -258,5 +258,5 @@
       ]
     }
   ],
-  "blake3": "975ca6362dfe28477715e3673ed2ed86b4aa3c9695295fced631040eebb37f18"
+  "blake3": "74af771323a106331e196ab79f98739b599ac781f5f7f9e632500a77ac61e199"
 }

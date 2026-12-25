@@ -223,10 +223,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if git grep -En '(^|[^[:alnum:]_"])unsafe(\s*\{|\s+(fn|impl|trait|extern|mod)\b)' -- crates/cortex-core/src crates/cortex-admin/src crates/cortex-cli/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
+          UNSAFE_DIRS=()
+          for d in crates/*/src; do
+            if [ -d "${d}" ] && [ "${d}" != "crates/cortex-sys/src" ]; then
+              UNSAFE_DIRS+=("${d}")
+            fi
+          done
+          if [ "${#UNSAFE_DIRS[@]}" -eq 0 ]; then
+            echo "::error::UNSAFE_BOUNDARY_DISCOVERY_EMPTY: no non-sys crates/*/src directories found" >&2
+            exit 1
+          fi
+          unsafe_rc=0
+          unsafe_out="$(git grep -En '(^|[^[:alnum:]_"])unsafe(\s*\{|\s+(fn|impl|trait|extern|mod)\b)' -- "${UNSAFE_DIRS[@]}")" || unsafe_rc=$?
+          if [ "${unsafe_rc}" -ne 0 ] && [ "${unsafe_rc}" -ne 1 ]; then
+            echo "::error::zero-unsafe git grep failed (rc=${unsafe_rc})" >&2
+            exit 1
+          fi
+          if [ "${unsafe_rc}" -eq 0 ] && printf '%s\n' "${unsafe_out}" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
             echo "::error::UNSAFE_BOUNDARY_VIOLATION: unsafe code is strictly restricted to crates/cortex-sys" >&2
             exit 1
           fi
+          echo "zero-unsafe-boundary: OK (${#UNSAFE_DIRS[@]} crates scanned)"
 
   rust-linux-gnu:
     name: "Rust 1.100.0 (ubuntu-24.04, GNU + ORT)"
