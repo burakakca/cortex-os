@@ -10,10 +10,10 @@ use super::adr_cmd::short_nonce_hex;
 pub(super) use super::adr_sync_guard::AdrSyncOutcome;
 use super::adr_sync_guard::{
     CollisionVerdict, build_incoming_adr_snapshot, classify_adr_risk_flags,
-    downgrade_existing_verified_node_on_tx, evaluate_adr_stamp_collision_on_conn,
-    expire_stale_pending_promote_mutations, find_or_request_pending_promote_mutation,
-    finish_downgrade_post_commit, has_constitutional_risk_tag, record_adr_sync_approvals,
-    sync_adr_links_and_meta_post_commit, verify_stamped_body_blake3,
+    classify_existing_verified_risk_flags, downgrade_existing_verified_node_on_tx,
+    evaluate_adr_stamp_collision_on_conn, expire_stale_pending_promote_mutations,
+    find_or_request_pending_promote_mutation, finish_downgrade_post_commit,
+    record_adr_sync_approvals, sync_adr_links_and_meta_post_commit, verify_stamped_body_blake3,
 };
 use super::common::read_nofollow_utf8_bounded;
 use super::governance::{append_governance_audit_entry, resolve_events_db_path_for_conn};
@@ -238,7 +238,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
 
         match verdict {
             CollisionVerdict::InsertNew => {
-                let eff_rev = incoming.reversibility.unwrap_or(Reversibility::TwoWayDoor);
+                let eff_rev = incoming.reversibility.unwrap_or(Reversibility::OneWayDoor);
                 let node_type = parsed.frontmatter.node_type.unwrap_or(NodeType::Decision);
                 let (is_high_risk, is_constitutional) =
                     classify_adr_risk_flags(node_type, eff_rev, &incoming.risk_tags, None);
@@ -482,13 +482,13 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
             }
             verdict @ (CollisionVerdict::ExistingHumanVerifiedUnchanged(_)
             | CollisionVerdict::RestampHumanVerified { .. }) => {
-                let (existing, core_restamp, meta_only_restamp) = match verdict {
+                let (existing, is_restamp, core_restamp, meta_only_restamp) = match verdict {
                     CollisionVerdict::RestampHumanVerified {
                         existing,
                         core_changed,
-                    } => (existing, core_changed, !core_changed),
+                    } => (existing, true, core_changed, !core_changed),
                     CollisionVerdict::ExistingHumanVerifiedUnchanged(existing) => {
-                        (existing, false, false)
+                        (existing, false, false, false)
                     }
                     _ => unreachable!(),
                 };
@@ -518,11 +518,17 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                             &parsed.frontmatter.amends,
                             &existing_amends,
                         ));
-                let is_constitutional = existing.node_type == NodeType::Axiom
-                    || parsed.frontmatter.node_type == Some(NodeType::Axiom)
-                    || has_constitutional_risk_tag(&incoming.risk_tags);
-                let (authorized, verified_approvers, verified_vetoers) =
-                    match eval_authority(true, is_constitutional, existing_epistemic_differs) {
+                let (is_high_risk, is_constitutional) = classify_existing_verified_risk_flags(
+                    is_restamp,
+                    &incoming,
+                    parsed.frontmatter.node_type,
+                    &existing,
+                );
+                let (authorized, verified_approvers, verified_vetoers) = match eval_authority(
+                    is_high_risk,
+                    is_constitutional,
+                    existing_epistemic_differs,
+                ) {
                         Ok(tuple) => tuple,
                         Err(err_msg) => {
                             let veto_signers: Vec<String> = parsed

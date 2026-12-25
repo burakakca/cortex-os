@@ -685,16 +685,15 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
     let arch_val: Value = serde_json::from_slice(&arch_out.stdout).unwrap();
     assert_eq!(arch_val["stage_status"], "ARCHIVED");
 
-    // 4. `#2`: `adr stamp --staged --db` respects `quorum_one_way_door = 2` (stages PENDING, does NOT
-    //    unilaterally promote to HUMAN_VERIFIED) and fails closed (`EXIT 78`) on tampered `maintainers.toml`!
+    // 4. `adr stamp --staged --db` fails closed (`EXIT 78`) on unsigned team drafts (`ADR-20261225-4142C7`),
+    //    respects `quorum_one_way_door = 2` on 1-of-2 signed stamps (stages PENDING, never unilaterally
+    //    promotes to HUMAN_VERIFIED), and fails closed (`EXIT 78`) on tampered `maintainers.toml`!
     fs::create_dir_all(ws.join("docs/adr")).unwrap();
-    fs::write(
-        ws.join("docs/adr/001-quorum-adr.md"),
-        "---\nuid: \"ADR-Q2-001\"\ntitle: \"One Way Quorum ADR\"\nreversibility: \"one_way_door\"\nsensitivity: \"local_only\"\n---\n\nRequires 2 maintainers.\n",
-    )
-    .unwrap();
+    let quorum_adr_path = ws.join("docs/adr/001-quorum-adr.md");
+    let quorum_adr_raw = "---\nuid: \"ADR-Q2-001\"\ntitle: \"One Way Quorum ADR\"\nreversibility: \"one_way_door\"\nsensitivity: \"local_only\"\n---\n\nRequires 2 maintainers.\n";
+    fs::write(&quorum_adr_path, quorum_adr_raw).unwrap();
     assert!(Command::new("git").current_dir(&ws).args(["add", "docs/adr/001-quorum-adr.md"]).status().unwrap().success());
-    let stamp_out = run_cortex_pty_output(&[
+    let unsigned_stamp_out = run_cortex_pty_output(&[
         "adr",
         "stamp",
         "--staged",
@@ -703,9 +702,47 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
         "--db",
         &db_str,
     ]);
+    assert_eq!(
+        exit_of(&unsigned_stamp_out),
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+        "unsigned team adr stamp --staged --db must fail closed pre-TTY: {}",
+        String::from_utf8_lossy(&unsigned_stamp_out.stderr)
+    );
+    let unsigned_stderr = String::from_utf8_lossy(&unsigned_stamp_out.stderr);
+    assert!(
+        unsigned_stderr.contains("POLICY_TAMPER_DETECTED") && unsigned_stderr.contains("--signer"),
+        "expected POLICY_TAMPER_DETECTED + --signer hint, got: {unsigned_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&quorum_adr_path).unwrap(),
+        quorum_adr_raw,
+        "unsigned team adr stamp refusal must leave staged file untouched"
+    );
+    {
+        let pool = cortex_core::SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+        let conn = pool.acquire().unwrap();
+        assert!(
+            cortex_core::db::get_node_by_uid(&conn, "ADR-Q2-001").unwrap().is_none(),
+            "unsigned team adr stamp refusal must create zero SQLite nodes"
+        );
+    }
+
+    let stamp_out = run_cortex_pty_output(&[
+        "adr",
+        "stamp",
+        "--staged",
+        "--signer",
+        "alice",
+        "--sign-key",
+        &alice_key_str,
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+    ]);
     assert!(
         stamp_out.status.success(),
-        "adr stamp failed: {}",
+        "1-of-2 signed adr stamp failed: {}",
         String::from_utf8_lossy(&stamp_out.stderr)
     );
     {
@@ -715,7 +752,7 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
         assert_eq!(
             node.epistemic_status,
             EpistemicStatus::Provisional,
-            "single-user adr stamp --staged --db must NOT unilaterally promote when quorum_one_way_door=2"
+            "single-maintainer 1-of-2 adr stamp --staged --db must NOT unilaterally promote when quorum_one_way_door=2"
         );
     }
 

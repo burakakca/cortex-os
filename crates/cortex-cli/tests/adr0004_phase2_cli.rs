@@ -42,7 +42,6 @@ use cortex_cli::upgrade::{
 use cortex_core::adr_registry::{
     ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT, ADR_WARN_STALE_STATUS_PROSE,
 };
-use cortex_core::db::list_hitl_approvals_for_mutation;
 use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid};
 use cortex_core::{
     CortexEngine, EpistemicStatus, NewNode, NodeType, PolicyControls, PolicyTemplateKind,
@@ -1022,14 +1021,12 @@ pubkey = \"{alice_pub}\"
         assert_eq!(row.status, "REJECTED");
     }
 
-    // 4. Unsigned staged ADR at quorum 1 with `maintainers.toml` present MUST NOT unilaterally promote
-    //    via `local_human_tty`!
+    // 4. Unsigned staged ADR at quorum 1 with `maintainers.toml` present MUST fail closed pre-TTY
+    //    (`EXIT 78`, `POLICY_TAMPER_DETECTED`) under `ADR-20261225-4142C7` with zero DB/file writes!
     let unsigned_adr_rel = "docs/adr/ADR-0302.md";
-    fs::write(
-        team_ws.join(unsigned_adr_rel),
-        "---\nuid: ADR-0302\ntitle: Unsigned Team ADR\nreversibility: two_way_door\nsensitivity: shareable\n---\n\nUnsigned body.\n",
-    )
-    .unwrap();
+    let unsigned_adr_abs = team_ws.join(unsigned_adr_rel);
+    let unsigned_adr_raw = "---\nuid: ADR-0302\ntitle: Unsigned Team ADR\nreversibility: two_way_door\nsensitivity: shareable\n---\n\nUnsigned body.\n";
+    fs::write(&unsigned_adr_abs, unsigned_adr_raw).unwrap();
     run_git(&team_ws, &["add", unsigned_adr_rel]);
     let stamp_unsigned_team = run_cortex_pty_output(&[
         "adr",
@@ -1040,25 +1037,35 @@ pubkey = \"{alice_pub}\"
         "--db",
         &team_db_str,
     ]);
-    assert!(stamp_unsigned_team.status.success());
+    assert_eq!(
+        exit_of(&stamp_unsigned_team),
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+        "unsigned team ADR stamp with maintainers.toml (even quorum 1) must fail closed pre-TTY: {}",
+        String::from_utf8_lossy(&stamp_unsigned_team.stderr)
+    );
+    let unsigned_stamp_stderr = String::from_utf8_lossy(&stamp_unsigned_team.stderr);
+    assert!(
+        unsigned_stamp_stderr.contains("POLICY_TAMPER_DETECTED")
+            && unsigned_stamp_stderr.contains("--signer")
+            && unsigned_stamp_stderr.contains("--sign-key"),
+        "expected POLICY_TAMPER_DETECTED + --signer/--sign-key hint, got: {unsigned_stamp_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&unsigned_adr_abs).unwrap(),
+        unsigned_adr_raw,
+        "unsigned team ADR stamp refusal must leave staged Markdown file untouched"
+    );
     {
         let pool = cortex_core::SqlitePool::open_cortex_readonly(&team_db, 1).unwrap();
         let conn = pool.acquire().unwrap();
-        let node = get_node_by_uid(&conn, "ADR-0302").unwrap().unwrap();
-        assert_eq!(
-            node.epistemic_status,
-            EpistemicStatus::Provisional,
-            "unsigned ADR stamp with maintainers.toml (even quorum 1) must NEVER promote"
+        assert!(
+            get_node_by_uid(&conn, "ADR-0302").unwrap().is_none(),
+            "unsigned team ADR stamp refusal must create zero SQLite nodes"
         );
         let pending = cortex_core::db::nodes::list_pending_hitl_mutations(&conn, 10).unwrap();
-        let hitl_row = pending
-            .iter()
-            .find(|m| m.target_uid == "ADR-0302")
-            .expect("pending HITL mutation created");
-        let approvals = list_hitl_approvals_for_mutation(&conn, &hitl_row.mutation_id).unwrap();
         assert!(
-            approvals.iter().all(|a| a.reviewer_id != "local_human_tty"),
-            "unsigned local_human_tty approval must NEVER be recorded when maintainers.toml exists"
+            pending.iter().all(|m| m.target_uid != "ADR-0302"),
+            "unsigned team ADR stamp refusal must stage zero pending HITL mutations"
         );
     }
 

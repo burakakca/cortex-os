@@ -435,6 +435,22 @@ pub(super) fn classify_adr_risk_flags(
     (is_high_risk, is_constitutional)
 }
 
+pub(super) fn classify_existing_verified_risk_flags(
+    is_restamp: bool,
+    incoming: &IncomingAdrSnapshot,
+    parsed_node_type: Option<NodeType>,
+    existing: &NodeRecord,
+) -> (bool, bool) {
+    let existing_const = existing.epistemic_status == EpistemicStatus::Constitutional;
+    let (hr, is_const) = classify_adr_risk_flags(
+        parsed_node_type.unwrap_or(existing.node_type),
+        incoming.reversibility.unwrap_or(existing.reversibility),
+        &incoming.risk_tags,
+        Some((existing.node_type, existing.reversibility)),
+    );
+    (is_restamp || hr || existing_const, is_const || existing_const)
+}
+
 /// Reuse an existing `PENDING` `PROMOTE_TEACH_RULE` HITL mutation for `(namespace, uid, rev_seq)`
 /// only when every previously recorded approval is a `maintainer_sshsig` row matching
 /// `verified_approvers` and the ADR's current signature (`supersedes_uid IS NULL`); otherwise

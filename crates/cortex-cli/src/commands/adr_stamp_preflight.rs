@@ -7,9 +7,12 @@ use super::adr_review_card::{
     ADR_WARN_OMITTED_SENSITIVITY, GovernanceDigestBinding, PreStampStagedEntry,
     build_stamp_review_card_lines, verify_staged_adrs_and_governance_post_pin,
 };
-use super::adr_stamp_cmd::{enforce_solo_db_verdict_quorum, resolve_stamp_target_db};
+use super::adr_stamp_cmd::{
+    enforce_solo_db_verdict_quorum, preflight_stamp_db_and_events_nofollow,
+    resolve_stamp_target_db,
+};
 use super::adr_sync_guard::{
-    CollisionError, IncomingAdrSnapshot, build_incoming_adr_snapshot,
+    CollisionError, IncomingAdrSnapshot, build_incoming_adr_snapshot, classify_adr_risk_flags,
     preflight_db_collisions_readonly,
 };
 use super::common::compute_workspace_namespace_readonly;
@@ -46,6 +49,13 @@ fn is_64_ascii_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+struct PriorSealedState {
+    has_prior_stamp: bool,
+    is_vetoed: bool,
+    is_unchanged_team_denied: bool,
+    has_verified_team_approver: bool,
+}
+
 fn inspect_prior_sealed_state(
     raw_md: &str,
     parsed: &cortex_core::ParsedAdrDocument,
@@ -53,29 +63,46 @@ fn inspect_prior_sealed_state(
     maintainers: Option<&MaintainersRegistry>,
     policy_lock: Option<&PolicyLockfile>,
     now_iso: &str,
-) -> (bool, bool, bool) {
+) -> PriorSealedState {
     let fm = &parsed.frontmatter;
-    let sb = fm.stamped_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let cs = fm.cortex_stamp.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let sb = fm
+        .stamped_blake3
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cs = fm
+        .cortex_stamp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let has_valid_hex_stamp = match (sb, cs) {
         (Some(a), Some(b)) => {
             is_64_ascii_hex(a)
                 && is_64_ascii_hex(b)
-                && constant_time_eq(a.to_ascii_lowercase().as_bytes(), b.to_ascii_lowercase().as_bytes())
+                && constant_time_eq(
+                    a.to_ascii_lowercase().as_bytes(),
+                    b.to_ascii_lowercase().as_bytes(),
+                )
         }
         (Some(a), None) => is_64_ascii_hex(a),
         (None, Some(b)) => is_64_ascii_hex(b),
         (None, None) => false,
     };
-    if !has_valid_hex_stamp || fm.epistemic_status != Some(EpistemicStatus::HumanVerified) {
-        return (has_valid_hex_stamp, false, false);
+    let unverified = |has_prior_stamp: bool| PriorSealedState {
+        has_prior_stamp,
+        is_vetoed: false,
+        is_unchanged_team_denied: false,
+        has_verified_team_approver: false,
+    };
+    if !has_valid_hex_stamp {
+        return unverified(false);
     }
     let Some(stamp_raw) = sb.or(cs) else {
-        return (false, false, false);
+        return unverified(false);
     };
     let stamp_lower = stamp_raw.to_ascii_lowercase();
     if !verify_body_digest_matches(raw_md, &parsed.body, &stamp_lower) {
-        return (true, false, false);
+        return unverified(true);
     }
     let bound_digest = adr_frontmatter_signing_digest(fm, &stamp_lower);
     if let Some(claimed_bound) = fm
@@ -88,20 +115,18 @@ fn inspect_prior_sealed_state(
             bound_digest.as_bytes(),
         )
     {
-        return (true, false, false);
+        return unverified(true);
     }
 
     let Some(reg) = maintainers else {
-        return (true, false, false);
+        return unverified(true);
     };
-    let is_constitutional = fm.node_type == Some(NodeType::Axiom)
-        || fm
-            .risk_tags
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case("constitutional"));
-    let is_high_risk = fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
-        == Reversibility::OneWayDoor
-        || is_constitutional;
+    let (is_high_risk, is_constitutional) = classify_adr_risk_flags(
+        fm.node_type.unwrap_or(NodeType::Decision),
+        fm.reversibility.unwrap_or(Reversibility::OneWayDoor),
+        &fm.risk_tags,
+        None,
+    );
     let lock_floor = policy_lock
         .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
         .unwrap_or(1);
@@ -129,8 +154,29 @@ fn inspect_prior_sealed_state(
         now_iso,
     );
     let is_vetoed = audit.verdict.is_vetoed();
-    let is_unchanged_team_denied = !is_vetoed && !audit.verdict.is_approved();
-    (true, is_vetoed, is_unchanged_team_denied)
+    // Gate `has_verified_team_approver` on exact signature-preservation parity with
+    // `stamp_markdown_document_with_sig` so pre-signed files whose frontmatter defaults or
+    // canonical body hash would be rewritten (wiping signatures) fail closed pre-TTY instead.
+    let (fm_split_opt, raw_body_split) = crate::adr::split_markdown_frontmatter(raw_md);
+    let canonical_body_hash = blake3::hash(raw_body_split.trim().as_bytes())
+        .to_hex()
+        .to_string();
+    let stamp_preserves_signatures = fm_split_opt.is_some_and(|s| !s.trim().is_empty())
+        && constant_time_eq(canonical_body_hash.as_bytes(), stamp_lower.as_bytes())
+        && fm.uid.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        && fm.reversibility.is_some()
+        && fm.sensitivity.is_some();
+    let has_verified_team_approver =
+        !is_vetoed && !audit.verified_approvers.is_empty() && stamp_preserves_signatures;
+    let is_unchanged_team_denied = fm.epistemic_status == Some(EpistemicStatus::HumanVerified)
+        && !is_vetoed
+        && !audit.verdict.is_approved();
+    PriorSealedState {
+        has_prior_stamp: true,
+        is_vetoed,
+        is_unchanged_team_denied,
+        has_verified_team_approver,
+    }
 }
 
 fn extract_missing_one_way_sections(
@@ -311,7 +357,7 @@ pub(crate) fn preflight_and_lint_staged_adrs(
             ));
         }
 
-        let (has_prior_stamp, is_vetoed, is_unchanged_team_denied) = inspect_prior_sealed_state(
+        let prior = inspect_prior_sealed_state(
             &raw_item.raw_md,
             &parsed,
             &snapshot.uid,
@@ -320,7 +366,7 @@ pub(crate) fn preflight_and_lint_staged_adrs(
             now_iso,
         );
 
-        if fm.epistemic_status == Some(EpistemicStatus::HumanVerified) && !has_prior_stamp {
+        if fm.epistemic_status == Some(EpistemicStatus::HumanVerified) && !prior.has_prior_stamp {
             return Err((
                 ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
                 format!(
@@ -329,7 +375,7 @@ pub(crate) fn preflight_and_lint_staged_adrs(
                 ),
             ));
         }
-        if is_vetoed {
+        if prior.is_vetoed {
             return Err((
                 ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
                 format!(
@@ -343,12 +389,12 @@ pub(crate) fn preflight_and_lint_staged_adrs(
             f.severity == AdrLintSeverity::Error && f.code == "UNAPPROVED_EPISTEMIC_STATUS"
         });
         let eff_rev = snapshot.reversibility.unwrap_or(Reversibility::OneWayDoor);
-        let is_high_risk_frontmatter = eff_rev == Reversibility::OneWayDoor
-            || fm.node_type == Some(NodeType::Axiom)
-            || fm
-                .risk_tags
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case("constitutional"));
+        let (is_high_risk_frontmatter, _) = classify_adr_risk_flags(
+            fm.node_type.unwrap_or(NodeType::Decision),
+            eff_rev,
+            &fm.risk_tags,
+            None,
+        );
         let (missing_one_way_sections, has_steelman_section) =
             extract_missing_one_way_sections(&parsed.body, eff_rev);
 
@@ -359,8 +405,9 @@ pub(crate) fn preflight_and_lint_staged_adrs(
             sensitivity_was_omitted: fm.sensitivity.is_none(),
             has_steelman_section,
             missing_one_way_sections,
-            is_unchanged_team_denied,
+            is_unchanged_team_denied: prior.is_unchanged_team_denied,
             has_modified_sealed_error,
+            has_verified_team_approver: prior.has_verified_team_approver,
         });
     }
 
@@ -444,6 +491,7 @@ pub(crate) fn run_stamp_preseal_gate(
     }
 
     let target_db = resolve_stamp_target_db(explicit_db)?;
+    preflight_stamp_db_and_events_nofollow(&target_db)?;
     let human_tty =
         HumanTty::acquire_for_db("cortex adr stamp --staged", Some(&target_db)).map_err(|m| {
             (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), m)

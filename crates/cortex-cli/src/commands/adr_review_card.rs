@@ -81,6 +81,7 @@ pub(crate) struct PreStampStagedEntry {
     pub missing_one_way_sections: Vec<&'static str>,
     pub is_unchanged_team_denied: bool,
     pub has_modified_sealed_error: bool,
+    pub has_verified_team_approver: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
