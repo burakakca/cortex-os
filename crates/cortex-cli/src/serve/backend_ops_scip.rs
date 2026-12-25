@@ -192,6 +192,20 @@ fn run_startup_neural_warmup(
         });
 }
 
+/// Bound the prose-path augmentation sub-budget so optional filename resolution cannot starve
+/// post-embed SCIP symbol search while preserving explicit zero-budget timeout semantics.
+pub(super) fn compute_augment_prose_budget(effective_code_budget: Duration) -> Duration {
+    if effective_code_budget.is_zero() {
+        return Duration::ZERO;
+    }
+    let cap = if cfg!(debug_assertions) {
+        Duration::from_millis(60)
+    } else {
+        Duration::from_millis(10)
+    };
+    (effective_code_budget / 4).min(cap)
+}
+
 /// Supplement prose-fallback `BoostOnly` active paths with unambiguous file-leaf mentions
 /// (`serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) resolved strictly against egress-authorized
 /// `scip_symbols` rows, returning `(elapsed_micros, timeout_cause)` (`(0, None)` on fast-path skip).
@@ -225,13 +239,29 @@ pub(super) fn augment_prose_paths_from_scip(
     let started = Instant::now();
     let deadline = code_db_budget.and_then(|b| Instant::now().checked_add(b));
     let scip_lookup = {
-        let code_conn = match code_pool.acquire() {
-            Ok(conn) => conn,
-            Err(err) => {
-                let cause =
-                    is_sqlite_interrupted_or_busy(&err).then_some(CodeDbTimeoutCause::AcquireBusy);
-                return (started.elapsed().as_micros() as u64, cause);
-            }
+        let code_conn = match code_db_budget {
+            Some(b) => match code_pool.acquire_timeout(b) {
+                Ok(Some(conn)) => conn,
+                Ok(None) => {
+                    return (
+                        started.elapsed().as_micros() as u64,
+                        Some(CodeDbTimeoutCause::AcquireBusy),
+                    );
+                }
+                Err(err) => {
+                    let cause = is_sqlite_interrupted_or_busy(&err)
+                        .then_some(CodeDbTimeoutCause::AcquireBusy);
+                    return (started.elapsed().as_micros() as u64, cause);
+                }
+            },
+            None => match code_pool.acquire() {
+                Ok(conn) => conn,
+                Err(err) => {
+                    let cause = is_sqlite_interrupted_or_busy(&err)
+                        .then_some(CodeDbTimeoutCause::AcquireBusy);
+                    return (started.elapsed().as_micros() as u64, cause);
+                }
+            },
         };
         let _deadline_guard = SqliteDeadlineGuard::install(&code_conn, deadline);
         resolve_unambiguous_scip_paths_for_pool(
@@ -379,6 +409,24 @@ impl CortexCoreBackend {
             }
             res
         })
+    }
+
+    /// Trigger a non-blocking singleflight `PathStatsLruCache` warmup for an authenticated
+    /// workspace when its cache entry is cold, failing closed for non-`strictly_local` egress
+    /// unless the verified repository SCIP ceiling explicitly permits cloud-visible SCIP.
+    pub(crate) fn maybe_prewarm_workspace_path_stats(
+        &self,
+        namespace: &str,
+        egress_mode: &'static str,
+        verified_suppress_code_db: Option<bool>,
+    ) {
+        let Some(code_pool) = self.engine.code_pool() else {
+            return;
+        };
+        let allow_warm = egress_mode == "strictly_local" || verified_suppress_code_db == Some(false);
+        if allow_warm {
+            code_pool.spawn_path_stats_warmup_if_cold(namespace, egress_mode);
+        }
     }
 
     pub(crate) fn exec_on_listener_ready(&self, local_endpoint_verified: bool) {

@@ -3,16 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-use super::code_search::{
-    CodeContextSymbolHit, is_synthetic_rust_crate_placeholder, search_code_symbols,
-};
-use super::code_search_rank::{
-    CandidateCollector, SELECT_OUTGOING_RELS_SQL, TargetGroup, collect_outgoing_rels,
-};
+use super::code_search::is_synthetic_rust_crate_placeholder;
+use super::code_search_rank::{CandidateCollector, TargetGroup};
+pub use super::code_search_exact::lookup_scip_symbol_exact_or_query;
 pub(crate) use super::code_search_stats::{
     WorkspacePathStats, compute_workspace_path_index_for_pool, compute_workspace_path_index_only,
-    compute_workspace_path_stats, compute_workspace_path_stats_for_pool,
+    compute_workspace_path_stats,
 };
+#[cfg(test)]
+pub(crate) use super::code_search_stats::compute_workspace_path_stats_for_pool;
 use crate::retrieval::normalize_retrieval_egress;
 use rusqlite::{Connection, params};
 use std::collections::{HashSet, VecDeque};
@@ -208,7 +207,7 @@ pub(crate) fn query_symbols_for_indexed_active_paths(
     if indexed_active.is_empty() || max_total == 0 {
         return Ok(0);
     }
-    let mut stmt = conn.prepare(SELECT_EXPLICIT_FILE_SYMBOLS_SQL)?;
+    let mut stmt = conn.prepare_cached(SELECT_EXPLICIT_FILE_SYMBOLS_SQL)?;
     let sql_limit = if allow_test_symbols {
         max_total.clamp(2, 8) as i64
     } else {
@@ -278,7 +277,7 @@ pub(crate) fn query_symbols_for_explicit_path_files(
     if exact_file_paths.is_empty() || per_target_cap == 0 {
         return Ok(0);
     }
-    let mut stmt = conn.prepare(SELECT_EXPLICIT_FILE_SYMBOLS_SQL)?;
+    let mut stmt = conn.prepare_cached(SELECT_EXPLICIT_FILE_SYMBOLS_SQL)?;
     let sql_limit = if allow_test_symbols {
         per_target_cap.clamp(4, 16) as i64
     } else {
@@ -352,251 +351,6 @@ pub(crate) fn collect_explicit_path_candidates(
         )?;
     }
     Ok(added_total)
-}
-
-/// Look up an exact SCIP symbol (`symbol` or `display_name`) within `namespace` + `egress_mode`
-/// if provided, supplemented up to `limit` by token search on `concept`.
-pub fn lookup_scip_symbol_exact_or_query(
-    conn: &Connection,
-    namespace: &str,
-    egress_mode: &str,
-    scip_symbol_opt: Option<&str>,
-    concept: &str,
-    limit: usize,
-) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let effective_egress = normalize_retrieval_egress(egress_mode);
-    let mut hits = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Some(exact_sym) = scip_symbol_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        let overfetch = (limit.saturating_mul(4)).clamp(16, 64) as i64;
-        let mut prod_rows: Vec<RawSymbolRow> = Vec::new();
-        let mut test_rows: Vec<(RawSymbolRow, bool)> = Vec::new();
-        let mut candidate_seen: HashSet<(String, String)> = HashSet::new();
-
-        fn push_exact_candidate(
-            row: RawSymbolRow,
-            matched_by_symbol_uri: bool,
-            prod_rows: &mut Vec<RawSymbolRow>,
-            test_rows: &mut Vec<(RawSymbolRow, bool)>,
-            candidate_seen: &mut HashSet<(String, String)>,
-        ) {
-            let (ref file_path, ref symbol, ref kind, ref display_name, _) = row;
-            if is_synthetic_rust_crate_placeholder(symbol, display_name)
-                || crate::scip_prune::is_synthetic_rust_slice_impl_symbol(
-                    symbol,
-                    display_name,
-                    kind,
-                )
-                || !candidate_seen.insert((file_path.clone(), symbol.clone()))
-            {
-                return;
-            }
-            if crate::scip_prune::is_test_scip_symbol(file_path, symbol) {
-                test_rows.push((row, matched_by_symbol_uri));
-            } else {
-                prod_rows.push(row);
-            }
-        }
-
-        // 1. Indexed exact `symbol = ?3` lookup (`idx_scip_sym_ns_symbol`).
-        let mut by_sym_stmt = conn.prepare(
-            "SELECT file_path, symbol, kind, display_name, doc_summary
-             FROM scip_symbols
-             WHERE namespace = ?1
-               AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-               AND kind NOT IN ('Reference', 'Local', 'Parameter')
-               AND symbol NOT LIKE 'local %'
-               AND symbol NOT LIKE '%/impl#[%]'
-               AND symbol NOT LIKE '% impl#[%]'
-               AND symbol NOT LIKE 'impl#[%]'
-               AND NOT (lower(display_name) = 'crate'
-                 AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
-               AND symbol = ?3
-             ORDER BY rowid ASC
-             LIMIT ?4",
-        )?;
-        for row in by_sym_stmt.query_map(
-            params![namespace, effective_egress, exact_sym, overfetch],
-            read_symbol_row,
-        )? {
-            push_exact_candidate(
-                row?,
-                true,
-                &mut prod_rows,
-                &mut test_rows,
-                &mut candidate_seen,
-            );
-        }
-
-        // 2. Exact `display_name = ?3` lookup (skipped when Step 1 already matched a symbol URI
-        //    or when `exact_sym` is a full SCIP scheme URI; orders non-test paths ahead of test
-        //    paths before `LIMIT` and scopes FTS5 strictly to `display_name`).
-        let is_scip_uri_scheme =
-            exact_sym.starts_with("rust-analyzer ") || exact_sym.starts_with("scip-");
-        if prod_rows.is_empty() && test_rows.is_empty() && !is_scip_uri_scheme {
-            let has_fts: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scip_symbols_fts')",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            let fts_query_opt = if has_fts {
-                super::code_search_rank::build_combined_fts5_query(
-                    &[exact_sym.to_string()],
-                    |_| false,
-                )
-                .map(|q| format!("display_name : ({q})"))
-            } else {
-                None
-            };
-            macro_rules! test_order_sql {
-                ($fp:literal, $sym:literal) => {
-                    concat!(
-                        "CASE WHEN (lower(", $fp, ") LIKE 'tests/%' OR lower(", $fp, ") LIKE '%/tests/%'",
-                        " OR lower(", $fp, ") LIKE '__tests__/%' OR lower(", $fp, ") LIKE '%/__tests__/%'",
-                        " OR lower(", $fp, ") LIKE 'tests.%' OR lower(", $fp, ") LIKE '%/tests.%'",
-                        " OR lower(", $fp, ") LIKE 'test.%' OR lower(", $fp, ") LIKE '%/test.%'",
-                        " OR lower(", $fp, ") LIKE '%\\_test.%' ESCAPE '\\' OR lower(", $fp, ") LIKE '%\\_tests.%' ESCAPE '\\'",
-                        " OR lower(", $fp, ") LIKE '%.test.%' OR lower(", $fp, ") LIKE '%.spec.%'",
-                        " OR lower(", $sym, ") LIKE '%/tests/%' OR lower(", $sym, ") LIKE '% tests/%' OR lower(", $sym, ") LIKE '%::tests::%'",
-                        ") THEN 1 ELSE 0 END ASC"
-                    )
-                };
-            }
-            if let Some(fts_query) = fts_query_opt {
-                let mut by_fts_dn_stmt = conn.prepare(concat!(
-                    "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
-                     FROM scip_symbols_fts f
-                     JOIN scip_symbols s ON s.rowid = f.rowid
-                     WHERE f.scip_symbols_fts MATCH ?1
-                       AND s.namespace = ?2
-                       AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
-                       AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
-                       AND s.symbol NOT LIKE 'local %'
-                       AND s.symbol NOT LIKE '%/impl#[%]'
-                       AND s.symbol NOT LIKE '% impl#[%]'
-                       AND s.symbol NOT LIKE 'impl#[%]'
-                       AND NOT (lower(s.display_name) = 'crate'
-                         AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
-                       AND s.display_name = ?4
-                     ORDER BY ",
-                    test_order_sql!("s.file_path", "s.symbol"),
-                    ", s.rowid ASC LIMIT ?5",
-                ))?;
-                for row in by_fts_dn_stmt.query_map(
-                    params![&fts_query, namespace, effective_egress, exact_sym, overfetch],
-                    read_symbol_row,
-                )? {
-                    push_exact_candidate(
-                        row?,
-                        false,
-                        &mut prod_rows,
-                        &mut test_rows,
-                        &mut candidate_seen,
-                    );
-                }
-            } else {
-                let mut by_dn_stmt = conn.prepare(concat!(
-                    "SELECT file_path, symbol, kind, display_name, doc_summary
-                     FROM scip_symbols
-                     WHERE namespace = ?1
-                       AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-                       AND kind NOT IN ('Reference', 'Local', 'Parameter')
-                       AND symbol NOT LIKE 'local %'
-                       AND symbol NOT LIKE '%/impl#[%]'
-                       AND symbol NOT LIKE '% impl#[%]'
-                       AND symbol NOT LIKE 'impl#[%]'
-                       AND NOT (lower(display_name) = 'crate'
-                         AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
-                       AND display_name = ?3
-                     ORDER BY ",
-                    test_order_sql!("file_path", "symbol"),
-                    ", rowid ASC LIMIT ?4",
-                ))?;
-                for row in by_dn_stmt.query_map(
-                    params![namespace, effective_egress, exact_sym, overfetch],
-                    read_symbol_row,
-                )? {
-                    push_exact_candidate(
-                        row?,
-                        false,
-                        &mut prod_rows,
-                        &mut test_rows,
-                        &mut candidate_seen,
-                    );
-                }
-            }
-        }
-
-        let explicit_test_intent = crate::scip_prune::analyze_code_search_query(concept, &[])
-            .allow_test_symbols
-            || crate::scip_prune::is_test_scip_symbol(exact_sym, exact_sym);
-
-        let mut selected: Vec<RawSymbolRow> = Vec::with_capacity(limit);
-        for row in prod_rows.into_iter().take(limit) {
-            selected.push(row);
-        }
-        if selected.len() < limit {
-            let allow_bare_test_fallback = selected.is_empty();
-            for (row, matched_by_uri) in test_rows {
-                if selected.len() >= limit {
-                    break;
-                }
-                if explicit_test_intent || matched_by_uri || allow_bare_test_fallback {
-                    selected.push(row);
-                }
-            }
-        }
-
-        if !selected.is_empty() {
-            let mut rel_stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL)?;
-            for (file_path, symbol, kind, display_name, doc_summary) in selected {
-                if !seen.insert((file_path.clone(), symbol.clone())) {
-                    continue;
-                }
-                let rels = collect_outgoing_rels(
-                    &mut rel_stmt,
-                    namespace,
-                    &file_path,
-                    &symbol,
-                    effective_egress,
-                )?;
-                hits.push(CodeContextSymbolHit {
-                    file_path,
-                    symbol,
-                    kind,
-                    display_name,
-                    doc_summary,
-                    outgoing_relations: rels,
-                });
-            }
-        }
-    }
-
-    if hits.len() < limit {
-        let extra = search_code_symbols(
-            conn,
-            namespace,
-            effective_egress,
-            concept,
-            limit - hits.len(),
-        )?;
-        for item in extra {
-            if seen.insert((item.file_path.clone(), item.symbol.clone())) {
-                hits.push(item);
-                if hits.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(hits)
 }
 
 fn resolve_unambiguous_scip_paths_from_stats(
@@ -700,12 +454,22 @@ pub(crate) fn query_code_db_cache_stamp_opt(
         let _guard = crate::SqliteDeadlineGuard::install(conn, deadline_opt);
         super::code_search_store::query_code_db_cache_stamp_for_pool(conn, namespace)
     } else if let Some(pool) = code_pool_opt {
-        let conn = match pool.acquire() {
-            Ok(c) => c,
-            Err(err) if is_sqlite_interrupted_or_busy(&err) => {
-                return Ok((None, Some(CodeDbTimeoutCause::AcquireBusy)));
-            }
-            Err(err) => return Err(err),
+        let conn = match deadline_opt {
+            Some(dl) => match pool.acquire_timeout(dl.saturating_duration_since(std::time::Instant::now())) {
+                Ok(Some(c)) => c,
+                Ok(None) => return Ok((None, Some(CodeDbTimeoutCause::AcquireBusy))),
+                Err(err) if is_sqlite_interrupted_or_busy(&err) => {
+                    return Ok((None, Some(CodeDbTimeoutCause::AcquireBusy)));
+                }
+                Err(err) => return Err(err),
+            },
+            None => match pool.acquire() {
+                Ok(c) => c,
+                Err(err) if is_sqlite_interrupted_or_busy(&err) => {
+                    return Ok((None, Some(CodeDbTimeoutCause::AcquireBusy)));
+                }
+                Err(err) => return Err(err),
+            },
         };
         let _guard = crate::SqliteDeadlineGuard::install(&conn, deadline_opt);
         super::code_search_store::query_code_db_cache_stamp_for_pool(&conn, namespace)
@@ -729,6 +493,7 @@ pub(crate) type PostEmbedScipLookupResult = (
     Option<super::code_search_store::CodeDbTimeoutCause>,
     bool,
     Option<super::code_search_store::CodeDbCacheStamp>,
+    Option<super::code_search_store::PathStatsCacheState>,
 );
 
 /// Execute post-embed SCIP symbol search, acquiring a pooled connection only for the SQLite
@@ -750,44 +515,178 @@ pub(crate) fn run_post_embed_scip_lookup(
         is_sqlite_interrupted_or_busy,
     };
     if preacquired.is_none() && code_pool_opt.is_none() {
-        return Ok((Vec::new(), None, true, None));
+        return Ok((Vec::new(), None, true, None, None));
     }
     if deadline_opt.is_some_and(|dl| std::time::Instant::now() >= dl) {
-        return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false, None));
+        return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false, None, None));
     }
     if let Some(conn) = preacquired {
-        let (hits, cause, complete) =
+        let (hits, cause, complete, cache_state) =
             super::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed(
                 conn, namespace, effective_egress, query, active_paths, limit, deadline_opt,
             )?;
-        Ok((hits, cause, complete, None))
+        Ok((hits, cause, complete, None, cache_state))
     } else if let Some(pool) = code_pool_opt {
-        let conn = match pool.acquire() {
-            Ok(c) => c,
-            Err(err) if is_sqlite_interrupted_or_busy(&err) => {
-                return Ok((Vec::new(), Some(CodeDbTimeoutCause::AcquireBusy), false, None));
-            }
-            Err(err) => return Err(err),
+        let conn = match deadline_opt {
+            Some(dl) => match pool.acquire_timeout(dl.saturating_duration_since(std::time::Instant::now())) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return Ok((Vec::new(), Some(CodeDbTimeoutCause::AcquireBusy), false, None, None));
+                }
+                Err(err) if is_sqlite_interrupted_or_busy(&err) => {
+                    return Ok((Vec::new(), Some(CodeDbTimeoutCause::AcquireBusy), false, None, None));
+                }
+                Err(err) => return Err(err),
+            },
+            None => match pool.acquire() {
+                Ok(c) => c,
+                Err(err) if is_sqlite_interrupted_or_busy(&err) => {
+                    return Ok((Vec::new(), Some(CodeDbTimeoutCause::AcquireBusy), false, None, None));
+                }
+                Err(err) => return Err(err),
+            },
         };
         let post_stamp = {
             let _guard = crate::SqliteDeadlineGuard::install(&conn, deadline_opt);
             match super::code_search_store::query_code_db_cache_stamp_for_pool(&conn, namespace) {
                 Ok(stamp) => stamp,
                 Err(err) if is_sqlite_interrupted(&err) => {
-                    return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false, None));
+                    return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false, None, None));
                 }
                 Err(err) if is_sqlite_busy_or_locked(&err) => {
-                    return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedBusy), false, None));
+                    return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedBusy), false, None, None));
                 }
                 Err(err) => return Err(err),
             }
         };
-        let (hits, cause, complete) =
+        let (hits, cause, complete, cache_state) =
             super::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed(
                 &conn, namespace, effective_egress, query, active_paths, limit, deadline_opt,
             )?;
-        Ok((hits, cause, complete, Some(post_stamp)))
+        Ok((hits, cause, complete, Some(post_stamp), cache_state))
     } else {
-        Ok((Vec::new(), None, true, None))
+        Ok((Vec::new(), None, true, None, None))
     }
+}
+
+pub(super) fn effective_sql_fetch_cap(
+    ctx: &super::code_search::CodeSearchCtx<'_>,
+    max_add: usize,
+    seen_len: usize,
+) -> i64 {
+    let min_cap = max_add.saturating_add(seen_len);
+    if ctx.spec.needs_candidate_overfetch() {
+        ctx.sql_candidate_cap.max(min_cap) as i64
+    } else {
+        min_cap.max(16) as i64
+    }
+}
+
+pub(super) fn run_secondary_prose_fts(
+    stmt: &mut rusqlite::Statement<'_>,
+    fts_expr: &str,
+    secondary_tokens: &[String],
+    ctx: &super::code_search::CodeSearchCtx<'_>,
+    max_add: usize,
+    collector: &mut CandidateCollector,
+) -> rusqlite::Result<usize> {
+    if max_add == 0 || secondary_tokens.len() < 2 {
+        return Ok(0);
+    }
+    let fetch_cap = effective_sql_fetch_cap(ctx, max_add, collector.seen_len());
+    let rows = stmt
+        .query_map(
+            params![fts_expr, ctx.namespace, ctx.effective_egress, fetch_cap],
+            read_symbol_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    const PER_FILE_SECONDARY_SOFT_CAP: usize = 4;
+    let mut added = 0usize;
+    let mut per_file_added: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut overflow: Vec<RawSymbolRow> = Vec::new();
+    for (file_path, symbol, kind, display_name, doc_summary) in rows {
+        if added >= max_add {
+            break;
+        }
+        if !super::code_search::is_valid_scip_candidate_row(&symbol, &kind, &display_name, false) {
+            continue;
+        }
+        if !ctx.spec.passes_secondary_prose_coherence_with_symbol_df(
+            &file_path,
+            &symbol,
+            &display_name,
+            secondary_tokens,
+            &ctx.path_stats.ubiquitous_path_tokens,
+            &ctx.path_stats.ubiquitous_symbol_tokens,
+        ) {
+            continue;
+        }
+        let norm_fp = crate::util::lower_token(&normalize_rel_path(&file_path));
+        if per_file_added.get(&norm_fp).copied().unwrap_or(0) >= PER_FILE_SECONDARY_SOFT_CAP {
+            overflow.push((file_path, symbol, kind, display_name, doc_summary));
+            continue;
+        }
+        if collector.push_unique(
+            file_path,
+            symbol,
+            kind,
+            display_name,
+            doc_summary,
+            TargetGroup::SecondaryProse,
+        ) {
+            *per_file_added.entry(norm_fp).or_insert(0) += 1;
+            added += 1;
+        }
+    }
+    for (file_path, symbol, kind, display_name, doc_summary) in overflow {
+        if added >= max_add {
+            break;
+        }
+        if collector.push_unique(
+            file_path,
+            symbol,
+            kind,
+            display_name,
+            doc_summary,
+            TargetGroup::SecondaryProse,
+        ) {
+            added += 1;
+        }
+    }
+    Ok(added)
+}
+
+pub(super) fn run_like_candidates(
+    stmt: &mut rusqlite::Statement<'_>,
+    tokens: &[String],
+    ctx: &super::code_search::CodeSearchCtx<'_>,
+    max_add: usize,
+    collector: &mut CandidateCollector,
+) -> rusqlite::Result<usize> {
+    let mut added_total = 0usize;
+    for tok in tokens {
+        if added_total >= max_add {
+            break;
+        }
+        let remaining = max_add - added_total;
+        let pattern = format!("%{tok}%");
+        let fetch_cap = effective_sql_fetch_cap(ctx, remaining, collector.seen_len());
+        let rows = stmt
+            .query_map(
+                params![ctx.namespace, ctx.effective_egress, pattern, fetch_cap],
+                read_symbol_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        added_total += super::code_search::append_candidate_rows(
+            rows,
+            ctx,
+            TargetGroup::General,
+            remaining,
+            true,
+            collector,
+        );
+    }
+    Ok(added_total)
 }

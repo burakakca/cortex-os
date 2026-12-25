@@ -21,9 +21,7 @@ use crate::xml_envelope::{
     is_grant_item_visible_to_subagent, load_recall_grants_for_workspace_with_visibility,
     render_cortex_context_xml_with_report_for_query,
 };
-use cortex_core::{
-    RecallRequest, Sensitivity, execute_hybrid_recall_with_path_scope_budgeted_and_head,
-};
+use cortex_core::{RecallRequest, Sensitivity};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -106,6 +104,25 @@ impl CortexCoreBackend {
         preacquired_code_conn: Option<&cortex_core::db::PooledConnection>,
         code_db_budget: Option<Duration>,
     ) -> Result<BackendRecallOutput, String> {
+        self.recall_with_code_db_policy_budgeted_cache_opt(
+            params,
+            suppress_code_db,
+            include_standing_rules,
+            preacquired_code_conn,
+            code_db_budget,
+            true,
+        )
+    }
+
+    pub(crate) fn recall_with_code_db_policy_budgeted_cache_opt(
+        &self,
+        params: &BackendRecallParams,
+        suppress_code_db: bool,
+        include_standing_rules: bool,
+        preacquired_code_conn: Option<&cortex_core::db::PooledConnection>,
+        code_db_budget: Option<Duration>,
+        allow_cache_insert: bool,
+    ) -> Result<BackendRecallOutput, String> {
         let _fg_guard = self.foreground_activity.enter();
         self.sync_external_sqlite_wal()?;
         let effective_now = self
@@ -129,7 +146,7 @@ impl CortexCoreBackend {
             .then_some(preacquired_code_conn)
             .flatten();
         let decision_head = self.engine.decision_head();
-        let resp = execute_hybrid_recall_with_path_scope_budgeted_and_head(
+        let resp = cortex_core::retrieval::execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
             self.engine.cortex_pool(),
             code_pool_opt,
             effective_preacquired,
@@ -141,6 +158,7 @@ impl CortexCoreBackend {
             &core_req,
             &params.active_paths,
             params.path_scope_mode,
+            allow_cache_insert,
         )
         .map_err(|e| format!("cortex_core hybrid recall failed: {e}"))?;
         let snap = self.engine.rcu().load_snapshot();
@@ -357,8 +375,14 @@ impl CortexCoreBackend {
                 active_grants: Vec::new(),
             },
             code_db_latency_us: resp.code_db_latency_micros,
+            scip_aug_us: 0,
+            scip_aug_timed_out: false,
             code_db_timed_out: resp.code_db_timed_out,
             code_db_timeout_cause: resp.code_db_timeout_cause.map(|c| c.as_str().to_string()),
+            code_db_stats_complete: resp.code_db_stats_complete,
+            code_db_path_stats_state: resp
+                .code_db_path_stats_state
+                .map(|s| s.as_str().to_string()),
             cache_hit: resp.cache_hit,
             chatter_abstained: resp.chatter_abstained,
             node_wal_seqs,
@@ -601,6 +625,11 @@ pub(crate) fn execute_recall_context(
             }
         };
         if req.session_bootstrap {
+            cb.maybe_prewarm_workspace_path_stats(
+                &params.namespace,
+                session.effective_egress_mode,
+                Some(suppress_code_db),
+            );
             cb.recall_session_bootstrap(&params)
                 .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
         } else {
@@ -612,29 +641,37 @@ pub(crate) fn execute_recall_context(
             let code_pool_opt = (!suppress_code_db)
                 .then(|| cb.engine.code_pool())
                 .flatten();
+            let aug_budget =
+                super::backend_ops_scip::compute_augment_prose_budget(effective_code_budget);
             let (scip_aug_us, scip_aug_cause) = augment_prose_paths_from_scip(
                 code_pool_opt,
                 &session.canonical_workspace_root,
                 &mut params,
                 suppress_code_db,
-                Some(effective_code_budget),
+                Some(aug_budget),
             );
-            let remaining_code_budget = if scip_aug_cause.is_some() {
+            let scip_aug_timed_out = scip_aug_cause.is_some();
+            let remaining_code_budget = if effective_code_budget.is_zero() {
                 Duration::ZERO
             } else {
                 effective_code_budget.saturating_sub(Duration::from_micros(scip_aug_us))
             };
             let mut out = cb
-                .recall_with_code_db_policy_and_standing_rules_budgeted(
+                .recall_with_code_db_policy_budgeted_cache_opt(
                     &params,
                     suppress_code_db,
                     is_fresh_scoped_session,
                     None,
                     Some(remaining_code_budget),
+                    !scip_aug_timed_out,
                 )
                 .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
             out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
-            if let Some(cause) = scip_aug_cause {
+            out.scip_aug_us = scip_aug_us;
+            out.scip_aug_timed_out = scip_aug_timed_out;
+            if remaining_code_budget.is_zero()
+                && let Some(cause) = scip_aug_cause
+            {
                 out.code_db_timed_out = true;
                 out.code_db_timeout_cause = Some(cause.as_str().to_string());
             }
@@ -722,8 +759,12 @@ pub(crate) fn execute_recall_context(
         dedup_suppressed_tokens: saved_tokens,
         total_latency_us,
         code_db_latency_us: raw_out.code_db_latency_us,
+        scip_aug_us: raw_out.scip_aug_us,
+        scip_aug_timed_out: raw_out.scip_aug_timed_out,
         code_db_timed_out: raw_out.code_db_timed_out,
         code_db_timeout_cause: raw_out.code_db_timeout_cause,
+        code_db_stats_complete: raw_out.code_db_stats_complete,
+        code_db_path_stats_state: raw_out.code_db_path_stats_state,
         cache_hit: raw_out.cache_hit,
         chatter_abstained: raw_out.chatter_abstained,
     })
@@ -3145,6 +3186,146 @@ mod tests {
         let err = execute_recall_context(&mk_req("boot-tampered"), &parent_cloud, &state)
             .expect_err("tampered policy lock must fail closed");
         assert_eq!(err.0, "POLICY_TAMPER_DETECTED");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn augment_prose_budget_respects_zero_and_caps_nonzero_and_suppresses_cache_on_aug_timeout() {
+        assert_eq!(
+            crate::serve::backend_ops_scip::compute_augment_prose_budget(Duration::ZERO),
+            Duration::ZERO
+        );
+        assert_eq!(
+            crate::serve::backend_ops_scip::compute_augment_prose_budget(Duration::from_millis(40)),
+            Duration::from_millis(10)
+        );
+        let expected_large_cap = if cfg!(debug_assertions) {
+            Duration::from_millis(60)
+        } else {
+            Duration::from_millis(10)
+        };
+        assert_eq!(
+            crate::serve::backend_ops_scip::compute_augment_prose_budget(Duration::from_millis(
+                400
+            )),
+            expected_large_cap
+        );
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-aug-cap-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let cortex_home = base.join("cortex_home");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(&cortex_home).unwrap();
+        fs::write(ws.join("src/serve.rs"), "pub fn handle_rpc() {}\n").unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+
+        let mut c = cortex_core::build_constitution_from_template(
+            cortex_core::PolicyTemplateKind::Balanced,
+            Some("aug-cap"),
+        );
+        c.scip_sensitivity = Some(Sensitivity::Shareable);
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let lock = cortex_core::compute_policy_lock(
+            &ws_canon,
+            &cortex_core::PolicyControls::from_template(cortex_core::PolicyTemplateKind::Balanced),
+            &["org:aug-cap".into()],
+        )
+        .expect("lock");
+        cortex_core::write_policy_lock_nofollow(&ws_canon, &lock).unwrap();
+
+        let db_path = cortex_home.join("cortex.sqlite");
+        let code_db_path = cortex_home.join("cortex_code.sqlite");
+        let engine = Arc::new(
+            cortex_core::CortexEngine::open_with_embedder(
+                &db_path,
+                Some(&code_db_path),
+                None,
+                None,
+                2,
+                Arc::new(cortex_core::DeterministicEmbedder::default()),
+            )
+            .expect("open engine"),
+        );
+        let ns = "ws:aug-cap-test".to_string();
+        {
+            let cp = engine.code_pool().expect("code pool");
+            let conn = cp.acquire().expect("seed conn");
+            cortex_core::db::upsert_scip_symbol_for_namespace(
+                &conn,
+                &ns,
+                Sensitivity::Shareable,
+                &cortex_core::ScipSymbol {
+                    file_path: "src/serve.rs".to_string(),
+                    symbol: "rust-analyzer cargo app 1.0 serve/handle_rpc().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "handle_rpc".to_string(),
+                    doc_summary: Some("RPC entry".to_string()),
+                },
+            )
+            .expect("seed sym");
+        }
+
+        let backend = Arc::new(
+            crate::serve::CortexCoreBackend::new(Arc::clone(&engine))
+                .with_cortex_home(&cortex_home),
+        );
+        let sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ns,
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
+        };
+        let req = RecallContextRequest {
+            query: "check handle_rpc inside serve.rs".to_string(),
+            namespace: None,
+            token_budget: cortex_core::DEFAULT_HOOK_TOKEN_BUDGET,
+            session_id: None,
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+            session_bootstrap: false,
+        };
+
+        // 1. Zero code-DB budget triggers augment_timeout and MUST NOT cache the degraded response.
+        let zero_state = DaemonState::new(
+            DaemonConfig {
+                code_db_sub_budget: Duration::ZERO,
+                ..DaemonConfig::default()
+            },
+            Arc::clone(&backend) as Arc<dyn crate::serve::RecallBackend>,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let zero_resp =
+            execute_recall_context(&req, &sess, &zero_state).expect("zero-budget recall");
+        assert!(zero_resp.code_db_timed_out);
+        assert!(zero_resp.scip_aug_timed_out);
+        assert_eq!(
+            zero_resp.code_db_timeout_cause.as_deref(),
+            Some("augment_timeout")
+        );
+        assert_eq!(zero_resp.code_symbols_count, 0);
+
+        // 2. Identical query with normal budget misses QueryLruCache and returns SCIP hits + state.
+        let normal_state = DaemonState::new(
+            DaemonConfig::default(),
+            Arc::clone(&backend) as Arc<dyn crate::serve::RecallBackend>,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let ok_resp =
+            execute_recall_context(&req, &sess, &normal_state).expect("normal-budget recall");
+        assert!(
+            !ok_resp.cache_hit,
+            "timed-out augment recall must never poison QueryLruCache"
+        );
+        assert!(!ok_resp.code_db_timed_out);
+        assert!(!ok_resp.scip_aug_timed_out);
+        assert!(ok_resp.code_symbols_count >= 1);
+        assert!(ok_resp.code_db_path_stats_state.is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

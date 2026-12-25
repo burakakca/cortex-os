@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-const MAX_CONCURRENT_WARMUP_WORKERS: usize = 2;
+const MAX_CONCURRENT_WARMUP_WORKERS: usize = 3;
 const MAX_IN_FLIGHT_WARMUP_KEYS: usize = 16;
 const BG_WARMUP_DEADLINE: Duration = Duration::from_secs(15);
 const BG_CONN_BUSY_TIMEOUT_MS: u64 = 50;
@@ -584,6 +584,12 @@ pub(crate) fn spawn_path_stats_warmup(
         return;
     };
     let effective_egress = normalize_retrieval_egress(egress_mode);
+    if !mark_dirty_if_in_flight
+        && let Ok(stamp) = cache.read_witness_stamp()
+        && cache.has_ready_entry(&stamp.to_cache_key(namespace, effective_egress))
+    {
+        return;
+    }
     let key = (namespace.to_string(), effective_egress);
 
     {
@@ -1111,7 +1117,7 @@ mod tests {
 
         // Tight budgeted lookup returns immediately (non-blocking), triggers/reuses background warmup.
         let tight_deadline = Instant::now() + Duration::from_millis(8);
-        let (stats, _) = {
+        let (stats, _, _) = {
             let outer_guard =
                 crate::db::code_search_store::SqliteDeadlineGuard::install(&conn, Some(tight_deadline));
             compute_workspace_path_stats_for_pool_budgeted(&conn, ns, "cloud_llm", &outer_guard)
@@ -1125,7 +1131,7 @@ mod tests {
             "background warmup must finish and populate symbol_df_ready == true"
         );
         let t0 = Instant::now();
-        let (warm_stats, complete) = {
+        let (warm_stats, complete, warm_state) = {
             let outer_guard = crate::db::code_search_store::SqliteDeadlineGuard::install(
                 &conn,
                 Some(Instant::now() + Duration::from_millis(40)),
@@ -1134,6 +1140,7 @@ mod tests {
                 .expect("warm budgeted lookup")
         };
         assert!(complete);
+        assert_eq!(warm_state, crate::db::code_search_store::PathStatsCacheState::WarmReady);
         assert!(warm_stats.symbol_df_ready);
         assert!(warm_stats.ubiquitous_symbol_tokens.contains("verify"));
         assert!(
@@ -1173,7 +1180,7 @@ mod tests {
         }
         {
             let conn = med_pool.acquire().expect("med read");
-            let (hits, timed_out, stats_complete) =
+            let (hits, timed_out, stats_complete, _) =
                 crate::db::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed(
                     &conn,
                     ns_med,
@@ -1234,7 +1241,7 @@ mod tests {
         }
         {
             let conn = lg_pool.acquire().expect("lg read");
-            let (hits, timed_out, stats_complete) =
+            let (hits, timed_out, stats_complete, _) =
                 crate::db::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed(
                     &conn,
                     ns_lg,

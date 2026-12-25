@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::db::code_search_store::{
-    PathStatsCacheKey, SqliteDeadlineGuard, is_sqlite_interrupted,
+    PathStatsCacheKey, PathStatsCacheState, SqliteDeadlineGuard, is_sqlite_interrupted_or_busy,
 };
 use crate::retrieval::normalize_retrieval_egress;
 use rusqlite::{Connection, params};
@@ -47,8 +47,7 @@ const SELECT_DISTINCT_PATHS_STRICTLY_LOCAL_SQL: &str = "WITH RECURSIVE distinct_
      SELECT (SELECT MIN(file_path) FROM scip_symbols WHERE namespace = ?1 AND file_path > fp)
      FROM distinct_files WHERE fp IS NOT NULL
  )
- SELECT fp FROM distinct_files WHERE fp IS NOT NULL
- ORDER BY fp ASC";
+ SELECT fp FROM distinct_files WHERE fp IS NOT NULL";
 
 /// Loose index skip-scan over `idx_scip_sym_ns_sens(namespace, sensitivity, file_path)` for
 /// non-`strictly_local` (`cloud_llm`) egress (`public` union `shareable`, excluding `local_only`
@@ -68,8 +67,7 @@ const SELECT_DISTINCT_PATHS_CLOUD_LLM_SQL: &str = "WITH RECURSIVE
  )
  SELECT fp FROM pub_files WHERE fp IS NOT NULL
  UNION
- SELECT fp FROM shr_files WHERE fp IS NOT NULL
- ORDER BY fp ASC";
+ SELECT fp FROM shr_files WHERE fp IS NOT NULL";
 
 /// Covering scan over partial index `idx_scip_sym_def_df(namespace, sensitivity, kind, file_path,
 /// display_name, symbol)` for `strictly_local` egress (excludes references/locals/inline test
@@ -106,9 +104,13 @@ fn load_distinct_indexed_file_paths(
     } else {
         SELECT_DISTINCT_PATHS_CLOUD_LLM_SQL
     };
-    let mut stmt = conn.prepare(sql)?;
-    stmt.query_map(params![namespace], |row| row.get::<_, String>(0))?
-        .collect()
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut paths: Vec<String> = stmt
+        .query_map(params![namespace], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
 }
 
 fn compute_ubiquitous_symbol_tokens(
@@ -497,7 +499,7 @@ pub(crate) fn compute_workspace_path_index_for_pool(
     let stats = match compute_workspace_path_index_only(conn, namespace, effective_egress) {
         Ok(s) => Arc::new(s),
         Err(err) => {
-            if is_shared && is_sqlite_interrupted(&err) {
+            if is_shared && is_sqlite_interrupted_or_busy(&err) {
                 conn.trigger_path_stats_warmup(namespace, effective_egress);
             }
             return Err(err);
@@ -538,56 +540,81 @@ fn complete_stats_from_optional_partial(
 }
 
 /// Unbudgeted pool-cached variant of [`compute_workspace_path_stats`], always returning complete
-/// stats (`symbol_df_ready == true`). Upgrades any exact-key partial path-index entry in place
-/// without repeating the distinct-path skip-scan.
-pub(crate) fn compute_workspace_path_stats_for_pool(
+/// stats (`symbol_df_ready == true`) alongside the observed [`PathStatsCacheState`]. Upgrades any
+/// exact-key partial path-index entry in place without repeating the distinct-path skip-scan.
+pub(crate) fn compute_workspace_path_stats_for_pool_with_state(
     conn: &crate::db::PooledConnection,
     namespace: &str,
     egress_mode: &str,
-) -> rusqlite::Result<Arc<WorkspacePathStats>> {
+) -> rusqlite::Result<(Arc<WorkspacePathStats>, PathStatsCacheState)> {
     let effective_egress = normalize_retrieval_egress(egress_mode);
     let lookup = resolve_cache_lookup_state(conn, namespace, effective_egress)?;
     let partial_hit = match &lookup {
-        CacheLookupState::Bypass | CacheLookupState::TransientWitnessBusy => {
-            return Ok(Arc::new(compute_workspace_path_stats(
-                conn,
-                namespace,
-                effective_egress,
-            )?));
+        CacheLookupState::Bypass => {
+            return Ok((
+                Arc::new(compute_workspace_path_stats(
+                    conn,
+                    namespace,
+                    effective_egress,
+                )?),
+                PathStatsCacheState::Bypass,
+            ));
+        }
+        CacheLookupState::TransientWitnessBusy => {
+            return Ok((
+                Arc::new(compute_workspace_path_stats(
+                    conn,
+                    namespace,
+                    effective_egress,
+                )?),
+                PathStatsCacheState::WitnessBusy,
+            ));
         }
         CacheLookupState::Shared { key, .. } | CacheLookupState::PerConn { key, .. } => {
             match conn.path_stats_cache().get(key) {
-                Some(hit) if hit.symbol_df_ready => return Ok(hit),
+                Some(hit) if hit.symbol_df_ready => return Ok((hit, PathStatsCacheState::WarmReady)),
                 other => other,
             }
         }
     };
     let stats = complete_stats_from_optional_partial(conn, namespace, effective_egress, partial_hit)?;
     try_insert_validated(conn, lookup, &stats);
-    Ok(stats)
+    Ok((stats, PathStatsCacheState::ColdComplete))
 }
 
-/// Deadline-bounded pool-cached lookup returning `(stats, stats_complete)`.
+/// Unbudgeted pool-cached variant of [`compute_workspace_path_stats`], always returning complete
+/// stats (`symbol_df_ready == true`).
+#[cfg(test)]
+pub(crate) fn compute_workspace_path_stats_for_pool(
+    conn: &crate::db::PooledConnection,
+    namespace: &str,
+    egress_mode: &str,
+) -> rusqlite::Result<Arc<WorkspacePathStats>> {
+    compute_workspace_path_stats_for_pool_with_state(conn, namespace, egress_mode)
+        .map(|(stats, _)| stats)
+}
+
+/// Deadline-bounded pool-cached lookup returning `(stats, stats_complete, cache_state)`.
 ///
 /// Requires an active outer [`SqliteDeadlineGuard`] for `conn` so any tighter inline symbol-DF
 /// slice is statically bound to the caller's outer guard and can never leak a `progress_handler`.
 /// On a shared-witness cold miss for large workspaces, attempts a tightly scoped inline symbol-DF
 /// slice while preserving the outer deadline for the actual SCIP search; if the slice interrupts
-/// or remaining budget is tight, caches and returns the path-index entry (`stats_complete = false`)
-/// and spawns singleflight background warmup so subsequent calls hit complete stats in `O(1)`.
+/// or hits transient lock contention, caches and returns the path-index entry
+/// (`stats_complete = false`) and spawns singleflight background warmup.
 pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
     conn: &crate::db::PooledConnection,
     namespace: &str,
     egress_mode: &str,
     outer_guard: &SqliteDeadlineGuard<'_>,
-) -> rusqlite::Result<(Arc<WorkspacePathStats>, bool)> {
+) -> rusqlite::Result<(Arc<WorkspacePathStats>, bool, PathStatsCacheState)> {
     debug_assert!(
         outer_guard.is_for_connection(conn),
         "outer SqliteDeadlineGuard must belong to the same PooledConnection"
     );
     let Some(outer_deadline) = outer_guard.deadline() else {
-        return compute_workspace_path_stats_for_pool(conn, namespace, egress_mode)
-            .map(|stats| (stats, true));
+        return compute_workspace_path_stats_for_pool_with_state(conn, namespace, egress_mode)
+            .map(|(stats, state)| (stats, true, state));
     };
     let effective_egress = normalize_retrieval_egress(egress_mode);
     let lookup = resolve_cache_lookup_state(conn, namespace, effective_egress)?;
@@ -600,6 +627,7 @@ pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
                     effective_egress,
                 )?),
                 true,
+                PathStatsCacheState::Bypass,
             ));
         }
         CacheLookupState::TransientWitnessBusy => {
@@ -610,25 +638,27 @@ pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
             if !ready {
                 conn.trigger_path_stats_warmup(namespace, effective_egress);
             }
-            return Ok((Arc::new(path_only), false));
+            return Ok((Arc::new(path_only), false, PathStatsCacheState::WitnessBusy));
         }
         CacheLookupState::PerConn { key, .. } => {
             let partial_hit = match conn.path_stats_cache().get(key) {
-                Some(hit) if hit.symbol_df_ready => return Ok((hit, true)),
+                Some(hit) if hit.symbol_df_ready => {
+                    return Ok((hit, true, PathStatsCacheState::WarmReady));
+                }
                 other => other,
             };
             let stats =
                 complete_stats_from_optional_partial(conn, namespace, effective_egress, partial_hit)?;
             try_insert_validated(conn, lookup, &stats);
-            return Ok((stats, true));
+            return Ok((stats, true, PathStatsCacheState::ColdComplete));
         }
         CacheLookupState::Shared { key, .. } => {
             if let Some(hit) = conn.path_stats_cache().get(key) {
                 if hit.symbol_df_ready {
-                    return Ok((hit, true));
+                    return Ok((hit, true, PathStatsCacheState::WarmReady));
                 }
                 conn.trigger_path_stats_warmup(namespace, effective_egress);
-                return Ok((hit, false));
+                return Ok((hit, false, PathStatsCacheState::WarmPartial));
             }
         }
     }
@@ -636,7 +666,7 @@ pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
     let path_only = match compute_workspace_path_index_only(conn, namespace, effective_egress) {
         Ok(s) => s,
         Err(err) => {
-            if is_sqlite_interrupted(&err) {
+            if is_sqlite_interrupted_or_busy(&err) {
                 conn.trigger_path_stats_warmup(namespace, effective_egress);
             }
             return Err(err);
@@ -645,7 +675,7 @@ pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
     if path_only.symbol_df_ready {
         let stats = Arc::new(path_only);
         try_insert_validated(conn, lookup, &stats);
-        return Ok((stats, true));
+        return Ok((stats, true, PathStatsCacheState::ColdComplete));
     }
 
     let rem = outer_deadline.saturating_duration_since(Instant::now());
@@ -668,13 +698,13 @@ pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
                     ..path_only
                 });
                 try_insert_validated(conn, lookup, &full);
-                return Ok((full, true));
+                return Ok((full, true, PathStatsCacheState::ColdComplete));
             }
-            Err(err) if is_sqlite_interrupted(&err) => {
+            Err(err) if is_sqlite_interrupted_or_busy(&err) => {
                 let partial = Arc::new(path_only);
                 try_insert_validated(conn, lookup, &partial);
                 conn.trigger_path_stats_warmup(namespace, effective_egress);
-                return Ok((partial, false));
+                return Ok((partial, false, PathStatsCacheState::ColdPartial));
             }
             Err(err) => return Err(err),
         }
@@ -683,7 +713,7 @@ pub(crate) fn compute_workspace_path_stats_for_pool_budgeted(
     let partial = Arc::new(path_only);
     try_insert_validated(conn, lookup, &partial);
     conn.trigger_path_stats_warmup(namespace, effective_egress);
-    Ok((partial, false))
+    Ok((partial, false, PathStatsCacheState::ColdPartial))
 }
 
 #[cfg(test)]

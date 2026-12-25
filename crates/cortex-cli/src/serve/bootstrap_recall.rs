@@ -176,8 +176,12 @@ impl CortexCoreBackend {
             node_wal_seqs,
             node_clause_meta: HashMap::new(),
             code_db_latency_us: 0,
+            scip_aug_us: 0,
+            scip_aug_timed_out: false,
             code_db_timed_out: false,
             code_db_timeout_cause: None,
+            code_db_stats_complete: None,
+            code_db_path_stats_state: None,
             cache_hit: false,
             chatter_abstained: false,
         })

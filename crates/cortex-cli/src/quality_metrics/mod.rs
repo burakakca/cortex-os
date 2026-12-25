@@ -11,23 +11,27 @@
 #![forbid(unsafe_code)]
 
 pub mod hitl_stats;
+mod mcp;
 mod summarize;
 #[cfg(test)]
 mod tests;
+mod types;
 
 pub use hitl_stats::{UgateHitlStatsReport, query_ugate_hitl_stats_readonly};
+#[cfg(test)]
+pub(crate) use mcp::build_mcp_tool_metric_event;
+pub use mcp::record_mcp_tool_metric;
 pub use summarize::{
     RECALL_P95_ALERT_THRESHOLD_MS, ZERO_MCP_ADVISORY_MIN_RECALLS, summarize_metrics_file_nofollow,
     summarize_metrics_file_nofollow_with_options,
 };
+pub use types::{CodeDbTelemetry, QualityMetricEvent, QualityStatsReport};
 
 use crate::commands::common::{
     resolve_canonical_preserving_tail, resolve_cortex_home_dir, resolve_home_dir_opt,
 };
 use crate::harnesses::io_safe::HARNESS_O_NOFOLLOW;
 use crate::ipc::current_euid;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -38,153 +42,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const METRICS_JSONL_FILENAME: &str = "metrics.jsonl";
 pub const MAX_METRICS_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_READ_METRICS_LINES: usize = 50_000;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct QualityMetricEvent {
-    pub ts_unix: u64,
-    /// `"pre_invocation"`, `"pre_tool_use"`, `"stop"`, `"transcript_sync_completed"`, or `"mcp_tool"`.
-    pub event_kind: String,
-    pub harness: String,
-    pub latency_ms: f64,
-    #[serde(default)]
-    pub fastpath_skipped: bool,
-    #[serde(default)]
-    pub active_count: usize,
-    #[serde(default)]
-    pub revoked_count: usize,
-    #[serde(default)]
-    pub scip_count: usize,
-    #[serde(default)]
-    pub active_truncated: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub code_db_timed_out: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_db_timeout_cause: Option<String>,
-    #[serde(default)]
-    pub tokens_est: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub denied_rule_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_tool_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_violations: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_continue: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_sync_outcome: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_sync_detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_sync_accepted: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_sha: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QualityStatsReport {
-    pub metrics_path: String,
-    pub days: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter_build_version: Option<String>,
-    #[serde(default)]
-    pub excluded_other_builds: usize,
-    pub total_events: usize,
-    pub pre_invocation_calls: usize,
-    pub pre_invocation_fastpath_skips: usize,
-    pub fastpath_skip_rate: f64,
-    pub pre_invocation_abstentions: usize,
-    #[serde(default)]
-    pub pre_invocation_dedup_suppressed: usize,
-    #[serde(default)]
-    pub pre_invocation_ipc_errors: usize,
-    /// IPC error/timeout rate over non-skipped PreInvocation calls (`Step 6`).
-    #[serde(default)]
-    pub pre_invocation_ipc_error_rate: f64,
-    #[serde(default)]
-    pub pre_invocation_code_db_timeouts: usize,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub scip_timeout_causes: BTreeMap<String, usize>,
-    #[serde(default)]
-    pub pre_invocation_emitted: usize,
-    #[serde(default)]
-    pub pre_invocation_emitted_with_active: usize,
-    #[serde(default)]
-    pub pre_invocation_emitted_scip_only: usize,
-    #[serde(default)]
-    pub pre_invocation_emitted_revoked_only: usize,
-    #[serde(default)]
-    pub pre_invocation_offline_fallbacks: usize,
-    #[serde(default)]
-    pub pre_invocation_emitted_tokens_mean: f64,
-    #[serde(default)]
-    pub pre_invocation_outcomes: BTreeMap<String, usize>,
-    pub abstention_rate: f64,
-    pub active_truncation_rate: f64,
-    pub latency_ms_p50: f64,
-    pub latency_ms_p95: f64,
-    #[serde(default)]
-    pub pre_invocation_fastpath_latency_ms_p50: f64,
-    #[serde(default)]
-    pub pre_invocation_fastpath_latency_ms_p95: f64,
-    #[serde(default)]
-    pub pre_invocation_recall_latency_ms_p50: f64,
-    #[serde(default)]
-    pub pre_invocation_recall_latency_ms_p95: f64,
-    pub pre_tool_calls: usize,
-    pub pre_tool_denials: usize,
-    pub pre_tool_denial_rate: f64,
-    #[serde(default)]
-    pub pre_tool_latency_ms_p95: f64,
-    pub top_denial_rules: BTreeMap<String, usize>,
-    #[serde(default)]
-    pub stop_calls: usize,
-    #[serde(default)]
-    pub stop_continue_calls: usize,
-    #[serde(default)]
-    pub stop_violation_calls: usize,
-    #[serde(default)]
-    pub stop_total_violations: usize,
-    #[serde(default)]
-    pub stop_latency_ms_p95: f64,
-    #[serde(default)]
-    pub stop_outcomes: BTreeMap<String, usize>,
-    #[serde(default)]
-    pub stop_transcript_sync_outcomes: BTreeMap<String, usize>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stop_transcript_sync_details: BTreeMap<String, usize>,
-    #[serde(default)]
-    pub stop_transcript_sync_accepted_total: usize,
-    #[serde(default)]
-    pub transcript_sync_completed_calls: usize,
-    #[serde(default)]
-    pub transcript_sync_completed_outcomes: BTreeMap<String, usize>,
-    #[serde(default)]
-    pub transcript_sync_completed_accepted_total: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ugate_hitl_stats: Option<UgateHitlStatsReport>,
-    pub mcp_calls: usize,
-    #[serde(default)]
-    pub mcp_errors: usize,
-    #[serde(default)]
-    pub mcp_error_rate: f64,
-    #[serde(default)]
-    pub mcp_code_db_timeouts: usize,
-    #[serde(default)]
-    pub mcp_latency_ms_p50: f64,
-    #[serde(default)]
-    pub mcp_latency_ms_p95: f64,
-    pub mcp_tools_breakdown: BTreeMap<String, usize>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mcp_errors_breakdown: BTreeMap<String, usize>,
-    pub by_harness: BTreeMap<String, usize>,
-    pub alerts: Vec<String>,
-    #[serde(default)]
-    pub advisories: Vec<String>,
-}
 
 /// Shared sibling path for the rotated ring-buffer file (`metrics.jsonl` -> `metrics.jsonl.prev`).
 pub fn prev_metrics_path(path: &Path) -> PathBuf {
@@ -226,6 +83,11 @@ pub fn record_pre_tool_metric(harness: &str, latency_ms: f64, denied_rule_id: Op
         active_truncated: false,
         code_db_timed_out: false,
         code_db_timeout_cause: None,
+        code_db_latency_us: None,
+        scip_aug_us: None,
+        scip_aug_timed_out: false,
+        code_db_stats_complete: None,
+        code_db_path_stats_state: None,
         tokens_est: 0,
         denied_rule_id,
         mcp_tool_name: None,
@@ -285,6 +147,29 @@ pub fn record_pre_invocation_metric_with_code_db_cause(
     code_db_timed_out: bool,
     code_db_timeout_cause: Option<&str>,
 ) {
+    let code_db = CodeDbTelemetry {
+        timed_out: code_db_timed_out,
+        timeout_cause: code_db_timeout_cause.map(ToOwned::to_owned),
+        ..Default::default()
+    };
+    record_pre_invocation_metric_with_code_db_telemetry(
+        harness,
+        latency_ms,
+        fastpath_skipped,
+        outcome_kind,
+        xml_opt,
+        &code_db,
+    );
+}
+
+pub fn record_pre_invocation_metric_with_code_db_telemetry(
+    harness: &str,
+    latency_ms: f64,
+    fastpath_skipped: bool,
+    outcome_kind: &str,
+    xml_opt: Option<&str>,
+    code_db: &CodeDbTelemetry,
+) {
     let (active_count, revoked_count, scip_count, active_truncated, tokens_est) =
         xml_opt.map_or((0, 0, 0, false, 0), inspect_recall_xml_metrics);
     record_quality_metric_best_effort(QualityMetricEvent {
@@ -297,11 +182,17 @@ pub fn record_pre_invocation_metric_with_code_db_cause(
         revoked_count,
         scip_count,
         active_truncated,
-        code_db_timed_out,
-        code_db_timeout_cause: code_db_timed_out
-            .then_some(code_db_timeout_cause)
+        code_db_timed_out: code_db.timed_out,
+        code_db_timeout_cause: code_db
+            .timed_out
+            .then_some(code_db.timeout_cause.as_deref())
             .flatten()
             .map(ToOwned::to_owned),
+        code_db_latency_us: code_db.latency_us,
+        scip_aug_us: code_db.aug_us,
+        scip_aug_timed_out: code_db.aug_timed_out,
+        code_db_stats_complete: code_db.stats_complete,
+        code_db_path_stats_state: code_db.path_stats_state.clone(),
         tokens_est,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -360,6 +251,11 @@ pub fn record_stop_metric_with_detail(
         active_truncated: false,
         code_db_timed_out: false,
         code_db_timeout_cause: None,
+        code_db_latency_us: None,
+        scip_aug_us: None,
+        scip_aug_timed_out: false,
+        code_db_stats_complete: None,
+        code_db_path_stats_state: None,
         tokens_est: 0,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -393,6 +289,11 @@ pub fn record_transcript_sync_completed(
         active_truncated: false,
         code_db_timed_out: false,
         code_db_timeout_cause: None,
+        code_db_latency_us: None,
+        scip_aug_us: None,
+        scip_aug_timed_out: false,
+        code_db_stats_complete: None,
+        code_db_path_stats_state: None,
         tokens_est: 0,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -405,116 +306,6 @@ pub fn record_transcript_sync_completed(
         build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
         git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
     });
-}
-
-/// Build a `QualityMetricEvent` from an MCP `tools/call` JSON-RPC reply payload.
-pub(crate) fn build_mcp_tool_metric_event(
-    tool_name: &str,
-    reply: &serde_json::Value,
-    latency_ms: f64,
-) -> QualityMetricEvent {
-    let (
-        active_count,
-        revoked_count,
-        scip_count,
-        active_truncated,
-        tokens_est,
-        code_db_timed_out,
-        code_db_timeout_cause,
-    ) = if tool_name == "recall_context" {
-        let sc = reply.pointer("/result/structuredContent");
-        let text = reply
-            .pointer("/result/content/0/text")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let active = sc
-            .and_then(|v| v.get("matched_nodes"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize;
-        let revoked = sc
-            .and_then(|v| v.get("revoked_count"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize;
-        let scip = sc
-            .and_then(|v| v.get("code_symbols_count"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize;
-        let timed_out = sc
-            .and_then(|v| v.get("code_db_timed_out"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let timeout_cause = timed_out
-            .then(|| {
-                sc.and_then(|v| v.get("code_db_timeout_cause"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            })
-            .flatten();
-        let (_, _, _, trunc, tokens_est) = inspect_recall_xml_metrics(text);
-        (
-            active,
-            revoked,
-            scip,
-            active > 0 && trunc,
-            tokens_est,
-            timed_out,
-            timeout_cause,
-        )
-    } else {
-        (0, 0, 0, false, 0, false, None)
-    };
-    let denied_rule_id = reply
-        .get("error")
-        .filter(|e| !e.is_null())
-        .and_then(|e| {
-            e.pointer("/data/code")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    e.get("code")
-                        .and_then(serde_json::Value::as_i64)
-                        .map(|c| format!("jsonrpc_{c}"))
-                })
-                .or_else(|| Some("mcp_error".to_string()))
-        })
-        .or_else(|| {
-            reply
-                .pointer("/result/isError")
-                .and_then(serde_json::Value::as_bool)
-                .filter(|&is_err| is_err)
-                .map(|_| "mcp_tool_is_error".to_string())
-        });
-    QualityMetricEvent {
-        ts_unix: current_unix_secs(),
-        event_kind: "mcp_tool".to_string(),
-        harness: "mcp-stdio".to_string(),
-        latency_ms,
-        fastpath_skipped: false,
-        active_count,
-        revoked_count,
-        scip_count,
-        active_truncated,
-        code_db_timed_out,
-        code_db_timeout_cause,
-        tokens_est,
-        denied_rule_id,
-        mcp_tool_name: Some(tool_name.to_string()),
-        outcome_kind: None,
-        stop_violations: None,
-        stop_continue: None,
-        transcript_sync_outcome: None,
-        transcript_sync_detail: None,
-        transcript_sync_accepted: None,
-        build_version: Some(crate::CORTEX_BUILD_VERSION.to_string()),
-        git_sha: Some(crate::CORTEX_GIT_SHA.to_string()),
-    }
-}
-
-/// Best-effort local metric recorder for MCP `tools/call` dispatches (`mcp-stdio`).
-pub fn record_mcp_tool_metric(tool_name: &str, reply: &serde_json::Value, latency_ms: f64) {
-    record_quality_metric_best_effort(build_mcp_tool_metric_event(tool_name, reply, latency_ms));
 }
 
 pub fn current_unix_secs() -> u64 {

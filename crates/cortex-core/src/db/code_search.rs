@@ -8,9 +8,10 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 pub use crate::db::code_search_store::{
-    CodeDbCacheStamp, SCIP_SYMBOLS_FTS_DDL, ScipMetaRecord, bump_code_db_write_epoch,
-    ensure_scip_symbols_fts, get_scip_meta_for_namespace, query_code_db_cache_stamp,
-    query_code_db_cache_stamp_for_pool, upsert_scip_meta_for_namespace, upsert_scip_relationship,
+    CodeDbCacheStamp, CodeDbTimeoutCause, PathStatsCacheState, SCIP_SYMBOLS_FTS_DDL,
+    ScipMetaRecord, bump_code_db_write_epoch, ensure_scip_symbols_fts, get_scip_meta_for_namespace,
+    query_code_db_cache_stamp, query_code_db_cache_stamp_for_pool,
+    upsert_scip_meta_for_namespace, upsert_scip_relationship,
     upsert_scip_relationship_for_namespace, upsert_scip_symbol, upsert_scip_symbol_for_namespace,
 };
 
@@ -27,13 +28,13 @@ pub struct CodeContextSymbolHit {
     pub outgoing_relations: Vec<String>,
 }
 
-struct CodeSearchCtx<'a> {
-    namespace: &'a str,
-    effective_egress: &'a str,
-    sql_candidate_cap: usize,
-    norm_active: &'a [String],
-    spec: &'a crate::scip_prune::CodeSearchQuerySpec,
-    path_stats: &'a super::code_search_paths::WorkspacePathStats,
+pub(super) struct CodeSearchCtx<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) effective_egress: &'a str,
+    pub(super) sql_candidate_cap: usize,
+    pub(super) norm_active: &'a [String],
+    pub(super) spec: &'a crate::scip_prune::CodeSearchQuerySpec,
+    pub(super) path_stats: &'a super::code_search_paths::WorkspacePathStats,
 }
 
 /// Returns `true` when `(symbol, display_name)` is a synthetic Rust root-`crate` placeholder
@@ -44,7 +45,7 @@ pub(super) fn is_synthetic_rust_crate_placeholder(symbol: &str, display_name: &s
         && (symbol.starts_with("rust-analyzer ") || symbol.starts_with("scip-rust "))
 }
 
-fn is_valid_scip_candidate_row(
+pub(super) fn is_valid_scip_candidate_row(
     symbol: &str,
     kind: &str,
     display_name: &str,
@@ -56,7 +57,7 @@ fn is_valid_scip_candidate_row(
         && (allow_reference || !kind.eq_ignore_ascii_case("Reference"))
 }
 
-fn append_candidate_rows(
+pub(super) fn append_candidate_rows(
     rows: Vec<RawSymbolRow>,
     ctx: &CodeSearchCtx<'_>,
     group: TargetGroup,
@@ -126,15 +127,6 @@ fn append_candidate_rows(
     added
 }
 
-fn effective_sql_fetch_cap(ctx: &CodeSearchCtx<'_>, max_add: usize, seen_len: usize) -> i64 {
-    let min_cap = max_add.saturating_add(seen_len);
-    if ctx.spec.needs_candidate_overfetch() {
-        ctx.sql_candidate_cap.max(min_cap) as i64
-    } else {
-        min_cap.max(16) as i64
-    }
-}
-
 fn run_fts_candidates(
     stmt: &mut rusqlite::Statement<'_>,
     fts_expr: &str,
@@ -164,114 +156,12 @@ fn run_fts_candidates(
     ))
 }
 
-fn run_secondary_prose_fts(
-    stmt: &mut rusqlite::Statement<'_>,
-    fts_expr: &str,
-    secondary_tokens: &[String],
-    ctx: &CodeSearchCtx<'_>,
-    max_add: usize,
-    collector: &mut CandidateCollector,
-) -> rusqlite::Result<usize> {
-    if max_add == 0 || secondary_tokens.len() < 2 {
-        return Ok(0);
-    }
-    let fetch_cap = effective_sql_fetch_cap(ctx, max_add, collector.seen_len());
-    let rows = stmt
-        .query_map(
-            params![fts_expr, ctx.namespace, ctx.effective_egress, fetch_cap],
-            read_symbol_row,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    const PER_FILE_SECONDARY_SOFT_CAP: usize = 4;
-    let mut added = 0usize;
-    let mut per_file_added: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut overflow: Vec<RawSymbolRow> = Vec::new();
-    for (file_path, symbol, kind, display_name, doc_summary) in rows {
-        if added >= max_add {
-            break;
-        }
-        if !is_valid_scip_candidate_row(&symbol, &kind, &display_name, false) {
-            continue;
-        }
-        if !ctx.spec.passes_secondary_prose_coherence_with_symbol_df(
-            &file_path,
-            &symbol,
-            &display_name,
-            secondary_tokens,
-            &ctx.path_stats.ubiquitous_path_tokens,
-            &ctx.path_stats.ubiquitous_symbol_tokens,
-        ) {
-            continue;
-        }
-        let norm_fp = crate::util::lower_token(&normalize_rel_path(&file_path));
-        if per_file_added.get(&norm_fp).copied().unwrap_or(0) >= PER_FILE_SECONDARY_SOFT_CAP {
-            overflow.push((file_path, symbol, kind, display_name, doc_summary));
-            continue;
-        }
-        if collector.push_unique(
-            file_path,
-            symbol,
-            kind,
-            display_name,
-            doc_summary,
-            TargetGroup::SecondaryProse,
-        ) {
-            *per_file_added.entry(norm_fp).or_insert(0) += 1;
-            added += 1;
-        }
-    }
-    for (file_path, symbol, kind, display_name, doc_summary) in overflow {
-        if added >= max_add {
-            break;
-        }
-        if collector.push_unique(
-            file_path,
-            symbol,
-            kind,
-            display_name,
-            doc_summary,
-            TargetGroup::SecondaryProse,
-        ) {
-            added += 1;
-        }
-    }
-    Ok(added)
-}
-
-fn run_like_candidates(
-    stmt: &mut rusqlite::Statement<'_>,
-    tokens: &[String],
-    ctx: &CodeSearchCtx<'_>,
-    max_add: usize,
-    collector: &mut CandidateCollector,
-) -> rusqlite::Result<usize> {
-    let mut added_total = 0usize;
-    for tok in tokens {
-        if added_total >= max_add {
-            break;
-        }
-        let remaining = max_add - added_total;
-        let pattern = format!("%{tok}%");
-        let fetch_cap = effective_sql_fetch_cap(ctx, remaining, collector.seen_len());
-        let rows = stmt
-            .query_map(
-                params![ctx.namespace, ctx.effective_egress, pattern, fetch_cap],
-                read_symbol_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        added_total +=
-            append_candidate_rows(rows, ctx, TargetGroup::General, remaining, true, collector);
-    }
-    Ok(added_total)
-}
-
 pub use super::code_search_paths::lookup_scip_symbol_exact_or_query;
 use super::code_search_paths::{
     RawSymbolRow, active_path_boost_rank, collect_explicit_path_candidates,
-    compute_workspace_path_stats, compute_workspace_path_stats_for_pool, normalize_rel_path, query_symbols_for_indexed_active_paths,
-    read_symbol_row,
+    compute_workspace_path_stats, effective_sql_fetch_cap, normalize_rel_path,
+    query_symbols_for_indexed_active_paths, read_symbol_row, run_like_candidates,
+    run_secondary_prose_fts,
 };
 use super::code_search_rank::{
     CandidateCollector, TargetGroup, build_combined_fts5_query, hydrate_ranked_hits,
@@ -340,21 +230,31 @@ pub fn search_code_symbols_for_paths_pooled_budgeted(
     search_code_symbols_for_paths_pooled_budgeted_detailed(
         conn, namespace, egress_mode, raw_query, active_paths, limit, deadline_opt,
     )
-    .map(|(hits, cause, _)| (hits, cause.is_some()))
+    .map(|(hits, cause, _, _)| (hits, cause.is_some()))
 }
 
+pub type BudgetedCodeSearchResult = (
+    Vec<CodeContextSymbolHit>,
+    Option<super::code_search_store::CodeDbTimeoutCause>,
+    bool,
+    Option<super::code_search_store::PathStatsCacheState>,
+);
+
 /// Detailed deadline-bounded pool-cached SCIP symbol search returning
-/// `(hits, timeout_cause, stats_complete)` so callers skip caching while background DF warmup runs.
-pub(crate) fn search_code_symbols_for_paths_pooled_budgeted_detailed(
+/// `(hits, timeout_cause, stats_complete, path_stats_state)` so callers skip caching while
+/// background DF warmup runs and distinguish cold path-stats misses from warm FTS5 slowness.
+pub fn search_code_symbols_for_paths_pooled_budgeted_detailed(
     conn: &crate::db::PooledConnection, namespace: &str, egress_mode: &str, raw_query: &str,
     active_paths: &[String], limit: usize, deadline_opt: Option<std::time::Instant>,
-) -> rusqlite::Result<(Vec<CodeContextSymbolHit>, Option<super::code_search_store::CodeDbTimeoutCause>, bool)> {
-    use super::code_search_store::{CodeDbTimeoutCause, is_sqlite_busy_or_locked, is_sqlite_interrupted};
+) -> rusqlite::Result<BudgetedCodeSearchResult> {
+    use super::code_search_store::{
+        CodeDbTimeoutCause, PathStatsCacheState, is_sqlite_busy_or_locked, is_sqlite_interrupted,
+    };
     if limit == 0 {
-        return Ok((Vec::new(), None, true));
+        return Ok((Vec::new(), None, true, None));
     }
     if deadline_opt.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false));
+        return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false, None));
     }
     let deadline_guard =
         super::code_search_store::SqliteDeadlineGuard::install(conn, deadline_opt);
@@ -363,27 +263,70 @@ pub(crate) fn search_code_symbols_for_paths_pooled_budgeted_detailed(
         Some(_) => super::code_search_stats::compute_workspace_path_stats_for_pool_budgeted(
             conn, namespace, effective_egress, &deadline_guard,
         ),
-        None => compute_workspace_path_stats_for_pool(conn, namespace, effective_egress)
-            .map(|stats| (stats, true)),
+        None => super::code_search_stats::compute_workspace_path_stats_for_pool_with_state(
+            conn, namespace, effective_egress,
+        )
+        .map(|(stats, state)| (stats, true, state)),
     };
-    let (path_stats, stats_complete) = match stats_res {
-        Ok(pair) => pair,
-        Err(err) if is_sqlite_interrupted(&err) => return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false)),
-        Err(err) if is_sqlite_busy_or_locked(&err) => return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedBusy), false)),
+    let (path_stats, stats_complete, cache_state) = match stats_res {
+        Ok(triple) => triple,
+        Err(err) if is_sqlite_interrupted(&err) => {
+            return Ok((
+                Vec::new(),
+                Some(CodeDbTimeoutCause::PostEmbedTimeout),
+                false,
+                Some(PathStatsCacheState::ColdTimeout),
+            ));
+        }
+        Err(err) if is_sqlite_busy_or_locked(&err) => {
+            return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedBusy), false, None));
+        }
         Err(err) => return Err(err),
     };
     if deadline_opt.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false));
+        return Ok((
+            Vec::new(),
+            Some(CodeDbTimeoutCause::PostEmbedTimeout),
+            false,
+            Some(cache_state),
+        ));
     }
     match search_code_symbols_for_paths_with_stats(
         conn, namespace, effective_egress, raw_query, active_paths, limit, &path_stats,
     ) {
-        Ok(hits) => Ok((hits, None, stats_complete)),
-        Err(err) if is_sqlite_interrupted(&err) => Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false)),
-        Err(err) if is_sqlite_busy_or_locked(&err) => Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedBusy), false)),
+        Ok(hits) => Ok((hits, None, stats_complete, Some(cache_state))),
+        Err(err) if is_sqlite_interrupted(&err) => Ok((
+            Vec::new(),
+            Some(CodeDbTimeoutCause::PostEmbedTimeout),
+            false,
+            Some(cache_state),
+        )),
+        Err(err) if is_sqlite_busy_or_locked(&err) => Ok((
+            Vec::new(),
+            Some(CodeDbTimeoutCause::PostEmbedBusy),
+            false,
+            Some(cache_state),
+        )),
         Err(err) => Err(err),
     }
 }
+
+const FTS_PRIMARY_SQL: &str =
+    "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
+     FROM scip_symbols_fts f
+     CROSS JOIN scip_symbols s ON s.rowid = f.rowid
+     WHERE f.scip_symbols_fts MATCH ?1
+       AND s.namespace = ?2
+       AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
+       AND s.kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
+       AND s.symbol NOT LIKE 'local %'
+       AND s.symbol NOT LIKE '%/impl#[%]'
+       AND s.symbol NOT LIKE '% impl#[%]'
+       AND s.symbol NOT LIKE 'impl#[%]'
+       AND NOT (lower(s.display_name) = 'crate'
+         AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
+     ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
+     LIMIT ?4";
 
 fn search_code_symbols_for_paths_with_stats(
     conn: &Connection,
@@ -476,23 +419,7 @@ fn search_code_symbols_for_paths_with_stats(
 
     let mut matched_explicit_target = false;
     let mut fts_primary_stmt = if has_fts && !spec.tokens.is_empty() {
-        Some(conn.prepare_cached(
-            "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
-             FROM scip_symbols_fts f
-             JOIN scip_symbols s ON s.rowid = f.rowid
-             WHERE f.scip_symbols_fts MATCH ?1
-               AND s.namespace = ?2
-               AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
-               AND s.kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
-               AND s.symbol NOT LIKE 'local %'
-               AND s.symbol NOT LIKE '%/impl#[%]'
-               AND s.symbol NOT LIKE '% impl#[%]'
-               AND s.symbol NOT LIKE 'impl#[%]'
-               AND NOT (lower(s.display_name) = 'crate'
-                 AND (s.symbol LIKE 'rust-analyzer %' OR s.symbol LIKE 'scip-rust %'))
-             ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
-             LIMIT ?4",
-        )?)
+        Some(conn.prepare_cached(FTS_PRIMARY_SQL)?)
     } else {
         None
     };
@@ -570,8 +497,20 @@ fn search_code_symbols_for_paths_with_stats(
             let covered_files_lower = collector.covered_files_lower();
             let secondary_tokens =
                 spec.secondary_prose_tokens(&primary_fts_tokens, &covered_files_lower, &fts_tokens);
+            let sec_fts_tokens: Vec<String> = if path_stats.symbol_df_ready
+                && !path_stats.ubiquitous_symbol_tokens.is_empty()
+            {
+                secondary_tokens
+                    .iter()
+                    .filter(|tok| !path_stats.ubiquitous_symbol_tokens.contains(tok.as_str()))
+                    .cloned()
+                    .collect()
+            } else {
+                secondary_tokens.clone()
+            };
             if secondary_tokens.len() >= 2
-                && let Some(sec_expr) = build_combined_fts5_query(&secondary_tokens, |_| false)
+                && !sec_fts_tokens.is_empty()
+                && let Some(sec_expr) = build_combined_fts5_query(&sec_fts_tokens, |_| false)
             {
                 let secondary_cap = (collect_cap / 2).clamp(4, 12);
                 run_secondary_prose_fts(
@@ -3429,5 +3368,249 @@ mod tests {
             ident_hits[0].file_path, "src/auth.rs",
             "production symbol must occupy slot 0 ahead of 40 tests.rs/__tests__ rows: {ident_hits:?}"
         );
+    }
+
+    #[test]
+    fn fts_cross_join_query_plans_drive_from_fts_virtual_table_without_analyze() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ns-plan-check";
+        // Seed a realistic Reference-heavy ratio without running ANALYZE (zero sqlite_stat1).
+        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+        for i in 0..1000usize {
+            let kind = if i < 120 { "Function" } else { "Reference" };
+            let fp = format!("src/mod_{:02}/file_{:02}.rs", i % 20, i % 10);
+            let sym = format!("rust-analyzer cargo app 1.0 mod_{:02}/sym_{i}().", i % 20);
+            let dn = format!("sym_{i}");
+            conn.execute(
+                "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'shareable')",
+                params![ns, fp, sym, kind, dn],
+            )
+            .expect("seed symbol");
+        }
+        conn.execute_batch("COMMIT;").expect("commit");
+
+        let has_stat1: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'sqlite_stat1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check sqlite_stat1");
+        assert_eq!(has_stat1, 0, "test must verify query plans without ANALYZE");
+
+        let collect_plan = |sql: &str, bind_count: usize| -> Vec<String> {
+            let explain = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut stmt = conn.prepare(&explain).expect("prepare explain");
+            let mapper = |r: &rusqlite::Row<'_>| r.get::<_, String>(3);
+            let rows: Vec<String> = match bind_count {
+                4 => stmt
+                    .query_map(params!["\"sym_10\"", ns, "cloud_llm", 32i64], mapper)
+                    .expect("query plan 4")
+                    .map(|r| r.expect("plan row"))
+                    .collect(),
+                5 => stmt
+                    .query_map(
+                        params!["display_name : (\"sym_10\")", ns, "cloud_llm", "sym_10", 32i64],
+                        mapper,
+                    )
+                    .expect("query plan 5")
+                    .map(|r| r.expect("plan row"))
+                    .collect(),
+                _ => unreachable!(),
+            };
+            rows
+        };
+
+        for (label, sql, binds) in [
+            ("FTS_PRIMARY_SQL", FTS_PRIMARY_SQL, 4),
+            (
+                "FTS_DEFS_FALLBACK_SQL",
+                super::super::code_search_rank::FTS_DEFS_FALLBACK_SQL,
+                4,
+            ),
+            (
+                "SELECT_EXACT_BY_FTS_DISPLAY_NAME_SQL",
+                super::super::code_search_exact::SELECT_EXACT_BY_FTS_DISPLAY_NAME_SQL,
+                5,
+            ),
+        ] {
+            let plan = collect_plan(sql, binds);
+            let fts_pos = plan
+                .iter()
+                .position(|line| line.contains("SCAN f VIRTUAL TABLE INDEX"))
+                .unwrap_or_else(|| panic!("{label} must drive from FTS virtual table: {plan:?}"));
+            let pk_pos = plan
+                .iter()
+                .position(|line| line.contains("SEARCH s USING INTEGER PRIMARY KEY (rowid=?)"))
+                .unwrap_or_else(|| panic!("{label} must probe scip_symbols by rowid PK: {plan:?}"));
+            assert!(
+                fts_pos < pk_pos,
+                "{label} must scan FTS5 before probing scip_symbols PK: {plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains("idx_scip_sym_ns_symbol")),
+                "{label} must never invert join onto idx_scip_sym_ns_symbol: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_prose_prunes_ubiquitous_tokens_losslessly_when_one_rare_token_survives() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ns-sec-prose-lossless";
+        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+        for f in 0..30usize {
+            let fp = format!("src/mod_{f:02}/svc.rs");
+            for d in 0..8usize {
+                let dn = format!("dispatch_handler_{f}_{d}");
+                let sym = format!("rust-analyzer cargo app 1.0 mod_{f:02}/{dn}().");
+                conn.execute(
+                    "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+                     VALUES (?1, ?2, ?3, 'Function', ?4, 'shareable')",
+                    params![ns, fp, sym, dn],
+                )
+                .expect("seed ubiquitous handler");
+            }
+        }
+        conn.execute(
+            "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+             VALUES (?1, 'src/auth.rs', 'rust-analyzer cargo app 1.0 auth/auth_bootstrap().', 'Function', 'auth_bootstrap', 'shareable'),
+                    (?1, 'src/quorum.rs', 'rust-analyzer cargo app 1.0 quorum/quorum_handler().', 'Function', 'quorum_handler', 'shareable')",
+            params![ns],
+        )
+        .expect("seed target symbols");
+        conn.execute_batch("COMMIT;").expect("commit");
+
+        let stats = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn,
+            ns,
+            "cloud_llm",
+        )
+        .expect("compute stats");
+        assert!(stats.symbol_df_ready);
+        assert!(
+            stats.ubiquitous_symbol_tokens.contains("handler"),
+            "fixture must mark 'handler' ubiquitous: {:?}",
+            stats.ubiquitous_symbol_tokens
+        );
+        assert!(!stats.ubiquitous_symbol_tokens.contains("quorum"));
+
+        let hits = search_code_symbols_for_paths_pooled(
+            &conn,
+            ns,
+            "cloud_llm",
+            "how does auth_bootstrap use quorum handler",
+            &[],
+            8,
+        )
+        .expect("compound search");
+        assert!(
+            hits.iter().any(|h| h.display_name == "auth_bootstrap"),
+            "primary code token must match: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.display_name == "quorum_handler"),
+            "secondary prose must prune ubiquitous 'handler' from FTS expression without dropping single surviving rare token 'quorum': {hits:?}"
+        );
+    }
+
+    #[test]
+    fn order_by_free_distinct_paths_and_large_repo_warm_lookup_stays_fast() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx_code_large_warm_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex_code.sqlite");
+
+        let pool = SqlitePool::open_code(&db_path, 2).expect("open code pool");
+        let ns = "ns-large-warm";
+        {
+            let seed_conn = pool.acquire().expect("seed conn");
+            seed_conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+            for i in 0..20_000usize {
+                let file_idx = i % 400;
+                let fp = format!("crates/pkg_{:02}/src/mod_{:03}.rs", file_idx % 10, file_idx);
+                let kind = if i < 5_000 { "Function" } else { "Reference" };
+                let dn = if i == 4_242 {
+                    "reconcile_ledger_snapshot".to_string()
+                } else {
+                    format!("sym_entry_{i}")
+                };
+                let sym = format!("rust-analyzer cargo pkg 1.0 mod_{file_idx:03}/{dn}().");
+                seed_conn
+                    .execute(
+                        "INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'shareable')",
+                        params![ns, fp, sym, kind, dn],
+                    )
+                    .expect("seed large repo");
+            }
+            seed_conn.execute_batch("COMMIT;").expect("commit");
+        }
+        // Re-acquire after seeding so pool_write_epoch reflects the committed rows cleanly.
+        let conn = pool.acquire().expect("conn");
+
+        // Verify distinct path index is strictly sorted and deduplicated in Rust without SQL ORDER BY.
+        let path_only =
+            crate::db::code_search_paths::compute_workspace_path_index_only(&conn, ns, "cloud_llm")
+                .expect("path index");
+        assert_eq!(path_only.indexed_paths_lower.len(), 400);
+        assert!(
+            path_only
+                .indexed_paths_lower
+                .windows(2)
+                .all(|w| w[0] < w[1]),
+            "indexed_paths_lower must be strictly sorted and unique"
+        );
+
+        // Warm PathStatsLruCache, then run a budgeted lookup under a 40ms ceiling.
+        let _ = crate::db::code_search_paths::compute_workspace_path_stats_for_pool(
+            &conn,
+            ns,
+            "cloud_llm",
+        )
+        .expect("warm stats");
+        let started = std::time::Instant::now();
+        let (hits, timeout_cause, stats_complete, cache_state) =
+            search_code_symbols_for_paths_pooled_budgeted_detailed(
+                &conn,
+                ns,
+                "cloud_llm",
+                "how does reconcile_ledger_snapshot validate journal entries",
+                &[],
+                8,
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(40)),
+            )
+            .expect("warm budgeted search");
+        let elapsed = started.elapsed();
+        assert!(
+            timeout_cause.is_none(),
+            "warm 20k-row lookup timed out ({timeout_cause:?}) in {elapsed:?}"
+        );
+        assert!(stats_complete);
+        assert_eq!(
+            cache_state,
+            Some(crate::db::code_search_store::PathStatsCacheState::WarmReady)
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.display_name == "reconcile_ledger_snapshot"),
+            "expected target symbol hit in {hits:?}"
+        );
+
+        drop(conn);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

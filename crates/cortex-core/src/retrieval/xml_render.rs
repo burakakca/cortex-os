@@ -186,6 +186,8 @@ mod tests {
             code_db_latency_micros: 10,
             code_db_timed_out: false,
             code_db_timeout_cause: None,
+            code_db_stats_complete: None,
+            code_db_path_stats_state: None,
             active_hits: vec![
                 RecallNodeHit {
                     uid: "ADR-0006".to_string(),
@@ -300,6 +302,8 @@ mod tests {
             code_db_latency_micros: 8,
             code_db_timed_out: false,
             code_db_timeout_cause: None,
+            code_db_stats_complete: None,
+            code_db_path_stats_state: None,
             active_hits: Vec::new(),
             revoked_decisions: Vec::new(),
             code_symbols: vec![
@@ -356,6 +360,8 @@ mod tests {
             code_db_latency_micros: 1,
             code_db_timed_out: false,
             code_db_timeout_cause: None,
+            code_db_stats_complete: None,
+            code_db_path_stats_state: None,
             active_hits: Vec::new(),
             revoked_decisions: Vec::new(),
             code_symbols: vec![CodeContextSymbolHit {

@@ -222,13 +222,16 @@ pub fn query_code_db_cache_stamp(
     })
 }
 
-/// RAII guard installing a bounded synchronous SQLite `progress_handler` deadline on a
-/// connection and restoring a prior deadline (or clearing the handler) on scope exit.
+/// RAII guard installing a bounded synchronous SQLite `progress_handler` deadline and clamped
+/// `busy_timeout` (`<= 50 ms`) on a connection, restoring prior deadline/timeout state on drop.
 pub struct SqliteDeadlineGuard<'a> {
     conn: &'a Connection,
     deadline: Option<std::time::Instant>,
     restore_deadline: Option<std::time::Instant>,
+    restore_busy_timeout_ms: Option<i64>,
 }
+
+const MAX_GUARD_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl<'a> SqliteDeadlineGuard<'a> {
     pub fn install(conn: &'a Connection, deadline_opt: Option<std::time::Instant>) -> Self {
@@ -240,13 +243,30 @@ impl<'a> SqliteDeadlineGuard<'a> {
         deadline_opt: Option<std::time::Instant>,
         restore_deadline: Option<std::time::Instant>,
     ) -> Self {
-        if let Some(deadline) = deadline_opt {
+        let restore_busy_timeout_ms = if let Some(deadline) = deadline_opt {
+            let prev_ms = if restore_deadline.is_none() {
+                Some(
+                    conn.query_row("PRAGMA busy_timeout;", [], |r| r.get::<_, i64>(0))
+                        .ok()
+                        .unwrap_or(5000),
+                )
+            } else {
+                None
+            };
+            let clamp = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(MAX_GUARD_BUSY_TIMEOUT);
+            let _ = conn.busy_timeout(clamp);
             conn.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
-        }
+            prev_ms
+        } else {
+            None
+        };
         Self {
             conn,
             deadline: deadline_opt,
             restore_deadline,
+            restore_busy_timeout_ms,
         }
     }
 
@@ -261,7 +281,7 @@ impl<'a> SqliteDeadlineGuard<'a> {
     }
 
     /// Install a strictly tighter nested deadline bound to this outer guard's lifetime so the
-    /// outer deadline is restored unconditionally on drop and can never outlive the outer scope.
+    /// outer deadline and clamped `busy_timeout` are restored unconditionally on drop.
     pub(crate) fn install_inner(
         &self,
         inner_deadline: std::time::Instant,
@@ -277,10 +297,19 @@ impl<'a> SqliteDeadlineGuard<'a> {
 impl Drop for SqliteDeadlineGuard<'_> {
     fn drop(&mut self) {
         if let Some(restore) = self.restore_deadline {
+            let clamp = restore
+                .saturating_duration_since(std::time::Instant::now())
+                .min(MAX_GUARD_BUSY_TIMEOUT);
+            let _ = self.conn.busy_timeout(clamp);
             self.conn
                 .progress_handler(1000, Some(move || std::time::Instant::now() >= restore));
         } else {
             self.conn.progress_handler(0, None::<fn() -> bool>);
+            if let Some(prev_ms) = self.restore_busy_timeout_ms {
+                let _ = self
+                    .conn
+                    .busy_timeout(std::time::Duration::from_millis(prev_ms.max(0) as u64));
+            }
         }
     }
 }
@@ -338,6 +367,34 @@ impl CodeDbTimeoutCause {
             Self::PreStampBusy => "pre_stamp_busy",
             Self::PostEmbedTimeout => "post_embed_timeout",
             Self::PostEmbedBusy => "post_embed_busy",
+        }
+    }
+}
+
+/// Cache-state classification observed by `PathStatsLruCache` during a SCIP lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathStatsCacheState {
+    WarmReady,
+    WarmPartial,
+    ColdComplete,
+    ColdPartial,
+    ColdTimeout,
+    WitnessBusy,
+    Bypass,
+}
+
+impl PathStatsCacheState {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WarmReady => "warm_ready",
+            Self::WarmPartial => "warm_partial",
+            Self::ColdComplete => "cold_complete",
+            Self::ColdPartial => "cold_partial",
+            Self::ColdTimeout => "cold_timeout",
+            Self::WitnessBusy => "witness_busy",
+            Self::Bypass => "bypass",
         }
     }
 }
@@ -1000,5 +1057,65 @@ mod tests {
             )
             .expect("turkish match");
         assert_eq!(matched, 1, "remove_diacritics 2 must match Turkish işlem against ASCII islem_handler");
+    }
+
+    #[test]
+    fn deadline_guard_clamps_and_restores_busy_timeout_including_nested_and_custom() {
+        use std::time::{Duration, Instant};
+
+        let conn = Connection::open_in_memory().expect("open mem");
+        let read_busy_ms = |c: &Connection| -> i64 {
+            c.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                .expect("read busy_timeout")
+        };
+
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .expect("set 5000ms busy_timeout");
+        assert_eq!(read_busy_ms(&conn), 5000);
+
+        {
+            let outer = SqliteDeadlineGuard::install(
+                &conn,
+                Some(Instant::now() + Duration::from_secs(1)),
+            );
+            let outer_ms = read_busy_ms(&conn);
+            assert!(
+                outer_ms <= 50,
+                "outer deadline guard must clamp busy_timeout <= 50ms, got {outer_ms}"
+            );
+            {
+                let _inner = SqliteDeadlineGuard::install_inner(
+                    &outer,
+                    Instant::now() + Duration::from_millis(8),
+                );
+                let inner_ms = read_busy_ms(&conn);
+                assert!(
+                    inner_ms <= 8,
+                    "inner deadline guard must tighten busy_timeout <= 8ms, got {inner_ms}"
+                );
+            }
+            let after_inner_ms = read_busy_ms(&conn);
+            assert!(
+                after_inner_ms <= 50 && after_inner_ms == outer_ms,
+                "dropping inner guard must restore outer clamped busy_timeout ({outer_ms}ms), got {after_inner_ms}ms"
+            );
+        }
+        assert_eq!(
+            read_busy_ms(&conn),
+            5000,
+            "dropping outer guard must restore original 5000ms busy_timeout"
+        );
+
+        // Custom busy_timeout must also round-trip cleanly.
+        conn.execute_batch("PRAGMA busy_timeout = 123;")
+            .expect("set custom busy_timeout");
+        {
+            let _guard = SqliteDeadlineGuard::install(
+                &conn,
+                Some(Instant::now() + Duration::from_millis(30)),
+            );
+            assert!(read_busy_ms(&conn) <= 30);
+        }
+        assert_eq!(read_busy_ms(&conn), 123);
     }
 }

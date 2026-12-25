@@ -630,3 +630,233 @@ fn resolve_hello_peer_session_tier_enforces_os_precedence_and_reserved_downgrade
     );
     assert!(!priv_ok);
 }
+
+#[test]
+fn hello_prewarm_warms_cold_workspace_and_fails_closed_on_local_only_flip() {
+    use cortex_core::db::code_search::{
+        PathStatsCacheState, search_code_symbols_for_paths_pooled_budgeted_detailed,
+    };
+    use cortex_core::{
+        DeterministicEmbedder, PolicyControls, PolicyTemplateKind, ScipSymbol, Sensitivity,
+        build_constitution_from_template, compute_policy_lock, write_policy_lock_nofollow,
+    };
+
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-hello-prewarm-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    let git_cortex = ws.join(".git/cortex");
+    let cortex_home = base.join("cortex_home");
+    fs::create_dir_all(&git_cortex).unwrap();
+    fs::create_dir_all(&cortex_home).unwrap();
+    let ws_canon = fs::canonicalize(&ws).unwrap();
+    let tok_path = ws_canon.join(".git/cortex/ws_cap.token");
+    let tok = ensure_ws_cap_token_at_path(&tok_path).expect("ws_cap token");
+
+    // 1. Freshly created workspace (< 50ms mtime window, never cached yet) with Shareable SCIP ceiling.
+    let mut c_share =
+        build_constitution_from_template(PolicyTemplateKind::Balanced, Some("hello-prewarm"));
+    c_share.scip_sensitivity = Some(Sensitivity::Shareable);
+    c_share.write_to_workspace_nofollow(&ws_canon).unwrap();
+    let lock_share = compute_policy_lock(
+        &ws_canon,
+        &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+        &["org:hello-prewarm".into()],
+    )
+    .expect("lock share");
+    write_policy_lock_nofollow(&ws_canon, &lock_share).unwrap();
+
+    let db_path = cortex_home.join("cortex.sqlite");
+    let code_db_path = cortex_home.join("cortex_code.sqlite");
+    let engine = Arc::new(
+        CortexEngine::open_with_embedder(
+            &db_path,
+            Some(&code_db_path),
+            None,
+            None,
+            2,
+            Arc::new(DeterministicEmbedder::default()),
+        )
+        .expect("open engine"),
+    );
+    let ns = crate::ipc::resolve_logical_workspace_namespace(&ws_canon, &tok_path)
+        .expect("resolve namespace");
+    {
+        let cp = engine.code_pool().expect("code pool");
+        let conn = cp.acquire().expect("seed conn");
+        for f in 0..25usize {
+            let fp = format!("src/mod_{f:02}/svc.rs");
+            for d in 0..8usize {
+                let dn = format!("prewarm_target_{f}_{d}");
+                cortex_core::db::upsert_scip_symbol_for_namespace(
+                    &conn,
+                    &ns,
+                    Sensitivity::Shareable,
+                    &ScipSymbol {
+                        file_path: fp.clone(),
+                        symbol: format!("rust-analyzer cargo app 1.0 mod_{f:02}/{dn}()."),
+                        kind: "Function".to_string(),
+                        display_name: dn,
+                        doc_summary: None,
+                    },
+                )
+                .expect("seed sym");
+            }
+        }
+    }
+
+    let backend = Arc::new(CortexCoreBackend::new(Arc::clone(&engine)).with_cortex_home(&cortex_home));
+    let active_model_id = backend.active_model_id().to_string();
+    let ws_clone = ws_canon.clone();
+    let tok_clone = tok_path.clone();
+    let state = DaemonState::new(
+        DaemonConfig {
+            socket_path: base.join("test.sock"),
+            expected_version: PROTOCOL_VERSION.to_string(),
+            expected_build_hash: compute_binary_build_hash().to_string(),
+            local_endpoint_verified: true,
+            ..DaemonConfig::default()
+        },
+        Arc::clone(&backend) as Arc<dyn crate::serve::RecallBackend>,
+        Arc::new(move |_: &Path| Ok((ws_clone.clone(), tok_clone.clone()))),
+    );
+    let self_creds = PeerCredentials {
+        uid: crate::ipc::current_euid(),
+        pid: Some(std::process::id()),
+    };
+    let mk_hello = |egress: &str| HelloFrame {
+        version: PROTOCOL_VERSION.to_string(),
+        build_hash: compute_binary_build_hash().to_string(),
+        schema_version: SCHEMA_VERSION.to_string(),
+        model_id: active_model_id.clone(),
+        canonical_workspace_root: ws_canon.to_string_lossy().into_owned(),
+        ws_cap_token: tok.clone(),
+        egress_mode: Some(egress.to_string()),
+        origin_trace_id: None,
+    };
+
+    let sess = validate_and_prewarm_hello_with_peer(&mk_hello("cloud_llm"), &state, Some(self_creds))
+        .expect("shareable HELLO must succeed");
+    assert_eq!(sess.bound_namespace, ns);
+
+    // Wait briefly for the background HELLO warmup worker to populate PathStatsLruCache.
+    let cp = engine.code_pool().expect("code pool");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let conn = cp.acquire().expect("conn");
+        let (hits, timeout_cause, stats_complete, cache_state) =
+            search_code_symbols_for_paths_pooled_budgeted_detailed(
+                &conn,
+                &ns,
+                "cloud_llm",
+                "prewarm_target_0_0",
+                &[],
+                4,
+                Some(Instant::now() + Duration::from_millis(80)),
+            )
+            .expect("budgeted search");
+        if timeout_cause.is_none()
+            && stats_complete
+            && cache_state == Some(PathStatsCacheState::WarmReady)
+            && hits.iter().any(|h| h.display_name == "prewarm_target_0_0")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "HELLO prewarm must warm cloud_llm cache on fresh workspace (last state={cache_state:?})"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 2. Immediately flip scip_sensitivity -> local_only (no sleep / within <50ms mtime window)
+    //    and bump code DB write epoch so cache is cold. HELLO for cloud_llm MUST fail closed and
+    //    NOT prewarm cloud_llm, whereas strictly_local MUST still prewarm strictly_local.
+    let mut c_local =
+        build_constitution_from_template(PolicyTemplateKind::Balanced, Some("hello-prewarm"));
+    c_local.scip_sensitivity = Some(Sensitivity::LocalOnly);
+    c_local.write_to_workspace_nofollow(&ws_canon).unwrap();
+    let lock_local = compute_policy_lock(
+        &ws_canon,
+        &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+        &["org:hello-prewarm".into()],
+    )
+    .expect("lock local");
+    write_policy_lock_nofollow(&ws_canon, &lock_local).unwrap();
+
+    {
+        let conn = cp.acquire().expect("bump epoch conn");
+        cortex_core::db::upsert_scip_symbol_for_namespace(
+            &conn,
+            &ns,
+            Sensitivity::Shareable,
+            &ScipSymbol {
+                file_path: "src/mod_99/bump.rs".to_string(),
+                symbol: "rust-analyzer cargo app 1.0 mod_99/epoch_bump().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "epoch_bump".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("bump epoch");
+    }
+
+    validate_and_prewarm_hello_with_peer(&mk_hello("cloud_llm"), &state, Some(self_creds))
+        .expect("local_only scip_sensitivity HELLO still authenticates cloud_llm");
+    std::thread::sleep(Duration::from_millis(120));
+    {
+        let conn = cp.acquire().expect("check cold conn");
+        let (_, _, _, cache_state) = search_code_symbols_for_paths_pooled_budgeted_detailed(
+            &conn,
+            &ns,
+            "cloud_llm",
+            "prewarm_target_0_0",
+            &[],
+            4,
+            Some(Instant::now() + Duration::from_millis(80)),
+        )
+        .expect("check cloud_llm remained cold");
+        assert!(
+            matches!(
+                cache_state,
+                Some(PathStatsCacheState::ColdComplete) | Some(PathStatsCacheState::ColdPartial)
+            ),
+            "cloud_llm cache must NOT be prewarmed after immediate flip to scip_sensitivity=local_only, got {cache_state:?}"
+        );
+    }
+
+    validate_and_prewarm_hello_with_peer(&mk_hello("strictly_local"), &state, Some(self_creds))
+        .expect("strictly_local HELLO must succeed");
+    let deadline_local = Instant::now() + Duration::from_secs(5);
+    loop {
+        let conn = cp.acquire().expect("local conn");
+        let (_, timeout_cause, stats_complete, cache_state) =
+            search_code_symbols_for_paths_pooled_budgeted_detailed(
+                &conn,
+                &ns,
+                "strictly_local",
+                "prewarm_target_0_0",
+                &[],
+                4,
+                Some(Instant::now() + Duration::from_millis(80)),
+            )
+            .expect("local search");
+        if timeout_cause.is_none()
+            && stats_complete
+            && cache_state == Some(PathStatsCacheState::WarmReady)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_local,
+            "strictly_local HELLO must prewarm strictly_local cache (last state={cache_state:?})"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    cp.cancel_and_drain_warmups(Duration::from_millis(250));
+    drop(state);
+    drop(backend);
+    drop(engine);
+    let _ = fs::remove_dir_all(&base);
+}

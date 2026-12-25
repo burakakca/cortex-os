@@ -73,10 +73,18 @@ pub struct RecallContextResponse {
     pub dedup_suppressed_tokens: u64,
     pub total_latency_us: u64,
     pub code_db_latency_us: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub scip_aug_us: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scip_aug_timed_out: bool,
     #[serde(default)]
     pub code_db_timed_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_db_timeout_cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_db_stats_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_db_path_stats_state: Option<String>,
     #[serde(default)]
     pub cache_hit: bool,
     #[serde(default)]

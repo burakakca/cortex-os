@@ -92,6 +92,10 @@ pub struct RecallResponse {
     pub code_db_timed_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_db_timeout_cause: Option<crate::db::code_search_store::CodeDbTimeoutCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_db_stats_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_db_path_stats_state: Option<crate::db::code_search_store::PathStatsCacheState>,
     pub active_hits: Vec<RecallNodeHit>,
     pub revoked_decisions: Vec<RevokedDecisionHit>,
     pub code_symbols: Vec<CodeContextSymbolHit>,

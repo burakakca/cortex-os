@@ -152,6 +152,13 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let mut pre_inv_ipc_errors = 0usize;
     let mut pre_inv_code_db_timeouts = 0usize;
     let mut scip_timeout_causes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut scip_executed_calls = 0usize;
+    let mut scip_latencies_ms: Vec<f64> = Vec::new();
+    let mut scip_aug_calls = 0usize;
+    let mut scip_aug_timeouts = 0usize;
+    let mut scip_stats_incomplete_calls = 0usize;
+    let mut scip_path_stats_states: BTreeMap<String, usize> = BTreeMap::new();
+    let mut scip_timeout_by_state: BTreeMap<String, usize> = BTreeMap::new();
     let mut pre_inv_emitted = 0usize;
     let mut pre_inv_emitted_scip_only = 0usize;
     let mut pre_inv_emitted_revoked_only = 0usize;
@@ -187,6 +194,44 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let mut mcp_errors_breakdown: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_harness: BTreeMap<String, usize> = BTreeMap::new();
 
+    let mut record_scip_telemetry = |ev: &QualityMetricEvent| {
+        let scip_executed = ev.code_db_path_stats_state.is_some()
+            || ev.code_db_latency_us.is_some_and(|u| u > 0)
+            || ev.code_db_timed_out;
+        if scip_executed {
+            scip_executed_calls += 1;
+            if let Some(us) = ev.code_db_latency_us {
+                scip_latencies_ms.push((us as f64) / 1000.0);
+            }
+            if let Some(state) = ev
+                .code_db_path_stats_state
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *scip_path_stats_states.entry(state.to_string()).or_insert(0) += 1;
+            }
+            if ev.code_db_stats_complete == Some(false) {
+                scip_stats_incomplete_calls += 1;
+            }
+            if ev.code_db_timed_out {
+                let bucket = ev
+                    .code_db_path_stats_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("pre_path_stats");
+                *scip_timeout_by_state.entry(bucket.to_string()).or_insert(0) += 1;
+            }
+        }
+        if ev.scip_aug_us.is_some_and(|u| u > 0) || ev.scip_aug_timed_out {
+            scip_aug_calls += 1;
+            if ev.scip_aug_timed_out {
+                scip_aug_timeouts += 1;
+            }
+        }
+    };
+
     for ev in &events {
         *by_harness.entry(ev.harness.clone()).or_insert(0) += 1;
         match ev.event_kind.as_str() {
@@ -214,6 +259,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
                     if valid_lat {
                         pre_inv_recall_latencies.push(ev.latency_ms);
                     }
+                    record_scip_telemetry(ev);
                     if ev.code_db_timed_out {
                         pre_inv_code_db_timeouts += 1;
                         if let Some(cause) = ev
@@ -344,6 +390,9 @@ pub fn summarize_metrics_file_nofollow_with_options(
                         .entry(format!("{name} ({err_code})"))
                         .or_insert(0) += 1;
                 }
+                if name == "recall_context" {
+                    record_scip_telemetry(ev);
+                }
                 if ev.code_db_timed_out && name == "recall_context" {
                     mcp_code_db_timeouts += 1;
                     if let Some(cause) = ev
@@ -367,6 +416,7 @@ pub fn summarize_metrics_file_nofollow_with_options(
     pre_tool_latencies.sort_by(|a, b| a.total_cmp(b));
     stop_latencies.sort_by(|a, b| a.total_cmp(b));
     mcp_latencies.sort_by(|a, b| a.total_cmp(b));
+    scip_latencies_ms.sort_by(|a, b| a.total_cmp(b));
 
     let fastpath_skip_rate = if pre_inv_calls == 0 {
         0.0
@@ -414,6 +464,8 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let stop_p95 = percentile_sorted(&stop_latencies, 0.95);
     let mcp_p50 = percentile_sorted(&mcp_latencies, 0.50);
     let mcp_p95 = percentile_sorted(&mcp_latencies, 0.95);
+    let scip_p50 = percentile_sorted(&scip_latencies_ms, 0.50);
+    let scip_p95 = percentile_sorted(&scip_latencies_ms, 0.95);
 
     let mut alerts = Vec::new();
     if non_skipped >= 5 && pre_invocation_ipc_error_rate > 0.05 {
@@ -489,6 +541,14 @@ pub fn summarize_metrics_file_nofollow_with_options(
         pre_invocation_ipc_error_rate,
         pre_invocation_code_db_timeouts: pre_inv_code_db_timeouts,
         scip_timeout_causes,
+        scip_executed_calls,
+        scip_latency_ms_p50: scip_p50,
+        scip_latency_ms_p95: scip_p95,
+        scip_aug_calls,
+        scip_aug_timeouts,
+        scip_stats_incomplete_calls,
+        scip_path_stats_states,
+        scip_timeout_by_state,
         pre_invocation_emitted: pre_inv_emitted,
         pre_invocation_emitted_with_active: pre_inv_with_active,
         pre_invocation_emitted_scip_only: pre_inv_emitted_scip_only,

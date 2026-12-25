@@ -232,6 +232,8 @@ fn finalize_offline_recall_xml_reply(
             "total_latency_us": started.elapsed().as_micros() as u64,
             "code_db_latency_us": 0,
             "code_db_timed_out": false,
+            "scip_aug_us": 0,
+            "scip_aug_timed_out": false,
             "cache_hit": false,
             "chatter_abstained": false
         }),

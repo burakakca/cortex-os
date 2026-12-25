@@ -6,6 +6,7 @@
 pub mod adr_epistemic_ops;
 pub mod code_migrations;
 pub mod code_search;
+pub(crate) mod code_search_exact;
 pub(crate) mod code_search_paths;
 pub(crate) mod code_search_rank;
 pub(crate) mod code_search_stats;
@@ -19,11 +20,20 @@ pub mod migration_v5;
 pub mod migration_v6;
 pub mod migrations;
 pub mod nodes;
+mod pool_init;
 pub mod promote_tx;
 pub mod reject_tx;
 pub mod revoked;
 pub mod runtime_guard;
 pub mod shadow_ops;
+
+pub use pool_init::{
+    ConnectionPragmaState, apply_connection_init_hook, query_connection_pragmas,
+};
+use pool_init::{
+    READONLY_CONNECTION_PRAGMAS, init_code_schema, init_cortex_schema,
+    query_conn_mutation_counters, try_query_conn_mutation_counters,
+};
 
 pub use code_migrations::migrate_code_db_namespace_isolation;
 pub use code_search::{
@@ -96,17 +106,13 @@ pub use shadow_ops::{
     upsert_or_corroborate_shadow_candidate_with_stats,
 };
 
-use crate::schema::{
-    CONNECTION_INIT_PRAGMAS, CORTEX_CODE_SQLITE_DDL, CORTEX_SCHEMA_VERSION, CORTEX_SQLITE_DDL,
-    NodeRecord,
-};
-use crate::tensor::active_quant_profile_id;
-use rusqlite::{Connection, OpenFlags, params};
+use crate::schema::NodeRecord;
+use rusqlite::{Connection, OpenFlags};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static MEM_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 static POOL_CONN_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -115,42 +121,6 @@ fn next_pool_conn_id() -> u64 {
     POOL_CONN_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionPragmaState {
-    pub foreign_keys: i64,
-    pub recursive_triggers: i64,
-    pub synchronous: i64,
-    pub busy_timeout: i64,
-    pub journal_mode: String,
-}
-
-/// Apply the mandatory connection-init PRAGMA block (§4.2).
-pub fn apply_connection_init_hook(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(CONNECTION_INIT_PRAGMAS)
-}
-
-/// Inspect active PRAGMA settings on a connection to verify pool hook compliance.
-pub fn query_connection_pragmas(conn: &Connection) -> rusqlite::Result<ConnectionPragmaState> {
-    let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
-    let recursive_triggers: i64 =
-        conn.query_row("PRAGMA recursive_triggers;", [], |r| r.get(0))?;
-    let synchronous: i64 = conn.query_row("PRAGMA synchronous;", [], |r| r.get(0))?;
-    let busy_timeout: i64 = conn.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?;
-    let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
-    Ok(ConnectionPragmaState {
-        foreign_keys,
-        recursive_triggers,
-        synchronous,
-        busy_timeout,
-        journal_mode: journal_mode.to_ascii_lowercase(),
-    })
-}
-
-const READONLY_CONNECTION_PRAGMAS: &str = "\
-PRAGMA query_only = ON;
-PRAGMA busy_timeout = 5000;
-";
-
 #[derive(Debug, Clone)]
 enum DbTarget {
     File(PathBuf),
@@ -158,14 +128,11 @@ enum DbTarget {
     SharedMemoryUri(String),
 }
 
-fn query_conn_mutation_counters(conn: &Connection) -> (i64, i64) {
-    let total_changes = conn
-        .query_row("SELECT total_changes();", [], |r| r.get(0))
-        .unwrap_or(0);
-    let schema_version = conn
-        .query_row("PRAGMA schema_version;", [], |r| r.get(0))
-        .unwrap_or(0);
-    (total_changes, schema_version)
+#[derive(Clone, Copy)]
+enum AcquireWait {
+    Blocking,
+    NonBlocking,
+    Until(Instant),
 }
 
 fn capture_file_id_for_target(target: &DbTarget) -> Option<(u64, u64)> {
@@ -377,11 +344,25 @@ impl Drop for PooledConnection {
             }
 
             let (tc, sv) = if self.track_write_epoch {
-                let (cur_tc, cur_sv) = query_conn_mutation_counters(&conn);
-                if cur_tc != self.checkout_total_changes || cur_sv != self.checkout_schema_version {
-                    self.write_epoch.fetch_add(1, Ordering::Release);
+                // Clamp busy_timeout to zero during Drop so a fast-failed deadline checkout
+                // never stalls up to 5000 ms on an external exclusive lock while returning.
+                let _ = conn.busy_timeout(Duration::ZERO);
+                let res = try_query_conn_mutation_counters(&conn);
+                let _ = conn.busy_timeout(Duration::from_millis(5000));
+                match res {
+                    Ok((cur_tc, cur_sv)) => {
+                        if cur_tc != self.checkout_total_changes
+                            || cur_sv != self.checkout_schema_version
+                        {
+                            self.write_epoch.fetch_add(1, Ordering::Release);
+                        }
+                        (cur_tc, cur_sv)
+                    }
+                    Err(_) => {
+                        self.write_epoch.fetch_add(1, Ordering::Release);
+                        (self.checkout_total_changes, self.checkout_schema_version)
+                    }
                 }
-                (cur_tc, cur_sv)
             } else {
                 (self.checkout_total_changes, self.checkout_schema_version)
             };
@@ -438,83 +419,11 @@ impl SqlitePool {
     }
 
     fn init_cortex_schema(conn: &Connection, is_file: bool) -> rusqlite::Result<()> {
-        let existing_tables: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            [],
-            |r| r.get(0),
-        )?;
-        let is_fresh_db = existing_tables == 0;
-        if is_fresh_db {
-            // Enable `INCREMENTAL` auto-vacuum before creating the first table (`C4`, `M14`).
-            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
-        }
-        if is_file {
-            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
-        }
-        apply_connection_init_hook(conn)?;
-
-        if is_fresh_db {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS cortex_meta (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    schema_version TEXT NOT NULL,
-                    model_id TEXT NOT NULL,
-                    next_wal_seq INTEGER NOT NULL DEFAULT 1,
-                    snapshot_epoch INTEGER NOT NULL DEFAULT 0
-                );",
-            )?;
-            // Seed initial `cortex_meta.model_id` with canonical target neural `active_quant_profile_id()`
-            // (`MODEL_ID_CANDLE_F16` / `MODEL_ID_ORT_QINT8` / `MODEL_ID_TRACT_QINT8`);
-            // `CortexEngine::open_with_embedder` reconciles this to the live active `embedder.model_id()`.
-            conn.execute(
-                "INSERT OR IGNORE INTO cortex_meta (id, schema_version, model_id, next_wal_seq, snapshot_epoch)
-                 VALUES (1, ?1, ?2, 1, 0);",
-                params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
-            )?;
-            for ddl in [CORTEX_SQLITE_DDL, crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL, crate::schema_v6::SCHEMA_V6_DDL] { conn.execute_batch(ddl)?; }
-            migrations::run_cortex_migrations_fresh(conn)?;
-        } else {
-            let has_nodes: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes')",
-                [],
-                |r| r.get(0),
-            )?;
-            if !has_nodes {
-                for ddl in [CORTEX_SQLITE_DDL, crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL, crate::schema_v6::SCHEMA_V6_DDL] { conn.execute_batch(ddl)?; }
-            }
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS cortex_meta (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    schema_version TEXT NOT NULL,
-                    model_id TEXT NOT NULL,
-                    next_wal_seq INTEGER NOT NULL DEFAULT 1,
-                    snapshot_epoch INTEGER NOT NULL DEFAULT 0
-                );",
-            )?;
-            // Seed initial `cortex_meta.model_id` with canonical target neural `active_quant_profile_id()`
-            // (`MODEL_ID_CANDLE_F16` / `MODEL_ID_ORT_QINT8` / `MODEL_ID_TRACT_QINT8`);
-            // `CortexEngine::open_with_embedder` reconciles this to the live active `embedder.model_id()`.
-            conn.execute(
-                "INSERT OR IGNORE INTO cortex_meta (id, schema_version, model_id, next_wal_seq, snapshot_epoch)
-                 VALUES (1, ?1, ?2, 1, 0);",
-                params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
-            )?;
-            run_cortex_migrations(conn)?;
-            // Ensure additive tables (`outbox_queue`, `transcript_watermarks`, `shadow_rule_candidates`, Schema v6) exist.
-            for ddl in [CORTEX_SQLITE_DDL, crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL, crate::schema_v6::SCHEMA_V6_DDL] { conn.execute_batch(ddl)?; }
-        }
-        Ok(())
+        init_cortex_schema(conn, is_file)
     }
 
     fn init_code_schema(conn: &Connection, is_file: bool) -> rusqlite::Result<()> {
-        if is_file {
-            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
-        }
-        apply_connection_init_hook(conn)?;
-        let _ = migrate_code_db_namespace_isolation(conn)?;
-        conn.execute_batch(CORTEX_CODE_SQLITE_DDL)?;
-        ensure_scip_symbols_fts(conn)?;
-        Ok(())
+        init_code_schema(conn, is_file)
     }
 
     fn ensure_file_parent_dir(path: &Path) -> rusqlite::Result<()> {
@@ -672,18 +581,32 @@ impl SqlitePool {
             .load(Ordering::Acquire)
     }
 
-    /// Acquire a connection from the pool, enforcing `CONNECTION_INIT_PRAGMAS` on checkout (`M14`).
+    /// Acquire a connection from the pool, enforcing `CONNECTION_INIT_PRAGMAS` on checkout.
     pub fn acquire(&self) -> rusqlite::Result<PooledConnection> {
-        self.acquire_inner(true).map(|opt| opt.expect("blocking pool acquire"))
+        self.acquire_inner(AcquireWait::Blocking)
+            .map(|opt| opt.expect("blocking pool acquire"))
     }
 
     /// Non-blocking checkout: returns `Ok(None)` immediately when all pool permits are busy.
     pub fn try_acquire(&self) -> rusqlite::Result<Option<PooledConnection>> {
-        self.acquire_inner(false)
+        self.acquire_inner(AcquireWait::NonBlocking)
     }
 
-    fn acquire_inner(&self, blocking: bool) -> rusqlite::Result<Option<PooledConnection>> {
+    /// Bounded checkout waiting up to `timeout` for a permit and clamping checkout SQLite
+    /// metadata queries to the same deadline so external exclusive locks fail fast.
+    pub fn acquire_timeout(&self, timeout: Duration) -> rusqlite::Result<Option<PooledConnection>> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+        self.acquire_inner(AcquireWait::Until(deadline))
+    }
+
+    fn acquire_inner(&self, wait: AcquireWait) -> rusqlite::Result<Option<PooledConnection>> {
         let is_in_memory = matches!(self.target, DbTarget::SharedMemoryUri(_));
+        let deadline_opt = match wait {
+            AcquireWait::Until(dl) => Some(dl),
+            AcquireWait::Blocking | AcquireWait::NonBlocking => None,
+        };
         let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some((conn_id, tc, sv, file_id, conn)) = guard.idle.pop() {
@@ -696,7 +619,25 @@ impl SqlitePool {
                     }
                 }
                 let checkout_sv = if self.track_write_epoch {
-                    conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?
+                    let sv_res = {
+                        let _dl_guard =
+                            code_search_store::SqliteDeadlineGuard::install(&conn, deadline_opt);
+                        conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))
+                    };
+                    match sv_res {
+                        Ok(v) => v,
+                        Err(err) if code_search_store::is_sqlite_interrupted_or_busy(&err) => {
+                            {
+                                let mut g =
+                                    self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                g.idle.push((conn_id, tc, sv, file_id, conn));
+                            }
+                            slot_guard.disarm();
+                            self.state.cvar.notify_one();
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     sv
                 };
@@ -709,23 +650,54 @@ impl SqlitePool {
                 guard.total_created += 1;
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
-                let id_before = self.track_write_epoch.then(|| capture_file_id_for_target(&self.target)).flatten();
+                let id_before = self
+                    .track_write_epoch
+                    .then(|| capture_file_id_for_target(&self.target))
+                    .flatten();
                 let conn = Self::open_raw_connection(&self.target)?;
                 let file_id = if self.track_write_epoch {
                     let id_after = capture_file_id_for_target(&self.target);
-                    (id_before.is_some() && id_before == id_after).then_some(id_after).flatten()
+                    (id_before.is_some() && id_before == id_after)
+                        .then_some(id_after)
+                        .flatten()
                 } else {
                     None
                 };
-                let (tc, sv) = if self.track_write_epoch { query_conn_mutation_counters(&conn) } else { (0, 0) };
+                let (tc, sv) = if self.track_write_epoch {
+                    if let Some(dl) = deadline_opt {
+                        let _dl_guard =
+                            code_search_store::SqliteDeadlineGuard::install(&conn, Some(dl));
+                        try_query_conn_mutation_counters(&conn)?
+                    } else {
+                        query_conn_mutation_counters(&conn)
+                    }
+                } else {
+                    (0, 0)
+                };
                 let conn_id = next_pool_conn_id();
                 slot_guard.disarm();
-                return Ok(Some(self.wrap_connection(conn_id, is_in_memory, file_id, tc, sv, conn)));
+                return Ok(Some(
+                    self.wrap_connection(conn_id, is_in_memory, file_id, tc, sv, conn),
+                ));
             }
-            if !blocking {
-                return Ok(None);
+            match wait {
+                AcquireWait::NonBlocking => return Ok(None),
+                AcquireWait::Blocking => {
+                    guard = self.state.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                AcquireWait::Until(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(None);
+                    }
+                    let (next_guard, _) = self
+                        .state
+                        .cvar
+                        .wait_timeout(guard, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                }
             }
-            guard = self.state.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -739,6 +711,18 @@ impl SqlitePool {
             namespace,
             egress_mode,
             true,
+        );
+    }
+
+    /// Spawn a non-blocking background warmup only when `(namespace, egress_mode)` does not
+    /// already have a ready `PathStatsLruCache` entry for the live witness stamp.
+    pub fn spawn_path_stats_warmup_if_cold(&self, namespace: &str, egress_mode: &str) {
+        code_search_warmup::spawn_path_stats_warmup(
+            self.warmup_lifecycle.control(),
+            &self.path_stats_cache,
+            namespace,
+            egress_mode,
+            false,
         );
     }
 
@@ -1280,6 +1264,117 @@ mod tests {
         }
 
         drop(ro_pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_lock_contention_fast_fails_deadline_acquire_and_drop_without_stalling() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx_pool_excl_lock_{}_{}",
+            std::process::id(),
+            next_pool_conn_id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex_code.sqlite");
+
+        let target = DbTarget::File(db_path.clone());
+        let init_conn = SqlitePool::open_raw_connection(&target).expect("open init conn");
+        SqlitePool::init_code_schema(&init_conn, false).expect("init code schema");
+        init_conn
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .expect("switch journal mode for exclusive lock test");
+        let (init_tc, init_sv) = query_conn_mutation_counters(&init_conn);
+        let init_file_id = code_search_warmup::capture_db_file_identity(&db_path);
+        let pool = SqlitePool::from_parts(
+            target,
+            Arc::new(AtomicU64::new(1)),
+            true,
+            Arc::new(code_search_store::PathStatsLruCache::new()),
+            vec![(next_pool_conn_id(), init_tc, init_sv, init_file_id, init_conn)],
+            2,
+            None,
+        );
+        let conn = pool.acquire().expect("initial checkout");
+        let epoch_before = conn.pool_write_epoch();
+
+        // External connection grabs an exclusive DB lock that blocks readers and schema probes.
+        let locker = Connection::open(&db_path).expect("open locker conn");
+        locker
+            .execute_batch(
+                "BEGIN EXCLUSIVE; \
+                 INSERT INTO scip_symbols (namespace, file_path, symbol, kind, display_name, sensitivity) \
+                 VALUES ('ns-lock', 'src/lock.rs', 'rust-analyzer cargo app 1.0 lock/fn_lock().', 'Function', 'fn_lock', 'shareable');",
+            )
+            .expect("acquire external exclusive lock");
+
+        // 1. Query under SqliteDeadlineGuard must fail fast instead of stalling 5000ms.
+        let q_started = Instant::now();
+        let q_res = {
+            let _guard = crate::db::code_search_store::SqliteDeadlineGuard::install(
+                &conn,
+                Some(Instant::now() + Duration::from_millis(30)),
+            );
+            conn.query_row("SELECT COUNT(*) FROM scip_symbols", [], |r| r.get::<_, i64>(0))
+        };
+        let q_elapsed = q_started.elapsed();
+        assert!(
+            matches!(q_res, Err(ref e) if crate::db::code_search_store::is_sqlite_interrupted_or_busy(e)),
+            "expected busy/interrupt under exclusive lock, got {q_res:?}"
+        );
+        assert!(
+            q_elapsed < Duration::from_millis(500),
+            "deadline-guarded query must not stall 5000ms on busy_timeout (took {q_elapsed:?})"
+        );
+
+        // 2. Dropping the checked-out connection under exclusive lock must clamp busy_timeout = 0
+        //    and return without stalling 5000ms on mutation counter probes.
+        let drop_started = Instant::now();
+        drop(conn);
+        let drop_elapsed = drop_started.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(500),
+            "PooledConnection::drop must not stall 5000ms under exclusive lock (took {drop_elapsed:?})"
+        );
+
+        // 3. acquire_timeout must fail fast on PRAGMA schema_version / counter probe and keep
+        //    pool slots clean without stranding waiters.
+        let acq_started = Instant::now();
+        let acq_res = pool.acquire_timeout(Duration::from_millis(30));
+        let acq_elapsed = acq_started.elapsed();
+        let acq_fast_failed = match acq_res {
+            Ok(None) => true,
+            Err(ref e) => crate::db::code_search_store::is_sqlite_interrupted_or_busy(e),
+            Ok(Some(_)) => false,
+        };
+        assert!(
+            acq_fast_failed,
+            "expected fast busy/none from acquire_timeout under exclusive lock"
+        );
+        assert!(
+            acq_elapsed < Duration::from_millis(500),
+            "acquire_timeout must not stall 5000ms under exclusive lock (took {acq_elapsed:?})"
+        );
+
+        // 4. Releasing the exclusive lock must restore clean pool operation immediately.
+        locker
+            .execute_batch("ROLLBACK;")
+            .expect("release exclusive lock");
+        drop(locker);
+
+        let recovered = pool
+            .acquire_timeout(Duration::from_millis(200))
+            .expect("post-unlock acquire ok")
+            .expect("post-unlock handle available");
+        assert!(recovered.pool_write_epoch() >= epoch_before);
+        let cnt: i64 = recovered
+            .query_row("SELECT COUNT(*) FROM scip_symbols", [], |r| r.get(0))
+            .expect("post-unlock query ok");
+        assert_eq!(cnt, 0);
+        assert_eq!(pool.dropped_poisoned_connections(), 0);
+
+        drop(recovered);
+        drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

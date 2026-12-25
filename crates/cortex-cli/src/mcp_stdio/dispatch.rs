@@ -364,6 +364,10 @@ where
                         "code_db_latency_us": resp.code_db_latency_us,
                         "code_db_timed_out": resp.code_db_timed_out,
                         "code_db_timeout_cause": resp.code_db_timeout_cause,
+                        "scip_aug_us": resp.scip_aug_us,
+                        "scip_aug_timed_out": resp.scip_aug_timed_out,
+                        "code_db_stats_complete": resp.code_db_stats_complete,
+                        "code_db_path_stats_state": resp.code_db_path_stats_state,
                         "cache_hit": resp.cache_hit,
                         "chatter_abstained": resp.chatter_abstained
                     }),

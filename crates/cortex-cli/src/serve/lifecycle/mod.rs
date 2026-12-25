@@ -69,6 +69,37 @@ pub fn validate_hello_frame_with_peer(
     state: &DaemonState,
     peer_creds: Option<PeerCredentials>,
 ) -> Result<AuthenticatedSession, (String, String)> {
+    validate_hello_frame_with_peer_and_ceiling(hello, state, peer_creds).map(|(sess, _)| sess)
+}
+
+/// Validate a `HELLO` frame and trigger non-blocking `PathStatsLruCache` prewarm for the
+/// authenticated workspace using the directly verified repository SCIP ceiling.
+pub(super) fn validate_and_prewarm_hello_with_peer(
+    hello: &HelloFrame,
+    state: &DaemonState,
+    peer_creds: Option<PeerCredentials>,
+) -> Result<AuthenticatedSession, (String, String)> {
+    let (verified, ceiling_opt) =
+        validate_hello_frame_with_peer_and_ceiling(hello, state, peer_creds)?;
+    if let Some(cb) = state.backend.as_cortex_backend() {
+        let suppress = ceiling_opt.map(|c| {
+            verified.effective_egress_mode != "strictly_local"
+                && c == cortex_core::Sensitivity::LocalOnly
+        });
+        cb.maybe_prewarm_workspace_path_stats(
+            &verified.bound_namespace,
+            verified.effective_egress_mode,
+            suppress,
+        );
+    }
+    Ok(verified)
+}
+
+fn validate_hello_frame_with_peer_and_ceiling(
+    hello: &HelloFrame,
+    state: &DaemonState,
+    peer_creds: Option<PeerCredentials>,
+) -> Result<(AuthenticatedSession, Option<cortex_core::Sensitivity>), (String, String)> {
     if hello.version != state.config.expected_version {
         return Err((
             "VERSION_MISMATCH".to_string(),
@@ -167,8 +198,8 @@ pub fn validate_hello_frame_with_peer(
     // Enforce verified `policy.lock.json` integrity, `egress_mode` floor, and `required_axiom_ids`
     // fail-closed during `HELLO` (reusing `CortexCoreBackend`'s stat-fingerprint policy cache when
     // available). Workspaces without `policy.lock.json` pass cleanly.
-    if let Some(cb) = state.backend.as_cortex_backend() {
-        cb.verify_hello_policy_lock_cached(&resolved_repo_root, effective_egress_mode)?;
+    let verified_scip_ceiling = if let Some(cb) = state.backend.as_cortex_backend() {
+        cb.verify_hello_policy_lock_cached(&resolved_repo_root, effective_egress_mode)?
     } else if let Some(lock) = cortex_core::verify_policy_lock_nofollow(&resolved_repo_root)
         .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?
     {
@@ -189,7 +220,10 @@ pub fn validate_hello_frame_with_peer(
                 axiom_violations.join("; "),
             ));
         }
-    }
+        None
+    } else {
+        None
+    };
 
     let client_trace = hello
         .origin_trace_id
@@ -212,15 +246,18 @@ pub fn validate_hello_frame_with_peer(
     let (peer_tier, origin_trace_id, peer_privilege_verified) =
         resolve_hello_peer_session_tier(os_tier, client_trace);
 
-    Ok(AuthenticatedSession {
-        canonical_workspace_root: resolved_repo_root,
-        bound_namespace,
-        effective_egress_mode,
-        origin_trace_id,
-        peer_pid,
-        peer_privilege_verified,
-        peer_tier,
-    })
+    Ok((
+        AuthenticatedSession {
+            canonical_workspace_root: resolved_repo_root,
+            bound_namespace,
+            effective_egress_mode,
+            origin_trace_id,
+            peer_pid,
+            peer_privilege_verified,
+            peer_tier,
+        },
+        verified_scip_ceiling,
+    ))
 }
 
 fn reserved_client_trace_session() -> (PeerAncestryTier, Option<String>, bool) {
@@ -334,7 +371,7 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
             (None, IpcRequest::Hello(hello)) => {
                 let state_for_hello = Arc::clone(&state);
                 let hello_res = tokio::task::spawn_blocking(move || {
-                    validate_hello_frame_with_peer(&hello, &state_for_hello, Some(peer_creds))
+                    validate_and_prewarm_hello_with_peer(&hello, &state_for_hello, Some(peer_creds))
                 })
                 .await;
                 let verified_res = match hello_res {

@@ -302,6 +302,42 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
             report.excluded_other_builds
         );
     }
+    if report.scip_executed_calls > 0 || report.scip_aug_calls > 0 {
+        let mut details = Vec::new();
+        if !report.scip_path_stats_states.is_empty() {
+            let states: Vec<String> = report
+                .scip_path_stats_states
+                .iter()
+                .map(|(k, c)| format!("{k}={c}"))
+                .collect();
+            details.push(format!("states: {}", states.join(", ")));
+        }
+        if report.scip_stats_incomplete_calls > 0 {
+            details.push(format!(
+                "incomplete_stats={}",
+                report.scip_stats_incomplete_calls
+            ));
+        }
+        if report.scip_aug_calls > 0 {
+            details.push(format!(
+                "aug={} ({} timed out)",
+                report.scip_aug_calls, report.scip_aug_timeouts
+            ));
+        }
+        let detail_suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", details.join("; "))
+        };
+        let _ = writeln!(
+            out,
+            "  SCIP code-DB:       {} calls (p50={:.2}ms p95={:.2}ms){}",
+            report.scip_executed_calls,
+            report.scip_latency_ms_p50,
+            report.scip_latency_ms_p95,
+            detail_suffix,
+        );
+    }
     let total_scip_timeouts = report
         .pre_invocation_code_db_timeouts
         .saturating_add(report.mcp_code_db_timeouts);
@@ -316,13 +352,24 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
                 .collect();
             format!(" [causes: {}]", parts.join(", "))
         };
+        let by_state_suffix = if report.scip_timeout_by_state.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = report
+                .scip_timeout_by_state
+                .iter()
+                .map(|(k, c)| format!("{k}={c}"))
+                .collect();
+            format!(" [by_state: {}]", parts.join(", "))
+        };
         let _ = writeln!(
             out,
-            "  SCIP DB timeouts:   {} total (pre_invocation={}, mcp={}){}",
+            "  SCIP DB timeouts:   {} total (pre_invocation={}, mcp={}){}{}",
             total_scip_timeouts,
             report.pre_invocation_code_db_timeouts,
             report.mcp_code_db_timeouts,
             causes_suffix,
+            by_state_suffix,
         );
     }
     if !report.stop_outcomes.is_empty() {
@@ -552,6 +599,11 @@ mod tests {
                 active_truncated: false,
                 code_db_timed_out: false,
                 code_db_timeout_cause: None,
+                code_db_latency_us: None,
+                scip_aug_us: None,
+                scip_aug_timed_out: false,
+                code_db_stats_complete: None,
+                code_db_path_stats_state: None,
                 tokens_est: 0,
                 denied_rule_id: None,
                 mcp_tool_name: None,
@@ -601,6 +653,11 @@ mod tests {
             active_truncated: false,
             code_db_timed_out: false,
             code_db_timeout_cause: None,
+            code_db_latency_us: None,
+            scip_aug_us: None,
+            scip_aug_timed_out: false,
+            code_db_stats_complete: None,
+            code_db_path_stats_state: None,
             tokens_est: if active_count > 0 { 220 } else { 0 },
             denied_rule_id: None,
             mcp_tool_name: None,

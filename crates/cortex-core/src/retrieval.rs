@@ -210,7 +210,7 @@ pub fn execute_hybrid_recall_with_path_scope(
     active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, None, None, rcu, embedder, None, cache, req, active_paths, path_scope_mode, true,
+        cortex_pool, code_pool_opt, None, None, rcu, embedder, None, cache, req, active_paths, path_scope_mode, true, true,
     )
     .map(|(resp, _)| resp)
 }
@@ -224,7 +224,7 @@ pub fn execute_hybrid_recall_with_path_scope_budgeted(
 ) -> rusqlite::Result<RecallResponse> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         cortex_pool, code_pool_opt, preacquired_code_conn, code_db_budget, rcu, embedder, None, cache,
-        req, active_paths, path_scope_mode, true,
+        req, active_paths, path_scope_mode, true, true,
     )
     .map(|(resp, _)| resp)
 }
@@ -239,9 +239,25 @@ pub fn execute_hybrid_recall_with_path_scope_budgeted_and_head(
     cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
     path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
-    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+    execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
         cortex_pool, code_pool_opt, preacquired_code_conn, code_db_budget, rcu, embedder,
         decision_head, cache, req, active_paths, path_scope_mode, true,
+    )
+}
+
+/// Budgeted hybrid recall allowing callers to suppress `QueryLruCache` insertion when upstream
+/// prose-path augmentation degraded.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
+    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
+    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_budget: Option<Duration>,
+    rcu: &RcuIndex, embedder: &dyn Embedder, decision_head: Option<&crate::ugate::DecisionHead>,
+    cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
+    path_scope_mode: crate::path_globs::PathGlobScopeMode, allow_cache_insert: bool,
+) -> rusqlite::Result<RecallResponse> {
+    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_budget, rcu, embedder,
+        decision_head, cache, req, active_paths, path_scope_mode, true, allow_cache_insert,
     )
     .map(|(resp, _)| resp)
 }
@@ -255,7 +271,7 @@ pub(crate) fn execute_hybrid_recall_with_path_scope_and_qvec_with_head(
 ) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         cortex_pool, code_pool_opt, None, None, rcu, embedder, decision_head, cache, req,
-        active_paths, path_scope_mode, true,
+        active_paths, path_scope_mode, true, true,
     )
 }
 
@@ -267,7 +283,7 @@ pub(crate) fn execute_hybrid_recall_active_only_with_qvec_with_head(
 ) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         cortex_pool, None, None, None, rcu, embedder, decision_head, cache, req, &[],
-        crate::path_globs::PathGlobScopeMode::StrictFilter, false,
+        crate::path_globs::PathGlobScopeMode::StrictFilter, false, true,
     )
 }
 
@@ -278,6 +294,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     rcu: &RcuIndex, embedder: &dyn Embedder, decision_head_opt: Option<&crate::ugate::DecisionHead>,
     cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
     path_scope_mode: crate::path_globs::PathGlobScopeMode, include_revoked: bool,
+    allow_cache_insert: bool,
 ) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
     let started = Instant::now();
     let effective_egress = normalize_retrieval_egress(req.egress_mode);
@@ -328,6 +345,8 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         cached.code_db_latency_micros = 0;
         cached.code_db_timed_out = false;
         cached.code_db_timeout_cause = None;
+        cached.code_db_stats_complete = None;
+        cached.code_db_path_stats_state = None;
         cached.total_latency_micros = started.elapsed().as_micros() as u64;
         let cached_qvec = cache.get_cached_query_vec(req.namespace, req.query, embedder);
         return Ok((cached, cached_qvec));
@@ -705,11 +724,11 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         } else {
             active_paths
         };
-    let (code_symbols, code_db_timeout_cause, code_db_stats_complete, post_stamp_opt) =
+    let (code_symbols, code_db_timeout_cause, code_db_stats_complete, post_stamp_opt, code_db_path_stats_state) =
         if is_confident_chatter {
-            (Vec::new(), None, true, None)
+            (Vec::new(), None, true, None, None)
         } else if let Some(cause) = pre_stamp_cause {
-            (Vec::new(), Some(cause), false, None)
+            (Vec::new(), Some(cause), false, None, None)
         } else {
             crate::db::code_search_paths::run_post_embed_scip_lookup(
                 preacquired_code_conn, code_pool_opt, req.namespace, effective_egress, req.query,
@@ -738,12 +757,15 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         code_db_latency_micros,
         code_db_timed_out,
         code_db_timeout_cause,
+        code_db_stats_complete: (!scip_skipped && pre_stamp_cause.is_none())
+            .then_some(code_db_stats_complete),
+        code_db_path_stats_state,
         active_hits,
         revoked_decisions,
         code_symbols,
     };
 
-    if !code_db_timed_out && code_db_stats_complete {
+    if allow_cache_insert && !code_db_timed_out && code_db_stats_complete {
         cache.insert_if_generation(cache_key, response.clone(), cache_gen);
     }
     Ok((response, Some(query_vec)))
@@ -4351,7 +4373,7 @@ echo ok\n\
         // Wait for background warmup to complete (`symbol_df_ready == true`).
         let wait_deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let (_, timed_out, complete) =
+            let (_, timed_out, complete, _) =
                 search_code_symbols_for_paths_pooled_budgeted_detailed(
                     &code_conn,
                     ns,

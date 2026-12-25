@@ -20,6 +20,11 @@ fn sample_event(now: u64, event_kind: &str, harness: &str, latency_ms: f64) -> Q
         active_truncated: false,
         code_db_timed_out: false,
         code_db_timeout_cause: None,
+        code_db_latency_us: None,
+        scip_aug_us: None,
+        scip_aug_timed_out: false,
+        code_db_stats_complete: None,
+        code_db_path_stats_state: None,
         tokens_est: 0,
         denied_rule_id: None,
         mcp_tool_name: None,
@@ -1179,5 +1184,129 @@ fn scip_timeout_causes_aggregate_across_pre_invocation_and_mcp_and_omit_when_abs
     assert_eq!(rep.mcp_code_db_timeouts, 1);
     assert_eq!(rep.scip_timeout_causes.get("post_embed_busy"), Some(&1));
     assert_eq!(rep.scip_timeout_causes.get("acquire_busy"), Some(&1));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn scip_telemetry_roundtrip_excludes_cache_hits_and_buckets_timeout_states() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-scip-lat-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    // 1. Legacy JSONL line lacking new additive SCIP fields must deserialize cleanly.
+    fs::create_dir_all(&base).unwrap();
+    let legacy_line = serde_json::json!({
+        "ts_unix": now - 10,
+        "event_kind": "pre_invocation",
+        "harness": "antigravity",
+        "latency_ms": 15.0,
+        "fastpath_skipped": false,
+        "active_count": 1,
+        "revoked_count": 0,
+        "scip_count": 1,
+        "active_truncated": false,
+        "tokens_est": 200,
+        "outcome_kind": "emitted"
+    });
+    fs::write(&metrics_path, format!("{legacy_line}\n")).expect("write legacy");
+
+    // 2. Cache hit (0 us, no path_stats_state, not timed out) & fastpath skip must NOT dilute SCIP latency.
+    let mut cache_hit = sample_event(now - 9, "pre_invocation", "antigravity", 2.0);
+    cache_hit.outcome_kind = Some("emitted".to_string());
+    cache_hit.active_count = 1;
+    cache_hit.code_db_latency_us = Some(0);
+
+    let mut skipped = sample_event(now - 8, "pre_invocation", "antigravity", 0.2);
+    skipped.fastpath_skipped = true;
+    skipped.outcome_kind = Some("fastpath_skipped".to_string());
+
+    // 3. Executed warm SCIP recall (4ms).
+    let mut warm_ok = sample_event(now - 7, "pre_invocation", "antigravity", 80.0);
+    warm_ok.outcome_kind = Some("emitted".to_string());
+    warm_ok.scip_count = 2;
+    warm_ok.code_db_latency_us = Some(4_000);
+    warm_ok.code_db_stats_complete = Some(true);
+    warm_ok.code_db_path_stats_state = Some("warm_ready".to_string());
+
+    // 4. Cold path-stats timeout (41ms, cold_timeout, incomplete stats).
+    let mut cold_to = sample_event(now - 6, "pre_invocation", "antigravity", 140.0);
+    cold_to.outcome_kind = Some("emitted".to_string());
+    cold_to.active_count = 1;
+    cold_to.code_db_timed_out = true;
+    cold_to.code_db_timeout_cause = Some("post_embed_timeout".to_string());
+    cold_to.code_db_latency_us = Some(41_000);
+    cold_to.code_db_stats_complete = Some(false);
+    cold_to.code_db_path_stats_state = Some("cold_timeout".to_string());
+
+    // 5. Pre-path-stats timeout (25ms, no path_stats_state -> "pre_path_stats", aug timed out).
+    let mut pre_state_to = sample_event(now - 5, "pre_invocation", "antigravity", 110.0);
+    pre_state_to.outcome_kind = Some("emitted".to_string());
+    pre_state_to.active_count = 1;
+    pre_state_to.code_db_timed_out = true;
+    pre_state_to.code_db_timeout_cause = Some("acquire_busy".to_string());
+    pre_state_to.code_db_latency_us = Some(25_000);
+    pre_state_to.scip_aug_us = Some(10_000);
+    pre_state_to.scip_aug_timed_out = true;
+
+    // 6. MCP recall_context carrying new structuredContent fields (8ms total, 2ms aug, warm_ready).
+    let mcp_reply = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+            "content": [{ "type": "text", "text": "<cortex_context_bb/>" }],
+            "structuredContent": {
+                "matched_nodes": 1,
+                "revoked_count": 0,
+                "code_symbols_count": 3,
+                "code_db_latency_us": 8000,
+                "code_db_timed_out": false,
+                "scip_aug_us": 2000,
+                "scip_aug_timed_out": false,
+                "code_db_stats_complete": true,
+                "code_db_path_stats_state": "warm_ready"
+            },
+            "isError": false
+        }
+    });
+    let mcp_ev = build_mcp_tool_metric_event("recall_context", &mcp_reply, 55.0);
+    assert_eq!(mcp_ev.code_db_latency_us, Some(8_000));
+    assert_eq!(mcp_ev.scip_aug_us, Some(2_000));
+    assert!(!mcp_ev.scip_aug_timed_out);
+    assert_eq!(mcp_ev.code_db_stats_complete, Some(true));
+    assert_eq!(mcp_ev.code_db_path_stats_state.as_deref(), Some("warm_ready"));
+
+    for ev in [
+        &cache_hit,
+        &skipped,
+        &warm_ok,
+        &cold_to,
+        &pre_state_to,
+        &mcp_ev,
+    ] {
+        append_quality_metric_to_path(&metrics_path, ev).expect("append event");
+    }
+
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    assert_eq!(
+        rep.scip_executed_calls, 4,
+        "legacy, cache_hit (0us), and fastpath_skipped must be excluded from scip_executed_calls"
+    );
+    // Latencies sorted: [4.0, 8.0, 25.0, 41.0] -> p50 idx round(3*0.5)=2 -> 25.0, p95 idx round(3*0.95)=3 -> 41.0.
+    assert!(
+        rep.scip_latency_ms_p50 >= 8.0 && rep.scip_latency_ms_p95 >= 40.0,
+        "SCIP percentiles must not be diluted by 0ms cache hits: p50={} p95={}",
+        rep.scip_latency_ms_p50,
+        rep.scip_latency_ms_p95
+    );
+    assert_eq!(rep.scip_aug_calls, 2);
+    assert_eq!(rep.scip_aug_timeouts, 1);
+    assert_eq!(rep.scip_stats_incomplete_calls, 1);
+    assert_eq!(rep.scip_path_stats_states.get("warm_ready"), Some(&2));
+    assert_eq!(rep.scip_path_stats_states.get("cold_timeout"), Some(&1));
+    assert_eq!(rep.scip_timeout_by_state.get("cold_timeout"), Some(&1));
+    assert_eq!(rep.scip_timeout_by_state.get("pre_path_stats"), Some(&1));
+
     let _ = fs::remove_dir_all(&base);
 }

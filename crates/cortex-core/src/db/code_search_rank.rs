@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub(super) const FTS_DEFS_FALLBACK_SQL: &str = "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
      FROM scip_symbols_fts f
-     JOIN scip_symbols s ON s.rowid = f.rowid
+     CROSS JOIN scip_symbols s ON s.rowid = f.rowid
      WHERE f.scip_symbols_fts MATCH ?1
        AND s.namespace = ?2
        AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
@@ -748,7 +748,7 @@ pub(crate) fn hydrate_ranked_hits(
     if winners.is_empty() {
         return Ok(Vec::new());
     }
-    let mut rel_stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL)?;
+    let mut rel_stmt = conn.prepare_cached(SELECT_OUTGOING_RELS_SQL)?;
     let mut hits = Vec::with_capacity(winners.len());
     for winner in winners {
         let outgoing_relations = collect_outgoing_rels(

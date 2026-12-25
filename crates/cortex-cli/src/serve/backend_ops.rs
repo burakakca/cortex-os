@@ -233,31 +233,45 @@ impl CortexCoreBackend {
     }
 
     /// Fast cached policy-lock verification for UDS `HELLO` frames: checks `policy_cache` first
-    /// (zero tree re-walk on hit), falls back to `verify_policy_lock_nofollow` + repo
-    /// `Constitution` ONLY when `policy.lock.json` exists, and populates `policy_cache` on miss
-    /// when safe while keeping `$CORTEX_HOME/profile.yaml` outside the `HELLO` failure gate.
+    /// (zero tree re-walk on hit), evicts stale entries on fingerprint mismatch or unreadable
+    /// paths, falls back to `verify_policy_lock_nofollow` + repo `Constitution` when
+    /// `policy.lock.json` exists, and returns the verified effective repository SCIP sensitivity
+    /// ceiling when determinable (`None` fails closed for cloud-LLM prewarm).
     pub(crate) fn verify_hello_policy_lock_cached(
         &self,
         workspace_root: &Path,
         effective_egress_mode: &str,
-    ) -> Result<(), (String, String)> {
+    ) -> Result<Option<Sensitivity>, (String, String)> {
         let cortex_home = self.resolve_effective_cortex_home();
         let fp_before = compute_workspace_policy_fingerprint(workspace_root, &cortex_home);
         let cache_key = (workspace_root.to_path_buf(), cortex_home.clone());
         if let Some(ref fp) = fp_before {
-            let cached_lock_opt = {
-                let guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .get(&cache_key)
-                    .filter(|c| c.fingerprint == *fp)
-                    .map(|c| c.policy_lock.clone())
+            let cached_hit = {
+                let mut guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.get(&cache_key).is_some_and(|c| c.fingerprint == *fp) {
+                    guard.get(&cache_key).map(|c| {
+                        let ceiling = effective_repo_scip_ceiling(
+                            Some(&c.effective_constitution),
+                            c.policy_lock
+                                .as_ref()
+                                .map(|l| l.effective_controls.egress_mode.as_str()),
+                        );
+                        (c.policy_lock.clone(), ceiling)
+                    })
+                } else {
+                    guard.remove(&cache_key);
+                    None
+                }
             };
-            if let Some(lock_opt) = cached_lock_opt {
+            if let Some((lock_opt, ceiling)) = cached_hit {
                 if let Some(ref lock) = lock_opt {
                     check_lock_egress_allowed_typed(lock, effective_egress_mode)?;
                 }
-                return Ok(());
+                return Ok(Some(ceiling));
             }
+        } else {
+            let mut guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&cache_key);
         }
         let lock_opt = verify_policy_lock_nofollow(workspace_root)
             .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?;
@@ -283,10 +297,19 @@ impl CortexCoreBackend {
             }
             loaded_constitution = Some((constitution, on_disk));
         }
+        let loaded_or_read = loaded_constitution
+            .map(Ok)
+            .unwrap_or_else(|| Constitution::load_from_workspace(workspace_root));
+        let Ok((repo_constitution, constitution_on_disk)) = loaded_or_read else {
+            return Ok(None);
+        };
+        let verified_ceiling = effective_repo_scip_ceiling(
+            Some(&repo_constitution),
+            lock_opt
+                .as_ref()
+                .map(|l| l.effective_controls.egress_mode.as_str()),
+        );
         if let Some(ref fp_b) = fp_before
-            && let Ok((repo_constitution, constitution_on_disk)) = loaded_constitution
-                .map(Ok)
-                .unwrap_or_else(|| Constitution::load_from_workspace(workspace_root))
             && let Ok(personal_opt) = PersonalProfile::load_for_cortex_home_nofollow(&cortex_home)
             && let Some(fp_after) =
                 compute_workspace_policy_fingerprint(workspace_root, &cortex_home)
@@ -315,7 +338,7 @@ impl CortexCoreBackend {
                 },
             );
         }
-        Ok(())
+        Ok(Some(verified_ceiling))
     }
 
     /// Resolve the effective Tier-1 repository SCIP sensitivity ceiling (`ADR-0013` §1, §4).
