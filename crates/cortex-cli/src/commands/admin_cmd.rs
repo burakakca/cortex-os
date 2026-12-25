@@ -241,6 +241,18 @@ pub fn run_stats_tokens_cli_impl(
     ExitCode::from(EXIT_OK)
 }
 
+fn format_duration_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_340 {
+        format!("{:.1}h", (secs as f64) / 3600.0)
+    } else {
+        format!("{:.1}d", (secs as f64) / 86_400.0)
+    }
+}
+
 fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsReport) -> String {
     use std::fmt::Write as _;
 
@@ -300,6 +312,51 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
             out,
             "  Build filter:       {ver} (excluded_other_builds={})",
             report.excluded_other_builds
+        );
+    }
+    if report.total_events > 0
+        && let Some(span_secs) = report.effective_span_secs
+    {
+        let capped_suffix = if report.metrics_lines_capped {
+            " [capped]"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "  Observed span:      {} ({} events; window={}d){capped_suffix}",
+            format_duration_compact(span_secs),
+            report.total_events,
+            report.days,
+        );
+    } else if report.metrics_lines_capped {
+        let _ = writeln!(
+            out,
+            "  Observed span:      n/a (0 events; window={}d) [capped]",
+            report.days,
+        );
+    }
+    let mut small_cohorts: Vec<String> = Vec::new();
+    if (1..20).contains(&non_skipped) {
+        small_cohorts.push(format!("recall n={non_skipped}"));
+    }
+    if (1..20).contains(&report.pre_tool_calls) {
+        small_cohorts.push(format!("pre_tool n={}", report.pre_tool_calls));
+    }
+    if (1..20).contains(&report.stop_calls) {
+        small_cohorts.push(format!("stop n={}", report.stop_calls));
+    }
+    if (1..20).contains(&report.mcp_calls) {
+        small_cohorts.push(format!("mcp n={}", report.mcp_calls));
+    }
+    if (1..20).contains(&report.scip_executed_calls) {
+        small_cohorts.push(format!("scip n={}", report.scip_executed_calls));
+    }
+    if !small_cohorts.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Sample note:        small sample ({}; p95 unstable, p95==max for n<=11)",
+            small_cohorts.join(", ")
         );
     }
     if report.scip_executed_calls > 0 || report.scip_aug_calls > 0 {
@@ -392,12 +449,29 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
         let detail_suffix = if report.stop_transcript_sync_details.is_empty() {
             String::new()
         } else {
-            let parts: Vec<String> = report
-                .stop_transcript_sync_details
-                .iter()
-                .map(|(k, c)| format!("{k}={c}"))
-                .collect();
-            format!(" [detail: {}]", parts.join(", "))
+            let mut noop_parts: Vec<String> = Vec::new();
+            let mut noop_total = 0usize;
+            let mut other_parts: Vec<String> = Vec::new();
+            for (k, c) in &report.stop_transcript_sync_details {
+                if crate::quality_metrics::is_stop_transcript_fastpath_noop_detail(k) {
+                    noop_total = noop_total.saturating_add(*c);
+                    noop_parts.push(format!("{k}={c}"));
+                } else {
+                    other_parts.push(format!("{k}={c}"));
+                }
+            }
+            let mut sections: Vec<String> = Vec::new();
+            if !noop_parts.is_empty() {
+                sections.push(format!(
+                    "fastpath_noop={} ({})",
+                    noop_total,
+                    noop_parts.join(", ")
+                ));
+            }
+            if !other_parts.is_empty() {
+                sections.push(format!("detail: {}", other_parts.join(", ")));
+            }
+            format!(" [{}]", sections.join("; "))
         };
         let _ = writeln!(
             out,
@@ -436,7 +510,7 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
         );
         let _ = writeln!(
             out,
-            "  U-Gate conflicts:   pending={}, approved={}, rejected={}, expired={} (resolved={}, rejected_ratio={}, ws_above_10pct_fp={}/{})",
+            "  U-Gate conflicts:   pending={}, approved={}, rejected={}, expired={} (resolved={}, rejected_ratio={}, ws_above_10pct_fp={}/{}) [lifetime DB]",
             hitl.pending,
             hitl.approved,
             hitl.rejected,
@@ -446,6 +520,39 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
             hitl.workspaces_above_10pct_fp,
             hitl.workspaces_with_resolved,
         );
+        if let Some(win) = hitl.windowed.as_ref() {
+            let win_ratio_str = win.rejected_ratio.map_or_else(
+                || "n/a".to_string(),
+                |r| format!("{:.1}%", r * 100.0),
+            );
+            let scope_note = if report.filter_build_version.is_some() {
+                format!("created in last {}d; all builds", win.days)
+            } else {
+                format!("created in last {}d", win.days)
+            };
+            let triage_suffix =
+                if win.resolved_in_window_approved > 0 || win.resolved_in_window_rejected > 0 {
+                    format!(
+                        "; resolved_in_window=+{}/-{}",
+                        win.resolved_in_window_approved, win.resolved_in_window_rejected
+                    )
+                } else {
+                    String::new()
+                };
+            let label = format!("U-Gate ({}d):", win.days);
+            let _ = writeln!(
+                out,
+                "  {label:<19} pending={}, approved={}, rejected={}, expired={} (resolved={}, rejected_ratio={}, ws_above_10pct_fp={}/{}) [{scope_note}{triage_suffix}]",
+                win.pending,
+                win.approved,
+                win.rejected,
+                win.expired,
+                win.resolved_total,
+                win_ratio_str,
+                win.workspaces_above_10pct_fp,
+                win.workspaces_with_resolved,
+            );
+        }
     }
     if !report.by_harness.is_empty() {
         let summary: Vec<String> = report
@@ -758,6 +865,135 @@ mod tests {
         assert!(
             mcp_rendered.contains("  MCP tool errors:\n    - recall_context (RECALL_BACKEND_ERROR): 1"),
             "expected MCP tool errors breakdown:\n{mcp_rendered}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stats_quality_formatter_displays_observed_span_sample_note_stop_noops_and_windowed_hitl() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-admin-span-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("metrics.jsonl");
+        let db = base.join("cortex.sqlite");
+        let now = cortex_core::util::parse_iso8601_unix_secs_and_nanos("2026-12-25T12:00:00Z")
+            .map(|(s, _)| s as u64)
+            .expect("now");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_hitl_mutations (
+                mutation_id TEXT PRIMARY KEY,
+                target_namespace TEXT NOT NULL,
+                target_uid TEXT NOT NULL,
+                target_rev_seq INTEGER NOT NULL,
+                requested_action TEXT NOT NULL,
+                status TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_hitl_mutations
+             (mutation_id, target_namespace, target_uid, target_rev_seq, requested_action, status, actor, reason, created_at, resolved_at)
+             VALUES
+             ('m-old', 'ws-a', 'U-1', 1, 'PROMOTE_TEACH_RULE', 'REJECTED', 'ugate_v2_escalate_conflict', 'x', '2026-12-01T00:00:00Z', '2026-12-24T00:00:00Z'),
+             ('m-new', 'ws-a', 'U-2', 1, 'PROMOTE_TEACH_RULE', 'APPROVED', 'ugate_v2_escalate_conflict', 'y', '2026-12-24T00:00:00Z', '2026-12-24T01:00:00Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        for (ts, detail, acc) in [
+            (now - 7200, "no_user_utterances", 0usize),
+            (now - 3600, "prefilter_dropped", 0usize),
+            (now - 1800, "sync_ingested", 2usize),
+            (now, "sync_deferred", 0usize),
+        ] {
+            append_quality_metric_to_path(
+                &path,
+                &QualityMetricEvent {
+                    ts_unix: ts,
+                    event_kind: "stop".to_string(),
+                    harness: "antigravity".to_string(),
+                    latency_ms: 20.0,
+                    fastpath_skipped: false,
+                    active_count: 0,
+                    revoked_count: 0,
+                    scip_count: 0,
+                    active_truncated: false,
+                    code_db_timed_out: false,
+                    code_db_timeout_cause: None,
+                    code_db_latency_us: None,
+                    scip_aug_us: None,
+                    scip_aug_timed_out: false,
+                    code_db_stats_complete: None,
+                    code_db_path_stats_state: None,
+                    tokens_est: 0,
+                    denied_rule_id: None,
+                    mcp_tool_name: None,
+                    outcome_kind: Some("stop_clean".to_string()),
+                    stop_violations: Some(0),
+                    stop_continue: Some(false),
+                    transcript_sync_outcome: Some("synced".to_string()),
+                    transcript_sync_detail: Some(detail.to_string()),
+                    transcript_sync_accepted: Some(acc),
+                    build_version: Some("3.22.0+test".to_string()),
+                    git_sha: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let report = crate::quality_metrics::summarize_metrics_file_nofollow_with_options(
+            &path,
+            7,
+            now + 1,
+            Some("3.22.0+test"),
+        )
+        .expect("summarize");
+        let rendered = format_stats_quality_report(&report);
+        assert!(
+            rendered.contains("Observed span:      2.0h (4 events; window=7d)"),
+            "missing observed span:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Sample note:        small sample (stop n=4;"),
+            "missing small-sample note:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("[fastpath_noop=2 (no_user_utterances=1, prefilter_dropped=1); detail: sync_deferred=1, sync_ingested=1]"),
+            "noop and non-noop stop sync details must stay cleanly separated:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("[lifetime DB]"),
+            "missing lifetime DB label:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("U-Gate (7d):        pending=0, approved=1, rejected=0, expired=0 (resolved=1, rejected_ratio=0.0%, ws_above_10pct_fp=0/1) [created in last 7d; all builds; resolved_in_window=+1/-1]"),
+            "missing windowed U-Gate summary:\n{rendered}"
+        );
+
+        // Zero-event capped report still surfaces `[capped]` in text output, and N-1 JSON
+        // reports with `stop_transcript_sync_fastpath_noop = 0` still render consistent counts.
+        let mut zero_capped = report.clone();
+        zero_capped.total_events = 0;
+        zero_capped.effective_span_secs = None;
+        zero_capped.metrics_lines_capped = true;
+        zero_capped.stop_transcript_sync_fastpath_noop = 0;
+        let zero_rendered = format_stats_quality_report(&zero_capped);
+        assert!(
+            zero_rendered.contains("Observed span:      n/a (0 events; window=7d) [capped]"),
+            "zero-event capped report must still surface [capped]:\n{zero_rendered}"
+        );
+        assert!(
+            zero_rendered.contains("fastpath_noop=2 (no_user_utterances=1, prefilter_dropped=1)"),
+            "formatter must sum noop parts directly for N-1 report compatibility:\n{zero_rendered}"
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -21,6 +21,17 @@ pub const RECALL_P95_ALERT_THRESHOLD_MS: f64 = 400.0;
 /// advisory (`DF-317-04`). Measured on `non_skipped`, excluding fast-path continuation skips.
 pub const ZERO_MCP_ADVISORY_MIN_RECALLS: usize = 20;
 
+/// Returns `true` strictly for benign Stop transcript-sync fast-path no-op details where
+/// zero utterances or prose sentences reached semantic ingestion. Operational or policy states
+/// (`neural_unavailable`, `oversized_lines_skipped`, `subagent_quarantined`, `sync_deferred`,
+/// `sync_ingested`) return `false` so they remain surfaced separately.
+pub(crate) fn is_stop_transcript_fastpath_noop_detail(detail: &str) -> bool {
+    matches!(
+        detail,
+        "empty_delta" | "no_user_utterances" | "non_prose_stripped" | "prefilter_dropped"
+    )
+}
+
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -36,9 +47,9 @@ fn read_metrics_file_nofollow(
     build_version_filter: Option<&str>,
     excluded_other_builds: &mut usize,
     events: &mut Vec<QualityMetricEvent>,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((0, false)),
         Err(e) => Err(format!("cannot stat `{}`: {e}", path.display())),
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -46,9 +57,6 @@ fn read_metrics_file_nofollow(
                     "POLICY_TAMPER_DETECTED: refusing symlink or non-regular metrics file `{}`",
                     path.display()
                 ));
-            }
-            if max_lines == 0 {
-                return Ok(0);
             }
             let file = OpenOptions::new()
                 .read(true)
@@ -75,12 +83,29 @@ fn read_metrics_file_nofollow(
             }
             let reader = BufReader::new(file);
             let mut lines_read = 0usize;
-            for line in reader.lines().take(max_lines).flatten() {
-                lines_read += 1;
+            let mut capped = false;
+            for line_res in reader.lines() {
+                let line = match line_res {
+                    Ok(line) => line,
+                    Err(e) if e.kind() == ErrorKind::InvalidData => {
+                        if lines_read >= max_lines {
+                            capped = true;
+                            break;
+                        }
+                        lines_read += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(format!("failed reading `{}`: {e}", path.display())),
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
+                if lines_read >= max_lines {
+                    capped = true;
+                    break;
+                }
+                lines_read += 1;
                 if let Ok(ev) = serde_json::from_str::<QualityMetricEvent>(trimmed)
                     && ev.ts_unix >= cutoff
                 {
@@ -95,7 +120,7 @@ fn read_metrics_file_nofollow(
                     }
                 }
             }
-            Ok(lines_read)
+            Ok((lines_read, capped))
         }
     }
 }
@@ -119,22 +144,39 @@ pub fn summarize_metrics_file_nofollow_with_options(
     now_unix: u64,
     build_version_filter: Option<&str>,
 ) -> Result<QualityStatsReport, String> {
+    summarize_metrics_file_nofollow_with_limit(
+        path,
+        days,
+        now_unix,
+        build_version_filter,
+        MAX_READ_METRICS_LINES,
+    )
+}
+
+pub(crate) fn summarize_metrics_file_nofollow_with_limit(
+    path: &Path,
+    days: u32,
+    now_unix: u64,
+    build_version_filter: Option<&str>,
+    max_lines: usize,
+) -> Result<QualityStatsReport, String> {
     let cutoff = now_unix.saturating_sub((days as u64).saturating_mul(86_400));
     let mut events: Vec<QualityMetricEvent> = Vec::new();
     let mut excluded_other_builds = 0usize;
 
-    let primary_lines = read_metrics_file_nofollow(
+    let (primary_lines, primary_capped) = read_metrics_file_nofollow(
         path,
         cutoff,
-        MAX_READ_METRICS_LINES,
+        max_lines,
         build_version_filter,
         &mut excluded_other_builds,
         &mut events,
     )?;
+    let mut metrics_lines_capped = primary_capped;
     let prev = prev_metrics_path(path);
     if prev != path {
-        let remaining = MAX_READ_METRICS_LINES.saturating_sub(primary_lines);
-        let _ = read_metrics_file_nofollow(
+        let remaining = max_lines.saturating_sub(primary_lines);
+        let (_, prev_capped) = read_metrics_file_nofollow(
             &prev,
             cutoff,
             remaining,
@@ -142,8 +184,10 @@ pub fn summarize_metrics_file_nofollow_with_options(
             &mut excluded_other_builds,
             &mut events,
         )?;
+        metrics_lines_capped |= prev_capped;
     }
-    let ugate_hitl_stats = hitl_stats::query_ugate_hitl_stats_readonly(path)?;
+    let ugate_hitl_stats =
+        hitl_stats::query_ugate_hitl_stats_readonly_windowed(path, days, now_unix)?;
 
     let mut pre_inv_calls = 0usize;
     let mut pre_inv_skips = 0usize;
@@ -182,7 +226,11 @@ pub fn summarize_metrics_file_nofollow_with_options(
     let mut stop_outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut stop_transcript_sync_outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut stop_transcript_sync_details: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stop_transcript_sync_fastpath_noop = 0usize;
+    let mut stop_transcript_sync_ingested = 0usize;
     let mut stop_transcript_sync_accepted_total = 0usize;
+    let mut earliest_event_ts_unix: Option<u64> = None;
+    let mut latest_event_ts_unix: Option<u64> = None;
     let mut transcript_sync_completed_calls = 0usize;
     let mut transcript_sync_completed_outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut transcript_sync_completed_accepted_total = 0usize;
@@ -233,6 +281,8 @@ pub fn summarize_metrics_file_nofollow_with_options(
     };
 
     for ev in &events {
+        earliest_event_ts_unix = Some(earliest_event_ts_unix.map_or(ev.ts_unix, |lo| lo.min(ev.ts_unix)));
+        latest_event_ts_unix = Some(latest_event_ts_unix.map_or(ev.ts_unix, |hi| hi.max(ev.ts_unix)));
         *by_harness.entry(ev.harness.clone()).or_insert(0) += 1;
         match ev.event_kind.as_str() {
             "pre_invocation" => {
@@ -349,6 +399,16 @@ pub fn summarize_metrics_file_nofollow_with_options(
                     *stop_transcript_sync_details
                         .entry(sync_detail.to_string())
                         .or_insert(0) += 1;
+                    let is_synced_zero_accepted = ev.transcript_sync_outcome.as_deref()
+                        == Some("synced")
+                        && ev.transcript_sync_accepted.unwrap_or(0) == 0;
+                    if is_synced_zero_accepted
+                        && is_stop_transcript_fastpath_noop_detail(sync_detail)
+                    {
+                        stop_transcript_sync_fastpath_noop += 1;
+                    } else if sync_detail == "sync_ingested" {
+                        stop_transcript_sync_ingested += 1;
+                    }
                 }
                 if let Some(accepted) = ev.transcript_sync_accepted {
                     stop_transcript_sync_accepted_total =
@@ -526,11 +586,19 @@ pub fn summarize_metrics_file_nofollow_with_options(
         ));
     }
 
+    let effective_span_secs = earliest_event_ts_unix
+        .zip(latest_event_ts_unix)
+        .map(|(lo, hi)| hi.saturating_sub(lo));
+
     Ok(QualityStatsReport {
         metrics_path: path.display().to_string(),
         days,
         filter_build_version: build_version_filter.map(ToOwned::to_owned),
         excluded_other_builds,
+        earliest_event_ts_unix,
+        latest_event_ts_unix,
+        effective_span_secs,
+        metrics_lines_capped,
         total_events: events.len(),
         pre_invocation_calls: pre_inv_calls,
         pre_invocation_fastpath_skips: pre_inv_skips,
@@ -577,6 +645,8 @@ pub fn summarize_metrics_file_nofollow_with_options(
         stop_outcomes,
         stop_transcript_sync_outcomes,
         stop_transcript_sync_details,
+        stop_transcript_sync_fastpath_noop,
+        stop_transcript_sync_ingested,
         stop_transcript_sync_accepted_total,
         transcript_sync_completed_calls,
         transcript_sync_completed_outcomes,

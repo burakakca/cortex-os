@@ -17,10 +17,14 @@ mod summarize;
 mod tests;
 mod types;
 
-pub use hitl_stats::{UgateHitlStatsReport, query_ugate_hitl_stats_readonly};
+pub use hitl_stats::{
+    UgateHitlStatsReport, UgateHitlWindowStats, query_ugate_hitl_stats_readonly,
+    query_ugate_hitl_stats_readonly_windowed,
+};
 #[cfg(test)]
 pub(crate) use mcp::build_mcp_tool_metric_event;
 pub use mcp::record_mcp_tool_metric;
+pub(crate) use summarize::is_stop_transcript_fastpath_noop_detail;
 pub use summarize::{
     RECALL_P95_ALERT_THRESHOLD_MS, ZERO_MCP_ADVISORY_MIN_RECALLS, summarize_metrics_file_nofollow,
     summarize_metrics_file_nofollow_with_options,

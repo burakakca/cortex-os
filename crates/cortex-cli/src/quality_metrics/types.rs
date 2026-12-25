@@ -82,6 +82,14 @@ pub struct QualityStatsReport {
     pub filter_build_version: Option<String>,
     #[serde(default)]
     pub excluded_other_builds: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_event_ts_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_event_ts_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_span_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metrics_lines_capped: bool,
     pub total_events: usize,
     pub pre_invocation_calls: usize,
     pub pre_invocation_fastpath_skips: usize,
@@ -162,6 +170,10 @@ pub struct QualityStatsReport {
     pub stop_transcript_sync_outcomes: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stop_transcript_sync_details: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub stop_transcript_sync_fastpath_noop: usize,
+    #[serde(default)]
+    pub stop_transcript_sync_ingested: usize,
     #[serde(default)]
     pub stop_transcript_sync_accepted_total: usize,
     #[serde(default)]

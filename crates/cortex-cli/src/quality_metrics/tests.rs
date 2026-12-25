@@ -1310,3 +1310,140 @@ fn scip_telemetry_roundtrip_excludes_cache_hits_and_buckets_timeout_states() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn observed_span_exact_line_cap_and_stop_noop_classification_are_accurate() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-span-cap-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let prev_path = prev_metrics_path(&metrics_path);
+    let now = current_unix_secs();
+
+    // Write exactly 4 stop events spanning 3600s: 2 noop details, 1 sync_ingested, 1 sync_deferred.
+    let details = [
+        ("no_user_utterances", 0usize, now - 3600),
+        ("prefilter_dropped", 0usize, now - 2400),
+        ("sync_ingested", 3usize, now - 1200),
+        ("sync_deferred", 0usize, now),
+    ];
+    for (detail, accepted, ts) in details {
+        let mut ev = sample_event(ts, "stop", "antigravity", 18.0);
+        ev.outcome_kind = Some("stop_clean".to_string());
+        ev.transcript_sync_outcome = Some("synced".to_string());
+        ev.transcript_sync_detail = Some(detail.to_string());
+        ev.transcript_sync_accepted = Some(accepted);
+        append_quality_metric_to_path(&metrics_path, &ev).expect("append stop");
+    }
+
+    // Exact N == max_lines with no .prev -> NOT capped.
+    let exact = super::summarize::summarize_metrics_file_nofollow_with_limit(
+        &metrics_path,
+        7,
+        now + 1,
+        None,
+        4,
+    )
+    .expect("exact summarize");
+    assert!(!exact.metrics_lines_capped, "N lines == cap with no .prev must not flag capped");
+    assert_eq!(exact.earliest_event_ts_unix, Some(now - 3600));
+    assert_eq!(exact.latest_event_ts_unix, Some(now));
+    assert_eq!(exact.effective_span_secs, Some(3600));
+    assert_eq!(exact.stop_transcript_sync_fastpath_noop, 2);
+    assert_eq!(exact.stop_transcript_sync_ingested, 1);
+
+    // N > max_lines -> capped == true and strictly max_lines parsed.
+    let over = super::summarize::summarize_metrics_file_nofollow_with_limit(
+        &metrics_path,
+        7,
+        now + 1,
+        None,
+        3,
+    )
+    .expect("over summarize");
+    assert!(over.metrics_lines_capped, "N > cap must flag capped");
+    assert_eq!(over.total_events, 3);
+
+    // Exact N == max_lines in primary + non-empty .prev -> capped == true (unread .prev data).
+    let prev_ev = sample_event(now - 4000, "pre_tool_use", "antigravity", 1.0);
+    append_quality_metric_to_path(&prev_path, &prev_ev).expect("append prev");
+    let prev_capped = super::summarize::summarize_metrics_file_nofollow_with_limit(
+        &metrics_path,
+        7,
+        now + 1,
+        None,
+        4,
+    )
+    .expect("prev capped summarize");
+    assert!(
+        prev_capped.metrics_lines_capped,
+        "non-empty .prev with 0 remaining lines must flag capped"
+    );
+
+    // Increasing limit to 5 reads .prev without flagging capped.
+    let prev_fit = super::summarize::summarize_metrics_file_nofollow_with_limit(
+        &metrics_path,
+        7,
+        now + 1,
+        None,
+        5,
+    )
+    .expect("prev fit summarize");
+    assert!(!prev_fit.metrics_lines_capped);
+    assert_eq!(prev_fit.total_events, 5);
+
+    // Trailing blank lines must NOT false-positive capped, while invalid UTF-8 followed by more
+    // valid lines MUST NOT silently drop events or clear `metrics_lines_capped`.
+    let utf8_path = base.join("utf8.jsonl");
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"\xff\xfeinvalid-utf8\n");
+    for i in 0..4u64 {
+        let mut ev = sample_event(now - i, "stop", "antigravity", 12.0);
+        ev.outcome_kind = Some("stop_clean".to_string());
+        ev.transcript_sync_outcome = Some("synced".to_string());
+        ev.transcript_sync_detail = Some(if i == 0 {
+            "neural_unavailable".to_string()
+        } else {
+            "empty_delta".to_string()
+        });
+        ev.transcript_sync_accepted = Some(0);
+        raw.extend_from_slice(serde_json::to_string(&ev).unwrap().as_bytes());
+        raw.push(b'\n');
+    }
+    raw.extend_from_slice(b"\n   \n");
+    fs::write(&utf8_path, &raw).expect("write utf8 fixture");
+
+    let utf8_capped = super::summarize::summarize_metrics_file_nofollow_with_limit(
+        &utf8_path,
+        7,
+        now + 1,
+        None,
+        4,
+    )
+    .expect("utf8 capped");
+    assert!(
+        utf8_capped.metrics_lines_capped,
+        "1 invalid UTF-8 line + 4 valid lines must flag capped at limit 4"
+    );
+    assert_eq!(utf8_capped.total_events, 3);
+    assert_eq!(
+        utf8_capped.stop_transcript_sync_fastpath_noop, 2,
+        "neural_unavailable must NOT be counted as benign fastpath_noop"
+    );
+
+    let utf8_fit = super::summarize::summarize_metrics_file_nofollow_with_limit(
+        &utf8_path,
+        7,
+        now + 1,
+        None,
+        5,
+    )
+    .expect("utf8 fit");
+    assert!(
+        !utf8_fit.metrics_lines_capped,
+        "trailing blank lines after 5 non-empty lines must NOT trigger false capped"
+    );
+    assert_eq!(utf8_fit.total_events, 4);
+
+    let _ = fs::remove_dir_all(&base);
+}
