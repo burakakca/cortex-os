@@ -13,6 +13,9 @@ edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
 
+[workspace.lints.clippy]
+cognitive_complexity = "warn"
+
 [workspace.dependencies]
 anyhow = "1.0.104"
 arc-swap = "1.9.5"

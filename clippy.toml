@@ -1,0 +1,6 @@
+# Structural Rust Modularity v2 (ADR-20261225-0DADD2)
+# Active under `[workspace.lints.clippy] cognitive_complexity = "warn"` + `-D warnings`.
+# Built-in `clippy::too_many_arguments` remains active at its default threshold (7).
+# Per-function non-test line length (`<= 100` soft / `<= 150` hard) is owned exclusively
+# by `mise run check-modularity` (shrink-only legacy ratchet, zero inline allow sprawl).
+cognitive-complexity-threshold = 35

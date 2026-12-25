@@ -28,3 +28,6 @@ unicode-segmentation.workspace = true
 
 [dev-dependencies]
 cortex-core = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true
