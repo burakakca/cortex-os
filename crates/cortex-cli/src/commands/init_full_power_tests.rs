@@ -16,8 +16,9 @@ use std::process::ExitCode;
 struct FakeHost {
     interactive: bool,
     tty: bool,
-    pin_answer: Option<Result<bool, String>>,
-    yes_no_answer: Option<Result<bool, String>>,
+    tty_tamper: Option<String>,
+    pin_answer: Option<Result<bool, TtyError>>,
+    yes_no_answer: Option<Result<bool, TtyError>>,
     model: Option<ModelPart>,
     install_result: Option<Result<(), String>>,
     pins: Vec<Vec<String>>,
@@ -29,14 +30,17 @@ impl Host for FakeHost {
     fn interactive(&mut self) -> bool {
         self.interactive
     }
-    fn tty_available(&mut self) -> bool {
-        self.tty
+    fn tty_available(&mut self) -> Result<bool, String> {
+        if let Some(ref msg) = self.tty_tamper {
+            return Err(msg.clone());
+        }
+        Ok(self.tty)
     }
-    fn pin(&mut self, lines: &[String]) -> Result<bool, String> {
+    fn pin(&mut self, lines: &[String]) -> Result<bool, TtyError> {
         self.pins.push(lines.to_vec());
         self.pin_answer.clone().unwrap_or(Ok(false))
     }
-    fn yes_no(&mut self, lines: &[String]) -> Result<bool, String> {
+    fn yes_no(&mut self, lines: &[String]) -> Result<bool, TtyError> {
         self.yes_nos.push(lines.to_vec());
         self.yes_no_answer.clone().unwrap_or(Ok(false))
     }
@@ -206,9 +210,9 @@ fn plan_offers_only_unset_unlocked_non_team_constitutions() {
     }
     let bad_key = plan(&plan_inputs(ConstitutionState::OnDisk(
         None,
-        Some("bad key"),
+        Some(Cow::Borrowed("bad key")),
     )));
-    assert_eq!(bad_key.scip, ScipPart::Skipped("bad key"));
+    assert_eq!(bad_key.scip, ScipPart::Skipped(Cow::Borrowed("bad key")));
     let with = |f: fn(&mut PlanInputs)| {
         let mut i = plan_inputs(ConstitutionState::Generating);
         f(&mut i);
@@ -216,27 +220,27 @@ fn plan_offers_only_unset_unlocked_non_team_constitutions() {
     };
     assert_eq!(
         with(|i| i.team_governed = true),
-        ScipPart::Skipped(SKIP_TEAM)
+        ScipPart::Skipped(Cow::Borrowed(SKIP_TEAM))
     );
     assert_eq!(
         with(|i| i.lock = Some(LockState::Sealed)),
-        ScipPart::Skipped(SKIP_LOCKED)
+        ScipPart::Skipped(Cow::Borrowed(SKIP_LOCKED))
     );
     assert_eq!(
         with(|i| i.lock = Some(LockState::Unverified)),
-        ScipPart::Skipped(SKIP_UNVERIFIED)
+        ScipPart::Skipped(Cow::Borrowed(SKIP_UNVERIFIED))
     );
     assert_eq!(
         with(|i| i.lock = Some(LockState::StrictlyLocal)),
-        ScipPart::Skipped(SKIP_STRICT)
+        ScipPart::Skipped(Cow::Borrowed(SKIP_STRICT))
     );
     assert_eq!(
         with(|i| i.controls_strictly_local = true),
-        ScipPart::Skipped(SKIP_STRICT)
+        ScipPart::Skipped(Cow::Borrowed(SKIP_STRICT))
     );
     assert_eq!(
         with(|i| i.prompt_allowed = false),
-        ScipPart::Skipped(SKIP_JSON)
+        ScipPart::Skipped(Cow::Borrowed(SKIP_JSON))
     );
     assert!(egress_floor_blocks("strictly_local"));
     assert!(!egress_floor_blocks("cloud_llm"));
@@ -343,7 +347,7 @@ fn decide_uses_one_prompt_and_never_relaxes_without_a_pin() {
         model: ModelPart::Offer,
     };
     let mut yes = confirming_host();
-    let o = decide(&both, Trigger::Offer, "/repo", &mut yes);
+    let o = decide(&both, Trigger::Offer, "/repo", &mut yes).expect("decide ok");
     assert_eq!(
         (o.scip, o.model),
         (ScipOutcome::Approved, ModelOutcome::Pending)
@@ -355,14 +359,14 @@ fn decide_uses_one_prompt_and_never_relaxes_without_a_pin() {
         tty: true,
         ..Default::default()
     };
-    let o = decide(&both, Trigger::Offer, "/repo", &mut enter);
+    let o = decide(&both, Trigger::Offer, "/repo", &mut enter).expect("decide ok");
     assert_eq!(
         (o.scip, o.model),
         (ScipOutcome::Declined, ModelOutcome::Declined)
     );
 
     let mut explicit_no_tty = FakeHost::default();
-    let o = decide(&both, Trigger::Explicit, "/repo", &mut explicit_no_tty);
+    let o = decide(&both, Trigger::Explicit, "/repo", &mut explicit_no_tty).expect("decide ok");
     assert!(matches!(o.scip, ScipOutcome::Skipped(_)));
     assert_eq!(o.model, ModelOutcome::Pending);
     assert!(explicit_no_tty.pins.is_empty());
@@ -371,7 +375,7 @@ fn decide_uses_one_prompt_and_never_relaxes_without_a_pin() {
         tty: true,
         ..Default::default()
     };
-    let o = decide(&both, Trigger::Explicit, "/repo", &mut explicit_declined);
+    let o = decide(&both, Trigger::Explicit, "/repo", &mut explicit_declined).expect("decide ok");
     assert_eq!(
         (o.scip, o.model),
         (ScipOutcome::Declined, ModelOutcome::Pending)
@@ -386,7 +390,7 @@ fn decide_uses_one_prompt_and_never_relaxes_without_a_pin() {
         yes_no_answer: Some(Ok(true)),
         ..Default::default()
     };
-    let o = decide(&model_only, Trigger::Offer, "/repo", &mut y);
+    let o = decide(&model_only, Trigger::Offer, "/repo", &mut y).expect("decide ok");
     assert_eq!(
         (o.model, y.pins.len(), y.yes_nos.len()),
         (ModelOutcome::Pending, 0, 1)
@@ -395,7 +399,7 @@ fn decide_uses_one_prompt_and_never_relaxes_without_a_pin() {
         tty: true,
         ..Default::default()
     };
-    let o = decide(&model_only, Trigger::Explicit, "/repo", &mut silent);
+    let o = decide(&model_only, Trigger::Explicit, "/repo", &mut silent).expect("decide ok");
     assert_eq!((o.model, silent.yes_nos.len()), (ModelOutcome::Pending, 0));
 
     let nothing = Plan {
@@ -406,7 +410,7 @@ fn decide_uses_one_prompt_and_never_relaxes_without_a_pin() {
         tty: true,
         ..Default::default()
     };
-    let o = decide(&nothing, Trigger::Offer, "/repo", &mut quiet);
+    let o = decide(&nothing, Trigger::Offer, "/repo", &mut quiet).expect("decide ok");
     assert_eq!(o.scip, ScipOutcome::Kept(Sensitivity::LocalOnly));
     assert!(quiet.pins.is_empty() && quiet.yes_nos.is_empty());
 }
@@ -842,4 +846,251 @@ fn clap_full_power_flags_conflict_with_contributor_and_each_other() {
     assert!(
         Cli::try_parse_from(["cortex", "init", "--oss-contributor", "--no-full-power"]).is_err()
     );
+}
+
+#[test]
+fn tty_tamper_fails_closed_pre_prompt_dry_run_skips_and_generated_toctou_is_guarded() {
+    let base = scratch("hardening");
+    let ws = base.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // 1. `/dev/tty` tamper classification & fail-closed propagation (never collapses into Skipped).
+    assert!(matches!(
+        classify_tty_error("POLICY_TAMPER_DETECTED: `/dev/tty` is a symlink".into()),
+        TtyError::Tamper(_)
+    ));
+    assert!(matches!(
+        classify_tty_error("SelfCorroborationForbidden: subagent ancestry".into()),
+        TtyError::Tamper(_)
+    ));
+    assert!(matches!(
+        classify_tty_error("controlling terminal `/dev/tty` unavailable (ENXIO)".into()),
+        TtyError::Unavailable(_)
+    ));
+
+    let both = Plan {
+        scip: ScipPart::Offer,
+        model: ModelPart::Offer,
+    };
+    let mut tamper_probe = FakeHost {
+        tty_tamper: Some("POLICY_TAMPER_DETECTED: `/dev/tty` is not a character device".into()),
+        ..Default::default()
+    };
+    assert!(decide(&both, Trigger::Explicit, "/repo", &mut tamper_probe).is_err());
+
+    let mut tamper_pin = FakeHost {
+        tty: true,
+        pin_answer: Some(Err(TtyError::Tamper(
+            "SelfCorroborationForbidden: reparented".into(),
+        ))),
+        ..Default::default()
+    };
+    assert!(decide(&both, Trigger::Explicit, "/repo", &mut tamper_pin).is_err());
+
+    let model_only = Plan {
+        scip: ScipPart::Kept(Sensitivity::Shareable),
+        model: ModelPart::Offer,
+    };
+    let mut tamper_yesno = FakeHost {
+        tty: true,
+        yes_no_answer: Some(Err(TtyError::Tamper(
+            "POLICY_TAMPER_DETECTED: `/dev/tty` is a symlink".into(),
+        ))),
+        ..Default::default()
+    };
+    assert!(decide(&model_only, Trigger::Offer, "/repo", &mut tamper_yesno).is_err());
+
+    // End-to-end `start()` propagates `/dev/tty` tamper as `Err` (`EXIT 78`).
+    write_constitution(&ws, false);
+    let mut start_tamper_host = FakeHost {
+        tty_tamper: Some("POLICY_TAMPER_DETECTED: `/dev/tty` is a symlink".into()),
+        ..Default::default()
+    };
+    let start_err = start(
+        &ws,
+        StartContext {
+            full_power: true,
+            no_full_power: false,
+            has_target: false,
+            json: false,
+            contributor: false,
+            legacy_gemini_target: false,
+            custom_constitution_path: false,
+            generating: false,
+            controls_egress: None,
+            cortex_home: None,
+        },
+        &mut start_tamper_host,
+    )
+    .expect_err("start() must propagate /dev/tty tamper as Err");
+    assert!(start_err.contains("POLICY_TAMPER_DETECTED"));
+
+    // 2. Dry-run in `prepare()` rejects YAML `...` footer and near-50 KiB files BEFORE prompting.
+    let orig = constitution_text(&ws);
+    fs::write(ws.join("_genesis/constitution.yaml"), format!("{orig}...\n")).unwrap();
+    let mut host_dots = confirming_host();
+    let prep_dots = start(
+        &ws,
+        StartContext {
+            full_power: true,
+            no_full_power: false,
+            has_target: false,
+            json: false,
+            contributor: false,
+            legacy_gemini_target: false,
+            custom_constitution_path: false,
+            generating: false,
+            controls_egress: None,
+            cortex_home: None,
+        },
+        &mut host_dots,
+    )
+    .expect("no tamper")
+    .expect("prepared");
+    assert!(
+        host_dots.pins.is_empty(),
+        "trailing `...` constitution must skip before prompting for a PIN"
+    );
+    assert!(matches!(prep_dots.outcome.scip, ScipOutcome::Skipped(_)));
+
+    let pad_len = cortex_core::MAX_CONSTITUTION_BYTES.saturating_sub(orig.len() + 10);
+    let near_limit = format!("{orig}# {}\n", "x".repeat(pad_len));
+    assert!(near_limit.len() <= cortex_core::MAX_CONSTITUTION_BYTES);
+    fs::write(ws.join("_genesis/constitution.yaml"), &near_limit).unwrap();
+    let mut host_big = confirming_host();
+    let prep_big = start(
+        &ws,
+        StartContext {
+            full_power: true,
+            no_full_power: false,
+            has_target: false,
+            json: false,
+            contributor: false,
+            legacy_gemini_target: false,
+            custom_constitution_path: false,
+            generating: false,
+            controls_egress: None,
+            cortex_home: None,
+        },
+        &mut host_big,
+    )
+    .expect("no tamper")
+    .expect("prepared");
+    assert!(
+        host_big.pins.is_empty(),
+        "near-limit constitution must skip before prompting for a PIN"
+    );
+    match &prep_big.outcome.scip {
+        ScipOutcome::Skipped(reason) => assert!(
+            reason.contains("50 KiB constitution size limit"),
+            "expected explicit 50 KiB limit reason, got: {reason}"
+        ),
+        other => panic!("expected Skipped for near-limit constitution, got {other:?}"),
+    }
+
+    // 3. `prepare_generated_constitution_write` carries over explicit `scip_sensitivity` even when
+    //    `full_power` is `None`, stamps `Shareable` when `full_power = Some(&mut prepared)` is
+    //    approved, and blocks post-PIN TOCTOU for regular, oversized, or non-UTF-8 constitutions
+    //    as well as concurrent `policy.lock.json` creation/mutation.
+    let gen_ws = base.join("gen-ws");
+    fs::create_dir_all(&gen_ws).unwrap();
+    let mut approve_host = confirming_host();
+    let mut gen_prep = start(
+        &gen_ws,
+        StartContext {
+            full_power: true,
+            no_full_power: false,
+            has_target: true,
+            json: false,
+            contributor: false,
+            legacy_gemini_target: false,
+            custom_constitution_path: false,
+            generating: true,
+            controls_egress: Some("cloud_llm"),
+            cortex_home: None,
+        },
+        &mut approve_host,
+    )
+    .expect("no tamper")
+    .expect("prepared");
+    let mut gen_doc =
+        build_constitution_from_template(PolicyTemplateKind::Balanced, Some("demo/app"));
+    prepare_generated_constitution_write(
+        &gen_ws,
+        &mut gen_doc,
+        Some(&mut gen_prep),
+        false,
+        false,
+        false,
+        true,
+    )
+    .expect("approved generated constitution succeeds");
+    assert_eq!(gen_doc.scip_sensitivity, Some(Sensitivity::Shareable));
+    assert_eq!(gen_prep.outcome.scip, ScipOutcome::Written);
+
+    // Oversized / invalid-UTF-8 constitution appearing concurrently must still block auto-default.
+    fs::create_dir_all(gen_ws.join("_genesis")).unwrap();
+    fs::write(gen_ws.join("_genesis/constitution.yaml"), [0xffu8; 64]).unwrap();
+    let err_non_utf8 =
+        prepare_generated_constitution_write(&gen_ws, &mut gen_doc, None, false, false, false, true)
+            .expect_err("non-UTF-8 newly appeared constitution must not be clobbered");
+    assert!(err_non_utf8.contains("refusing to overwrite"));
+
+    let mut doc_with_shareable =
+        build_constitution_from_template(PolicyTemplateKind::Balanced, Some("demo/app"));
+    doc_with_shareable.scip_sensitivity = Some(Sensitivity::Shareable);
+    doc_with_shareable.write_to_workspace_nofollow(&ws).unwrap();
+
+    let mut fresh_tpl =
+        build_constitution_from_template(PolicyTemplateKind::Balanced, Some("demo/app"));
+    assert_eq!(fresh_tpl.scip_sensitivity, None);
+    prepare_generated_constitution_write(&ws, &mut fresh_tpl, None, false, false, false, false)
+        .expect("template rewrite without full_power succeeds");
+    assert_eq!(
+        fresh_tpl.scip_sensitivity,
+        Some(Sensitivity::Shareable),
+        "explicit scip_sensitivity must be preserved across --template rewrites even when full_power=None"
+    );
+
+    let err_auto =
+        prepare_generated_constitution_write(&ws, &mut fresh_tpl, None, false, false, false, true)
+            .expect_err("auto_default_constitution must refuse clobbering newly appeared constitution");
+    assert!(err_auto.contains("refusing to overwrite"));
+
+    // 4. `verify_policy_lock_unchanged_post_prompt` catches lockfiles appearing or mutating under
+    //    `--write-policy-lock` without `--force-reset-policy`.
+    let lock = compute_policy_lock(&ws, &PolicyControls::from_template(PolicyTemplateKind::Balanced), &[])
+        .expect("compute lock");
+    write_policy_lock_nofollow(&ws, &lock).expect("write lock");
+    let err_lock =
+        prepare_generated_constitution_write(&ws, &mut fresh_tpl, None, false, false, false, false)
+            .expect_err("appearing policy.lock.json without --write-policy-lock must fail closed");
+    assert!(err_lock.contains("policy.lock.json"));
+
+    let err_appeared = verify_policy_lock_unchanged_post_prompt(&ws, None, true, false)
+        .expect_err("concurrently appeared policy.lock.json must fail closed under --write-policy-lock");
+    assert!(err_appeared.contains("appeared"));
+
+    verify_policy_lock_unchanged_post_prompt(&ws, Some(&lock.lock_blake3), true, false)
+        .expect("unchanged policy.lock.json passes");
+
+    let stricter_lock =
+        compute_policy_lock(&ws, &PolicyControls::from_template(PolicyTemplateKind::Strict), &[])
+            .expect("compute strict lock");
+    write_policy_lock_nofollow(&ws, &stricter_lock).expect("write strict lock");
+    let err_changed =
+        verify_policy_lock_unchanged_post_prompt(&ws, Some(&lock.lock_blake3), true, false)
+            .expect_err("concurrently tightened policy.lock.json must fail closed");
+    assert!(err_changed.contains("changed"));
+
+    assert_eq!(
+        format_tamper_error("POLICY_TAMPER_DETECTED: already prefixed"),
+        "POLICY_TAMPER_DETECTED: already prefixed"
+    );
+    assert_eq!(
+        format_tamper_error("plain reason"),
+        "POLICY_TAMPER_DETECTED: plain reason"
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

@@ -67,24 +67,30 @@ pub(super) fn normalize_compaction_epoch(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn compute_session_scope_hex_with_epoch(
+pub(in crate::harnesses) fn compute_session_scope_hex_with_epoch(
     canonical_ws: &Path,
     sid: &str,
     origin_trace_opt: Option<&str>,
     compaction_epoch_opt: Option<&str>,
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(canonical_ws.to_string_lossy().as_bytes());
-    h.update(b"\0");
-    h.update(sid.as_bytes());
-    if let Some(trace) = origin_trace_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        h.update(b"\0");
-        h.update(trace.as_bytes());
-    }
-    if let Some(epoch) = normalize_compaction_epoch(compaction_epoch_opt) {
-        h.update(b"\0");
-        h.update(epoch.as_bytes());
-    }
+    let put = |hasher: &mut blake3::Hasher, bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    let put_opt = |hasher: &mut blake3::Hasher, opt: Option<&str>| match opt {
+        Some(v) => {
+            hasher.update(&[1u8]);
+            put(hasher, v.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    };
+    put(&mut h, canonical_ws.to_string_lossy().as_bytes());
+    put(&mut h, sid.trim().as_bytes());
+    put_opt(&mut h, origin_trace_opt.map(str::trim).filter(|s| !s.is_empty()));
+    put_opt(&mut h, normalize_compaction_epoch(compaction_epoch_opt));
     h.finalize().to_hex().to_string()
 }
 
@@ -1664,5 +1670,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn offline_session_scope_prevents_ascii_and_nul_field_collisions() {
+        let ws = Path::new("/tmp/ws-alpha");
+        let trace_only = compute_session_scope_hex_with_epoch(ws, "s1", Some("x"), None);
+        let epoch_only = compute_session_scope_hex_with_epoch(ws, "s1", None, Some("x"));
+        let nul_spoof = compute_session_scope_hex_with_epoch(ws, "s1", Some("\0x"), None);
+        assert_ne!(trace_only, epoch_only);
+        assert_ne!(epoch_only, nul_spoof);
+        assert_ne!(trace_only, nul_spoof);
+
+        let blank = compute_session_scope_hex_with_epoch(ws, "s1", Some("  "), Some("  "));
+        let none = compute_session_scope_hex_with_epoch(ws, "s1", None, None);
+        assert_eq!(blank, none);
     }
 }

@@ -14,7 +14,10 @@ use super::init_bootstrap::{
     BootstrapPlanInput, execute_bootstrap_plan, prepare_bootstrap_plan,
     workspace_has_constitution_nofollow,
 };
-use super::init_full_power::{Host, StartContext, SystemHost, start as start_full_power};
+use super::init_full_power::{
+    Host, StartContext, SystemHost, format_tamper_error, prepare_generated_constitution_write,
+    start as start_full_power, verify_policy_lock_unchanged_post_prompt,
+};
 use crate::cli::InitArgs;
 use crate::cli::args_hooks::BootstrapTarget;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -58,37 +61,445 @@ pub fn run_init_with_template(
         write_policy_lock,
         output_constitution_override,
         personal_profile_override,
-        &mut SystemHost,
+        &mut SystemHost::default(),
     )
 }
 
-/// [`run_init_with_template`] with an injectable Full-Power Setup [`Host`] (terminal, model
-/// probe, installer) so every branch is testable without a TTY or network.
-pub(crate) fn run_init_with_template_and_host(
-    args: InitArgs,
-    template_name: Option<&str>,
-    parent_policy_path: Option<&Path>,
+struct ResolvedInitControls {
+    pre_prompt_lock_blake3: Option<String>,
+    effective_controls: PolicyControls,
+    hierarchy: Vec<String>,
+    parent_controls_floor: Option<PolicyControls>,
+}
+
+struct InitControlsRequest<'a> {
+    ws: &'a Path,
     write_policy_lock: bool,
-    output_constitution_override: Option<&Path>,
-    personal_profile_override: Option<&Path>,
-    full_power_host: &mut dyn Host,
-) -> ExitCode {
-    if let Err(msg) = ensure_human_non_subagent_process("cortex init") {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
+    force_reset_policy: bool,
+    effective_template_opt: Option<PolicyTemplateKind>,
+    preset_opt: Option<ConstitutionPreset>,
+    external_host_override: Option<ExternalHostPolicy>,
+    git_local_write_override: Option<GitLocalWritePolicy>,
+    parent_policy_path: Option<&'a Path>,
+    output_constitution_override: Option<&'a Path>,
+}
 
-    let ws = match resolve_workspace_or_cwd(args.workspace) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+fn load_init_base_controls(
+    req: &InitControlsRequest<'_>,
+    preserved_lock_opt: Option<cortex_core::PolicyLockfile>,
+) -> Result<(PolicyControls, Vec<String>, Option<PolicyControls>), ExitCode> {
+    if let Some(existing) = preserved_lock_opt {
+        let mut prior_controls = existing.effective_controls;
+        let mut floor = existing.parent_controls_floor;
+        if existing.schema_version.trim() != POLICY_LOCK_SCHEMA_VERSION {
+            prior_controls.materialize_v1_3_defaults();
+            if let Some(ref mut f) = floor {
+                f.materialize_v1_3_defaults();
+            }
         }
-    };
-    if let Err(code) = check_not_shallow_repo(&ws) {
-        return ExitCode::from(code);
+        let controls = if let Some(kind) = req.effective_template_opt {
+            let mut candidate = PolicyControls::from_template_and_preset(kind, req.preset_opt);
+            if let Some(next_host) = req.external_host_override {
+                candidate.external_host_policy = Some(next_host);
+            }
+            if let Some(next_git) = req.git_local_write_override {
+                candidate.git_local_write_policy = Some(next_git);
+            }
+            let ratcheted = match merge_policy_ratchet(&prior_controls, &candidate) {
+                Ok(m) => m,
+                Err(violations) => {
+                    eprintln!(
+                        "POLICY_RATCHET_VIOLATION: candidate policy relaxes existing `policy.lock.json` without `--force-reset-policy`: {}",
+                        violations.join("; ")
+                    );
+                    return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+                }
+            };
+            if let Some(ref f) = floor
+                && let Err(violations) = merge_policy_ratchet(f, &ratcheted)
+            {
+                eprintln!(
+                    "POLICY_RATCHET_VIOLATION: candidate policy violates recorded `parent_controls_floor`: {}",
+                    violations.join("; ")
+                );
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+            ratcheted
+        } else {
+            let mut controls = prior_controls;
+            if let Some(next_host) = req.external_host_override {
+                let prev_host = controls.effective_external_host_policy();
+                if next_host.rank() < prev_host.rank() {
+                    eprintln!(
+                        "POLICY_RATCHET_VIOLATION: `--external-host {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
+                        next_host.as_str(),
+                        prev_host.as_str(),
+                    );
+                    return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+                }
+                controls.external_host_policy = Some(next_host);
+            }
+            if let Some(next_git) = req.git_local_write_override {
+                let prev_git = controls.effective_git_local_write_policy();
+                if next_git.rank() < prev_git.rank() {
+                    eprintln!(
+                        "POLICY_RATCHET_VIOLATION: `--git-local-write {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
+                        next_git.as_str(),
+                        prev_git.as_str(),
+                    );
+                    return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+                }
+                controls.git_local_write_policy = Some(next_git);
+            }
+            controls
+        };
+        return Ok((controls, existing.hierarchy, floor));
     }
 
+    let mut controls = if let Some(kind) = req.effective_template_opt {
+        PolicyControls::from_template_and_preset(kind, req.preset_opt)
+    } else if req.write_policy_lock {
+        let disk_preset = load_init_constitution_from_disk(req.ws, req.output_constitution_override)?
+            .0
+            .preset;
+        PolicyControls::from_template_and_preset(PolicyTemplateKind::Balanced, disk_preset)
+    } else {
+        PolicyControls::default()
+    };
+    if let Some(next_host) = req.external_host_override {
+        controls.external_host_policy = Some(next_host);
+    }
+    if let Some(next_git) = req.git_local_write_override {
+        controls.git_local_write_policy = Some(next_git);
+    }
+    Ok((controls, Vec::new(), None))
+}
+
+fn resolve_init_policy_controls(
+    req: &InitControlsRequest<'_>,
+) -> Result<ResolvedInitControls, ExitCode> {
+    let preserved_lock_opt = if req.write_policy_lock && !req.force_reset_policy {
+        match verify_policy_lock_nofollow(req.ws) {
+            Ok(opt) => opt,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+        }
+    } else {
+        None
+    };
+    let pre_prompt_lock_blake3 = preserved_lock_opt.as_ref().map(|l| l.lock_blake3.clone());
+    let (base_controls, mut base_hierarchy, existing_floor) =
+        load_init_base_controls(req, preserved_lock_opt)?;
+
+    let (effective_controls, mut hierarchy, parent_controls_floor) =
+        if let Some(parent_path) = req.parent_policy_path {
+            let parent_controls = match PolicyControls::load_from_path_nofollow(parent_path) {
+                Ok(c) => c,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                    return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "cortex init failed reading parent policy {}: {e}",
+                        parent_path.display()
+                    );
+                    return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+                }
+            };
+            let mut next_hierarchy = Vec::new();
+            let parent_tag = format!("parent:{}", parent_path.display());
+            if !base_hierarchy.iter().any(|h| h == &parent_tag) {
+                next_hierarchy.push(parent_tag);
+            }
+            next_hierarchy.append(&mut base_hierarchy);
+            let next_floor = match existing_floor {
+                Some(prev) => match merge_policy_ratchet(&prev, &parent_controls) {
+                    Ok(tighter) => tighter,
+                    Err(violations) => {
+                        eprintln!(
+                            "POLICY_RATCHET_VIOLATION: `--parent-policy` relaxes recorded `parent_controls_floor`: {}",
+                            violations.join("; ")
+                        );
+                        return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+                    }
+                },
+                None => parent_controls.clone(),
+            };
+            let merged = match merge_policy_ratchet(&next_floor, &base_controls) {
+                Ok(m) => m,
+                Err(violations) => {
+                    eprintln!(
+                        "POLICY_RATCHET_VIOLATION: child policy relaxes parent bounds: {}",
+                        violations.join("; ")
+                    );
+                    return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+                }
+            };
+            (merged, next_hierarchy, Some(next_floor))
+        } else {
+            if let Some(ref floor) = existing_floor
+                && let Err(violations) = merge_policy_ratchet(floor, &base_controls)
+            {
+                eprintln!(
+                    "POLICY_RATCHET_VIOLATION: controls violate recorded `parent_controls_floor`: {}",
+                    violations.join("; ")
+                );
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+            (base_controls, base_hierarchy, existing_floor)
+        };
+    if let Some(kind) = req.effective_template_opt {
+        let tag = format!("template:{}", kind.as_str());
+        if !hierarchy.iter().any(|h| h == &tag) {
+            hierarchy.push(tag);
+        }
+    }
+    if let Some(preset) = req.preset_opt {
+        let tag = format!("preset:{}", preset.as_str());
+        if !hierarchy.iter().any(|h| h == &tag) {
+            hierarchy.push(tag);
+        }
+    }
+    if hierarchy.is_empty() {
+        hierarchy.push("repo:default".to_string());
+    }
+    Ok(ResolvedInitControls {
+        pre_prompt_lock_blake3,
+        effective_controls,
+        hierarchy,
+        parent_controls_floor,
+    })
+}
+
+fn load_init_constitution_from_disk(
+    ws: &Path,
+    output_constitution_override: Option<&Path>,
+) -> Result<(Constitution, bool), ExitCode> {
+    if let Some(out_override) = output_constitution_override
+        && out_override.exists()
+    {
+        match read_nofollow_utf8_with_tamper_code(out_override, MAX_CONSTITUTION_BYTES as u64) {
+            Ok(raw) => match Constitution::from_yaml_str(&raw) {
+                Ok(c) => Ok((c, true)),
+                Err(msg) => {
+                    eprintln!("cortex init invalid constitution override: {msg}");
+                    Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage))
+                }
+            },
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                Err(code)
+            }
+        }
+    } else {
+        match Constitution::load_from_workspace(ws) {
+            Ok(res) => Ok(res),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected))
+            }
+            Err(e) => {
+                eprintln!("cortex init failed reading constitution: {e}");
+                Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage))
+            }
+        }
+    }
+}
+
+fn load_init_personal_profile(
+    personal_profile_override: Option<&Path>,
+    cortex_home: Option<&Path>,
+) -> Result<Option<PersonalProfile>, ExitCode> {
+    match personal_profile_override {
+        Some(pp_path) => match PersonalProfile::load_from_path_nofollow(pp_path) {
+            Ok(p) => Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected))
+            }
+            Err(e) => {
+                eprintln!(
+                    "cortex init failed reading personal profile {}: {e}",
+                    pp_path.display()
+                );
+                Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage))
+            }
+        },
+        None => {
+            let res = match cortex_home {
+                Some(ch) => PersonalProfile::load_for_cortex_home_nofollow(ch),
+                None => PersonalProfile::load_default_home_nofollow(),
+            };
+            match res {
+                Ok(p) => Ok(p),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                    Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected))
+                }
+                Err(e) => {
+                    eprintln!("POLICY_TAMPER_DETECTED: invalid personal profile.yaml: {e}");
+                    Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected))
+                }
+            }
+        }
+    }
+}
+
+struct InitConstitutionWriteReq<'a> {
+    ws: &'a Path,
+    kind: PolicyTemplateKind,
+    preset_opt: Option<ConstitutionPreset>,
+    auto_default_constitution: bool,
+    write_policy_lock: bool,
+    is_contributor: bool,
+    output_constitution_override: Option<&'a Path>,
+}
+
+fn write_init_generated_constitution(
+    req: &InitConstitutionWriteReq<'_>,
+    full_power: Option<&mut super::init_full_power::Prepared>,
+    generated_managed_paths: &mut Vec<std::path::PathBuf>,
+) -> Result<(), ExitCode> {
+    if req.output_constitution_override.is_none()
+        && !req.is_contributor
+        && let Err(e) =
+            crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(req.ws)
+    {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            eprintln!("POLICY_TAMPER_DETECTED: {e}");
+            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        }
+        eprintln!("cortex init failed checking managed.lock.json: {e}");
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+    }
+    let mut tpl_doc = match req.preset_opt {
+        Some(preset) => build_constitution_from_template_and_preset(req.kind, preset, None),
+        None if req.auto_default_constitution => Constitution::neutral_uncalibrated_fallback(),
+        None => build_constitution_from_template(req.kind, None),
+    };
+    if let Err(msg) = prepare_generated_constitution_write(
+        req.ws,
+        &mut tpl_doc,
+        full_power,
+        req.write_policy_lock,
+        req.is_contributor,
+        req.output_constitution_override.is_some(),
+        req.auto_default_constitution,
+    ) {
+        eprintln!("{}", format_tamper_error(&msg));
+        return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+    }
+    let write_res = if let Some(out_override) = req.output_constitution_override {
+        write_constitution_override_nofollow(out_override, &tpl_doc)
+            .map(|()| out_override.to_path_buf())
+    } else if !req.is_contributor {
+        tpl_doc.write_to_workspace_nofollow(req.ws)
+    } else {
+        Ok(std::path::PathBuf::new())
+    };
+    match write_res {
+        Ok(written) => {
+            if req.output_constitution_override.is_none()
+                && !req.is_contributor
+                && !written.as_os_str().is_empty()
+            {
+                generated_managed_paths.push(written);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+            eprintln!("cortex init failed writing template constitution: {e}");
+            Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage))
+        }
+    }
+}
+
+struct InitLockFinalizeReq<'a> {
+    ws: &'a Path,
+    write_policy_lock: bool,
+    effective_controls: &'a PolicyControls,
+    hierarchy: &'a [String],
+    parent_controls_floor: Option<&'a PolicyControls>,
+    repo_constitution: &'a Constitution,
+    has_lock_only_override: bool,
+}
+
+fn finalize_init_policy_lock(
+    req: &InitLockFinalizeReq<'_>,
+    full_power: Option<&mut super::init_full_power::Prepared>,
+) -> Result<(ExternalHostPolicy, GitLocalWritePolicy), ExitCode> {
+    if req.write_policy_lock {
+        let axiom_violations = check_required_axioms(req.effective_controls, req.repo_constitution);
+        if !axiom_violations.is_empty() {
+            eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
+            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        }
+        let lock = match compute_policy_lock_with_parent_floor(
+            req.ws,
+            req.effective_controls,
+            req.hierarchy,
+            req.parent_controls_floor,
+        ) {
+            Ok(l) => l,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+        };
+        if let Err(e) = write_policy_lock_nofollow(req.ws, &lock) {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+            eprintln!("cortex init failed writing policy.lock.json: {e}");
+            return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+        }
+        if let Some(prepared) = full_power {
+            prepared.commit();
+        }
+        return Ok((
+            lock.effective_controls.effective_external_host_policy(),
+            lock.effective_controls.effective_git_local_write_policy(),
+        ));
+    }
+
+    if req.has_lock_only_override {
+        eprintln!(
+            "note: `--external-host` / `--git-local-write` require `--write-policy-lock` (or `/dev/tty` `cortex policy external-host` / `cortex policy git-local-write`) to persist into `policy.lock.json`."
+        );
+    }
+    match verify_policy_lock_nofollow(req.ws) {
+        Ok(Some(lock)) => {
+            let axiom_violations =
+                check_required_axioms(&lock.effective_controls, req.repo_constitution);
+            if !axiom_violations.is_empty() {
+                eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+            Ok((
+                lock.effective_controls.effective_external_host_policy(),
+                lock.effective_controls.effective_git_local_write_policy(),
+            ))
+        }
+        Ok(None) => Ok((
+            ExternalHostPolicy::HandsOff,
+            GitLocalWritePolicy::WorkspaceAllowed,
+        )),
+        Err(msg) => {
+            eprintln!("{msg}");
+            Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected))
+        }
+    }
+}
+
+fn validate_init_cli_flags(args: &InitArgs) -> Result<(bool, bool), ExitCode> {
     let is_contributor = args.contributor || args.oss_contributor;
     let has_target_dependent_flags = args.profile.is_some()
         || args.git_hooks
@@ -101,11 +512,11 @@ pub(crate) fn run_init_with_template_and_host(
         eprintln!(
             "cortex init error: `--contributor` / `--oss-contributor` writes zero tracked workspace files and cannot be combined with `--target` or bootstrap flags"
         );
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
     if args.target.is_none() && has_target_dependent_flags {
         eprintln!("cortex init error: bootstrap flags require `--target <HARNESS>`");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
     let legacy_gemini_target = matches!(
         args.target,
@@ -115,8 +526,42 @@ pub(crate) fn run_init_with_template_and_host(
         eprintln!(
             "cortex init error: `--full-power` is not available for the deprecated Legacy Gemini CLI target; use `--target antigravity` (or claude, cursor, opencode, pi, all)"
         );
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
+    Ok((is_contributor, legacy_gemini_target))
+}
+
+/// [`run_init_with_template`] with an injectable Full-Power Setup [`Host`] (terminal, model
+/// probe, installer) so every branch is testable without a TTY or network.
+pub(crate) fn run_init_with_template_and_host(
+    mut args: InitArgs,
+    template_name: Option<&str>,
+    parent_policy_path: Option<&Path>,
+    write_policy_lock: bool,
+    output_constitution_override: Option<&Path>,
+    personal_profile_override: Option<&Path>,
+    full_power_host: &mut dyn Host,
+) -> ExitCode {
+    if let Err(msg) = ensure_human_non_subagent_process("cortex init") {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
+    let ws = match resolve_workspace_or_cwd(args.workspace.take()) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    if let Err(code) = check_not_shallow_repo(&ws) {
+        return ExitCode::from(code);
+    }
+
+    let (is_contributor, legacy_gemini_target) = match validate_init_cli_flags(&args) {
+        Ok(flags) => flags,
+        Err(code) => return code,
+    };
 
     let template_opt = match template_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw_tpl) => match raw_tpl.parse::<PolicyTemplateKind>() {
@@ -156,9 +601,6 @@ pub(crate) fn run_init_with_template_and_host(
     let external_host_override = args.external_host.map(ExternalHostPolicy::from);
     let git_local_write_override = args.git_local_write.map(GitLocalWritePolicy::from);
 
-    // Upfront clobber-before-fail guard (`ADR-0024` §3.3): never mutate `_genesis/constitution.yaml`
-    // via `--template`/`--preset` when `policy.lock.json` exists on disk without `--write-policy-lock`,
-    // regardless of `--force-reset-policy` (exempting `--contributor` and custom output overrides).
     if will_generate_constitution
         && !write_policy_lock
         && !is_contributor
@@ -185,234 +627,31 @@ pub(crate) fn run_init_with_template_and_host(
         }
     }
 
-    let preserved_lock_opt = if write_policy_lock && !args.force_reset_policy {
-        match verify_policy_lock_nofollow(&ws) {
-            Ok(opt) => opt,
-            Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        }
-    } else {
-        None
+    let ResolvedInitControls {
+        pre_prompt_lock_blake3,
+        effective_controls,
+        hierarchy,
+        parent_controls_floor,
+    } = match resolve_init_policy_controls(&InitControlsRequest {
+        ws: &ws,
+        write_policy_lock,
+        force_reset_policy: args.force_reset_policy,
+        effective_template_opt,
+        preset_opt,
+        external_host_override,
+        git_local_write_override,
+        parent_policy_path,
+        output_constitution_override,
+    }) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
     };
 
-    let (base_controls, mut base_hierarchy, existing_floor) = if let Some(existing) = preserved_lock_opt {
-        let mut prior_controls = existing.effective_controls;
-        let mut floor = existing.parent_controls_floor;
-        if existing.schema_version.trim() != POLICY_LOCK_SCHEMA_VERSION {
-            prior_controls.materialize_v1_3_defaults();
-            if let Some(ref mut f) = floor {
-                f.materialize_v1_3_defaults();
-            }
-        }
-        let controls = if let Some(kind) = effective_template_opt {
-            let mut candidate = PolicyControls::from_template_and_preset(kind, preset_opt);
-            if let Some(next_host) = external_host_override {
-                candidate.external_host_policy = Some(next_host);
-            }
-            if let Some(next_git) = git_local_write_override {
-                candidate.git_local_write_policy = Some(next_git);
-            }
-            let ratcheted = match merge_policy_ratchet(&prior_controls, &candidate) {
-                Ok(m) => m,
-                Err(violations) => {
-                    eprintln!(
-                        "POLICY_RATCHET_VIOLATION: candidate policy relaxes existing `policy.lock.json` without `--force-reset-policy`: {}",
-                        violations.join("; ")
-                    );
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-            };
-            if let Some(ref f) = floor
-                && let Err(violations) = merge_policy_ratchet(f, &ratcheted)
-            {
-                eprintln!(
-                    "POLICY_RATCHET_VIOLATION: candidate policy violates recorded `parent_controls_floor`: {}",
-                    violations.join("; ")
-                );
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            ratcheted
-        } else {
-            let mut controls = prior_controls;
-            if let Some(next_host) = external_host_override {
-                let prev_host = controls.effective_external_host_policy();
-                if next_host.rank() < prev_host.rank() {
-                    eprintln!(
-                        "POLICY_RATCHET_VIOLATION: `--external-host {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
-                        next_host.as_str(),
-                        prev_host.as_str(),
-                    );
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-                controls.external_host_policy = Some(next_host);
-            }
-            if let Some(next_git) = git_local_write_override {
-                let prev_git = controls.effective_git_local_write_policy();
-                if next_git.rank() < prev_git.rank() {
-                    eprintln!(
-                        "POLICY_RATCHET_VIOLATION: `--git-local-write {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
-                        next_git.as_str(),
-                        prev_git.as_str(),
-                    );
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-                controls.git_local_write_policy = Some(next_git);
-            }
-            controls
-        };
-        (controls, existing.hierarchy, floor)
-    } else {
-        let mut controls = if let Some(kind) = effective_template_opt {
-            PolicyControls::from_template_and_preset(kind, preset_opt)
-        } else if write_policy_lock {
-            let disk_preset = if let Some(out_override) = output_constitution_override
-                && out_override.exists()
-            {
-                match read_nofollow_utf8_with_tamper_code(out_override, MAX_CONSTITUTION_BYTES as u64) {
-                    Ok(raw) => match Constitution::from_yaml_str(&raw) {
-                        Ok(c) => c.preset,
-                        Err(msg) => {
-                            eprintln!("cortex init invalid constitution override: {msg}");
-                            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                        }
-                    },
-                    Err((code, msg)) => {
-                        eprintln!("{msg}");
-                        return code;
-                    }
-                }
-            } else {
-                match Constitution::load_from_workspace(&ws) {
-                    Ok((c, true)) => c.preset,
-                    Ok((_, false)) => None,
-                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                        eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                    }
-                    Err(e) => {
-                        eprintln!("cortex init failed reading constitution: {e}");
-                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                    }
-                }
-            };
-            PolicyControls::from_template_and_preset(PolicyTemplateKind::Balanced, disk_preset)
-        } else {
-            PolicyControls::default()
-        };
-        if let Some(next_host) = external_host_override {
-            controls.external_host_policy = Some(next_host);
-        }
-        if let Some(next_git) = git_local_write_override {
-            controls.git_local_write_policy = Some(next_git);
-        }
-        (controls, Vec::new(), None)
-    };
-
-    let (effective_controls, mut hierarchy, parent_controls_floor) =
-        if let Some(parent_path) = parent_policy_path {
-            let parent_controls = match PolicyControls::load_from_path_nofollow(parent_path) {
-                Ok(c) => c,
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "cortex init failed reading parent policy {}: {e}",
-                        parent_path.display()
-                    );
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                }
-            };
-            let mut next_hierarchy = Vec::new();
-            let parent_tag = format!("parent:{}", parent_path.display());
-            if !base_hierarchy.iter().any(|h| h == &parent_tag) {
-                next_hierarchy.push(parent_tag);
-            }
-            next_hierarchy.append(&mut base_hierarchy);
-            let next_floor = match existing_floor {
-                Some(prev) => match merge_policy_ratchet(&prev, &parent_controls) {
-                    Ok(tighter) => tighter,
-                    Err(violations) => {
-                        eprintln!(
-                            "POLICY_RATCHET_VIOLATION: `--parent-policy` relaxes recorded `parent_controls_floor`: {}",
-                            violations.join("; ")
-                        );
-                        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                    }
-                },
-                None => parent_controls.clone(),
-            };
-            let merged = match merge_policy_ratchet(&next_floor, &base_controls) {
-                Ok(m) => m,
-                Err(violations) => {
-                    eprintln!(
-                        "POLICY_RATCHET_VIOLATION: child policy relaxes parent bounds: {}",
-                        violations.join("; ")
-                    );
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-            };
-            (merged, next_hierarchy, Some(next_floor))
-        } else {
-            if let Some(ref floor) = existing_floor
-                && let Err(violations) = merge_policy_ratchet(floor, &base_controls)
-            {
-                eprintln!(
-                    "POLICY_RATCHET_VIOLATION: controls violate recorded `parent_controls_floor`: {}",
-                    violations.join("; ")
-                );
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            (base_controls, base_hierarchy, existing_floor)
-        };
-    if let Some(kind) = effective_template_opt {
-        let tag = format!("template:{}", kind.as_str());
-        if !hierarchy.iter().any(|h| h == &tag) {
-            hierarchy.push(tag);
-        }
-    }
-    if let Some(preset) = preset_opt {
-        let tag = format!("preset:{}", preset.as_str());
-        if !hierarchy.iter().any(|h| h == &tag) {
-            hierarchy.push(tag);
-        }
-    }
-    if hierarchy.is_empty() {
-        hierarchy.push("repo:default".to_string());
-    }
-
-    // Load personal profile BEFORE mutating `_genesis/constitution.yaml` so tampered/symlinked
-    // `$CORTEX_HOME/profile.yaml` fails closed with zero partial workspace writes.
-    let personal_opt = match personal_profile_override {
-        Some(pp_path) => match PersonalProfile::load_from_path_nofollow(pp_path) {
+    let personal_opt =
+        match load_init_personal_profile(personal_profile_override, args.cortex_home.as_deref()) {
             Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            Err(e) => {
-                eprintln!("cortex init failed reading personal profile {}: {e}", pp_path.display());
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            }
-        },
-        None => match match args.cortex_home.as_deref() {
-            Some(ch) => PersonalProfile::load_for_cortex_home_nofollow(ch),
-            None => PersonalProfile::load_default_home_nofollow(),
-        } {
-            Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            Err(e) => {
-                eprintln!("POLICY_TAMPER_DETECTED: invalid personal profile.yaml: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        },
-    };
+            Err(code) => return code,
+        };
 
     let bootstrap_plan = if let Some(target) = args.target {
         match prepare_bootstrap_plan(
@@ -441,7 +680,6 @@ pub(crate) fn run_init_with_template_and_host(
         None
     };
 
-    // Plan and confirm before any workspace write so declining or aborting leaves no trace.
     let probe_home = args
         .cortex_home
         .clone()
@@ -467,100 +705,51 @@ pub(crate) fn run_init_with_template_and_host(
     ) {
         Ok(prepared) => prepared,
         Err(msg) => {
-            eprintln!("POLICY_TAMPER_DETECTED: {msg}");
+            eprintln!("{}", format_tamper_error(&msg));
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
     };
-
-    let mut generated_managed_paths: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(kind) = constitution_write_template_opt {
-        if output_constitution_override.is_none()
-            && !is_contributor
-            && let Err(e) = crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(&ws)
-        {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            eprintln!("cortex init failed checking managed.lock.json: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-        let mut tpl_doc = match preset_opt {
-            Some(preset) => build_constitution_from_template_and_preset(kind, preset, None),
-            None if auto_default_constitution => Constitution::neutral_uncalibrated_fallback(),
-            None => build_constitution_from_template(kind, None),
-        };
-        if let Some(prepared) = full_power.as_mut()
-            && let Err(msg) = prepared.stamp_generated(&mut tpl_doc)
-        {
-            eprintln!("POLICY_TAMPER_DETECTED: {msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        let write_res = if let Some(out_override) = output_constitution_override {
-            write_constitution_override_nofollow(out_override, &tpl_doc).map(|()| out_override.to_path_buf())
-        } else if !is_contributor {
-            tpl_doc.write_to_workspace_nofollow(&ws)
-        } else {
-            Ok(std::path::PathBuf::new())
-        };
-        match write_res {
-            Ok(written) => {
-                if output_constitution_override.is_none()
-                    && !is_contributor
-                    && !written.as_os_str().is_empty()
-                {
-                    generated_managed_paths.push(written);
-                }
-            }
-            Err(e) => {
-                if e.kind() == io::ErrorKind::PermissionDenied {
-                    eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-                eprintln!("cortex init failed writing template constitution: {e}");
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            }
-        }
-    }
-
-    // An existing constitution changes only now, after every pre-write check; `Prepared` restores
-    // it on drop unless committed once `policy.lock.json` or the whole run has succeeded.
-    if let Some(prepared) = full_power.as_mut()
-        && let Err(msg) = prepared.apply_existing()
-    {
-        eprintln!("POLICY_TAMPER_DETECTED: {msg}");
+    if let Err(msg) = verify_policy_lock_unchanged_post_prompt(
+        &ws,
+        pre_prompt_lock_blake3.as_deref(),
+        write_policy_lock,
+        args.force_reset_policy,
+    ) {
+        eprintln!("{}", format_tamper_error(&msg));
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
-    let (repo_constitution, constitution_on_disk) = if let Some(out_override) = output_constitution_override
-        && out_override.exists()
-    {
-        match read_nofollow_utf8_with_tamper_code(out_override, MAX_CONSTITUTION_BYTES as u64) {
-            Ok(raw) => match Constitution::from_yaml_str(&raw) {
-                Ok(c) => (c, true),
-                Err(msg) => {
-                    eprintln!("cortex init invalid constitution override: {msg}");
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                }
+    let mut generated_managed_paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(kind) = constitution_write_template_opt
+        && let Err(code) = write_init_generated_constitution(
+            &InitConstitutionWriteReq {
+                ws: &ws,
+                kind,
+                preset_opt,
+                auto_default_constitution,
+                write_policy_lock,
+                is_contributor,
+                output_constitution_override,
             },
-            Err((code, msg)) => {
-                eprintln!("{msg}");
-                return code;
-            }
-        }
-    } else {
-        match Constitution::load_from_workspace(&ws) {
-            Ok(res) => res,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            Err(e) => {
-                eprintln!("cortex init failed reading constitution: {e}");
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            }
-        }
-    };
+            full_power.as_mut(),
+            &mut generated_managed_paths,
+        )
+    {
+        return code;
+    }
+
+    if let Some(prepared) = full_power.as_mut()
+        && let Err(msg) = prepared.apply_existing()
+    {
+        eprintln!("{}", format_tamper_error(&msg));
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
+    let (repo_constitution, constitution_on_disk) =
+        match load_init_constitution_from_disk(&ws, output_constitution_override) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
 
     let personal_profile_loaded = personal_opt.is_some();
     let effective_constitution = match personal_opt {
@@ -568,67 +757,21 @@ pub(crate) fn run_init_with_template_and_host(
         None => repo_constitution.clone(),
     };
 
-    let (active_external_host, active_git_local_write) = if write_policy_lock {
-        let axiom_violations = check_required_axioms(&effective_controls, &repo_constitution);
-        if !axiom_violations.is_empty() {
-            eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        let lock = match compute_policy_lock_with_parent_floor(
-            &ws,
-            &effective_controls,
-            &hierarchy,
-            parent_controls_floor.as_ref(),
-        ) {
-            Ok(l) => l,
-            Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        };
-        if let Err(e) = write_policy_lock_nofollow(&ws, &lock) {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            eprintln!("cortex init failed writing policy.lock.json: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-        if let Some(prepared) = full_power.as_mut() {
-            prepared.commit();
-        }
-        (
-            lock.effective_controls.effective_external_host_policy(),
-            lock.effective_controls.effective_git_local_write_policy(),
-        )
-    } else {
-        if external_host_override.is_some() || git_local_write_override.is_some() {
-            eprintln!(
-                "note: `--external-host` / `--git-local-write` require `--write-policy-lock` (or `/dev/tty` `cortex policy external-host` / `cortex policy git-local-write`) to persist into `policy.lock.json`."
-            );
-        }
-        match verify_policy_lock_nofollow(&ws) {
-            Ok(Some(lock)) => {
-                let axiom_violations =
-                    check_required_axioms(&lock.effective_controls, &repo_constitution);
-                if !axiom_violations.is_empty() {
-                    eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-                (
-                    lock.effective_controls.effective_external_host_policy(),
-                    lock.effective_controls.effective_git_local_write_policy(),
-                )
-            }
-            Ok(None) => (
-                ExternalHostPolicy::HandsOff,
-                GitLocalWritePolicy::WorkspaceAllowed,
-            ),
-            Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        }
+    let (active_external_host, active_git_local_write) = match finalize_init_policy_lock(
+        &InitLockFinalizeReq {
+            ws: &ws,
+            write_policy_lock,
+            effective_controls: &effective_controls,
+            hierarchy: &hierarchy,
+            parent_controls_floor: parent_controls_floor.as_ref(),
+            repo_constitution: &repo_constitution,
+            has_lock_only_override: external_host_override.is_some()
+                || git_local_write_override.is_some(),
+        },
+        full_power.as_mut(),
+    ) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
 
     let maintainers_count = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
@@ -694,6 +837,7 @@ pub(crate) fn run_init_with_template_and_host(
         }
     }
     let _ = engine.persist_snapshot();
+    drop(engine);
 
     let bootstrap_report = if let Some(ref plan) = bootstrap_plan {
         match execute_bootstrap_plan(&ws, plan, "cortex init") {

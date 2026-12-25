@@ -49,9 +49,105 @@ pub(crate) fn snapshot_tier1_if_active(
     })
 }
 
-/// Run passive transcript sync (`maybe_sync_transcript_turn`) and working-tree Tier-1 snapshot
-/// scanning (`snapshot_tier1_if_active`), overlapping them on disjoint resources via
-/// `std::thread::scope` only when both operations are active.
+struct PreparedTranscriptSync<'a> {
+    ws: &'a Path,
+    home: &'a Path,
+    raw_tp: &'a str,
+    sid: String,
+}
+
+fn prepare_transcript_sync<'a>(
+    harness: HarnessId,
+    skip_sync: bool,
+    payload: &'a Value,
+    ws_opt: Option<&'a Path>,
+    home_opt: Option<&'a Path>,
+) -> Result<PreparedTranscriptSync<'a>, TranscriptSyncTelemetry> {
+    if skip_sync
+        || payload
+            .get("stop_hook_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return Err(TranscriptSyncTelemetry::skipped("skipped_stop_active"));
+    }
+    let (Some(ws), Some(home)) = (ws_opt, home_opt) else {
+        return Err(TranscriptSyncTelemetry::skipped("skipped_missing_workspace"));
+    };
+    let Some(raw_tp) = payload
+        .get("transcript_path")
+        .or_else(|| payload.get("transcriptPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(if harness == HarnessId::OpenCode {
+            TranscriptSyncTelemetry::skipped("skipped_unsupported")
+        } else {
+            TranscriptSyncTelemetry::skipped("skipped_missing_path")
+        });
+    };
+    // ADR-0016 §3: require verified non-sentinel session_id so missing IDs never falsely corroborate.
+    let Some(sid) = extract_verified_hook_session_id(payload) else {
+        return Err(TranscriptSyncTelemetry::skipped("skipped_unverified_session"));
+    };
+    Ok(PreparedTranscriptSync {
+        ws,
+        home,
+        raw_tp,
+        sid,
+    })
+}
+
+fn execute_prepared_transcript_sync(
+    harness: HarnessId,
+    prep: PreparedTranscriptSync<'_>,
+    socket: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> TranscriptSyncTelemetry {
+    let trace = std::env::var("CORTEX_ORIGIN_TRACE_ID").ok();
+    // ADR-0016 §1: Stop hooks skip passive sync silently when daemon is offline
+    // (0 in-process SQLite/E5 opens unless explicit `--db` was requested on CLI).
+    let allow_local_db_fallback = db.is_some();
+    match sync_verified_transcript_turn_classified(
+        prep.ws,
+        prep.home,
+        Path::new(prep.raw_tp),
+        &prep.sid,
+        Some(harness),
+        allow_local_db_fallback,
+        socket,
+        db,
+        trace,
+    ) {
+        TranscriptSyncOutcome::Synced {
+            accepted_count,
+            detail,
+            ..
+        } => TranscriptSyncTelemetry {
+            outcome: "synced",
+            accepted_count: Some(accepted_count),
+            detail,
+        },
+        TranscriptSyncOutcome::Queued => TranscriptSyncTelemetry {
+            outcome: "queued",
+            accepted_count: None,
+            detail: None,
+        },
+        TranscriptSyncOutcome::SkippedDaemonOffline => {
+            TranscriptSyncTelemetry::skipped("skipped_daemon_offline")
+        }
+        TranscriptSyncOutcome::ErrorOrTimeout(_) => {
+            TranscriptSyncTelemetry::skipped("error_or_timeout")
+        }
+    }
+}
+
+/// Run passive transcript sync and working-tree Tier-1 snapshot scanning, overlapping them on
+/// disjoint resources via fallible `Builder::spawn_scoped` only when both operations are active
+/// and explicit `--db` is unset (an explicit `--db` path may reside inside the workspace and
+/// create SQLite `-wal`/`-shm` files concurrently with `git add -A`). Falls back sequentially
+/// without panicking if thread spawning fails (e.g. `EAGAIN`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_stop_sync_and_tier1_scan(
     harness: HarnessId,
@@ -64,49 +160,57 @@ pub(crate) fn run_stop_sync_and_tier1_scan(
     socket: Option<PathBuf>,
     db: Option<PathBuf>,
 ) -> (TranscriptSyncTelemetry, (usize, Vec<String>)) {
-    let payload_stop_active = payload
-        .get("stop_hook_active")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_transcript_path = payload
-        .get("transcript_path")
-        .or_else(|| payload.get("transcriptPath"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    let sync_will_run = !skip_sync
-        && !payload_stop_active
-        && ws_opt.is_some()
-        && home_opt.is_some()
-        && has_transcript_path
-        && session_id.is_some();
+    let prepared_sync = prepare_transcript_sync(harness, skip_sync, payload, ws_opt, home_opt);
     let scan_will_run = !skip_scan && ws_opt.is_some();
 
-    if sync_will_run && scan_will_run {
-        std::thread::scope(|scope| {
-            let sync_handle = scope.spawn(move || {
-                maybe_sync_transcript_turn(
-                    harness,
-                    skip_sync,
-                    payload,
-                    ws_opt,
-                    home_opt,
-                    socket,
-                    db,
-                )
-            });
+    match prepared_sync {
+        Ok(prep) if scan_will_run && db.is_none() => std::thread::scope(|scope| {
+            let sync_ws = prep.ws;
+            let sync_home = prep.home;
+            let sync_raw_tp = prep.raw_tp;
+            let sync_sid = prep.sid.clone();
+            let sync_socket = socket.clone();
+            match std::thread::Builder::new()
+                .name("cortex-stop-sync".to_string())
+                .spawn_scoped(scope, move || {
+                    execute_prepared_transcript_sync(
+                        harness,
+                        PreparedTranscriptSync {
+                            ws: sync_ws,
+                            home: sync_home,
+                            raw_tp: sync_raw_tp,
+                            sid: sync_sid,
+                        },
+                        sync_socket,
+                        None,
+                    )
+                }) {
+                Ok(sync_handle) => {
+                    let scan_res =
+                        snapshot_tier1_if_active(skip_scan, ws_opt, home_opt, session_id);
+                    let sync_telemetry = sync_handle
+                        .join()
+                        .unwrap_or_else(|_| TranscriptSyncTelemetry::skipped("error_or_timeout"));
+                    (sync_telemetry, scan_res)
+                }
+                Err(_) => {
+                    let sync_telemetry =
+                        execute_prepared_transcript_sync(harness, prep, socket, None);
+                    let scan_res =
+                        snapshot_tier1_if_active(skip_scan, ws_opt, home_opt, session_id);
+                    (sync_telemetry, scan_res)
+                }
+            }
+        }),
+        Ok(prep) => {
+            let sync_telemetry = execute_prepared_transcript_sync(harness, prep, socket, db);
             let scan_res = snapshot_tier1_if_active(skip_scan, ws_opt, home_opt, session_id);
-            let sync_telemetry = sync_handle
-                .join()
-                .unwrap_or_else(|_| TranscriptSyncTelemetry::skipped("error_or_timeout"));
             (sync_telemetry, scan_res)
-        })
-    } else {
-        let sync_telemetry = maybe_sync_transcript_turn(
-            harness, skip_sync, payload, ws_opt, home_opt, socket, db,
-        );
-        let scan_res = snapshot_tier1_if_active(skip_scan, ws_opt, home_opt, session_id);
-        (sync_telemetry, scan_res)
+        }
+        Err(skipped_telemetry) => {
+            let scan_res = snapshot_tier1_if_active(skip_scan, ws_opt, home_opt, session_id);
+            (skipped_telemetry, scan_res)
+        }
     }
 }
 
@@ -255,6 +359,7 @@ pub(crate) fn run_simple_stop_flow(
     ExitCode::from(EXIT_OK)
 }
 
+#[cfg(test)]
 pub(crate) fn maybe_sync_transcript_turn(
     harness: HarnessId,
     skip_sync: bool,
@@ -264,69 +369,9 @@ pub(crate) fn maybe_sync_transcript_turn(
     socket: Option<PathBuf>,
     db: Option<PathBuf>,
 ) -> TranscriptSyncTelemetry {
-    if skip_sync
-        || payload
-            .get("stop_hook_active")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        return TranscriptSyncTelemetry::skipped("skipped_stop_active");
-    }
-    let (Some(ws), Some(home)) = (ws_opt, home_opt) else {
-        return TranscriptSyncTelemetry::skipped("skipped_missing_workspace");
-    };
-    let Some(raw_tp) = payload
-        .get("transcript_path")
-        .or_else(|| payload.get("transcriptPath"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return if harness == HarnessId::OpenCode {
-            TranscriptSyncTelemetry::skipped("skipped_unsupported")
-        } else {
-            TranscriptSyncTelemetry::skipped("skipped_missing_path")
-        };
-    };
-    // ADR-0016 §3: require verified non-sentinel session_id so missing IDs never falsely corroborate.
-    let Some(sid) = extract_verified_hook_session_id(payload) else {
-        return TranscriptSyncTelemetry::skipped("skipped_unverified_session");
-    };
-    let trace = std::env::var("CORTEX_ORIGIN_TRACE_ID").ok();
-    // ADR-0016 §1: Stop hooks skip passive sync silently when daemon is offline
-    // (0 in-process SQLite/E5 opens unless explicit `--db` was requested on CLI).
-    let allow_local_db_fallback = db.is_some();
-    match sync_verified_transcript_turn_classified(
-        ws,
-        home,
-        Path::new(raw_tp),
-        &sid,
-        Some(harness),
-        allow_local_db_fallback,
-        socket,
-        db,
-        trace,
-    ) {
-        TranscriptSyncOutcome::Synced {
-            accepted_count,
-            detail,
-            ..
-        } => TranscriptSyncTelemetry {
-            outcome: "synced",
-            accepted_count: Some(accepted_count),
-            detail,
-        },
-        TranscriptSyncOutcome::Queued => TranscriptSyncTelemetry {
-            outcome: "queued",
-            accepted_count: None,
-            detail: None,
-        },
-        TranscriptSyncOutcome::SkippedDaemonOffline => {
-            TranscriptSyncTelemetry::skipped("skipped_daemon_offline")
-        }
-        TranscriptSyncOutcome::ErrorOrTimeout(_) => {
-            TranscriptSyncTelemetry::skipped("error_or_timeout")
-        }
+    match prepare_transcript_sync(harness, skip_sync, payload, ws_opt, home_opt) {
+        Ok(prep) => execute_prepared_transcript_sync(harness, prep, socket, db),
+        Err(skipped) => skipped,
     }
 }
 
@@ -678,6 +723,45 @@ mod tests {
         assert_eq!(scan_only_sync.outcome, "skipped_stop_active");
         assert_eq!(scan_v, 1, "Tier-1 scan must still run when skip_sync=true: {scan_d:?}");
         assert!(scan_d.iter().any(|d| d.contains(".env")), "{scan_d:?}");
+
+        // Concurrent `Builder::spawn_scoped` path (`db == None`, both active) runs both cleanly.
+        let (conc_sync, (conc_v, conc_d)) = run_stop_sync_and_tier1_scan(
+            HarnessId::Claude,
+            false,
+            false,
+            &payload,
+            Some(&ws),
+            Some(&home),
+            Some("sess-par-1"),
+            Some(base.join("missing.sock")),
+            None,
+        );
+        assert_eq!(conc_sync.outcome, "skipped_daemon_offline");
+        assert_eq!(conc_v, 1, "concurrent path must catch .env: {conc_d:?}");
+
+        // Explicit `--db` residing inside workspace executes sequentially (sync finishes before
+        // `git add -A`, deterministically catching both `.env` and `snapshot.key` with zero WAL race).
+        let in_ws_db = ws.join("local-sync.sqlite");
+        let (ws_db_sync, (ws_db_v, ws_db_d)) = run_stop_sync_and_tier1_scan(
+            HarnessId::Claude,
+            false,
+            false,
+            &payload,
+            Some(&ws),
+            Some(&home),
+            Some("sess-par-1"),
+            None,
+            Some(in_ws_db),
+        );
+        assert_eq!(ws_db_sync.outcome, "synced");
+        assert!(
+            ws_db_v >= 1 && ws_db_d.iter().any(|d| d.contains(".env")),
+            "in-workspace --db must finish sync before scan and catch .env cleanly: {ws_db_d:?}"
+        );
+        assert!(
+            ws_db_d.iter().any(|d| d.contains("snapshot.key")),
+            "sequential sync-before-scan must deterministically observe snapshot.key created by --db: {ws_db_d:?}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

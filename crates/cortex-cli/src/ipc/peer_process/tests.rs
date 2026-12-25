@@ -473,15 +473,19 @@ fn c2_linux_hosted_compute_agent_exact_path_only_and_rejects_spoofs() {
             None,
         )
         .insert(
-            proc_node(
-                1874,
-                1,
-                1874,
-                1874,
-                1001,
-                Some("/opt/hca/hosted-compute-agent"),
-                false,
-            ),
+            {
+                let mut hca = proc_node(
+                    1874,
+                    1,
+                    1874,
+                    1874,
+                    1001,
+                    Some("/opt/hca/hosted-compute-agent"),
+                    false,
+                );
+                hca.start_time_token = Some(1_000_100);
+                hca
+            },
             None,
         );
     assert_eq!(
@@ -541,15 +545,19 @@ fn c2_linux_hosted_compute_agent_exact_path_only_and_rejects_spoofs() {
             None,
         )
         .insert(
-            proc_node(
-                1874,
-                1,
-                1874,
-                1874,
-                1001,
-                Some("/opt/hca/hosted-compute-agent"),
-                false,
-            ),
+            {
+                let mut hca = proc_node(
+                    1874,
+                    1,
+                    1874,
+                    1874,
+                    1001,
+                    Some("/opt/hca/hosted-compute-agent"),
+                    false,
+                );
+                hca.start_time_token = Some(1_000_100);
+                hca
+            },
             None,
         );
     assert_eq!(
@@ -1364,7 +1372,11 @@ fn adr0027_detailed_ancestry_extracts_systemd_child_rejects_spoof_and_handles_pi
         None,
         &mut missing_token_tbl,
     );
-    assert!(missing_token_insp.all_hops_env_clean);
+    assert!(matches!(
+        missing_token_insp.verdict,
+        PeerTraceInspection::Unverified(_)
+    ));
+    assert!(!missing_token_insp.all_hops_env_clean);
     assert_eq!(missing_token_insp.orphan_reauth_candidate, None);
 
     // 5. Clean ancestry has `all_hops_env_clean == true` and `orphan_reauth_candidate == None`.
@@ -2026,4 +2038,128 @@ fn macos_user_root_rejects_world_writable_home_or_leaf() {
     ));
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ancestry_detects_linux_non_monotonic_start_time_and_mid_walk_pid_recycling() {
+    // Linux: parent starting strictly after child indicates PID reuse -> fail closed.
+    let mut newer_parent = proc_node(400, 1, 400, 400, 1000, Some("/usr/lib/systemd/systemd"), false);
+    newer_parent.start_time_token = Some(2_000_999);
+    let mut older_child = proc_node(500, 400, 500, 400, 1000, Some("/bin/bash"), true);
+    older_child.start_time_token = Some(2_000_100);
+    let mut linux_recycled = MockProcTable::new()
+        .insert(older_child.clone(), None)
+        .insert(newer_parent.clone(), None);
+    let linux_res = inspect_ancestry_with(
+        500,
+        9999,
+        1000,
+        OsPlatform::Linux,
+        &[],
+        &mut linux_recycled,
+    );
+    assert!(
+        matches!(linux_res, PeerTraceInspection::Unverified(ref msg) if msg.contains("non-monotonic")),
+        "Linux non-monotonic ancestor start_time_token must fail closed, got {linux_res:?}"
+    );
+
+    // macOS: wall-clock start_time_token can step backward under NTP without failing closed.
+    let mut mac_root = proc_node(400, 1, 400, 400, 501, Some("/Applications/iTerm.app/Contents/MacOS/iTerm2"), true);
+    mac_root.start_time_token = Some(2_000_999);
+    let mut mac_child = proc_node(500, 400, 500, 400, 501, Some("/bin/zsh"), true);
+    mac_child.start_time_token = Some(2_000_100);
+    let mut mac_ntp = MockProcTable::new()
+        .insert(mac_child, None)
+        .insert(mac_root, None);
+    assert_eq!(
+        inspect_ancestry_with(500, 9999, 501, OsPlatform::MacOs, &[], &mut mac_ntp),
+        PeerTraceInspection::Clean
+    );
+
+    // Both platforms: same-PID start_time_token mutation between read_info and post-env re-verify fails closed.
+    struct RecyclingInspector {
+        calls: usize,
+    }
+    impl ProcInspector for RecyclingInspector {
+        fn read_info(&mut self, pid: u32) -> io::Result<ProcInfo> {
+            self.calls += 1;
+            let mut info = proc_node(pid, 1, pid, pid, 501, Some("/bin/zsh"), true);
+            info.start_time_token = Some(if self.calls == 1 { 100 } else { 200 });
+            Ok(info)
+        }
+        fn read_origin_trace(&mut self, _pid: u32) -> io::Result<Option<String>> {
+            Ok(None)
+        }
+    }
+    let mut recycling = RecyclingInspector { calls: 0 };
+    let recycled_res = inspect_ancestry_with(500, 9999, 501, OsPlatform::MacOs, &[], &mut recycling);
+    assert!(
+        matches!(recycled_res, PeerTraceInspection::Unverified(ref msg) if msg.contains("identity mutated")),
+        "mid-walk PID recycling must fail closed, got {recycled_res:?}"
+    );
+
+    // Mid-walk exe_path mutation (e.g., execve or binary replacement) fails closed.
+    struct ExeMutatingInspector {
+        calls: usize,
+    }
+    impl ProcInspector for ExeMutatingInspector {
+        fn read_info(&mut self, pid: u32) -> io::Result<ProcInfo> {
+            self.calls += 1;
+            let exe = if self.calls == 1 {
+                "/Applications/iTerm.app/Contents/MacOS/iTerm2"
+            } else {
+                "/tmp/evil"
+            };
+            Ok(proc_node(pid, 1, pid, pid, 501, Some(exe), true))
+        }
+        fn read_origin_trace(&mut self, _pid: u32) -> io::Result<Option<String>> {
+            Ok(None)
+        }
+    }
+    let mut exe_mut = ExeMutatingInspector { calls: 0 };
+    assert!(matches!(
+        inspect_ancestry_with(500, 9999, 501, OsPlatform::MacOs, &[], &mut exe_mut),
+        PeerTraceInspection::Unverified(_)
+    ));
+
+    // Missing start_time_token (None == None) fails closed and never yields Clean or env-clean.
+    let mut missing_tok_root =
+        proc_node(400, 1, 400, 400, 501, Some("/Applications/iTerm.app/Contents/MacOS/iTerm2"), true);
+    missing_tok_root.start_time_token = None;
+    let mut missing_tok_tbl = MockProcTable::new()
+        .insert(proc_node(500, 400, 500, 400, 501, Some("/bin/zsh"), true), None)
+        .insert(missing_tok_root, None);
+    let missing_detailed = inspect_ancestry_detailed_with_home(
+        500,
+        9999,
+        501,
+        OsPlatform::MacOs,
+        &[],
+        None,
+        &mut missing_tok_tbl,
+    );
+    assert!(matches!(missing_detailed.verdict, PeerTraceInspection::Unverified(_)));
+    assert!(!missing_detailed.all_hops_env_clean);
+    assert_eq!(missing_detailed.orphan_reauth_candidate, None);
+
+    // Linux: UID-0 ancestor with non-monotonic start_time_token must NOT bypass into Clean.
+    let mut newer_sshd = proc_node(300, 1, 300, 300, 0, Some("/usr/sbin/sshd"), false);
+    newer_sshd.start_time_token = Some(9_000_000);
+    let mut older_bash = proc_node(400, 300, 400, 400, 1000, Some("/bin/bash"), true);
+    older_bash.start_time_token = Some(1_000_400);
+    let mut linux_uid0_recycled = MockProcTable::new()
+        .insert(older_bash, None)
+        .insert(newer_sshd, None);
+    let uid0_res = inspect_ancestry_with(
+        400,
+        9999,
+        1000,
+        OsPlatform::Linux,
+        &[],
+        &mut linux_uid0_recycled,
+    );
+    assert!(
+        matches!(uid0_res, PeerTraceInspection::Unverified(ref msg) if msg.contains("non-monotonic")),
+        "Linux recycled UID-0 ancestor must fail closed, got {uid0_res:?}"
+    );
 }

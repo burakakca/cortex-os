@@ -47,7 +47,7 @@ pub fn derive_session_nonce_hex(boot_secret: &[u8; 32], session_id: &str) -> Str
 
 /// Compute a collision-free BLAKE3 scope key isolating both dedup cache state and derived XML
 /// nonces across `(session_id, bound_namespace, effective_egress_mode, origin_trace_id)` and
-/// optional compaction epoch.
+/// optional compaction epoch using length-prefixed framing with explicit `Option` presence tags.
 pub fn compute_scoped_session_key_with_epoch(
     session_id: &str,
     bound_namespace: &str,
@@ -56,20 +56,27 @@ pub fn compute_scoped_session_key_with_epoch(
     compaction_epoch: Option<&str>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(session_id.trim().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(bound_namespace.trim().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(effective_egress_mode.trim().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(origin_trace_id.map(str::trim).unwrap_or("").as_bytes());
-    if let Some(epoch) = compaction_epoch
+    let update_bytes = |h: &mut blake3::Hasher, bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    let update_opt = |h: &mut blake3::Hasher, opt: Option<&str>| match opt
         .map(str::trim)
         .filter(|val| !val.is_empty())
     {
-        hasher.update(b"\0");
-        hasher.update(epoch.as_bytes());
-    }
+        Some(val) => {
+            h.update(&[1u8]);
+            update_bytes(h, val.as_bytes());
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    };
+    update_bytes(&mut hasher, session_id.trim().as_bytes());
+    update_bytes(&mut hasher, bound_namespace.trim().as_bytes());
+    update_bytes(&mut hasher, effective_egress_mode.trim().as_bytes());
+    update_opt(&mut hasher, origin_trace_id);
+    update_opt(&mut hasher, compaction_epoch);
     hasher.finalize().to_hex().to_string()
 }
 

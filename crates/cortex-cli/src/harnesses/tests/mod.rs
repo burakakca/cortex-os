@@ -42,19 +42,17 @@ pub(super) fn stateless_marker_dirs() -> Vec<PathBuf> {
 
 pub(super) fn stateless_scope_prefix(ws: &Path, session: &str) -> String {
     let canonical_ws = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-    let mut h = blake3::Hasher::new();
-    h.update(canonical_ws.to_string_lossy().as_bytes());
-    h.update(b"\0");
-    h.update(session.as_bytes());
-    if let Some(trace) = std::env::var("CORTEX_ORIGIN_TRACE_ID")
+    let trace = std::env::var("CORTEX_ORIGIN_TRACE_ID")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        h.update(b"\0");
-        h.update(trace.as_bytes());
-    }
-    h.finalize().to_hex().as_str()[..24].to_string()
+        .filter(|s| !s.is_empty());
+    let scope_hex = crate::harnesses::stateless_fallback::compute_session_scope_hex_with_epoch(
+        &canonical_ws,
+        session,
+        trace.as_deref(),
+        None,
+    );
+    scope_hex[..24].to_string()
 }
 
 pub(super) fn cleanup_stateless_markers(ws: &Path, sessions: &[&str]) {

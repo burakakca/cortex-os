@@ -466,6 +466,28 @@ pub(crate) fn inspect_ancestry_detailed_with_home<I: ProcInspector>(
             }
         };
 
+        // On Linux (`CLOCK_BOOTTIME` monotonic start ticks), verify every hop (including UID-0
+        // session ancestors) has a birth token and never started strictly after its child.
+        if platform == OsPlatform::Linux {
+            let Some(parent_start) = info.start_time_token else {
+                return unverified_inspection(
+                    format!("missing start_time_token at PID {cur_pid} hop {hop}"),
+                    chain,
+                );
+            };
+            if let Some(child) = chain.last()
+                && let Some(child_start) = child.start_time_token
+                && parent_start > child_start
+            {
+                return unverified_inspection(
+                    format!(
+                        "non-monotonic start_time_token at PID {cur_pid} hop {hop} (parent {parent_start} > child {child_start})"
+                    ),
+                    chain,
+                );
+            }
+        }
+
         if hop > 0 && expected_uid != 0 && info.uid != expected_uid {
             if info.uid == 0 {
                 return clean_inspection(chain, expected_uid);
@@ -492,6 +514,33 @@ pub(crate) fn inspect_ancestry_detailed_with_home<I: ProcInspector>(
             Err(env_err) => {
                 return unverified_inspection(
                     format!("failed reading PID {cur_pid} environment at hop {hop}: {env_err}"),
+                    chain,
+                );
+            }
+        }
+
+        // Re-verify process identity after reading environment to detect mid-walk PID recycling or
+        // binary replacement; require a concrete start_time_token so missing tokens fail closed.
+        match inspector.read_info(cur_pid) {
+            Ok(post_info)
+                if info.start_time_token.is_some()
+                    && post_info.uid == info.uid
+                    && post_info.ppid == info.ppid
+                    && post_info.start_time_token == info.start_time_token
+                    && post_info.exe_path == info.exe_path => {}
+            Ok(_) => {
+                return unverified_inspection(
+                    format!(
+                        "PID {cur_pid} identity mutated or lacked start_time_token during hop {hop} environment check"
+                    ),
+                    chain,
+                );
+            }
+            Err(recheck_err) => {
+                return unverified_inspection(
+                    format!(
+                        "failed re-verifying PID {cur_pid} at hop {hop} after env check: {recheck_err}"
+                    ),
                     chain,
                 );
             }

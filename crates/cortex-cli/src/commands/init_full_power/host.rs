@@ -17,16 +17,35 @@ const MAX_ANSWER_BYTES: u64 = 64;
 const MAX_DRAIN_BYTES: u64 = 64 * 1024;
 const ACTION_LABEL: &str = "cortex init --full-power";
 
+/// Classifies `/dev/tty` failures so security tamper exits fail closed (`EXIT 78`) while
+/// headless terminal absence skips SCIP confirmation cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TtyError {
+    Unavailable(String),
+    Tamper(String),
+}
+
+pub(crate) fn classify_tty_error(msg: String) -> TtyError {
+    if msg.contains("POLICY_TAMPER_DETECTED")
+        || msg.contains("SelfCorroborationForbidden")
+        || msg.contains("not a character device")
+    {
+        TtyError::Tamper(msg)
+    } else {
+        TtyError::Unavailable(msg)
+    }
+}
+
 /// Side effects the step needs from the outside world.
 pub(crate) trait Host {
     /// Whether stdin and stdout are an interactive terminal (gates the unrequested offer).
     fn interactive(&mut self) -> bool;
-    /// Whether a verified human `/dev/tty` can be opened.
-    fn tty_available(&mut self) -> bool;
+    /// Whether a verified human `/dev/tty` can be opened (`Err` = security tamper -> `EXIT 78`).
+    fn tty_available(&mut self) -> Result<bool, String>;
     /// Show `lines`, then ask for a fresh CSPRNG PIN; Enter or a mismatch declines.
-    fn pin(&mut self, lines: &[String]) -> Result<bool, String>;
+    fn pin(&mut self, lines: &[String]) -> Result<bool, TtyError>;
     /// Show `lines`, then ask `[y/N]`.
-    fn yes_no(&mut self, lines: &[String]) -> Result<bool, String>;
+    fn yes_no(&mut self, lines: &[String]) -> Result<bool, TtyError>;
     fn probe_model(&mut self, cortex_home: Option<&Path>) -> ModelPart;
     fn install_model(&mut self, cortex_home: Option<PathBuf>) -> Result<(), String>;
 }
@@ -128,20 +147,44 @@ pub(crate) fn probe_model(cortex_home: Option<&Path>) -> ModelPart {
 /// metadata-only model probe, and the pinned in-process installer. Under `cfg(test)` it is never
 /// interactive, never opens `/dev/tty`, and never downloads, so `cargo test` in a terminal cannot
 /// block or reach the network.
-pub(crate) struct SystemHost;
+#[derive(Default)]
+pub(crate) struct SystemHost {
+    cached_tty: Option<(BufReader<std::fs::File>, std::fs::File)>,
+}
 
 const UNIT_TEST_DISABLED: &str = "disabled in unit tests";
 
 impl SystemHost {
-    fn open_tty() -> Result<(BufReader<std::fs::File>, std::fs::File), String> {
+    fn open_tty() -> Result<(BufReader<std::fs::File>, std::fs::File), TtyError> {
         if cfg!(test) {
-            return Err(UNIT_TEST_DISABLED.into());
+            return Err(TtyError::Unavailable(UNIT_TEST_DISABLED.into()));
         }
-        crate::ipc::peer_process::ensure_human_non_subagent_process(ACTION_LABEL)?;
-        let tty = crate::tty_challenge::open_controlling_tty(ACTION_LABEL)?;
+        crate::ipc::peer_process::ensure_human_non_subagent_process(ACTION_LABEL)
+            .map_err(classify_tty_error)?;
+        let tty = crate::tty_challenge::open_controlling_tty(ACTION_LABEL)
+            .map_err(classify_tty_error)?;
         let reader = BufReader::new(
             tty.try_clone()
-                .map_err(|e| format!("failed cloning /dev/tty: {e}"))?,
+                .map_err(|e| TtyError::Unavailable(format!("failed cloning /dev/tty: {e}")))?,
+        );
+        Ok((reader, tty))
+    }
+
+    fn take_or_open_tty(&mut self) -> Result<(BufReader<std::fs::File>, std::fs::File), TtyError> {
+        let cached = self.cached_tty.take();
+        if cfg!(test) {
+            return Err(TtyError::Unavailable(UNIT_TEST_DISABLED.into()));
+        }
+        crate::ipc::peer_process::ensure_human_non_subagent_process(ACTION_LABEL)
+            .map_err(classify_tty_error)?;
+        if let Some(pair) = cached {
+            return Ok(pair);
+        }
+        let tty = crate::tty_challenge::open_controlling_tty(ACTION_LABEL)
+            .map_err(classify_tty_error)?;
+        let reader = BufReader::new(
+            tty.try_clone()
+                .map_err(|e| TtyError::Unavailable(format!("failed cloning /dev/tty: {e}")))?,
         );
         Ok((reader, tty))
     }
@@ -152,20 +195,40 @@ impl Host for SystemHost {
         !cfg!(test) && io::stdin().is_terminal() && io::stdout().is_terminal()
     }
 
-    fn tty_available(&mut self) -> bool {
-        Self::open_tty().is_ok()
+    fn tty_available(&mut self) -> Result<bool, String> {
+        if self.cached_tty.is_some() {
+            if let Err(err) =
+                crate::ipc::peer_process::ensure_human_non_subagent_process(ACTION_LABEL)
+                    .map_err(classify_tty_error)
+            {
+                self.cached_tty = None;
+                return match err {
+                    TtyError::Tamper(msg) => Err(msg),
+                    TtyError::Unavailable(_) => Ok(false),
+                };
+            }
+            return Ok(true);
+        }
+        match Self::open_tty() {
+            Ok(pair) => {
+                self.cached_tty = Some(pair);
+                Ok(true)
+            }
+            Err(TtyError::Unavailable(_)) => Ok(false),
+            Err(TtyError::Tamper(msg)) => Err(msg),
+        }
     }
 
-    fn pin(&mut self, lines: &[String]) -> Result<bool, String> {
-        let (mut reader, mut tty) = Self::open_tty()?;
+    fn pin(&mut self, lines: &[String]) -> Result<bool, TtyError> {
+        let (mut reader, mut tty) = self.take_or_open_tty()?;
         let pin = crate::tty_challenge::generate_csprng_4digit_pin()
-            .map_err(|e| format!("CSPRNG /dev/tty PIN error: {e}"))?;
-        pin_exchange(&mut reader, &mut tty, lines, &pin)
+            .map_err(|e| TtyError::Unavailable(format!("CSPRNG /dev/tty PIN error: {e}")))?;
+        pin_exchange(&mut reader, &mut tty, lines, &pin).map_err(TtyError::Unavailable)
     }
 
-    fn yes_no(&mut self, lines: &[String]) -> Result<bool, String> {
-        let (mut reader, mut tty) = Self::open_tty()?;
-        yes_no_exchange(&mut reader, &mut tty, lines)
+    fn yes_no(&mut self, lines: &[String]) -> Result<bool, TtyError> {
+        let (mut reader, mut tty) = self.take_or_open_tty()?;
+        yes_no_exchange(&mut reader, &mut tty, lines).map_err(TtyError::Unavailable)
     }
 
     fn probe_model(&mut self, cortex_home: Option<&Path>) -> ModelPart {

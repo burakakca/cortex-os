@@ -342,29 +342,46 @@ fn offline_recall_grants_visibility_is_strictly_monotonic_and_blocks_orphan_spoo
     );
 
     // 2. VerifiedHumanParent / ReauthenticatedOrphanParent downgrade monotonically on client trace,
+    //    keep reauthenticated orphans in disjoint `__reauth__:` / `__reauth_sub__:` dedup scopes,
     //    and fail closed to None on reserved internal prefixes (`__reauth__:`, `__reauth_sub__:`,
     //    `__unverified_ancestry__:`).
-    for parent_caller in [
-        GrantCallerIdentity::VerifiedHumanParent,
-        GrantCallerIdentity::ReauthenticatedOrphanParent {
-            attestation_id: "REAUTH-01".to_string(),
-            workspace_ns: "ws:test0000000000000000000000000000".to_string(),
-        },
-    ] {
-        assert_eq!(
-            resolve_offline_recall_grants_visibility_for_caller(parent_caller.clone(), None),
-            (RecallGrantsVisibility::AllWorkspaceGrants, None)
-        );
-        assert_eq!(
-            resolve_offline_recall_grants_visibility_for_caller(
-                parent_caller.clone(),
-                Some("sub-legit")
-            ),
-            (
-                RecallGrantsVisibility::SubagentReadOnlyOnly,
-                Some("sub-legit".to_string())
-            )
-        );
+    let human_parent = GrantCallerIdentity::VerifiedHumanParent;
+    let reauth_parent = GrantCallerIdentity::ReauthenticatedOrphanParent {
+        attestation_id: "REAUTH-01".to_string(),
+        workspace_ns: "ws:test0000000000000000000000000000".to_string(),
+    };
+    assert_eq!(
+        resolve_offline_recall_grants_visibility_for_caller(human_parent.clone(), None),
+        (RecallGrantsVisibility::AllWorkspaceGrants, None)
+    );
+    assert_eq!(
+        resolve_offline_recall_grants_visibility_for_caller(
+            human_parent.clone(),
+            Some("sub-legit")
+        ),
+        (
+            RecallGrantsVisibility::SubagentReadOnlyOnly,
+            Some("sub-legit".to_string())
+        )
+    );
+    assert_eq!(
+        resolve_offline_recall_grants_visibility_for_caller(reauth_parent.clone(), None),
+        (
+            RecallGrantsVisibility::AllWorkspaceGrants,
+            Some("__reauth__:REAUTH-01".to_string())
+        )
+    );
+    assert_eq!(
+        resolve_offline_recall_grants_visibility_for_caller(
+            reauth_parent.clone(),
+            Some("sub-legit")
+        ),
+        (
+            RecallGrantsVisibility::SubagentReadOnlyOnly,
+            Some("__reauth_sub__:REAUTH-01:sub-legit".to_string())
+        )
+    );
+    for parent_caller in [human_parent, reauth_parent] {
         for reserved in [
             "__unverified_ancestry__:x",
             "__reauth__:REAUTH-01",
@@ -378,6 +395,26 @@ fn offline_recall_grants_visibility_is_strictly_monotonic_and_blocks_orphan_spoo
                 vis,
                 RecallGrantsVisibility::None,
                 "reserved prefix {reserved} must fail closed"
+            );
+        }
+    }
+    for bad_att in ["", "   ", "__reauth__:spoof"] {
+        for ov in [None, Some("sub-legit")] {
+            let (vis, scope) = resolve_offline_recall_grants_visibility_for_caller(
+                GrantCallerIdentity::ReauthenticatedOrphanParent {
+                    attestation_id: bad_att.to_string(),
+                    workspace_ns: "ws:test0000000000000000000000000000".to_string(),
+                },
+                ov,
+            );
+            assert_eq!(
+                vis,
+                RecallGrantsVisibility::None,
+                "empty/reserved attestation_id {bad_att:?} (override={ov:?}) must fail closed"
+            );
+            assert_eq!(
+                scope.as_deref(),
+                Some("__unverified_ancestry__:unattested_orphan")
             );
         }
     }

@@ -398,6 +398,7 @@ fn df314_45_has_session_tracks_fresh_vs_active_and_resets_across_compaction_epoc
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn df317_05_clause_level_dedup_delta_subset_permutation_condensation_and_caps() {
     // 0. Bullet parser and domain-separated clause digest unit invariants.
     assert_eq!(
@@ -1780,4 +1781,59 @@ fn review_due_flip_with_unchanged_wal_seq_invalidates_full_delivery_dedup() {
     assert!(pr2.xml.contains("review_due=\"true\""));
     assert!(pr2.xml.contains("Clause alpha"));
     cache.record_rendered_scoped(Some(&key_partial), &p2, &pr2, &seqs);
+}
+
+#[test]
+fn scoped_session_key_is_collision_free_under_embedded_nul_and_optional_field_swaps() {
+    let secret = [0x42u8; 32];
+    let parent_with_epoch = compute_scoped_session_key_with_epoch(
+        "sess-1",
+        "ws:repo",
+        "cloud_llm",
+        None,
+        Some("epoch-7"),
+    );
+    let subagent_nul_spoof = compute_scoped_session_key_with_epoch(
+        "sess-1",
+        "ws:repo",
+        "cloud_llm",
+        Some("\0epoch-7"),
+        None,
+    );
+    assert_ne!(
+        parent_with_epoch, subagent_nul_spoof,
+        "embedded NUL in origin_trace_id must not collide with parent compaction_epoch"
+    );
+    assert_ne!(
+        derive_session_nonce_hex(&secret, &parent_with_epoch),
+        derive_session_nonce_hex(&secret, &subagent_nul_spoof),
+        "derived XML boundary nonces must stay disjoint across tiers"
+    );
+
+    let trace_only = compute_scoped_session_key_with_epoch(
+        "sess-1",
+        "ws:repo",
+        "cloud_llm",
+        Some("token"),
+        None,
+    );
+    let epoch_only = compute_scoped_session_key_with_epoch(
+        "sess-1",
+        "ws:repo",
+        "cloud_llm",
+        None,
+        Some("token"),
+    );
+    assert_ne!(trace_only, epoch_only);
+
+    let blank_trace = compute_scoped_session_key_with_epoch(
+        "sess-1",
+        "ws:repo",
+        "cloud_llm",
+        Some("   "),
+        Some("   "),
+    );
+    let none_trace =
+        compute_scoped_session_key_with_epoch("sess-1", "ws:repo", "cloud_llm", None, None);
+    assert_eq!(blank_trace, none_trace);
 }

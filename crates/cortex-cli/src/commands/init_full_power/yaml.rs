@@ -79,6 +79,12 @@ pub(crate) fn append_scip_shareable(raw: &str) -> Result<String, String> {
     }
     out.push_str(SCIP_LINE);
     out.push_str(newline);
+    if out.len() > cortex_core::MAX_CONSTITUTION_BYTES {
+        return Err(format!(
+            "appending `scip_sensitivity: shareable` exceeds the {} KiB constitution size limit; edit it manually",
+            cortex_core::MAX_CONSTITUTION_BYTES / 1024
+        ));
+    }
     let parsed = Constitution::from_yaml_str(&out)
         .map_err(|e| format!("appended constitution does not parse ({e}); edit it manually"))?;
     let mut expected = original;

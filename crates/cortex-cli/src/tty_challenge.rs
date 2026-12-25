@@ -146,9 +146,13 @@ pub(crate) fn open_controlling_tty(action_label: &str) -> Result<File, String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open("/dev/tty")
         .map_err(|e| {
-            format!(
-                "controlling terminal `/dev/tty` unavailable ({e}); run `{action_label}` directly from an interactive human terminal"
-            )
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                "POLICY_TAMPER_DETECTED: `/dev/tty` is a symlink".to_string()
+            } else {
+                format!(
+                    "controlling terminal `/dev/tty` unavailable ({e}); run `{action_label}` directly from an interactive human terminal"
+                )
+            }
         })?;
     if !tty
         .metadata()

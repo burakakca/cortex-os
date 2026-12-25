@@ -218,35 +218,60 @@ fn path_has_git_quote_trigger_char(path: &str) -> bool {
 }
 
 /// Fail-closed gate allowing dirty-tree `git diff --text -U0` to be skipped only when the diff
-/// entry list succeeded and every changed path is either deleted or a verified regular non-code
-/// exempt file free of Git-quoting control/quote/backslash characters.
+/// entry list succeeded and every changed path is either deleted or an immutable regular-file
+/// blob (`100644`/`100755`) inside `snap_tree` matching a non-code exempt path free of Git-quoting
+/// control/quote/backslash characters. Inspecting `snap_tree` modes via `shared_batch` eliminates
+/// live-disk TOCTOU and rejects `120000` symlinks even under `core.symlinks=false`.
 fn can_skip_step3_suppression_diff(
-    workspace_root: &Path,
+    shared_batch: &mut crate::ci_check::GitBatchBlobReader,
+    snap_tree: &str,
     path_ctx: &PathContext<'_>,
     step1_diff_entries: Option<&[crate::ci_check::git_batch::DiffFileEntry]>,
 ) -> bool {
     let Some(entries) = step1_diff_entries else {
         return false;
     };
-    entries.iter().all(|entry| {
+    let mut non_deleted_paths: Vec<&str> = Vec::new();
+    for entry in entries {
         if path_has_git_quote_trigger_char(&entry.path) {
             return false;
         }
         match &entry.kind {
-            crate::ci_check::git_batch::DiffFileKind::Deleted => true,
+            crate::ci_check::git_batch::DiffFileKind::Deleted => {}
             crate::ci_check::git_batch::DiffFileKind::Renamed { old_path } => {
-                !path_has_git_quote_trigger_char(old_path)
-                    && is_suppression_exempt_non_code_path_ctx(&entry.path, path_ctx)
-                    && fs::symlink_metadata(workspace_root.join(&entry.path))
-                        .is_ok_and(|m| m.file_type().is_file())
+                if path_has_git_quote_trigger_char(old_path)
+                    || !is_suppression_exempt_non_code_path_ctx(&entry.path, path_ctx)
+                {
+                    return false;
+                }
+                non_deleted_paths.push(entry.path.as_str());
             }
             crate::ci_check::git_batch::DiffFileKind::Added
             | crate::ci_check::git_batch::DiffFileKind::Modified => {
-                is_suppression_exempt_non_code_path_ctx(&entry.path, path_ctx)
-                    && fs::symlink_metadata(workspace_root.join(&entry.path))
-                        .is_ok_and(|m| m.file_type().is_file())
+                if !is_suppression_exempt_non_code_path_ctx(&entry.path, path_ctx) {
+                    return false;
+                }
+                non_deleted_paths.push(entry.path.as_str());
             }
         }
+    }
+    if non_deleted_paths.is_empty() {
+        return true;
+    }
+    if shared_batch
+        .ensure_scoped_tree_index(snap_tree, &non_deleted_paths)
+        .is_err()
+    {
+        return false;
+    }
+    non_deleted_paths.iter().all(|rel| {
+        shared_batch
+            .lookup_entry(snap_tree, rel)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| {
+                meta.kind == "blob" && matches!(meta.mode.as_str(), "100644" | "100755")
+            })
     })
 }
 
@@ -261,7 +286,12 @@ fn run_step3_suppression_scan(
         .args([
             "-c",
             "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
             "diff",
+            "--no-ext-diff",
             "--text",
             "-U0",
             base_tree_ref,
@@ -372,52 +402,60 @@ fn snapshot_working_tree_tier1_scan_inner(
 
     let out = (|| -> Tier1StopScanResult {
         // Overlap read-only `.gitignore` enumeration + baseline loading against temporary
-        // `GIT_INDEX_FILE` tree materialization and changed-path diff collection.
-        let (snap_and_diff, (ignored_scan_res, ignored_baseline)) = std::thread::scope(|scope| {
-            let ignored_handle = scope.spawn(|| {
-                let ls_res = run_git_ls_files_ignored_for_stop(workspace_root, &path_ctx.policy);
-                let baseline = load_verified_stop_ignored_baseline(
-                    workspace_root,
-                    home_dir_opt,
-                    cortex_home_override,
-                    session_id,
-                );
-                (ls_res, baseline)
-            });
-
-            let snap_and_diff = match build_stop_snapshot_tree(
+        // `GIT_INDEX_FILE` tree materialization and changed-path diff collection, falling back
+        // sequentially without panicking if thread creation fails (e.g. `EAGAIN`).
+        let run_ignored_scan = || {
+            let ls_res = run_git_ls_files_ignored_for_stop(workspace_root, &path_ctx.policy);
+            let baseline = load_verified_stop_ignored_baseline(
                 workspace_root,
-                &tmp_index,
-                has_committed_head,
-                &head_oid,
-                git_index_path.as_deref(),
-            ) {
-                Ok(snap_tree) => {
-                    let is_clean_tree = head_tree_oid.as_deref() == Some(snap_tree.as_str());
-                    let diff_res = if is_clean_tree {
-                        None
+                home_dir_opt,
+                cortex_home_override,
+                session_id,
+            );
+            (ls_res, baseline)
+        };
+        let run_snap_and_diff = || match build_stop_snapshot_tree(
+            workspace_root,
+            &tmp_index,
+            has_committed_head,
+            &head_oid,
+            git_index_path.as_deref(),
+        ) {
+            Ok(snap_tree) => {
+                let is_clean_tree = head_tree_oid.as_deref() == Some(snap_tree.as_str());
+                let diff_res = if is_clean_tree {
+                    None
+                } else {
+                    let diff_base = if has_committed_head {
+                        head_oid.as_str()
                     } else {
-                        let diff_base = if has_committed_head {
-                            head_oid.as_str()
-                        } else {
-                            base_tree_ref
-                        };
-                        Some(crate::ci_check::git_batch::collect_diff_entries_and_renames(
-                            workspace_root,
-                            diff_base,
-                            &snap_tree,
-                            None,
-                        ))
+                        base_tree_ref
                     };
-                    Ok((snap_tree, is_clean_tree, diff_res))
+                    Some(crate::ci_check::git_batch::collect_diff_entries_and_renames(
+                        workspace_root,
+                        diff_base,
+                        &snap_tree,
+                        None,
+                    ))
+                };
+                Ok((snap_tree, is_clean_tree, diff_res))
+            }
+            Err(msg) => Err(msg),
+        };
+        let (snap_and_diff, (ignored_scan_res, ignored_baseline)) = std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .name("cortex-stop-ignored".to_string())
+                .spawn_scoped(scope, run_ignored_scan)
+            {
+                Ok(ignored_handle) => {
+                    let snap_and_diff = run_snap_and_diff();
+                    let ignored_res = ignored_handle.join().unwrap_or_else(|_| {
+                        (Err(io::Error::other("ignored scan thread panicked")), None)
+                    });
+                    (snap_and_diff, ignored_res)
                 }
-                Err(msg) => Err(msg),
-            };
-
-            let ignored_res = ignored_handle
-                .join()
-                .unwrap_or_else(|_| (Err(io::Error::other("ignored scan thread panicked")), None));
-            (snap_and_diff, ignored_res)
+                Err(_) => (run_snap_and_diff(), run_ignored_scan()),
+            }
         });
 
         let (snap_tree, is_clean_tree, step1_diff_res) = match snap_and_diff {
@@ -580,15 +618,21 @@ fn snapshot_working_tree_tier1_scan_inner(
             }
         }
 
-        // 3 & 4. Added `+` line inline suppression scan and Tier-1 AST/route-guard diff against
-        // `<snap_tree>`. On dirty trees where both run, overlap them across disjoint resources and
-        // apply diagnostics strictly sequentially (suppression scan then AST eval) post-join.
+        // Added `+` line inline suppression scan and Tier-1 AST/route-guard diff against
+        // `<snap_tree>`. On dirty trees where both run, overlap them across disjoint resources via
+        // fallible `Builder::spawn_scoped` and apply diagnostics strictly sequentially post-join.
         let run_step3 = !is_clean_tree
             && !can_skip_step3_suppression_diff(
-                workspace_root,
+                &mut shared_batch,
+                &snap_tree,
                 &path_ctx,
                 step1_diff_entries.as_deref(),
             );
+        let pinned_diff_base = if has_committed_head {
+            head_oid.as_str()
+        } else {
+            base_tree_ref
+        };
         let run_tier1_eval = |shared_batch: &mut crate::ci_check::GitBatchBlobReader| {
             if let Some(base_tree_oid) = head_tree_oid.as_deref() {
                 crate::ci_check::tier1::evaluate_tier1_snapshot_ast_diff_with_context(
@@ -603,32 +647,42 @@ fn snapshot_working_tree_tier1_scan_inner(
             } else {
                 crate::ci_check::evaluate_tier1_snapshot_ast_diff(
                     workspace_root,
-                    "HEAD",
+                    pinned_diff_base,
                     &snap_tree,
                 )
             }
         };
 
-        let pinned_diff_base = if has_committed_head {
-            head_oid.as_str()
-        } else {
-            base_tree_ref
-        };
         let (step3_outcome, tier1_res_opt) = if run_step3 && has_committed_head {
             std::thread::scope(|scope| {
-                let s3_handle = scope.spawn(|| {
-                    run_step3_suppression_scan(
-                        workspace_root,
-                        &path_ctx,
-                        pinned_diff_base,
-                        &snap_tree,
-                    )
-                });
-                let t1_res = run_tier1_eval(&mut shared_batch);
-                let s3_out = s3_handle
-                    .join()
-                    .unwrap_or(Step3SuppressionScanOutcome::Failed);
-                (Some(s3_out), Some(t1_res))
+                match std::thread::Builder::new()
+                    .name("cortex-stop-suppress".to_string())
+                    .spawn_scoped(scope, || {
+                        run_step3_suppression_scan(
+                            workspace_root,
+                            &path_ctx,
+                            pinned_diff_base,
+                            &snap_tree,
+                        )
+                    }) {
+                    Ok(s3_handle) => {
+                        let t1_res = run_tier1_eval(&mut shared_batch);
+                        let s3_out = s3_handle
+                            .join()
+                            .unwrap_or(Step3SuppressionScanOutcome::Failed);
+                        (Some(s3_out), Some(t1_res))
+                    }
+                    Err(_) => {
+                        let s3_out = run_step3_suppression_scan(
+                            workspace_root,
+                            &path_ctx,
+                            pinned_diff_base,
+                            &snap_tree,
+                        );
+                        let t1_res = run_tier1_eval(&mut shared_batch);
+                        (Some(s3_out), Some(t1_res))
+                    }
+                }
             })
         } else {
             let s3_out = run_step3.then(|| {
@@ -747,24 +801,53 @@ mod tests {
         fs::create_dir_all(root.join("docs")).unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir_all(root.join("docs/subdir.md")).unwrap();
+        fs::write(root.join("docs/subdir.md/nested.txt"), "nested\n").unwrap();
         fs::write(root.join("docs/notes.md"), "hello\n").unwrap();
         fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
         symlink(root.join("src/lib.rs"), root.join("docs/link_to_code.md")).unwrap();
         symlink(root.join("docs/notes.md"), root.join("docs/link_to_md.md")).unwrap();
         symlink(root.join("docs/missing.md"), root.join("docs/broken.md")).unwrap();
 
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@cortex.local"]);
+        git(&["config", "user.name", "Cortex Test"]);
+        git(&["add", "-A"]);
+        let snap_tree = git(&["write-tree"]);
+
         let ctx = PathContext::new(&root, None);
         let mk = |path: &str, kind: DiffFileKind| DiffFileEntry {
             path: path.to_string(),
             kind,
         };
+        let mut batch = crate::ci_check::GitBatchBlobReader::new_scoped(&root);
 
         // Missing diff entry list must fail closed.
-        assert!(!can_skip_step3_suppression_diff(&root, &ctx, None));
+        assert!(!can_skip_step3_suppression_diff(
+            &mut batch,
+            &snap_tree,
+            &ctx,
+            None
+        ));
 
-        // Regular exempt non-code files and deleted entries may safely skip.
+        // Regular exempt non-code files and deleted entries may safely skip (even after live
+        // workspace file mutates, proving `snap_tree` object mode is authoritative).
         assert!(can_skip_step3_suppression_diff(
-            &root,
+            &mut batch,
+            &snap_tree,
             &ctx,
             Some(&[
                 mk("docs/notes.md", DiffFileKind::Modified),
@@ -774,12 +857,14 @@ mod tests {
 
         // Regular code file or rename targeting code must NOT skip; rename targeting regular prose may skip.
         assert!(!can_skip_step3_suppression_diff(
-            &root,
+            &mut batch,
+            &snap_tree,
             &ctx,
             Some(&[mk("src/lib.rs", DiffFileKind::Modified)])
         ));
         assert!(!can_skip_step3_suppression_diff(
-            &root,
+            &mut batch,
+            &snap_tree,
             &ctx,
             Some(&[mk(
                 "src/lib.rs",
@@ -789,7 +874,8 @@ mod tests {
             )])
         ));
         assert!(can_skip_step3_suppression_diff(
-            &root,
+            &mut batch,
+            &snap_tree,
             &ctx,
             Some(&[mk(
                 "docs/notes.md",
@@ -799,8 +885,9 @@ mod tests {
             )])
         ));
 
-        // Symlinks (Added or Modified type-change T), broken symlinks, trailing whitespace,
-        // and directories with `.md` extension must NOT skip.
+        // Symlinks (mode 120000 in snap_tree — including Added, Modified type-change T, or
+        // core.symlinks=false), broken symlinks, trailing whitespace, and directories with `.md`
+        // extension must NOT skip.
         for bad in [
             mk("docs/link_to_code.md", DiffFileKind::Added),
             mk("docs/link_to_code.md", DiffFileKind::Modified),
@@ -810,7 +897,12 @@ mod tests {
             mk("docs/notes.md ", DiffFileKind::Added),
         ] {
             assert!(
-                !can_skip_step3_suppression_diff(&root, &ctx, Some(&[bad.clone()])),
+                !can_skip_step3_suppression_diff(
+                    &mut batch,
+                    &snap_tree,
+                    &ctx,
+                    Some(std::slice::from_ref(&bad))
+                ),
                 "non-regular or trailing-whitespace path {bad:?} must fail closed"
             );
         }
@@ -834,9 +926,58 @@ mod tests {
             ),
         ] {
             assert!(
-                !can_skip_step3_suppression_diff(&root, &ctx, Some(&[weird.clone()])),
+                !can_skip_step3_suppression_diff(
+                    &mut batch,
+                    &snap_tree,
+                    &ctx,
+                    Some(std::slice::from_ref(&weird))
+                ),
                 "quote-trigger path {weird:?} must fail closed"
             );
+        }
+
+        // Simulate `core.symlinks=false`: replace on-disk symlink with a regular file while
+        // `snap_tree` still records mode `120000` -> MUST still fail closed!
+        fs::remove_file(root.join("docs/link_to_code.md")).unwrap();
+        fs::write(root.join("docs/link_to_code.md"), "plain text on disk\n").unwrap();
+        let mut fresh_batch = crate::ci_check::GitBatchBlobReader::new_scoped(&root);
+        assert!(
+            !can_skip_step3_suppression_diff(
+                &mut fresh_batch,
+                &snap_tree,
+                &ctx,
+                Some(&[mk("docs/link_to_code.md", DiffFileKind::Modified)])
+            ),
+            "mode 120000 in snap_tree must fail closed even when disk file is a regular file"
+        );
+
+        // Non-default git diff config (`diff.noprefix=true`, `diff.mnemonicPrefix=true`,
+        // `diff.external=false`) must NOT blind suppression detection in `run_step3_suppression_scan`.
+        git(&["commit", "-q", "-m", "init"]);
+        let base_oid = git(&["rev-parse", "HEAD"]);
+        git(&["config", "diff.noprefix", "true"]);
+        git(&["config", "diff.mnemonicPrefix", "true"]);
+        git(&["config", "diff.external", "false"]);
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn f() {\n    // cortex-ignore\n}\n",
+        )
+        .unwrap();
+        git(&["add", "src/lib.rs"]);
+        let dirty_tree = git(&["write-tree"]);
+        match run_step3_suppression_scan(&root, &ctx, &base_oid, &dirty_tree) {
+            Step3SuppressionScanOutcome::CleanOrFindings {
+                suppression_paths, ..
+            } => {
+                assert_eq!(
+                    suppression_paths,
+                    vec!["src/lib.rs".to_string()],
+                    "non-default git diff config must never hide added inline suppressions"
+                );
+            }
+            Step3SuppressionScanOutcome::Failed => {
+                panic!("run_step3_suppression_scan must succeed under custom diff.external/noprefix config");
+            }
         }
 
         let _ = fs::remove_dir_all(&root);

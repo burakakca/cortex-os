@@ -209,6 +209,76 @@ pub fn check_and_consume_grants_for_batch(
     )
 }
 
+fn check_batch_static_preconditions(
+    requirements: &[BatchGrantRequirement],
+    caller_scope: BatchCallerScope<'_>,
+) -> Option<BatchGrantDecision> {
+    // Phase 1: Unconditional Tier-1 / Tier-0 Deny-Overrides-Allow floor (zero store I/O!).
+    for req in requirements {
+        if let BatchGrantRequirement::Path {
+            canonical_path,
+            tier,
+            ..
+        } = req
+        {
+            match tier {
+                GrantTier::Tier1CortexInvariant => {
+                    return Some(BatchGrantDecision::Denied {
+                        code: "NON_GRANTABLE_INVARIANT".to_string(),
+                        reason: format!(
+                            "NON_GRANTABLE_INVARIANT: target `{canonical_path}` is a Tier-1 protected invariant and can never be granted"
+                        ),
+                    });
+                }
+                GrantTier::Tier0ManagedTemplate => {
+                    return Some(BatchGrantDecision::Denied {
+                        code: "MANAGED_BY_CORTEX_UPGRADE".to_string(),
+                        reason: format!(
+                            "MANAGED_BY_CORTEX_UPGRADE: target `{canonical_path}` is owned by .cortex/managed.lock.json (run `cortex upgrade`)"
+                        ),
+                    });
+                }
+                GrantTier::NormalWorkspace
+                | GrantTier::Tier2Grantable
+                | GrantTier::Tier2SensitiveBreakGlass => {}
+            }
+        }
+    }
+
+    if let BatchCallerScope::SubagentReadOnly { origin_trace_id } = caller_scope {
+        for req in requirements {
+            if !matches!(
+                req,
+                BatchGrantRequirement::Path {
+                    tier: GrantTier::Tier2Grantable,
+                    capability: GrantCapability::FsRead,
+                    ..
+                }
+            ) {
+                return Some(BatchGrantDecision::Denied {
+                    code: "SELF_CORROBORATION_FORBIDDEN".to_string(),
+                    reason: format!(
+                        "SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID={origin_trace_id}) is restricted strictly to Tier-2A FsRead canonical path grants"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Phase 2: Re-walk `lstat` component-by-component on every path target (`TM-07`).
+    for req in requirements {
+        if let BatchGrantRequirement::Path { canonical_path, .. } = req
+            && let Err(msg) = verify_no_materialized_symlink_components(canonical_path, None)
+        {
+            return Some(BatchGrantDecision::Denied {
+                code: "POLICY_TAMPER_DETECTED".to_string(),
+                reason: msg,
+            });
+        }
+    }
+    None
+}
+
 /// Caller-scope-aware variant of [`check_and_consume_grants_for_batch`] enforcing `ADR-0027`
 /// subagent read-only Tier-2A boundaries and tagging runtime audit entries with caller attribution.
 #[allow(clippy::too_many_arguments)]
@@ -229,70 +299,10 @@ pub fn check_and_consume_grants_for_batch_with_caller(
         };
     }
 
-    // Phase 1: Unconditional Tier-1 / Tier-0 Deny-Overrides-Allow floor (zero store I/O!).
-    for req in requirements {
-        if let BatchGrantRequirement::Path {
-            canonical_path,
-            tier,
-            ..
-        } = req
-        {
-            match tier {
-                GrantTier::Tier1CortexInvariant => {
-                    return BatchGrantDecision::Denied {
-                        code: "NON_GRANTABLE_INVARIANT".to_string(),
-                        reason: format!(
-                            "NON_GRANTABLE_INVARIANT: target `{canonical_path}` is a Tier-1 protected invariant and can never be granted"
-                        ),
-                    };
-                }
-                GrantTier::Tier0ManagedTemplate => {
-                    return BatchGrantDecision::Denied {
-                        code: "MANAGED_BY_CORTEX_UPGRADE".to_string(),
-                        reason: format!(
-                            "MANAGED_BY_CORTEX_UPGRADE: target `{canonical_path}` is owned by .cortex/managed.lock.json (run `cortex upgrade`)"
-                        ),
-                    };
-                }
-                GrantTier::NormalWorkspace
-                | GrantTier::Tier2Grantable
-                | GrantTier::Tier2SensitiveBreakGlass => {}
-            }
-        }
+    if let Some(denied) = check_batch_static_preconditions(requirements, caller_scope) {
+        return denied;
     }
-
     let require_allow_subagents = matches!(caller_scope, BatchCallerScope::SubagentReadOnly { .. });
-    if let BatchCallerScope::SubagentReadOnly { origin_trace_id } = caller_scope {
-        for req in requirements {
-            if !matches!(
-                req,
-                BatchGrantRequirement::Path {
-                    tier: GrantTier::Tier2Grantable,
-                    capability: GrantCapability::FsRead,
-                    ..
-                }
-            ) {
-                return BatchGrantDecision::Denied {
-                    code: "SELF_CORROBORATION_FORBIDDEN".to_string(),
-                    reason: format!(
-                        "SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID={origin_trace_id}) is restricted strictly to Tier-2A FsRead canonical path grants"
-                    ),
-                };
-            }
-        }
-    }
-
-    // Phase 2: Re-walk `lstat` component-by-component on every path target (`TM-07`).
-    for req in requirements {
-        if let BatchGrantRequirement::Path { canonical_path, .. } = req
-            && let Err(msg) = verify_no_materialized_symlink_components(canonical_path, None)
-        {
-            return BatchGrantDecision::Denied {
-                code: "POLICY_TAMPER_DETECTED".to_string(),
-                reason: msg,
-            };
-        }
-    }
 
     // Phase 3: Read-only verified load + pre-check conjunction (zero `--once` consumed if anything fails!).
     let initial_snap = match load_verified_workspace_grants(grants_dir, workspace_ns) {

@@ -15,9 +15,9 @@ mod host;
 mod report;
 mod yaml;
 
-pub(crate) use host::{Host, SystemHost};
+pub(crate) use host::{Host, SystemHost, TtyError};
 #[cfg(test)]
-pub(crate) use host::{pin_exchange, yes_no_exchange};
+pub(crate) use host::{classify_tty_error, pin_exchange, yes_no_exchange};
 pub(crate) use report::{ModelOutcome, Outcome, ScipOutcome};
 #[cfg(test)]
 pub(crate) use yaml::{append_scip_shareable, scip_key_problem};
@@ -27,6 +27,7 @@ use cortex_core::policy_ratchet::{
     verify_policy_lock_nofollow,
 };
 use cortex_core::{Constitution, Sensitivity};
+use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -80,7 +81,7 @@ pub(crate) fn resolve_trigger(i: TriggerInputs) -> Trigger {
 pub(crate) enum ScipPart {
     Offer,
     Kept(Sensitivity),
-    Skipped(&'static str),
+    Skipped(Cow<'static, str>),
 }
 
 /// Embedder part of the plan.
@@ -97,8 +98,8 @@ pub(crate) enum ConstitutionState {
     Missing,
     /// Generated from a template earlier in this run (always without `scip_sensitivity`).
     Generating,
-    /// On disk with this parsed `scip_sensitivity` and an optional textual key problem.
-    OnDisk(Option<Sensitivity>, Option<&'static str>),
+    /// On disk with this parsed `scip_sensitivity` and an optional pre-prompt append blocker.
+    OnDisk(Option<Sensitivity>, Option<Cow<'static, str>>),
 }
 
 /// State of an on-disk `policy.lock.json`.
@@ -132,21 +133,23 @@ pub(crate) struct Plan {
 
 pub(crate) fn plan(inputs: &PlanInputs) -> Plan {
     let unset = match &inputs.constitution {
-        ConstitutionState::Missing => Err(ScipPart::Skipped(
+        ConstitutionState::Missing => Err(ScipPart::Skipped(Cow::Borrowed(
             "no _genesis/constitution.yaml (run `cortex init --target <harness> --full-power`)",
-        )),
+        ))),
         ConstitutionState::OnDisk(Some(existing), _) => Err(ScipPart::Kept(*existing)),
-        ConstitutionState::OnDisk(None, Some(problem)) => Err(ScipPart::Skipped(problem)),
+        ConstitutionState::OnDisk(None, Some(problem)) => Err(ScipPart::Skipped(problem.clone())),
         ConstitutionState::OnDisk(None, None) | ConstitutionState::Generating => Ok(()),
     };
     let scip = match (unset, inputs.lock) {
         (Err(part), _) => part,
-        (Ok(()), Some(LockState::StrictlyLocal)) => ScipPart::Skipped(SKIP_STRICT),
-        (Ok(()), _) if inputs.controls_strictly_local => ScipPart::Skipped(SKIP_STRICT),
-        (Ok(()), Some(LockState::Unverified)) => ScipPart::Skipped(SKIP_UNVERIFIED),
-        (Ok(()), Some(LockState::Sealed)) => ScipPart::Skipped(SKIP_LOCKED),
-        (Ok(()), None) if inputs.team_governed => ScipPart::Skipped(SKIP_TEAM),
-        (Ok(()), None) if !inputs.prompt_allowed => ScipPart::Skipped(SKIP_JSON),
+        (Ok(()), Some(LockState::StrictlyLocal)) => ScipPart::Skipped(Cow::Borrowed(SKIP_STRICT)),
+        (Ok(()), _) if inputs.controls_strictly_local => {
+            ScipPart::Skipped(Cow::Borrowed(SKIP_STRICT))
+        }
+        (Ok(()), Some(LockState::Unverified)) => ScipPart::Skipped(Cow::Borrowed(SKIP_UNVERIFIED)),
+        (Ok(()), Some(LockState::Sealed)) => ScipPart::Skipped(Cow::Borrowed(SKIP_LOCKED)),
+        (Ok(()), None) if inputs.team_governed => ScipPart::Skipped(Cow::Borrowed(SKIP_TEAM)),
+        (Ok(()), None) if !inputs.prompt_allowed => ScipPart::Skipped(Cow::Borrowed(SKIP_JSON)),
         (Ok(()), None) => ScipPart::Offer,
     };
     Plan {
@@ -161,16 +164,25 @@ pub(crate) fn egress_floor_blocks(egress: &str) -> bool {
     egress_strictness_rank_exact(egress).map_or(true, |rank| rank >= 2)
 }
 
-/// Decide both parts with at most one prompt.
-pub(crate) fn decide(plan: &Plan, trigger: Trigger, repo: &str, host: &mut dyn Host) -> Outcome {
+/// Decide both parts with at most one prompt (`Err` = `/dev/tty` tamper -> `EXIT 78`).
+pub(crate) fn decide(
+    plan: &Plan,
+    trigger: Trigger,
+    repo: &str,
+    host: &mut dyn Host,
+) -> Result<Outcome, String> {
     let explicit = trigger == Trigger::Explicit;
     let model_offered = plan.model == ModelPart::Offer;
     let needs_tty = plan.scip == ScipPart::Offer || (model_offered && !explicit);
-    let tty = needs_tty && host.tty_available();
+    let tty = if needs_tty {
+        host.tty_available()?
+    } else {
+        false
+    };
     let scip_offered = plan.scip == ScipPart::Offer && tty;
     let mut scip = match &plan.scip {
         ScipPart::Kept(s) => ScipOutcome::Kept(*s),
-        ScipPart::Skipped(r) => ScipOutcome::Skipped((*r).to_string()),
+        ScipPart::Skipped(r) => ScipOutcome::Skipped(r.as_ref().to_string()),
         ScipPart::Offer if !tty => {
             ScipOutcome::Skipped("needs an interactive terminal for the PIN".to_string())
         }
@@ -187,7 +199,7 @@ pub(crate) fn decide(plan: &Plan, trigger: Trigger, repo: &str, host: &mut dyn H
     };
     let model_needs_answer = model == ModelOutcome::Declined;
     if !scip_offered && !model_needs_answer {
-        return Outcome::new(scip, model);
+        return Ok(Outcome::new(scip, model));
     }
     let lines = report::disclosure_lines(repo, scip_offered, model_offered, explicit);
     let answer = if scip_offered {
@@ -205,7 +217,8 @@ pub(crate) fn decide(plan: &Plan, trigger: Trigger, repo: &str, host: &mut dyn H
             }
         }
         Ok(false) => {}
-        Err(e) => {
+        Err(TtyError::Tamper(msg)) => return Err(msg),
+        Err(TtyError::Unavailable(e)) => {
             if scip_offered {
                 scip = ScipOutcome::Skipped(e.clone());
             }
@@ -214,7 +227,7 @@ pub(crate) fn decide(plan: &Plan, trigger: Trigger, repo: &str, host: &mut dyn H
             }
         }
     }
-    Outcome::new(scip, model)
+    Ok(Outcome::new(scip, model))
 }
 
 /// Workspace facts the SCIP decision was based on; re-checked after the PIN.
@@ -330,7 +343,12 @@ fn prepare(
         (false, Some(text)) => {
             let parsed = Constitution::from_yaml_str(text)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-            ConstitutionState::OnDisk(parsed.scip_sensitivity, yaml::scip_key_problem(text))
+            let problem = if parsed.scip_sensitivity.is_none() {
+                yaml::append_scip_shareable(text).err().map(Cow::Owned)
+            } else {
+                None
+            };
+            ConstitutionState::OnDisk(parsed.scip_sensitivity, problem)
         }
     };
     let lock = snapshot
@@ -352,7 +370,8 @@ fn prepare(
         model: host.probe_model(ctx.cortex_home.as_deref()),
     };
     let repo = crate::tui::sanitize::escape_for_terminal_review(&workspace.display().to_string()).0;
-    let mut outcome = decide(&plan(&inputs), trigger, &repo, host);
+    let mut outcome = decide(&plan(&inputs), trigger, &repo, host)
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     outcome.strictly_local_floor =
         lock == Some(LockState::StrictlyLocal) || inputs.controls_strictly_local;
     Ok(Prepared {
@@ -449,6 +468,105 @@ impl Prepared {
     pub(crate) fn run_model_phase(&mut self, host: &mut dyn Host) {
         report::run_model_phase(&mut self.outcome, self.cortex_home.clone(), host);
     }
+}
+
+/// Format a tamper message without duplicating an existing `POLICY_TAMPER_DETECTED:` prefix.
+pub(crate) fn format_tamper_error(msg: &str) -> String {
+    if msg.starts_with("POLICY_TAMPER_DETECTED:") {
+        msg.to_string()
+    } else {
+        format!("POLICY_TAMPER_DETECTED: {msg}")
+    }
+}
+
+/// Re-verify after any blocking `/dev/tty` prompt that `policy.lock.json` neither appeared nor
+/// mutated when `--write-policy-lock` runs without `--force-reset-policy` (`ADR-0024` §3.3).
+pub(crate) fn verify_policy_lock_unchanged_post_prompt(
+    workspace: &Path,
+    expected_lock_blake3: Option<&str>,
+    write_policy_lock: bool,
+    force_reset_policy: bool,
+) -> Result<(), String> {
+    if !write_policy_lock || force_reset_policy {
+        return Ok(());
+    }
+    match expected_lock_blake3 {
+        None => match std::fs::symlink_metadata(workspace.join(POLICY_LOCK_FILENAME)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(format!(
+                "`{POLICY_LOCK_FILENAME}` appeared while waiting for confirmation; re-run `cortex init` so ratchet checks evaluate the new lockfile"
+            )),
+            Err(e) => Err(format!("failed checking `{POLICY_LOCK_FILENAME}`: {e}")),
+        },
+        Some(expected_hex) => match verify_policy_lock_nofollow(workspace)? {
+            Some(current) if current.lock_blake3 == expected_hex => Ok(()),
+            Some(_) => Err(format!(
+                "`{POLICY_LOCK_FILENAME}` changed while waiting for confirmation; re-run `cortex init` so ratchet checks evaluate the updated lockfile"
+            )),
+            None => Err(format!(
+                "`{POLICY_LOCK_FILENAME}` disappeared while waiting for confirmation; re-run `cortex init`"
+            )),
+        },
+    }
+}
+
+/// Re-verify `ADR-0024` §3.3 clobber-before-fail invariants after any blocking `/dev/tty` prompt,
+/// carry over an explicit `scip_sensitivity` from a replaced on-disk constitution across all runs
+/// (including `--no-full-power` / non-interactive runs), and stamp Full-Power `shareable` when
+/// approved.
+pub(crate) fn prepare_generated_constitution_write(
+    workspace: &Path,
+    tpl_doc: &mut Constitution,
+    full_power: Option<&mut Prepared>,
+    write_policy_lock: bool,
+    is_contributor: bool,
+    custom_constitution_path: bool,
+    auto_default_constitution: bool,
+) -> Result<(), String> {
+    if !is_contributor && !custom_constitution_path {
+        if !write_policy_lock {
+            let lock_path = workspace.join(POLICY_LOCK_FILENAME);
+            match std::fs::symlink_metadata(&lock_path) {
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to mutate `_genesis/constitution.yaml` because `{POLICY_LOCK_FILENAME}` appeared without `--write-policy-lock`"
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("failed checking `{POLICY_LOCK_FILENAME}`: {e}"));
+                }
+            }
+        }
+        if auto_default_constitution {
+            match super::init_bootstrap::workspace_has_constitution_nofollow(workspace) {
+                Ok(true) => {
+                    return Err(
+                        "refusing to overwrite `_genesis/constitution.yaml` that appeared while waiting for confirmation".into(),
+                    );
+                }
+                Ok(false) => {}
+                Err((_, msg)) => return Err(msg),
+            }
+        } else {
+            match Constitution::read_yaml_text_from_workspace(workspace) {
+                Ok(Some(existing_raw)) => {
+                    if let Ok(existing_doc) = Constitution::from_yaml_str(&existing_raw)
+                        && let Some(explicit) = existing_doc.scip_sensitivity
+                    {
+                        tpl_doc.scip_sensitivity.get_or_insert(explicit);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e.to_string()),
+                Err(_) => {}
+            }
+        }
+    }
+    if let Some(prepared) = full_power {
+        prepared.stamp_generated(tpl_doc)?;
+    }
+    Ok(())
 }
 
 impl Drop for Prepared {

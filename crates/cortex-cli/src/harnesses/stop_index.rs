@@ -530,7 +530,7 @@ pub(crate) fn build_stop_snapshot_tree(
         let _ = Command::new("git")
             .current_dir(workspace_root)
             .env("GIT_INDEX_FILE", tmp_index)
-            .args(["read-tree", "HEAD"])
+            .args(["read-tree", head_oid])
             .output();
     }
     run_add_and_write_tree(workspace_root, tmp_index)

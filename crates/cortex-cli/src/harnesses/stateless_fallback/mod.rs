@@ -28,6 +28,8 @@ pub(crate) use dedup::{
     current_unix_time, is_timestamp_fresh, load_or_create_dedup_key, read_verified_marker,
     resolve_private_dedup_dir, write_marker_atomic,
 };
+#[cfg(test)]
+pub(in crate::harnesses) use dedup::compute_session_scope_hex_with_epoch;
 pub use step_fast_path::{
     check_pre_invocation_step_fast_path, commit_pre_invocation_step_fast_path,
     evaluate_pre_invocation_step_fast_path, StepFastPathDecision,
@@ -36,7 +38,8 @@ pub use step_fast_path::{
 use crate::grants::GrantCallerIdentity;
 use crate::harnesses::io_safe::verify_dir_chain_nofollow;
 use crate::ipc::peer_process::{
-    RESERVED_CLIENT_TRACE, UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
+    REAUTH_DEDUP_SCOPE_PREFIX, REAUTH_SUBAGENT_DEDUP_SCOPE_PREFIX, RESERVED_CLIENT_TRACE,
+    UNVERIFIED_ANCESTRY_TRACE_PREFIX, is_reserved_internal_trace_prefix,
 };
 use crate::serve::monotonic_iso8601_utc;
 use crate::xml_envelope::{
@@ -481,8 +484,7 @@ pub(super) fn resolve_offline_recall_grants_visibility_for_caller(
                 )
             }
         }
-        GrantCallerIdentity::VerifiedHumanParent
-        | GrantCallerIdentity::ReauthenticatedOrphanParent { .. } => match override_trimmed {
+        GrantCallerIdentity::VerifiedHumanParent => match override_trimmed {
             None => (RecallGrantsVisibility::AllWorkspaceGrants, None),
             Some(trace) if is_reserved_internal_trace_prefix(trace) => (
                 RecallGrantsVisibility::None,
@@ -493,6 +495,29 @@ pub(super) fn resolve_offline_recall_grants_visibility_for_caller(
                 Some(trace.to_string()),
             ),
         },
+        GrantCallerIdentity::ReauthenticatedOrphanParent { attestation_id, .. } => {
+            let att = attestation_id.trim();
+            if att.is_empty() || is_reserved_internal_trace_prefix(att) {
+                return (
+                    RecallGrantsVisibility::None,
+                    Some(format!("{UNVERIFIED_ANCESTRY_TRACE_PREFIX}unattested_orphan")),
+                );
+            }
+            match override_trimmed {
+                None => (
+                    RecallGrantsVisibility::AllWorkspaceGrants,
+                    Some(format!("{REAUTH_DEDUP_SCOPE_PREFIX}{att}")),
+                ),
+                Some(trace) if is_reserved_internal_trace_prefix(trace) => (
+                    RecallGrantsVisibility::None,
+                    Some(RESERVED_CLIENT_TRACE.to_string()),
+                ),
+                Some(trace) => (
+                    RecallGrantsVisibility::SubagentReadOnlyOnly,
+                    Some(format!("{REAUTH_SUBAGENT_DEDUP_SCOPE_PREFIX}{att}:{trace}")),
+                ),
+            }
+        }
     }
 }
 
