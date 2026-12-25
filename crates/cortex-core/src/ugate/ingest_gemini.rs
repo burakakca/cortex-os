@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{IngestOrigin, is_ingestible_transcript_turn};
-use crate::db;
+use crate::db::{self, UGateIngestGuard};
 use crate::gemini_transcript::{
     GeminiTranscriptDelta, GeminiTranscriptFormat, commit_gemini_transcript_watermark,
     open_verified_gemini_transcript, open_verified_transcript_file_nofollow,
@@ -25,9 +25,36 @@ impl CortexEngine {
         home_dir_opt: Option<&Path>,
         session_id_override: Option<&str>,
         namespace: &str,
+        event_sensitivity: Sensitivity,
+        origin_trace_id: Option<&str>,
+        now_iso: &str,
+    ) -> anyhow::Result<(GeminiTranscriptDelta, Vec<UGateIngestOutcome>)> {
+        self.ingest_gemini_transcript_incremental_with_guard(
+            transcript_path,
+            home_dir_opt,
+            session_id_override,
+            namespace,
+            event_sensitivity,
+            origin_trace_id,
+            now_iso,
+            &UGateIngestGuard::default(),
+        )
+    }
+
+    /// Same as [`Self::ingest_gemini_transcript_incremental`], propagating a cooperative
+    /// [`UGateIngestGuard`] into passive U-Gate ingestion so bounded synchronous `Stop`-hook
+    /// latency budgets fail closed without advancing `transcript_watermarks`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_gemini_transcript_incremental_with_guard(
+        &self,
+        transcript_path: &Path,
+        home_dir_opt: Option<&Path>,
+        session_id_override: Option<&str>,
+        namespace: &str,
         _event_sensitivity: Sensitivity,
         origin_trace_id: Option<&str>,
         now_iso: &str,
+        guard: &UGateIngestGuard<'_>,
     ) -> anyhow::Result<(GeminiTranscriptDelta, Vec<UGateIngestOutcome>)> {
         let is_subagent = origin_trace_id
             .map(str::trim)
@@ -100,13 +127,14 @@ impl CortexEngine {
             if !is_ingestible_transcript_turn(&turn.role) {
                 continue;
             }
-            let mut batch = self.ingest_ugate_text_block(
+            let mut batch = self.ingest_ugate_text_block_with_guard(
                 namespace,
                 &turn.content,
                 &delta.session_id,
                 IngestOrigin::CliText,
                 origin_trace_id,
                 now_iso,
+                guard,
             )?;
             outcomes.append(&mut batch);
         }
@@ -217,6 +245,61 @@ mod tests {
         assert_eq!(rows[0].hit_count, 1, "two legacy gemini sessions must never corroborate");
         assert!(list_pending_hitl_mutations(&conn, 10).unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_gemini_with_guard_defers_without_advancing_watermark_on_expired_deadline() {
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!(
+            "cx_legacy_gem_guard_defer_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let chats = home.join(".gemini/tmp/proj/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let tpath = chats.join("session-guard.jsonl");
+        std::fs::write(
+            &tpath,
+            "{\"role\":\"user\",\"content\":\"Always enforce mTLS on internal RPC routes.\"}\n",
+        )
+        .unwrap();
+
+        let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(
+            LegacyGeminiMockNeuralEmbedder,
+        ))
+        .unwrap();
+        eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:gem-guard-defer";
+
+        let err = eng
+            .ingest_gemini_transcript_incremental_with_guard(
+                &tpath,
+                Some(&home),
+                Some("gem-guard-1"),
+                ns,
+                Sensitivity::LocalOnly,
+                None,
+                "2026-12-25T10:00:00Z",
+                &UGateIngestGuard {
+                    abort_flag: None,
+                    deadline: Some(Instant::now() - Duration::from_millis(1)),
+                    yield_for_foreground: None,
+                },
+            )
+            .expect_err("expired deadline must defer LegacyGemini ingest");
+        assert!(
+            err.to_string().contains("SHADOW_COOLDOWN_SCAN_DEFERRED:"),
+            "{err}"
+        );
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert_eq!(
+            db::get_transcript_watermark(&conn, "gem-guard-1", ns).unwrap(),
+            None,
+            "deferred LegacyGemini ingest must NOT advance watermark"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

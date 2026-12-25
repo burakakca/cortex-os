@@ -25,7 +25,9 @@ pub(crate) use crate::runtime_init::ForegroundActivityTracker;
 use cortex_core::db::{
     ShadowUpsertOutcome, UGateIngestGuard, is_shadow_cooldown_scan_deferred_error,
 };
-use cortex_core::{CortexEngine, IngestOrigin, UGateIngestOutcome, UGateV2Decision};
+use cortex_core::{
+    ConflictSuppressionReason, CortexEngine, IngestOrigin, UGateIngestOutcome, UGateV2Decision,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -110,16 +112,26 @@ pub(crate) fn tally_ugate_outcomes(
                     resp.dropped_count += 1;
                     resp.shadow_stage_errors += 1;
                 } else {
-                    match oc.shadow_outcome {
-                        Some(ShadowUpsertOutcome::SubagentQuarantined) => {
+                    match (oc.shadow_outcome.as_ref(), oc.conflict_suppression) {
+                        (Some(ShadowUpsertOutcome::SubagentQuarantined), _) => {
                             resp.dropped_count += 1;
                             resp.subagent_quarantined += 1;
                         }
-                        None => {
+                        (_, Some(supp)) => {
+                            resp.dropped_count += 1;
+                            if matches!(
+                                supp,
+                                ConflictSuppressionReason::ExistingPending
+                                    | ConflictSuppressionReason::AlreadyVerified
+                            ) {
+                                resp.duplicate_dropped += 1;
+                            }
+                        }
+                        (None, None) => {
                             resp.accepted_count += 1;
                             resp.escalated_conflict += 1;
                         }
-                        Some(_) => {
+                        (Some(_), None) => {
                             resp.dropped_count += 1;
                         }
                     }
@@ -450,21 +462,88 @@ pub(crate) fn exec_ingest_transcript_impl(
 
     if matches!(source, ServerTranscriptSource::LegacyGemini) {
         let sid_opt = Some(req.conversation_id.as_str()).filter(|s| !s.trim().is_empty());
-        let (delta, outcomes) = engine
-            .ingest_gemini_transcript_incremental(
-                raw_tp,
-                Some(home_dir),
-                sid_opt,
-                authorized_namespace,
-                cortex_core::Sensitivity::LocalOnly,
-                origin_trace_id,
-                now_iso,
-            )
-            .map_err(|gem_err| {
-                format!("PermissionDenied: verified server transcript open/ingest failed (gemini: {gem_err})")
-            })?;
+        let sync_guard = UGateIngestGuard {
+            abort_flag: None,
+            deadline: Some(Instant::now() + SYNC_INGEST_COOLDOWN_SCAN_BUDGET),
+            yield_for_foreground: None,
+        };
+        let (delta, outcomes) = match engine.ingest_gemini_transcript_incremental_with_guard(
+            raw_tp,
+            Some(home_dir),
+            sid_opt,
+            authorized_namespace,
+            cortex_core::Sensitivity::LocalOnly,
+            origin_trace_id,
+            now_iso,
+            &sync_guard,
+        ) {
+            Ok(pair) => pair,
+            Err(gem_err) if gem_err.to_string().contains("SHADOW_COOLDOWN_SCAN_DEFERRED:") => {
+                let sid_key = sid_opt
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        raw_tp
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("gemini-session")
+                            .to_string()
+                    });
+                let saved = engine
+                    .cortex_pool()
+                    .acquire()
+                    .ok()
+                    .and_then(|conn| {
+                        cortex_core::db::get_transcript_watermark(
+                            &conn,
+                            &sid_key,
+                            authorized_namespace,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                return Ok(IngestTranscriptResponse {
+                    watermarked_offset: saved,
+                    sync_deferred: true,
+                    ..IngestTranscriptResponse::default()
+                });
+            }
+            Err(gem_err) => {
+                return Err(format!(
+                    "PermissionDenied: verified server transcript open/ingest failed (gemini: {gem_err})"
+                ));
+            }
+        };
+        if !engine.embedder().is_neural_e5() || is_subagent {
+            return Ok(IngestTranscriptResponse {
+                accepted_count: 0,
+                dropped_count: 0,
+                watermarked_offset: delta.next_watermark,
+                neural_unavailable_dropped: usize::from(!engine.embedder().is_neural_e5()),
+                subagent_quarantined: usize::from(is_subagent),
+                ..IngestTranscriptResponse::default()
+            });
+        }
+        let parsed_utterances = delta
+            .turns
+            .iter()
+            .filter(|t| cortex_core::is_ingestible_transcript_turn(&t.role))
+            .count();
+        let delta_bytes_scanned = if matches!(
+            delta.format,
+            cortex_core::GeminiTranscriptFormat::JsonLines
+        ) {
+            delta.next_watermark.saturating_sub(delta.previous_watermark)
+        } else {
+            0
+        };
         let mut resp = IngestTranscriptResponse {
             watermarked_offset: delta.next_watermark,
+            delta_bytes_scanned,
+            parsed_utterances,
             ..IngestTranscriptResponse::default()
         };
         tally_ugate_outcomes(&outcomes, &mut resp);
@@ -477,7 +556,9 @@ pub(crate) fn exec_ingest_transcript_impl(
             ServerTranscriptSource::LegacyAgy { canonical_path, .. } => {
                 canonical_path.to_string_lossy().into_owned()
             }
-            ServerTranscriptSource::LegacyGemini => String::new(),
+            ServerTranscriptSource::LegacyGemini => {
+                unreachable!("LegacyGemini branch returns above")
+            }
         };
         let saved_offset = resolve_effective_watermark_for_path(
             engine,
@@ -789,6 +870,7 @@ mod tests {
                 hitl_mutation_id: None,
                 shadow_outcome: None,
                 stage_error: Some("UNIQUE constraint failed".to_string()),
+                conflict_suppression: None,
                 shadow_q8_decode_skips: 0,
             },
             UGateIngestOutcome {
@@ -803,6 +885,7 @@ mod tests {
                 hitl_mutation_id: None,
                 shadow_outcome: None,
                 stage_error: Some("CHECK constraint failed".to_string()),
+                conflict_suppression: None,
                 shadow_q8_decode_skips: 0,
             },
         ];
@@ -832,6 +915,7 @@ mod tests {
                 hitl_mutation_id: None,
                 shadow_outcome: Some(ShadowUpsertOutcome::SkippedCapFull),
                 stage_error: None,
+                conflict_suppression: None,
                 shadow_q8_decode_skips: 3,
             },
             UGateIngestOutcome {
@@ -843,6 +927,7 @@ mod tests {
                     candidate_id: "SHAD-1".to_string(),
                 }),
                 stage_error: None,
+                conflict_suppression: None,
                 shadow_q8_decode_skips: 2,
             },
         ];
@@ -858,6 +943,129 @@ mod tests {
                 .unwrap()
                 .contains("\"shadow_q8_decode_skips\":5")
         );
+
+        // Suppressed EscalateConflict outcomes must count as dropped (never accepted/escalated),
+        // and ExistingPending / AlreadyVerified must also increment duplicate_dropped.
+        let mk_conf = |supp: Option<ConflictSuppressionReason>, created: bool| UGateIngestOutcome {
+            sentence: "Conflicting rule.".to_string(),
+            decision: UGateV2Decision::EscalateConflict {
+                related_uid: "RULE-1".to_string(),
+                s_hat: 0.91,
+                unit_conflict: false,
+                rule_score: 0.9,
+            },
+            staged_node_uid: created.then(|| "PROV-CONF-1".to_string()),
+            hitl_mutation_id: created.then(|| "HITL-CONF-1".to_string()),
+            shadow_outcome: None,
+            stage_error: None,
+            conflict_suppression: supp,
+            shadow_q8_decode_skips: 0,
+        };
+        let conf_outcomes = vec![
+            mk_conf(Some(ConflictSuppressionReason::CooldownSuppressed), false),
+            mk_conf(Some(ConflictSuppressionReason::BurstCapSkipped), false),
+            mk_conf(Some(ConflictSuppressionReason::AlreadyVerified), false),
+            mk_conf(Some(ConflictSuppressionReason::ExistingPending), false),
+            mk_conf(None, true),
+        ];
+        let mut resp3 = IngestTranscriptResponse::default();
+        tally_ugate_outcomes(&conf_outcomes, &mut resp3);
+        assert_eq!(resp3.parsed_sentences, 5);
+        assert_eq!(resp3.accepted_count, 1);
+        assert_eq!(resp3.escalated_conflict, 1);
+        assert_eq!(resp3.dropped_count, 4);
+        assert_eq!(resp3.duplicate_dropped, 2);
+    }
+
+    #[test]
+    fn legacy_gemini_parsed_utterances_counts_user_turns_only() {
+        use cortex_core::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place};
+        struct TestNeural;
+        impl Embedder for TestNeural {
+            fn model_id(&self) -> &str { MODEL_ID_CANDLE_F16 }
+            fn dim(&self) -> usize { E5_HIDDEN_SIZE }
+            fn is_neural_e5(&self) -> bool { true }
+            fn embed_query(&self, _text: &str) -> Vec<f32> {
+                let mut v = vec![0.1f32; E5_HIDDEN_SIZE];
+                l2_normalize_in_place(&mut v);
+                v
+            }
+            fn embed_passage(&self, title: &str, _body: &str) -> Vec<f32> { self.embed_query(title) }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "cx_legacy_gem_utt_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let chats = home.join(".gemini/tmp/proj/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let gem_path = chats.join("session-1.jsonl");
+        std::fs::write(
+            &gem_path,
+            "{\"role\":\"assistant\",\"content\":\"Assistant-only response.\"}\n",
+        )
+        .unwrap();
+
+        let eng = Arc::new(
+            CortexEngine::open_in_memory_with_embedder(Arc::new(TestNeural)).expect("open"),
+        );
+        let backend = crate::serve::CortexCoreBackend::with_now_iso(
+            Arc::clone(&eng),
+            "2026-12-25T12:00:00Z",
+        )
+        .with_home_dir(&home);
+        let req = crate::ipc::IngestTranscriptRequest {
+            conversation_id: "gem-conv-1".to_string(),
+            transcript_path: gem_path.to_string_lossy().into_owned(),
+            namespace: None,
+            harness: None,
+            async_ack: false,
+        };
+        let resp = backend
+            .exec_ingest_transcript(None, "ws:gem-utt", None, &req)
+            .expect("assistant-only LegacyGemini delta");
+        assert_eq!(
+            resp.parsed_utterances, 0,
+            "assistant-only LegacyGemini delta must report 0 user parsed_utterances: {resp:?}"
+        );
+        assert!(
+            resp.delta_bytes_scanned > 0,
+            "assistant-only LegacyGemini JSONL delta must record scanned bytes: {resp:?}"
+        );
+        assert_eq!(
+            crate::commands::memory::classify_synced_ipc_detail(&resp),
+            "no_user_utterances"
+        );
+
+        // Subagent origin_trace_id on LegacyGemini must report subagent_quarantined (not empty_delta).
+        let sub_resp = backend
+            .exec_ingest_transcript(None, "ws:gem-utt", Some("subagent-trace-gem"), &req)
+            .expect("subagent LegacyGemini");
+        assert_eq!(sub_resp.subagent_quarantined, 1);
+        assert_eq!(
+            crate::commands::memory::classify_synced_ipc_detail(&sub_resp),
+            "subagent_quarantined"
+        );
+
+        // Non-neural embedder on LegacyGemini must report neural_unavailable (not empty_delta).
+        let det_eng = Arc::new(CortexEngine::open_in_memory().expect("deterministic engine"));
+        let det_backend = crate::serve::CortexCoreBackend::with_now_iso(
+            Arc::clone(&det_eng),
+            "2026-12-25T12:00:00Z",
+        )
+        .with_home_dir(&home);
+        let det_resp = det_backend
+            .exec_ingest_transcript(None, "ws:gem-utt-det", None, &req)
+            .expect("non-neural LegacyGemini");
+        assert_eq!(det_resp.neural_unavailable_dropped, 1);
+        assert_eq!(
+            crate::commands::memory::classify_synced_ipc_detail(&det_resp),
+            "neural_unavailable"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

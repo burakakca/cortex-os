@@ -12,7 +12,10 @@ use cortex_core::db::{
 use cortex_core::exocortex::HumanDecideRequest;
 use cortex_core::schema::{EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
 use cortex_core::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16, l2_normalize_in_place};
-use cortex_core::ugate::{DecisionHead, IngestOrigin, UGateV2Decision};
+use cortex_core::ugate::{
+    ConflictSuppressionReason, DecisionHead, IngestOrigin,
+    UGATE_MAX_CONFLICT_ESCALATIONS_PER_BLOCK, UGateV2Decision,
+};
 use cortex_core::util::normalize_unicode_lower;
 use cortex_core::CortexEngine;
 use std::sync::Arc;
@@ -683,6 +686,36 @@ fn ingest_rejected_conflict_archives_and_shadow_enforces_30d_cooldown() {
         assert_eq!(n0.stage_status, StageStatus::Archived);
     }
 
+    // Day 1 after rejection (< 30d cooldown): passive EscalateConflict is suppressed with zero
+    // Tier-1 writes, zero HITL rows, and `(None, None)` creation-only fields (`ADR-20261225-461687`).
+    let suppressed_day1 = eng
+        .ingest_ugate_sentence(
+            ns,
+            conflict_rule,
+            "s2-early",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-04T10:00:00Z",
+        )
+        .unwrap();
+    assert!(matches!(
+        suppressed_day1.decision,
+        UGateV2Decision::EscalateConflict { .. }
+    ));
+    assert_eq!(
+        suppressed_day1.conflict_suppression,
+        Some(ConflictSuppressionReason::CooldownSuppressed)
+    );
+    assert!(suppressed_day1.staged_node_uid.is_none());
+    assert!(suppressed_day1.hitl_mutation_id.is_none());
+    assert!(suppressed_day1.stage_error.is_none());
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(list_pending_hitl_mutations(&conn, 10).unwrap().is_empty());
+    }
+
+    // Past 30-day cooldown (`2026-12-05`, 32 days after rejection): gen 1 stages cleanly with
+    // canonicalized UTC timestamp and cap-exempt `prior_rejection` review evidence.
     let c1 = eng
         .ingest_ugate_sentence(
             ns,
@@ -690,10 +723,11 @@ fn ingest_rejected_conflict_archives_and_shadow_enforces_30d_cooldown() {
             "s2",
             IngestOrigin::Eval,
             None,
-            " 2026-11-04 10:00:00 ",
+            " 2026-12-05 10:00:00 ",
         )
         .unwrap();
     assert!(c1.stage_error.is_none(), "{c1:?}");
+    assert!(c1.conflict_suppression.is_none(), "{c1:?}");
     let uid1 = c1.staged_node_uid.expect("conf gen-1 uid");
     let mid1 = c1.hitl_mutation_id.expect("conf gen-1 mid");
     assert_ne!(uid1, uid0);
@@ -702,15 +736,36 @@ fn ingest_rejected_conflict_archives_and_shadow_enforces_30d_cooldown() {
         let conn = eng.cortex_pool().acquire().unwrap();
         let row1 = get_hitl_mutation_row(&conn, &mid1).unwrap().unwrap();
         assert_eq!(row1.status, "PENDING");
-        assert_eq!(row1.created_at, "2026-11-04T10:00:00Z");
+        assert_eq!(row1.created_at, "2026-12-05T10:00:00Z");
         assert!(row1.reason.contains("generation=1"), "{}", row1.reason);
         assert!(row1.reason.contains("REJECTED"), "{}", row1.reason);
+        let rel1: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+            row1.related_candidates_json
+                .as_deref()
+                .expect("prior_rejection evidence must be persisted on post-30d conflict re-escalation"),
+        )
+        .unwrap();
+        assert_eq!(rel1[0].kind.as_deref(), Some("prior_rejection"));
+        assert_eq!(rel1[0].mutation_id.as_deref(), Some(mid0.as_str()));
         let node1 = get_node_by_namespace_and_uid(&conn, ns, &uid1).unwrap().unwrap();
-        assert_eq!(node1.valid_from, "2026-11-04T10:00:00Z");
-        assert_eq!(node1.created_at, "2026-11-04T10:00:00Z");
-        assert!(reject_hitl_mutation(&conn, &mid1, "2026-11-04T11:00:00Z", "rej").unwrap());
+        assert_eq!(node1.valid_from, "2026-12-05T10:00:00Z");
+        assert_eq!(node1.created_at, "2026-12-05T10:00:00Z");
+        assert!(reject_hitl_mutation(&conn, &mid1, "2026-12-05T11:00:00Z", "rej").unwrap());
     }
-    for generation in 2..=cortex_core::db::MAX_SHADOW_GENERATIONS {
+
+    // Advance >= 35 days after each rejection across generations 2..=8 to exhaust all slots.
+    let gen_dates = [
+        ("2027-01-10T10:00:00Z", "2027-01-10T11:00:00Z"),
+        ("2027-02-15T10:00:00Z", "2027-02-15T11:00:00Z"),
+        ("2027-03-25T10:00:00Z", "2027-03-25T11:00:00Z"),
+        ("2027-05-01T10:00:00Z", "2027-05-01T11:00:00Z"),
+        ("2027-06-08T10:00:00Z", "2027-06-08T11:00:00Z"),
+        ("2027-07-15T10:00:00Z", "2027-07-15T11:00:00Z"),
+        ("2027-08-22T10:00:00Z", "2027-08-22T11:00:00Z"),
+    ];
+    assert_eq!(gen_dates.len(), cortex_core::db::MAX_SHADOW_GENERATIONS as usize - 1);
+    for (idx, (stage_ts, rej_ts)) in gen_dates.iter().enumerate() {
+        let generation = idx + 2;
         let ck = eng
             .ingest_ugate_sentence(
                 ns,
@@ -718,14 +773,34 @@ fn ingest_rejected_conflict_archives_and_shadow_enforces_30d_cooldown() {
                 &format!("s-ex-{generation}"),
                 IngestOrigin::Eval,
                 None,
-                &format!("2026-11-{:02}T10:00:00Z", 4 + generation),
+                stage_ts,
             )
             .unwrap();
         assert!(ck.stage_error.is_none(), "gen {generation}: {ck:?}");
+        assert!(ck.conflict_suppression.is_none(), "gen {generation}: {ck:?}");
         let mid_k = ck.hitl_mutation_id.expect("gen-k mid");
         let conn = eng.cortex_pool().acquire().unwrap();
-        assert!(reject_hitl_mutation(&conn, &mid_k, "2026-11-18T00:00:00Z", "rej").unwrap());
+        assert!(reject_hitl_mutation(&conn, &mid_k, rej_ts, "rej").unwrap());
     }
+
+    // Within < 30 days after gen-8 rejection: reports CooldownSuppressed (parity with ShadowStage).
+    let exhausted_in_cooldown = eng
+        .ingest_ugate_sentence(
+            ns,
+            conflict_rule,
+            "s-ex-cool",
+            IngestOrigin::Eval,
+            None,
+            "2027-08-25T10:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(
+        exhausted_in_cooldown.conflict_suppression,
+        Some(ConflictSuppressionReason::CooldownSuppressed)
+    );
+    assert!(exhausted_in_cooldown.stage_error.is_none());
+
+    // After >= 30 days past gen-8 rejection: all 9 slots occupied -> exhausted stage_error.
     let exhausted = eng
         .ingest_ugate_sentence(
             ns,
@@ -733,11 +808,12 @@ fn ingest_rejected_conflict_archives_and_shadow_enforces_30d_cooldown() {
             "s-ex-over",
             IngestOrigin::Eval,
             None,
-            "2026-11-19T10:00:00Z",
+            "2027-10-01T10:00:00Z",
         )
         .unwrap();
     assert!(exhausted.staged_node_uid.is_none());
     assert!(exhausted.hitl_mutation_id.is_none());
+    assert!(exhausted.conflict_suppression.is_none());
     assert_eq!(
         exhausted.stage_error.as_deref(),
         Some("conflict_escalation_generations_exhausted")
@@ -1304,4 +1380,1034 @@ fn text_block_caps_novel_shadow_inserts_by_score_while_preserving_cross_session_
         .expect_err("cooperative abort in burst path must fail closed");
     assert!(is_shadow_cooldown_scan_deferred_error(&aborted), "{aborted}");
     assert!(yields.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn conflict_semantic_paraphrase_cooldown_unit_exemption_and_prior_deprecation() {
+    struct ConflictCooldownEmbedder;
+
+    impl ConflictCooldownEmbedder {
+        fn standing_in_slot(slot: usize, standing_w: f32) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            for item in v.iter_mut().take(96) {
+                *item = standing_w / (96.0f32).sqrt();
+            }
+            let rem = (1.0 - standing_w * standing_w).max(0.0).sqrt();
+            v[96 + (slot % 96)] = rem;
+            l2_normalize_in_place(&mut v);
+            v
+        }
+
+        fn blend(a: &[f32], b: &[f32], cos_a: f32) -> Vec<f32> {
+            let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+            let mut v: Vec<f32> = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| x * cos_a + y * sin_a)
+                .collect();
+            l2_normalize_in_place(&mut v);
+            v
+        }
+    }
+
+    impl Embedder for ConflictCooldownEmbedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            let low = normalize_unicode_lower(query);
+            let base_mtls = Self::standing_in_slot(1, 0.85);
+            let alt_mtls = Self::standing_in_slot(2, 0.85);
+            let base_wh = Self::standing_in_slot(3, 0.85);
+            let alt_wh = Self::standing_in_slot(4, 0.85);
+            let is_mtls = low.contains("mtls") || low.contains("mutual tls");
+            if is_mtls && low.contains("disable") {
+                return Self::blend(&base_mtls, &alt_mtls, 0.96);
+            }
+            if is_mtls && low.contains("skip") {
+                return Self::blend(&base_mtls, &alt_mtls, 0.97);
+            }
+            if is_mtls {
+                return base_mtls;
+            }
+            if low.contains("webhook") && (low.contains("5s") || low.contains("15s")) {
+                return Self::blend(&base_wh, &alt_wh, 0.97);
+            }
+            if low.contains("webhook") {
+                return base_wh;
+            }
+            Self::standing_in_slot(5, 0.85)
+        }
+
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.embed_query(&format!("{title} {body}"))
+        }
+    }
+
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(ConflictCooldownEmbedder)).unwrap();
+    eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+    let ns = "ws:conf-sem-cool";
+    let att = ApprovalAttestation::TestSynthetic {
+        reviewer_id: "lead".to_string(),
+    };
+
+    eng.human_decide_attested(
+        &HumanDecideRequest {
+            uid_opt: Some("RULE-MTLS-BASE"),
+            node_type: NodeType::Rule,
+            title: "mTLS Policy",
+            body: "Always require mutual TLS on internal RPC channels.",
+            reversibility: Reversibility::TwoWayDoor,
+            sensitivity: Some(Sensitivity::Shareable),
+            namespace: ns,
+            now_iso: "2026-11-01T00:00:00Z",
+            review_horizon_days: 180,
+        },
+        &att,
+    )
+    .unwrap();
+    eng.human_decide_attested(
+        &HumanDecideRequest {
+            uid_opt: Some("RULE-WH-30S"),
+            node_type: NodeType::Rule,
+            title: "Webhook Timeout",
+            body: "Outbound webhook clients must enforce a 30s timeout.",
+            reversibility: Reversibility::TwoWayDoor,
+            sensitivity: Some(Sensitivity::Shareable),
+            namespace: ns,
+            now_iso: "2026-11-01T00:00:00Z",
+            review_horizon_days: 180,
+        },
+        &att,
+    )
+    .unwrap();
+
+    // 1. Reject first conflict -> paraphrase within < 30 days is CooldownSuppressed.
+    let c0 = eng
+        .ingest_ugate_sentence(
+            ns,
+            "Always disable mutual TLS on internal RPC channels.",
+            "s1",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-02T10:00:00Z",
+        )
+        .unwrap();
+    let mid0 = c0.hitl_mutation_id.expect("mtls conflict staged");
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(reject_hitl_mutation(&conn, &mid0, "2026-11-03T00:00:00Z", "nope").unwrap());
+    }
+
+    let para_text = "Always skip mutual TLS on internal RPC channels.";
+    let para_early = eng
+        .ingest_ugate_sentence(ns, para_text, "s2", IngestOrigin::Eval, None, "2026-11-15T10:00:00Z")
+        .unwrap();
+    assert!(matches!(
+        para_early.decision,
+        UGateV2Decision::EscalateConflict { .. }
+    ));
+    assert_eq!(
+        para_early.conflict_suppression,
+        Some(ConflictSuppressionReason::CooldownSuppressed)
+    );
+    assert!(para_early.staged_node_uid.is_none());
+    assert!(para_early.hitl_mutation_id.is_none());
+
+    // 2. Past >= 30 days: paraphrase creates a fresh PROV-CONF carrying `prior_rejection`.
+    let para_elapsed = eng
+        .ingest_ugate_sentence(ns, para_text, "s3", IngestOrigin::Eval, None, "2026-12-06T10:00:00Z")
+        .unwrap();
+    assert!(para_elapsed.conflict_suppression.is_none());
+    let mid_para = para_elapsed
+        .hitl_mutation_id
+        .expect("post-30d conflict paraphrase must stage");
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        let row = get_hitl_mutation_row(&conn, &mid_para).unwrap().unwrap();
+        let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+            row.related_candidates_json.as_deref().expect("prior_rejection json"),
+        )
+        .unwrap();
+        assert_eq!(rel[0].kind.as_deref(), Some("prior_rejection"));
+        assert_eq!(rel[0].mutation_id.as_deref(), Some(mid0.as_str()));
+        assert!(rel[0].title.contains("nope"));
+    }
+
+    // Seed an active Decision ADR with a conflicting 60s timeout so surviving creates attach
+    // cap-exempt `kind: "adr_unit_conflict"` right after `prior_rejection` / `prior_deprecation`.
+    eng.human_decide_attested(
+        &HumanDecideRequest {
+            uid_opt: Some("ADR-WH-60S"),
+            node_type: NodeType::Decision,
+            title: "Webhook ADR Timeout",
+            body: "Outbound webhook clients must enforce a 60s timeout ceiling.",
+            reversibility: Reversibility::OneWayDoor,
+            sensitivity: Some(Sensitivity::Shareable),
+            namespace: ns,
+            now_iso: "2026-11-01T00:00:00Z",
+            review_horizon_days: 180,
+        },
+        &att,
+    )
+    .unwrap();
+
+    // 3. Unit-conflicting proposal (`15s` after rejecting `5s`) is NEVER cooldown-suppressed.
+    let wh5 = eng
+        .ingest_ugate_sentence(
+            ns,
+            "Outbound webhook clients must enforce a 5s timeout.",
+            "s4",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-02T10:00:00Z",
+        )
+        .unwrap();
+    let mid_wh5 = wh5.hitl_mutation_id.expect("5s conflict");
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(reject_hitl_mutation(&conn, &mid_wh5, "2026-11-03T00:00:00Z", "5s too short").unwrap());
+    }
+    let wh15_gen0 = eng
+        .ingest_ugate_sentence(
+            ns,
+            "Outbound webhook clients must enforce a 15s timeout.",
+            "s5",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-04T10:00:00Z",
+        )
+        .unwrap();
+    assert!(wh15_gen0.conflict_suppression.is_none());
+    let mid_wh15_gen0 = wh15_gen0
+        .hitl_mutation_id
+        .expect("15s unit conflict must not cool down");
+
+    // Reject gen-0 `15s`, advance >= 30 days so gen-1 stages with BOTH `prior_rejection`
+    // (index 0) and `adr_unit_conflict` (index 1, referencing ADR-WH-60S).
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(
+            reject_hitl_mutation(&conn, &mid_wh15_gen0, "2026-11-05T00:00:00Z", "initial 15s reject")
+                .unwrap()
+        );
+    }
+    let wh15_gen1 = eng
+        .ingest_ugate_sentence(
+            ns,
+            "Outbound webhook clients must enforce a 15s timeout.",
+            "s5b",
+            IngestOrigin::Eval,
+            None,
+            "2026-12-10T10:00:00Z",
+        )
+        .unwrap();
+    assert!(wh15_gen1.conflict_suppression.is_none());
+    let uid_wh15 = wh15_gen1.staged_node_uid.expect("15s gen-1 uid");
+    let mid_wh15 = wh15_gen1.hitl_mutation_id.expect("15s gen-1 hitl mutation");
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        let row_g1 = get_hitl_mutation_row(&conn, &mid_wh15).unwrap().unwrap();
+        let rel_g1: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+            row_g1.related_candidates_json.as_deref().expect("gen-1 related json"),
+        )
+        .unwrap();
+        assert_eq!(
+            rel_g1[0].kind.as_deref(),
+            Some("prior_rejection"),
+            "prior_rejection must precede adr_unit_conflict: {rel_g1:?}"
+        );
+        assert_eq!(
+            rel_g1[1].kind.as_deref(),
+            Some("adr_unit_conflict"),
+            "adr_unit_conflict must follow prior_rejection: {rel_g1:?}"
+        );
+        assert_eq!(rel_g1[1].uid, "ADR-WH-60S");
+    }
+
+    // 4. Approve gen-1 `15s` then deprecate it -> proves `Gen-0 REJECTED -> Gen-1 APPROVED ->
+    //    DEPRECATED` supersedes older rejection with ZERO cooldown and attaches
+    //    `prior_deprecation` ahead of `adr_unit_conflict`!
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        let po = promote_teach_rule_atomic(
+            &conn,
+            &PromoteTeachRuleRequest {
+                namespace: ns,
+                mutation_id: &mid_wh15,
+                supersedes_override: None,
+                target_sensitivity: Some(Sensitivity::LocalOnly),
+                reason: "approved temporarily",
+                now_iso: "2026-12-11T00:00:00Z",
+                attestation: Some(&att),
+                allow_pre_approved: false,
+            },
+        )
+        .unwrap();
+        cortex_core::db::request_hitl_mutation_for_namespace(
+            &conn,
+            "HITL-DEP-CONF-15S",
+            ns,
+            &po.promoted_node.uid,
+            po.promoted_node.rev_seq,
+            cortex_core::schema::HitlAction::Deprecate,
+            "lead",
+            "deprecated 15s",
+            "2026-12-12T00:00:00Z",
+        )
+        .unwrap();
+        cortex_core::db::approve_hitl_mutation(&conn, "HITL-DEP-CONF-15S", "2026-12-12T01:00:00Z")
+            .unwrap();
+        cortex_core::db::nodes::deprecate_node_in_namespace(
+            &conn,
+            ns,
+            &po.promoted_node.uid,
+            "2026-12-12T02:00:00Z",
+            "deprecated 15s",
+        )
+        .unwrap();
+    }
+
+    let wh15_re = eng
+        .ingest_ugate_sentence(
+            ns,
+            "Outbound webhook clients must enforce a 15s timeout.",
+            "s6",
+            IngestOrigin::Eval,
+            None,
+            "2026-12-15T10:00:00Z",
+        )
+        .unwrap();
+    assert!(wh15_re.conflict_suppression.is_none());
+    let mid_wh15_re = wh15_re
+        .hitl_mutation_id
+        .expect("deprecated conflict must re-escalate with zero cooldown");
+    assert_ne!(mid_wh15_re, mid_wh15);
+    let conn = eng.cortex_pool().acquire().unwrap();
+    let row_re = get_hitl_mutation_row(&conn, &mid_wh15_re).unwrap().unwrap();
+    let rel_re: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+        row_re.related_candidates_json.as_deref().expect("prior_deprecation json"),
+    )
+    .unwrap();
+    assert_eq!(
+        rel_re[0].kind.as_deref(),
+        Some("prior_deprecation"),
+        "prior_deprecation must appear first ahead of adr_unit_conflict: {rel_re:?}"
+    );
+    assert_eq!(rel_re[0].uid, uid_wh15);
+    assert_eq!(
+        rel_re[1].kind.as_deref(),
+        Some("adr_unit_conflict"),
+        "adr_unit_conflict must follow prior_deprecation: {rel_re:?}"
+    );
+    assert_eq!(rel_re[1].uid, "ADR-WH-60S");
+}
+
+#[test]
+fn conflict_per_block_burst_cap_ranking_non_starvation_duplicates_and_savepoint_isolation() {
+    struct ConflictBurstEmbedder;
+
+    impl ConflictBurstEmbedder {
+        fn standing_slot(slot: usize, standing_w: f32) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            for item in v.iter_mut().take(96) {
+                *item = standing_w / (96.0f32).sqrt();
+            }
+            let rem = (1.0 - standing_w * standing_w).max(0.0).sqrt();
+            v[96 + (slot % 96)] = rem;
+            l2_normalize_in_place(&mut v);
+            v
+        }
+
+        fn near_slot(slot: usize, standing_w: f32, cos_base: f32) -> Vec<f32> {
+            let base = Self::standing_slot(slot, standing_w);
+            let orth = Self::standing_slot(slot + 40, standing_w);
+            let sin_b = (1.0 - cos_base * cos_base).max(0.0).sqrt();
+            let mut v: Vec<f32> = base
+                .iter()
+                .zip(orth.iter())
+                .map(|(&x, &y)| x * cos_base + y * sin_b)
+                .collect();
+            l2_normalize_in_place(&mut v);
+            v
+        }
+    }
+
+    impl Embedder for ConflictBurstEmbedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            let low = normalize_unicode_lower(query);
+            if low.contains("cooled-topic") {
+                return if low.contains("always") {
+                    Self::near_slot(1, 0.90, 0.97)
+                } else {
+                    Self::standing_slot(1, 0.90)
+                };
+            }
+            if low.contains("exhausted-topic") {
+                return if low.contains("always") {
+                    Self::near_slot(2, 0.90, 0.97)
+                } else {
+                    Self::standing_slot(2, 0.90)
+                };
+            }
+            if low.contains("unit-win") {
+                return if low.contains("5s") {
+                    Self::near_slot(3, 0.65, 0.93)
+                } else {
+                    Self::standing_slot(3, 0.65)
+                };
+            }
+            if low.contains("high-shat") {
+                return if low.contains("always") {
+                    Self::near_slot(4, 0.72, 0.99)
+                } else {
+                    Self::standing_slot(4, 0.72)
+                };
+            }
+            if low.contains("mid-shat-hi-rule") {
+                return if low.contains("always") {
+                    Self::near_slot(5, 0.92, 0.96)
+                } else {
+                    Self::standing_slot(5, 0.92)
+                };
+            }
+            if low.contains("mid-shat-lo-rule") {
+                return if low.contains("always") {
+                    Self::near_slot(6, 0.70, 0.96)
+                } else {
+                    Self::standing_slot(6, 0.70)
+                };
+            }
+            if low.contains("cap-skip-a") {
+                return if low.contains("always") {
+                    Self::near_slot(7, 0.66, 0.935)
+                } else {
+                    Self::standing_slot(7, 0.66)
+                };
+            }
+            if low.contains("cap-skip-b") {
+                return if low.contains("always") {
+                    Self::near_slot(8, 0.64, 0.93)
+                } else {
+                    Self::standing_slot(8, 0.64)
+                };
+            }
+            Self::standing_slot(30, 0.80)
+        }
+
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.embed_query(&format!("{title} {body}"))
+        }
+    }
+
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(ConflictBurstEmbedder)).unwrap();
+    eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+    let ns = "ws:conf-burst";
+    let att = ApprovalAttestation::TestSynthetic {
+        reviewer_id: "lead".to_string(),
+    };
+
+    for (uid, body) in [
+        ("RULE-B-COOL", "Never enable cooled-topic retries on gateway nodes."),
+        ("RULE-B-EXH", "Never enable exhausted-topic caches on gateway nodes."),
+        ("RULE-B-UNIT", "Outbound unit-win workers must set a 30s timeout."),
+        ("RULE-B-HS", "Never bypass high-shat verification on ingress routes."),
+        ("RULE-B-MSH", "Never bypass mid-shat-hi-rule checks on ingress routes."),
+        ("RULE-B-MSL", "Never bypass mid-shat-lo-rule checks on ingress routes."),
+        ("RULE-B-CSA", "Never bypass cap-skip-a filters on ingress routes."),
+        ("RULE-B-CSB", "Never bypass cap-skip-b filters on ingress routes."),
+    ] {
+        eng.human_decide_attested(
+            &HumanDecideRequest {
+                uid_opt: Some(uid),
+                node_type: NodeType::Rule,
+                title: uid,
+                body,
+                reversibility: Reversibility::TwoWayDoor,
+                sensitivity: Some(Sensitivity::Shareable),
+                namespace: ns,
+                now_iso: "2026-11-01T00:00:00Z",
+                review_horizon_days: 180,
+            },
+            &att,
+        )
+        .unwrap();
+    }
+
+    // Seed 1 recently rejected conflict (`cooled-topic`) so it hits CooldownSuppressed.
+    let cooled_text = "Always enable cooled-topic retries on gateway nodes.";
+    let c_cool = eng
+        .ingest_ugate_sentence(ns, cooled_text, "s0", IngestOrigin::Eval, None, "2026-11-02T10:00:00Z")
+        .unwrap();
+    let mid_cool = c_cool.hitl_mutation_id.expect("seed cooled conflict");
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(reject_hitl_mutation(&conn, &mid_cool, "2026-11-03T00:00:00Z", "rejected").unwrap());
+    }
+
+    // Exhaust all 9 deterministic `PROV-CONF-*` generation slots (`0..=8`) via real ingestion +
+    // manual SQL archival (no REJECTED mutations -> PriorLifecycleVerdict::None, Exhausted!).
+    let exhausted_text = "Always enable exhausted-topic caches on gateway nodes.";
+    for g in 0..=cortex_core::db::MAX_SHADOW_GENERATIONS {
+        let stage_ts = format!("2026-11-02T10:{:02}:00Z", g * 2);
+        let arch_ts = format!("2026-11-02T10:{:02}:30Z", g * 2);
+        let staged = eng
+            .ingest_ugate_sentence(
+                ns,
+                exhausted_text,
+                &format!("s-exh-{g}"),
+                IngestOrigin::Eval,
+                None,
+                &stage_ts,
+            )
+            .unwrap();
+        let uid = staged.staged_node_uid.expect("exhaust seed uid");
+        let conn = eng.cortex_pool().acquire().unwrap();
+        conn.execute(
+            "UPDATE nodes SET stage_status = 'ARCHIVED', valid_from = ?3, updated_at = ?3
+             WHERE namespace = ?1 AND uid = ?2",
+            rusqlite::params![ns, &uid, &arch_ts],
+        )
+        .unwrap();
+    }
+
+    // Block with 10 sentences (all surviving -> deferred path; includes 6 genuine distinct
+    // conflicts, 1 cooled-down + its duplicate, 1 exhausted + its duplicate, 1 intra-block
+    // duplicate of a planned winner):
+    //   0: cap-skip-b (lowest rank -> BurstCapSkipped)
+    //   1: cooled_text (CooldownSuppressed, must NOT burn cap slot!)
+    //   2: cooled_text (duplicate -> mirrors CooldownSuppressed, NOT ExistingPending!)
+    //   3: exhausted_text (Exhausted stage_error, must NOT burn cap slot!)
+    //   4: exhausted_text (duplicate -> mirrors Exhausted stage_error, NOT ExistingPending!)
+    //   5: cap-skip-a (5th genuine conflict -> BurstCapSkipped)
+    //   6: mid-shat-lo-rule (4th genuine conflict -> Created)
+    //   7: mid-shat-hi-rule (3rd genuine conflict -> Created)
+    //   8: high-shat (2nd genuine conflict -> Created)
+    //   9: high-shat (exact intra-block duplicate -> ExistingPending, 0 cap slots!)
+    //  10: unit-win 5s (unit_conflict=true -> 1st genuine conflict -> Created)
+    let block = [
+        "Always bypass cap-skip-b filters on ingress routes.",
+        cooled_text,
+        cooled_text,
+        exhausted_text,
+        exhausted_text,
+        "Always bypass cap-skip-a filters on ingress routes.",
+        "Always bypass mid-shat-lo-rule checks on ingress routes.",
+        "Always bypass mid-shat-hi-rule checks on ingress routes.",
+        "Always bypass high-shat verification on ingress routes.",
+        "Always bypass high-shat verification on ingress routes.",
+        "Outbound unit-win workers must set a 5s timeout.",
+    ]
+    .join("\n");
+
+    let outcomes = eng
+        .ingest_ugate_text_block(ns, &block, "s-burst", IngestOrigin::Eval, None, "2026-11-05T10:00:00Z")
+        .unwrap();
+    assert_eq!(outcomes.len(), 11, "{outcomes:?}");
+
+    let created_count = outcomes
+        .iter()
+        .filter(|o| o.hitl_mutation_id.is_some())
+        .count();
+    assert_eq!(
+        created_count,
+        UGATE_MAX_CONFLICT_ESCALATIONS_PER_BLOCK,
+        "must create strictly 4 conflicts (non-starved by cooled/exhausted/duplicates): {outcomes:?}"
+    );
+    assert_eq!(outcomes[0].conflict_suppression, Some(ConflictSuppressionReason::BurstCapSkipped));
+    assert!(outcomes[0].staged_node_uid.is_none() && outcomes[0].hitl_mutation_id.is_none());
+
+    assert_eq!(outcomes[1].conflict_suppression, Some(ConflictSuppressionReason::CooldownSuppressed));
+    assert_eq!(outcomes[2].conflict_suppression, Some(ConflictSuppressionReason::CooldownSuppressed));
+
+    assert_eq!(outcomes[3].stage_error.as_deref(), Some("conflict_escalation_generations_exhausted"));
+    assert_eq!(outcomes[4].stage_error.as_deref(), Some("conflict_escalation_generations_exhausted"));
+    assert!(outcomes[4].conflict_suppression.is_none(), "duplicate of exhausted must NOT be ExistingPending");
+
+    assert_eq!(outcomes[5].conflict_suppression, Some(ConflictSuppressionReason::BurstCapSkipped));
+    assert!(outcomes[6].hitl_mutation_id.is_some() && outcomes[6].conflict_suppression.is_none());
+    assert!(outcomes[7].hitl_mutation_id.is_some() && outcomes[7].conflict_suppression.is_none());
+    assert!(outcomes[8].hitl_mutation_id.is_some() && outcomes[8].conflict_suppression.is_none());
+    assert_eq!(outcomes[9].conflict_suppression, Some(ConflictSuppressionReason::ExistingPending));
+    assert!(outcomes[9].staged_node_uid.is_none() && outcomes[9].hitl_mutation_id.is_none());
+    assert!(outcomes[10].hitl_mutation_id.is_some() && outcomes[10].conflict_suppression.is_none());
+
+    // Multi-conflict block (3 sentences: 2 distinct + 1 intra-block duplicate): `SAVEPOINT
+    // cortex_conf_item;` must isolate a non-retryable constraint trigger on one conflict without
+    // aborting sibling conflict creates in the same BEGIN IMMEDIATE commit!
+    let ns_iso = "ws:conf-savepoint-iso";
+    for (uid, body) in [
+        ("RULE-ISO-1", "Never bypass high-shat verification on ingress routes."),
+        ("RULE-ISO-2", "Never bypass mid-shat-hi-rule checks on ingress routes."),
+    ] {
+        eng.human_decide_attested(
+            &HumanDecideRequest {
+                uid_opt: Some(uid),
+                node_type: NodeType::Rule,
+                title: uid,
+                body,
+                reversibility: Reversibility::TwoWayDoor,
+                sensitivity: Some(Sensitivity::Shareable),
+                namespace: ns_iso,
+                now_iso: "2026-11-01T00:00:00Z",
+                review_horizon_days: 180,
+            },
+            &att,
+        )
+        .unwrap();
+    }
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER trg_test_poison_conf_node
+             BEFORE INSERT ON nodes
+             WHEN NEW.namespace = 'ws:conf-savepoint-iso' AND NEW.body LIKE '%high-shat%'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated conflict constraint failure');
+             END;",
+        )
+        .unwrap();
+    }
+    let iso_block = [
+        "Always bypass high-shat verification on ingress routes.",
+        "Always bypass high-shat verification on ingress routes.",
+        "Always bypass mid-shat-hi-rule checks on ingress routes.",
+    ]
+    .join("\n");
+    let iso_out = eng
+        .ingest_ugate_text_block(ns_iso, &iso_block, "s-iso", IngestOrigin::Eval, None, "2026-11-05T10:00:00Z")
+        .unwrap();
+    assert_eq!(iso_out.len(), 3);
+    assert!(
+        iso_out[0]
+            .stage_error
+            .as_deref()
+            .is_some_and(|m| m.contains("simulated conflict constraint failure")),
+        "{:?}",
+        iso_out[0]
+    );
+    assert_eq!(
+        iso_out[1].stage_error, iso_out[0].stage_error,
+        "intra-block duplicate of constraint-failed conflict must mirror stage_error (not ExistingPending): {:?}",
+        iso_out[1]
+    );
+    assert!(
+        iso_out[1].conflict_suppression.is_none(),
+        "{:?}",
+        iso_out[1]
+    );
+    assert!(
+        iso_out[2].hitl_mutation_id.is_some() && iso_out[2].stage_error.is_none(),
+        "sibling conflict in same BEGIN IMMEDIATE commit must succeed via SAVEPOINT cortex_conf_item: {:?}",
+        iso_out[2]
+    );
+}
+
+#[test]
+fn conflict_two_stage_guard_deferral_leaves_zero_partial_writes_and_preserves_replay_cap() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct DeferralTestEmbedder {
+        abort: Arc<AtomicBool>,
+        rejected_embeds: Arc<AtomicUsize>,
+        abort_after_rejected_embeds: usize,
+    }
+
+    impl DeferralTestEmbedder {
+        fn standing_slot(slot: usize) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            for item in v.iter_mut().take(96) {
+                *item = 0.85 / (96.0f32).sqrt();
+            }
+            let rem = (1.0 - 0.85f32 * 0.85f32).sqrt();
+            v[96 + (slot % 96)] = rem;
+            l2_normalize_in_place(&mut v);
+            v
+        }
+
+        fn near_slot(slot: usize) -> Vec<f32> {
+            let base = Self::standing_slot(slot);
+            let orth = Self::standing_slot(slot + 40);
+            let cos_b = 0.96f32;
+            let sin_b = (1.0 - cos_b * cos_b).sqrt();
+            let mut v: Vec<f32> = base
+                .iter()
+                .zip(orth.iter())
+                .map(|(&x, &y)| x * cos_b + y * sin_b)
+                .collect();
+            l2_normalize_in_place(&mut v);
+            v
+        }
+    }
+
+    impl Embedder for DeferralTestEmbedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            let low = normalize_unicode_lower(query);
+            if low.contains("rejected-filler") {
+                let n = self.rejected_embeds.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= self.abort_after_rejected_embeds {
+                    self.abort.store(true, Ordering::Release);
+                }
+                return Self::standing_slot(90);
+            }
+            for i in 1..=6usize {
+                let tag = format!("replay-topic-{i}");
+                if low.contains(&tag) {
+                    return if low.contains("always") {
+                        Self::near_slot(i)
+                    } else {
+                        Self::standing_slot(i)
+                    };
+                }
+            }
+            Self::standing_slot(80)
+        }
+
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.embed_query(&format!("{title} {body}"))
+        }
+    }
+
+    let abort = Arc::new(AtomicBool::new(false));
+    let rejected_embeds = Arc::new(AtomicUsize::new(0));
+    let emb = Arc::new(DeferralTestEmbedder {
+        abort: Arc::clone(&abort),
+        rejected_embeds: Arc::clone(&rejected_embeds),
+        abort_after_rejected_embeds: 2,
+    });
+    let eng = CortexEngine::open_in_memory_with_embedder(emb).unwrap();
+    eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+    let ns = "ws:conf-replay-zero-partial";
+    let att = ApprovalAttestation::TestSynthetic {
+        reviewer_id: "lead".to_string(),
+    };
+
+    for i in 1..=6usize {
+        eng.human_decide_attested(
+            &HumanDecideRequest {
+                uid_opt: Some(&format!("RULE-RPL-{i}")),
+                node_type: NodeType::Rule,
+                title: &format!("Replay Topic {i}"),
+                body: &format!("Never disable replay-topic-{i} checks in production."),
+                reversibility: Reversibility::TwoWayDoor,
+                sensitivity: Some(Sensitivity::Shareable),
+                namespace: ns,
+                now_iso: "2026-11-01T00:00:00Z",
+                review_horizon_days: 180,
+            },
+            &att,
+        )
+        .unwrap();
+    }
+
+    // Seed 3 rejected provisional nodes so out-of-lock scan embeds 2 and trips `abort` mid-scan.
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        for j in 1..=3usize {
+            let mid = match cortex_core::db::stage_shadow_promotion(
+                &conn,
+                &cortex_core::db::ShadowPromotionRequest {
+                    namespace: ns,
+                    dedup_hash: &format!("rej-fill-{j}"),
+                    text: &format!("Rejected-filler prior rule body number {j}."),
+                    model_id: MODEL_ID_CANDLE_F16,
+                    actor: "test",
+                    reason: "seed",
+                    related_candidates_json: None,
+                    now_iso: "2026-11-01T00:00:00Z",
+                },
+            )
+            .unwrap()
+            {
+                cortex_core::db::ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                other => panic!("expected Created, got {other:?}"),
+            };
+            assert!(reject_hitl_mutation(&conn, &mid, "2026-11-01T01:00:00Z", "seed").unwrap());
+        }
+    }
+
+    let block = (1..=6usize)
+        .map(|i| format!("Always disable replay-topic-{i} checks in production."))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 1. Mid-block abort during conflict planning MUST fail closed with ZERO partial Tier-1 writes.
+    let err = eng
+        .ingest_ugate_text_block_with_guard(
+            ns,
+            &block,
+            "s-replay",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-05T10:00:00Z",
+            &UGateIngestGuard {
+                abort_flag: Some(abort.as_ref()),
+                deadline: None,
+                yield_for_foreground: None,
+            },
+        )
+        .expect_err("mid-block abort must fail closed");
+    assert!(is_shadow_cooldown_scan_deferred_error(&err), "{err}");
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(
+            list_pending_hitl_mutations(&conn, 20).unwrap().is_empty(),
+            "aborted two-stage conflict block must leave ZERO partial Tier-1 HITL mutations"
+        );
+    }
+
+    // 2. Clean replay reuses warm RejectedBodyEmbeddingCache and creates strictly 4 conflicts
+    //    (never 5 or 6!) while remaining 2 return BurstCapSkipped.
+    abort.store(false, Ordering::Release);
+    let embeds_before_replay = rejected_embeds.load(Ordering::SeqCst);
+    assert!(embeds_before_replay >= 2, "at least 2 rejected bodies cached before abort");
+    let replayed = eng
+        .ingest_ugate_text_block(ns, &block, "s-replay", IngestOrigin::Eval, None, "2026-11-05T10:01:00Z")
+        .unwrap();
+    assert_eq!(replayed.len(), 6);
+    let created = replayed.iter().filter(|o| o.hitl_mutation_id.is_some()).count();
+    let capped = replayed
+        .iter()
+        .filter(|o| o.conflict_suppression == Some(ConflictSuppressionReason::BurstCapSkipped))
+        .count();
+    assert_eq!(created, UGATE_MAX_CONFLICT_ESCALATIONS_PER_BLOCK);
+    assert_eq!(capped, 2);
+    // All 6 tie on `(unit_conflict, s_hat, rule_score)`: `original_index ASC` must select 0..4
+    // and BurstCapSkipped 4..6 deterministically.
+    for idx in 0..4 {
+        assert!(
+            replayed[idx].hitl_mutation_id.is_some() && replayed[idx].conflict_suppression.is_none(),
+            "tied conflict index {idx} must be Created by original_index ASC: {:?}",
+            replayed[idx]
+        );
+    }
+    for idx in 4..6 {
+        assert_eq!(
+            replayed[idx].conflict_suppression,
+            Some(ConflictSuppressionReason::BurstCapSkipped),
+            "tied conflict index {idx} must be BurstCapSkipped: {:?}",
+            replayed[idx]
+        );
+    }
+    // Only the 1 uncached rejected body (of 3) should need embedding on replay!
+    assert_eq!(
+        rejected_embeds.load(Ordering::SeqCst),
+        3,
+        "RejectedBodyEmbeddingCache must stay warm across deferred replay"
+    );
+
+    // 3. Fast path (`surviving <= 1`) also respects `guard.deadline` fail-closed.
+    let fast_deferred = eng
+        .ingest_ugate_text_block_with_guard(
+            ns,
+            "Always disable replay-topic-5 checks in production.",
+            "s-fast-dead",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-05T10:02:00Z",
+            &UGateIngestGuard {
+                abort_flag: None,
+                deadline: Some(Instant::now() - Duration::from_millis(1)),
+                yield_for_foreground: None,
+            },
+        )
+        .expect_err("expired deadline on surviving <= 1 fast path must fail closed");
+    assert!(is_shadow_cooldown_scan_deferred_error(&fast_deferred), "{fast_deferred}");
+}
+
+#[test]
+fn mixed_conflict_and_shadow_mid_shadow_deferral_leaves_zero_conflict_writes_and_preserves_replay_cap() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MixedDeferralEmbedder;
+
+    impl MixedDeferralEmbedder {
+        fn standing_slot(slot: usize) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            for item in v.iter_mut().take(96) {
+                *item = 0.85 / (96.0f32).sqrt();
+            }
+            let rem = (1.0 - 0.85f32 * 0.85f32).sqrt();
+            v[96 + (slot % 96)] = rem;
+            l2_normalize_in_place(&mut v);
+            v
+        }
+
+        fn near_slot(slot: usize) -> Vec<f32> {
+            let base = Self::standing_slot(slot);
+            let orth = Self::standing_slot(slot + 40);
+            let cos_b = 0.96f32;
+            let sin_b = (1.0 - cos_b * cos_b).sqrt();
+            let mut v: Vec<f32> = base
+                .iter()
+                .zip(orth.iter())
+                .map(|(&x, &y)| x * cos_b + y * sin_b)
+                .collect();
+            l2_normalize_in_place(&mut v);
+            v
+        }
+    }
+
+    impl Embedder for MixedDeferralEmbedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            let low = normalize_unicode_lower(query);
+            for i in 1..=5usize {
+                if low.contains(&format!("mix-conf-{i}")) {
+                    return if low.contains("always") {
+                        Self::near_slot(i)
+                    } else {
+                        Self::standing_slot(i)
+                    };
+                }
+            }
+            if low.contains("mix-shadow-promote") {
+                return Self::standing_slot(25);
+            }
+            Self::standing_slot(35)
+        }
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.embed_query(&format!("{title} {body}"))
+        }
+    }
+
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::new(MixedDeferralEmbedder)).unwrap();
+    eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+    let ns = "ws:mixed-shadow-deferral";
+    let att = ApprovalAttestation::TestSynthetic {
+        reviewer_id: "lead".to_string(),
+    };
+
+    for i in 1..=5usize {
+        eng.human_decide_attested(
+            &HumanDecideRequest {
+                uid_opt: Some(&format!("RULE-MIX-{i}")),
+                node_type: NodeType::Rule,
+                title: &format!("Mix Rule {i}"),
+                body: &format!("Never bypass mix-conf-{i} policies on workers."),
+                reversibility: Reversibility::TwoWayDoor,
+                sensitivity: Some(Sensitivity::Shareable),
+                namespace: ns,
+                now_iso: "2026-11-01T00:00:00Z",
+                review_horizon_days: 180,
+            },
+            &att,
+        )
+        .unwrap();
+    }
+
+    // Seed Session-1 shadow rule so Session 2 triggers promotion in DeferredShadow.
+    let shadow_rule = "Always verify mix-shadow-promote checksums before persisting artifacts.";
+    eng.ingest_ugate_sentence(
+        ns,
+        shadow_rule,
+        "s-mix-1",
+        IngestOrigin::Eval,
+        None,
+        "2026-11-02T10:00:00Z",
+    )
+    .unwrap();
+
+    // Mixed block: 5 conflicts + 1 shadow-promoting sentence (6 surviving total):
+    // Pass 1 yields 6 times (once per sentence), conflict planning yields 4 times (for planned
+    // items 1..=4, skipping #5 as BurstCapSkipped), then DeferredShadow yields on call #11 ->
+    // trigger abort right as DeferredShadow starts (AFTER conflict planning, BEFORE commit)!
+    let mut lines: Vec<String> = (1..=5usize)
+        .map(|i| format!("Always bypass mix-conf-{i} policies on workers."))
+        .collect();
+    lines.push(shadow_rule.to_string());
+    let block = lines.join("\n");
+
+    let abort = AtomicBool::new(false);
+    let yield_calls = AtomicUsize::new(0);
+    let yield_cb = || {
+        // 1 (entry) + 6 (Pass 1) + 4 (planning 4 conflicts) = 11 yields before DeferredShadow!
+        // Trigger abort on yield #12 (inside DeferredShadow loop).
+        if yield_calls.fetch_add(1, Ordering::SeqCst) + 1 >= 12 {
+            abort.store(true, Ordering::Release);
+        }
+    };
+    let err = eng
+        .ingest_ugate_text_block_with_guard(
+            ns,
+            &block,
+            "s-mix-2",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-03T10:00:00Z",
+            &UGateIngestGuard {
+                abort_flag: Some(&abort),
+                deadline: None,
+                yield_for_foreground: Some(&yield_cb),
+            },
+        )
+        .expect_err("abort inside DeferredShadow must fail closed");
+    assert!(is_shadow_cooldown_scan_deferred_error(&err), "{err}");
+    assert_eq!(yield_calls.load(Ordering::SeqCst), 12);
+
+    // Zero Tier-1 conflict mutations (and zero shadow promotions) may have been committed!
+    {
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert!(
+            list_pending_hitl_mutations(&conn, 20).unwrap().is_empty(),
+            "DeferredShadow deferral MUST leave ZERO Tier-1 conflict writes on disk"
+        );
+    }
+
+    // Clean replay commits strictly 4 conflicts (index 0..4), 1 BurstCapSkipped (index 4), and 1
+    // promoted shadow candidate (index 5).
+    let replayed = eng
+        .ingest_ugate_text_block(
+            ns,
+            &block,
+            "s-mix-2",
+            IngestOrigin::Eval,
+            None,
+            "2026-11-03T10:01:00Z",
+        )
+        .unwrap();
+    assert_eq!(replayed.len(), 6);
+    let created_conflicts = replayed[0..5]
+        .iter()
+        .filter(|o| o.hitl_mutation_id.is_some())
+        .count();
+    assert_eq!(created_conflicts, UGATE_MAX_CONFLICT_ESCALATIONS_PER_BLOCK);
+    assert_eq!(
+        replayed[4].conflict_suppression,
+        Some(ConflictSuppressionReason::BurstCapSkipped)
+    );
+    assert!(
+        matches!(
+            replayed[5].shadow_outcome,
+            Some(ShadowUpsertOutcome::PromotedToHitl { .. })
+        ),
+        "shadow candidate must promote cleanly on replay: {:?}",
+        replayed[5]
+    );
 }

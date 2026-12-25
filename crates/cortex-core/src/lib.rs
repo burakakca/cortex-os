@@ -533,12 +533,12 @@ pub use tensor::{
 #[cfg(any(test, feature = "test-support"))]
 pub use tensor::{HfXlmrReferenceTokenizer, QuantParityEngine, TargetQuantBackend};
 pub use ugate::{
-    ALLOWED_ANTIGRAVITY_TRANSCRIPT_SURFACES, CanonicalUnitParam, DECISION_HEAD_INPUT_DIM,
-    DECISION_HEAD_MLP_HIDDEN, DECISION_HEAD_NUM_CLASSES, DecisionHead, DecisionHeadModel,
-    DecisionHeadScore, IngestOrigin, IntentClass, PROTOTYPE_LOGIT_SCALE_DEFAULT, PrefilterOutcome,
-    T_MARGIN_DEFAULT, T_RULE_DEFAULT, UGATE_MAX_SHADOW_INSERTS_PER_BLOCK,
-    UGATE_V2_CONFLICT_THRESHOLD,
-    UGATE_V2_NEAR_VERBATIM_THRESHOLD, UGateCandidateMatch, UGateV2Decision,
+    ALLOWED_ANTIGRAVITY_TRANSCRIPT_SURFACES, CanonicalUnitParam, ConflictSuppressionReason,
+    DECISION_HEAD_INPUT_DIM, DECISION_HEAD_MLP_HIDDEN, DECISION_HEAD_NUM_CLASSES, DecisionHead,
+    DecisionHeadModel, DecisionHeadScore, IngestOrigin, IntentClass, PROTOTYPE_LOGIT_SCALE_DEFAULT,
+    PrefilterOutcome, T_MARGIN_DEFAULT, T_RULE_DEFAULT, UGATE_MAX_CONFLICT_ESCALATIONS_PER_BLOCK,
+    UGATE_MAX_SHADOW_INSERTS_PER_BLOCK, UGATE_V2_CONFLICT_THRESHOLD,
+    UGATE_V2_NEAR_VERBATIM_THRESHOLD, UGateCandidateMatch, UGateIngestOutcome, UGateV2Decision,
     UNVERIFIED_CLI_TEXT_SESSION_ID, V2_ALPHA_BOOTSTRAP_PROTOTYPES,
     VERIFIED_TRANSCRIPT_KEY_DOMAIN, VerifiedTranscriptHarness, calibrate_embedder_similarity,
     canonical_session_ids_equal, count_prefilter_surviving_sentences,
@@ -560,7 +560,6 @@ pub use util::{
 pub use xml_safe::{generate_csprng_nonce_hex, xml_escape};
 
 use arc_swap::ArcSwap;
-use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -569,30 +568,6 @@ use std::sync::Arc;
 /// in root `Cargo.toml` (`Axis 1`), intentionally decoupled from [`CORTEX_SCHEMA_VERSION`]
 /// (`"3.3.0-FINAL"`, `Axis 2` storage & wire schema contract).
 pub const CORTEX_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UGateIngestOutcome {
-    pub sentence: String,
-    pub decision: UGateV2Decision,
-    /// Set when `EscalateConflict` or cross-session `ShadowStage` corroboration stages a Tier-1 `PROVISIONAL` node.
-    pub staged_node_uid: Option<String>,
-    /// Set when `EscalateConflict` or cross-session `ShadowStage` corroboration creates a Tier-1 `PENDING` HITL mutation.
-    pub hitl_mutation_id: Option<String>,
-    /// Set when `ShadowStage` evaluates Tier-2 `shadow_rule_candidates`.
-    pub shadow_outcome: Option<ShadowUpsertOutcome>,
-    /// Set when a non-retryable per-sentence staging constraint failure is isolated so transcript
-    /// ingestion can continue advancing the watermark for subsequent sentences.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage_error: Option<String>,
-    /// Number of active `shadow_rule_candidates` rows skipped during Q8 cosine matching due to
-    /// embedding dimension mismatch against the active embedder.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub shadow_q8_decode_skips: usize,
-}
 
 /// High-level crash-consistent hybrid memory & Exocortex engine uniting `cortex.sqlite`,
 /// optional `cortex_code.sqlite`, `ArcSwap<ActiveSnapshot>` RCU, `QueryLruCache`, `Embedder`,

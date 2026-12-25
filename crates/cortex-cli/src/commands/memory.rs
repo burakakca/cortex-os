@@ -61,6 +61,7 @@ fn count_accepted_ugate_outcomes(outcomes: &[cortex_core::UGateIngestOutcome]) -
         .iter()
         .filter(|o| {
             o.stage_error.is_none()
+                && o.conflict_suppression.is_none()
                 && matches!(
                     (&o.decision, &o.shadow_outcome),
                     (
@@ -283,6 +284,7 @@ pub(crate) fn classify_synced_ipc_detail(
         || resp.decision_head_dropped > 0
         || resp.duplicate_dropped > 0
         || resp.shadow_stage_errors > 0
+        || resp.dropped_count > resp.prefilter_dropped
     {
         "sync_ingested"
     } else if resp.parsed_utterances == 0 && resp.oversized_lines_skipped > 0 {
@@ -990,8 +992,26 @@ mod m14_tests {
         prefiltered.parsed_utterances = 1;
         prefiltered.parsed_sentences = 2;
         prefiltered.prefilter_dropped = 2;
+        prefiltered.dropped_count = 2;
         prefiltered.delta_bytes_scanned = 128;
         assert_eq!(classify_synced_ipc_detail(&prefiltered), "prefilter_dropped");
+
+        // Cooldown-suppressed / burst-capped turns (even with LegacyGemini zero delta_bytes_scanned)
+        // must classify as "sync_ingested", never "empty_delta" or "prefilter_dropped".
+        let mut suppressed_only = mk_resp();
+        suppressed_only.parsed_sentences = 1;
+        suppressed_only.dropped_count = 1;
+        assert_eq!(classify_synced_ipc_detail(&suppressed_only), "sync_ingested");
+
+        let mut mixed_prefilter_and_suppressed = mk_resp();
+        mixed_prefilter_and_suppressed.parsed_utterances = 1;
+        mixed_prefilter_and_suppressed.parsed_sentences = 2;
+        mixed_prefilter_and_suppressed.prefilter_dropped = 1;
+        mixed_prefilter_and_suppressed.dropped_count = 2;
+        assert_eq!(
+            classify_synced_ipc_detail(&mixed_prefilter_and_suppressed),
+            "sync_ingested"
+        );
 
         let mismatch = classify_transcript_sync_ipc_outcome(
             Err(HookConnectError::AuthOrProtocol(std::io::Error::new(
@@ -1094,6 +1114,7 @@ mod m14_tests {
                 hitl_mutation_id: None,
                 shadow_outcome,
                 stage_error: None,
+                conflict_suppression: None,
                 shadow_q8_decode_skips: 0,
             }
         };
@@ -1121,6 +1142,7 @@ mod m14_tests {
                 hitl_mutation_id: Some("HITL-CONF-1".to_string()),
                 shadow_outcome: None,
                 stage_error: None,
+                conflict_suppression: None,
                 shadow_q8_decode_skips: 0,
             },
             cortex_core::UGateIngestOutcome {
@@ -1135,6 +1157,67 @@ mod m14_tests {
                 hitl_mutation_id: None,
                 shadow_outcome: Some(cortex_core::db::ShadowUpsertOutcome::SubagentQuarantined),
                 stage_error: None,
+                conflict_suppression: None,
+                shadow_q8_decode_skips: 0,
+            },
+            cortex_core::UGateIngestOutcome {
+                sentence: "Cooldown suppressed.".to_string(),
+                decision: cortex_core::UGateV2Decision::EscalateConflict {
+                    related_uid: "RULE-1".to_string(),
+                    s_hat: 0.9,
+                    unit_conflict: false,
+                    rule_score: 0.9,
+                },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: None,
+                stage_error: None,
+                conflict_suppression: Some(cortex_core::ConflictSuppressionReason::CooldownSuppressed),
+                shadow_q8_decode_skips: 0,
+            },
+            cortex_core::UGateIngestOutcome {
+                sentence: "Burst cap skipped.".to_string(),
+                decision: cortex_core::UGateV2Decision::EscalateConflict {
+                    related_uid: "RULE-1".to_string(),
+                    s_hat: 0.9,
+                    unit_conflict: false,
+                    rule_score: 0.9,
+                },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: None,
+                stage_error: None,
+                conflict_suppression: Some(cortex_core::ConflictSuppressionReason::BurstCapSkipped),
+                shadow_q8_decode_skips: 0,
+            },
+            cortex_core::UGateIngestOutcome {
+                sentence: "Already verified.".to_string(),
+                decision: cortex_core::UGateV2Decision::EscalateConflict {
+                    related_uid: "RULE-1".to_string(),
+                    s_hat: 0.9,
+                    unit_conflict: false,
+                    rule_score: 0.9,
+                },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: None,
+                stage_error: None,
+                conflict_suppression: Some(cortex_core::ConflictSuppressionReason::AlreadyVerified),
+                shadow_q8_decode_skips: 0,
+            },
+            cortex_core::UGateIngestOutcome {
+                sentence: "Existing pending.".to_string(),
+                decision: cortex_core::UGateV2Decision::EscalateConflict {
+                    related_uid: "RULE-1".to_string(),
+                    s_hat: 0.9,
+                    unit_conflict: false,
+                    rule_score: 0.9,
+                },
+                staged_node_uid: None,
+                hitl_mutation_id: None,
+                shadow_outcome: None,
+                stage_error: None,
+                conflict_suppression: Some(cortex_core::ConflictSuppressionReason::ExistingPending),
                 shadow_q8_decode_skips: 0,
             },
         ];

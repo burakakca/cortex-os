@@ -8,12 +8,14 @@
 #![forbid(unsafe_code)]
 
 use super::IngestOrigin;
+use super::ingest_conflict::{
+    DeferredConflictStage, commit_planned_conflicts, execute_single_conflict_stage,
+    plan_deferred_conflicts_readonly,
+};
 use super::ingest_stage::{
-    ConflictStageResult, DeferredShadowStage, PROVISIONAL_DEDUP_SCAN_LIMIT,
-    UGATE_MAX_SHADOW_INSERTS_PER_BLOCK, deterministic_provisional_dedup_uids,
-    execute_shadow_stage_with_policy, is_non_retryable_stage_constraint_error,
+    DeferredShadowStage, PROVISIONAL_DEDUP_SCAN_LIMIT, UGATE_MAX_SHADOW_INSERTS_PER_BLOCK,
+    deterministic_provisional_dedup_uids, execute_shadow_stage_with_policy,
     is_unit_normalized_verbatim_match_for_uid, merge_related_review_evidence,
-    prepend_cap_exempt_evidence, stage_conflict_escalation_in_tx,
 };
 use super::prefilter::{
     PrefilterOutcome, exact_dedup_hash, prefilter_prepared_sentence,
@@ -36,10 +38,10 @@ use crate::util::normalize_unicode_lower;
 use crate::{CortexEngine, UGateIngestOutcome};
 use rusqlite::OptionalExtension;
 use std::io;
-use std::sync::atomic::Ordering;
 
 enum PreparedIngestStep {
     Complete(UGateIngestOutcome),
+    DeferredConflict(DeferredConflictStage),
     DeferredShadow(DeferredShadowStage),
 }
 
@@ -108,6 +110,9 @@ impl CortexEngine {
         now_iso: &str,
         guard: &UGateIngestGuard<'_>,
     ) -> rusqlite::Result<UGateIngestOutcome> {
+        guard
+            .check_or_yield()
+            .map_err(shadow_cooldown_deferred_sqlite_err)?;
         match self.classify_or_stage_prepared_sentence(
             namespace,
             raw_display_initial,
@@ -121,8 +126,8 @@ impl CortexEngine {
             false,
         )? {
             PreparedIngestStep::Complete(oc) => Ok(oc),
-            PreparedIngestStep::DeferredShadow(_) => {
-                unreachable!("defer_shadow=false never returns DeferredShadow")
+            PreparedIngestStep::DeferredConflict(_) | PreparedIngestStep::DeferredShadow(_) => {
+                unreachable!("defer_staging=false never returns deferred staging steps")
             }
         }
     }
@@ -139,7 +144,7 @@ impl CortexEngine {
         origin_trace_id: Option<&str>,
         now_iso: &str,
         guard: &UGateIngestGuard<'_>,
-        defer_shadow: bool,
+        defer_staging: bool,
     ) -> rusqlite::Result<PreparedIngestStep> {
         let drop_outcome = |s: String, decision: UGateV2Decision| {
             PreparedIngestStep::Complete(UGateIngestOutcome {
@@ -149,6 +154,7 @@ impl CortexEngine {
                 hitl_mutation_id: None,
                 shadow_outcome: None,
                 stage_error: None,
+                conflict_suppression: None,
                 shadow_q8_decode_skips: 0,
             })
         };
@@ -453,13 +459,8 @@ impl CortexEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some();
-        let (
-            mut staged_node_uid,
-            mut hitl_mutation_id,
-            mut shadow_outcome,
-            mut stage_error,
-            shadow_q8_decode_skips,
-        ) = (None, None, None, None, 0usize);
+        let (staged_node_uid, hitl_mutation_id, mut shadow_outcome, stage_error, shadow_q8_decode_skips) =
+            (None, None, None, None, 0usize);
         match &decision {
             UGateV2Decision::DropNoise { .. } | UGateV2Decision::DropDuplicate { .. } => {}
             UGateV2Decision::EscalateConflict {
@@ -480,17 +481,6 @@ impl CortexEngine {
                         constitutional_conflict_uid,
                         schema_v5::MAX_RELATED_RULE_CANDIDATES,
                     );
-                    let adr_unit_ev =
-                        crate::exocortex_teach::scan_active_adr_unit_conflicts_for_texts(
-                            &self.rcu,
-                            namespace,
-                            &[raw_display.as_str()],
-                        );
-                    let related_merged =
-                        prepend_cap_exempt_evidence(adr_unit_ev, related_top3);
-                    let related_json = (!related_merged.is_empty())
-                        .then(|| serde_json::to_string(&related_merged).ok())
-                        .flatten();
                     let const_flag = constitutional_conflict_uid
                         .map(db::shadow_ops::sanitize_reason_flag_value)
                         .filter(|s| !s.is_empty())
@@ -500,56 +490,29 @@ impl CortexEngine {
                         "U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3}, source={}{const_flag})",
                         origin.as_str()
                     );
-                    let mut conn = self.cortex_pool.acquire()?;
-                    let stage_res: rusqlite::Result<ConflictStageResult> = (|| {
-                        let tx = conn.transaction_with_behavior(
-                            rusqlite::TransactionBehavior::Immediate,
-                        )?;
-                        let res = stage_conflict_escalation_in_tx(
-                            &tx,
-                            namespace,
-                            &dedup_hex,
-                            &raw_display,
-                            self.embedder.model_id(),
-                            origin_trace_id,
-                            related_uid,
-                            related_json.as_deref(),
-                            &base_reason,
-                            &canon_now,
-                        )?;
-                        tx.commit()?;
-                        Ok(res)
-                    })();
-                    match stage_res {
-                        Ok(ConflictStageResult::Created { node, mutation_id }) => {
-                            self.rcu.upsert_node(
-                                Some(&conn),
-                                IndexedNode::from_record(&node),
-                                Vec::new(),
-                                &canon_now,
-                            )?;
-                            staged_node_uid = Some(node.uid);
-                            hitl_mutation_id = Some(mutation_id);
-                        }
-                        Ok(ConflictStageResult::ExistingPending {
-                            node_uid,
-                            mutation_id,
-                        }) => {
-                            staged_node_uid = Some(node_uid);
-                            hitl_mutation_id = Some(mutation_id);
-                        }
-                        Ok(ConflictStageResult::AlreadyVerified { node_uid }) => {
-                            staged_node_uid = Some(node_uid);
-                        }
-                        Ok(ConflictStageResult::Exhausted) => {
-                            stage_error =
-                                Some("conflict_escalation_generations_exhausted".to_string());
-                        }
-                        Err(err) if is_non_retryable_stage_constraint_error(&err) => {
-                            stage_error = Some(err.to_string());
-                        }
-                        Err(err) => return Err(err),
+                    let task = DeferredConflictStage {
+                        raw_display,
+                        dedup_hex,
+                        related_uid: related_uid.clone(),
+                        s_hat: *s_hat,
+                        unit_conflict: *unit_conflict,
+                        rule_score: *rule_score,
+                        match_qvec,
+                        related_top3,
+                        base_reason,
+                    };
+                    if defer_staging {
+                        return Ok(PreparedIngestStep::DeferredConflict(task));
                     }
+                    let oc = execute_single_conflict_stage(
+                        self,
+                        task,
+                        namespace,
+                        origin_trace_id,
+                        &canon_now,
+                        guard,
+                    )?;
+                    return Ok(PreparedIngestStep::Complete(oc));
                 }
             }
             UGateV2Decision::ShadowStage { rule_score } => {
@@ -568,7 +531,7 @@ impl CortexEngine {
                     related_evidence,
                     constitutional_conflict_uid: constitutional_conflict_uid.map(ToOwned::to_owned),
                 };
-                if defer_shadow {
+                if defer_staging {
                     return Ok(PreparedIngestStep::DeferredShadow(task));
                 }
                 let oc = execute_shadow_stage_with_policy(
@@ -595,6 +558,7 @@ impl CortexEngine {
             hitl_mutation_id,
             shadow_outcome,
             stage_error,
+            conflict_suppression: None,
             shadow_q8_decode_skips,
         }))
     }
@@ -623,9 +587,11 @@ impl CortexEngine {
     }
 
     /// Same as [`Self::ingest_ugate_text_block`], propagating cooperative abort / foreground-yield /
-    /// latency-deadline checks into out-of-lock neural semantic rejection scans and capping novel
+    /// latency-deadline checks into out-of-lock neural semantic rejection scans, capping novel
     /// shadow insertions per block to [`UGATE_MAX_SHADOW_INSERTS_PER_BLOCK`] highest-scoring
-    /// candidates while still corroborating existing shadow rows.
+    /// candidates while still corroborating existing shadow rows, and enforcing a deterministic
+    /// score-ranked zero-partial-write conflict escalation cap
+    /// (`UGATE_MAX_CONFLICT_ESCALATIONS_PER_BLOCK`).
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_ugate_text_block_with_guard(
         &self,
@@ -637,6 +603,9 @@ impl CortexEngine {
         now_iso: &str,
         guard: &UGateIngestGuard<'_>,
     ) -> rusqlite::Result<Vec<UGateIngestOutcome>> {
+        guard
+            .check_or_yield()
+            .map_err(shadow_cooldown_deferred_sqlite_err)?;
         let prepared: Vec<(String, PrefilterOutcome)> = split_raw_sentences_for_ingest(raw_block)
             .into_iter()
             .map(|(raw_display, cleaned)| (raw_display, prefilter_prepared_sentence(cleaned)))
@@ -645,7 +614,7 @@ impl CortexEngine {
             .iter()
             .filter(|(_, out)| matches!(out, PrefilterOutcome::Pass { .. }))
             .count();
-        if surviving <= UGATE_MAX_SHADOW_INSERTS_PER_BLOCK {
+        if surviving <= 1 {
             return prepared
                 .into_iter()
                 .map(|(raw_display, outcome)| {
@@ -664,29 +633,13 @@ impl CortexEngine {
                 .collect();
         }
 
-        let check_coop = || -> rusqlite::Result<()> {
-            if guard
-                .abort_flag
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
-                return Err(shadow_cooldown_deferred_sqlite_err("shadow_ingest_aborted"));
-            }
-            if let Some(yield_fn) = guard.yield_for_foreground {
-                yield_fn();
-                if guard
-                    .abort_flag
-                    .is_some_and(|flag| flag.load(Ordering::Acquire))
-                {
-                    return Err(shadow_cooldown_deferred_sqlite_err("shadow_ingest_aborted"));
-                }
-            }
-            Ok(())
-        };
-
         let mut outcomes: Vec<Option<UGateIngestOutcome>> = vec![None; prepared.len()];
-        let mut deferred: Vec<(usize, DeferredShadowStage)> = Vec::new();
+        let mut deferred_conflicts: Vec<(usize, DeferredConflictStage)> = Vec::new();
+        let mut deferred_shadows: Vec<(usize, DeferredShadowStage)> = Vec::new();
         for (idx, (raw_display, outcome)) in prepared.into_iter().enumerate() {
-            check_coop()?;
+            guard
+                .check_or_yield()
+                .map_err(shadow_cooldown_deferred_sqlite_err)?;
             match self.classify_or_stage_prepared_sentence(
                 namespace,
                 raw_display,
@@ -700,49 +653,74 @@ impl CortexEngine {
                 true,
             )? {
                 PreparedIngestStep::Complete(oc) => outcomes[idx] = Some(oc),
-                PreparedIngestStep::DeferredShadow(task) => deferred.push((idx, task)),
+                PreparedIngestStep::DeferredConflict(task) => deferred_conflicts.push((idx, task)),
+                PreparedIngestStep::DeferredShadow(task) => deferred_shadows.push((idx, task)),
             }
         }
 
-        if !deferred.is_empty() {
-            deferred.sort_by(|a, b| {
-                b.1.rule_score
-                    .total_cmp(&a.1.rule_score)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            let (eff_sess, is_verified_sess) = origin.resolve_effective_shadow_session(session_id);
-            let is_subagent = origin_trace_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some();
+        if !deferred_conflicts.is_empty() || !deferred_shadows.is_empty() {
             let canon_now = db::canonicalize_shadow_utc_iso(now_iso)?;
-            let mut novel_inserts = 0usize;
-            for (idx, task) in deferred {
-                check_coop()?;
-                let insert_policy = if novel_inserts < UGATE_MAX_SHADOW_INSERTS_PER_BLOCK {
-                    ShadowInsertPolicy::AllowNovelInsert
-                } else {
-                    ShadowInsertPolicy::CorroborateExistingOnly
-                };
-                let oc = execute_shadow_stage_with_policy(
-                    self,
-                    task,
-                    namespace,
-                    &eff_sess,
-                    is_verified_sess,
-                    is_subagent,
-                    &origin,
-                    origin_trace_id,
-                    now_iso,
-                    &canon_now,
-                    insert_policy,
-                    guard,
-                )?;
-                if matches!(oc.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })) {
-                    novel_inserts += 1;
+            let planned_conflicts = plan_deferred_conflicts_readonly(
+                self,
+                deferred_conflicts,
+                &mut outcomes,
+                namespace,
+                &canon_now,
+                guard,
+            )?;
+
+            if !deferred_shadows.is_empty() {
+                deferred_shadows.sort_by(|a, b| {
+                    b.1.rule_score
+                        .total_cmp(&a.1.rule_score)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                let (eff_sess, is_verified_sess) =
+                    origin.resolve_effective_shadow_session(session_id);
+                let is_subagent = origin_trace_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some();
+                let mut novel_inserts = 0usize;
+                for (idx, task) in deferred_shadows {
+                    guard
+                        .check_or_yield()
+                        .map_err(shadow_cooldown_deferred_sqlite_err)?;
+                    let insert_policy = if novel_inserts < UGATE_MAX_SHADOW_INSERTS_PER_BLOCK {
+                        ShadowInsertPolicy::AllowNovelInsert
+                    } else {
+                        ShadowInsertPolicy::CorroborateExistingOnly
+                    };
+                    let oc = execute_shadow_stage_with_policy(
+                        self,
+                        task,
+                        namespace,
+                        &eff_sess,
+                        is_verified_sess,
+                        is_subagent,
+                        &origin,
+                        origin_trace_id,
+                        now_iso,
+                        &canon_now,
+                        insert_policy,
+                        guard,
+                    )?;
+                    if matches!(oc.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })) {
+                        novel_inserts += 1;
+                    }
+                    outcomes[idx] = Some(oc);
                 }
-                outcomes[idx] = Some(oc);
             }
+
+            commit_planned_conflicts(
+                self,
+                planned_conflicts,
+                &mut outcomes,
+                namespace,
+                origin_trace_id,
+                &canon_now,
+                guard,
+            )?;
         }
 
         Ok(outcomes
@@ -754,7 +732,9 @@ impl CortexEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ingest_stage::is_unit_normalized_verbatim_match;
+    use super::super::ingest_stage::{
+        is_non_retryable_stage_constraint_error, is_unit_normalized_verbatim_match,
+    };
     use super::super::prefilter::prefilter_sentence;
     use super::super::units::{canonicalize_units_for_verbatim_eq, extract_canonical_unit_params};
     use super::*;

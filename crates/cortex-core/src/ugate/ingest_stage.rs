@@ -181,25 +181,23 @@ pub(super) fn merge_related_review_evidence(
     out
 }
 
-/// Prepend cap-exempt governance evidence (such as `kind: "adr_unit_conflict"`) ahead of capped
-/// verified/constitutional neighbours while deduplicating by `uid`.
+/// Prepend cap-exempt governance evidence (such as `kind: "prior_rejection"`,
+/// `kind: "prior_deprecation"`, or `kind: "adr_unit_conflict"`) ahead of capped
+/// verified/constitutional neighbours while filtering non-finite cosines / blank UIDs and
+/// deduplicating by `uid`.
 pub(super) fn prepend_cap_exempt_evidence(
     cap_exempt: Vec<ShadowRelatedEvidence>,
     capped_neighbors: Vec<ShadowRelatedEvidence>,
 ) -> Vec<ShadowRelatedEvidence> {
-    if cap_exempt.is_empty() {
-        return capped_neighbors;
-    }
     let mut seen: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(cap_exempt.len() + capped_neighbors.len());
     let mut out = Vec::with_capacity(cap_exempt.len() + capped_neighbors.len());
-    for ev in cap_exempt {
-        if seen.insert(ev.uid.clone()) {
-            out.push(ev);
+    for ev in cap_exempt.into_iter().chain(capped_neighbors) {
+        let trimmed_uid = ev.uid.trim();
+        if !ev.cosine.is_finite() || trimmed_uid.is_empty() {
+            continue;
         }
-    }
-    for ev in capped_neighbors {
-        if seen.insert(ev.uid.clone()) {
+        if seen.insert(trimmed_uid.to_string()) {
             out.push(ev);
         }
     }
@@ -427,8 +425,34 @@ pub(super) fn execute_shadow_stage_with_policy(
         hitl_mutation_id,
         shadow_outcome,
         stage_error,
+        conflict_suppression: None,
         shadow_q8_decode_skips,
     })
+}
+
+pub(super) fn conflict_slot_ids(
+    namespace: &str,
+    dedup_hex: &str,
+    generation: u32,
+) -> (String, String) {
+    if generation == 0 {
+        let dedup_short = &dedup_hex[..12];
+        (
+            format!("PROV-CONF-{}", dedup_short.to_ascii_uppercase()),
+            format!("HITL-CONF-{dedup_short}"),
+        )
+    } else {
+        let gen_hex = db::shadow_ops::deterministic_shadow_id(
+            &format!("conflict-escalate-v1#g{generation}"),
+            namespace,
+            dedup_hex,
+        );
+        let short = &gen_hex[..12];
+        (
+            format!("PROV-CONF-{}", short.to_ascii_uppercase()),
+            format!("HITL-CONF-{short}"),
+        )
+    }
 }
 
 pub(super) enum ConflictStageResult {
@@ -436,13 +460,8 @@ pub(super) enum ConflictStageResult {
         node: Box<NodeRecord>,
         mutation_id: String,
     },
-    ExistingPending {
-        node_uid: String,
-        mutation_id: String,
-    },
-    AlreadyVerified {
-        node_uid: String,
-    },
+    ExistingPending,
+    AlreadyVerified,
     Exhausted,
 }
 
@@ -461,32 +480,13 @@ pub(super) fn stage_conflict_escalation_in_tx(
 ) -> rusqlite::Result<ConflictStageResult> {
     let mut prior_history: Vec<String> = Vec::new();
     for generation in 0..=db::MAX_SHADOW_GENERATIONS {
-        let (cand_uid, mut_id) = if generation == 0 {
-            let dedup_short = &dedup_hex[..12];
-            (
-                format!("PROV-CONF-{}", dedup_short.to_ascii_uppercase()),
-                format!("HITL-CONF-{dedup_short}"),
-            )
-        } else {
-            let gen_hex = db::shadow_ops::deterministic_shadow_id(
-                &format!("conflict-escalate-v1#g{generation}"),
-                namespace,
-                dedup_hex,
-            );
-            let short = &gen_hex[..12];
-            (
-                format!("PROV-CONF-{}", short.to_ascii_uppercase()),
-                format!("HITL-CONF-{short}"),
-            )
-        };
+        let (cand_uid, mut_id) = conflict_slot_ids(namespace, dedup_hex, generation);
 
         if let Some(existing) = db::get_node_by_namespace_and_uid(tx, namespace, &cand_uid)? {
             if existing.stage_status == StageStatus::Active
                 && existing.epistemic_status.is_recall_eligible()
             {
-                return Ok(ConflictStageResult::AlreadyVerified {
-                    node_uid: existing.uid,
-                });
+                return Ok(ConflictStageResult::AlreadyVerified);
             }
             if existing.stage_status == StageStatus::Active
                 && existing.epistemic_status == EpistemicStatus::Provisional
@@ -502,11 +502,8 @@ pub(super) fn stage_conflict_escalation_in_tx(
                         |r| r.get(0),
                     )
                     .optional()?;
-                if let Some(mid) = pending_mid {
-                    return Ok(ConflictStageResult::ExistingPending {
-                        node_uid: existing.uid,
-                        mutation_id: mid,
-                    });
+                if pending_mid.is_some() {
+                    return Ok(ConflictStageResult::ExistingPending);
                 }
             }
             let latest_mut: Option<(String, String)> = tx
