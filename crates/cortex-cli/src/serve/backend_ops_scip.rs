@@ -206,6 +206,45 @@ pub(super) fn compute_augment_prose_budget(effective_code_budget: Duration) -> D
     (effective_code_budget / 4).min(cap)
 }
 
+/// Reconcile pre-recall SCIP prose-path augmentation timing and timeout attribution onto a
+/// [`super::BackendRecallOutput`] without distorting `scip_executed_calls` or latency metrics
+/// when retrieval skipped SCIP (cache hit, chatter abstention, or confident chatter with matched
+/// ADRs) or misattributing budget exhaustion from slow augmentation to `pre_stamp_timeout`.
+pub(super) fn reconcile_scip_aug_recall_metrics(
+    out: &mut super::BackendRecallOutput,
+    scip_aug_us: u64,
+    scip_aug_cause: Option<cortex_core::CodeDbTimeoutCause>,
+    effective_code_budget: Duration,
+    remaining_code_budget: Duration,
+) {
+    let scip_ran_or_timed_out = out.code_db_stats_complete.is_some() || out.code_db_timed_out;
+    if !out.cache_hit && !out.chatter_abstained && scip_ran_or_timed_out {
+        out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
+    }
+    out.scip_aug_us = scip_aug_us;
+    out.scip_aug_timed_out = scip_aug_cause.is_some();
+    if remaining_code_budget.is_zero()
+        && !out.cache_hit
+        && !out.chatter_abstained
+        && scip_ran_or_timed_out
+    {
+        if let Some(cause) = scip_aug_cause {
+            out.code_db_timed_out = true;
+            out.code_db_timeout_cause = Some(cause.as_str().to_string());
+            if out.code_db_latency_us < scip_aug_us {
+                out.code_db_latency_us = scip_aug_us;
+            }
+        } else if !effective_code_budget.is_zero()
+            && scip_aug_us > 0
+            && out.code_db_timed_out
+            && out.code_db_timeout_cause.as_deref() == Some("pre_stamp_timeout")
+        {
+            out.scip_aug_timed_out = true;
+            out.code_db_timeout_cause = Some("augment_timeout".to_string());
+        }
+    }
+}
+
 /// Supplement prose-fallback `BoostOnly` active paths with unambiguous file-leaf mentions
 /// (`serve.rs`, `revoked.rs`, `rpc_admin/mod.rs`) resolved strictly against egress-authorized
 /// `scip_symbols` rows, returning `(elapsed_micros, timeout_cause)` (`(0, None)` on fast-path skip).
@@ -626,5 +665,100 @@ mod tests {
         let mut failed = base_ok;
         failed.exit_code = 1;
         assert!(post_scip_warmup_egress_modes(&failed, Sensitivity::Shareable, true, true).is_empty());
+    }
+
+    #[test]
+    fn reconcile_scip_aug_metrics_avoids_chatter_pollution_and_misattributed_pre_stamp_timeout() {
+        // 1. Confident chatter with matched ADR (`chatter_abstained == false`, SCIP skipped):
+        //    must NOT fold `scip_aug_us` into `code_db_latency_us` or mark a SCIP timeout.
+        let mut chatter_with_adr = super::super::BackendRecallOutput {
+            cache_hit: false,
+            chatter_abstained: false,
+            code_db_latency_us: 0,
+            code_db_timed_out: false,
+            code_db_stats_complete: None,
+            ..Default::default()
+        };
+        reconcile_scip_aug_recall_metrics(
+            &mut chatter_with_adr,
+            2_500,
+            Some(cortex_core::CodeDbTimeoutCause::AugmentTimeout),
+            Duration::from_millis(2),
+            Duration::ZERO,
+        );
+        assert_eq!(chatter_with_adr.code_db_latency_us, 0);
+        assert!(!chatter_with_adr.code_db_timed_out);
+        assert_eq!(chatter_with_adr.scip_aug_us, 2_500);
+        assert!(chatter_with_adr.scip_aug_timed_out);
+
+        // 2. Slow successful `augment_prose_paths_from_scip` that exhausts the whole budget
+        //    re-attributes `"pre_stamp_timeout"` to `"augment_timeout"`.
+        let mut slow_aug = super::super::BackendRecallOutput {
+            cache_hit: false,
+            chatter_abstained: false,
+            code_db_latency_us: 0,
+            code_db_timed_out: true,
+            code_db_timeout_cause: Some("pre_stamp_timeout".to_string()),
+            code_db_stats_complete: None,
+            ..Default::default()
+        };
+        reconcile_scip_aug_recall_metrics(
+            &mut slow_aug,
+            50_000,
+            None,
+            Duration::from_millis(40),
+            Duration::ZERO,
+        );
+        assert_eq!(slow_aug.code_db_latency_us, 50_000);
+        assert!(slow_aug.code_db_timed_out);
+        assert!(slow_aug.scip_aug_timed_out);
+        assert_eq!(
+            slow_aug.code_db_timeout_cause.as_deref(),
+            Some("augment_timeout")
+        );
+
+        // 3. Explicit zero budget with `Some(AugmentTimeout)` preserves `"augment_timeout"`
+        //    instead of falling back to `"pre_stamp_timeout"`.
+        let mut zero_budget = super::super::BackendRecallOutput {
+            cache_hit: false,
+            chatter_abstained: false,
+            code_db_latency_us: 0,
+            code_db_timed_out: true,
+            code_db_timeout_cause: Some("pre_stamp_timeout".to_string()),
+            code_db_stats_complete: None,
+            ..Default::default()
+        };
+        reconcile_scip_aug_recall_metrics(
+            &mut zero_budget,
+            0,
+            Some(cortex_core::CodeDbTimeoutCause::AugmentTimeout),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!(zero_budget.code_db_timed_out);
+        assert!(zero_budget.scip_aug_timed_out);
+        assert_eq!(
+            zero_budget.code_db_timeout_cause.as_deref(),
+            Some("augment_timeout")
+        );
+
+        // 4. Normal SCIP execution adds `scip_aug_us` into `code_db_latency_us`.
+        let mut normal = super::super::BackendRecallOutput {
+            cache_hit: false,
+            chatter_abstained: false,
+            code_db_latency_us: 4_000,
+            code_db_timed_out: false,
+            code_db_stats_complete: Some(true),
+            ..Default::default()
+        };
+        reconcile_scip_aug_recall_metrics(
+            &mut normal,
+            1_200,
+            None,
+            Duration::from_millis(40),
+            Duration::from_millis(38),
+        );
+        assert_eq!(normal.code_db_latency_us, 5_200);
+        assert!(!normal.code_db_timed_out);
     }
 }

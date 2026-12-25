@@ -367,21 +367,11 @@ fn scip_member_owner_prefix(stripped_sym: &str) -> Option<&str> {
             // trait impls in the same file (`Display` vs `Debug`) keep distinct owners.
             let mut cursor = idx + 1;
             while cursor < bytes.len() && bytes[cursor] == b'[' {
-                let mut depth = 0usize;
-                let mut closed_end = None;
-                for (j, &c) in bytes[cursor..].iter().enumerate() {
-                    if c == b'[' {
-                        depth += 1;
-                    } else if c == b']' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            closed_end = Some(cursor + j + 1);
-                            break;
-                        }
-                    }
-                }
-                match closed_end {
-                    Some(end) => cursor = end,
+                match crate::scip_ingest_format::find_matching_close_bracket_outside_ticks(
+                    stripped_sym,
+                    cursor,
+                ) {
+                    Some(close_idx) => cursor = close_idx + 1,
                     None => break,
                 }
             }
@@ -1407,6 +1397,22 @@ mod tests {
         assert!(
             hits_path.iter().any(|h| h.file_path == "src/İşlem.rs"),
             "exact-case non-ASCII file path must resolve: {hits_path:?}"
+        );
+    }
+
+    #[test]
+    fn scip_member_owner_prefix_respects_backticked_and_unclosed_brackets() {
+        assert_eq!(
+            scip_member_owner_prefix("mod/impl#[`Foo]`]bar()."),
+            Some("mod/impl#[`Foo]`]")
+        );
+        assert_eq!(
+            scip_member_owner_prefix("mod/impl#[MyType][Display]fmt()."),
+            Some("mod/impl#[MyType][Display]")
+        );
+        assert_eq!(
+            scip_member_owner_prefix("mod/impl#[Unclosed"),
+            Some("mod/impl")
         );
     }
 }

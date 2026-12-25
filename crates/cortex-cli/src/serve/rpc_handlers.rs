@@ -666,20 +666,13 @@ pub(crate) fn execute_recall_context(
                     !scip_aug_timed_out,
                 )
                 .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
-            if (!out.cache_hit && !out.chatter_abstained) || out.code_db_timed_out {
-                out.code_db_latency_us = out.code_db_latency_us.saturating_add(scip_aug_us);
-            }
-            out.scip_aug_us = scip_aug_us;
-            out.scip_aug_timed_out = scip_aug_timed_out;
-            if remaining_code_budget.is_zero()
-                && let Some(cause) = scip_aug_cause
-            {
-                out.code_db_timed_out = true;
-                out.code_db_timeout_cause = Some(cause.as_str().to_string());
-                if out.code_db_latency_us == 0 {
-                    out.code_db_latency_us = scip_aug_us;
-                }
-            }
+            super::backend_ops_scip::reconcile_scip_aug_recall_metrics(
+                &mut out,
+                scip_aug_us,
+                scip_aug_cause,
+                effective_code_budget,
+                remaining_code_budget,
+            );
             out
         }
     } else {

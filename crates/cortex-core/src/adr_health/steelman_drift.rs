@@ -110,7 +110,7 @@ pub fn collect_git_tracked_files_bounded(
     if rem_ls < MIN_STAGE_BUDGET {
         return GitTrackedFilesSnapshot::default();
     }
-    let ls_timeout = rem_ls.min(Duration::from_millis(80));
+    let ls_timeout = stage_git_timeout(rem_ls, Duration::from_millis(80), 2);
     let GitCaptureOutcome::Ok(bytes) = run_git_bounded_capture(
         canon_ws_root,
         &["-c", "core.quotePath=false", "ls-files", "-s", "-z"],
@@ -154,7 +154,7 @@ pub fn collect_git_tracked_files_bounded(
             match run_git_bounded_capture(
                 canon_ws_root,
                 &["rev-parse", "--verify", "HEAD"],
-                rem_head.min(Duration::from_millis(60)),
+                stage_git_timeout(rem_head, Duration::from_millis(60), 1),
                 256,
             ) {
                 GitCaptureOutcome::Ok(hb) => String::from_utf8(hb).ok().and_then(|s| {
@@ -257,6 +257,298 @@ fn anchor_secs(iso: &str) -> Option<i64> {
         .or_else(|| parse_iso_epoch_days(iso).map(|d| d.saturating_mul(86_400)))
 }
 
+fn run_stage_b_git_churn(
+    canon_ws_root: &Path,
+    capped: &[&SteelmanDriftTarget<'_>],
+    now_iso: &str,
+    deadline: Instant,
+    summaries: &mut [AdrDriftSummary],
+) -> bool {
+    let Some(today) = parse_iso_epoch_days(now_iso) else {
+        return false;
+    };
+    if deadline.saturating_duration_since(Instant::now()) < MIN_CHURN_STAGE_BUDGET {
+        return false;
+    }
+    type ChurnTarget = (usize, i64, String, Vec<String>, Vec<String>);
+    let mut earliest: Option<(i64, String)> = None;
+    let mut pathspecs: Vec<String> = Vec::new();
+    let mut churn_targets: Vec<ChurnTarget> = Vec::new();
+
+    for (idx, t) in capped.iter().enumerate() {
+        if t.path_globs.is_empty() {
+            continue;
+        }
+        let (anchor_iso, _) =
+            effective_review_anchor_iso(t.valid_from, t.last_reviewed_at, Some(now_iso));
+        let Some(ad) = parse_iso_epoch_days(anchor_iso) else {
+            continue;
+        };
+        if today.saturating_sub(ad) < DEFAULT_CHURN_MIN_AGE_DAYS {
+            continue;
+        }
+        let (Some(asecs), Some(aymd)) = (anchor_secs(anchor_iso), extract_iso_ymd_date(anchor_iso))
+        else {
+            continue;
+        };
+        let inc_pats: Vec<String> = t
+            .path_globs
+            .iter()
+            .flat_map(|g| match expand_normalized_glob(g) {
+                GlobExpansion::Patterns(ps) => ps,
+                GlobExpansion::Unverifiable => Vec::new(),
+            })
+            .collect();
+        let exc_pats: Vec<String> = t
+            .exclude_path_globs
+            .iter()
+            .flat_map(|g| match expand_normalized_glob(g) {
+                GlobExpansion::Patterns(ps) => ps,
+                GlobExpansion::Unverifiable => Vec::new(),
+            })
+            .collect();
+        let mut added_any = false;
+        for pat in &inc_pats {
+            if pathspecs.len() >= MAX_STEELMAN_CHURN_GLOBS {
+                break;
+            }
+            if let Some(ps) = sanitize_git_pathspec(pat) {
+                added_any = true;
+                if !pathspecs.contains(&ps) {
+                    pathspecs.push(ps);
+                }
+            }
+        }
+        if added_any {
+            if earliest.as_ref().is_none_or(|(d, _)| ad < *d) {
+                earliest = Some((ad, aymd.to_string()));
+            }
+            churn_targets.push((idx, asecs, aymd.to_string(), inc_pats, exc_pats));
+        }
+    }
+
+    let Some((_, earliest_ymd)) = earliest else {
+        return false;
+    };
+    if churn_targets.is_empty() || pathspecs.is_empty() {
+        return false;
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem < MIN_STAGE_BUDGET {
+        return false;
+    }
+    let since_arg = format!("--since={earliest_ymd}T00:00:00Z");
+    let mut args: Vec<&str> = vec![
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--no-merges",
+        &since_arg,
+        "--max-count=100",
+        "--name-only",
+        "--pretty=format:%x1eCORTEX_COMMIT:%ct",
+        "--",
+    ];
+    for ps in &pathspecs {
+        args.push(ps.as_str());
+    }
+    if let GitCaptureOutcome::Ok(bytes) = run_git_bounded_capture(
+        canon_ws_root,
+        &args,
+        stage_git_timeout(rem, Duration::from_millis(120), 2),
+        MAX_CHURN_CAPTURE_BYTES,
+    ) {
+        let commits = parse_churn_commits(&bytes);
+        for (idx, asecs, aymd, inc_pats, exc_pats) in churn_targets {
+            let count = commits
+                .iter()
+                .filter(|(ts, files)| {
+                    *ts > asecs
+                        && files.iter().any(|fp| {
+                            inc_pats.iter().any(|p| glob_matches_path(p, fp))
+                                && !exc_pats.iter().any(|p| glob_matches_path(p, fp))
+                        })
+                })
+                .count();
+            if count >= DEFAULT_CHURN_COMMIT_THRESHOLD {
+                summaries[idx].high_churn = Some((count, aymd));
+            }
+        }
+    }
+    true
+}
+
+fn check_stage_c_scip_eligible(
+    conn: &rusqlite::Connection,
+    namespace: &str,
+    head_sha: &str,
+    egress: &str,
+    mark_aborted: &mut impl FnMut(ScipProbeAborted),
+) -> bool {
+    let meta_match = match query_scip_meta(conn, namespace) {
+        Ok(Some((idx_sha, _))) => commit_shas_match(&idx_sha, head_sha),
+        Ok(None) => false,
+        Err(ScipMetaError::Aborted(aborted)) => {
+            mark_aborted(aborted);
+            false
+        }
+        Err(ScipMetaError::Other(_)) => false,
+    };
+    if !meta_match {
+        return false;
+    }
+    if egress == "strictly_local" {
+        return true;
+    }
+    let cloud_ok = match conn.query_row(SQL_HAS_CLOUD_VISIBLE_SCIP, params![namespace], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(v) => v != 0,
+        Err(e) => {
+            if let Some(aborted) = ScipProbeAborted::from_rusqlite(&e) {
+                mark_aborted(aborted);
+            }
+            false
+        }
+    };
+    if !cloud_ok {
+        return false;
+    }
+    match conn.query_row(SQL_HAS_LOCAL_ONLY_SCIP, params![namespace], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(v) => v == 0,
+        Err(e) => {
+            if let Some(aborted) = ScipProbeAborted::from_rusqlite(&e) {
+                mark_aborted(aborted);
+            }
+            false
+        }
+    }
+}
+
+struct StageCParams<'a> {
+    git_snap: &'a GitTrackedFilesSnapshot,
+    code_pool: &'a SqlitePool,
+    head_sha: &'a str,
+    namespace: &'a str,
+    effective_egress: &'a str,
+    stage_b_ran: bool,
+    deadline: Instant,
+}
+
+fn run_stage_c_scip_drift(
+    params: &StageCParams<'_>,
+    capped: &[&SteelmanDriftTarget<'_>],
+    summaries: &mut [AdrDriftSummary],
+    report: &mut SteelmanDriftReport,
+) {
+    let mut adr_probes: Vec<(usize, BTreeSet<super::scip_probes::SymbolProbe>)> = Vec::new();
+    for (idx, t) in capped.iter().enumerate() {
+        let mut probes = BTreeSet::new();
+        for line in extract_decision_lines(t.body) {
+            extract_symbol_probes_from_line_with_dirs(
+                line,
+                &params.git_snap.tracked_top_dirs,
+                &params.git_snap.tracked_dirs,
+                &mut probes,
+            );
+            if probes.len() >= MAX_STEELMAN_SCIP_PROBES {
+                break;
+            }
+        }
+        if !probes.is_empty() {
+            adr_probes.push((idx, probes));
+        }
+    }
+    if adr_probes.is_empty() {
+        return;
+    }
+    let mut mark_aborted = |aborted: ScipProbeAborted| match aborted {
+        ScipProbeAborted::Timeout => {
+            report.scip_timed_out = true;
+            report.scip_timeout_cause = Some("steelman_drift_timeout".to_string());
+        }
+        ScipProbeAborted::Busy => {
+            report.scip_timed_out = true;
+            report.scip_timeout_cause = Some("steelman_drift_busy".to_string());
+        }
+        ScipProbeAborted::Unreadable(_) => {}
+    };
+    let stage_c_rem = params.deadline.saturating_duration_since(Instant::now());
+    if stage_c_rem < MIN_STAGE_BUDGET {
+        if should_report_stage_c_budget_timeout(stage_c_rem, params.stage_b_ran) {
+            mark_aborted(ScipProbeAborted::Timeout);
+        }
+        return;
+    }
+    let acq_budget = stage_c_rem.min(Duration::from_millis(25));
+    let conn = match params.code_pool.acquire_timeout(acq_budget) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            mark_aborted(ScipProbeAborted::Busy);
+            return;
+        }
+        Err(err) => {
+            if let Some(aborted) = ScipProbeAborted::from_rusqlite(&err) {
+                mark_aborted(aborted);
+            }
+            return;
+        }
+    };
+    let _guard = crate::db::code_search_store::SqliteDeadlineGuard::install(
+        &conn,
+        Some(params.deadline),
+    );
+    let egress = normalize_retrieval_egress(params.effective_egress);
+    if !check_stage_c_scip_eligible(
+        &conn,
+        params.namespace,
+        params.head_sha,
+        egress,
+        &mut mark_aborted,
+    ) {
+        return;
+    }
+    let mut cache = ScipLookupCache::new(&conn, params.namespace, egress);
+    let mut total_probes = 0usize;
+    'adr_loop: for (idx, probes) in adr_probes {
+        if total_probes >= MAX_STEELMAN_SCIP_PROBES {
+            break;
+        }
+        if Instant::now() >= params.deadline {
+            mark_aborted(ScipProbeAborted::Timeout);
+            break;
+        }
+        let mut drifted = BTreeSet::new();
+        for probe in probes {
+            if total_probes >= MAX_STEELMAN_SCIP_PROBES {
+                break;
+            }
+            if Instant::now() >= params.deadline {
+                mark_aborted(ScipProbeAborted::Timeout);
+                break 'adr_loop;
+            }
+            total_probes += 1;
+            match probe_drifted_display(
+                &mut cache,
+                &probe,
+                &params.git_snap.tracked_file_stems_lower,
+            ) {
+                Ok(Some(display)) => {
+                    drifted.insert(display);
+                }
+                Ok(None) => {}
+                Err(aborted) => {
+                    mark_aborted(aborted);
+                    break 'adr_loop;
+                }
+            }
+        }
+        summaries[idx].drifted_symbols = drifted.into_iter().take(4).collect();
+    }
+}
+
 /// Evaluate bounded codebase-reality drift for up to `MAX_STEELMAN_DRIFT_ADRS` (`3`) matched
 /// active ADRs strictly within `deadline`.
 #[allow(clippy::too_many_arguments)]
@@ -320,259 +612,21 @@ pub fn evaluate_steelman_drift_bounded(
     }
 
     // Stage B: Bounded pathspec-filtered non-merge Git churn within shared deadline.
-    let today_days = parse_iso_epoch_days(now_iso);
-    if let Some(today) = today_days
-        && deadline.saturating_duration_since(Instant::now()) >= MIN_CHURN_STAGE_BUDGET
-    {
-        type ChurnTarget = (usize, i64, String, Vec<String>, Vec<String>);
-        let mut earliest: Option<(i64, String)> = None;
-        let mut pathspecs: Vec<String> = Vec::new();
-        let mut churn_targets: Vec<ChurnTarget> = Vec::new();
+    let stage_b_ran =
+        run_stage_b_git_churn(canon_ws_root, &capped, now_iso, deadline, &mut summaries);
 
-        for (idx, t) in capped.iter().enumerate() {
-            if t.path_globs.is_empty() {
-                continue;
-            }
-            let (anchor_iso, _) =
-                effective_review_anchor_iso(t.valid_from, t.last_reviewed_at, Some(now_iso));
-            let Some(ad) = parse_iso_epoch_days(anchor_iso) else {
-                continue;
-            };
-            let age = today.saturating_sub(ad);
-            if age < DEFAULT_CHURN_MIN_AGE_DAYS {
-                continue;
-            }
-            let (Some(asecs), Some(aymd)) = (anchor_secs(anchor_iso), extract_iso_ymd_date(anchor_iso))
-            else {
-                continue;
-            };
-            let inc_pats: Vec<String> = t
-                .path_globs
-                .iter()
-                .flat_map(|g| match expand_normalized_glob(g) {
-                    GlobExpansion::Patterns(ps) => ps,
-                    GlobExpansion::Unverifiable => Vec::new(),
-                })
-                .collect();
-            let exc_pats: Vec<String> = t
-                .exclude_path_globs
-                .iter()
-                .flat_map(|g| match expand_normalized_glob(g) {
-                    GlobExpansion::Patterns(ps) => ps,
-                    GlobExpansion::Unverifiable => Vec::new(),
-                })
-                .collect();
-            let mut added_any = false;
-            for pat in &inc_pats {
-                if pathspecs.len() >= MAX_STEELMAN_CHURN_GLOBS {
-                    break;
-                }
-                if let Some(ps) = sanitize_git_pathspec(pat) {
-                    added_any = true;
-                    if !pathspecs.contains(&ps) {
-                        pathspecs.push(ps);
-                    }
-                }
-            }
-            if added_any {
-                if earliest.as_ref().is_none_or(|(d, _)| ad < *d) {
-                    earliest = Some((ad, aymd.to_string()));
-                }
-                churn_targets.push((idx, asecs, aymd.to_string(), inc_pats, exc_pats));
-            }
-        }
-
-        if !churn_targets.is_empty()
-            && !pathspecs.is_empty()
-            && let Some((_, earliest_ymd)) = earliest
-        {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem >= MIN_STAGE_BUDGET {
-                let since_arg = format!("--since={earliest_ymd}T00:00:00Z");
-                let mut args: Vec<&str> = vec![
-                    "-c",
-                    "core.quotePath=false",
-                    "log",
-                    "--no-merges",
-                    &since_arg,
-                    "--max-count=100",
-                    "--name-only",
-                    "--pretty=format:%x1eCORTEX_COMMIT:%ct",
-                    "--",
-                ];
-                for ps in &pathspecs {
-                    args.push(ps.as_str());
-                }
-                if let GitCaptureOutcome::Ok(bytes) = run_git_bounded_capture(
-                    canon_ws_root,
-                    &args,
-                    rem.min(Duration::from_millis(120)),
-                    MAX_CHURN_CAPTURE_BYTES,
-                ) {
-                    let commits = parse_churn_commits(&bytes);
-                    for (idx, asecs, aymd, inc_pats, exc_pats) in churn_targets {
-                        let count = commits
-                            .iter()
-                            .filter(|(ts, files)| {
-                                *ts > asecs
-                                    && files.iter().any(|fp| {
-                                        inc_pats.iter().any(|p| glob_matches_path(p, fp))
-                                            && !exc_pats.iter().any(|p| glob_matches_path(p, fp))
-                                    })
-                            })
-                            .count();
-                        if count >= DEFAULT_CHURN_COMMIT_THRESHOLD {
-                            summaries[idx].high_churn = Some((count, aymd));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Stage C: Bounded `HEAD`-fresh SCIP symbol drift check reusing daemon `code_pool_opt`
-    // via `acquire_timeout` and `SqliteDeadlineGuard`. Pre-extract symbol probes first so ADRs
-    // with zero cited symbols never acquire SQLite or report spurious `steelman_drift_timeout`.
+    // Stage C: Bounded `HEAD`-fresh SCIP symbol drift check reusing daemon `code_pool_opt`.
     if let (Some(code_pool), Some(head_sha)) = (code_pool_opt, git_snap.head_sha.as_deref()) {
-        let mut adr_probes: Vec<(usize, BTreeSet<super::scip_probes::SymbolProbe>)> = Vec::new();
-        for (idx, t) in capped.iter().enumerate() {
-            let mut probes = BTreeSet::new();
-            for line in extract_decision_lines(t.body) {
-                extract_symbol_probes_from_line_with_dirs(
-                    line,
-                    &git_snap.tracked_top_dirs,
-                    &git_snap.tracked_dirs,
-                    &mut probes,
-                );
-                if probes.len() >= MAX_STEELMAN_SCIP_PROBES {
-                    break;
-                }
-            }
-            if !probes.is_empty() {
-                adr_probes.push((idx, probes));
-            }
-        }
-        let stage_c_rem = deadline.saturating_duration_since(Instant::now());
-        if !adr_probes.is_empty() {
-            let mut mark_aborted = |aborted: ScipProbeAborted| match aborted {
-                ScipProbeAborted::Timeout => {
-                    report.scip_timed_out = true;
-                    report.scip_timeout_cause = Some("steelman_drift_timeout".to_string());
-                }
-                ScipProbeAborted::Busy => {
-                    report.scip_timed_out = true;
-                    report.scip_timeout_cause = Some("steelman_drift_busy".to_string());
-                }
-                ScipProbeAborted::Unreadable(_) => {}
-            };
-            if stage_c_rem < MIN_STAGE_BUDGET {
-                mark_aborted(ScipProbeAborted::Timeout);
-            } else {
-                let acq_budget = stage_c_rem.min(Duration::from_millis(25));
-                match code_pool.acquire_timeout(acq_budget) {
-                    Ok(Some(conn)) => {
-                        let _guard = crate::db::code_search_store::SqliteDeadlineGuard::install(
-                            &conn,
-                            Some(deadline),
-                        );
-                        let egress = normalize_retrieval_egress(effective_egress);
-                        let meta_match = match query_scip_meta(&conn, namespace) {
-                            Ok(Some((idx_sha, _))) => commit_shas_match(&idx_sha, head_sha),
-                            Ok(None) => false,
-                            Err(ScipMetaError::Aborted(aborted)) => {
-                                mark_aborted(aborted);
-                                false
-                            }
-                            Err(ScipMetaError::Other(_)) => false,
-                        };
-                        let scip_eligible = if !meta_match {
-                            false
-                        } else if egress == "strictly_local" {
-                            true
-                        } else {
-                            let cloud_ok = match conn.query_row(
-                                SQL_HAS_CLOUD_VISIBLE_SCIP,
-                                params![namespace],
-                                |r| r.get::<_, i64>(0),
-                            ) {
-                                Ok(v) => v != 0,
-                                Err(e) => {
-                                    if let Some(aborted) = ScipProbeAborted::from_rusqlite(&e) {
-                                        mark_aborted(aborted);
-                                    }
-                                    false
-                                }
-                            };
-                            if cloud_ok {
-                                match conn.query_row(
-                                    SQL_HAS_LOCAL_ONLY_SCIP,
-                                    params![namespace],
-                                    |r| r.get::<_, i64>(0),
-                                ) {
-                                    Ok(v) => v == 0,
-                                    Err(e) => {
-                                        if let Some(aborted) = ScipProbeAborted::from_rusqlite(&e) {
-                                            mark_aborted(aborted);
-                                        }
-                                        false
-                                    }
-                                }
-                            } else {
-                                false
-                            }
-                        };
-
-                        if scip_eligible {
-                            let mut cache = ScipLookupCache::new(&conn, namespace, egress);
-                            let mut total_probes = 0usize;
-                            'adr_loop: for (idx, probes) in adr_probes {
-                                if total_probes >= MAX_STEELMAN_SCIP_PROBES {
-                                    break;
-                                }
-                                if Instant::now() >= deadline {
-                                    mark_aborted(ScipProbeAborted::Timeout);
-                                    break;
-                                }
-                                let mut drifted = BTreeSet::new();
-                                for probe in probes {
-                                    if total_probes >= MAX_STEELMAN_SCIP_PROBES {
-                                        break;
-                                    }
-                                    if Instant::now() >= deadline {
-                                        mark_aborted(ScipProbeAborted::Timeout);
-                                        break 'adr_loop;
-                                    }
-                                    total_probes += 1;
-                                    match probe_drifted_display(
-                                        &mut cache,
-                                        &probe,
-                                        &git_snap.tracked_file_stems_lower,
-                                    ) {
-                                        Ok(Some(display)) => {
-                                            drifted.insert(display);
-                                        }
-                                        Ok(None) => {}
-                                        Err(aborted) => {
-                                            mark_aborted(aborted);
-                                            break 'adr_loop;
-                                        }
-                                    }
-                                }
-                                summaries[idx].drifted_symbols =
-                                    drifted.into_iter().take(4).collect();
-                            }
-                        }
-                    }
-                    Ok(None) => mark_aborted(ScipProbeAborted::Busy),
-                    Err(err)
-                        if crate::db::code_search_store::is_sqlite_interrupted_or_busy(&err) =>
-                    {
-                        mark_aborted(ScipProbeAborted::Busy);
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
+        let sc_params = StageCParams {
+            git_snap,
+            code_pool,
+            head_sha,
+            namespace,
+            effective_egress,
+            stage_b_ran,
+            deadline,
+        };
+        run_stage_c_scip_drift(&sc_params, &capped, &mut summaries, &mut report);
     }
 
     // Format capped `[Codebase Drift: <UID>]` bullets (`<= 3`, `<= 160` chars each).
@@ -620,4 +674,72 @@ pub fn evaluate_steelman_drift_bounded(
     }
 
     report
+}
+
+/// Scale per-stage Git subprocess timeout strictly to `default_cap` inside the production
+/// `DEFAULT_STEELMAN_DRIFT_BUDGET` SLA while honoring larger caller-supplied deadlines.
+fn stage_git_timeout(remaining: Duration, default_cap: Duration, share_divisor: u32) -> Duration {
+    if remaining <= DEFAULT_STEELMAN_DRIFT_BUDGET {
+        remaining.min(default_cap)
+    } else {
+        remaining
+            .checked_div(share_divisor)
+            .unwrap_or(remaining)
+            .max(default_cap)
+            .min(remaining)
+    }
+}
+
+fn should_report_stage_c_budget_timeout(stage_c_rem: Duration, stage_b_ran: bool) -> bool {
+    stage_c_rem < MIN_STAGE_BUDGET && !stage_b_ran
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_git_timeout_preserves_production_caps_and_scales_explicit_deadlines() {
+        let cap_ls = Duration::from_millis(80);
+        let cap_head = Duration::from_millis(60);
+        let cap_churn = Duration::from_millis(120);
+
+        // Within the 250 ms production SLA, stage caps remain exact.
+        assert_eq!(stage_git_timeout(DEFAULT_STEELMAN_DRIFT_BUDGET, cap_ls, 2), cap_ls);
+        assert_eq!(stage_git_timeout(DEFAULT_STEELMAN_DRIFT_BUDGET, cap_head, 1), cap_head);
+        assert_eq!(stage_git_timeout(DEFAULT_STEELMAN_DRIFT_BUDGET, cap_churn, 2), cap_churn);
+        assert_eq!(
+            stage_git_timeout(Duration::from_millis(40), cap_ls, 2),
+            Duration::from_millis(40)
+        );
+
+        // Larger caller-supplied deadlines honor proportional stage shares without premature 60/80 ms kills.
+        assert_eq!(
+            stage_git_timeout(Duration::from_secs(2), cap_ls, 2),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            stage_git_timeout(Duration::from_secs(2), cap_head, 1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            stage_git_timeout(Duration::from_secs(2), cap_churn, 2),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn stage_b_exhaustion_suppresses_spurious_stage_c_scip_timeout() {
+        assert!(should_report_stage_c_budget_timeout(Duration::ZERO, false));
+        assert!(should_report_stage_c_budget_timeout(
+            MIN_STAGE_BUDGET - Duration::from_millis(1),
+            false
+        ));
+        assert!(!should_report_stage_c_budget_timeout(Duration::ZERO, true));
+        assert!(!should_report_stage_c_budget_timeout(
+            MIN_STAGE_BUDGET - Duration::from_millis(1),
+            true
+        ));
+        assert!(!should_report_stage_c_budget_timeout(MIN_STAGE_BUDGET, false));
+    }
 }

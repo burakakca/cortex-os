@@ -9,6 +9,7 @@
 
 use crate::db::CodeContextSymbolHit;
 use crate::exocortex::Constitution;
+use crate::policy_ratchet::{PolicyLockfile, policy_lock_egress_strictly_local};
 use crate::schema::Sensitivity;
 use crate::scip_ingest::{
     MAX_SCIP_INDEX_BYTES, ScipIngestError, ScipIngestSummary, decode_scip_index_protobuf,
@@ -419,20 +420,20 @@ pub fn format_socratic_code_anchor(sym: &CodeContextSymbolHit) -> String {
     }
 }
 
-/// Resolve the repository's fail-closed SCIP egress sensitivity ceiling (`ADR-0013` §1).
+/// Resolve the repository's fail-closed SCIP egress sensitivity ceiling (`ADR-0013` §1,
+/// amended by `ADR-20261225-3DE7CC`).
 ///
-/// Whenever a verified `policy.lock.json` locks `egress_mode` to `"strictly_local"`
-/// (case-insensitive, trimmed), the ceiling is unconditionally forced to [`Sensitivity::LocalOnly`].
+/// Whenever a verified `policy.lock.json` locks `egress_mode` to canonical `"strictly_local"`
+/// or carries any non-canonical/unrecognized `egress_mode` in either `effective_controls` or
+/// `parent_controls_floor` (`policy_lock_egress_strictly_local(lock).unwrap_or(true)`), the
+/// ceiling is unconditionally forced fail-closed to [`Sensitivity::LocalOnly`].
 /// Otherwise, returns `constitution.scip_sensitivity` or defaults fail-closed to
 /// [`Sensitivity::LocalOnly`].
 pub fn effective_repo_scip_ceiling(
     constitution: Option<&Constitution>,
-    locked_egress_mode: Option<&str>,
+    policy_lock: Option<&PolicyLockfile>,
 ) -> Sensitivity {
-    if locked_egress_mode
-        .map(str::trim)
-        .is_some_and(|m| m.eq_ignore_ascii_case("strictly_local"))
-    {
+    if policy_lock.is_some_and(|lock| policy_lock_egress_strictly_local(lock).unwrap_or(true)) {
         return Sensitivity::LocalOnly;
     }
     constitution
@@ -735,6 +736,30 @@ mod tests {
 
     #[test]
     fn effective_repo_scip_ceiling_and_resolve_sensitivity_enforce_monotonic_lattice() {
+        use crate::policy_ratchet::{PolicyControls, PolicyTemplateKind};
+        use std::collections::BTreeMap;
+
+        let mock_lock = |eff_egress: &str, floor_egress: Option<&str>| {
+            let mut effective_controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+            effective_controls.egress_mode = eff_egress.to_string();
+            let parent_controls_floor = floor_egress.map(|floor| {
+                let mut f = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+                f.egress_mode = floor.to_string();
+                f
+            });
+            PolicyLockfile {
+                schema_version: "1.3".to_string(),
+                effective_controls,
+                hierarchy: vec!["template:balanced".to_string()],
+                constitution_blake3: None,
+                rules_blake3: BTreeMap::new(),
+                maintainers_blake3: None,
+                packs_blake3: BTreeMap::new(),
+                parent_controls_floor,
+                lock_blake3: "0".repeat(64),
+            }
+        };
+
         assert_eq!(
             effective_repo_scip_ceiling(None, None),
             Sensitivity::LocalOnly
@@ -746,13 +771,19 @@ mod tests {
             Sensitivity::LocalOnly
         );
 
+        let cloud_no_floor = mock_lock("cloud_llm", None);
+        let cloud_with_cloud_floor = mock_lock("cloud_llm", Some("cloud_llm"));
         c.scip_sensitivity = Some(Sensitivity::Shareable);
         assert_eq!(
             effective_repo_scip_ceiling(Some(&c), None),
             Sensitivity::Shareable
         );
         assert_eq!(
-            effective_repo_scip_ceiling(Some(&c), Some("cloud_llm")),
+            effective_repo_scip_ceiling(Some(&c), Some(&cloud_no_floor)),
+            Sensitivity::Shareable
+        );
+        assert_eq!(
+            effective_repo_scip_ceiling(Some(&c), Some(&cloud_with_cloud_floor)),
             Sensitivity::Shareable
         );
 
@@ -761,15 +792,32 @@ mod tests {
             effective_repo_scip_ceiling(Some(&c), None),
             Sensitivity::Public
         );
-        // `policy.lock.json` `strictly_local` floor unconditionally forces LocalOnly.
         assert_eq!(
-            effective_repo_scip_ceiling(Some(&c), Some("strictly_local")),
-            Sensitivity::LocalOnly
+            effective_repo_scip_ceiling(Some(&c), Some(&cloud_no_floor)),
+            Sensitivity::Public
         );
-        assert_eq!(
-            effective_repo_scip_ceiling(Some(&c), Some(" STRICTLY_LOCAL ")),
-            Sensitivity::LocalOnly
-        );
+
+        // Canonical `strictly_local` in either `effective_controls` or `parent_controls_floor`,
+        // or any non-canonical/unrecognized egress string in either field, fails closed to LocalOnly.
+        for (eff, floor) in [
+            ("strictly_local", None),
+            ("strictly_local", Some("cloud_llm")),
+            ("cloud_llm", Some("strictly_local")),
+            ("STRICTLY_LOCAL", None),
+            (" STRICTLY_LOCAL ", None),
+            ("CLOUD_LLM", None),
+            ("bogus", None),
+            ("cloud_llm", Some("STRICTLY_LOCAL")),
+            ("cloud_llm", Some("CLOUD_LLM")),
+            ("cloud_llm", Some("bogus")),
+        ] {
+            let lock = mock_lock(eff, floor);
+            assert_eq!(
+                effective_repo_scip_ceiling(Some(&c), Some(&lock)),
+                Sensitivity::LocalOnly,
+                "expected LocalOnly for eff={eff:?}, floor={floor:?}"
+            );
+        }
 
         // Inherit ceiling when omitted.
         assert_eq!(

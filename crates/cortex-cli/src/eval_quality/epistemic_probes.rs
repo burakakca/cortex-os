@@ -8,8 +8,7 @@ use super::TempEvalWorkspace;
 use super::epistemic::seed_verified_decision;
 use crate::adr::stamp_markdown_document_with_sig;
 use cortex_core::adr_health::steelman_drift::{
-    DEFAULT_STEELMAN_DRIFT_BUDGET, SteelmanDriftTarget, collect_git_tracked_files_bounded,
-    evaluate_steelman_drift_bounded,
+    SteelmanDriftTarget, collect_git_tracked_files_bounded, evaluate_steelman_drift_bounded,
 };
 use cortex_core::adr_lifecycle::{
     ADR_LIFECYCLE_LEDGER_SCHEMA_VERSION, AdrContestStatus, AdrLifecycleEntry, AdrLifecycleLedger,
@@ -39,7 +38,7 @@ use cortex_core::{
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) fn probe_amended_corecall_h12_redaction() -> Result<(), String> {
     let eng = CortexEngine::open_in_memory().map_err(|e| e.to_string())?;
@@ -351,15 +350,19 @@ pub(super) fn probe_drift_and_multilingual_parity() -> Result<(), String> {
     git_ok(&["commit", "-q", "-m", "init"])?;
     let canon_ws = fs::canonicalize(&ws).map_err(|e| e.to_string())?;
 
-    let deadline = Instant::now() + DEFAULT_STEELMAN_DRIFT_BUDGET;
-    let git_snap = collect_git_tracked_files_bounded(&canon_ws, deadline);
+    let probe_budget = Duration::from_secs(2);
+    let git_snap = collect_git_tracked_files_bounded(&canon_ws, Instant::now() + probe_budget);
+    let head_sha = git_snap
+        .head_sha
+        .as_deref()
+        .ok_or("collect_git_tracked_files_bounded returned no HEAD SHA")?;
     let code_pool = SqlitePool::open_code_in_memory(1).map_err(|e| e.to_string())?;
-    if let Some(ref head_sha) = git_snap.head_sha {
+    {
         let conn = code_pool.acquire().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR REPLACE INTO scip_meta (namespace, scip_version, commit_sha, indexed_at)
              VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params!["ws:drift", "0.4.0", head_sha.as_str(), "2026-12-23T00:00:00Z"],
+            rusqlite::params!["ws:drift", "0.4.0", head_sha, "2026-12-23T00:00:00Z"],
         )
         .map_err(|e| e.to_string())?;
         upsert_scip_symbol_for_namespace(
@@ -393,14 +396,17 @@ pub(super) fn probe_drift_and_multilingual_parity() -> Result<(), String> {
             path_globs: &globs,
             exclude_path_globs: &[],
         }],
-        Instant::now() + DEFAULT_STEELMAN_DRIFT_BUDGET,
+        Instant::now() + probe_budget,
     );
     let summary = report
         .by_uid
         .get("ADR-DRIFT-1")
         .ok_or("missing drift summary for ADR-DRIFT-1")?;
     if summary.dead_globs.is_empty() || summary.drifted_symbols.is_empty() {
-        return Err(format!("expected dead_globs + drifted_symbols, got: {summary:?}"));
+        return Err(format!(
+            "expected dead_globs + drifted_symbols, got: {summary:?} (scip_timed_out={}, cause={:?})",
+            report.scip_timed_out, report.scip_timeout_cause
+        ));
     }
 
     let tr_draft = "---\nuid: ADR-20261223-99AA00\ntitle: \"Oturum zaman asimi politikasi / タイムアウト設計\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: shareable\n---\n\n# Oturum Politikasi\n\n## Decision\n\nOturum zaman asimi 30s olarak ayarlanir.\n";

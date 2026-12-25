@@ -138,14 +138,30 @@ pub(crate) fn check_scip_symbol_drift(
     ws_ctx: &WorkspaceContext,
     config: &AdrHealthConfig,
 ) -> Result<ScipDriftOutcome, AdrHealthError> {
-    check_scip_symbol_drift_with_deadline(
+    if !ws_ctx.has_git {
+        return Ok(ScipDriftOutcome::clean(
+            ScipHealthStatus::HeadUnavailable,
+            Some("not a Git repository; SCIP freshness check skipped".to_string()),
+            Vec::new(),
+        ));
+    }
+    let Some(head_sha) = resolve_git_head_sha(&ws_ctx.canon_ws_root) else {
+        return Ok(ScipDriftOutcome::clean(
+            ScipHealthStatus::HeadUnavailable,
+            Some("Git HEAD unavailable; SCIP freshness check skipped".to_string()),
+            Vec::new(),
+        ));
+    };
+    check_scip_symbol_drift_for_head_with_deadline(
         adrs,
         ws_ctx,
         config,
+        &head_sha,
         Instant::now() + DEFAULT_ADR_HEALTH_SCIP_DEADLINE,
     )
 }
 
+#[cfg(test)]
 pub(super) fn check_scip_symbol_drift_with_deadline(
     adrs: &[ParsedLocalAdr],
     ws_ctx: &WorkspaceContext,
@@ -166,6 +182,16 @@ pub(super) fn check_scip_symbol_drift_with_deadline(
             Vec::new(),
         ));
     };
+    check_scip_symbol_drift_for_head_with_deadline(adrs, ws_ctx, config, &head_sha, deadline)
+}
+
+fn check_scip_symbol_drift_for_head_with_deadline(
+    adrs: &[ParsedLocalAdr],
+    ws_ctx: &WorkspaceContext,
+    config: &AdrHealthConfig,
+    head_sha: &str,
+    deadline: Instant,
+) -> Result<ScipDriftOutcome, AdrHealthError> {
     let Some(code_db_path) = config.code_db_path.as_deref() else {
         return Ok(ScipDriftOutcome::clean(
             ScipHealthStatus::Absent,
@@ -252,7 +278,7 @@ pub(super) fn check_scip_symbol_drift_with_deadline(
         ));
     };
 
-    if !commit_shas_match(&indexed_sha, &head_sha) {
+    if !commit_shas_match(&indexed_sha, head_sha) {
         let idx_short: String = indexed_sha.trim().chars().take(10).collect();
         let head_short: String = head_sha.chars().take(10).collect();
         return Ok(ScipDriftOutcome::clean(

@@ -624,10 +624,7 @@ impl CortexCoreBackend {
         self.sync_verified_bundle_constitution(authorized_namespace, &bundle)?;
         Ok(cortex_core::effective_repo_scip_ceiling(
             Some(&bundle.effective_constitution),
-            bundle
-                .policy_lock
-                .as_ref()
-                .map(|l| l.effective_controls.egress_mode.as_str()),
+            bundle.policy_lock.as_ref(),
         ))
     }
 

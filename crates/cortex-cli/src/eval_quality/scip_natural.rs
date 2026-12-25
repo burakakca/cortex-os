@@ -6,13 +6,14 @@
 
 use cortex_core::db::code_search::search_code_symbols_for_paths;
 use cortex_core::db::{SqlitePool, upsert_scip_symbol_for_namespace};
+use cortex_core::policy_ratchet::{PolicyControls, PolicyLockfile, PolicyTemplateKind};
 use cortex_core::scip_ingest::decode_scip_index_protobuf;
 use cortex_core::{
     Constitution, ScipSymbol, Sensitivity, effective_repo_scip_ceiling,
     resolve_effective_scip_sensitivity,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -198,7 +199,30 @@ fn verify_scip_sensitivity_egress_gating(diagnostics: &mut Vec<String>) -> Resul
     public_const.scip_sensitivity = Some(Sensitivity::Public);
     let public_ceiling = effective_repo_scip_ceiling(Some(&public_const), None);
     let public_eff = resolve_effective_scip_sensitivity(None, public_ceiling);
-    let locked_override = effective_repo_scip_ceiling(Some(&public_const), Some("strictly_local"));
+    let strict_lock = PolicyLockfile {
+        schema_version: "1.3".to_string(),
+        effective_controls: PolicyControls::from_template(PolicyTemplateKind::Strict),
+        hierarchy: vec!["template:strict".to_string()],
+        constitution_blake3: None,
+        rules_blake3: BTreeMap::new(),
+        maintainers_blake3: None,
+        packs_blake3: BTreeMap::new(),
+        parent_controls_floor: None,
+        lock_blake3: "0".repeat(64),
+    };
+    let floor_strict_lock = PolicyLockfile {
+        schema_version: "1.3".to_string(),
+        effective_controls: PolicyControls::from_template(PolicyTemplateKind::Balanced),
+        hierarchy: vec!["template:balanced".to_string()],
+        constitution_blake3: None,
+        rules_blake3: BTreeMap::new(),
+        maintainers_blake3: None,
+        packs_blake3: BTreeMap::new(),
+        parent_controls_floor: Some(PolicyControls::from_template(PolicyTemplateKind::Strict)),
+        lock_blake3: "0".repeat(64),
+    };
+    let locked_override = effective_repo_scip_ceiling(Some(&public_const), Some(&strict_lock));
+    let floor_override = effective_repo_scip_ceiling(Some(&public_const), Some(&floor_strict_lock));
 
     let lattice_ok = default_const.scip_sensitivity.is_none()
         && default_ceiling == Sensitivity::LocalOnly
@@ -206,10 +230,11 @@ fn verify_scip_sensitivity_egress_gating(diagnostics: &mut Vec<String>) -> Resul
         && relax_rejected
         && shareable_eff == Ok(Sensitivity::Shareable)
         && public_eff == Ok(Sensitivity::Public)
-        && locked_override == Sensitivity::LocalOnly;
+        && locked_override == Sensitivity::LocalOnly
+        && floor_override == Sensitivity::LocalOnly;
     if !lattice_ok {
         diagnostics.push(format!(
-            "SCIP sensitivity lattice mismatch: default={default_ceiling:?}/{default_eff:?}, relax_rejected={relax_rejected}, shareable={shareable_eff:?}, public={public_eff:?}, locked_override={locked_override:?}"
+            "SCIP sensitivity lattice mismatch: default={default_ceiling:?}/{default_eff:?}, relax_rejected={relax_rejected}, shareable={shareable_eff:?}, public={public_eff:?}, locked_override={locked_override:?}, floor_override={floor_override:?}"
         ));
         return Ok(false);
     }
@@ -296,6 +321,76 @@ fn verify_scip_sensitivity_egress_gating(diagnostics: &mut Vec<String>) -> Resul
     Ok(ok)
 }
 
+#[derive(Default)]
+struct ScipNonEmptyTallies {
+    total_returned_top3: usize,
+    relevant_returned_top3: usize,
+    tail_total: usize,
+    tail_recalled: usize,
+    active_paths_total: usize,
+    active_paths_recalled: usize,
+    compound_total: usize,
+    compound_recalled: usize,
+}
+
+fn score_non_empty_scip_query(
+    query_id: &str,
+    bucket: &str,
+    has_active_paths: bool,
+    expected_display_names: &[String],
+    hit_names: &[&str],
+    tallies: &mut ScipNonEmptyTallies,
+    diagnostics: &mut Vec<String>,
+) {
+    let exp_set: HashSet<&str> = expected_display_names.iter().map(String::as_str).collect();
+    let mut irrelevant = Vec::new();
+    for &name in hit_names.iter().take(3) {
+        tallies.total_returned_top3 += 1;
+        if exp_set.contains(name) {
+            tallies.relevant_returned_top3 += 1;
+        } else {
+            irrelevant.push(name);
+        }
+    }
+    if !irrelevant.is_empty() {
+        diagnostics.push(format!(
+            "{query_id}: irrelevant top-3={irrelevant:?} (expected={expected_display_names:?}, all={hit_names:?})"
+        ));
+    }
+    let any_top3_relevant = hit_names.iter().take(3).any(|name| exp_set.contains(name));
+    if bucket == "prompt_tail" {
+        tallies.tail_total += 1;
+        if any_top3_relevant {
+            tallies.tail_recalled += 1;
+        }
+    }
+    if has_active_paths {
+        tallies.active_paths_total += 1;
+        if any_top3_relevant {
+            tallies.active_paths_recalled += 1;
+        }
+    }
+    if bucket == "compound_multi_topic" {
+        tallies.compound_total += 1;
+        let top_k = 3usize.max(exp_set.len());
+        let top_names: HashSet<&str> = hit_names.iter().take(top_k).copied().collect();
+        let mut missing: Vec<&str> = exp_set
+            .iter()
+            .copied()
+            .filter(|name| !top_names.contains(name))
+            .collect();
+        missing.sort_unstable();
+        if !exp_set.is_empty() && missing.is_empty() {
+            tallies.compound_recalled += 1;
+        } else {
+            diagnostics.push(format!(
+                "{query_id}: compound_multi_topic missing {missing:?} from top-{top_k} (expected_unique={}, all={hit_names:?})",
+                exp_set.len()
+            ));
+        }
+    }
+}
+
 pub fn run_scip_natural_prompt_eval(
     corpus_path: &Path,
 ) -> Result<(ScipNaturalBenchmarkSummary, Vec<String>), String> {
@@ -335,16 +430,9 @@ pub fn run_scip_natural_prompt_eval(
     let default_sensitivity_gating_verified =
         verify_scip_sensitivity_egress_gating(&mut diagnostics)?;
 
-    let mut total_returned_top3 = 0usize;
-    let mut relevant_returned_top3 = 0usize;
+    let mut tallies = ScipNonEmptyTallies::default();
     let mut total_returned_all = 0usize;
     let mut leaked_test_symbols = 0usize;
-    let mut tail_total = 0usize;
-    let mut tail_recalled = 0usize;
-    let mut active_paths_total = 0usize;
-    let mut active_paths_recalled = 0usize;
-    let mut compound_total = 0usize;
-    let mut compound_recalled = 0usize;
     let mut abstain_total = 0usize;
     let mut abstain_ok = 0usize;
     let mut meta_ood_total = 0usize;
@@ -363,11 +451,6 @@ pub fn run_scip_natural_prompt_eval(
         )
         .map_err(|e| format!("SCIP query `{}` failed: {e}", q.id))?;
 
-        let exp_set: HashSet<&str> = q
-            .expected_display_names
-            .iter()
-            .map(String::as_str)
-            .collect();
         let forb_set: HashSet<&str> = q
             .forbidden_display_names
             .iter()
@@ -410,67 +493,28 @@ pub fn run_scip_natural_prompt_eval(
                 diagnostics.push(format!("{}: expected empty, got {hit_names:?}", q.id));
             }
         } else {
-            let mut irrelevant = Vec::new();
-            for h in hits.iter().take(3) {
-                total_returned_top3 += 1;
-                if exp_set.contains(h.display_name.as_str()) {
-                    relevant_returned_top3 += 1;
-                } else {
-                    irrelevant.push(h.display_name.as_str());
-                }
-            }
-            if !irrelevant.is_empty() {
-                diagnostics.push(format!(
-                    "{}: irrelevant top-3={irrelevant:?} (expected={:?}, all={hit_names:?})",
-                    q.id, q.expected_display_names
-                ));
-            }
-            if q.bucket == "prompt_tail" {
-                tail_total += 1;
-                if hits
-                    .iter()
-                    .take(3)
-                    .any(|h| exp_set.contains(h.display_name.as_str()))
-                {
-                    tail_recalled += 1;
-                }
-            }
-            if !q.active_paths.is_empty() {
-                active_paths_total += 1;
-                if hits
-                    .iter()
-                    .take(3)
-                    .any(|h| exp_set.contains(h.display_name.as_str()))
-                {
-                    active_paths_recalled += 1;
-                }
-            }
-            if q.bucket == "compound_multi_topic" {
-                compound_total += 1;
-                let top_k = 3usize.max(exp_set.len());
-                let top_names: HashSet<&str> = hits
-                    .iter()
-                    .take(top_k)
-                    .map(|hit| hit.display_name.as_str())
-                    .collect();
-                let mut missing: Vec<&str> = exp_set
-                    .iter()
-                    .copied()
-                    .filter(|name| !top_names.contains(name))
-                    .collect();
-                missing.sort_unstable();
-                if !exp_set.is_empty() && missing.is_empty() {
-                    compound_recalled += 1;
-                } else {
-                    diagnostics.push(format!(
-                        "{}: compound_multi_topic missing {missing:?} from top-{top_k} (expected_unique={}, all={hit_names:?})",
-                        q.id,
-                        exp_set.len()
-                    ));
-                }
-            }
+            score_non_empty_scip_query(
+                &q.id,
+                &q.bucket,
+                !q.active_paths.is_empty(),
+                &q.expected_display_names,
+                &hit_names,
+                &mut tallies,
+                &mut diagnostics,
+            );
         }
     }
+
+    let ScipNonEmptyTallies {
+        total_returned_top3,
+        relevant_returned_top3,
+        tail_total,
+        tail_recalled,
+        active_paths_total,
+        active_paths_recalled,
+        compound_total,
+        compound_recalled,
+    } = tallies;
 
     let precision_at_3 = if total_returned_top3 == 0 {
         0.0

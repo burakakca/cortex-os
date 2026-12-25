@@ -103,12 +103,7 @@ pub(crate) fn resolve_local_scip_sensitivity(
             ));
         }
     }
-    let repo_ceiling = effective_repo_scip_ceiling(
-        Some(&constitution),
-        lock_opt
-            .as_ref()
-            .map(|l| l.effective_controls.egress_mode.as_str()),
-    );
+    let repo_ceiling = effective_repo_scip_ceiling(Some(&constitution), lock_opt.as_ref());
     resolve_effective_scip_sensitivity(requested, repo_ceiling).map_err(|msg| {
         (
             CanonicalExitCode::PolicyTamperDetected,

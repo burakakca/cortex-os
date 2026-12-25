@@ -905,16 +905,14 @@ pub fn ingest_parsed_scip_index_for_namespace(
     )
 }
 
-pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
+type ValidatedScipPrepass = (Vec<String>, HashMap<String, String>, HashMap<String, String>);
+
+fn prevalidate_scip_index_documents(
     conn: &Connection,
     namespace: &str,
-    sensitivity: Sensitivity,
     index: &ScipParsedIndex,
-    commit_sha: &str,
-    indexed_at: &str,
     prune_absent_files: bool,
-) -> Result<ScipIngestSummary, ScipIngestError> {
-    // Pass 1: Strict path & schema pre-validation BEFORE touching SQLite.
+) -> Result<ValidatedScipPrepass, ScipIngestError> {
     let mut validated_doc_paths = Vec::with_capacity(index.documents.len());
     let mut global_symbol_defs: HashMap<String, String> = HashMap::new();
     let mut global_symbol_kinds: HashMap<String, String> = HashMap::new();
@@ -924,13 +922,9 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
         for sym in &doc.symbols {
             validate_symbol_len(&sym.symbol)?;
             if !sym.symbol.starts_with("local ") {
-                global_symbol_defs
-                    .entry(sym.symbol.clone())
-                    .or_insert_with(|| rel_path.clone());
+                global_symbol_defs.entry(sym.symbol.clone()).or_insert_with(|| rel_path.clone());
                 if sym.kind != "UnspecifiedKind" && sym.kind != "Reference" {
-                    global_symbol_kinds
-                        .entry(sym.symbol.clone())
-                        .or_insert_with(|| sym.kind.clone());
+                    global_symbol_kinds.entry(sym.symbol.clone()).or_insert_with(|| sym.kind.clone());
                 }
             }
             for r in &sym.relationships {
@@ -947,9 +941,7 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
             }
             validate_symbol_len(&occ.symbol)?;
             if (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 && !occ.symbol.starts_with("local ") {
-                global_symbol_defs
-                    .entry(occ.symbol.clone())
-                    .or_insert_with(|| rel_path.clone());
+                global_symbol_defs.entry(occ.symbol.clone()).or_insert_with(|| rel_path.clone());
             }
         }
         for er in &doc.relationships {
@@ -963,19 +955,13 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
         validated_doc_paths.push(rel_path);
     }
 
-    // Supplement `global_symbol_defs` and `global_symbol_kinds` with already-indexed definitions in `namespace`.
     if !prune_absent_files {
         let mut existing_stmt = conn.prepare(
-            "SELECT symbol, file_path, kind
-             FROM scip_symbols
+            "SELECT symbol, file_path, kind FROM scip_symbols \
              WHERE namespace = ?1 AND kind != 'Reference' AND symbol NOT LIKE 'local %'",
         )?;
         let rows = existing_stmt.query_map(params![namespace], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         })?;
         for row in rows {
             let (sym, fp, kind) = row?;
@@ -985,6 +971,20 @@ pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
             }
         }
     }
+    Ok((validated_doc_paths, global_symbol_defs, global_symbol_kinds))
+}
+
+pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
+    conn: &Connection,
+    namespace: &str,
+    sensitivity: Sensitivity,
+    index: &ScipParsedIndex,
+    commit_sha: &str,
+    indexed_at: &str,
+    prune_absent_files: bool,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    let (validated_doc_paths, global_symbol_defs, global_symbol_kinds) =
+        prevalidate_scip_index_documents(conn, namespace, index, prune_absent_files)?;
 
     let scip_version = index
         .scip_version

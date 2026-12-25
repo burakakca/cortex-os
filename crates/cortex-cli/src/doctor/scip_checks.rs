@@ -36,6 +36,7 @@ const LOCAL_ONLY_NO_CONSTITUTION_REMEDIATION: &str = "Optional: SCIP symbols def
 const LOCAL_ONLY_LOCKED_REMEDIATION: &str = "Optional: SCIP symbols default to `local_only` (hidden under `cloud_llm`); `policy.lock.json` seals `_genesis/constitution.yaml`, so propose `scip_sensitivity: shareable` in a reviewed PR to enable cloud visibility.";
 const LOCAL_ONLY_TEAM_REMEDIATION: &str = "Optional: SCIP symbols default to `local_only` (hidden under `cloud_llm`); this repository is team-governed (`_genesis/maintainers.toml`), so propose `scip_sensitivity: shareable` in a reviewed PR to enable cloud visibility.";
 const LOCK_FLOOR_INCONSISTENT_REMEDIATION: &str = "`policy.lock.json` records a `strictly_local` (or invalid) `parent_controls_floor.egress_mode` but looser `effective_controls`; regenerate it from the parent policy with `cortex init --write-policy-lock --parent-policy <PATH>` in your terminal.";
+const LOCK_EGRESS_INVALID_REMEDIATION: &str = "`policy.lock.json` records a non-canonical or invalid `effective_controls.egress_mode`; regenerate a valid lockfile with `cortex init --write-policy-lock` in your terminal.";
 
 /// Combined read-only outcome of the `DOC-05` SCIP & lockfile advisory checks.
 #[derive(Debug, Clone, Default)]
@@ -66,9 +67,12 @@ impl Doc05AdvisoryOutcome {
     }
 
     fn record_warning(&mut self, detail: String, remediation: Option<&str>) {
+        let already_warn = self.warn;
         self.detail_parts.push(detail);
         self.warn = true;
-        if let Some(hint) = remediation {
+        if (!already_warn || self.remediation.is_none())
+            && let Some(hint) = remediation
+        {
             self.remediation = Some(hint.to_string());
         }
     }
@@ -174,24 +178,26 @@ fn resolve_git_head_sha_readonly(workspace: &Path) -> Option<String> {
 }
 
 fn inspect_scip_sensitivity_advisory(workspace: &Path, outcome: &mut Doc05AdvisoryOutcome) {
-    let (locked_egress, floor_only_strict) = match verify_policy_lock_nofollow(workspace) {
+    let (lock_opt, effective_rank, floor_only_strict) = match verify_policy_lock_nofollow(workspace)
+    {
         Ok(Some(lock)) => {
-            let effective_strict = egress_strictness_rank_exact(&lock.effective_controls.egress_mode)
-                .is_ok_and(|rank| rank >= 2);
+            let eff_rank = egress_strictness_rank_exact(&lock.effective_controls.egress_mode);
+            let effective_strict = eff_rank.as_ref().is_ok_and(|&rank| rank >= 2);
             let any_strict = policy_lock_egress_strictly_local(&lock).unwrap_or(true);
-            (
-                Some(lock.effective_controls.egress_mode),
-                any_strict && !effective_strict,
-            )
+            let floor_only = eff_rank.is_ok() && any_strict && !effective_strict;
+            (Some(lock), Some(eff_rank), floor_only)
         }
-        Ok(None) => (None, false),
+        Ok(None) => (None, None, false),
         Err(tamper_msg) => return outcome.record_tamper(tamper_msg),
     };
-    if floor_only_strict {
-        // The read-time ceiling follows `effective_controls` only, so report that truthfully and
-        // flag the inconsistent lock instead of claiming a `strictly_local` floor is enforced.
+    if let Some(Err(invalid_msg)) = &effective_rank {
         outcome.record_warning(
-            "policy_lock_floor=strictly_local_or_invalid(effective_controls looser; SCIP visibility follows effective_controls)".to_string(),
+            format!("policy_lock_egress=invalid({invalid_msg})"),
+            Some(LOCK_EGRESS_INVALID_REMEDIATION),
+        );
+    } else if floor_only_strict {
+        outcome.record_warning(
+            "policy_lock_floor=strictly_local_or_invalid(effective_controls looser; SCIP visibility clamped fail-closed to local_only)".to_string(),
             Some(LOCK_FLOOR_INCONSISTENT_REMEDIATION),
         );
     }
@@ -211,7 +217,7 @@ fn inspect_scip_sensitivity_advisory(workspace: &Path, outcome: &mut Doc05Adviso
         }
     };
 
-    let ceiling = effective_repo_scip_ceiling(Some(&constitution), locked_egress.as_deref());
+    let ceiling = effective_repo_scip_ceiling(Some(&constitution), lock_opt.as_ref());
     if ceiling != Sensitivity::LocalOnly {
         outcome.note(format!(
             "scip_sensitivity={}(visible under cloud_llm)",
@@ -220,15 +226,20 @@ fn inspect_scip_sensitivity_advisory(workspace: &Path, outcome: &mut Doc05Adviso
         return;
     }
 
-    let locked_strictly_local = locked_egress
-        .as_deref()
-        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("strictly_local"));
+    let locked_strictly_local = effective_rank
+        .as_ref()
+        .is_some_and(|r| r.as_ref().is_ok_and(|&rank| rank >= 2));
+    let invalid_egress_clamped = effective_rank.as_ref().is_some_and(Result::is_err);
     let reason = if locked_strictly_local {
         "locked strictly_local by policy.lock.json"
+    } else if invalid_egress_clamped {
+        "clamped by non-canonical egress_mode in policy.lock.json"
+    } else if floor_only_strict {
+        "clamped by policy.lock.json parent_controls_floor"
     } else if on_disk && constitution.scip_sensitivity == Some(Sensitivity::LocalOnly) {
         "explicit"
     } else {
-        let hint = if locked_egress.is_some() {
+        let hint = if lock_opt.is_some() {
             LOCAL_ONLY_LOCKED_REMEDIATION
         } else if fs::symlink_metadata(workspace.join("_genesis/maintainers.toml")).is_ok() {
             LOCAL_ONLY_TEAM_REMEDIATION
@@ -586,7 +597,7 @@ mod tests {
         assert!(out.remediation.is_none());
 
         // A `strictly_local` parent floor with looser effective controls is flagged, and the
-        // visibility line reports what the read-time ceiling actually does.
+        // visibility line reports fail-closed `local_only` clamping per `ADR-20261225-3DE7CC`.
         let floor_ws = root.join("floor");
         fs::create_dir_all(&floor_ws).expect("mkdir");
         shareable.write_to_workspace_nofollow(&floor_ws).expect("constitution");
@@ -603,7 +614,13 @@ mod tests {
         let joined = out.detail_parts.join("; ");
         assert!(out.warn, "{joined}");
         assert!(joined.contains("policy_lock_floor=strictly_local_or_invalid"), "{joined}");
-        assert!(joined.contains("scip_sensitivity=shareable(visible under cloud_llm)"), "{joined}");
+        assert!(!joined.contains("follows effective_controls"), "{joined}");
+        assert!(
+            joined.contains(
+                "scip_sensitivity=local_only(clamped by policy.lock.json parent_controls_floor; hidden under cloud_llm)"
+            ),
+            "{joined}"
+        );
         assert_eq!(out.remediation.as_deref(), Some(LOCK_FLOOR_INCONSISTENT_REMEDIATION));
 
         let _ = fs::remove_dir_all(&root);
@@ -976,6 +993,115 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&lock_path).expect("read lockfile after"),
             EMBEDDED_TOOLCHAINS_LOCK_JSON
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc05_distinguishes_invalid_effective_egress_and_preserves_first_warning_remediation() {
+        use cortex_core::policy_ratchet::{
+            PolicyControls, PolicyTemplateKind, compute_policy_lock_with_parent_floor,
+            write_policy_lock_nofollow,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-doc05-egress-{}", &nonce[..12]));
+        let ws = root.join("ws");
+        let ch = root.join("ch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        fs::set_permissions(&ch, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Any non-canonical/unrecognized `effective_controls.egress_mode` (`"STRICTLY_LOCAL"`,
+        //    `"CLOUD_LLM"`, `"bogus"`) with `scip_sensitivity: shareable` warns about invalid
+        //    effective egress (`LOCK_EGRESS_INVALID_REMEDIATION`) and reports fail-closed clamping
+        //    without ever blaming `parent_controls_floor` or falling through to `"default"`.
+        let mut shareable_doc = cortex_core::policy_ratchet::build_constitution_from_template(
+            PolicyTemplateKind::Balanced,
+            Some("demo/app"),
+        );
+        shareable_doc.scip_sensitivity = Some(Sensitivity::Shareable);
+        shareable_doc.write_to_workspace_nofollow(&ws).unwrap();
+        for bad_mode in ["STRICTLY_LOCAL", "CLOUD_LLM", "bogus"] {
+            let mut bad_eff = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+            bad_eff.egress_mode = bad_mode.to_string();
+            let bad_lock =
+                compute_policy_lock_with_parent_floor(&ws, &bad_eff, &[], None).unwrap();
+            write_policy_lock_nofollow(&ws, &bad_lock).unwrap();
+            let mut out_bad = Doc05AdvisoryOutcome::default();
+            inspect_scip_sensitivity_advisory(&ws, &mut out_bad);
+            assert!(out_bad.warn, "mode={bad_mode}");
+            assert_eq!(
+                out_bad.remediation.as_deref(),
+                Some(LOCK_EGRESS_INVALID_REMEDIATION),
+                "mode={bad_mode}"
+            );
+            let joined_bad = out_bad.detail_parts.join("; ");
+            assert!(
+                joined_bad.contains("policy_lock_egress=invalid("),
+                "mode={bad_mode}: expected invalid effective egress warning, got: {joined_bad}"
+            );
+            assert!(
+                joined_bad.contains("clamped by non-canonical egress_mode in policy.lock.json"),
+                "mode={bad_mode}: expected non-canonical clamping reason, got: {joined_bad}"
+            );
+            assert!(
+                !joined_bad.contains("policy_lock_floor=")
+                    && !joined_bad.contains("(default;")
+                    && !joined_bad.contains("locked strictly_local by policy.lock.json"),
+                "mode={bad_mode}: must not blame parent_controls_floor, say default, or contradict warning: {joined_bad}"
+            );
+        }
+
+        // 1b. Canonical `"cloud_llm"` effective_controls + invalid `"bogus"` parent_controls_floor
+        //     warns via `LOCK_FLOOR_INCONSISTENT_REMEDIATION` and reports floor-clamped `local_only`.
+        let cloud_eff = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let mut bad_floor = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        bad_floor.egress_mode = "bogus".to_string();
+        let bad_floor_lock =
+            compute_policy_lock_with_parent_floor(&ws, &cloud_eff, &[], Some(&bad_floor)).unwrap();
+        write_policy_lock_nofollow(&ws, &bad_floor_lock).unwrap();
+        let mut out_floor = Doc05AdvisoryOutcome::default();
+        inspect_scip_sensitivity_advisory(&ws, &mut out_floor);
+        assert!(out_floor.warn);
+        assert_eq!(
+            out_floor.remediation.as_deref(),
+            Some(LOCK_FLOOR_INCONSISTENT_REMEDIATION)
+        );
+        let joined_floor = out_floor.detail_parts.join("; ");
+        assert!(
+            joined_floor.contains("policy_lock_floor=strictly_local_or_invalid(")
+                && joined_floor.contains(
+                    "scip_sensitivity=local_only(clamped by policy.lock.json parent_controls_floor; hidden under cloud_llm)"
+                ),
+            "expected floor-clamped local_only advisory, got: {joined_floor}"
+        );
+
+        // 2. When `LOCK_FLOOR_INCONSISTENT_REMEDIATION` already triggered `warn == true`, a later
+        //    warning (such as stale SCIP index) must not overwrite the lock-floor remediation;
+        //    when the first warning carried `remediation: None`, a later warning fills it in.
+        let mut out_preserve = Doc05AdvisoryOutcome::default();
+        out_preserve.record_warning("first_warn".into(), Some(LOCK_FLOOR_INCONSISTENT_REMEDIATION));
+        out_preserve.record_warning(
+            "scip_index=stale(indexed=aaaa, head=bbbb, indexed_at=t)".into(),
+            Some("SCIP index is stale relative to Git HEAD; refresh with `cortex scip index`."),
+        );
+        assert_eq!(
+            out_preserve.remediation.as_deref(),
+            Some(LOCK_FLOOR_INCONSISTENT_REMEDIATION)
+        );
+
+        let mut out_fill = Doc05AdvisoryOutcome::default();
+        out_fill.record_warning("scip_sensitivity=unreadable(err)".into(), None);
+        out_fill.record_warning(
+            "scip_index=stale(indexed=aaaa, head=bbbb, indexed_at=t)".into(),
+            Some("SCIP index is stale relative to Git HEAD; refresh with `cortex scip index`."),
+        );
+        assert_eq!(
+            out_fill.remediation.as_deref(),
+            Some("SCIP index is stale relative to Git HEAD; refresh with `cortex scip index`.")
         );
 
         let _ = fs::remove_dir_all(&root);

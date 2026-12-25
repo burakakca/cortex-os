@@ -252,9 +252,7 @@ impl CortexCoreBackend {
                     guard.get(&cache_key).map(|c| {
                         let ceiling = effective_repo_scip_ceiling(
                             Some(&c.effective_constitution),
-                            c.policy_lock
-                                .as_ref()
-                                .map(|l| l.effective_controls.egress_mode.as_str()),
+                            c.policy_lock.as_ref(),
                         );
                         (c.policy_lock.clone(), ceiling)
                     })
@@ -305,9 +303,7 @@ impl CortexCoreBackend {
         };
         let verified_ceiling = effective_repo_scip_ceiling(
             Some(&repo_constitution),
-            lock_opt
-                .as_ref()
-                .map(|l| l.effective_controls.egress_mode.as_str()),
+            lock_opt.as_ref(),
         );
         if let Some(ref fp_b) = fp_before
             && let Ok(personal_opt) = PersonalProfile::load_for_cortex_home_nofollow(&cortex_home)
@@ -351,10 +347,7 @@ impl CortexCoreBackend {
             self.load_verified_workspace_bundle_full(workspace_root, egress_mode_opt, false)?;
         Ok(effective_repo_scip_ceiling(
             Some(&bundle.effective_constitution),
-            bundle
-                .policy_lock
-                .as_ref()
-                .map(|l| l.effective_controls.egress_mode.as_str()),
+            bundle.policy_lock.as_ref(),
         ))
     }
 
@@ -491,9 +484,7 @@ impl CortexCoreBackend {
             let (constitution, policy_lock) = (bundle.effective_constitution, bundle.policy_lock);
             let repo_ceiling = effective_repo_scip_ceiling(
                 Some(&constitution),
-                policy_lock
-                    .as_ref()
-                    .map(|l| l.effective_controls.egress_mode.as_str()),
+                policy_lock.as_ref(),
             );
             let code_pool_opt =
                 if egress_mode != "strictly_local" && repo_ceiling == Sensitivity::LocalOnly {

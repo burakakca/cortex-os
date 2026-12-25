@@ -556,9 +556,7 @@ impl CortexCoreBackend {
                 (bundle.effective_constitution, bundle.policy_lock, bundle.packs);
             let repo_ceiling = effective_repo_scip_ceiling(
                 Some(&constitution),
-                policy_lock
-                    .as_ref()
-                    .map(|l| l.effective_controls.egress_mode.as_str()),
+                policy_lock.as_ref(),
             );
             let repo_policy = policy_lock
                 .as_ref()

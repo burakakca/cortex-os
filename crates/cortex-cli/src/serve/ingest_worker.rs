@@ -54,6 +54,25 @@ pub(super) fn has_non_empty_origin_trace(origin: Option<&str>) -> bool {
     origin.map(str::trim).is_some_and(|s| !s.is_empty())
 }
 
+/// Shared single source of truth determining whether a single [`UGateIngestOutcome`] counts
+/// as an accepted staging/corroboration/escalation across both daemon RPC tallying and local
+/// CLI fallback accounting.
+pub(crate) fn is_ugate_outcome_accepted(oc: &UGateIngestOutcome) -> bool {
+    oc.stage_error.is_none()
+        && oc.conflict_suppression.is_none()
+        && matches!(
+            (&oc.decision, &oc.shadow_outcome),
+            (
+                UGateV2Decision::ShadowStage { .. },
+                Some(
+                    ShadowUpsertOutcome::Inserted { .. }
+                        | ShadowUpsertOutcome::Corroborated { .. }
+                        | ShadowUpsertOutcome::PromotedToHitl { .. }
+                ),
+            ) | (UGateV2Decision::EscalateConflict { .. }, None)
+        )
+}
+
 /// Tally per-sentence U-Gate v2 outcomes into [`IngestTranscriptResponse`] counters.
 pub(crate) fn tally_ugate_outcomes(
     outcomes: &[UGateIngestOutcome],
@@ -64,6 +83,15 @@ pub(crate) fn tally_ugate_outcomes(
         resp.shadow_q8_decode_skips = resp
             .shadow_q8_decode_skips
             .saturating_add(oc.shadow_q8_decode_skips);
+        if is_ugate_outcome_accepted(oc) {
+            resp.accepted_count += 1;
+            match &oc.decision {
+                UGateV2Decision::ShadowStage { .. } => resp.shadow_staged += 1,
+                UGateV2Decision::EscalateConflict { .. } => resp.escalated_conflict += 1,
+                UGateV2Decision::DropNoise { .. } | UGateV2Decision::DropDuplicate { .. } => {}
+            }
+            continue;
+        }
         match &oc.decision {
             UGateV2Decision::DropNoise { reason, .. } => {
                 resp.dropped_count += 1;
@@ -80,61 +108,36 @@ pub(crate) fn tally_ugate_outcomes(
                 resp.duplicate_dropped += 1;
             }
             UGateV2Decision::ShadowStage { .. } => {
+                resp.dropped_count += 1;
                 if oc.stage_error.is_some() {
-                    resp.dropped_count += 1;
                     resp.shadow_stage_errors += 1;
-                } else {
-                    match oc.shadow_outcome {
-                        Some(ShadowUpsertOutcome::SubagentQuarantined) => {
-                            resp.dropped_count += 1;
-                            resp.subagent_quarantined += 1;
-                        }
-                        Some(ShadowUpsertOutcome::DuplicateSameSession { .. }) => {
-                            resp.dropped_count += 1;
-                            resp.duplicate_dropped += 1;
-                        }
-                        Some(ShadowUpsertOutcome::SkippedCapFull) | None => {
-                            resp.dropped_count += 1;
-                        }
-                        Some(
-                            ShadowUpsertOutcome::Inserted { .. }
-                            | ShadowUpsertOutcome::Corroborated { .. }
-                            | ShadowUpsertOutcome::PromotedToHitl { .. },
-                        ) => {
-                            resp.accepted_count += 1;
-                            resp.shadow_staged += 1;
-                        }
-                    }
+                } else if matches!(oc.shadow_outcome, Some(ShadowUpsertOutcome::SubagentQuarantined))
+                {
+                    resp.subagent_quarantined += 1;
+                } else if matches!(
+                    oc.shadow_outcome,
+                    Some(ShadowUpsertOutcome::DuplicateSameSession { .. })
+                ) {
+                    resp.duplicate_dropped += 1;
                 }
             }
             UGateV2Decision::EscalateConflict { .. } => {
+                resp.dropped_count += 1;
                 if oc.stage_error.is_some() {
-                    resp.dropped_count += 1;
                     resp.shadow_stage_errors += 1;
-                } else {
-                    match (oc.shadow_outcome.as_ref(), oc.conflict_suppression) {
-                        (Some(ShadowUpsertOutcome::SubagentQuarantined), _) => {
-                            resp.dropped_count += 1;
-                            resp.subagent_quarantined += 1;
-                        }
-                        (_, Some(supp)) => {
-                            resp.dropped_count += 1;
-                            if matches!(
-                                supp,
-                                ConflictSuppressionReason::ExistingPending
-                                    | ConflictSuppressionReason::AlreadyVerified
-                            ) {
-                                resp.duplicate_dropped += 1;
-                            }
-                        }
-                        (None, None) => {
-                            resp.accepted_count += 1;
-                            resp.escalated_conflict += 1;
-                        }
-                        (Some(_), None) => {
-                            resp.dropped_count += 1;
-                        }
-                    }
+                } else if matches!(
+                    oc.shadow_outcome,
+                    Some(ShadowUpsertOutcome::SubagentQuarantined)
+                ) {
+                    resp.subagent_quarantined += 1;
+                } else if matches!(
+                    oc.conflict_suppression,
+                    Some(
+                        ConflictSuppressionReason::ExistingPending
+                            | ConflictSuppressionReason::AlreadyVerified
+                    )
+                ) {
+                    resp.duplicate_dropped += 1;
                 }
             }
         }
@@ -532,13 +535,10 @@ pub(crate) fn exec_ingest_transcript_impl(
             .iter()
             .filter(|t| cortex_core::is_ingestible_transcript_turn(&t.role))
             .count();
-        let delta_bytes_scanned = if matches!(
-            delta.format,
-            cortex_core::GeminiTranscriptFormat::JsonLines
-        ) {
-            delta.next_watermark.saturating_sub(delta.previous_watermark)
+        let delta_bytes_scanned = if delta.was_reset {
+            delta.next_watermark
         } else {
-            0
+            delta.next_watermark.saturating_sub(delta.previous_watermark)
         };
         let mut resp = IngestTranscriptResponse {
             watermarked_offset: delta.next_watermark,
@@ -1469,6 +1469,83 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "aborted cooldown scan must NOT commit transcript watermark"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_gemini_session_json_assistant_only_delta_reports_no_user_utterances() {
+        use cortex_core::tensor::MODEL_ID_CANDLE_F16;
+        use cortex_core::{E5_HIDDEN_SIZE, Embedder};
+
+        #[derive(Debug)]
+        struct SimpleNeuralEmbedder;
+        impl Embedder for SimpleNeuralEmbedder {
+            fn model_id(&self) -> &'static str {
+                MODEL_ID_CANDLE_F16
+            }
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn embed_query(&self, _query: &str) -> Vec<f32> {
+                vec![0.0f32; E5_HIDDEN_SIZE]
+            }
+            fn embed_passage(&self, _title: &str, _body: &str) -> Vec<f32> {
+                vec![0.0f32; E5_HIDDEN_SIZE]
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "cx_ingest_gem_session_json_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let gem_json = home.join(".gemini/tmp/proj-hash/chats/session-2026-12-25.json");
+        std::fs::create_dir_all(gem_json.parent().unwrap()).unwrap();
+        std::fs::write(
+            &gem_json,
+            r#"{"sessionId":"gem-sess-1","messages":[{"type":"gemini","content":"assistant reply only"}]}"#,
+        )
+        .unwrap();
+
+        let eng = Arc::new(
+            CortexEngine::open_in_memory_with_embedder(Arc::new(SimpleNeuralEmbedder)).unwrap(),
+        );
+        let backend = crate::serve::CortexCoreBackend::with_now_iso(
+            Arc::clone(&eng),
+            "2026-12-25T12:00:00Z",
+        )
+        .with_home_dir(&home);
+        let req = crate::ipc::IngestTranscriptRequest {
+            namespace: Some("ws:gem-session-json".to_string()),
+            transcript_path: gem_json.to_string_lossy().into_owned(),
+            conversation_id: "gem-sess-1".to_string(),
+            harness: None,
+            async_ack: false,
+        };
+
+        let first = backend
+            .exec_ingest_transcript(Some(&ws), "ws:gem-session-json", None, &req)
+            .expect("first assistant-only turn");
+        assert_eq!(first.parsed_utterances, 0);
+        assert_eq!(first.delta_bytes_scanned, 1);
+        assert_eq!(
+            crate::commands::memory::classify_synced_ipc_detail(&first),
+            "no_user_utterances"
+        );
+
+        let second = backend
+            .exec_ingest_transcript(Some(&ws), "ws:gem-session-json", None, &req)
+            .expect("unchanged re-poll");
+        assert_eq!(second.parsed_utterances, 0);
+        assert_eq!(second.delta_bytes_scanned, 0);
+        assert_eq!(
+            crate::commands::memory::classify_synced_ipc_detail(&second),
+            "empty_delta"
         );
 
         let _ = std::fs::remove_dir_all(&root);
