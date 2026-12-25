@@ -1104,7 +1104,7 @@ Initial pool-1 decision.
     .unwrap();
     run_git(&ws, &["add", "docs/adr/ADR-20261215-700001.md"]);
     let solo_stamp = run_cortex_cmd(
-        &["adr", "stamp", "--staged", "--workspace", &ws_str],
+        &["adr", "stamp", "--staged", "--no-db", "--workspace", &ws_str],
         &home,
     );
     assert_eq!(exit_of(&solo_stamp), ExitCode::from(EXIT_OK));

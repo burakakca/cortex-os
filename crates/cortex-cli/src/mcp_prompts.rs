@@ -267,7 +267,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      1. Call `recall_context` and `cortex_steelman_challenge` first.\n\
                      2. Write `docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter.\n\
                      3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health`) to verify schema and codebase-reality hygiene.\n\
-                     4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (and `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` when stamping without `--db`) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
+                     4. Provide `cortex adr stamp --staged` (add `--no-db` strictly for stateless Git-only co-signing without a local DB; or hand off `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` for non-Markdown decisions) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
                 )
             } else {
                 format!(
@@ -276,7 +276,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      1. Call `recall_context` and `cortex_steelman_challenge` first; use the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) returned by `cortex_steelman_challenge`, or run read-only `cortex adr new-id`.\n\
                      2. Write `docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter.\n\
                      3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health`) to verify schema and codebase-reality hygiene.\n\
-                     4. Provide `cortex adr stamp --staged --db ~/.cortex/cortex.sqlite` (and `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` when stamping without `--db`) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
+                     4. Provide `cortex adr stamp --staged` (add `--no-db` strictly for stateless Git-only co-signing without a local DB; or hand off `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` for non-Markdown decisions) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
                 )
             };
             ("Draft a PROVISIONAL ADR under docs/adr/", body)
@@ -351,7 +351,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      2. Call `recall_context` for the draft's target subsystem and referenced ADRs to verify active, amended, contested, and revoked precedents within egress visibility.\n\
                      3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/conflict/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health --json`) to verify frontmatter hygiene, citations, and codebase reality.\n\
                      4. Critique both directions explicitly: (a) blind spots, unstated assumptions, reversibility hazards, and unaddressed conflicts in `{draft_path}`, and (b) stale, overdue, contested, or reality-drifted premises in prior ADRs.\n\
-                     5. Report severity-ranked findings and exact human `/dev/tty` handoff commands (`cortex adr stamp --staged --db ~/.cortex/cortex.sqlite`, `cortex adr amend`, or `cortex adr review`); never modify sealed `HUMAN_VERIFIED` ADRs or invoke mutating `cortex` CLI commands."
+                     5. Report severity-ranked findings and exact human `/dev/tty` handoff commands (`cortex adr stamp --staged`, `cortex adr amend`, or `cortex adr review`); never modify sealed `HUMAN_VERIFIED` ADRs or invoke mutating `cortex` CLI commands."
                 ),
             )
         }
@@ -388,13 +388,23 @@ mod tests {
         let omitted_text = omitted["messages"][0]["content"]["text"].as_str().unwrap();
         assert!(omitted_text.contains("suggested_adr_uid"), "{omitted_text}");
         assert!(omitted_text.contains("cortex adr new-id"), "{omitted_text}");
+        assert!(omitted_text.contains("cortex adr stamp --staged"), "{omitted_text}");
+        assert!(omitted_text.contains("--no-db"), "{omitted_text}");
+        assert!(
+            !omitted_text.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"),
+            "{omitted_text}"
+        );
 
         let explicit = render_mcp_prompt("cortex-adr-draft", &json!({ "topic": "Auth", "uid": "ADR-0042" }))
             .expect("explicit legacy uid succeeds");
-        assert!(explicit["messages"][0]["content"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("docs/adr/ADR-0042.md"));
+        let explicit_text = explicit["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(explicit_text.contains("docs/adr/ADR-0042.md"), "{explicit_text}");
+        assert!(explicit_text.contains("cortex adr stamp --staged"), "{explicit_text}");
+        assert!(explicit_text.contains("--no-db"), "{explicit_text}");
+        assert!(
+            !explicit_text.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"),
+            "{explicit_text}"
+        );
 
         let dated = render_mcp_prompt(
             "cortex-adr-draft",
@@ -429,6 +439,11 @@ mod tests {
         let text = ok["messages"][0]["content"]["text"].as_str().unwrap();
         assert!(text.contains("docs/adr/ADR-20261223-4A6AF8-boundary.md"));
         assert!(text.contains("cortex_steelman_challenge"));
+        assert!(text.contains("cortex adr stamp --staged"), "{text}");
+        assert!(
+            !text.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"),
+            "{text}"
+        );
 
         // Reject extra unknown keys (`additionalProperties: false`).
         let (code, _) = render_mcp_prompt(

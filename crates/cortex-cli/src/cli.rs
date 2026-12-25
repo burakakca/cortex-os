@@ -154,7 +154,7 @@ impl Commands {
     /// - `StatelessZeroDb`: strictly 0 `SqlitePool` opens AND 0 ML model loads (`ci-check`,
     ///   `synthesize-rule`, `doctor`, `calibrate`, `rules lint`, `rules pack list|verify|install|uninstall|sign`,
     ///   `toolchain`, `spec`, `devcontainer`, `service`, `serve --detach|--stop`,
-    ///   `adr lint`/`audit`/`add`/`stamp` without `--db`, and all tool/prompt/`--self-test` hooks).
+    ///   `adr lint`/`audit`/`add`/`stamp --no-db`, and all tool/prompt/`--self-test` hooks).
     /// - `SqliteOnlyZeroModel`: SQLite read/write allowed, strictly 0 ML model loads (`upgrade`,
     ///   `grant`, `audit`, `stats`, `tui --snapshot|--json`,
     ///   `consolidate --show-shadow|--dismiss-shadow`, `adr site`, `adr conflict`, `mcp-stdio`).
@@ -208,7 +208,7 @@ impl Commands {
                 CommandInitPolicy::SqliteOnlyZeroModel
             }
             Self::Adr(adr) => match &adr.action {
-                AdrSubcommand::Stamp { db: None, .. }
+                AdrSubcommand::Stamp { no_db: true, .. }
                 | AdrSubcommand::Review {
                     co_sign: true,
                     db: None,
@@ -232,7 +232,7 @@ impl Commands {
                 AdrSubcommand::Site { .. } | AdrSubcommand::Conflict(_) => {
                     CommandInitPolicy::SqliteOnlyZeroModel
                 }
-                AdrSubcommand::Stamp { db: Some(_), .. }
+                AdrSubcommand::Stamp { no_db: false, .. }
                 | AdrSubcommand::Review { .. }
                 | AdrSubcommand::Veto { .. }
                 | AdrSubcommand::Supersede { file: None, .. }
@@ -380,7 +380,7 @@ mod tests {
             &["cortex", "hook-pi", "before-agent"][..],
             &["cortex", "hook-pi", "pre-tool-use"][..],
             &["cortex", "hook-pi", "--self-test"][..],
-            &["cortex", "adr", "stamp", "--staged"][..],
+            &["cortex", "adr", "stamp", "--staged", "--no-db"][..],
             &["cortex", "adr", "health"][..],
             &["cortex", "adr", "health", "--strict", "--json"][..],
             &["cortex", "rules", "lint"][..],
@@ -634,6 +634,8 @@ mod tests {
         }
 
         for lazy_cmd in [
+            &["cortex", "adr", "stamp", "--staged"][..],
+            &["cortex", "adr", "stamp", "--staged", "--db", "/tmp/cortex.sqlite"][..],
             &["cortex", "reject", "mut-1", "--reason", "speculative"][..],
             &["cortex", "gc"][..],
             &["cortex", "ui", "--port", "0"][..],
@@ -1793,6 +1795,17 @@ mod tests {
             assert!(
                 Cli::try_parse_from(bad).is_err(),
                 "expected Clap parse failure for {bad:?}"
+            );
+        }
+
+        // `ADR-20261225-3CBE7C`: `--no-db` and `--db` on `adr stamp` are mutually exclusive in both orders.
+        for bad_stamp in [
+            &["cortex", "adr", "stamp", "--staged", "--no-db", "--db", "/tmp/cortex.sqlite"][..],
+            &["cortex", "adr", "stamp", "--staged", "--db", "/tmp/cortex.sqlite", "--no-db"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad_stamp).is_err(),
+                "expected Clap parse failure for conflicting flags {bad_stamp:?}"
             );
         }
     }

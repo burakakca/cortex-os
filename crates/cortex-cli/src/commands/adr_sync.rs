@@ -1,15 +1,18 @@
-//! Local `cortex adr stamp --staged --db` SQLite/HITL synchronization helper (`#2`).
+//! Local `cortex adr stamp --staged` SQLite/HITL synchronization helper (`#2`).
 //!
 //! Enforces `_genesis/maintainers.toml` M-of-N quorum, atomic `BEGIN IMMEDIATE` mutations, and
-//! `hitl_approvals` ledger recording so single-user `adr stamp --staged --db` can never bypass
+//! `hitl_approvals` ledger recording so single-user `adr stamp --staged` can never bypass
 //! multi-maintainer quorum or leave payloadless `MODIFY_CONSTITUTIONAL` approvals dangling.
 
 #![forbid(unsafe_code)]
 
 use super::adr_cmd::short_nonce_hex;
+pub(super) use super::adr_sync_guard::AdrSyncOutcome;
 use super::adr_sync_guard::{
-    CollisionVerdict, build_incoming_adr_snapshot, downgrade_existing_verified_node_on_tx,
-    evaluate_adr_stamp_collision_on_conn, finish_downgrade_post_commit, record_adr_sync_approvals,
+    CollisionVerdict, build_incoming_adr_snapshot, classify_adr_risk_flags,
+    downgrade_existing_verified_node_on_tx, evaluate_adr_stamp_collision_on_conn,
+    expire_stale_pending_promote_mutations, find_or_request_pending_promote_mutation,
+    finish_downgrade_post_commit, has_constitutional_risk_tag, record_adr_sync_approvals,
     sync_adr_links_and_meta_post_commit, verify_stamped_body_blake3,
 };
 use super::common::read_nofollow_utf8_bounded;
@@ -92,6 +95,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
         policy_lock_opt,
         allow_restamp,
     )
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,7 +110,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
     registry_opt: Option<&MaintainersRegistry>,
     policy_lock_opt: Option<&PolicyLockfile>,
     allow_restamp: bool,
-) -> Result<(), String> {
+) -> Result<AdrSyncOutcome, String> {
     let parsed = parse_markdown_adr(raw_md)?;
     let incoming = build_incoming_adr_snapshot(raw_md, md_full_path, Some(uid), false)?;
     let short_hex = short_nonce_hex();
@@ -199,6 +203,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
             node: NodeRecord,
             ts: String,
             audit_action: &'static str,
+            outcome: AdrSyncOutcome,
             mutation_id: String,
             verified_approvers: Vec<String>,
             verified_vetoers: Vec<String>,
@@ -235,9 +240,8 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
             CollisionVerdict::InsertNew => {
                 let eff_rev = incoming.reversibility.unwrap_or(Reversibility::TwoWayDoor);
                 let node_type = parsed.frontmatter.node_type.unwrap_or(NodeType::Decision);
-                let is_high_risk = eff_rev == Reversibility::OneWayDoor
-                    || node_type == NodeType::Axiom;
-                let is_constitutional = node_type == NodeType::Axiom;
+                let (is_high_risk, is_constitutional) =
+                    classify_adr_risk_flags(node_type, eff_rev, &incoming.risk_tags, None);
                 let (authorized, verified_approvers, verified_vetoers) =
                     eval_authority(is_high_risk, is_constitutional, false)?;
 
@@ -282,15 +286,12 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                     &promo_ts,
                 )
                 .map_err(|e| e.to_string())?;
-                record_adr_sync_approvals(
-                    &tx,
-                    &mutation_id,
-                    registry_opt,
-                    &verified_approvers,
-                    &parsed.frontmatter,
-                    verified_channel,
-                    &promo_ts,
-                )?;
+                if authorized || registry_opt.is_some() {
+                    record_adr_sync_approvals(
+                        &tx, &mutation_id, registry_opt, &verified_approvers,
+                        &parsed.frontmatter, verified_channel, &promo_ts,
+                    )?;
+                }
                 if !authorized {
                     tx.commit().map_err(|e| e.to_string())?;
                     PostCommitWork::None
@@ -327,6 +328,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                         node: updated,
                         ts: promo_ts,
                         audit_action: "ADR_SYNC_PROMOTE",
+                        outcome: AdrSyncOutcome::Promoted,
                         mutation_id,
                         verified_approvers,
                         verified_vetoers,
@@ -337,12 +339,12 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                 let eff_rev = incoming.reversibility.unwrap_or(existing.reversibility);
                 let eff_sens = incoming.sensitivity.unwrap_or(existing.sensitivity);
                 let node_type = parsed.frontmatter.node_type.unwrap_or(existing.node_type);
-                let is_high_risk = eff_rev == Reversibility::OneWayDoor
-                    || node_type == NodeType::Axiom
-                    || existing.reversibility == Reversibility::OneWayDoor
-                    || existing.node_type == NodeType::Axiom;
-                let is_constitutional =
-                    node_type == NodeType::Axiom || existing.node_type == NodeType::Axiom;
+                let (is_high_risk, is_constitutional) = classify_adr_risk_flags(
+                    node_type,
+                    eff_rev,
+                    &incoming.risk_tags,
+                    Some((existing.node_type, existing.reversibility)),
+                );
                 let (authorized, verified_approvers, verified_vetoers) =
                     eval_authority(is_high_risk, is_constitutional, false)?;
 
@@ -354,24 +356,31 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                         || existing.reversibility != eff_rev
                         || existing.sensitivity != eff_sens;
                     let target_node = if prov_changed {
-                        tx.execute(
-                            "UPDATE nodes
-                             SET title = ?3, body = ?4, reversibility = ?5, sensitivity = ?6,
-                                 valid_from = ?7, updated_at = ?7,
-                                 change_reason = 'local_adr_provisional_refresh'
-                             WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?8 AND epistemic_status = 'PROVISIONAL'",
-                            params![
-                                existing.namespace,
-                                existing.uid,
-                                incoming.title,
-                                incoming.canonical_body,
-                                eff_rev.as_str(),
-                                eff_sens.as_str(),
-                                promo_ts,
-                                existing.rev_seq,
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let updated_rows = tx
+                            .execute(
+                                "UPDATE nodes
+                                 SET title = ?3, body = ?4, reversibility = ?5, sensitivity = ?6,
+                                     valid_from = ?7, updated_at = ?7,
+                                     change_reason = 'local_adr_provisional_refresh'
+                                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?8 AND epistemic_status = 'PROVISIONAL'",
+                                params![
+                                    existing.namespace,
+                                    existing.uid,
+                                    incoming.title,
+                                    incoming.canonical_body,
+                                    eff_rev.as_str(),
+                                    eff_sens.as_str(),
+                                    promo_ts,
+                                    existing.rev_seq,
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if updated_rows != 1 {
+                            return Err(format!(
+                                "provisional ADR refresh updated {updated_rows} rows (expected 1)"
+                            ));
+                        }
+                        expire_stale_pending_promote_mutations(&tx, &existing.namespace, &existing.uid, None, &promo_ts)?;
                         get_node_by_namespace_and_uid(&tx, &existing.namespace, &existing.uid)
                             .map_err(|e| e.to_string())?
                             .ok_or_else(|| "refreshed provisional ADR node missing".to_string())?
@@ -379,27 +388,22 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                         existing
                     };
                     let mut_ts = monotonic_iso8601_after(&target_node.valid_from);
-                    request_hitl_mutation_for_namespace(
+                    let pending_id = find_or_request_pending_promote_mutation(
                         &tx,
                         &mutation_id,
                         &target_node.namespace,
                         &target_node.uid,
                         target_node.rev_seq,
-                        HitlAction::PromoteTeachRule,
+                        &verified_approvers,
+                        &parsed.frontmatter,
                         "local_human_adr_stamp",
                         "Local human developer stamped staged ADR via `cortex adr stamp --staged`",
                         &mut_ts,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    )?;
                     if registry_opt.is_some() {
                         record_adr_sync_approvals(
-                            &tx,
-                            &mutation_id,
-                            registry_opt,
-                            &verified_approvers,
-                            &parsed.frontmatter,
-                            verified_channel,
-                            &mut_ts,
+                            &tx, &pending_id, registry_opt, &verified_approvers,
+                            &parsed.frontmatter, verified_channel, &mut_ts,
                         )?;
                     }
                     tx.commit().map_err(|e| e.to_string())?;
@@ -433,6 +437,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                             "failed approving staged ADR promotion (affected {approved} rows)"
                         ));
                     }
+                    expire_stale_pending_promote_mutations(&tx, &existing.namespace, &existing.uid, Some(&mutation_id), &promo_ts)?;
                     let updated_rows = tx
                         .execute(
                             "UPDATE nodes
@@ -468,6 +473,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                         node: updated,
                         ts: promo_ts,
                         audit_action: "ADR_SYNC_PROMOTE",
+                        outcome: AdrSyncOutcome::Promoted,
                         mutation_id,
                         verified_approvers,
                         verified_vetoers,
@@ -513,7 +519,8 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                             &existing_amends,
                         ));
                 let is_constitutional = existing.node_type == NodeType::Axiom
-                    || parsed.frontmatter.node_type == Some(NodeType::Axiom);
+                    || parsed.frontmatter.node_type == Some(NodeType::Axiom)
+                    || has_constitutional_risk_tag(&incoming.risk_tags);
                 let (authorized, verified_approvers, verified_vetoers) =
                     match eval_authority(true, is_constitutional, existing_epistemic_differs) {
                         Ok(tuple) => tuple,
@@ -550,7 +557,8 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                                 err_msg.clone(),
                                 veto_signers,
                                 Some(err_msg),
-                            );
+                            )
+                            .map(|()| AdrSyncOutcome::DowngradedPendingQuorum);
                         }
                     };
                 if !authorized {
@@ -648,6 +656,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                         node: updated,
                         ts: mod_ts,
                         audit_action: "ADR_SYNC_REFRESH",
+                        outcome: AdrSyncOutcome::Refreshed,
                         mutation_id,
                         verified_approvers,
                         verified_vetoers,
@@ -658,7 +667,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
     };
 
     match post_work {
-        PostCommitWork::None => Ok(()),
+        PostCommitWork::None => Ok(AdrSyncOutcome::PendingQuorum),
         PostCommitWork::LinksAndMetaOnly {
             node,
             verified_approvers,
@@ -696,13 +705,16 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                     }),
                     &ts,
                 )?;
+                Ok(AdrSyncOutcome::Refreshed)
+            } else {
+                Ok(AdrSyncOutcome::Unchanged)
             }
-            Ok(())
         }
         PostCommitWork::UpsertLive {
             node,
             ts,
             audit_action,
+            outcome,
             mutation_id,
             verified_approvers,
             verified_vetoers,
@@ -741,7 +753,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                 }),
                 &ts,
             )?;
-            Ok(())
+            Ok(outcome)
         }
         PostCommitWork::DowngradeEvict {
             node,
@@ -762,7 +774,8 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
             reason,
             vetoers,
             return_err,
-        ),
+        )
+        .map(|()| AdrSyncOutcome::DowngradedPendingQuorum),
     }
 }
 
@@ -968,6 +981,517 @@ veto_roles = [\"security\"]
         )
         .expect_err("solo workspace with lock quorum 2 must fail closed");
         assert!(err_solo.contains("POLICY_TAMPER_DETECTED"), "{err_solo}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pending_quorum_retry_reuses_pending_mutation_and_reports_sync_outcomes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cx-adr-sync-outcomes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(ws.join("docs/adr")).unwrap();
+        assert!(Command::new("git").current_dir(&ws).args(["init", "-q"]).status().unwrap().success());
+
+        let (alice_k, alice_pub) = gen_key(&tmp, "alice");
+        let (bob_k, bob_pub) = gen_key(&tmp, "bob");
+        fs::write(
+            ws.join("_genesis/maintainers.toml"),
+            format!(
+                "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 2\n\n[[maintainers]]\nid = \"alice\"\nrole = \"architect\"\npubkey = \"{alice_pub}\"\n\n[[maintainers]]\nid = \"bob\"\nrole = \"security\"\npubkey = \"{bob_pub}\"\n"
+            ),
+        )
+        .unwrap();
+        let reg = MaintainersRegistry::load_from_workspace_nofollow(&ws)
+            .unwrap()
+            .expect("maintainers loaded");
+
+        let db_path = tmp.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let ns = "ws:pending-quorum-outcomes";
+        let md_path = ws.join("docs/adr/ADR-20261225-000001.md");
+
+        let draft = "---\nuid: ADR-20261225-000001\ntitle: Team Quorum Test\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: shareable\n---\n\nInitial team decision.\n";
+        let (signed_alice, _, _) = stamp_markdown_document_with_sig(
+            draft,
+            "docs/adr/ADR-20261225-000001.md",
+            "2026-12-25T10:00:00Z",
+            Some("alice"),
+            Some(&alice_k),
+        )
+        .unwrap();
+
+        // 1. First 1/2 sync stages PROVISIONAL (`PendingQuorum`) with 1 PENDING mutation.
+        let o1 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &signed_alice,
+            "ADR-20261225-000001",
+            ns,
+            "2026-12-25T10:00:01Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .expect("1/2 sync succeeds");
+        assert_eq!(o1, AdrSyncOutcome::PendingQuorum);
+
+        // 2. Retrying 1/2 sync reuses the existing PENDING mutation (zero duplicate PENDING rows).
+        let o2 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &signed_alice,
+            "ADR-20261225-000001",
+            ns,
+            "2026-12-25T10:00:02Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .expect("1/2 retry succeeds");
+        assert_eq!(o2, AdrSyncOutcome::PendingQuorum);
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let pending_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_hitl_mutations WHERE target_namespace = ?1 AND target_uid = 'ADR-20261225-000001' AND status = 'PENDING'",
+                    params![ns],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending_count, 1, "1/N retry must reuse PENDING mutation, not duplicate it");
+        }
+
+        // 2b. Bound-frontmatter edit (`exclude_path_globs`) signed only by Bob clears Alice's sig ->
+        //     must expire Alice's PENDING mutation and open a fresh PENDING mutation with ONLY Bob!
+        let edited_bound = signed_alice.replace(
+            "sensitivity: shareable\n",
+            "sensitivity: shareable\nexclude_path_globs:\n  - \"crates/excluded/**\"\n",
+        );
+        let (signed_bob_only, _, _) = stamp_markdown_document_with_sig(
+            &edited_bound,
+            "docs/adr/ADR-20261225-000001.md",
+            "2026-12-25T10:00:30Z",
+            Some("bob"),
+            Some(&bob_k),
+        )
+        .unwrap();
+        let o2b = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &signed_bob_only,
+            "ADR-20261225-000001",
+            ns,
+            "2026-12-25T10:00:31Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .expect("1/2 rotated-signer sync succeeds");
+        assert_eq!(o2b, AdrSyncOutcome::PendingQuorum);
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let pending_ids: Vec<String> = conn
+                .prepare("SELECT mutation_id FROM pending_hitl_mutations WHERE target_namespace = ?1 AND target_uid = 'ADR-20261225-000001' AND status = 'PENDING'")
+                .unwrap()
+                .query_map(params![ns], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(pending_ids.len(), 1, "old PENDING row must be expired on signer rotation");
+            let approvals =
+                cortex_core::db::list_hitl_approvals_for_mutation(&conn, &pending_ids[0]).unwrap();
+            let reviewers: Vec<&str> = approvals.iter().map(|a| a.reviewer_id.as_str()).collect();
+            assert_eq!(reviewers, vec!["bob"], "stale Alice approval must not contaminate rotated PENDING mutation");
+        }
+
+        // 3. Alice co-signs Bob's bound version (2/2) -> Promoted, 0 orphaned PENDING rows, repeat -> Unchanged.
+        let (signed_both, _, _) = stamp_markdown_document_with_sig(
+            &signed_bob_only,
+            "docs/adr/ADR-20261225-000001.md",
+            "2026-12-25T10:01:00Z",
+            Some("alice"),
+            Some(&alice_k),
+        )
+        .unwrap();
+        let o3 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &signed_both,
+            "ADR-20261225-000001",
+            ns,
+            "2026-12-25T10:01:01Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .expect("2/2 sync promotes");
+        assert_eq!(o3, AdrSyncOutcome::Promoted);
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let remaining_pending: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_hitl_mutations WHERE target_namespace = ?1 AND target_uid = 'ADR-20261225-000001' AND status = 'PENDING'",
+                    params![ns],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining_pending, 0, "promotion must expire all prior PENDING rows");
+        }
+
+        let o4 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &signed_both,
+            "ADR-20261225-000001",
+            ns,
+            "2026-12-25T10:01:02Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .expect("idempotent repeat succeeds");
+        assert_eq!(o4, AdrSyncOutcome::Unchanged);
+
+        // 3b. Meta-only `--allow-restamp` (2/2) -> Refreshed; core `--allow-restamp` (2/2) -> Refreshed.
+        let meta_edited = signed_both.replace(
+            "sensitivity: shareable\n",
+            "sensitivity: shareable\nassumptions:\n  - \"Both maintainers verified.\"\n",
+        );
+        let (meta_alice, _, _) = stamp_markdown_document_with_sig(
+            &meta_edited,
+            "docs/adr/ADR-20261225-000001.md",
+            "2026-12-25T10:01:20Z",
+            Some("alice"),
+            Some(&alice_k),
+        )
+        .unwrap();
+        let (meta_both, _, _) = stamp_markdown_document_with_sig(
+            &meta_alice,
+            "docs/adr/ADR-20261225-000001.md",
+            "2026-12-25T10:01:21Z",
+            Some("bob"),
+            Some(&bob_k),
+        )
+        .unwrap();
+        let o4b = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &meta_both,
+            "ADR-20261225-000001",
+            ns,
+            "2026-12-25T10:01:22Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            true,
+        )
+        .expect("meta-only restamp succeeds");
+        assert_eq!(o4b, AdrSyncOutcome::Refreshed);
+
+        let core_edited = meta_both.replace("Initial team decision.", "Core refreshed decision.");
+        let (core_alice, _, _) = stamp_markdown_document_with_sig(
+            &core_edited,
+            "docs/adr/ADR-20261225-000001.md",
+            "2026-12-25T10:01:30Z",
+            Some("alice"),
+            Some(&alice_k),
+        )
+        .unwrap();
+        let (core_both, _, _) = stamp_markdown_document_with_sig(
+            &core_alice,
+            "docs/adr/ADR-20261225-000001.md",
+            "2026-12-25T10:01:31Z",
+            Some("bob"),
+            Some(&bob_k),
+        )
+        .unwrap();
+        let o4c = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &core_both,
+            "ADR-20261225-000001",
+            ns,
+            "2026-12-25T10:01:32Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            true,
+        )
+        .expect("core restamp succeeds");
+        assert_eq!(o4c, AdrSyncOutcome::Refreshed);
+
+        // 4. Modified --allow-restamp with only Alice (1/2) -> DowngradedPendingQuorum (`H8`).
+        let edited = core_both.replace("Core refreshed decision.", "Revised team decision.");
+        let (restamped_alice, _, _) = stamp_markdown_document_with_sig(
+            &edited,
+            "docs/adr/ADR-20261225-000001.md",
+            "2026-12-25T10:02:00Z",
+            Some("alice"),
+            Some(&alice_k),
+        )
+        .unwrap();
+        let o5 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &restamped_alice,
+            "ADR-20261225-000001",
+            ns,
+            "2026-12-25T10:02:01Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            true,
+        )
+        .expect("under-quorum allow-restamp downgrades");
+        assert_eq!(o5, AdrSyncOutcome::DowngradedPendingQuorum);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn constitutional_risk_tag_elevates_two_way_door_quorum_in_adr_sync() {
+        let tmp = std::env::temp_dir().join(format!("cx-const-tag-quorum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let (alice_k, alice_pub) = gen_key(&tmp, "alice");
+        let (bob_k, bob_pub) = gen_key(&tmp, "bob");
+        let reg = MaintainersRegistry::from_toml_str(&format!(
+            "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 2\n\n[[maintainers]]\nid = \"alice\"\nrole = \"architect\"\npubkey = \"{alice_pub}\"\n\n[[maintainers]]\nid = \"bob\"\nrole = \"security\"\npubkey = \"{bob_pub}\"\n"
+        ))
+        .unwrap();
+        let db = tmp.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db, None, None, None, 2).unwrap();
+        let ns = "const-tag-ns";
+        let md_path = tmp.join("docs/adr/ADR-20261225-000002.md");
+        fs::create_dir_all(md_path.parent().unwrap()).unwrap();
+        let raw = "---\nuid: \"ADR-20261225-000002\"\ntitle: \"Constitutional Tagged Decision\"\nreversibility: two_way_door\nrisk_tags:\n  - constitutional\n---\n\nConstitutional guard decision.\n";
+
+        // 1/2 must stay PendingQuorum because `risk_tags: [constitutional]` elevates quorum to `quorum_one_way_door = 2`.
+        let (s1, _, _) = stamp_markdown_document_with_sig(
+            raw,
+            "docs/adr/ADR-20261225-000002.md",
+            "2026-12-25T11:00:00Z",
+            Some("alice"),
+            Some(&alice_k),
+        )
+        .unwrap();
+        let o1 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &s1,
+            "ADR-20261225-000002",
+            ns,
+            "2026-12-25T11:00:01Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(o1, AdrSyncOutcome::PendingQuorum);
+
+        // 2/2 promotes to HUMAN_VERIFIED.
+        let (s2, _, _) = stamp_markdown_document_with_sig(
+            &s1,
+            "docs/adr/ADR-20261225-000002.md",
+            "2026-12-25T11:00:05Z",
+            Some("bob"),
+            Some(&bob_k),
+        )
+        .unwrap();
+        let o2 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &s2,
+            "ADR-20261225-000002",
+            ns,
+            "2026-12-25T11:00:06Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(o2, AdrSyncOutcome::Promoted);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pending_promote_mutation_reuse_expires_non_sshsig_supersedes_and_older_rev_rows() {
+        let tmp =
+            std::env::temp_dir().join(format!("cx-pending-mut-hardening-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let (alice_k, alice_pub) = gen_key(&tmp, "alice");
+        let (_bob_k, bob_pub) = gen_key(&tmp, "bob");
+        let reg = MaintainersRegistry::from_toml_str(&format!(
+            "version = \"1\"\nquorum_one_way_door = 2\n\n[[maintainers]]\nid = \"alice\"\nrole = \"architect\"\npubkey = \"{alice_pub}\"\n\n[[maintainers]]\nid = \"bob\"\nrole = \"security\"\npubkey = \"{bob_pub}\"\n"
+        ))
+        .unwrap();
+        let db = tmp.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db, None, None, None, 2).unwrap();
+        let ns = "pending-mut-ns";
+        let uid = "ADR-20261225-000003";
+        let md_path = tmp.join("docs/adr/ADR-20261225-000003.md");
+        fs::create_dir_all(md_path.parent().unwrap()).unwrap();
+        let raw = "---\nuid: \"ADR-20261225-000003\"\ntitle: \"Pending Mutation Guard\"\nreversibility: one_way_door\n---\n\nInitial body.\n";
+        let (s1, _, _) = stamp_markdown_document_with_sig(
+            raw,
+            "docs/adr/ADR-20261225-000003.md",
+            "2026-12-25T12:00:00Z",
+            Some("alice"),
+            Some(&alice_k),
+        )
+        .unwrap();
+        let o1 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &s1,
+            uid,
+            ns,
+            "2026-12-25T12:00:01Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(o1, AdrSyncOutcome::PendingQuorum);
+
+        // 1. Attach a `webauthn_verified` approval to the existing PENDING row, then edit bound
+        //    frontmatter (`assumptions`) while keeping body/title identical -> old row MUST expire.
+        let (orig_id, rev_seq): (String, i64) = {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let (id, rev): (String, i64) = conn
+                .query_row(
+                    "SELECT mutation_id, target_rev_seq FROM pending_hitl_mutations WHERE target_namespace = ?1 AND target_uid = ?2 AND status = 'PENDING'",
+                    params![ns, uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            cortex_core::db::record_hitl_approval(
+                &conn,
+                &id,
+                "bob",
+                "webauthn_verified",
+                None,
+                "2026-12-25T12:00:02Z",
+            )
+            .unwrap();
+            (id, rev)
+        };
+        let meta_edited = raw.replace(
+            "reversibility: one_way_door\n",
+            "reversibility: one_way_door\nassumptions:\n  - \"Changed bound metadata\"\n",
+        );
+        let (s1_meta, _, _) = stamp_markdown_document_with_sig(
+            &meta_edited,
+            "docs/adr/ADR-20261225-000003.md",
+            "2026-12-25T12:00:05Z",
+            Some("alice"),
+            Some(&alice_k),
+        )
+        .unwrap();
+        let o2 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &s1_meta,
+            uid,
+            ns,
+            "2026-12-25T12:00:06Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(o2, AdrSyncOutcome::PendingQuorum);
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let old_status: String = conn
+                .query_row(
+                    "SELECT status FROM pending_hitl_mutations WHERE mutation_id = ?1",
+                    params![orig_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(old_status, "EXPIRED", "webauthn_verified PENDING row must expire");
+            let pending_ids: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT mutation_id FROM pending_hitl_mutations WHERE target_namespace = ?1 AND target_uid = ?2 AND status = 'PENDING'")
+                    .unwrap();
+                stmt.query_map(params![ns, uid], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            assert_eq!(pending_ids.len(), 1);
+            assert_ne!(pending_ids[0], orig_id);
+
+            // 2. Mark the current PENDING row with `supersedes_uid` AND insert an older-rev PENDING row:
+            //    re-stamping must NOT reuse the superseding row and must expire older-rev orphans.
+            conn.execute(
+                "UPDATE pending_hitl_mutations SET supersedes_uid = 'ADR-OLD' WHERE mutation_id = ?1",
+                params![pending_ids[0]],
+            )
+            .unwrap();
+            request_hitl_mutation_for_namespace(
+                &conn,
+                "HITL-OLDER-REV",
+                ns,
+                uid,
+                rev_seq - 1,
+                HitlAction::PromoteTeachRule,
+                "local_human_adr_stamp",
+                "older",
+                "2026-12-25T11:59:00Z",
+            )
+            .unwrap();
+        }
+        let o3 = sync_and_approve_locally_stamped_adr_from_raw(
+            &engine,
+            &md_path,
+            &s1_meta,
+            uid,
+            ns,
+            "2026-12-25T12:00:10Z",
+            "tty_pin_verified",
+            Some(&reg),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(o3, AdrSyncOutcome::PendingQuorum);
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let older_status: String = conn
+                .query_row(
+                    "SELECT status FROM pending_hitl_mutations WHERE mutation_id = 'HITL-OLDER-REV'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(older_status, "EXPIRED", "older target_rev_seq orphan must expire");
+            let active_non_sup: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_hitl_mutations WHERE target_namespace = ?1 AND target_uid = ?2 AND status = 'PENDING' AND supersedes_uid IS NULL",
+                    params![ns, uid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active_non_sup, 1, "fresh non-superseding PENDING row must be created");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

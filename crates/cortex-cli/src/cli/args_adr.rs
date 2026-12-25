@@ -38,7 +38,9 @@ pub struct AdrArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum AdrSubcommand {
-    /// Stamp staged `.md` ADR files with `O_NOFOLLOW` and partial-staging (`git add -p`) protection.
+    /// Stamp staged `.md` ADR files with `O_NOFOLLOW` and partial-staging (`git add -p`) protection,
+    /// syncing `$CORTEX_HOME/cortex.sqlite` (or `--db <PATH>`) by default; pass `--no-db` for
+    /// stateless Git-only / co-signing stamps (`StatelessZeroDb`).
     Stamp {
         #[arg(long)]
         staged: bool,
@@ -51,6 +53,9 @@ pub enum AdrSubcommand {
         /// Explicitly allow intentional in-place re-stamping of a modified `HUMAN_VERIFIED` ADR (`ADR-20261215-2C9408`).
         #[arg(long = "allow-restamp")]
         allow_restamp: bool,
+        /// Stamp staged `.md` files only with strictly 0 SQLite opens and 0 `/dev/tty` prompts (`StatelessZeroDb`).
+        #[arg(long = "no-db", conflicts_with = "db")]
+        no_db: bool,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]

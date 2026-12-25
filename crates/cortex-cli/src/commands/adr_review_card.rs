@@ -1,5 +1,5 @@
 //! Pre-Seal Adversarial Review Cards, TOCTOU governance/blob binding verification, and strictly
-//! read-only Steelman provenance inspection for `cortex adr stamp --staged --db` and `cortex decide`.
+//! read-only Steelman provenance inspection for `cortex adr stamp --staged` and `cortex decide`.
 //!
 //! Every untrusted string passes through lossless [`crate::tui::escape_for_terminal_review`] so
 //! ANSI/OSC/APC/C1/bidi/invisible characters are displayed visibly as `<U+XXXX>` exclusively on
@@ -75,8 +75,8 @@ impl GovernanceDigestBinding {
 pub(crate) struct PreStampStagedEntry {
     pub raw_item: StagedAdrRawItem,
     pub snapshot: IncomingAdrSnapshot,
+    pub is_high_risk_frontmatter: bool,
     pub sensitivity_was_omitted: bool,
-    pub has_prior_stamp: bool,
     pub has_steelman_section: bool,
     pub missing_one_way_sections: Vec<&'static str>,
     pub is_unchanged_team_denied: bool,
@@ -328,7 +328,7 @@ fn append_steelman_provenance_line(
 }
 
 /// Build lossless `<U+XXXX>`-escaped `/dev/tty` Pre-Seal Adversarial Review Card lines for
-/// `cortex adr stamp --staged --db`. Never writes to stdout/stderr or creates SQLite sidecars.
+/// `cortex adr stamp --staged`. Never writes to stdout/stderr or creates SQLite sidecars.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_stamp_review_card_lines(
     workspace: &Path,
@@ -342,7 +342,7 @@ pub(crate) fn build_stamp_review_card_lines(
     let euid = current_euid();
     let (db_opt, code_db_opt, events_db_opt) = resolve_sibling_db_paths(Some(db_path));
     let mut lines = vec![
-        "---- Pre-Seal Adversarial Review Card (cortex adr stamp --staged --db) ----".to_string(),
+        "---- Pre-Seal Adversarial Review Card (cortex adr stamp --staged) ----".to_string(),
     ];
     let mut uid_summary = Vec::with_capacity(entries.len());
     let body_cap = if entries.len() <= 1 {

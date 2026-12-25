@@ -245,14 +245,13 @@ You rarely type `cortex decide` manually. Your coding agent drafts **95% of the 
 ### Zero-Disruption Monorepo Adoption
 Existing 10-year-old repositories are never blocked by pre-existing technical debt:
 1. **Zero Code Changes Needed:** Run `cortex calibrate` (or `cortex calibrate --personal` for individual developer ZPD overlays in `$CORTEX_HOME/profile.yaml` without touching `_genesis/constitution.yaml`) and `cortex bootstrap --target all` at the repo root.
-2. **Import Existing ADRs Read-Only:**
+2. **Seal & Synchronize New or Updated ADRs:**
+   `cortex bootstrap` already indexes tracked `docs/adr/*.md` files read-only into local SQLite. To seal newly added or updated Markdown ADRs (with YAML frontmatter staged in Git) into `HUMAN_VERIFIED` state:
    ```bash
-   for adr_file in docs/adr/*.md; do
-     cortex ingest-hook --md "$adr_file" --json
-   done
-   git add docs/adr/
+   git add docs/adr/<new-or-updated-adr>.md
    cortex adr stamp --staged
    ```
+   *(Stamps staged added/modified Markdown files, prompts `/dev/tty` Pre-Seal Review Card + PIN, and syncs `$CORTEX_HOME/cortex.sqlite` in one step so online `cortex serve` recall sees them immediately; pass `--no-db` only for stateless Git-only co-signing without a local DB.)*
    For multi-team repositories adopting domain-scoped RBAC/vetoes (`_genesis/maintainers.toml`), multi-sig ADRs (`cortex_sigs`), hierarchical `policy.lock.json` v1.3 ratchets (`cortex policy`), and non-destructive `cortex upgrade` rollouts (with automatic `--profile` / `--oss-contributor` / `--pin-bin` preservation, `--resolve <PATH> --accept-local|--accept-merged|--accept-template` merge reconciliation, and `--restart-service [--refresh-service-unit]`), follow [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) and [Features & Full CLI Reference](./features-and-cli-guide.md).
 3. **Only Net-New Violations Fail `ci-check`:** `4`-rule Kuhn-Munkres AST reconciliation exempts moved/renamed legacy code while blocking short-wrapper evasions.
 4. **Partial-Clone CI (`filter: blob:none`):** Runs `Tier 1` in `< 15s` and `< 120 MB` RSS in GitHub Actions without downloading full Git blob history.

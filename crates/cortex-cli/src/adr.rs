@@ -330,7 +330,7 @@ fn derive_default_adr_uid(rel_path: &str) -> String {
     cortex_core::derive_canonical_adr_fallback_uid(Path::new(rel_path))
 }
 
-fn validate_signing_key_nofollow(key_path: &Path) -> io::Result<()> {
+pub(crate) fn validate_signing_key_nofollow(key_path: &Path) -> io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.read(true).custom_flags(ADR_O_NOFOLLOW | ADR_O_NONBLOCK);
     let f = opts.open(key_path)?;
@@ -903,19 +903,65 @@ pub(crate) fn collect_staged_adrs_raw_verified(
     Ok(items)
 }
 
-/// Stamp a pre-verified in-memory batch of staged ADR files directly (zero re-reads from disk
-/// between TOCTOU verification and stamping), returning each item alongside its exact rendered
-/// Markdown document.
-pub(crate) fn stamp_verified_adr_batch_with_sig(
-    workspace_root: &Path,
+/// Phase-typed error returned by [`write_and_stage_stamped_adr_batch`] so callers can distinguish
+/// atomic disk write failures from `git add` failures after disk writes already succeeded.
+///
+/// Note: when `WriteFailed` carries non-empty `written_paths`, those earlier files in a multi-file
+/// batch are already overwritten on disk but NOT yet staged via `git add`.
+#[derive(Debug)]
+pub(crate) enum StampBatchWriteError {
+    WriteFailed {
+        written_paths: Vec<String>,
+        failed_path: String,
+        error: io::Error,
+    },
+    GitAddFailed {
+        written_paths: Vec<String>,
+        failed_path: String,
+        error: io::Error,
+    },
+}
+
+impl StampBatchWriteError {
+    pub(crate) fn io_error(&self) -> &io::Error {
+        match self {
+            Self::WriteFailed { error, .. } | Self::GitAddFailed { error, .. } => error,
+        }
+    }
+
+    pub(crate) fn into_io_error(self) -> io::Error {
+        match self {
+            Self::WriteFailed { error, .. } | Self::GitAddFailed { error, .. } => error,
+        }
+    }
+}
+
+impl std::fmt::Display for StampBatchWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WriteFailed {
+                failed_path, error, ..
+            } => write!(f, "failed writing stamped ADR `{failed_path}`: {error}"),
+            Self::GitAddFailed {
+                failed_path, error, ..
+            } => write!(
+                f,
+                "failed staging stamped ADR `{failed_path}` via `git add`: {error}"
+            ),
+        }
+    }
+}
+
+/// Prepare a pre-verified in-memory batch of staged ADR files (frontmatter rendering, digests,
+/// UID uniqueness, and optional SSHSIG signing) with strictly `0` workspace disk writes.
+pub(crate) fn prepare_stamped_adr_batch_with_sig(
     verified_items: &[StagedAdrRawItem],
     now_iso: &str,
     signer: Option<&str>,
     sign_key: Option<&Path>,
 ) -> io::Result<Vec<StampedAdrWithDoc>> {
     let mut seen_upper: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut prepared: Vec<(String, String, String, String)> =
-        Vec::with_capacity(verified_items.len());
+    let mut prepared: Vec<StampedAdrWithDoc> = Vec::with_capacity(verified_items.len());
     for entry in verified_items {
         let _ = verify_safe_relative_md_path(&entry.relative_path)?;
         let (stamped_doc, uid, body_blake3) = stamp_markdown_document_with_sig(
@@ -935,24 +981,71 @@ pub(crate) fn stamp_verified_adr_batch_with_sig(
                 ),
             ));
         }
-        prepared.push((entry.relative_path.clone(), stamped_doc, uid, body_blake3));
-    }
-
-    let mut results = Vec::with_capacity(prepared.len());
-    for (rel_str, stamped_doc, uid, body_blake3) in prepared {
-        let rel_path = verify_safe_relative_md_path(&rel_str)?;
-        write_regular_file_atomic_nofollow(workspace_root, rel_path, &stamped_doc)?;
-        git_add_relative_path(workspace_root, &rel_str)?;
-        results.push(StampedAdrWithDoc {
+        prepared.push(StampedAdrWithDoc {
             item: StampedAdrItem {
-                relative_path: rel_str,
+                relative_path: entry.relative_path.clone(),
                 uid,
                 body_blake3,
             },
             rendered_doc: stamped_doc,
         });
     }
-    Ok(results)
+    Ok(prepared)
+}
+
+/// Atomically write all prepared ADR documents via `O_NOFOLLOW`, then `git add` every written
+/// path so partial-staging errors are cleanly separated from write errors.
+pub(crate) fn write_and_stage_stamped_adr_batch(
+    workspace_root: &Path,
+    prepared: &[StampedAdrWithDoc],
+) -> Result<(), StampBatchWriteError> {
+    let mut written_paths = Vec::with_capacity(prepared.len());
+    for entry in prepared {
+        let rel_str = &entry.item.relative_path;
+        let rel_path =
+            verify_safe_relative_md_path(rel_str).map_err(|error| StampBatchWriteError::WriteFailed {
+                written_paths: written_paths.clone(),
+                failed_path: rel_str.clone(),
+                error,
+            })?;
+        if let Err(error) =
+            write_regular_file_atomic_nofollow(workspace_root, rel_path, &entry.rendered_doc)
+        {
+            return Err(StampBatchWriteError::WriteFailed {
+                written_paths,
+                failed_path: rel_str.clone(),
+                error,
+            });
+        }
+        written_paths.push(rel_str.clone());
+    }
+    for rel_str in &written_paths {
+        if let Err(error) = git_add_relative_path(workspace_root, rel_str) {
+            return Err(StampBatchWriteError::GitAddFailed {
+                written_paths: written_paths.clone(),
+                failed_path: rel_str.clone(),
+                error,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Stamp a pre-verified in-memory batch of staged ADR files directly (zero re-reads from disk
+/// between TOCTOU verification and stamping), returning each item alongside its exact rendered
+/// Markdown document.
+pub(crate) fn stamp_verified_adr_batch_with_sig(
+    workspace_root: &Path,
+    verified_items: &[StagedAdrRawItem],
+    now_iso: &str,
+    signer: Option<&str>,
+    sign_key: Option<&Path>,
+) -> io::Result<Vec<StampedAdrWithDoc>> {
+    let prepared =
+        prepare_stamped_adr_batch_with_sig(verified_items, now_iso, signer, sign_key)?;
+    write_and_stage_stamped_adr_batch(workspace_root, &prepared)
+        .map_err(StampBatchWriteError::into_io_error)?;
+    Ok(prepared)
 }
 
 /// Stamp staged `.md` ADR files with optional `--signer` / `--sign-key` signature attachment.
@@ -1284,6 +1377,104 @@ All internal auth RPC channels require mutual TLS.
         assert_eq!(parsed_sup.frontmatter.supersedes, vec!["ADR-0100".to_string()]);
         assert_eq!(parsed_sup.frontmatter.cortex_sigs.len(), 1);
         assert!(update_adr_supersedes_frontmatter(&sup2, "ADR-0400").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prepare_stamped_adr_batch_leaves_disk_untouched_and_separates_git_add_failure() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cx-adr-two-stage-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("docs/adr")).unwrap();
+        assert!(Command::new("git").current_dir(&tmp).args(["init", "-q"]).status().unwrap().success());
+
+        let rel = "docs/adr/ADR-20261225-000002.md";
+        let abs = tmp.join(rel);
+        let raw = "---\nuid: ADR-20261225-000002\ntitle: Two Stage\nepistemic_status: PROVISIONAL\nreversibility: one_way_door\nsensitivity: shareable\n---\n\nOriginal body.\n";
+        fs::write(&abs, raw).unwrap();
+        assert!(Command::new("git").current_dir(&tmp).args(["add", rel]).status().unwrap().success());
+
+        let verified = collect_staged_adrs_raw_verified(&tmp).expect("collect staged");
+        let prepared =
+            prepare_stamped_adr_batch_with_sig(&verified, "2026-12-25T10:00:00Z", None, None)
+                .expect("prepare in memory");
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&abs).unwrap(),
+            raw,
+            "prepare_stamped_adr_batch_with_sig must make 0 workspace disk writes"
+        );
+        assert!(prepared[0].rendered_doc.contains("HUMAN_VERIFIED"));
+
+        // Create `.git/index.lock` so `write_regular_file_atomic_nofollow` succeeds while `git add` fails.
+        fs::write(tmp.join(".git/index.lock"), b"lock").unwrap();
+        let err = write_and_stage_stamped_adr_batch(&tmp, &prepared)
+            .expect_err("locked git index must fail in GitAddFailed phase");
+        match &err {
+            StampBatchWriteError::GitAddFailed {
+                written_paths,
+                failed_path,
+                ..
+            } => {
+                assert_eq!(written_paths, &vec![rel.to_string()]);
+                assert_eq!(failed_path, rel);
+                assert!(!err.io_error().to_string().is_empty());
+            }
+            other => panic!("expected GitAddFailed, got {other:?}"),
+        }
+        assert!(
+            fs::read_to_string(&abs).unwrap().contains("HUMAN_VERIFIED"),
+            "atomic write must have succeeded prior to git add failure"
+        );
+
+        let _ = fs::remove_file(tmp.join(".git/index.lock"));
+        write_and_stage_stamped_adr_batch(&tmp, &prepared).expect("succeeds once index unlocked");
+
+        // Multi-file batch where file 2 is replaced by a symlink before write -> WriteFailed
+        // preserves `written_paths` (file 1) and `PermissionDenied`/tamper error on file 2.
+        let rel2 = "docs/adr/ADR-20261225-000003.md";
+        let abs2 = tmp.join(rel2);
+        let raw2 = "---\nuid: ADR-20261225-000003\ntitle: Two Stage Second\nepistemic_status: PROVISIONAL\nreversibility: one_way_door\nsensitivity: shareable\n---\n\nSecond body.\n";
+        fs::write(&abs2, raw2).unwrap();
+        assert!(Command::new("git").current_dir(&tmp).args(["add", rel2]).status().unwrap().success());
+        let batch_items = vec![
+            StagedAdrRawItem {
+                relative_path: rel.to_string(),
+                raw_md: raw.to_string(),
+                raw_blake3: String::new(),
+            },
+            StagedAdrRawItem {
+                relative_path: rel2.to_string(),
+                raw_md: raw2.to_string(),
+                raw_blake3: String::new(),
+            },
+        ];
+        let batch_prepared =
+            prepare_stamped_adr_batch_with_sig(&batch_items, "2026-12-25T10:05:00Z", None, None)
+                .expect("prepare 2-file batch");
+        fs::remove_file(&abs2).unwrap();
+        std::os::unix::fs::symlink(tmp.join("elsewhere.md"), &abs2).unwrap();
+        let write_err = write_and_stage_stamped_adr_batch(&tmp, &batch_prepared)
+            .expect_err("symlinked file 2 must fail closed in WriteFailed phase");
+        match &write_err {
+            StampBatchWriteError::WriteFailed {
+                written_paths,
+                failed_path,
+                error,
+            } => {
+                assert_eq!(written_paths, &vec![rel.to_string()]);
+                assert_eq!(failed_path, rel2);
+                assert!(
+                    error.kind() == io::ErrorKind::PermissionDenied
+                        || error.to_string().contains("POLICY_TAMPER_DETECTED"),
+                    "unexpected symlink write error: {error:?}"
+                );
+            }
+            other => panic!("expected WriteFailed, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

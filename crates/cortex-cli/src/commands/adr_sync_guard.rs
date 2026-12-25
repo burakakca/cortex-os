@@ -1,5 +1,5 @@
 //! Fail-closed `ADR_UID_COLLISION:` preflight & single-connection state machine for
-//! `cortex adr stamp --staged --db` (`ADR-20261215-2C9408`).
+//! `cortex adr stamp --staged` (`ADR-20261215-2C9408`).
 
 #![forbid(unsafe_code)]
 
@@ -14,10 +14,10 @@ use cortex_core::db::{
 };
 use cortex_core::maintainers::{MaintainersRegistry, SignatureDecision};
 use cortex_core::{
-    CortexEngine, EpistemicStatus, HitlAction, MarkdownFrontmatter, NodeRecord, Reversibility,
-    Sensitivity, StageStatus, adr_stored_body_matches_canonical, build_canonical_adr_stored_body,
-    derive_canonical_adr_fallback_uid, extract_path_globs_from_text, is_valid_adr_uid,
-    parse_markdown_adr,
+    CortexEngine, EpistemicStatus, HitlAction, MarkdownFrontmatter, NodeRecord, NodeType,
+    Reversibility, Sensitivity, StageStatus, adr_stored_body_matches_canonical,
+    build_canonical_adr_stored_body, derive_canonical_adr_fallback_uid,
+    extract_path_globs_from_text, is_valid_adr_uid, parse_markdown_adr,
 };
 use rusqlite::{Connection, Transaction, params};
 use serde_json::json;
@@ -39,6 +39,17 @@ pub(crate) struct IncomingAdrSnapshot {
     pub verified_by: Vec<String>,
     pub reversibility: Option<Reversibility>,
     pub sensitivity: Option<Sensitivity>,
+}
+
+/// Typed outcome reported by [`super::adr_sync::sync_and_approve_locally_stamped_adr_from_raw`]
+/// so CLI callers surface pending-quorum staging and `H8` downgrades explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AdrSyncOutcome {
+    Promoted,
+    Refreshed,
+    Unchanged,
+    PendingQuorum,
+    DowngradedPendingQuorum,
 }
 
 /// Complete `(epistemic_status, stage_status)` verdict from collision inspection.
@@ -334,9 +345,9 @@ pub(crate) fn preflight_db_collisions_readonly(
     namespace: &str,
     staged_snapshots: &[IncomingAdrSnapshot],
     allow_restamp: bool,
-) -> Result<(), CollisionError> {
+) -> Result<Vec<CollisionVerdict>, CollisionError> {
     let Some(conn) = open_db_readonly_zero_sidecar(db_path)? else {
-        return Ok(());
+        return Ok(vec![CollisionVerdict::InsertNew; staged_snapshots.len()]);
     };
     let has_nodes_table: bool = conn
         .query_row(
@@ -346,12 +357,152 @@ pub(crate) fn preflight_db_collisions_readonly(
         )
         .map_err(|e| CollisionError::Storage(format!("SQLite schema probe failed: {e}")))?;
     if !has_nodes_table {
-        return Ok(());
+        return Ok(vec![CollisionVerdict::InsertNew; staged_snapshots.len()]);
     }
+    let mut verdicts = Vec::with_capacity(staged_snapshots.len());
     for snap in staged_snapshots {
-        let _ = evaluate_adr_stamp_collision_on_conn(&conn, namespace, snap, allow_restamp)?;
+        verdicts.push(evaluate_adr_stamp_collision_on_conn(
+            &conn,
+            namespace,
+            snap,
+            allow_restamp,
+        )?);
+    }
+    Ok(verdicts)
+}
+
+/// Mark prior `PENDING` `PROMOTE_TEACH_RULE` HITL mutations for `(namespace, uid)` as `'EXPIRED'`
+/// (optionally keeping `keep_mutation_id`), preventing orphaned queue rows after promotion or
+/// revision/signer rotation.
+pub(super) fn expire_stale_pending_promote_mutations(
+    tx: &Transaction<'_>,
+    namespace: &str,
+    uid: &str,
+    keep_mutation_id: Option<&str>,
+    resolved_at: &str,
+) -> Result<(), String> {
+    match keep_mutation_id {
+        Some(keep) => {
+            tx.execute(
+                "UPDATE pending_hitl_mutations
+                 SET status = 'EXPIRED', resolved_at = ?4
+                 WHERE target_namespace = ?1
+                   AND target_uid = ?2
+                   AND status = 'PENDING'
+                   AND requested_action = 'PROMOTE_TEACH_RULE'
+                   AND mutation_id != ?3",
+                params![namespace, uid, keep, resolved_at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        None => {
+            tx.execute(
+                "UPDATE pending_hitl_mutations
+                 SET status = 'EXPIRED', resolved_at = ?3
+                 WHERE target_namespace = ?1
+                   AND target_uid = ?2
+                   AND status = 'PENDING'
+                   AND requested_action = 'PROMOTE_TEACH_RULE'",
+                params![namespace, uid, resolved_at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
+}
+
+/// Returns `true` when frontmatter `risk_tags` declares `constitutional` (case-insensitive),
+/// matching `cortex_core::adr_registry_local::verify_local_human_verified_adr`.
+pub(super) fn has_constitutional_risk_tag(risk_tags: &[String]) -> bool {
+    risk_tags
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case("constitutional"))
+}
+
+/// Computes `(is_high_risk, is_constitutional)` for SQLite ADR promotion/sync authority checks,
+/// maintaining parity with `verify_local_human_verified_adr` and `adr_stamp_preflight`.
+pub(super) fn classify_adr_risk_flags(
+    node_type: NodeType,
+    eff_rev: Reversibility,
+    risk_tags: &[String],
+    existing: Option<(NodeType, Reversibility)>,
+) -> (bool, bool) {
+    let existing_axiom = existing.is_some_and(|(nt, _)| nt == NodeType::Axiom);
+    let existing_owd = existing.is_some_and(|(_, rev)| rev == Reversibility::OneWayDoor);
+    let is_constitutional =
+        node_type == NodeType::Axiom || existing_axiom || has_constitutional_risk_tag(risk_tags);
+    let is_high_risk = eff_rev == Reversibility::OneWayDoor || existing_owd || is_constitutional;
+    (is_high_risk, is_constitutional)
+}
+
+/// Reuse an existing `PENDING` `PROMOTE_TEACH_RULE` HITL mutation for `(namespace, uid, rev_seq)`
+/// only when every previously recorded approval is a `maintainer_sshsig` row matching
+/// `verified_approvers` and the ADR's current signature (`supersedes_uid IS NULL`); otherwise
+/// expire stale `PENDING` rows and insert `fallback_mutation_id`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_or_request_pending_promote_mutation(
+    tx: &Transaction<'_>,
+    fallback_mutation_id: &str,
+    namespace: &str,
+    uid: &str,
+    rev_seq: i64,
+    verified_approvers: &[String],
+    fm: &MarkdownFrontmatter,
+    actor: &str,
+    reason: &str,
+    created_at: &str,
+) -> Result<String, String> {
+    use rusqlite::OptionalExtension;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT mutation_id
+             FROM pending_hitl_mutations
+             WHERE target_namespace = ?1
+               AND target_uid = ?2
+               AND target_rev_seq = ?3
+               AND status = 'PENDING'
+               AND requested_action = 'PROMOTE_TEACH_RULE'
+               AND supersedes_uid IS NULL
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            params![namespace, uid, rev_seq],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(existing_id) = existing {
+        let recorded = cortex_core::db::list_hitl_approvals_for_mutation(tx, &existing_id)
+            .map_err(|e| e.to_string())?;
+        let still_valid = recorded.iter().all(|row| {
+            row.channel == "maintainer_sshsig"
+                && verified_approvers.iter().any(|s| s == &row.reviewer_id)
+                && row.signature.as_deref() == find_sig_for_signer(fm, &row.reviewer_id)
+        });
+        if still_valid {
+            expire_stale_pending_promote_mutations(
+                tx,
+                namespace,
+                uid,
+                Some(&existing_id),
+                created_at,
+            )?;
+            return Ok(existing_id);
+        }
+    }
+    expire_stale_pending_promote_mutations(tx, namespace, uid, None, created_at)?;
+    cortex_core::db::request_hitl_mutation_for_namespace(
+        tx,
+        fallback_mutation_id,
+        namespace,
+        uid,
+        rev_seq,
+        cortex_core::HitlAction::PromoteTeachRule,
+        actor,
+        reason,
+        created_at,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(fallback_mutation_id.to_string())
 }
 
 pub(crate) fn find_sig_for_signer<'a>(fm: &'a MarkdownFrontmatter, signer_id: &str) -> Option<&'a str> {
@@ -362,7 +513,14 @@ pub(crate) fn find_sig_for_signer<'a>(fm: &'a MarkdownFrontmatter, signer_id: &s
     }) {
         return Some(entry.sig.trim());
     }
-    fm.cortex_sig.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    if fm.cortex_signer.as_deref().map(str::trim) == Some(signer_id) {
+        return fm
+            .cortex_sig
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+    }
+    None
 }
 
 pub(crate) fn find_veto_sig_for_signer<'a>(fm: &'a MarkdownFrontmatter, signer_id: &str) -> Option<&'a str> {
@@ -619,3 +777,100 @@ pub(crate) fn sync_adr_links_and_meta_post_commit(
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::db::{ApprovalAttestation, insert_node_attested};
+    use cortex_core::{CortexEngine, EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
+
+    fn make_snap(uid: &str, body: &str) -> IncomingAdrSnapshot {
+        let raw = format!(
+            "---\nuid: {uid}\ntitle: Title {uid}\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: shareable\n---\n\n{body}\n"
+        );
+        build_incoming_adr_snapshot(&raw, Path::new(&format!("docs/adr/{uid}.md")), Some(uid), true)
+            .expect("build snap")
+    }
+
+    #[test]
+    fn preflight_db_collisions_readonly_preserves_verdict_length_and_order() {
+        let tmp = std::env::temp_dir().join(format!("cx-sync-guard-verdicts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let s_new = make_snap("ADR-20261225-900001", "New body.");
+        let s_prov = make_snap("ADR-20261225-900002", "Prov body.");
+        let s_hv = make_snap("ADR-20261225-900003", "Verified body.");
+        let batch = vec![s_new.clone(), s_prov.clone(), s_hv.clone()];
+
+        // 1. Absent DB -> InsertNew for every entry.
+        let absent_db = tmp.join("absent.sqlite");
+        let v_absent = preflight_db_collisions_readonly(&absent_db, "ws:g", &batch, false).unwrap();
+        assert_eq!(v_absent.len(), 3);
+        assert!(v_absent.iter().all(|v| matches!(v, CollisionVerdict::InsertNew)));
+
+        // 2. Empty SQLite without `nodes` table -> InsertNew for every entry.
+        let empty_db = tmp.join("empty.sqlite");
+        let _ = rusqlite::Connection::open(&empty_db).unwrap();
+        let v_empty = preflight_db_collisions_readonly(&empty_db, "ws:g", &batch, false).unwrap();
+        assert_eq!(v_empty.len(), 3);
+        assert!(v_empty.iter().all(|v| matches!(v, CollisionVerdict::InsertNew)));
+
+        // 3. Populated DB -> exact per-index mixed verdicts (`InsertNew`, `PromoteProvisional`, `ExistingHumanVerifiedUnchanged`).
+        let live_db = tmp.join("live.sqlite");
+        {
+            let engine = CortexEngine::open(&live_db, None, None, None, 2).unwrap();
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let prov_node = NewNode {
+                uid: s_prov.uid.clone(),
+                namespace: "ws:g".to_string(),
+                node_type: NodeType::Decision,
+                title: s_prov.title.clone(),
+                body: s_prov.canonical_body.clone(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: Some(engine.embedder().model_id().to_string()),
+                valid_from: "2026-12-25T10:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-25T10:00:00Z".to_string(),
+            };
+            insert_node_attested(&conn, &prov_node, &ApprovalAttestation::Provisional).unwrap();
+            let hv_node = NewNode {
+                uid: s_hv.uid.clone(),
+                namespace: "ws:g".to_string(),
+                node_type: NodeType::Decision,
+                title: s_hv.title.clone(),
+                body: s_hv.canonical_body.clone(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: Some(engine.embedder().model_id().to_string()),
+                valid_from: "2026-12-25T10:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-25T10:00:00Z".to_string(),
+            };
+            insert_node_attested(
+                &conn,
+                &hv_node,
+                &ApprovalAttestation::TtyPin {
+                    reviewer_id: "local_human_tty".to_string(),
+                    pin_nonce_hash: "test-hash".to_string(),
+                },
+            )
+            .unwrap();
+        }
+        let v_live = preflight_db_collisions_readonly(&live_db, "ws:g", &batch, false).unwrap();
+        assert_eq!(v_live.len(), 3);
+        assert!(matches!(v_live[0], CollisionVerdict::InsertNew));
+        assert!(matches!(v_live[1], CollisionVerdict::PromoteProvisional(_)));
+        assert!(matches!(v_live[2], CollisionVerdict::ExistingHumanVerifiedUnchanged(_)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+

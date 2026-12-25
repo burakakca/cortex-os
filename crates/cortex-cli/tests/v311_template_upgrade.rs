@@ -917,7 +917,9 @@ fn v3100_and_v3101_managed_workspaces_upgrade_and_converge_doc10_while_edited_fi
         for rel in ADR_SKILL_PATHS {
             let upgraded_adr = fs::read_to_string(ws.join(rel)).unwrap();
             assert_eq!(upgraded_adr, SKILL_CORTEX_ADR_MD);
-            assert!(upgraded_adr.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"));
+            assert!(upgraded_adr.contains("cortex adr stamp --staged"));
+            assert!(upgraded_adr.contains("--no-db"));
+            assert!(!upgraded_adr.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"));
         }
 
         // 3. Post-upgrade DOC-10 converges cleanly to `ok`.

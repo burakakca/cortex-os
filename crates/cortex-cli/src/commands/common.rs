@@ -9,12 +9,18 @@ use crate::ipc::{
 };
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
 use cortex_core::CortexEngine;
-use serde_json::{json, Value};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+
+pub use super::common_io::{
+    parse_bounded_stdin_json, read_nofollow_utf8_bounded, read_nofollow_utf8_with_tamper_code,
+    read_stdin_json_checked, read_stdin_json_value, StdinJsonRead, MAX_HOOK_STDIN_BYTES,
+};
+pub(crate) use super::common_io::emit_cli_json_error;
+pub(super) use super::common_io::validate_explicit_sqlite_path;
 
 pub fn resolve_workspace_or_cwd(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     match explicit {
@@ -471,6 +477,7 @@ pub fn resolve_workspace_namespace(workspace: &Path, explicit_ns: Option<&str>) 
 pub fn resolve_cortex_db_path(explicit_db: Option<PathBuf>) -> Result<PathBuf, String> {
     match explicit_db {
         Some(p) => {
+            validate_explicit_sqlite_path(&p, "database")?;
             if let Some(parent) = p.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -483,7 +490,9 @@ pub fn resolve_cortex_db_path(explicit_db: Option<PathBuf>) -> Result<PathBuf, S
             let home = try_resolve_cortex_home_dir()?;
             ensure_private_dir(&home)
                 .map_err(|e| format!("failed creating {}: {e}", home.display()))?;
-            Ok(home.join("cortex.sqlite"))
+            let db = home.join("cortex.sqlite");
+            validate_explicit_sqlite_path(&db, "database")?;
+            Ok(db)
         }
     }
 }
@@ -518,6 +527,39 @@ pub fn check_local_cli_embedder_db_thrash(
     Ok(())
 }
 
+/// Return `true` when `db_path` canonically targets `<default_cortex_home>/cortex.sqlite`
+/// (including bare/multi-segment relative paths, symlinked parents, hardlinks, and APFS case variants).
+pub(crate) fn is_canonical_default_cortex_db_with(
+    db_path: &Path,
+    default_cortex_home: Option<&Path>,
+) -> bool {
+    if db_path.as_os_str().is_empty() {
+        return false;
+    }
+    let Some(def) = default_cortex_home.filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    let default_db = def.join("cortex.sqlite");
+    if canonical_db_target(db_path) == canonical_db_target(&default_db) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let (Ok(m_db), Ok(m_def)) = (fs::metadata(db_path), fs::symlink_metadata(&default_db))
+        && !m_def.file_type().is_symlink()
+        && m_db.dev() == m_def.dev()
+        && m_db.ino() == m_def.ino()
+    {
+        return true;
+    }
+    false
+}
+
+/// Return `true` when `db_path` canonically targets the resolved default `$CORTEX_HOME/cortex.sqlite`.
+pub(crate) fn is_canonical_default_cortex_db(db_path: &Path) -> bool {
+    let default_home = try_resolve_cortex_home_dir().ok();
+    is_canonical_default_cortex_db_with(db_path, default_home.as_deref())
+}
+
 /// Fail-closed daemon-active schema migration guard (`ADR-20261222-BD73E9` §2):
 /// refuses opening default `$CORTEX_HOME/cortex.sqlite` for schema upgrade while `daemon.sock`
 /// is listening, including explicit `--db <default>` and symlinked/unverifiable DB targets.
@@ -525,8 +567,7 @@ pub(crate) fn guard_default_db_migration_while_daemon_active(db_path: &Path) -> 
     let Ok(default_home) = try_resolve_cortex_home_dir() else {
         return Ok(());
     };
-    let default_db = default_home.join("cortex.sqlite");
-    if canonical_db_target(db_path) != canonical_db_target(&default_db)
+    if !is_canonical_default_cortex_db_with(db_path, Some(&default_home))
         || fs::symlink_metadata(db_path).is_err()
     {
         return Ok(());
@@ -537,12 +578,23 @@ pub(crate) fn guard_default_db_migration_while_daemon_active(db_path: &Path) -> 
 }
 
 fn canonical_db_target(path: &Path) -> PathBuf {
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-    {
-        return canon_parent.join(name);
+    let anchored = if !path.as_os_str().is_empty() && path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    if let Some(name) = anchored.file_name() {
+        let parent = anchored
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
     }
-    resolve_canonical_preserving_tail(path).unwrap_or_else(|| path.to_path_buf())
+    resolve_canonical_preserving_tail(&anchored).unwrap_or(anchored)
 }
 
 pub(crate) fn guard_default_db_migration_while_daemon_active_with(
@@ -551,9 +603,8 @@ pub(crate) fn guard_default_db_migration_while_daemon_active_with(
     socket_path: &Path,
     daemon_listening: bool,
 ) -> Result<(), String> {
-    let default_db = default_cortex_home.join("cortex.sqlite");
     if !daemon_listening
-        || canonical_db_target(db_path) != canonical_db_target(&default_db)
+        || !is_canonical_default_cortex_db_with(db_path, Some(default_cortex_home))
         || fs::symlink_metadata(db_path).is_err()
     {
         return Ok(());
@@ -599,31 +650,44 @@ pub fn open_local_cli_engine_in_cortex_home(
     explicit_code_db: Option<PathBuf>,
 ) -> Result<CortexEngine, String> {
     let default_cortex_home = try_resolve_cortex_home_dir();
-    let (effective_cortex_home, targets_default_home) = match explicit_cortex_home {
-        Some(h) => {
-            ensure_private_dir(h)
-                .map_err(|e| format!("failed creating {}: {e}", h.display()))?;
-            let is_def = default_cortex_home.as_ref().is_ok_and(|def| {
-                let canon_h = fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
-                let canon_def = fs::canonicalize(def).unwrap_or_else(|_| def.clone());
-                canon_h == canon_def
-            });
-            (h.to_path_buf(), is_def)
+    if let Some(h) = explicit_cortex_home {
+        ensure_private_dir(h)
+            .map_err(|e| format!("failed creating {}: {e}", h.display()))?;
+    }
+    let has_explicit_db = explicit_db.is_some();
+    let db_path = match (explicit_db, explicit_cortex_home) {
+        (Some(p), _) => resolve_cortex_db_path(Some(p))?,
+        (None, Some(h)) => {
+            let db = h.join("cortex.sqlite");
+            validate_explicit_sqlite_path(&db, "database")?;
+            db
         }
-        None => (default_cortex_home?, true),
+        (None, None) => resolve_cortex_db_path(None)?,
     };
-    let is_default_db = explicit_db.is_none() && targets_default_home;
-    let db_path = match explicit_db {
-        Some(p) => resolve_cortex_db_path(Some(p))?,
-        None if explicit_cortex_home.is_some() => effective_cortex_home.join("cortex.sqlite"),
-        None => resolve_cortex_db_path(None)?,
-    };
-    let parent_dir = db_path
+    let explicit_parent = db_path
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| effective_cortex_home.clone());
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let effective_cortex_home = match explicit_cortex_home {
+        Some(h) => h.to_path_buf(),
+        None => match &default_cortex_home {
+            Ok(def) => def.clone(),
+            Err(_) if has_explicit_db => uid_scoped_fallback_cortex_home(),
+            Err(e) => return Err(e.clone()),
+        },
+    };
+    let parent_dir = explicit_parent.unwrap_or_else(|| {
+        if has_explicit_db {
+            PathBuf::from(".")
+        } else {
+            effective_cortex_home.clone()
+        }
+    });
+    let is_default_db =
+        is_canonical_default_cortex_db_with(&db_path, default_cortex_home.as_deref().ok());
     let code_db_path = match explicit_code_db {
         Some(cp) => {
+            validate_explicit_sqlite_path(&cp, "code database")?;
             if let Some(parent) = cp.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -637,6 +701,8 @@ pub fn open_local_cli_engine_in_cortex_home(
     };
     let snap_path = parent_dir.join("snapshot.bin");
     let snap_key_path = parent_dir.join("snapshot.key");
+
+    guard_default_db_migration_while_daemon_active(&db_path)?;
 
     let env_override_present = std::env::var(crate::neural_embed::CORTEX_EMBEDDER_ENV)
         .ok()
@@ -652,13 +718,32 @@ pub fn open_local_cli_engine_in_cortex_home(
     if is_default_db && env_override_present {
         let socket_path = crate::ipc::resolve_default_socket_path();
         if crate::commands::service_lifecycle::is_socket_listening(&socket_path) {
-            let db_meta_model_id = rusqlite::Connection::open_with_flags(
+            let db_meta_model_id = match cortex_core::adr_health::open_sqlite_readonly_wal_safe(
                 &db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .ok()
-            .and_then(|c| cortex_core::db::read_cortex_meta(&c).ok())
-            .map(|m| m.model_id);
+                current_euid(),
+                false,
+            ) {
+                cortex_core::adr_health::OpenRoOutcome::Tamper(msg) => {
+                    return Err(format!("POLICY_TAMPER_DETECTED: {msg}"));
+                }
+                cortex_core::adr_health::OpenRoOutcome::Absent => None,
+                cortex_core::adr_health::OpenRoOutcome::Opened(c) => {
+                    let meta = cortex_core::db::read_cortex_meta(&c).map_err(|e| {
+                        format!(
+                            "DB_THRASH_GUARD: failed reading active default cortex.sqlite metadata ({e}) while live daemon is active on `{}`",
+                            socket_path.display()
+                        )
+                    })?;
+                    Some(meta.model_id)
+                }
+                cortex_core::adr_health::OpenRoOutcome::Unreadable(msg)
+                | cortex_core::adr_health::OpenRoOutcome::SandboxRestricted(msg) => {
+                    return Err(format!(
+                        "DB_THRASH_GUARD: cannot verify active default cortex.sqlite model_id ({msg}) while live daemon is active on `{}`",
+                        socket_path.display()
+                    ));
+                }
+            };
             check_local_cli_embedder_db_thrash(
                 true,
                 true,
@@ -670,8 +755,6 @@ pub fn open_local_cli_engine_in_cortex_home(
         }
     }
 
-    guard_default_db_migration_while_daemon_active(&db_path)?;
-
     CortexEngine::open_with_embedder(
         &db_path,
         Some(&code_db_path),
@@ -681,112 +764,6 @@ pub fn open_local_cli_engine_in_cortex_home(
         embedder,
     )
     .map_err(|e| format!("failed opening CortexEngine at {}: {e}", db_path.display()))
-}
-
-pub(crate) fn emit_cli_json_error(
-    exit_code: CanonicalExitCode,
-    error_code: Option<&str>,
-    message: &str,
-) {
-    let code_str = error_code
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| exit_code.symbol());
-    let payload = json!({
-        "status": "error",
-        "exit_code": exit_code.code(),
-        "error_code": code_str,
-        "message": message,
-    });
-    if let Ok(rendered) = serde_json::to_string_pretty(&payload) {
-        println!("{rendered}");
-    }
-}
-
-pub fn read_nofollow_utf8_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
-    cortex_core::fs_safe::read_to_string_nofollow(path, max_bytes as usize)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))
-}
-
-pub fn read_nofollow_utf8_with_tamper_code(
-    path: &Path,
-    max_bytes: u64,
-) -> Result<String, (ExitCode, String)> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err((
-            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
-            format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked input `{}`",
-                path.display()
-            ),
-        ));
-    }
-    read_nofollow_utf8_bounded(path, max_bytes).map_err(|e| {
-        if e.contains("Symbolic link loop")
-            || e.contains("Too many levels of symbolic links")
-            || e.contains("not a regular file")
-            || e.contains("non-regular")
-            || e.contains("Permission denied")
-        {
-            (
-                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
-                format!("POLICY_TAMPER_DETECTED: {e}"),
-            )
-        } else {
-            (ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage), e)
-        }
-    })
-}
-
-pub const MAX_HOOK_STDIN_BYTES: usize = 512 * 1024;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum StdinJsonRead {
-    Ok(Value),
-    Empty,
-    OversizedOrMalformed(String),
-}
-
-pub fn parse_bounded_stdin_json(mut reader: impl Read) -> StdinJsonRead {
-    let mut buf = Vec::new();
-    if let Err(e) = reader
-        .by_ref()
-        .take((MAX_HOOK_STDIN_BYTES as u64) + 1)
-        .read_to_end(&mut buf)
-    {
-        return StdinJsonRead::OversizedOrMalformed(format!("failed reading hook stdin: {e}"));
-    }
-    if buf.len() > MAX_HOOK_STDIN_BYTES {
-        return StdinJsonRead::OversizedOrMalformed(format!(
-            "hook stdin payload exceeded {MAX_HOOK_STDIN_BYTES}-byte limit"
-        ));
-    }
-    let Ok(raw) = String::from_utf8(buf) else {
-        return StdinJsonRead::OversizedOrMalformed(
-            "hook stdin payload is not valid UTF-8".to_string(),
-        );
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return StdinJsonRead::Empty;
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(v) => StdinJsonRead::Ok(v),
-        Err(e) => StdinJsonRead::OversizedOrMalformed(format!("malformed hook stdin JSON: {e}")),
-    }
-}
-
-pub fn read_stdin_json_checked() -> StdinJsonRead {
-    parse_bounded_stdin_json(io::stdin())
-}
-
-pub fn read_stdin_json_value() -> Value {
-    match read_stdin_json_checked() {
-        StdinJsonRead::Ok(v) => v,
-        StdinJsonRead::Empty | StdinJsonRead::OversizedOrMalformed(_) => json!({}),
-    }
 }
 
 #[cfg(test)]
@@ -1040,6 +1017,84 @@ mod tests {
         .expect_err("dangling symlink default DB must fail tamper");
         assert!(err_dangling.contains("POLICY_TAMPER_DETECTED"), "{err_dangling}");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_default_db_matches_bare_relative_and_symlinked_parents() {
+        use std::os::unix::fs::symlink;
+        let cwd = std::env::current_dir().expect("cwd");
+        // Bare relative `cortex.sqlite` resolves against cwd even when absent.
+        assert!(super::is_canonical_default_cortex_db_with(
+            std::path::Path::new("cortex.sqlite"),
+            Some(&cwd)
+        ));
+        assert!(!super::is_canonical_default_cortex_db_with(
+            std::path::Path::new("other.sqlite"),
+            Some(&cwd)
+        ));
+        assert!(!super::is_canonical_default_cortex_db_with(
+            std::path::Path::new("cortex.sqlite"),
+            None
+        ));
+        assert!(!super::is_canonical_default_cortex_db_with(
+            std::path::Path::new(""),
+            Some(&cwd)
+        ));
+        assert!(!super::is_canonical_default_cortex_db_with(
+            std::path::Path::new("cortex.sqlite"),
+            Some(std::path::Path::new(""))
+        ));
+        // Multi-segment relative path with nonexistent parent anchors against cwd.
+        assert!(super::is_canonical_default_cortex_db_with(
+            std::path::Path::new("cx-nonexistent-rel-home/cortex.sqlite"),
+            Some(&cwd.join("cx-nonexistent-rel-home"))
+        ));
+
+        let base = std::env::temp_dir().join(format!("cx-common-canon-db-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_home = base.join("real-home");
+        let link_home = base.join("link-home");
+        fs::create_dir_all(&real_home).unwrap();
+        symlink(&real_home, &link_home).unwrap();
+        assert!(super::is_canonical_default_cortex_db_with(
+            &link_home.join("cortex.sqlite"),
+            Some(&real_home)
+        ));
+        assert!(!super::is_canonical_default_cortex_db_with(
+            &base.join("isolated/cortex.sqlite"),
+            Some(&real_home)
+        ));
+
+        // Hardlink and leaf-symlink targeting default_db match via (dev, ino), while
+        // `resolve_cortex_db_path` rejects degenerate and symlinked explicit DB paths.
+        let real_db = real_home.join("cortex.sqlite");
+        fs::write(&real_db, b"").unwrap();
+        let hardlink_db = base.join("hardlink-alias.sqlite");
+        fs::hard_link(&real_db, &hardlink_db).unwrap();
+        assert!(super::is_canonical_default_cortex_db_with(
+            &hardlink_db,
+            Some(&real_home)
+        ));
+        let leaf_sym_db = base.join("leaf-sym-alias.sqlite");
+        symlink(&real_db, &leaf_sym_db).unwrap();
+        assert!(super::is_canonical_default_cortex_db_with(
+            &leaf_sym_db,
+            Some(&real_home)
+        ));
+        let err_sym = super::resolve_cortex_db_path(Some(leaf_sym_db))
+            .expect_err("leaf symlink DB must fail closed");
+        assert!(err_sym.contains("POLICY_TAMPER_DETECTED"), "{err_sym}");
+        for bad in ["", ":memory:", "/", ".", ".."] {
+            assert!(
+                super::resolve_cortex_db_path(Some(PathBuf::from(bad))).is_err(),
+                "expected resolve_cortex_db_path to reject `{bad}`"
+            );
+        }
+        assert!(
+            super::resolve_cortex_db_path(Some(real_home.clone())).is_err(),
+            "directory path must be rejected"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

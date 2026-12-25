@@ -7,9 +7,6 @@ pub use super::adr_sync::{
     sync_and_approve_locally_stamped_adr, sync_and_approve_locally_stamped_adr_with_options,
 };
 
-use super::adr_review_card::GovernanceDigestBinding;
-use super::adr_stamp_preflight::{preflight_and_lint_staged_adrs, run_stamp_preseal_gate};
-use super::adr_sync::sync_and_approve_locally_stamped_adr_from_raw;
 use super::common::{
     open_local_cli_engine, resolve_cortex_home_dir, resolve_workspace_namespace,
     resolve_workspace_or_cwd,
@@ -22,9 +19,8 @@ use super::governance::{
 use crate::adr::{
     collect_staged_md_files, git_add_relative_path, read_regular_file_nofollow,
     resolve_workspace_relative_md_path, split_markdown_frontmatter,
-    stamp_markdown_document_with_sig, stamp_verified_adr_batch_with_sig,
-    update_adr_supersedes_frontmatter, verify_safe_relative_md_path, veto_markdown_document,
-    write_regular_file_atomic_nofollow,
+    stamp_markdown_document_with_sig, update_adr_supersedes_frontmatter,
+    verify_safe_relative_md_path, veto_markdown_document, write_regular_file_atomic_nofollow,
 };
 use crate::cli::{AdrArgs, AdrSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -59,10 +55,17 @@ thread_local! {
 }
 
 pub(super) fn resolve_audit_events_db_if_available(explicit_db: Option<&Path>) -> Option<PathBuf> {
-    if let Some(db) = explicit_db
-        && let Some(parent) = db.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    if let Some(db) = explicit_db {
+        if db.as_os_str().is_empty()
+            || db.to_string_lossy().eq_ignore_ascii_case(":memory:")
+            || db.file_name().is_none()
+        {
+            return None;
+        }
+        let parent = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         return Some(parent.join("events.sqlite"));
     }
     #[cfg(test)]
@@ -86,9 +89,18 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
             signer,
             sign_key,
             allow_restamp,
+            no_db,
             workspace,
             db,
-        } => run_adr_stamp_cli(staged, signer, sign_key, allow_restamp, workspace, db),
+        } => super::adr_stamp_cmd::run_adr_stamp_cli(
+            staged,
+            signer,
+            sign_key,
+            allow_restamp,
+            no_db,
+            workspace,
+            db,
+        ),
         AdrSubcommand::NewId { workspace, json } => {
             super::adr_new_id::run_adr_new_id_cli(workspace, json)
         }
@@ -194,172 +206,6 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
         AdrSubcommand::Review { uid, reaffirm, contest, resolve_contest, deprecate, co_sign, import_ledger, reason, kind, superseded_by, signer, sign_key, workspace, db, json } =>
             super::adr_review_cmd::cmd_adr_review(super::adr_review_cmd::AdrReviewParams { uid, reaffirm, contest, resolve_contest, deprecate, co_sign, import_ledger, reason, kind, superseded_by, signer, sign_key, workspace, explicit_db: db, emit_json: json, cortex_home_override: None }),
         AdrSubcommand::Conflict(args) => super::adr_conflict_cmd::cmd_adr_conflict(args),
-    }
-}
-
-fn run_adr_stamp_cli(
-    staged: bool,
-    signer: Option<String>,
-    sign_key: Option<PathBuf>,
-    allow_restamp: bool,
-    workspace: Option<PathBuf>,
-    explicit_db: Option<PathBuf>,
-) -> ExitCode {
-    if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex adr stamp") {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-    if !staged {
-        eprintln!("cortex adr stamp requires `--staged` (`cortex adr stamp --staged`)");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-    }
-    let ws = match resolve_workspace_or_cwd(workspace) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-
-    // 1. Fail closed (`EXIT 78`) on ANY `policy.lock.json` or `_genesis/maintainers.toml`
-    // tamper/parse error BEFORE mutating staged Markdown files or opening SQLite.
-    let policy_lock_opt: Option<PolicyLockfile> = match verify_policy_lock_nofollow(&ws) {
-        Ok(l) => l,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
-    let (reg_opt, maint_blake3): (Option<MaintainersRegistry>, Option<[u8; 32]>) =
-        match MaintainersRegistry::load_from_workspace_nofollow_with_blake3(&ws) {
-            Ok(Some((r, d))) => (Some(r), Some(d)),
-            Ok(None) => (None, None),
-            Err(e) => {
-                eprintln!(
-                    "POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}"
-                );
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        };
-    let gov_binding =
-        GovernanceDigestBinding::from_loaded(policy_lock_opt.as_ref(), maint_blake3);
-    let now_iso = monotonic_iso8601_utc();
-
-    // 2. Preflight & lint staged ADR files (`O_NOFOLLOW`, partial-staging/Git-index parity,
-    // `_cortex/adr.lock` quarantine, blocking `lint_local_adr_markdown`, `is_valid_adr_uid`, and
-    // intra-batch case-insensitive duplicates) with ZERO DB opens or disk writes.
-    let preflight_entries = match preflight_and_lint_staged_adrs(
-        &ws,
-        reg_opt.as_ref(),
-        policy_lock_opt.as_ref(),
-        &now_iso,
-    ) {
-        Ok(items) => items,
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            return code;
-        }
-    };
-
-    let (verified_channel_opt, verified_raw_items) = match run_stamp_preseal_gate(
-        &ws,
-        explicit_db.as_deref(),
-        preflight_entries,
-        reg_opt.as_ref(),
-        &gov_binding,
-        signer.as_deref(),
-        sign_key.is_some(),
-        allow_restamp,
-        &now_iso,
-    ) {
-        Ok(res) => res,
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            return code;
-        }
-    };
-
-    match stamp_verified_adr_batch_with_sig(
-        &ws,
-        &verified_raw_items,
-        &now_iso,
-        signer.as_deref(),
-        sign_key.as_deref(),
-    ) {
-        Ok(stamped_docs) => {
-            let audit_events_db = resolve_audit_events_db_if_available(explicit_db.as_deref());
-            let ws_ns = resolve_workspace_namespace(&ws, None);
-            if let Some(verified_channel) = verified_channel_opt {
-                let engine = match open_local_cli_engine(explicit_db) {
-                    Ok(eng) => eng,
-                    Err(e) => {
-                        eprintln!("cortex adr stamp --db open failed: {e}");
-                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                    }
-                };
-                for entry in &stamped_docs {
-                    let md_full_path = ws.join(&entry.item.relative_path);
-                    if let Err(e) = sync_and_approve_locally_stamped_adr_from_raw(
-                        &engine,
-                        &md_full_path,
-                        &entry.rendered_doc,
-                        &entry.item.uid,
-                        &ws_ns,
-                        &now_iso,
-                        &verified_channel,
-                        reg_opt.as_ref(),
-                        policy_lock_opt.as_ref(),
-                        allow_restamp,
-                    ) {
-                        eprintln!("cortex adr stamp --db sync failed for {}: {e}", entry.item.uid);
-                        return if e.contains("POLICY_TAMPER_DETECTED") {
-                            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
-                        } else {
-                            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-                        };
-                    }
-                }
-                let _ = engine.persist_snapshot();
-            }
-            let actor = signer.as_deref().unwrap_or("local_human_cli");
-            for entry in &stamped_docs {
-                if let Err(e) = append_governance_audit_entry(
-                    audit_events_db.as_deref(),
-                    actor,
-                    "ADR_STAMP",
-                    Some(&entry.item.uid),
-                    &ws_ns,
-                    json!({
-                        "relative_path": entry.item.relative_path,
-                        "body_blake3": entry.item.body_blake3,
-                        "signed": sign_key.is_some(),
-                    }),
-                    &now_iso,
-                ) {
-                    eprintln!("{e}");
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-            }
-            if allow_restamp {
-                let uids: Vec<String> = stamped_docs.iter().map(|d| d.item.uid.clone()).collect();
-                super::adr_review_helpers::warn_if_restamped_uids_in_ledger(&ws, &uids);
-            }
-            println!(
-                "cortex adr stamp --staged: stamped {} ADR file(s)",
-                stamped_docs.len()
-            );
-            ExitCode::from(EXIT_OK)
-        }
-        Err(e) => {
-            eprintln!("cortex adr stamp --staged aborted: {e}");
-            if e.kind() == io::ErrorKind::PermissionDenied
-                || e.to_string().contains("POLICY_TAMPER_DETECTED")
-            {
-                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
-            } else {
-                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-            }
-        }
     }
 }
 

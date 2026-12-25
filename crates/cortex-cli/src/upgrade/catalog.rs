@@ -781,7 +781,7 @@ mod tests {
             sha256_hex(SKILL_CORTEX_DIAGNOSTICS_MD.as_bytes()),
             "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be"
         );
-        assert!(SKILL_CORTEX_ADR_MD.contains("cortex decide --uid ADR-XXXX --title '<TITLE>' --body '<SUMMARY>'"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("cortex decide --title '<TITLE>' --body '<SUMMARY>'"));
         assert!(SKILL_CORTEX_ADR_MD.contains("Lifecycle:"));
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex_sigs"));
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr veto"));
@@ -1099,12 +1099,14 @@ mod tests {
             }
         }
 
-        // Current SKILL_CORTEX_ADR_MD must differ from its v3.10.0/v3.10.1 digest and document single-step --db sealing.
+        // Current SKILL_CORTEX_ADR_MD must differ from its v3.10.0/v3.10.1 digest and document single-step default DB sealing + explicit `--no-db`.
         assert_ne!(
             sha256_hex(SKILL_CORTEX_ADR_MD.as_bytes()),
             "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda"
         );
-        assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr stamp --staged"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("--no-db"));
+        assert!(!SKILL_CORTEX_ADR_MD.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"));
     }
 
     #[test]

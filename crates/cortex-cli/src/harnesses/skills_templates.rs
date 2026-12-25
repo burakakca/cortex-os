@@ -184,13 +184,13 @@ pub const SKILL_CORTEX_ADR_MD: &str = concat!(
     "  cortex adr supersede ADR-YYYY --by ADR-XXXX --file docs/adr/ADR-XXXX-<slug>.md\n",
     "  ```\n\n",
     "## 4. Git Lifecycle, Multi-Sig Co-Signing (`cortex_sigs`) & Veto\n",
-    "- **Immediate Seal (default):** Recommend single-step stamping with `--db ~/.cortex/cortex.sqlite` (stamps Markdown frontmatter AND syncs the SQLite decision record in one command; pass a custom `--db <PATH>` if needed, and `--signer <HANDLE> --sign-key <SSH_KEY>` whenever `_genesis/maintainers.toml` is present — unsigned `/dev/tty` never satisfies quorum when `maintainers.toml` exists, even at quorum 1):\n",
+    "- **Immediate Seal (default):** Recommend single-step stamping via `cortex adr stamp --staged` (stamps Markdown frontmatter AND syncs `$CORTEX_HOME/cortex.sqlite` / `~/.cortex/cortex.sqlite` in one command after `/dev/tty` Pre-Seal Review Card + PIN; pass `--db <PATH>` only for a custom SQLite path, and `--signer <HANDLE> --sign-key <SSH_KEY>` whenever `_genesis/maintainers.toml` is present — unsigned `/dev/tty` never satisfies quorum when `maintainers.toml` exists, even at quorum 1):\n",
     "  ```sh\n",
-    "  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged --db ~/.cortex/cortex.sqlite\n",
+    "  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged\n",
     "  git add docs/adr/ADR-XXXX-<slug>.md && git commit -m 'docs(adr): seal ADR-XXXX'\n",
     "  ```\n",
-    "  Note: `cortex adr stamp --staged` only inspects staged ADR files and skips untracked or unstaged files; with `--db`, it fails closed (`ADR_UID_COLLISION:`) if a modified draft collides with an existing sealed or revoked UID (human operators pass `--allow-restamp` only when intentionally re-sealing an active `HUMAN_VERIFIED` ADR). Only run `cortex decide --uid ADR-XXXX --title '<TITLE>' --body '<SUMMARY>' --reversibility one_way_door --sensitivity shareable` (single-quoted so shell backticks/variables never expand) if stamping without `--db` or recording a non-Markdown decision.\n",
-    "- **Multi-Sig Co-Signing (`cortex_sigs`):** Additional maintainers co-sign an unchanged ADR by running `cortex adr stamp --staged --signer <HANDLE> --sign-key <SSH_KEY>`, which preserves existing valid signatures and idempotently upserts their entry in `cortex_sigs`. Modifying the body or bound frontmatter (`path_globs`, `risk_tags`) atomically clears stale signatures.\n",
+    "  Note: `cortex adr stamp --staged` only inspects staged ADR files, skips untracked/unstaged files, and fails closed (`ADR_UID_COLLISION:`) if a modified draft collides with an existing sealed or revoked UID (human operators pass `--allow-restamp` only when intentionally re-sealing an active `HUMAN_VERIFIED` ADR). Pass `--no-db` strictly for stateless Git-only co-signing without a local SQLite database (`StatelessZeroDb`, `0` SQLite opens; requires `--signer` + `--sign-key` in team repos and skips online daemon sync until synced without `--no-db`). Reserve `cortex decide --title '<TITLE>' --body '<SUMMARY>' --reversibility one_way_door --sensitivity shareable` (single-quoted so shell backticks/variables never expand) for non-Markdown decisions.\n",
+    "- **Multi-Sig Co-Signing (`cortex_sigs`):** Additional maintainers co-sign an unchanged ADR by running `cortex adr stamp --staged --signer <HANDLE> --sign-key <SSH_KEY>` (or add `--no-db` for stateless Git-only PR co-signing without a local DB), which preserves existing valid signatures and idempotently upserts their entry in `cortex_sigs`. Modifying the body or bound frontmatter (`path_globs`, `risk_tags`) atomically clears stale signatures.\n",
     "- **Domain Veto (`cortex adr veto`):** Active, scope-eligible maintainers in an applicable policy's `veto_roles` can record a domain-separated `cortex-adr-veto-v1` veto (deny-overrides-allow):\n",
     "  ```sh\n",
     "  cortex adr veto docs/adr/ADR-XXXX-<slug>.md --signer <HANDLE> --sign-key <SSH_KEY> --reason '<REASON>'\n",
@@ -631,14 +631,18 @@ mod tests {
             "Durable-Contract Principle",
             "path_globs",
             "risk_tags",
-            "cortex adr stamp --staged --db ~/.cortex/cortex.sqlite",
-            "stamping without `--db`",
+            "cortex adr stamp --staged",
+            "--no-db",
         ] {
             assert!(
                 SKILL_CORTEX_ADR_MD.contains(required),
                 "SKILL_CORTEX_ADR_MD missing required token: {required}"
             );
         }
+        assert!(
+            !SKILL_CORTEX_ADR_MD.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"),
+            "SKILL_CORTEX_ADR_MD must not recommend legacy hardcoded --db default"
+        );
     }
 
     #[test]

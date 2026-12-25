@@ -233,6 +233,30 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
     assert!(mut_set.contains(&vec!["policy".to_string(), "external-host".to_string()]));
     assert!(mut_set.contains(&vec!["policy".to_string(), "git-local-write".to_string()]));
 
+    // `ADR-20261225-3CBE7C`: `adr stamp --no-db` is strictly boolean with zero aliases and stays `MutatingForbidden`.
+    assert!(mut_set.contains(&vec!["adr".to_string(), "stamp".to_string()]));
+    let adr_stamp_node = find_clap_node(&root, &["adr", "stamp"])
+        .expect("missing Clap node for `adr stamp`");
+    assert!(adr_stamp_node.get_all_aliases().next().is_none());
+    let no_db_arg = adr_stamp_node
+        .get_arguments()
+        .find(|a| a.get_long() == Some("no-db"))
+        .expect("missing `--no-db` on `adr stamp`");
+    assert!(!no_db_arg.get_action().takes_values());
+    assert!(no_db_arg.get_short().is_none());
+    assert!(
+        no_db_arg.get_all_short_aliases().is_none_or(|a| a.is_empty()),
+        "ADR-20261225-3CBE7C invariant violated: `adr stamp --no-db` must not declare short aliases"
+    );
+    assert!(
+        no_db_arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+        "ADR-20261225-3CBE7C invariant violated: `adr stamp --no-db` must not declare aliases"
+    );
+    assert!(matches!(
+        classify_cortex_cli_tokens(&["adr", "stamp", "--staged", "--no-db"]),
+        CortexCliClass::MutatingForbidden(_)
+    ));
+
     // `ADR-20261222-9807F7`: `adr review` is strictly `MutatingForbidden` with zero subcommand or
     // flag aliases across all modes.
     assert!(mut_set.contains(&vec!["adr".to_string(), "review".to_string()]));
@@ -510,6 +534,7 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
     // 2. Full ADR-0022 DENY matrix.
     let deny_cmds = [
         "cortex adr stamp",
+        "cortex adr stamp --staged --no-db",
         "cortex adr veto",
         "cortex adr supersede ADR-0001 --by ADR-0002",
         "cortex adr adopt ADR-0001",
@@ -715,6 +740,7 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
     }
     for cmd in [
         "cortex adr stamp",
+        "cortex adr stamp --staged --no-db",
         "cortex rules pack install foo.pack",
         "cortex ci-check --sarif-out /tmp/x.sarif",
         "cortex adr lint /tmp/outside.md",
@@ -1393,6 +1419,7 @@ fn df317_02_adr0022_help_parity_allow_deny_and_clap_verification() {
         "cortex tui --help",
         "cortex spec --help",
         "cortex adr stamp --help",
+        "cortex adr stamp --no-db --help",
         "cortex adr stamp -h",
         "cortex adr veto --help",
         "cortex rules pack install --help",

@@ -449,22 +449,24 @@ fn adr_stamp_blocking_prestamp_lint_and_stateless_warnings() {
     let out = run_cortex_cmd(&["adr", "stamp", "--staged", "--workspace", &ws_str], &home);
     assert_eq!(exit_of(&out), ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
 
-    // 6. Clean stateless stamp without `--db` succeeds (0 DB opens, 0 TTY) and emits omitted-sensitivity + missing-section warnings.
+    // 6. Clean stateless stamp with `--no-db` succeeds (0 DB/events opens, 0 `.git/cortex/` writes, 0 TTY) and emits omitted-sensitivity + missing-section warnings.
     let clean_raw = "---\nuid: ADR-20261222-OK0001\ntitle: Clean Draft\nepistemic_status: PROVISIONAL\nreversibility: one_way_door\n---\n\n## Decision\nKeep stateless.\n";
     fs::write(&abs, clean_raw).unwrap();
     run_git(&ws, &["add", rel]);
-    let out = run_cortex_cmd(&["adr", "stamp", "--staged", "--workspace", &ws_str], &home);
+    let out = run_cortex_cmd(&["adr", "stamp", "--staged", "--no-db", "--workspace", &ws_str], &home);
     assert_eq!(exit_of(&out), ExitCode::from(EXIT_OK));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("ADR_OMITTED_SENSITIVITY"), "{stderr}");
     assert!(stderr.contains("ADR_MISSING_RECOMMENDED_SECTION"), "{stderr}");
     assert!(!home.join("cortex.sqlite").exists(), "StatelessZeroDb must not create cortex.sqlite");
+    assert!(!home.join("events.sqlite").exists(), "StatelessZeroDb --no-db must not create events.sqlite");
+    assert!(!ws.join(".git/cortex").exists(), "StatelessZeroDb --no-db must not create .git/cortex");
 
     // 7. Modifying the now-sealed HUMAN_VERIFIED file without --allow-restamp fails closed (EXIT 64) with hint; --allow-restamp succeeds!
     let modified = format!("{}\nExtra post-seal edit.\n", fs::read_to_string(&abs).unwrap());
     fs::write(&abs, &modified).unwrap();
     run_git(&ws, &["add", rel]);
-    let blocked = run_cortex_cmd(&["adr", "stamp", "--staged", "--workspace", &ws_str], &home);
+    let blocked = run_cortex_cmd(&["adr", "stamp", "--staged", "--no-db", "--workspace", &ws_str], &home);
     assert_eq!(exit_of(&blocked), ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     assert!(
         String::from_utf8_lossy(&blocked.stderr).contains("--allow-restamp"),
@@ -472,7 +474,7 @@ fn adr_stamp_blocking_prestamp_lint_and_stateless_warnings() {
         String::from_utf8_lossy(&blocked.stderr)
     );
     let allowed = run_cortex_cmd(
-        &["adr", "stamp", "--staged", "--allow-restamp", "--workspace", &ws_str],
+        &["adr", "stamp", "--staged", "--no-db", "--allow-restamp", "--workspace", &ws_str],
         &home,
     );
     assert_eq!(exit_of(&allowed), ExitCode::from(EXIT_OK));

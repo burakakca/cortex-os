@@ -1,5 +1,5 @@
 //! Pre-stamp `O_NOFOLLOW` + Git-index preflight, blocking `lint_local_adr_markdown` security
-//! and schema gate, and `--db` pre-seal review orchestration for `cortex adr stamp --staged`.
+//! and schema gate, and pre-seal review orchestration for `cortex adr stamp --staged`.
 
 #![forbid(unsafe_code)]
 
@@ -7,12 +7,12 @@ use super::adr_review_card::{
     ADR_WARN_OMITTED_SENSITIVITY, GovernanceDigestBinding, PreStampStagedEntry,
     build_stamp_review_card_lines, verify_staged_adrs_and_governance_post_pin,
 };
+use super::adr_stamp_cmd::{enforce_solo_db_verdict_quorum, resolve_stamp_target_db};
 use super::adr_sync_guard::{
     CollisionError, IncomingAdrSnapshot, build_incoming_adr_snapshot,
     preflight_db_collisions_readonly,
 };
 use super::common::compute_workspace_namespace_readonly;
-use super::governance::ensure_registry_has_active_maintainers;
 use crate::adr::{StagedAdrRawItem, collect_staged_adrs_raw_verified};
 use crate::exit_codes::CanonicalExitCode;
 use crate::tty_challenge::HumanTty;
@@ -26,7 +26,7 @@ use cortex_core::{
 };
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn verify_body_digest_matches(raw_md: &str, parsed_body: &str, expected_lower: &str) -> bool {
@@ -194,6 +194,7 @@ pub(crate) fn preflight_and_lint_staged_adrs(
 ) -> Result<Vec<PreStampStagedEntry>, (ExitCode, String)> {
     let raw_items = collect_staged_adrs_raw_verified(workspace_root).map_err(|e| {
         let code = if e.kind() == io::ErrorKind::PermissionDenied
+            || e.raw_os_error() == Some(libc::ELOOP)
             || e.to_string().contains("POLICY_TAMPER_DETECTED")
         {
             ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
@@ -342,14 +343,20 @@ pub(crate) fn preflight_and_lint_staged_adrs(
             f.severity == AdrLintSeverity::Error && f.code == "UNAPPROVED_EPISTEMIC_STATUS"
         });
         let eff_rev = snapshot.reversibility.unwrap_or(Reversibility::OneWayDoor);
+        let is_high_risk_frontmatter = eff_rev == Reversibility::OneWayDoor
+            || fm.node_type == Some(NodeType::Axiom)
+            || fm
+                .risk_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("constitutional"));
         let (missing_one_way_sections, has_steelman_section) =
             extract_missing_one_way_sections(&parsed.body, eff_rev);
 
         entries.push(PreStampStagedEntry {
             raw_item,
             snapshot,
+            is_high_risk_frontmatter,
             sensitivity_was_omitted: fm.sensitivity.is_none(),
-            has_prior_stamp,
             has_steelman_section,
             missing_one_way_sections,
             is_unchanged_team_denied,
@@ -360,21 +367,23 @@ pub(crate) fn preflight_and_lint_staged_adrs(
     Ok(entries)
 }
 
+/// Outcome returned by [`run_stamp_preseal_gate`] separating explicit `--no-db` (`StatelessZeroDb`)
+/// from default/`--db` sealed synchronization (`LazyStatefulAllowed`).
+pub(crate) enum StampPresealOutcome {
+    StatelessNoDb(Vec<StagedAdrRawItem>),
+    DbSync {
+        verified_channel: String,
+        target_db: PathBuf,
+        items: Vec<StagedAdrRawItem>,
+    },
+}
+
 fn enforce_modified_sealed_lint(
     entries: &[PreStampStagedEntry],
     allow_restamp: bool,
-    has_explicit_db: bool,
-    has_sign_key: bool,
 ) -> Result<(), (ExitCode, String)> {
     for entry in entries {
         if !entry.has_modified_sealed_error || allow_restamp || entry.is_unchanged_team_denied {
-            continue;
-        }
-        if !has_explicit_db && has_sign_key && entry.has_prior_stamp {
-            eprintln!(
-                "note: re-stamping modified HUMAN_VERIFIED `{}` with `--sign-key` clears stale co-signer signatures.",
-                entry.raw_item.relative_path
-            );
             continue;
         }
         return Err((
@@ -406,56 +415,62 @@ fn emit_non_db_prestamp_warnings(entries: &[PreStampStagedEntry]) {
     }
 }
 
-/// Complete pre-stamp gate for `cortex adr stamp --staged [--db]`:
-/// - For `db: Some(db_path)`: acquires `/dev/tty`, enforces active maintainers, zero-sidecar DB
-///   collision preflight, modified-sealed lint, lossless `<U+XXXX>` Pre-Seal Adversarial Review
-///   Card + PIN confirmation, and post-PIN TOCTOU re-verification.
-/// - For `db: None`: enforces modified-sealed lint and emits non-blocking `stderr` warnings with
-///   strictly `0` SQLite opens and `0` TTY prompts (`StatelessZeroDb`).
+/// Complete pre-stamp gate for `cortex adr stamp --staged [--db <PATH> | --no-db]`:
+/// - For `no_db == true`: enforces modified-sealed lint and emits non-blocking `stderr` warnings
+///   with strictly `0` SQLite opens and `0` TTY prompts (`StatelessZeroDb`).
+/// - For `no_db == false`: resolves `target_db` upfront (`--db` or `$CORTEX_HOME/cortex.sqlite`),
+///   acquires `/dev/tty`, enforces zero-sidecar DB collision preflight and solo DB-verdict quorum
+///   checks, modified-sealed lint, Pre-Seal Adversarial Review Card + PIN confirmation, and
+///   post-PIN TOCTOU re-verification.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_stamp_preseal_gate(
     ws: &Path,
+    no_db: bool,
     explicit_db: Option<&Path>,
     entries: Vec<PreStampStagedEntry>,
     reg_opt: Option<&MaintainersRegistry>,
+    policy_lock_opt: Option<&PolicyLockfile>,
     gov_binding: &GovernanceDigestBinding,
     signer: Option<&str>,
-    has_sign_key: bool,
     allow_restamp: bool,
     now_iso: &str,
-) -> Result<(Option<String>, Vec<StagedAdrRawItem>), (ExitCode, String)> {
-    let Some(db_path) = explicit_db else {
-        enforce_modified_sealed_lint(&entries, allow_restamp, false, has_sign_key)?;
+) -> Result<StampPresealOutcome, (ExitCode, String)> {
+    if no_db {
+        enforce_modified_sealed_lint(&entries, allow_restamp)?;
         emit_non_db_prestamp_warnings(&entries);
-        return Ok((None, entries.into_iter().map(|e| e.raw_item).collect()));
-    };
+        return Ok(StampPresealOutcome::StatelessNoDb(
+            entries.into_iter().map(|e| e.raw_item).collect(),
+        ));
+    }
 
+    let target_db = resolve_stamp_target_db(explicit_db)?;
     let human_tty =
-        HumanTty::acquire_for_db("cortex adr stamp --staged --db", Some(db_path)).map_err(|m| {
+        HumanTty::acquire_for_db("cortex adr stamp --staged", Some(&target_db)).map_err(|m| {
             (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), m)
         })?;
-    ensure_registry_has_active_maintainers(reg_opt, now_iso)
-        .map_err(|m| (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), m))?;
-
     let ro_ns = compute_workspace_namespace_readonly(ws);
     let preflight_snapshots: Vec<IncomingAdrSnapshot> =
         entries.iter().map(|e| e.snapshot.clone()).collect();
-    preflight_db_collisions_readonly(db_path, &ro_ns, &preflight_snapshots, allow_restamp)
-        .map_err(|err| {
-            let code = match err {
-                CollisionError::Tamper(_) => ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
-                CollisionError::Collision(_) | CollisionError::Storage(_) => {
-                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-                }
-            };
-            (code, format!("cortex adr stamp --staged --db aborted: {err}"))
-        })?;
+    let verdicts =
+        preflight_db_collisions_readonly(&target_db, &ro_ns, &preflight_snapshots, allow_restamp)
+            .map_err(|err| {
+                let code = match err {
+                    CollisionError::Tamper(_) => {
+                        ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+                    }
+                    CollisionError::Collision(_) | CollisionError::Storage(_) => {
+                        ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+                    }
+                };
+                (code, format!("cortex adr stamp --staged aborted: {err}"))
+            })?;
+    enforce_solo_db_verdict_quorum(&entries, &verdicts, reg_opt, policy_lock_opt)?;
 
-    enforce_modified_sealed_lint(&entries, allow_restamp, true, has_sign_key)?;
+    enforce_modified_sealed_lint(&entries, allow_restamp)?;
 
     let (target_summary, review_card) = build_stamp_review_card_lines(
         ws,
-        db_path,
+        &target_db,
         &ro_ns,
         &entries,
         signer,
@@ -463,14 +478,18 @@ pub(crate) fn run_stamp_preseal_gate(
         now_iso,
     );
     let verified_channel = human_tty
-        .confirm_with_context("cortex adr stamp --staged --db", &target_summary, &review_card)
+        .confirm_with_context("cortex adr stamp --staged", &target_summary, &review_card)
         .map_err(|m| (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), m))?;
 
     let post_pin_items =
-        verify_staged_adrs_and_governance_post_pin(ws, db_path, &entries, gov_binding)
+        verify_staged_adrs_and_governance_post_pin(ws, &target_db, &entries, gov_binding)
             .map_err(|m| (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), m))?;
 
-    Ok((Some(verified_channel), post_pin_items))
+    Ok(StampPresealOutcome::DbSync {
+        verified_channel,
+        target_db,
+        items: post_pin_items,
+    })
 }
 
 #[cfg(test)]
@@ -603,7 +622,7 @@ mod tests {
             entries[0].missing_one_way_sections,
             vec!["## Alternatives", "## Consequences", "## Steelman"]
         );
-        enforce_modified_sealed_lint(&entries, false, false, false).unwrap();
+        enforce_modified_sealed_lint(&entries, false).unwrap();
         let raw_items: Vec<_> = entries.into_iter().map(|e| e.raw_item).collect();
         let stamped =
             stamp_verified_adr_batch_with_sig(ws.path(), &raw_items, now, None, None).unwrap();
@@ -616,10 +635,10 @@ mod tests {
         ws.stage(rel, &format!("{on_disk}\nPost-seal edit.\n"));
         let edited = preflight_and_lint_staged_adrs(ws.path(), None, None, now).unwrap();
         assert!(edited[0].has_modified_sealed_error);
-        let (code, msg) = enforce_modified_sealed_lint(&edited, false, false, false).unwrap_err();
+        let (code, msg) = enforce_modified_sealed_lint(&edited, false).unwrap_err();
         assert_eq!(code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
         assert!(msg.contains("--allow-restamp"), "{msg}");
-        enforce_modified_sealed_lint(&edited, true, false, false).unwrap();
+        enforce_modified_sealed_lint(&edited, true).unwrap();
     }
 
     fn gen_ed25519_key(dir: &Path, name: &str) -> (PathBuf, String) {
@@ -685,7 +704,7 @@ mod tests {
             "1-of-2 signed unchanged ADR must be flagged as pending-quorum team-denied"
         );
         // Must NOT be blocked so Bob can co-sign cleanly without `--allow-restamp`.
-        enforce_modified_sealed_lint(&entries, false, true, true).unwrap();
+        enforce_modified_sealed_lint(&entries, false).unwrap();
         let _ = fs::remove_dir_all(&key_dir);
     }
 

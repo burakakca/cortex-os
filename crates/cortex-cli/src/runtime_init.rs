@@ -241,7 +241,7 @@ pub use cortex_core::tensor::{active_quant_profile_id, sp_to_xlmr_token_id};
 pub enum CommandInitPolicy {
     /// Strictly zero `SqlitePool` opens AND zero ML model weight loads (`< 15 ms` hooks,
     /// `< 120 MB` CI RSS): `ci-check`, `synthesize-rule`, `doctor`, `calibrate`, `rules lint`,
-    /// `rules pack verify`, `adr lint`/`audit`/`add`/`veto`/`stamp` (without `--db`),
+    /// `rules pack verify`, `adr lint`/`audit`/`add`/`stamp --no-db`,
     /// `toolchain`, `spec`, `devcontainer`, `service`, `version`, and tool/prompt hooks.
     StatelessZeroDb,
     /// SQLite read/write allowed, strictly zero ML model weight loads: `upgrade`, `grant`,
