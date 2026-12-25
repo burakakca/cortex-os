@@ -22,12 +22,12 @@ use cortex_core::db::nodes::{
 };
 use cortex_core::db::{
     approve_hitl_mutation, count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation,
-    promote_teach_rule_in_tx, validate_supersedes_target_in_namespace, ApprovalAttestation,
-    PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
+    promote_teach_rule_in_tx, validate_supersedes_target_for_node_type_in_namespace,
+    ApprovalAttestation, PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
 };
 use cortex_core::{
-    EffectiveApprovalPolicy, GovernanceVerdict, MaintainersRegistry, NodeRecord, PolicyLockfile,
-    Sensitivity,
+    EffectiveApprovalPolicy, GovernanceVerdict, MaintainersRegistry, NodeRecord, NodeType,
+    PolicyLockfile, Sensitivity,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -645,7 +645,9 @@ pub(crate) fn build_promote_attestation(
 
 fn map_promote_tx_rpc_err(err: rusqlite::Error) -> (String, String) {
     let msg = err.to_string();
-    let code = if msg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN") {
+    let code = if msg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN")
+        || msg.contains("DECISION_SUPERSEDES_FORBIDDEN")
+    {
         "POLICY_TAMPER_DETECTED"
     } else if msg.contains("NAMESPACE_BOLA_DENIED") {
         "NAMESPACE_BOLA_DENIED"
@@ -664,6 +666,7 @@ pub(crate) fn validate_pending_supersedes_if_present(
     mutation_id: &str,
     target_namespace: &str,
     target_uid: &str,
+    target_node_type: NodeType,
 ) -> Result<(), (String, String)> {
     let Some(row) = get_hitl_mutation_row(tx, mutation_id)
         .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
@@ -676,8 +679,14 @@ pub(crate) fn validate_pending_supersedes_if_present(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        validate_supersedes_target_in_namespace(tx, target_namespace, target_uid, sup)
-            .map_err(map_promote_tx_rpc_err)?;
+        validate_supersedes_target_for_node_type_in_namespace(
+            tx,
+            target_namespace,
+            target_uid,
+            target_node_type,
+            sup,
+        )
+        .map_err(map_promote_tx_rpc_err)?;
     }
     Ok(())
 }
@@ -784,5 +793,102 @@ pub(crate) fn apply_hitl_action_in_tx(
             "INVALID_HITL_ACTION".to_string(),
             format!("unsupported HITL action '{other}'"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::db::{
+        insert_node, insert_node_attested, request_hitl_mutation_for_namespace_v5,
+    };
+    use cortex_core::{EpistemicStatus, NewNode, Reversibility, SqlitePool, StageStatus};
+
+    #[test]
+    fn decision_supersedes_forbidden_maps_to_policy_tamper_detected_for_non_decision_targets() {
+        let pool = SqlitePool::open_cortex_in_memory(1).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        let att = ApprovalAttestation::TtyPin {
+            reviewer_id: "lead".to_string(),
+            pin_nonce_hash: "ee".repeat(32),
+        };
+        insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "ADR-RPC-1".to_string(),
+                namespace: "ws:rpc".to_string(),
+                node_type: NodeType::Decision,
+                title: "RPC ADR".to_string(),
+                body: "## Decision\n\nKeep immutable.\n".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-12-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed adr");
+        let prov = insert_node(
+            &conn,
+            &NewNode {
+                uid: "RULE-RPC-1".to_string(),
+                namespace: "ws:rpc".to_string(),
+                node_type: NodeType::Rule,
+                title: "Pending Rule".to_string(),
+                body: "Body".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-12-02T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-02T00:00:00Z".to_string(),
+            },
+        )
+        .expect("seed rule");
+        request_hitl_mutation_for_namespace_v5(
+            &conn,
+            "MUT-RPC-ADR",
+            "ws:rpc",
+            &prov.uid,
+            prov.rev_seq,
+            cortex_core::HitlAction::PromoteTeachRule,
+            "ugate_v2_escalate_conflict",
+            "legacy pending rule targeting adr",
+            "2026-12-02T00:00:00Z",
+            Some("ADR-RPC-1"),
+            None,
+        )
+        .expect("seed pending");
+
+        let (code, msg) = validate_pending_supersedes_if_present(
+            &conn,
+            "MUT-RPC-ADR",
+            "ws:rpc",
+            "RULE-RPC-1",
+            NodeType::Rule,
+        )
+        .expect_err("Rule target superseding Decision must fail closed");
+        assert_eq!(code, "POLICY_TAMPER_DETECTED");
+        assert!(msg.contains("DECISION_SUPERSEDES_FORBIDDEN"), "{msg}");
+
+        assert!(
+            validate_pending_supersedes_if_present(
+                &conn,
+                "MUT-RPC-ADR",
+                "ws:rpc",
+                "ADR-RPC-2",
+                NodeType::Decision,
+            )
+            .is_ok(),
+            "Decision target superseding Decision must pass validation"
+        );
     }
 }

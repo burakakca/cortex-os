@@ -798,6 +798,7 @@ mod tests {
         let r37 = read_verified_snapshot(&p37, &key, "m1").expect("read v37");
         assert_eq!(read_verified_snapshot_model_id(&p37, &key).expect("v37 mid"), "m1");
         assert_eq!(r37.active_node_count(), 1);
+        assert_eq!(r37.decision_protected_slots.len(), 1);
         assert_eq!(r37.edges_by_id.get("EDGE-SNAP-01"), Some(&edge));
         assert_eq!(r37.epistemic.as_ref(), snap.epistemic.as_ref());
         assert!(r37.epistemic_meta_for("ns", "DEC-LEGACY-01").is_some());

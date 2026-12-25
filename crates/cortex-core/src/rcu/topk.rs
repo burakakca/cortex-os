@@ -6,11 +6,38 @@
 #![forbid(unsafe_code)]
 
 use crate::rcu::{ActiveSnapshot, IndexedNode};
-use crate::schema::EpistemicStatus;
+use crate::schema::{EpistemicStatus, NodeType};
 use crate::tensor::cosine_similarity;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::Ordering as AtomicOrdering;
+
+/// Exhaustive `NodeType` partition filter for lock-free RCU top-K cosine searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeTypeFilter {
+    /// Match all six `NodeType` variants.
+    All,
+    /// Match standing-rule variants eligible for passive U-Gate v2 conflict routing and
+    /// `PROMOTE_TEACH_RULE` supersession (`Rule`, `Convention`, `Gotcha`, `AntiPattern`).
+    RuleLike,
+    /// Match architectural decisions and axioms isolated from passive `EscalateConflict`
+    /// and non-`Decision` `SUPERSEDES` (`Decision`, `Axiom`).
+    DecisionProtected,
+}
+
+impl NodeTypeFilter {
+    #[inline]
+    pub const fn matches(self, node_type: NodeType) -> bool {
+        match self {
+            Self::All => true,
+            Self::RuleLike => matches!(
+                node_type,
+                NodeType::Rule | NodeType::Convention | NodeType::Gotcha | NodeType::AntiPattern
+            ),
+            Self::DecisionProtected => matches!(node_type, NodeType::Decision | NodeType::Axiom),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum CandidateNodeRef<'a> {
@@ -164,12 +191,38 @@ pub fn search_snapshot_cosine_top_k_by_epistemic(
     top_k: usize,
     min_score: f32,
 ) -> Vec<(IndexedNode, f32)> {
+    search_snapshot_cosine_top_k_by_epistemic_and_type(
+        snap,
+        query_vec,
+        namespace,
+        egress_mode,
+        epistemic,
+        NodeTypeFilter::All,
+        top_k,
+        min_score,
+    )
+}
+
+/// Execute lock-free bounded-heap cosine top-K search restricted strictly to a single
+/// recall-eligible [`EpistemicStatus`] class and [`NodeTypeFilter`] partition.
+#[allow(clippy::too_many_arguments)]
+pub fn search_snapshot_cosine_top_k_by_epistemic_and_type(
+    snap: &ActiveSnapshot,
+    query_vec: &[f32],
+    namespace: &str,
+    egress_mode: &str,
+    epistemic: EpistemicStatus,
+    type_filter: NodeTypeFilter,
+    top_k: usize,
+    min_score: f32,
+) -> Vec<(IndexedNode, f32)> {
     search_snapshot_cosine_top_k_inner(
         snap,
         query_vec,
         namespace,
         egress_mode,
         Some(epistemic),
+        type_filter,
         top_k,
         min_score,
         false,
@@ -194,6 +247,7 @@ pub fn search_snapshot_cosine_top_k_with_floor_and_stats(
         namespace,
         egress_mode,
         None,
+        NodeTypeFilter::All,
         top_k,
         min_score,
         true,
@@ -207,6 +261,7 @@ fn search_snapshot_cosine_top_k_inner(
     namespace: &str,
     egress_mode: &str,
     epistemic_filter: Option<EpistemicStatus>,
+    type_filter: NodeTypeFilter,
     top_k: usize,
     min_score: f32,
     compute_stats: bool,
@@ -217,19 +272,24 @@ fn search_snapshot_cosine_top_k_inner(
     {
         return (Vec::new(), None);
     }
-    // CONSTITUTIONAL lookups bypass approximate IVF pruning and scan `snap.constitutional_slots`
-    // + `DeltaOverlay` directly in `O(#constitutional + #delta)` so high-density HV clusters can
-    // never crowd out constitutional axioms even when `nprobe < n_clusters`.
-    if epistemic_filter != Some(EpistemicStatus::Constitutional)
+    let use_constitutional_slots = epistemic_filter == Some(EpistemicStatus::Constitutional);
+    let use_decision_protected_slots = epistemic_filter == Some(EpistemicStatus::HumanVerified)
+        && type_filter == NodeTypeFilter::DecisionProtected;
+    // CONSTITUTIONAL and HV DecisionProtected lookups bypass approximate IVF pruning and scan
+    // their compact in-memory slot indexes + DeltaOverlay directly for exact recall without
+    // full-cluster IVF fallbacks.
+    if !use_constitutional_slots
+        && !use_decision_protected_slots
         && let Some(ivf) = snap.ivf.as_deref()
     {
-        let hits = crate::rcu::ivf::search_ivf_cosine_top_k_with_floor_and_epistemic(
+        let hits = crate::rcu::ivf::search_ivf_cosine_top_k_with_floor_and_epistemic_and_type(
             snap,
             ivf,
             query_vec,
             namespace,
             egress_mode,
             epistemic_filter,
+            type_filter,
             top_k,
             min_score,
             None,
@@ -243,7 +303,8 @@ fn search_snapshot_cosine_top_k_inner(
         HashMap::with_capacity(delta_entries.len());
 
     // Walk newest delta entries first and mark every namespace-matching UID as masked so a newer
-    // tombstoned, local_only, or epistemic-updated delta entry cannot fall through to a stale base slot.
+    // tombstoned, local_only, epistemic-updated, or type-changed delta entry cannot fall through
+    // to a stale base slot.
     for entry in delta_entries.iter().rev() {
         let node = &entry.node;
         if node.namespace != namespace {
@@ -254,6 +315,7 @@ fn search_snapshot_cosine_top_k_inner(
         }
         if node.is_live_recallable()
             && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
+            && type_filter.matches(node.node_type)
             && node.sensitivity.is_allowed_for_egress(egress_mode)
             && entry.vector.len() == snap.dim
         {
@@ -275,15 +337,21 @@ fn search_snapshot_cosine_top_k_inner(
         Vec::new()
     };
 
-    if epistemic_filter == Some(EpistemicStatus::Constitutional) {
-        for &slot in snap.constitutional_slots.iter() {
+    if use_constitutional_slots || use_decision_protected_slots {
+        let slot_index = if use_constitutional_slots {
+            snap.constitutional_slots.as_ref()
+        } else {
+            snap.decision_protected_slots.as_ref()
+        };
+        for &slot in slot_index {
             if !snap.is_slot_active(slot) {
                 continue;
             }
             let node = &snap.nodes[slot];
             if node.namespace == namespace
                 && node.is_live_recallable()
-                && node.epistemic_status == EpistemicStatus::Constitutional
+                && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
+                && type_filter.matches(node.node_type)
                 && node.sensitivity.is_allowed_for_egress(egress_mode)
                 && !seen_delta_uids.contains(node.uid.as_str())
             {
@@ -317,6 +385,7 @@ fn search_snapshot_cosine_top_k_inner(
                     if node.namespace == namespace
                         && node.is_live_recallable()
                         && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
+                        && type_filter.matches(node.node_type)
                         && node.sensitivity.is_allowed_for_egress(egress_mode)
                         && !seen_delta_uids.contains(node.uid.as_str())
                     {
@@ -898,6 +967,212 @@ mod tests {
                 "ADR-0000-MALFORMED",
             ],
             "malformed timestamp must sort after all valid ISO timestamps"
+        );
+    }
+
+    #[test]
+    fn node_type_filter_partitions_rule_like_and_decision_protected_across_exact_and_ivf_snapshots() {
+        let mut v_rule = vec![0.0f32; E5_HIDDEN_SIZE];
+        v_rule[0] = 1.0;
+        let mut v_dec = vec![0.0f32; E5_HIDDEN_SIZE];
+        v_dec[1] = 1.0;
+
+        let make_typed = |rowid: i64, uid: &str, nt: NodeType| -> IndexedNode {
+            let mut n = make_node(rowid, uid);
+            n.node_type = nt;
+            n
+        };
+
+        // 1. Exact snapshot: verify all 6 NodeType variants partition cleanly across RuleLike and
+        //    DecisionProtected (including delta overlay).
+        let base_entries = vec![
+            (make_typed(1, "RULE-1", NodeType::Rule), v_rule.clone()),
+            (make_typed(2, "CONV-1", NodeType::Convention), v_rule.clone()),
+            (make_typed(3, "GOTCHA-1", NodeType::Gotcha), v_rule.clone()),
+            (make_typed(4, "ANTI-1", NodeType::AntiPattern), v_rule.clone()),
+            (make_typed(5, "ADR-1", NodeType::Decision), v_rule.clone()),
+            (make_typed(6, "AX-HV-1", NodeType::Axiom), v_rule.clone()),
+        ];
+        let delta = Arc::new(DeltaOverlay::new());
+        assert!(
+            delta
+                .insert(make_typed(7, "ADR-DELTA", NodeType::Decision), v_rule.clone())
+                .expect("delta insert")
+        );
+        let snap = ActiveSnapshot::build(
+            1,
+            7,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            base_entries,
+            Vec::new(),
+            delta,
+        );
+        assert_eq!(snap.decision_protected_slots.len(), 2);
+
+        let rules = snap.search_cosine_top_k_by_epistemic_and_type(
+            &v_rule,
+            "ns",
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            NodeTypeFilter::RuleLike,
+            10,
+        );
+        let rule_uids: HashSet<&str> = rules.iter().map(|(n, _)| n.uid.as_str()).collect();
+        assert_eq!(
+            rule_uids,
+            HashSet::from(["RULE-1", "CONV-1", "GOTCHA-1", "ANTI-1"]),
+            "RuleLike must include all 4 standing-rule variants and exclude Decision/Axiom"
+        );
+
+        let decisions = snap.search_cosine_top_k_by_epistemic_and_type(
+            &v_rule,
+            "ns",
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            NodeTypeFilter::DecisionProtected,
+            10,
+        );
+        let dec_uids: HashSet<&str> = decisions.iter().map(|(n, _)| n.uid.as_str()).collect();
+        assert_eq!(
+            dec_uids,
+            HashSet::from(["ADR-1", "AX-HV-1", "ADR-DELTA"]),
+            "DecisionProtected must include Decision + HV Axiom across base and delta"
+        );
+
+        // 2. IVF snapshot with nprobe=1: DecisionProtected must still achieve 100% exact recall
+        //    via `decision_protected_slots` even when a Decision sits in a distant cluster.
+        let mut ivf_entries = Vec::with_capacity(64);
+        for i in 0..60 {
+            ivf_entries.push((make_typed(100 + i, &format!("RULE-BG-{i}"), NodeType::Rule), v_rule.clone()));
+        }
+        ivf_entries.push((make_typed(200, "ADR-FAR", NodeType::Decision), v_dec.clone()));
+        let mut ivf_snap = ActiveSnapshot::build(
+            2,
+            200,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            ivf_entries,
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        let mut ivf = crate::rcu::ivf::IvfIndex::build(
+            &ivf_snap.vectors,
+            E5_HIDDEN_SIZE,
+            ivf_snap.nodes.len(),
+        );
+        ivf.default_nprobe = 1;
+        ivf_snap.ivf = Some(Arc::new(ivf));
+
+        let ivf_decs = ivf_snap.search_cosine_top_k_by_epistemic_and_type(
+            &v_rule,
+            "ns",
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            NodeTypeFilter::DecisionProtected,
+            3,
+        );
+        assert_eq!(
+            ivf_decs.iter().map(|(n, _)| n.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-FAR"],
+            "DecisionProtected must bypass IVF pruning via decision_protected_slots for 100% exact recall"
+        );
+
+        // 3. Delta masking across type changes, sensitivity downgrade, and base-slot deactivation.
+        let delta_mask = Arc::new(DeltaOverlay::new());
+        let mut adr_to_rule = make_typed(5, "ADR-1", NodeType::Rule);
+        adr_to_rule.wal_seq = 50;
+        let mut rule_to_adr = make_typed(1, "RULE-1", NodeType::Decision);
+        rule_to_adr.wal_seq = 51;
+        let mut local_adr = make_typed(8, "ADR-LOCAL", NodeType::Decision);
+        local_adr.sensitivity = Sensitivity::LocalOnly;
+        local_adr.wal_seq = 52;
+        assert!(delta_mask.insert(adr_to_rule, v_rule.clone()).unwrap());
+        assert!(delta_mask.insert(rule_to_adr, v_rule.clone()).unwrap());
+        assert!(delta_mask.insert(local_adr, v_rule.clone()).unwrap());
+        let masked_snap = ActiveSnapshot::build(
+            3,
+            52,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            vec![
+                (make_typed(1, "RULE-1", NodeType::Rule), v_rule.clone()),
+                (make_typed(5, "ADR-1", NodeType::Decision), v_rule.clone()),
+                (make_typed(8, "ADR-LOCAL", NodeType::Decision), v_rule.clone()),
+                (make_typed(9, "ADR-DEACT", NodeType::Decision), v_rule.clone()),
+            ],
+            Vec::new(),
+            delta_mask,
+        );
+        assert!(masked_snap.deactivate_ns_uid("ns", "ADR-DEACT"));
+        let cloud_decs = masked_snap.search_cosine_top_k_by_epistemic_and_type(
+            &v_rule,
+            "ns",
+            "cloud_llm",
+            EpistemicStatus::HumanVerified,
+            NodeTypeFilter::DecisionProtected,
+            10,
+        );
+        assert_eq!(
+            cloud_decs.iter().map(|(n, _)| n.uid.as_str()).collect::<Vec<_>>(),
+            vec!["RULE-1"],
+            "delta type flip, LocalOnly downgrade, and deactivate_ns_uid must all mask stale base slots"
+        );
+        let cloud_rules = masked_snap.search_cosine_top_k_by_epistemic_and_type(
+            &v_rule,
+            "ns",
+            "cloud_llm",
+            EpistemicStatus::HumanVerified,
+            NodeTypeFilter::RuleLike,
+            10,
+        );
+        assert_eq!(
+            cloud_rules.iter().map(|(n, _)| n.uid.as_str()).collect::<Vec<_>>(),
+            vec!["ADR-1"],
+            "delta Decision -> Rule flip must move node into RuleLike and mask old Rule -> Decision"
+        );
+
+        // 4. IVF with nprobe=1 where pure-Decision cluster sits closest to query: RuleLike must
+        //    skip pure-Decision clusters and still retrieve distant RuleLike hits.
+        let mut crowd_entries = Vec::with_capacity(64);
+        for i in 0..60 {
+            crowd_entries.push((
+                make_typed(300 + i, &format!("ADR-CROWD-{i}"), NodeType::Decision),
+                v_rule.clone(),
+            ));
+        }
+        crowd_entries.push((make_typed(400, "RULE-FAR-1", NodeType::Rule), v_dec.clone()));
+        crowd_entries.push((make_typed(401, "CONV-FAR-2", NodeType::Convention), v_dec.clone()));
+        let mut crowd_snap = ActiveSnapshot::build(
+            4,
+            401,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            crowd_entries,
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        let mut crowd_ivf = crate::rcu::ivf::IvfIndex::build(
+            &crowd_snap.vectors,
+            E5_HIDDEN_SIZE,
+            crowd_snap.nodes.len(),
+        );
+        crowd_ivf.default_nprobe = 1;
+        crowd_snap.ivf = Some(Arc::new(crowd_ivf));
+        let crowd_rules = crowd_snap.search_cosine_top_k_by_epistemic_and_type(
+            &v_rule,
+            "ns",
+            "strictly_local",
+            EpistemicStatus::HumanVerified,
+            NodeTypeFilter::RuleLike,
+            5,
+        );
+        let crowd_rule_uids: HashSet<&str> =
+            crowd_rules.iter().map(|(n, _)| n.uid.as_str()).collect();
+        assert_eq!(
+            crowd_rule_uids,
+            HashSet::from(["RULE-FAR-1", "CONV-FAR-2"]),
+            "RuleLike IVF lookup must skip pure-Decision clusters even at nprobe=1"
         );
     }
 }

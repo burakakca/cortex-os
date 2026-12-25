@@ -13,13 +13,17 @@
 
 use crate::db::promote_tx::{
     PromoteTeachRuleOutcome, PromoteTeachRuleRequest, apply_promotion_outcome_to_rcu,
-    promote_teach_rule_atomic, validate_supersedes_target_in_namespace,
+    promote_teach_rule_atomic, validate_supersedes_target_for_node_type_in_namespace,
 };
 use crate::db::{
     ApprovalAttestation, SqlitePool, get_hitl_mutation_row, insert_node,
     request_hitl_mutation_for_namespace_v5,
 };
-use crate::rcu::{IndexedNode, RcuIndex};
+use crate::rcu::{IndexedNode, NodeTypeFilter, RcuIndex};
+pub(crate) use crate::adr_health::unit_scan::{
+    scan_active_adr_unit_conflicts, scan_active_adr_unit_conflicts_for_texts,
+};
+pub use crate::adr_health::unit_scan::scan_active_adr_unit_conflicts_in_sqlite;
 use crate::retrieval::{generate_csprng_nonce_hex, normalize_retrieval_egress};
 use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
@@ -237,59 +241,75 @@ fn scan_related_verified_rules(
     };
     let effective_egress = normalize_retrieval_egress(egress_mode);
     let snap = rcu.load_snapshot();
-    // Fetch extra slots so local_only rules & constitutional axioms never crowd out shareable
-    // candidates under cloud_llm egress (`DF-314-30`).
-    let raw_hits = snap.search_cosine_top_k(&qvec, namespace, "strictly_local", 32);
+    // Query RuleLike HUMAN_VERIFIED nodes and CONSTITUTIONAL axioms independently so multi-KB
+    // Decision ADRs neither crowd out supersede-eligible rules nor appear in `related_candidates`.
+    let rule_hits = snap.search_cosine_top_k_by_epistemic_and_type(
+        &qvec,
+        namespace,
+        "strictly_local",
+        EpistemicStatus::HumanVerified,
+        NodeTypeFilter::RuleLike,
+        32,
+    );
+    let const_hits = snap.search_cosine_top_k_by_epistemic(
+        &qvec,
+        namespace,
+        "strictly_local",
+        EpistemicStatus::Constitutional,
+        16,
+    );
     let mut persisted_local_candidates = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
     let mut returned_candidates = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
     let mut persisted_overlapping_axioms = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
     let mut overlapping_axioms = Vec::with_capacity(MAX_RELATED_RULE_CANDIDATES);
 
-    for (node, cosine) in raw_hits {
-        if cosine < cosine_floor {
+    for (node, cosine) in rule_hits {
+        if cosine < cosine_floor
+            || node.namespace != namespace
+            || node.uid == exclude_uid
+            || node.stage_status != StageStatus::Active
+            || !NodeTypeFilter::RuleLike.matches(node.node_type)
+        {
             continue;
         }
-        if node.namespace != namespace
+        let egress_visible = node.sensitivity.is_allowed_for_egress(effective_egress);
+        if persisted_local_candidates.len() < MAX_RELATED_RULE_CANDIDATES {
+            persisted_local_candidates.push(RelatedRuleCandidate {
+                uid: node.uid.clone(),
+                title: node.title.clone(),
+                cosine,
+            });
+        }
+        if egress_visible && returned_candidates.len() < MAX_RELATED_RULE_CANDIDATES {
+            returned_candidates.push(RelatedRuleCandidate {
+                uid: node.uid,
+                title: node.title,
+                cosine,
+            });
+        }
+    }
+    for (node, cosine) in const_hits {
+        if cosine < cosine_floor
+            || node.namespace != namespace
             || node.uid == exclude_uid
             || node.stage_status != StageStatus::Active
         {
             continue;
         }
         let egress_visible = node.sensitivity.is_allowed_for_egress(effective_egress);
-        match node.epistemic_status {
-            EpistemicStatus::HumanVerified => {
-                if persisted_local_candidates.len() < MAX_RELATED_RULE_CANDIDATES {
-                    persisted_local_candidates.push(RelatedRuleCandidate {
-                        uid: node.uid.clone(),
-                        title: node.title.clone(),
-                        cosine,
-                    });
-                }
-                if egress_visible && returned_candidates.len() < MAX_RELATED_RULE_CANDIDATES {
-                    returned_candidates.push(RelatedRuleCandidate {
-                        uid: node.uid,
-                        title: node.title,
-                        cosine,
-                    });
-                }
-            }
-            EpistemicStatus::Constitutional => {
-                if persisted_overlapping_axioms.len() < MAX_RELATED_RULE_CANDIDATES {
-                    persisted_overlapping_axioms.push(RelatedRuleCandidate {
-                        uid: node.uid.clone(),
-                        title: node.title.clone(),
-                        cosine,
-                    });
-                }
-                if egress_visible && overlapping_axioms.len() < MAX_RELATED_RULE_CANDIDATES {
-                    overlapping_axioms.push(RelatedRuleCandidate {
-                        uid: node.uid,
-                        title: node.title,
-                        cosine,
-                    });
-                }
-            }
-            EpistemicStatus::Provisional => {}
+        if persisted_overlapping_axioms.len() < MAX_RELATED_RULE_CANDIDATES {
+            persisted_overlapping_axioms.push(RelatedRuleCandidate {
+                uid: node.uid.clone(),
+                title: node.title.clone(),
+                cosine,
+            });
+        }
+        if egress_visible && overlapping_axioms.len() < MAX_RELATED_RULE_CANDIDATES {
+            overlapping_axioms.push(RelatedRuleCandidate {
+                uid: node.uid,
+                title: node.title,
+                cosine,
+            });
         }
     }
     Ok(RelatedRuleScan {
@@ -411,14 +431,24 @@ pub fn execute_teach_rule_with_context(
 
     // Fail-closed validation of `supersedes_uid` inside the write transaction.
     if let Some(sup_uid) = supersedes_uid_clean.as_deref()
-        && let Err(e) = validate_supersedes_target_in_namespace(&tx, ns, &uid, sup_uid)
+        && let Err(e) = validate_supersedes_target_for_node_type_in_namespace(
+            &tx,
+            ns,
+            &uid,
+            NodeType::Rule,
+            sup_uid,
+        )
     {
         let msg = e.to_string();
-        return Err(if msg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN") {
-            TeachRuleError::PermissionDenied(msg)
-        } else {
-            TeachRuleError::InvalidInput(msg)
-        });
+        return Err(
+            if msg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN")
+                || msg.contains("DECISION_SUPERSEDES_FORBIDDEN")
+            {
+                TeachRuleError::PermissionDenied(msg)
+            } else {
+                TeachRuleError::InvalidInput(msg)
+            },
+        );
     }
 
     let review_horizon = ctx
@@ -501,80 +531,6 @@ pub fn execute_teach_rule_with_context(
         overlapping_axioms: scan.overlapping_axioms,
         adr_unit_conflicts: returned_adr_unit_conflicts,
     })
-}
-
-const MAX_TEACH_ADR_UNIT_CONFLICTS: usize = 4;
-const MAX_TEACH_UNIT_CLAUSES_PER_NODE: usize = 32;
-
-/// Unconditionally scan live recallable `Active` + `HumanVerified` + `NodeType::Decision` ADRs
-/// across BOTH `snap.nodes` and `snap.delta` for deterministic physical-unit (`ms`/`B`) conflicts
-/// against the taught rule (skipping `exclude_uid` and `supersedes_uid`), returning
-/// `(persisted_local_matches, egress_visible_matches)`.
-fn scan_active_adr_unit_conflicts(
-    rcu: &RcuIndex,
-    namespace: &str,
-    exclude_uid: &str,
-    supersedes_uid: Option<&str>,
-    title: &str,
-    body: &str,
-    egress_mode: &str,
-) -> (Vec<TeachAdrUnitConflict>, Vec<TeachAdrUnitConflict>) {
-    let taught_clauses = crate::adr_health::extract_unit_bearing_clauses_for_node(
-        NodeType::Rule,
-        title,
-        body,
-        MAX_TEACH_UNIT_CLAUSES_PER_NODE,
-    );
-    if taught_clauses.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let effective_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
-    let snap = rcu.load_snapshot();
-    let mut live_decisions =
-        crate::retrieval::collect_live_namespace_nodes(&snap, namespace, "strictly_local");
-    live_decisions.sort_by(|a, b| a.uid.cmp(&b.uid));
-
-    let mut persisted = Vec::new();
-    let mut returned = Vec::new();
-    for node in live_decisions {
-        if node.node_type != NodeType::Decision
-            || node.epistemic_status != EpistemicStatus::HumanVerified
-            || node.uid.eq_ignore_ascii_case(exclude_uid)
-            || supersedes_uid.is_some_and(|s| s.eq_ignore_ascii_case(&node.uid))
-        {
-            continue;
-        }
-        let adr_clauses = crate::adr_health::extract_unit_bearing_clauses_for_node(
-            node.node_type,
-            &node.title,
-            &node.body,
-            MAX_TEACH_UNIT_CLAUSES_PER_NODE,
-        );
-        let conflicts =
-            crate::adr_health::find_unit_conflicts_for_clauses(&taught_clauses, &adr_clauses);
-        if let Some((dim, detail)) = conflicts.into_iter().next() {
-            let item = TeachAdrUnitConflict {
-                uid: node.uid.clone(),
-                title: node.title.clone(),
-                dimension: dim.to_string(),
-                detail,
-            };
-            if persisted.len() < MAX_TEACH_ADR_UNIT_CONFLICTS {
-                persisted.push(item.clone());
-            }
-            if node.sensitivity.is_allowed_for_egress(effective_egress)
-                && returned.len() < MAX_TEACH_ADR_UNIT_CONFLICTS
-            {
-                returned.push(item);
-            }
-            if persisted.len() >= MAX_TEACH_ADR_UNIT_CONFLICTS
-                && returned.len() >= MAX_TEACH_ADR_UNIT_CONFLICTS
-            {
-                break;
-            }
-        }
-    }
-    (persisted, returned)
 }
 
 /// Stage a taught rule from MCP (`cortex_teach_rule`) with optional `supersedes_uid`,
@@ -889,6 +845,201 @@ mod tests {
                 .iter()
                 .any(|c| c.uid == "RULE-SQL-LOCAL" && c.kind.is_none()),
             "pending_hitl_mutations must preserve local_only matches for /dev/tty human review: {persisted_ev:?}"
+        );
+    }
+
+    #[test]
+    fn decision_supersedes_forbidden_and_rule_like_related_candidates_enforced() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(active_quant_profile_id());
+        let ns = "ws:teach-dec-guard";
+        let att = ApprovalAttestation::TtyPin {
+            reviewer_id: "lead".to_string(),
+            pin_nonce_hash: "aa".repeat(32),
+        };
+
+        let seed_typed = |uid: &str, nt: NodeType, title: &str, body: &str| {
+            let conn = pool.acquire().expect("conn");
+            let rec = crate::db::insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: uid.to_string(),
+                    namespace: ns.to_string(),
+                    node_type: nt,
+                    title: title.to_string(),
+                    body: body.to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: Some(emb.model_id().to_string()),
+                    valid_from: "2026-12-20T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-20T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed typed");
+            let v = emb.embed_passage(&rec.title, &rec.body);
+            rcu.upsert_node(None, IndexedNode::from_record(&rec), v, "2026-12-20T00:00:00Z")
+                .expect("rcu upsert");
+        };
+
+        seed_typed(
+            "ADR-HTTP-TIMEOUT",
+            NodeType::Decision,
+            "HTTP Gateway Timeout Contract",
+            "## Decision\n\nGateway request timeout must be 30 s across all services.\n",
+        );
+        seed_typed(
+            "AX-HV-LOCK",
+            NodeType::Axiom,
+            "Gateway Lock Invariant",
+            "Gateway request timeout must never bypass locks.",
+        );
+        seed_typed(
+            "CONV-HTTP-TIMEOUT",
+            NodeType::Convention,
+            "Gateway Timeout Convention",
+            "Gateway request timeout convention applies across internal handlers.",
+        );
+
+        // 1. Direct validator matrix: non-Decision -> Decision blocked; Decision -> Decision ok;
+        //    any -> HV Axiom blocked with CONSTITUTIONAL_SUPERSEDES_FORBIDDEN; backward-compatible
+        //    wrapper fails closed on absent target_uid.
+        {
+            let conn = pool.acquire().expect("conn");
+            for nt in [
+                NodeType::Rule,
+                NodeType::Convention,
+                NodeType::Gotcha,
+                NodeType::AntiPattern,
+                NodeType::Axiom,
+            ] {
+                let err = validate_supersedes_target_for_node_type_in_namespace(
+                    &conn,
+                    ns,
+                    "PROV-CAND",
+                    nt,
+                    "ADR-HTTP-TIMEOUT",
+                )
+                .expect_err("non-Decision superseding Decision must fail closed");
+                assert!(
+                    err.to_string().contains("DECISION_SUPERSEDES_FORBIDDEN"),
+                    "expected DECISION_SUPERSEDES_FORBIDDEN for {nt:?}, got {err}"
+                );
+            }
+            assert!(
+                validate_supersedes_target_for_node_type_in_namespace(
+                    &conn,
+                    ns,
+                    "ADR-NEW",
+                    NodeType::Decision,
+                    "ADR-HTTP-TIMEOUT",
+                )
+                .is_ok(),
+                "Decision -> Decision supersession must remain valid"
+            );
+            let ax_err = validate_supersedes_target_for_node_type_in_namespace(
+                &conn,
+                ns,
+                "ADR-NEW",
+                NodeType::Decision,
+                "AX-HV-LOCK",
+            )
+            .expect_err("HV Axiom target must fail closed");
+            assert!(
+                ax_err.to_string().contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN"),
+                "{ax_err}"
+            );
+            let compat_err = crate::db::validate_supersedes_target_in_namespace(
+                &conn,
+                ns,
+                "UNINSERTED-RULE",
+                "ADR-HTTP-TIMEOUT",
+            )
+            .expect_err("compat wrapper must fail closed on absent target_uid");
+            assert!(
+                compat_err.to_string().contains("DECISION_SUPERSEDES_FORBIDDEN"),
+                "{compat_err}"
+            );
+        }
+
+        // 2. cortex_teach_rule rejects supersedes_uid targeting Decision ADR as PermissionDenied.
+        let teach_err = execute_teach_rule_with_context(
+            &pool,
+            &rcu,
+            Some(&emb),
+            &TeachRuleRequest {
+                uid_opt: Some("RULE-BAD-SUP"),
+                title: "Override Gateway Timeout",
+                body: "Gateway request timeout must be 5 s.",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: ns,
+                actor: "mcp",
+                origin_trace_id: None,
+                now_iso: "2026-12-25T10:00:00Z",
+            },
+            &TeachRuleOptions {
+                supersedes_uid: Some("ADR-HTTP-TIMEOUT"),
+                polarity_hint: None,
+            },
+            &TeachRuleContext::default(),
+        )
+        .expect_err("teach_rule targeting ADR must return PermissionDenied");
+        assert!(
+            matches!(teach_err, TeachRuleError::PermissionDenied(ref m) if m.contains("DECISION_SUPERSEDES_FORBIDDEN")),
+            "expected PermissionDenied(DECISION_SUPERSEDES_FORBIDDEN), got {teach_err:?}"
+        );
+
+        // 3. Without supersedes_uid, related_candidates returns RuleLike Convention and excludes
+        //    Decision & Axiom, while active-ADR unit conflict surfaces in adr_unit_conflicts.
+        let staged = execute_teach_rule_with_context(
+            &pool,
+            &rcu,
+            Some(&emb),
+            &TeachRuleRequest {
+                uid_opt: Some("RULE-GW-5S"),
+                title: "Gateway Request Timeout",
+                body: "Gateway request timeout must be 5 s across internal handlers.",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: ns,
+                actor: "mcp",
+                origin_trace_id: None,
+                now_iso: "2026-12-25T10:01:00Z",
+            },
+            &TeachRuleOptions::default(),
+            &TeachRuleContext {
+                egress_mode: "cloud_llm",
+                review_horizon_days: Some(180),
+            },
+        )
+        .expect("stage rule");
+        assert!(
+            staged
+                .related_candidates
+                .iter()
+                .all(|c| c.uid != "ADR-HTTP-TIMEOUT" && c.uid != "AX-HV-LOCK"),
+            "related_candidates must exclude Decision and Axiom: {:?}",
+            staged.related_candidates
+        );
+        assert!(
+            staged
+                .related_candidates
+                .iter()
+                .any(|c| c.uid == "CONV-HTTP-TIMEOUT"),
+            "RuleLike Convention must still appear in related_candidates: {:?}",
+            staged.related_candidates
+        );
+        assert!(
+            staged
+                .adr_unit_conflicts
+                .iter()
+                .any(|u| u.uid == "ADR-HTTP-TIMEOUT"),
+            "ADR unit conflict must surface in adr_unit_conflicts: {:?}",
+            staged.adr_unit_conflicts
         );
     }
 }

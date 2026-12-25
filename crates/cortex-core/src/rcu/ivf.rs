@@ -363,6 +363,35 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
     min_score: f32,
     nprobe_opt: Option<usize>,
 ) -> Vec<(IndexedNode, f32)> {
+    search_ivf_cosine_top_k_with_floor_and_epistemic_and_type(
+        snap,
+        ivf,
+        query_vec,
+        namespace,
+        effective_egress,
+        epistemic_filter,
+        crate::rcu::topk::NodeTypeFilter::All,
+        top_k,
+        min_score,
+        nprobe_opt,
+    )
+}
+
+/// Lock-free IVF-Flat top-K cosine search over `ActiveSnapshot` + exact `DeltaOverlay` scan,
+/// optionally restricted by [`EpistemicStatus`] and [`crate::rcu::topk::NodeTypeFilter`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic_and_type(
+    snap: &ActiveSnapshot,
+    ivf: &IvfIndex,
+    query_vec: &[f32],
+    namespace: &str,
+    effective_egress: &str,
+    epistemic_filter: Option<EpistemicStatus>,
+    type_filter: crate::rcu::topk::NodeTypeFilter,
+    top_k: usize,
+    min_score: f32,
+    nprobe_opt: Option<usize>,
+) -> Vec<(IndexedNode, f32)> {
     if top_k == 0
         || query_vec.len() != snap.dim
         || ivf.dim != snap.dim
@@ -377,7 +406,8 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
         HashMap::with_capacity(delta_entries.len());
 
     // Walk newest delta entries first and mask every namespace-matching UID so a newer delta
-    // update (sensitivity downgrade or epistemic transition) never falls through to a stale base slot.
+    // update (sensitivity downgrade, epistemic transition, or type change) never falls through
+    // to a stale base slot.
     for entry in delta_entries.iter().rev() {
         let node = &entry.node;
         if node.namespace != namespace {
@@ -388,6 +418,7 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
         }
         if node.is_live_recallable()
             && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
+            && type_filter.matches(node.node_type)
             && node.sensitivity.is_allowed_for_egress(effective_egress)
             && entry.vector.len() == snap.dim
         {
@@ -415,6 +446,9 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
         }
     }
 
+    let is_filtered = epistemic_filter.is_some()
+        || type_filter != crate::rcu::topk::NodeTypeFilter::All;
+
     if ivf.n_clusters > 0 {
         let nprobe = nprobe_opt
             .unwrap_or(ivf.default_nprobe)
@@ -427,7 +461,7 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
             centroid_scores.push((c, score));
         }
 
-        if epistemic_filter.is_none() && nprobe < centroid_scores.len() {
+        if !is_filtered && nprobe < centroid_scores.len() {
             centroid_scores.select_nth_unstable_by(nprobe - 1, |a, b| {
                 b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
             });
@@ -447,6 +481,7 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
                 if node.namespace == namespace
                     && node.is_live_recallable()
                     && epistemic_filter.is_none_or(|e| node.epistemic_status == e)
+                    && type_filter.matches(node.node_type)
                     && node.sensitivity.is_allowed_for_egress(effective_egress)
                     && !seen_delta_uids.contains(node.uid.as_str())
                 {
@@ -470,7 +505,7 @@ pub(crate) fn search_ivf_cosine_top_k_with_floor_and_epistemic(
                     }
                 }
             }
-            if epistemic_filter.is_some() {
+            if is_filtered {
                 if cluster_had_match {
                     matched_clusters += 1;
                 }

@@ -32,7 +32,8 @@ pub use snapshot_codec::{
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot_codec::write_legacy_cxsnap33_snapshot;
 pub use topk::{
-    search_snapshot_cosine_top_k_by_epistemic, search_snapshot_cosine_top_k_with_floor,
+    NodeTypeFilter, search_snapshot_cosine_top_k_by_epistemic,
+    search_snapshot_cosine_top_k_by_epistemic_and_type, search_snapshot_cosine_top_k_with_floor,
 };
 
 use crate::db::{
@@ -274,6 +275,7 @@ pub struct ActiveSnapshot {
     /// Compact index of base slots holding live `CONSTITUTIONAL` axioms for exact `O(#constitutional)`
     /// lookups immune to IVF cluster crowding.
     pub constitutional_slots: Arc<[usize]>,
+    pub decision_protected_slots: Arc<[usize]>,
     pub ivf: Option<Arc<IvfIndex>>,
     pub edges_by_id: HashMap<String, IndexedEdge>,
     pub adj_out: HashMap<String, Vec<IndexedEdge>>,
@@ -297,6 +299,7 @@ impl ActiveSnapshot {
             rowid_to_slot: Arc::new(HashMap::new()),
             exact_dedup_slots: Arc::new(HashMap::new()),
             constitutional_slots: Arc::from(Vec::new()),
+            decision_protected_slots: Arc::from(Vec::new()),
             ivf: None,
             edges_by_id: HashMap::new(),
             adj_out: HashMap::new(),
@@ -331,6 +334,7 @@ impl ActiveSnapshot {
         let mut rowid_to_slot = HashMap::with_capacity(n);
         let mut exact_dedup_slots: HashMap<String, Vec<usize>> = HashMap::with_capacity(n);
         let mut constitutional_slots: Vec<usize> = Vec::new();
+        let mut decision_protected_slots: Vec<usize> = Vec::new();
 
         for (slot, (node, vec)) in live_entries.into_iter().enumerate() {
             raw_words[slot / 64] |= 1u64 << (slot % 64);
@@ -341,6 +345,10 @@ impl ActiveSnapshot {
             exact_dedup_slots.entry(dedup_key).or_default().push(slot);
             if node.epistemic_status == EpistemicStatus::Constitutional {
                 constitutional_slots.push(slot);
+            } else if node.epistemic_status == EpistemicStatus::HumanVerified
+                && NodeTypeFilter::DecisionProtected.matches(node.node_type)
+            {
+                decision_protected_slots.push(slot);
             }
             nodes.push(node);
             vectors.extend_from_slice(&vec);
@@ -380,6 +388,7 @@ impl ActiveSnapshot {
             rowid_to_slot: Arc::new(rowid_to_slot),
             exact_dedup_slots: Arc::new(exact_dedup_slots),
             constitutional_slots: Arc::from(constitutional_slots),
+            decision_protected_slots: Arc::from(decision_protected_slots),
             ivf,
             edges_by_id,
             adj_out,
@@ -593,13 +602,24 @@ impl ActiveSnapshot {
         top_k: usize,
     ) -> Vec<(IndexedNode, f32)> {
         search_snapshot_cosine_top_k_by_epistemic(
-            self,
-            query_vec,
-            namespace,
-            egress_mode,
-            epistemic,
-            top_k,
-            -1.0,
+            self, query_vec, namespace, egress_mode, epistemic, top_k, -1.0,
+        )
+    }
+
+    /// Lock-free bounded min-heap cosine top-K search restricted strictly to a single
+    /// recall-eligible [`EpistemicStatus`] class and [`NodeTypeFilter`] partition.
+    #[inline]
+    pub fn search_cosine_top_k_by_epistemic_and_type(
+        &self,
+        query_vec: &[f32],
+        namespace: &str,
+        egress_mode: &str,
+        epistemic: EpistemicStatus,
+        type_filter: NodeTypeFilter,
+        top_k: usize,
+    ) -> Vec<(IndexedNode, f32)> {
+        search_snapshot_cosine_top_k_by_epistemic_and_type(
+            self, query_vec, namespace, egress_mode, epistemic, type_filter, top_k, -1.0,
         )
     }
 }
@@ -729,6 +749,7 @@ impl RcuIndex {
             rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
             exact_dedup_slots: Arc::clone(&snap.exact_dedup_slots),
             constitutional_slots: Arc::clone(&snap.constitutional_slots),
+            decision_protected_slots: Arc::clone(&snap.decision_protected_slots),
             ivf: snap.ivf.as_ref().map(Arc::clone),
             edges_by_id,
             adj_out,

@@ -216,7 +216,7 @@ pub use db::{
     resolve_prior_lifecycle_in_tx, restore_pre_v5_backup, run_cortex_gc, run_cortex_migrations,
     scan_semantic_rejected_matches_out_of_lock, upsert_or_corroborate_shadow_candidate,
     upsert_or_corroborate_shadow_candidate_checked,
-    upsert_or_corroborate_shadow_candidate_with_stats, validate_supersedes_target_in_namespace,
+    upsert_or_corroborate_shadow_candidate_with_stats, validate_supersedes_target_for_node_type_in_namespace, validate_supersedes_target_in_namespace,
 };
 pub use ears_spec::{
     EarsPattern, EarsRequirement, parse_ears_spec_markdown, render_provisional_adr_from_ears,
@@ -1677,7 +1677,7 @@ mod h19_engine_tests {
             .human_decide_attested(
                 &HumanDecideRequest {
                     uid_opt: Some("DEC-H19-REDIS"),
-                    node_type: NodeType::Decision,
+                    node_type: NodeType::Rule,
                     title: "Session Cache Backend",
                     body: "Session tokens are stored in Redis cache with 5000 ms timeout.",
                     reversibility: Reversibility::TwoWayDoor,
@@ -1688,7 +1688,7 @@ mod h19_engine_tests {
                 },
                 &ApprovalAttestation::TestSynthetic { reviewer_id: "h19-test".to_string() },
             )
-            .expect("seed redis decision");
+            .expect("seed redis rule");
 
         let near_dup = engine
             .ingest_ugate_sentence(

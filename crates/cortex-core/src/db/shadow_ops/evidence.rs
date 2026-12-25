@@ -22,6 +22,7 @@ fn is_governance_critical_kind(kind: Option<&str>) -> bool {
         k.eq_ignore_ascii_case("shadow_variant")
             || k.eq_ignore_ascii_case("prior_rejection")
             || k.eq_ignore_ascii_case("prior_deprecation")
+            || k.eq_ignore_ascii_case("adr_unit_conflict")
             || k.eq_ignore_ascii_case("related_pending")
     })
 }
@@ -162,9 +163,9 @@ pub(super) struct ShadowEvidenceBuildInput<'a> {
 }
 
 /// Assemble `pending_hitl_mutations.related_candidates_json` with strict governance-critical-first
-/// ordering (`shadow_variant`, `prior_rejection`, `prior_deprecation`, `related_pending`) so
-/// `MAX_RELATED_RULE_CANDIDATES` caps strictly verified/constitutional neighbours and never evicts
-/// governance-critical review evidence (`ADR-20261219-DF5688` §1–§2).
+/// ordering (`shadow_variant`, `prior_rejection`, `prior_deprecation`, `adr_unit_conflict`,
+/// `related_pending`) so `MAX_RELATED_RULE_CANDIDATES` caps strictly verified/constitutional
+/// neighbours and never evicts governance-critical review evidence.
 pub(super) fn build_shadow_promotion_evidence_json(
     conn: &Connection,
     req: &ShadowEvidenceBuildInput<'_>,
@@ -204,7 +205,7 @@ pub(super) fn build_shadow_promotion_evidence_json(
             entries.push(ev.clone());
         }
     }
-    for target_kind in ["prior_rejection", "prior_deprecation"] {
+    for target_kind in ["prior_rejection", "prior_deprecation", "adr_unit_conflict"] {
         for e in related_verified {
             let uid = e.uid.trim();
             if e.cosine.is_finite()

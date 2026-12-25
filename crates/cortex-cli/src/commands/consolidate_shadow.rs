@@ -433,9 +433,25 @@ pub(super) fn stage_selected_shadow_candidates_in_tx(
             | PriorLifecycleVerdict::PriorDeprecation { evidence } => Some(evidence),
             PriorLifecycleVerdict::None => None,
         };
-        let related_json = prior_evidence
-            .as_ref()
-            .and_then(|ev| serde_json::to_string(std::slice::from_ref(ev)).ok());
+        let adr_unit_ev = cortex_core::exocortex_teach::scan_active_adr_unit_conflicts_in_sqlite(
+            conn, namespace, &row.text,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut related_entries = Vec::with_capacity(usize::from(prior_evidence.is_some()) + adr_unit_ev.len());
+        let mut seen_rel_uids: HashSet<String> = HashSet::new();
+        if let Some(ev) = prior_evidence
+            && seen_rel_uids.insert(ev.uid.clone())
+        {
+            related_entries.push(ev);
+        }
+        for ev in adr_unit_ev {
+            if seen_rel_uids.insert(ev.uid.clone()) {
+                related_entries.push(ev);
+            }
+        }
+        let related_json = (!related_entries.is_empty())
+            .then(|| serde_json::to_string(&related_entries).ok())
+            .flatten();
         let eff_mut_id = match stage_shadow_promotion(
             conn,
             &ShadowPromotionRequest {
@@ -566,4 +582,87 @@ pub fn query_shadow_review_outcomes_30d(
         rejection_rate,
         recommendation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::db::{
+        ApprovalAttestation, ShadowRelatedEvidence, get_hitl_mutation_row, insert_node_attested,
+    };
+    use cortex_core::{EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
+
+    #[test]
+    fn stage_shadow_attaches_zero_model_adr_unit_conflict_evidence() {
+        let pool = SqlitePool::open_cortex_in_memory(1).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:stage-shadow-adr";
+        let att = ApprovalAttestation::TtyPin {
+            reviewer_id: "lead".to_string(),
+            pin_nonce_hash: "ff".repeat(32),
+        };
+        insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "ADR-POOL-WAIT".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Decision,
+                title: "Connection Pool Timeout".to_string(),
+                body: "## Decision\n\nDatabase pool timeout must be 30 s.\n".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-12-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed adr");
+
+        let text = "Database pool timeout must be 5 s under load.";
+        let dedup = cortex_core::ugate::exact_dedup_hash(ns, text);
+        conn.execute(
+            "INSERT INTO shadow_rule_candidates (
+                 candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                 first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                 created_at, updated_at, expires_at
+             ) VALUES ('SHAD-POOL-1', ?1, ?2, ?3, 0.92, X'00',
+                       'vt:s1', 'vt:s2', 1, NULL,
+                       '2026-12-20T10:00:00Z', '2026-12-20T10:00:00Z', '2027-01-05T10:00:00Z')",
+            params![ns, &dedup, text],
+        )
+        .expect("seed shadow row");
+        let row = get_unpromoted_active_shadow_candidate_by_id(
+            &conn,
+            ns,
+            "SHAD-POOL-1",
+            "2026-12-25T10:00:00Z",
+        )
+        .unwrap()
+        .expect("load shadow");
+
+        let staged = stage_selected_shadow_candidates_in_tx(
+            &conn,
+            ns,
+            &[row],
+            &HashMap::new(),
+            "deterministic-fnv1a-v1",
+            "2026-12-25T10:00:00Z",
+        )
+        .expect("stage shadow");
+        assert_eq!(staged.len(), 1);
+        let hitl = get_hitl_mutation_row(&conn, &staged[0]).unwrap().unwrap();
+        let rel: Vec<ShadowRelatedEvidence> =
+            serde_json::from_str(hitl.related_candidates_json.as_deref().unwrap()).unwrap();
+        assert!(
+            rel.iter().any(|e| {
+                e.uid == "ADR-POOL-WAIT" && e.kind.as_deref() == Some("adr_unit_conflict")
+            }),
+            "--stage-shadow must attach zero-model adr_unit_conflict evidence: {rel:?}"
+        );
+    }
 }

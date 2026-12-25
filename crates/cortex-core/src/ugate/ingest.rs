@@ -13,7 +13,7 @@ use super::ingest_stage::{
     UGATE_MAX_SHADOW_INSERTS_PER_BLOCK, deterministic_provisional_dedup_uids,
     execute_shadow_stage_with_policy, is_non_retryable_stage_constraint_error,
     is_unit_normalized_verbatim_match_for_uid, merge_related_review_evidence,
-    stage_conflict_escalation_in_tx,
+    prepend_cap_exempt_evidence, stage_conflict_escalation_in_tx,
 };
 use super::prefilter::{
     PrefilterOutcome, exact_dedup_hash, prefilter_prepared_sentence,
@@ -361,15 +361,26 @@ impl CortexEngine {
         };
         let snap = self.rcu.load_snapshot();
         let floor = self.embedder.anisotropy_baseline();
-        // Query HUMAN_VERIFIED and CONSTITUTIONAL independently so neither epistemic class
-        // can starve the other out of the top-K heap (both exact and IVF-Flat snapshots).
-        let top_hv: Vec<(IndexedNode, f32)> = snap.search_cosine_top_k_by_epistemic(
+        // Query HUMAN_VERIFIED RuleLike (top 5), HUMAN_VERIFIED DecisionProtected (top 3), and
+        // CONSTITUTIONAL (top 3) independently so multi-KB Decision ADRs can never crowd out
+        // standing-rule conflict candidates or leak verbatim restatements into ShadowStage.
+        let top_hv_rules: Vec<(IndexedNode, f32)> = snap.search_cosine_top_k_by_epistemic_and_type(
             &match_qvec,
             namespace,
             "strictly_local",
             EpistemicStatus::HumanVerified,
+            crate::rcu::NodeTypeFilter::RuleLike,
             5,
         );
+        let top_hv_decisions: Vec<(IndexedNode, f32)> =
+            snap.search_cosine_top_k_by_epistemic_and_type(
+                &match_qvec,
+                namespace,
+                "strictly_local",
+                EpistemicStatus::HumanVerified,
+                crate::rcu::NodeTypeFilter::DecisionProtected,
+                3,
+            );
         let top_const: Vec<(IndexedNode, f32)> = snap.search_cosine_top_k_by_epistemic(
             &match_qvec,
             namespace,
@@ -379,8 +390,7 @@ impl CortexEngine {
         );
         // Drop unit-normalized verbatim restatements of CONSTITUTIONAL axioms as DropDuplicate
         // outside `route_ugate_v2`, while never passing CONSTITUTIONAL nodes into
-        // `route_ugate_v2`'s `EscalateConflict` + `supersedes_uid` path
-        // (`CONSTITUTIONAL_SUPERSEDES_FORBIDDEN`).
+        // `route_ugate_v2`'s `EscalateConflict` + `supersedes_uid` path.
         let mut constitutional_conflict_uid: Option<&str> = None;
         for (node, raw_cos) in &top_const {
             let s_hat = calibrate_embedder_similarity(*raw_cos, floor);
@@ -405,7 +415,29 @@ impl CortexEngine {
                 constitutional_conflict_uid = Some(node.uid.as_str());
             }
         }
-        let candidates: Vec<UGateCandidateMatch> = top_hv
+        // Drop unit-normalized verbatim restatements of active Decision ADRs and HV Axioms as
+        // DropDuplicate without ever passing them into `route_ugate_v2` or `supersedes_uid`.
+        for (node, raw_cos) in &top_hv_decisions {
+            let s_hat = calibrate_embedder_similarity(*raw_cos, floor);
+            if s_hat < UGATE_V2_CONFLICT_THRESHOLD {
+                continue;
+            }
+            if is_unit_normalized_verbatim_match_for_uid(
+                &raw_display,
+                &node.uid,
+                &node.title,
+                &node.body,
+            ) {
+                return Ok(drop_outcome(
+                    raw_display,
+                    UGateV2Decision::DropDuplicate {
+                        matched_uid: node.uid.clone(),
+                        s_hat,
+                    },
+                ));
+            }
+        }
+        let candidates: Vec<UGateCandidateMatch> = top_hv_rules
             .iter()
             .map(|(n, raw_cos)| UGateCandidateMatch {
                 uid: n.uid.clone(),
@@ -442,14 +474,22 @@ impl CortexEngine {
                     shadow_outcome = Some(ShadowUpsertOutcome::SubagentQuarantined);
                 } else {
                     let related_top3 = merge_related_review_evidence(
-                        &top_hv,
+                        &top_hv_rules,
                         &top_const,
                         Some(related_uid.as_str()),
                         constitutional_conflict_uid,
                         schema_v5::MAX_RELATED_RULE_CANDIDATES,
                     );
-                    let related_json = (!related_top3.is_empty())
-                        .then(|| serde_json::to_string(&related_top3).ok())
+                    let adr_unit_ev =
+                        crate::exocortex_teach::scan_active_adr_unit_conflicts_for_texts(
+                            &self.rcu,
+                            namespace,
+                            &[raw_display.as_str()],
+                        );
+                    let related_merged =
+                        prepend_cap_exempt_evidence(adr_unit_ev, related_top3);
+                    let related_json = (!related_merged.is_empty())
+                        .then(|| serde_json::to_string(&related_merged).ok())
                         .flatten();
                     let const_flag = constitutional_conflict_uid
                         .map(db::shadow_ops::sanitize_reason_flag_value)
@@ -514,7 +554,7 @@ impl CortexEngine {
             }
             UGateV2Decision::ShadowStage { rule_score } => {
                 let related_evidence = merge_related_review_evidence(
-                    &top_hv,
+                    &top_hv_rules,
                     &top_const,
                     None,
                     constitutional_conflict_uid,
@@ -2222,5 +2262,342 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             ),
             "pre-upgrade hybrid row must bypass shadow_dup and adopt to hit_count=1: {adopted_hybrid:?}"
         );
+    }
+
+    #[test]
+    fn decision_and_axiom_isolation_verbatim_drop_rule_like_conflict_and_promotion_time_adr_unit_evidence()
+    {
+        struct IsolationEmbedder;
+        impl IsolationEmbedder {
+            fn encode(text: &str) -> Vec<f32> {
+                let low = normalize_unicode_lower(text);
+                let sub_gw = RawBodyTestEmbedder::unit_subspace(0, 24);
+                let sub_conv = RawBodyTestEmbedder::unit_subspace(24, 24);
+                let sub_ax = RawBodyTestEmbedder::unit_subspace(48, 24);
+                let sub_alt = RawBodyTestEmbedder::unit_subspace(72, 24);
+                if low.contains("session cookies") {
+                    return sub_conv;
+                }
+                if low.contains("payment api deadline") {
+                    return RawBodyTestEmbedder::blend(&sub_gw, &sub_alt, 0.96);
+                }
+                if low.contains("checkout gateway") {
+                    return sub_gw;
+                }
+                if low.contains("verify cryptographic") {
+                    return sub_ax;
+                }
+                sub_alt
+            }
+        }
+        impl Embedder for IsolationEmbedder {
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn model_id(&self) -> &str {
+                MODEL_ID_CANDLE_F16
+            }
+            fn embed_query(&self, query: &str) -> Vec<f32> {
+                Self::encode(query)
+            }
+            fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+                Self::encode(&format!("{title} {body}"))
+            }
+        }
+
+        let engine = CortexEngine::open_in_memory_with_embedder(Arc::new(IsolationEmbedder))
+            .expect("open isolation engine");
+        engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:decision-isolation";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "isolation-test".to_string(),
+        };
+
+        // Seed active HUMAN_VERIFIED Decision ADR, HV Axiom, and RuleLike Convention.
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("ADR-GW-TIMEOUT"),
+                    node_type: NodeType::Decision,
+                    title: "Checkout Gateway Timeout Policy",
+                    body: "Checkout gateway timeout must be 30 s across all retries.",
+                    reversibility: Reversibility::OneWayDoor,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    namespace: ns,
+                    now_iso: "2026-12-20T10:00:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed decision");
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("AX-HV-CRYPTO"),
+                    node_type: NodeType::Axiom,
+                    title: "Cryptographic Verification",
+                    body: "Always verify cryptographic signatures before executing remote payloads.",
+                    reversibility: Reversibility::OneWayDoor,
+                    sensitivity: Some(Sensitivity::Public),
+                    namespace: ns,
+                    now_iso: "2026-12-20T10:01:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed hv axiom");
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("CONV-COOKIE-CACHE"),
+                    node_type: NodeType::Convention,
+                    title: "Cookie Store",
+                    body: "Always store session cookies in Redis with 5 s timeout.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: ns,
+                    now_iso: "2026-12-20T10:02:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed convention");
+
+        // Seed 2 additional verified RuleLike neighbours so 3 verified rules saturate
+        // MAX_RELATED_RULE_CANDIDATES and prove adr_unit_conflict entries remain cap-exempt.
+        for (uid, title, body) in [
+            (
+                "RULE-SAT-1",
+                "Cookie TTL Guard",
+                "Always expire session cookies on logout.",
+            ),
+            (
+                "RULE-SAT-2",
+                "Cookie Signing Guard",
+                "Always sign session cookies with HMAC.",
+            ),
+        ] {
+            engine
+                .human_decide_attested(
+                    &HumanDecideRequest {
+                        uid_opt: Some(uid),
+                        node_type: NodeType::Rule,
+                        title,
+                        body,
+                        reversibility: Reversibility::TwoWayDoor,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        namespace: ns,
+                        now_iso: "2026-12-20T10:01:30Z",
+                        review_horizon_days: 180,
+                    },
+                    &att,
+                )
+                .expect("seed sat rule");
+        }
+
+        // 1. Unit-equivalent verbatim, authorized `[ADR-GW-TIMEOUT]:` prefix, and `Title. Body`
+        //    restatements of Decision ADR -> DropDuplicate (zero writes).
+        for restatement in [
+            "Checkout gateway timeout must be 30000 ms across all retries",
+            "[ADR-GW-TIMEOUT]: Checkout gateway timeout must be 30 s across all retries.",
+            "Checkout Gateway Timeout Policy. Checkout gateway timeout must be 30 s across all retries.",
+        ] {
+            let adr_dup = engine
+                .ingest_ugate_sentence(
+                    ns,
+                    restatement,
+                    "sess-iso-1",
+                    IngestOrigin::Eval,
+                    None,
+                    "2026-12-20T10:03:00Z",
+                )
+                .expect("adr verbatim dup");
+            assert!(
+                matches!(
+                    adr_dup.decision,
+                    UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "ADR-GW-TIMEOUT"
+                ),
+                "verbatim Decision restatement `{restatement}` must DropDuplicate: {adr_dup:?}"
+            );
+        }
+
+        // 2. Verbatim restatement of HV Axiom -> DropDuplicate (zero writes).
+        let ax_dup = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Always verify cryptographic signatures before executing remote payloads",
+                "sess-iso-1",
+                IngestOrigin::Eval,
+                None,
+                "2026-12-20T10:03:30Z",
+            )
+            .expect("ax verbatim dup");
+        assert!(
+            matches!(
+                ax_dup.decision,
+                UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "AX-HV-CRYPTO"
+            ),
+            "verbatim HV Axiom restatement must DropDuplicate: {ax_dup:?}"
+        );
+
+        // 3. RuleLike Convention conflict still triggers EscalateConflict with supersedes_uid,
+        //    and also attaches cap-exempt adr_unit_conflict without leaking ADR UID into reason!
+        let conv_conf = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Always store session cookies in Memcached and set checkout gateway timeout to 10 s across all retries.",
+                "sess-iso-1",
+                IngestOrigin::Eval,
+                None,
+                "2026-12-20T10:04:00Z",
+            )
+            .expect("convention conflict");
+        assert!(
+            matches!(
+                conv_conf.decision,
+                UGateV2Decision::EscalateConflict { ref related_uid, .. } if related_uid == "CONV-COOKIE-CACHE"
+            ),
+            "RuleLike Convention must still trigger EscalateConflict: {conv_conf:?}"
+        );
+        let conv_mid = conv_conf.hitl_mutation_id.expect("conv mid");
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let row = db::get_hitl_mutation_row(&conn, &conv_mid).unwrap().unwrap();
+            assert_eq!(row.supersedes_uid.as_deref(), Some("CONV-COOKIE-CACHE"));
+            assert!(
+                !row.reason.contains("ADR-GW-TIMEOUT") && !row.reason.contains("adr_unit_conflict="),
+                "reason must not embed raw local_only ADR UIDs: {}",
+                row.reason
+            );
+            let rel: Vec<ShadowRelatedEvidence> =
+                serde_json::from_str(row.related_candidates_json.as_deref().unwrap()).unwrap();
+            assert!(
+                rel.iter().any(|e| {
+                    e.uid == "ADR-GW-TIMEOUT" && e.kind.as_deref() == Some("adr_unit_conflict")
+                }),
+                "EscalateConflict must carry cap-exempt adr_unit_conflict evidence: {rel:?}"
+            );
+            assert_eq!(
+                rel.iter().filter(|e| e.kind.is_none()).count(),
+                3,
+                "all 3 verified rule neighbours must remain alongside cap-exempt adr_unit_conflict: {rel:?}"
+            );
+        }
+
+        // 4. Non-verbatim rewrite contradicting Decision ADR goes to ShadowStage (never
+        //    EscalateConflict with supersedes_uid = ADR-*). Session 1 inserts into shadow buffer;
+        //    then a second ADR is sealed between Session 1 and Session 2; Session 2 corroborates
+        //    with a synonym Variant lacking "checkout gateway" tokens -> promotion-time scan
+        //    scans BOTH matched.text and incoming_text and attaches BOTH ADRs cap-exempt!
+        let s1 = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Always enforce checkout gateway timeout at 5 s across retries.",
+                "sess-iso-s1",
+                IngestOrigin::VerifiedTranscript {
+                    transcript_key: "vt:iso-session-1".to_string(),
+                },
+                None,
+                "2026-12-20T10:05:00Z",
+            )
+            .expect("shadow s1");
+        assert!(
+            matches!(s1.decision, UGateV2Decision::ShadowStage { .. }),
+            "non-verbatim Decision overlap must route to ShadowStage, never EscalateConflict: {s1:?}"
+        );
+        assert!(matches!(s1.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })));
+
+        // Seal two ADRs AFTER Session 1: one matching Session-1 `matched.text` ("checkout gateway
+        // timeout") and one matching Session-2 `incoming_text` ("payment api deadline") so BOTH
+        // sides of promotion-time dual-text scanning are non-vacuously verified.
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("ADR-LATE-GW"),
+                    node_type: NodeType::Decision,
+                    title: "Checkout Gateway Timeout Ceiling",
+                    body: "## Decision\n\nCheckout gateway timeout must be 45 s across retries.\n",
+                    reversibility: Reversibility::OneWayDoor,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    namespace: ns,
+                    now_iso: "2026-12-20T10:06:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed late gw adr");
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("ADR-PAY-DEADLINE"),
+                    node_type: NodeType::Decision,
+                    title: "Payment API Deadline Policy",
+                    body: "## Decision\n\nPayment api deadline must be 60 s for client requests.\n",
+                    reversibility: Reversibility::OneWayDoor,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    namespace: ns,
+                    now_iso: "2026-12-20T10:06:30Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed pay deadline adr");
+
+        let s2 = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Always enforce payment api deadline at 5000 ms for client requests.",
+                "sess-iso-s2",
+                IngestOrigin::VerifiedTranscript {
+                    transcript_key: "vt:iso-session-2".to_string(),
+                },
+                None,
+                "2026-12-20T10:07:00Z",
+            )
+            .expect("shadow s2 variant");
+        assert!(
+            matches!(s2.shadow_outcome, Some(ShadowUpsertOutcome::PromotedToHitl { .. })),
+            "synonym variant must corroborate and promote in Session 2: {s2:?}"
+        );
+        let promo_mid = s2.hitl_mutation_id.expect("promo mid");
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let row = db::get_hitl_mutation_row(&conn, &promo_mid).unwrap().unwrap();
+            assert!(
+                row.supersedes_uid.is_none(),
+                "shadow promotion must never set supersedes_uid to a Decision ADR: {:?}",
+                row.supersedes_uid
+            );
+            assert!(
+                !row.reason.contains("ADR-GW-TIMEOUT") && !row.reason.contains("ADR-LATE-GW"),
+                "shadow promotion reason must not embed raw local_only ADR UIDs: {}",
+                row.reason
+            );
+            let rel: Vec<ShadowRelatedEvidence> =
+                serde_json::from_str(row.related_candidates_json.as_deref().unwrap()).unwrap();
+            assert!(
+                rel.iter().any(|e| {
+                    e.uid == "ADR-GW-TIMEOUT" && e.kind.as_deref() == Some("adr_unit_conflict")
+                }),
+                "promotion-time scan over matched.text must surface ADR-GW-TIMEOUT: {rel:?}"
+            );
+            assert!(
+                rel.iter().any(|e| {
+                    e.uid == "ADR-LATE-GW" && e.kind.as_deref() == Some("adr_unit_conflict")
+                }),
+                "promotion-time scan must also catch ADR-LATE-GW sealed between Session 1 and Session 2: {rel:?}"
+            );
+            assert!(
+                rel.iter().any(|e| {
+                    e.uid == "ADR-PAY-DEADLINE" && e.kind.as_deref() == Some("adr_unit_conflict")
+                }),
+                "promotion-time scan over Session-2 incoming_text must surface ADR-PAY-DEADLINE: {rel:?}"
+            );
+            assert_eq!(
+                rel.iter().filter(|e| e.kind.is_none()).count(),
+                3,
+                "cap-exempt adr_unit_conflict entries must not evict MAX_RELATED_RULE_CANDIDATES=3 verified neighbours: {rel:?}"
+            );
+        }
     }
 }

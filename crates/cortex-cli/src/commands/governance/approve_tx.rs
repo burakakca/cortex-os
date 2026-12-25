@@ -11,8 +11,8 @@ use cortex_core::db::nodes::{
 };
 use cortex_core::db::{
     count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation, promote_teach_rule_in_tx,
-    record_hitl_approval, validate_supersedes_target_in_namespace, PromoteTeachRuleOutcome,
-    PromoteTeachRuleRequest,
+    record_hitl_approval, validate_supersedes_target_for_node_type_in_namespace,
+    PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
 };
 use cortex_core::{GovernanceVerdict, MaintainersRegistry, NodeRecord, Sensitivity};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -113,6 +113,7 @@ pub(crate) fn compute_review_binding_hash(
 fn map_promote_tx_err(err: rusqlite::Error) -> (ExitCode, String) {
     let msg = err.to_string();
     if msg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN")
+        || msg.contains("DECISION_SUPERSEDES_FORBIDDEN")
         || msg.contains("NAMESPACE_BOLA_DENIED")
         || msg.contains("APPROVAL_ATTESTATION_REQUIRED")
     {
@@ -292,10 +293,11 @@ pub(super) fn execute_approve_tx(
                 .filter(|s| !s.is_empty())
         });
         if let Some(sup_uid) = effective_sup {
-            validate_supersedes_target_in_namespace(
+            validate_supersedes_target_for_node_type_in_namespace(
                 &tx,
                 &row.target_namespace,
                 &row.target_uid,
+                existing.node_type,
                 sup_uid,
             )
             .map_err(map_promote_tx_err)?;
@@ -1236,5 +1238,73 @@ mod tests {
         .expect("mutated superseded node must fail closed");
         assert_eq!(sup_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
         assert!(sup_msg.contains("MUTATION_CHANGED_SINCE_REVIEW"), "{sup_msg}");
+    }
+
+    #[test]
+    fn decision_supersedes_forbidden_fails_closed_with_exit_78_before_recording_approval() {
+        let pool = cortex_core::SqlitePool::open_cortex_in_memory(1).expect("pool");
+        let mut conn = pool.acquire().expect("conn");
+        let att = ApprovalAttestation::TtyPin {
+            reviewer_id: "lead".to_string(),
+            pin_nonce_hash: "dd".repeat(32),
+        };
+        let sealed_adr = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "ADR-SEALED-1".to_string(),
+                namespace: "proj:test".to_string(),
+                node_type: NodeType::Decision,
+                title: "Sealed ADR".to_string(),
+                body: "## Decision\n\nKeep immutable.\n".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-11-20T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-20T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed sealed adr");
+        seed_provisional_auth_mutation(&conn, "MUT-RULE-VS-ADR", "RULE-CAND-1");
+        let row = get_hitl_mutation_row(&conn, "MUT-RULE-VS-ADR").unwrap().unwrap();
+        let node = get_node_by_namespace_and_uid(&conn, "proj:test", "RULE-CAND-1")
+            .unwrap()
+            .unwrap();
+        let binding = compute_review_binding_hash(&row, &node, Some(&sealed_adr));
+
+        let (code, msg) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-RULE-VS-ADR",
+                expected_action: "PROMOTE_TEACH_RULE",
+                expected_target_namespace: &row.target_namespace,
+                expected_target_uid: &row.target_uid,
+                expected_target_rev_seq: row.target_rev_seq,
+                expected_mutation_supersedes: None,
+                expected_review_binding_hash: Some(&binding),
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: Some("ADR-SEALED-1"),
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:10Z",
+                reason: "attempt rule supersede adr",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("Rule superseding Decision ADR must fail closed");
+        assert_eq!(code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(msg.contains("DECISION_SUPERSEDES_FORBIDDEN"), "{msg}");
+        assert_eq!(
+            count_hitl_approvals_for_mutation(&conn, "MUT-RULE-VS-ADR").unwrap(),
+            0,
+            "failed DECISION_SUPERSEDES_FORBIDDEN must record 0 hitl_approvals rows"
+        );
     }
 }

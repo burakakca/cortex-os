@@ -272,7 +272,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
         .human_decide_attested(
             &HumanDecideRequest {
                 uid_opt: Some("DEC-REDIS-CACHE"),
-                node_type: NodeType::Decision,
+                node_type: NodeType::Rule,
                 title: "Session Token Cache",
                 body: "Session tokens are stored in Redis cache with 5 sn timeout.",
                 reversibility: Reversibility::TwoWayDoor,
@@ -283,7 +283,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
             },
             &cortex_core::ApprovalAttestation::TestSynthetic { reviewer_id: "ep02-test".to_string() },
         )
-        .expect("seed decision");
+        .expect("seed rule");
 
     // Unit-equivalent canonical verbatim (`5 sn` == `5000 ms`, trailing `.` optional) -> DropDuplicate (0 counter bumps!).
     let dup_out = engine

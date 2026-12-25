@@ -331,6 +331,7 @@ pub fn handle_promote_commit_with_backend(
             &req.mutation_id,
             &current_node.namespace,
             &target_uid,
+            current_node.node_type,
         )?;
     }
 

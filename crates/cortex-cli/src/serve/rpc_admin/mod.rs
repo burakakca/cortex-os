@@ -1348,6 +1348,52 @@ mod tests {
                 },
             )
             .expect("seed local sibling");
+            let adr_att = ApprovalAttestation::TtyPin {
+                reviewer_id: "lead".into(),
+                pin_nonce_hash: "cc".repeat(32),
+            };
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-PUB-UNIT".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Decision,
+                    title: "Public Gateway Timeout ADR".into(),
+                    body: "## Decision\n\nTimeout is 30 s.\n".into(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-11-01T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-01T00:00:00Z".into(),
+                },
+                &adr_att,
+            )
+            .expect("seed pub adr");
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-LOCAL-UNIT".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Decision,
+                    title: "LOCAL_ONLY_ADR_UNIT_SECRET".into(),
+                    body: "## Decision\n\nPrivate timeout is 45 s.\n".into(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-11-01T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-01T00:00:00Z".into(),
+                },
+                &adr_att,
+            )
+            .expect("seed local adr");
             let rel_json = serde_json::to_string(&vec![
                 ShadowRelatedEvidence {
                     uid: "SHADOW-VARIANT:SHAD-1:0123456789ab".into(),
@@ -1398,6 +1444,20 @@ mod tests {
                     kind: Some("constitutional".into()),
                     mutation_id: None,
                 },
+                ShadowRelatedEvidence {
+                    uid: "ADR-PUB-UNIT".into(),
+                    title: "[unit ms: 5000ms vs 30000ms] Public Gateway Timeout ADR".into(),
+                    cosine: 0.0,
+                    kind: Some("adr_unit_conflict".into()),
+                    mutation_id: None,
+                },
+                ShadowRelatedEvidence {
+                    uid: "ADR-LOCAL-UNIT".into(),
+                    title: "[unit ms: 5000ms vs 45000ms] LOCAL_ONLY_ADR_UNIT_SECRET".into(),
+                    cosine: 0.0,
+                    kind: Some("adr_unit_conflict".into()),
+                    mutation_id: None,
+                },
             ])
             .expect("serialize shadow evidence");
             request_hitl_mutation_for_namespace_v5(
@@ -1434,11 +1494,15 @@ mod tests {
         assert!(!scrubbed_raw.contains("PUBLIC_UID_RELATED_PENDING_LEAK"));
         assert!(!scrubbed_raw.contains("LOCAL_ONLY_PENDING_SIBLING"));
         assert!(!scrubbed_raw.contains("PROV-SHADOW-SIBLOCAL"));
+        assert!(!scrubbed_raw.contains("ADR-LOCAL-UNIT"));
+        assert!(!scrubbed_raw.contains("LOCAL_ONLY_ADR_UNIT_SECRET"));
         let parsed: Vec<ShadowRelatedEvidence> =
             serde_json::from_str(scrubbed_raw).expect("valid scrubbed shadow evidence");
-        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].uid, "AX-PUBLIC-1");
         assert_eq!(parsed[0].kind.as_deref(), Some("constitutional"));
+        assert_eq!(parsed[1].uid, "ADR-PUB-UNIT");
+        assert_eq!(parsed[1].kind.as_deref(), Some("adr_unit_conflict"));
 
         let _ = fs::remove_dir_all(&dir);
     }

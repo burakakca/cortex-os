@@ -181,6 +181,31 @@ pub(super) fn merge_related_review_evidence(
     out
 }
 
+/// Prepend cap-exempt governance evidence (such as `kind: "adr_unit_conflict"`) ahead of capped
+/// verified/constitutional neighbours while deduplicating by `uid`.
+pub(super) fn prepend_cap_exempt_evidence(
+    cap_exempt: Vec<ShadowRelatedEvidence>,
+    capped_neighbors: Vec<ShadowRelatedEvidence>,
+) -> Vec<ShadowRelatedEvidence> {
+    if cap_exempt.is_empty() {
+        return capped_neighbors;
+    }
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(cap_exempt.len() + capped_neighbors.len());
+    let mut out = Vec::with_capacity(cap_exempt.len() + capped_neighbors.len());
+    for ev in cap_exempt {
+        if seen.insert(ev.uid.clone()) {
+            out.push(ev);
+        }
+    }
+    for ev in capped_neighbors {
+        if seen.insert(ev.uid.clone()) {
+            out.push(ev);
+        }
+    }
+    out
+}
+
 /// Enumerate all deterministic Tier-1 `PROVISIONAL` UIDs that could represent an exact repeat of
 /// `(namespace, dedup_hex)` across conflict generations (`PROV-CONF`, `0..=MAX_SHADOW_GENERATIONS`),
 /// shadow promotion generations (`PROV-SHADOW` under `SHADOW_PROMOTE_DOMAIN`, `0..=MAX_SHADOW_GENERATIONS`),
@@ -282,10 +307,51 @@ pub(super) fn execute_shadow_stage_with_policy(
                             guard,
                         )
                         .map_err(|reason| shadow_cooldown_deferred_sqlite_err(&reason))?;
+                        // Scan active Decision ADRs strictly at promotion time across BOTH the
+                        // persisted Session-1 matched text and Session-2 incoming text so newly
+                        // sealed ADRs and cross-lingual/synonym variants are always caught.
+                        let mut adr_texts: Vec<&str> = Vec::with_capacity(2);
+                        adr_texts.push(cand_text.as_str());
+                        if task.raw_display.as_str() != cand_text.as_str() {
+                            adr_texts.push(task.raw_display.as_str());
+                        }
+                        let adr_unit_ev =
+                            crate::exocortex_teach::scan_active_adr_unit_conflicts_for_texts(
+                                &engine.rcu,
+                                namespace,
+                                &adr_texts,
+                            );
+                        let combined_related = if adr_unit_ev.is_empty() {
+                            None
+                        } else {
+                            Some(prepend_cap_exempt_evidence(
+                                adr_unit_ev,
+                                task.related_evidence.clone(),
+                            ))
+                        };
+                        let promo_input = ShadowUpsertInput {
+                            namespace,
+                            dedup_hash: &task.dedup_hex,
+                            text: &task.raw_display,
+                            decision_score: f64::from(task.rule_score),
+                            embedding_f32: &task.match_qvec,
+                            session_id: eff_sess,
+                            is_subagent,
+                            origin_trace_id,
+                            model_id: engine.embedder.model_id(),
+                            now_iso,
+                            source: Some(origin.as_str()),
+                            related_verified: combined_related
+                                .as_deref()
+                                .unwrap_or(task.related_evidence.as_slice()),
+                            constitutional_conflict_uid: task
+                                .constitutional_conflict_uid
+                                .as_deref(),
+                        };
                         let conn = engine.cortex_pool.acquire()?;
                         db::shadow_ops::upsert_or_corroborate_shadow_candidate_checked_with_policy(
                             &conn,
-                            &upsert_input,
+                            &promo_input,
                             ShadowSemanticScanState::Scanned {
                                 expected_candidate_id: Some(cand_id.as_str()),
                                 matches: &semantic_matches,

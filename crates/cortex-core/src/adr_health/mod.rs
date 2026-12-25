@@ -23,6 +23,7 @@ mod scip_lookup;
 mod scip_probes;
 mod sqlite_ro;
 pub mod steelman_drift;
+pub(crate) mod unit_scan;
 mod workspace_files;
 
 pub use glob_hygiene::CODE_ADR_BROAD_PATH_GLOBS;

@@ -84,7 +84,7 @@ pub use nodes::{
 pub use promote_tx::{
     PromoteTeachRuleOutcome, PromoteTeachRuleRequest, apply_promotion_outcome_to_rcu,
     apply_promotion_outcome_to_rcu_checked, promote_teach_rule_atomic, promote_teach_rule_in_tx,
-    validate_supersedes_target_in_namespace,
+    validate_supersedes_target_for_node_type_in_namespace, validate_supersedes_target_in_namespace,
 };
 pub use runtime_guard::{
     RuntimeCapabilityTier, ScopedRuntimeCapabilityGuard, effective_runtime_capability,
