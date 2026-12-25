@@ -10,11 +10,69 @@
 use crate::harnesses::guard_core::resolve_git_head_oid;
 use crate::ipc::current_euid;
 use std::borrow::Cow;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static STOP_IDX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct ScopedPrivateStopDir(pub(crate) PathBuf);
+
+impl Drop for ScopedPrivateStopDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create an exclusive `0700` scratch directory in `$TMPDIR` using a 128-bit CSPRNG nonce and
+/// non-recursive `DirBuilder::mode(0o700).create` (atomic `EEXIST` retry), then verify non-symlink
+/// directory ownership (`uid == euid`) and strict `0700` mode (`M9`).
+pub(crate) fn create_private_stop_index_dir() -> io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let euid = current_euid();
+    for _ in 0..8 {
+        let nonce = cortex_core::retrieval::generate_csprng_nonce_hex()
+            .map_err(|e| io::Error::other(format!("CSPRNG nonce failed: {e}")))?;
+        let seq = STOP_IDX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("cx-stop-idx-{}-{nonce}-{seq}", std::process::id()));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&dir)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != euid
+                {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "temporary stop index directory failed ownership/type check",
+                    ));
+                }
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                let verified = fs::symlink_metadata(&dir)?;
+                if verified.file_type().is_symlink()
+                    || !verified.file_type().is_dir()
+                    || verified.uid() != euid
+                    || (verified.mode() & 0o077) != 0
+                {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "temporary stop index directory failed 0700 permission verification",
+                    ));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed allocating unique private 0700 stop index directory",
+    ))
+}
 
 /// Top-level workspace markers indicating a governed repository even if `.git` was removed.
 const GOVERNED_WORKSPACE_MARKERS: &[&str] = &[
@@ -416,6 +474,66 @@ pub(crate) fn seed_stop_temp_index_from_git_index(
         return false;
     }
     true
+}
+
+fn run_add_and_write_tree(workspace_root: &Path, tmp_index: &Path) -> Result<String, &'static str> {
+    let add_out = Command::new("git")
+        .current_dir(workspace_root)
+        .env("GIT_INDEX_FILE", tmp_index)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.ignoreStat=false",
+            "add",
+            "-A",
+        ])
+        .output();
+    if add_out.map(|o| !o.status.success()).unwrap_or(true) {
+        return Err("[SNAPSHOT_ERROR] git add -A failed");
+    }
+    let tree_out = Command::new("git")
+        .current_dir(workspace_root)
+        .env("GIT_INDEX_FILE", tmp_index)
+        .args(["write-tree"])
+        .output()
+        .map_err(|_| "[SNAPSHOT_ERROR] git write-tree failed")?;
+    if !tree_out.status.success() {
+        return Err("[SNAPSHOT_ERROR] git write-tree exited non-zero");
+    }
+    let snap_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    if snap_tree.is_empty() {
+        return Err("[SNAPSHOT_ERROR] empty git snapshot tree");
+    }
+    Ok(snap_tree)
+}
+
+pub(crate) fn build_stop_snapshot_tree(
+    workspace_root: &Path,
+    tmp_index: &Path,
+    has_committed_head: bool,
+    head_oid: &str,
+    git_index_path: Option<&Path>,
+) -> Result<String, &'static str> {
+    if has_committed_head
+        && git_index_path
+            .is_some_and(|src| seed_stop_temp_index_from_git_index(src, tmp_index, head_oid.len()))
+    {
+        if let Ok(tree) = run_add_and_write_tree(workspace_root, tmp_index) {
+            return Ok(tree);
+        }
+        let _ = fs::remove_file(tmp_index);
+    }
+    if has_committed_head {
+        let _ = Command::new("git")
+            .current_dir(workspace_root)
+            .env("GIT_INDEX_FILE", tmp_index)
+            .args(["read-tree", "HEAD"])
+            .output();
+    }
+    run_add_and_write_tree(workspace_root, tmp_index)
 }
 
 #[cfg(test)]

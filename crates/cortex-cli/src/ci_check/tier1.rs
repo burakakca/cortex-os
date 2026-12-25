@@ -593,8 +593,61 @@ fn validate_snapshot_policy_locks_head_union_worktree(
     Ok(diff_cfg)
 }
 
+fn validate_zero_ast_snapshot_rules_and_locks(
+    workspace: &Path,
+    batch: &mut GitBatchBlobReader,
+    resolved_base: &str,
+    preverified_head_lock: Option<Option<&PolicyLockfile>>,
+) -> Result<Tier1AstDiffReport, String> {
+    batch
+        .ensure_scoped_tree_index(
+            resolved_base,
+            &[
+                ".cortex",
+                ".cortex/rules",
+                POLICY_LOCK_FILENAME,
+                "_genesis",
+                "_genesis/constitution.yaml",
+            ],
+        )
+        .map_err(|(_, msg)| msg)?;
+    let (head_rules_blake3, loaded_sevs) =
+        super::tier1_clean::validate_clean_tree_rules_metadata_from_git(batch, resolved_base)
+            .map_err(|(_, msg)| msg)?;
+    let _diff_cfg = validate_snapshot_policy_locks_head_union_worktree(
+        workspace,
+        batch,
+        resolved_base,
+        preverified_head_lock,
+        &mut [],
+        &head_rules_blake3,
+        Some(&loaded_sevs),
+    )?;
+    Ok(Tier1AstDiffReport {
+        blocking_violations: Vec::new(),
+        exempted_legacy_violations: Vec::new(),
+        matched_renames: Vec::new(),
+        moved_symbol_candidates: Vec::new(),
+        short_wrapper_blocks: 0,
+        route_files_evaluated: Vec::new(),
+        skipped_unrelated_route_files: Vec::new(),
+        fanout_limit_reached: false,
+    })
+}
+
+fn diff_entries_touch_any_ast_language(diff_entries: &[DiffFileEntry]) -> bool {
+    diff_entries.iter().any(|entry| {
+        detect_ast_language_from_path(&entry.path).is_some()
+            || matches!(
+                &entry.kind,
+                DiffFileKind::Renamed { old_path }
+                    if detect_ast_language_from_path(old_path).is_some()
+            )
+    })
+}
+
 /// Shared-reader, pre-resolved-OID Tier 1 AST & Route-Guard snapshot evaluator used by `Stop`
-/// to avoid duplicate `rev-parse`, `ls-tree`, `cat-file`, `diff`, and clean-tree rule compilation.
+/// to avoid duplicate `rev-parse`, `ls-tree`, `cat-file`, `diff`, and clean/zero-AST rule compilation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_tier1_snapshot_ast_diff_with_context(
     workspace: &Path,
@@ -606,40 +659,12 @@ pub(crate) fn evaluate_tier1_snapshot_ast_diff_with_context(
     precomputed_diff: Option<&[DiffFileEntry]>,
 ) -> Result<Tier1AstDiffReport, String> {
     if resolved_base_tree == resolved_tree {
-        batch
-            .ensure_scoped_tree_index(
-                resolved_base,
-                &[
-                    ".cortex",
-                    ".cortex/rules",
-                    POLICY_LOCK_FILENAME,
-                    "_genesis",
-                    "_genesis/constitution.yaml",
-                ],
-            )
-            .map_err(|(_, msg)| msg)?;
-        let (head_rules_blake3, loaded_sevs) =
-            super::tier1_clean::validate_clean_tree_rules_metadata_from_git(batch, resolved_base)
-                .map_err(|(_, msg)| msg)?;
-        let _diff_cfg = validate_snapshot_policy_locks_head_union_worktree(
+        return validate_zero_ast_snapshot_rules_and_locks(
             workspace,
             batch,
             resolved_base,
             preverified_head_lock,
-            &mut [],
-            &head_rules_blake3,
-            Some(&loaded_sevs),
-        )?;
-        return Ok(Tier1AstDiffReport {
-            blocking_violations: Vec::new(),
-            exempted_legacy_violations: Vec::new(),
-            matched_renames: Vec::new(),
-            moved_symbol_candidates: Vec::new(),
-            short_wrapper_blocks: 0,
-            route_files_evaluated: Vec::new(),
-            skipped_unrelated_route_files: Vec::new(),
-            fanout_limit_reached: false,
-        });
+        );
     }
 
     let owned_diff;
@@ -653,6 +678,14 @@ pub(crate) fn evaluate_tier1_snapshot_ast_diff_with_context(
             &owned_diff
         }
     };
+    if !diff_entries_touch_any_ast_language(diff_entries) {
+        return validate_zero_ast_snapshot_rules_and_locks(
+            workspace,
+            batch,
+            resolved_base,
+            preverified_head_lock,
+        );
+    }
     let (mut ast_rules, head_rules_blake3) =
         load_tier1_ast_policies_from_git_with_digests(batch, resolved_base)
             .map_err(|(_, msg)| msg)?;
@@ -688,7 +721,7 @@ pub fn evaluate_tier1_snapshot_ast_diff(
 ) -> Result<Tier1AstDiffReport, String> {
     let (resolved_base, resolved_base_tree, resolved_tree) =
         resolve_snapshot_base_and_tree(workspace, base_commit, head_tree_oid)?;
-    let mut batch = GitBatchBlobReader::new(workspace);
+    let mut batch = GitBatchBlobReader::new_scoped(workspace);
     evaluate_tier1_snapshot_ast_diff_with_context(
         workspace,
         &mut batch,
@@ -698,4 +731,185 @@ pub fn evaluate_tier1_snapshot_ast_diff(
         None,
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn diff_entries_touch_any_ast_language_catches_renamed_ast_old_path() {
+        let mk = |path: &str, kind: DiffFileKind| DiffFileEntry {
+            path: path.to_string(),
+            kind,
+        };
+        assert!(!diff_entries_touch_any_ast_language(&[
+            mk("README.md", DiffFileKind::Modified),
+            mk(
+                "docs/guide.md",
+                DiffFileKind::Renamed {
+                    old_path: "docs/old.md".to_string(),
+                },
+            ),
+        ]));
+        assert!(diff_entries_touch_any_ast_language(&[mk(
+            "README.md",
+            DiffFileKind::Renamed {
+                old_path: "src/lib.rs".to_string(),
+            },
+        )]));
+        assert!(diff_entries_touch_any_ast_language(&[mk(
+            "src/lib.rs",
+            DiffFileKind::Deleted,
+        )]));
+    }
+
+    #[test]
+    fn dirty_zero_ast_tree_validates_rules_metadata_and_fails_closed_on_corrupt_rule() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-tier1-zero-ast-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".cortex/rules")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let write_snap_tree = || -> String {
+            let tmp_idx = root.join(".git/tmp-zero-ast.idx");
+            let add_ok = Command::new("git")
+                .current_dir(&root)
+                .env("GIT_INDEX_FILE", &tmp_idx)
+                .args(["add", "-A"])
+                .status()
+                .unwrap();
+            assert!(add_ok.success());
+            let tree = String::from_utf8_lossy(
+                &Command::new("git")
+                    .current_dir(&root)
+                    .env("GIT_INDEX_FILE", &tmp_idx)
+                    .args(["write-tree"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            let _ = fs::remove_file(&tmp_idx);
+            tree
+        };
+
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        // Rule with valid metadata/schema/language/severity but invalid tree-sitter regex syntax:
+        // proves the zero-AST dirty-tree fast path engages on docs-only changes while full AST
+        // compilation still runs and rejects when an AST file (`src/lib.rs`) changes.
+        fs::write(
+            root.join(".cortex/rules/meta-valid-bad-regex.yaml"),
+            "id: meta-valid-rule\nlanguage: Rust\nseverity: error\nmessage: Test rule\nrule:\n  regex: \"(((\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("README.md"), "# Initial\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // 1. Dirty docs-only tree: engages zero-AST fast path with strictly 1 scoped ls-tree call.
+        fs::write(root.join("README.md"), "# Updated docs only\n").unwrap();
+        let snap_docs = write_snap_tree();
+        let ok_rep = evaluate_tier1_snapshot_ast_diff(&root, "HEAD", &snap_docs)
+            .expect("zero-AST dirty tree must take metadata fast path cleanly");
+        assert!(ok_rep.blocking_violations.is_empty());
+
+        let (base_oid, base_tree, resolved_docs) =
+            resolve_snapshot_base_and_tree(&root, "HEAD", &snap_docs).unwrap();
+        let mut scoped_batch = GitBatchBlobReader::new_scoped(&root);
+        let scoped_rep = evaluate_tier1_snapshot_ast_diff_with_context(
+            &root,
+            &mut scoped_batch,
+            &base_oid,
+            &base_tree,
+            &resolved_docs,
+            None,
+            None,
+        )
+        .expect("scoped reader zero-AST dirty tree must succeed");
+        assert!(scoped_rep.blocking_violations.is_empty());
+        assert_eq!(
+            scoped_batch.ls_tree_subprocess_count(),
+            1,
+            "zero-AST dirty tree must invoke strictly 1 scoped git ls-tree"
+        );
+
+        // 2. Tampered worktree `policy.lock.json` on dirty zero-AST tree MUST fail closed via
+        //    `scoped_batch` even when `preverified_head_lock == None`.
+        fs::write(root.join("policy.lock.json"), "{ \"tampered\": true }\n").unwrap();
+        let mut scoped_tamper = GitBatchBlobReader::new_scoped(&root);
+        let tamper_err = evaluate_tier1_snapshot_ast_diff_with_context(
+            &root,
+            &mut scoped_tamper,
+            &base_oid,
+            &base_tree,
+            &resolved_docs,
+            None,
+            None,
+        )
+        .expect_err("tampered worktree policy.lock.json must fail closed on zero-AST dirty tree");
+        assert!(tamper_err.contains("POLICY_TAMPER_DETECTED"), "{tamper_err}");
+        let _ = fs::remove_file(root.join("policy.lock.json"));
+
+        // 3. Dirty AST file (`src/lib.rs`) MUST bypass zero-AST fast path and compile rules
+        //    (rejecting the invalid regex pattern).
+        fs::write(root.join("src/lib.rs"), "pub fn f() -> i32 { 2 }\n").unwrap();
+        let snap_rs = write_snap_tree();
+        let ast_err = evaluate_tier1_snapshot_ast_diff(&root, "HEAD", &snap_rs)
+            .expect_err("dirty AST file must compile tree-sitter/regex rules and fail on bad regex");
+        assert!(
+            ast_err.contains("meta-valid-bad-regex") || ast_err.contains("regex") || ast_err.contains("rule"),
+            "{ast_err}"
+        );
+        fs::write(root.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+        // 4. Corrupt committed `.cortex/rules/bad.yaml` (missing `rule:`) MUST fail closed on
+        //    zero-AST dirty tree via both direct and scoped readers.
+        fs::write(
+            root.join(".cortex/rules/bad.yaml"),
+            "id: broken\nlanguage: Rust\nseverity: error\n",
+        )
+        .unwrap();
+        git(&["add", ".cortex/rules/bad.yaml"]);
+        git(&["commit", "-q", "-m", "corrupt rule"]);
+        fs::write(root.join("README.md"), "# Updated again\n").unwrap();
+        let snap_corrupt = write_snap_tree();
+
+        let (base_oid2, base_tree2, resolved_corrupt) =
+            resolve_snapshot_base_and_tree(&root, "HEAD", &snap_corrupt).unwrap();
+        let mut scoped_bad = GitBatchBlobReader::new_scoped(&root);
+        let err = evaluate_tier1_snapshot_ast_diff_with_context(
+            &root,
+            &mut scoped_bad,
+            &base_oid2,
+            &base_tree2,
+            &resolved_corrupt,
+            None,
+            None,
+        )
+        .expect_err("corrupt committed rule must still fail closed on zero-AST dirty tree");
+        assert!(err.contains("missing `rule:`"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

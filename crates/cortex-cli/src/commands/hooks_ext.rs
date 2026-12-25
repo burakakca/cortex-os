@@ -8,8 +8,8 @@ use super::common::{
 use super::hooks_common::{
     emit_pre_tool_decision, emit_self_test_result, extract_denied_rule_from_decision_value,
     extract_hook_session_id, extract_verified_hook_session_id, fail_closed_stop_stdin_error,
-    maybe_sync_transcript_turn, run_pre_invocation_flow, run_session_start_bootstrap_flow,
-    run_simple_stop_flow, snapshot_tier1_if_active, stop_output_requests_continue,
+    run_pre_invocation_flow, run_session_start_bootstrap_flow, run_simple_stop_flow,
+    run_stop_sync_and_tier1_scan, stop_output_requests_continue,
 };
 use crate::cli::{
     HookCursorArgs, HookCursorEvent, HookOpenCodeArgs, HookOpenCodeEvent, HookPiArgs, HookPiEvent,
@@ -158,21 +158,19 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
                             .get("status")
                             .and_then(Value::as_str)
                             .is_some_and(|s| s != "completed");
-                        let sync_telemetry = maybe_sync_transcript_turn(
-                            HarnessId::Cursor,
-                            loop_count > 0 || stop_active || status_skip,
-                            &payload,
-                            ws_opt.as_deref(),
-                            home_opt.as_deref(),
-                            args.socket,
-                            None,
-                        );
-                        let (violations, details) = snapshot_tier1_if_active(
-                            loop_count > 0 || stop_active || status_skip,
-                            ws_opt.as_deref(),
-                            home_opt.as_deref(),
-                            session_id.as_deref(),
-                        );
+                        let skip_both = loop_count > 0 || stop_active || status_skip;
+                        let (sync_telemetry, (violations, details)) =
+                            run_stop_sync_and_tier1_scan(
+                                HarnessId::Cursor,
+                                skip_both,
+                                skip_both,
+                                &payload,
+                                ws_opt.as_deref(),
+                                home_opt.as_deref(),
+                                session_id.as_deref(),
+                                args.socket,
+                                None,
+                            );
                         let kind = if violations > 0 {
                             "stop_violation"
                         } else {

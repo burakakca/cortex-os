@@ -49,6 +49,67 @@ pub(crate) fn snapshot_tier1_if_active(
     })
 }
 
+/// Run passive transcript sync (`maybe_sync_transcript_turn`) and working-tree Tier-1 snapshot
+/// scanning (`snapshot_tier1_if_active`), overlapping them on disjoint resources via
+/// `std::thread::scope` only when both operations are active.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_stop_sync_and_tier1_scan(
+    harness: HarnessId,
+    skip_sync: bool,
+    skip_scan: bool,
+    payload: &Value,
+    ws_opt: Option<&Path>,
+    home_opt: Option<&Path>,
+    session_id: Option<&str>,
+    socket: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> (TranscriptSyncTelemetry, (usize, Vec<String>)) {
+    let payload_stop_active = payload
+        .get("stop_hook_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_transcript_path = payload
+        .get("transcript_path")
+        .or_else(|| payload.get("transcriptPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let sync_will_run = !skip_sync
+        && !payload_stop_active
+        && ws_opt.is_some()
+        && home_opt.is_some()
+        && has_transcript_path
+        && session_id.is_some();
+    let scan_will_run = !skip_scan && ws_opt.is_some();
+
+    if sync_will_run && scan_will_run {
+        std::thread::scope(|scope| {
+            let sync_handle = scope.spawn(move || {
+                maybe_sync_transcript_turn(
+                    harness,
+                    skip_sync,
+                    payload,
+                    ws_opt,
+                    home_opt,
+                    socket,
+                    db,
+                )
+            });
+            let scan_res = snapshot_tier1_if_active(skip_scan, ws_opt, home_opt, session_id);
+            let sync_telemetry = sync_handle
+                .join()
+                .unwrap_or_else(|_| TranscriptSyncTelemetry::skipped("error_or_timeout"));
+            (sync_telemetry, scan_res)
+        })
+    } else {
+        let sync_telemetry = maybe_sync_transcript_turn(
+            harness, skip_sync, payload, ws_opt, home_opt, socket, db,
+        );
+        let scan_res = snapshot_tier1_if_active(skip_scan, ws_opt, home_opt, session_id);
+        (sync_telemetry, scan_res)
+    }
+}
+
 pub(crate) fn fail_closed_stop_stdin_error(
     msg: &str,
     home_dir: Option<&Path>,
@@ -156,20 +217,16 @@ pub(crate) fn run_simple_stop_flow(
                 .get("stop_hook_active")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let sync_telemetry = maybe_sync_transcript_turn(
+            let (sync_telemetry, (violations, details)) = run_stop_sync_and_tier1_scan(
                 harness,
+                stop_active,
                 stop_active,
                 &payload,
                 ws_opt.as_deref(),
                 home_opt.as_deref(),
+                session_id.as_deref(),
                 socket,
                 None,
-            );
-            let (violations, details) = snapshot_tier1_if_active(
-                stop_active,
-                ws_opt.as_deref(),
-                home_opt.as_deref(),
-                session_id.as_deref(),
             );
             let kind = if violations > 0 {
                 "stop_violation"
@@ -522,6 +579,105 @@ mod tests {
         );
         assert_eq!(synced.outcome, "synced");
         assert!(synced.accepted_count.is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_stop_sync_and_tier1_scan_overlaps_active_sync_and_scan_cleanly() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-hooks-stop-par-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{:?}", args);
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(ws.join("README.md"), "# Init\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_str = ws_canon.to_string_lossy().to_string();
+        let claude_slug: String = ws_str
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let tpath = home.join(format!(".claude/projects/{claude_slug}/s1.jsonl"));
+        fs::create_dir_all(tpath.parent().unwrap()).unwrap();
+        fs::write(
+            &tpath,
+            format!(
+                "{{\"type\":\"user\",\"cwd\":\"{ws_str}\",\"message\":{{\"role\":\"user\",\"content\":\"Always enforce mTLS across services.\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        // Trigger a clean Stop violation (dirty `.env`) while transcript sync runs concurrently.
+        fs::write(ws.join(".env"), "TOKEN=secret\n").unwrap();
+        let payload = json!({
+            "session_id": "sess-par-1",
+            "transcript_path": tpath.to_string_lossy(),
+        });
+        let db_path = base.join("par-sync.sqlite");
+        let (sync_tel, (violations, details)) = run_stop_sync_and_tier1_scan(
+            HarnessId::Claude,
+            false,
+            false,
+            &payload,
+            Some(&ws),
+            Some(&home),
+            Some("sess-par-1"),
+            None,
+            Some(db_path),
+        );
+        assert_eq!(sync_tel.outcome, "synced");
+        assert!(sync_tel.accepted_count.is_some());
+        assert_eq!(violations, 1, "Tier-1 scan must still catch .env tamper: {details:?}");
+        assert!(details.iter().any(|d| d.contains(".env")), "{details:?}");
+
+        // When skip_scan=true, sync still runs and scan returns 0 cleanly without spawning.
+        let (sync_only, (skip_v, skip_d)) = run_stop_sync_and_tier1_scan(
+            HarnessId::Claude,
+            false,
+            true,
+            &payload,
+            Some(&ws),
+            Some(&home),
+            Some("sess-par-1"),
+            Some(base.join("missing.sock")),
+            None,
+        );
+        assert_eq!(sync_only.outcome, "skipped_daemon_offline");
+        assert_eq!(skip_v, 0);
+        assert!(skip_d.is_empty());
+
+        // When skip_sync=true and skip_scan=false, sync skips while Tier-1 scan still fires.
+        let (scan_only_sync, (scan_v, scan_d)) = run_stop_sync_and_tier1_scan(
+            HarnessId::Claude,
+            true,
+            false,
+            &payload,
+            Some(&ws),
+            Some(&home),
+            Some("sess-par-1"),
+            Some(base.join("missing.sock")),
+            None,
+        );
+        assert_eq!(scan_only_sync.outcome, "skipped_stop_active");
+        assert_eq!(scan_v, 1, "Tier-1 scan must still run when skip_sync=true: {scan_d:?}");
+        assert!(scan_d.iter().any(|d| d.contains(".env")), "{scan_d:?}");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -8,17 +8,17 @@
 
 #![forbid(unsafe_code)]
 
-use crate::commands::common::resolve_workspace_namespace;
 use crate::grants::{
     classify_target_for_workspace_with_policy, current_unix_secs,
     has_valid_stop_receipt_or_grant_with_policy, is_current_process_allowed_for_stop_receipts,
     verify_private_dir_strict,
 };
-use crate::harnesses::guard_core::{
-    is_suppression_exempt_non_code_path, resolve_effective_cortex_home_with_override,
+use crate::harnesses::guard_core::resolve_effective_cortex_home_with_override;
+use crate::harnesses::path_policy::{is_suppression_exempt_non_code_path_ctx, PathContext};
+pub(crate) use crate::harnesses::stop_index::create_private_stop_index_dir;
+use crate::harnesses::stop_index::{
+    RepoHeadState, ScopedPrivateStopDir, build_stop_snapshot_tree, detect_repo_head_state,
 };
-use crate::harnesses::path_policy::PathContext;
-use crate::harnesses::stop_index::{RepoHeadState, detect_repo_head_state};
 pub use crate::harnesses::stop_gate_diag::{
     CORTEX_MERGE_SIDECAR_SUFFIX, MAX_STOP_DIAGNOSTIC_ITEMS, StopHookDecision, Tier1StopScanResult,
     decide_stop_action, decide_stop_action_for_scan, decide_stop_action_with_details,
@@ -34,24 +34,18 @@ use crate::harnesses::stop_gate_diag::{
 use crate::harnesses::stop_policy::{
     is_step2_ignored_protected_candidate_ctx, is_stop_protected_or_merge_sidecar_ctx,
     load_stop_strictest_repo_path_policy_with_reader, run_git_ls_files_ignored_for_stop,
-    seed_stop_temp_index_from_git_index,
 };
 pub use crate::harnesses::stop_policy::{
     is_stop_protected_or_merge_sidecar_with_policy, load_stop_strictest_repo_path_policy,
 };
-use crate::ipc::current_euid;
 use cortex_core::RepoPathPolicy;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Canonical Git empty-tree SHA-1 OID used to diff unborn-`HEAD` repositories (`M9`).
 const GIT_EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-static STOP_IDX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Snapshot the working tree via a temporary `GIT_INDEX_FILE` (`git add -A && git write-tree`)
 /// without touching `.git/index` and count Tier 1 governance/suppression/AST violations.
@@ -69,65 +63,6 @@ pub fn snapshot_working_tree_tier1_violation_details(
     home_dir_opt: Option<&Path>,
 ) -> (usize, Vec<String>) {
     snapshot_working_tree_tier1_violation_details_with_session(workspace_root, home_dir_opt, None)
-}
-
-// ============================================================================
-// Private `0700` Exclusive Temp Index Directory (`M9`)
-// ============================================================================
-
-struct ScopedPrivateStopDir(PathBuf);
-
-impl Drop for ScopedPrivateStopDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Create an exclusive `0700` scratch directory in `$TMPDIR` using a 128-bit CSPRNG nonce and
-/// non-recursive `DirBuilder::mode(0o700).create` (atomic `EEXIST` retry), then verify non-symlink
-/// directory ownership (`uid == euid`) and strict `0700` mode (`M9`).
-pub(crate) fn create_private_stop_index_dir() -> io::Result<PathBuf> {
-    let base = std::env::temp_dir();
-    let euid = current_euid();
-    for _ in 0..8 {
-        let nonce = cortex_core::retrieval::generate_csprng_nonce_hex()
-            .map_err(|e| io::Error::other(format!("CSPRNG nonce failed: {e}")))?;
-        let seq = STOP_IDX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("cx-stop-idx-{}-{nonce}-{seq}", std::process::id()));
-        match DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => {
-                let meta = fs::symlink_metadata(&dir)?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != euid
-                {
-                    let _ = fs::remove_dir_all(&dir);
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "temporary stop index directory failed ownership/type check",
-                    ));
-                }
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-                let verified = fs::symlink_metadata(&dir)?;
-                if verified.file_type().is_symlink()
-                    || !verified.file_type().is_dir()
-                    || verified.uid() != euid
-                    || (verified.mode() & 0o077) != 0
-                {
-                    let _ = fs::remove_dir_all(&dir);
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "temporary stop index directory failed 0700 permission verification",
-                    ));
-                }
-                return Ok(dir);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "failed allocating unique private 0700 stop index directory",
-    ))
 }
 
 // ============================================================================
@@ -167,7 +102,16 @@ fn is_tier2_stop_exempt(
     if !matches!(verify_private_dir_strict(&grants_dir), Ok(true)) {
         return false;
     }
-    let workspace_ns = resolve_workspace_namespace(workspace_root, None);
+    let Ok((_canon_root, token_path)) =
+        cortex_core::ipc_auth::resolve_cortex_git_token_path(workspace_root)
+    else {
+        return false;
+    };
+    let Ok(workspace_ns) =
+        crate::ipc::resolve_logical_workspace_namespace(workspace_root, &token_path)
+    else {
+        return false;
+    };
     let now_unix = current_unix_secs();
     if !is_current_process_allowed_for_stop_receipts(&grants_dir, &workspace_ns, now_unix) {
         return false;
@@ -261,64 +205,98 @@ fn non_tamper_error_scan(msg: impl Into<String>) -> Tier1StopScanResult {
     }
 }
 
-fn run_add_and_write_tree(workspace_root: &Path, tmp_index: &Path) -> Result<String, &'static str> {
-    let add_out = Command::new("git")
-        .current_dir(workspace_root)
-        .env("GIT_INDEX_FILE", tmp_index)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "-c",
-            "core.ignoreStat=false",
-            "add",
-            "-A",
-        ])
-        .output();
-    if add_out.map(|o| !o.status.success()).unwrap_or(true) {
-        return Err("[SNAPSHOT_ERROR] git add -A failed");
-    }
-    let tree_out = Command::new("git")
-        .current_dir(workspace_root)
-        .env("GIT_INDEX_FILE", tmp_index)
-        .args(["write-tree"])
-        .output()
-        .map_err(|_| "[SNAPSHOT_ERROR] git write-tree failed")?;
-    if !tree_out.status.success() {
-        return Err("[SNAPSHOT_ERROR] git write-tree exited non-zero");
-    }
-    let snap_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
-    if snap_tree.is_empty() {
-        return Err("[SNAPSHOT_ERROR] empty git snapshot tree");
-    }
-    Ok(snap_tree)
+enum Step3SuppressionScanOutcome {
+    CleanOrFindings {
+        quoted_headers: Vec<String>,
+        suppression_paths: Vec<String>,
+    },
+    Failed,
 }
 
-fn build_stop_snapshot_tree(
+fn path_has_git_quote_trigger_char(path: &str) -> bool {
+    path.chars().any(|c| c.is_control() || c == '"' || c == '\\')
+}
+
+/// Fail-closed gate allowing dirty-tree `git diff --text -U0` to be skipped only when the diff
+/// entry list succeeded and every changed path is either deleted or a verified regular non-code
+/// exempt file free of Git-quoting control/quote/backslash characters.
+fn can_skip_step3_suppression_diff(
     workspace_root: &Path,
-    tmp_index: &Path,
-    has_committed_head: bool,
-    head_oid: &str,
-    git_index_path: Option<&Path>,
-) -> Result<String, &'static str> {
-    if has_committed_head
-        && git_index_path
-            .is_some_and(|src| seed_stop_temp_index_from_git_index(src, tmp_index, head_oid.len()))
-    {
-        if let Ok(tree) = run_add_and_write_tree(workspace_root, tmp_index) {
-            return Ok(tree);
+    path_ctx: &PathContext<'_>,
+    step1_diff_entries: Option<&[crate::ci_check::git_batch::DiffFileEntry]>,
+) -> bool {
+    let Some(entries) = step1_diff_entries else {
+        return false;
+    };
+    entries.iter().all(|entry| {
+        if path_has_git_quote_trigger_char(&entry.path) {
+            return false;
         }
-        let _ = fs::remove_file(tmp_index);
+        match &entry.kind {
+            crate::ci_check::git_batch::DiffFileKind::Deleted => true,
+            crate::ci_check::git_batch::DiffFileKind::Renamed { old_path } => {
+                !path_has_git_quote_trigger_char(old_path)
+                    && is_suppression_exempt_non_code_path_ctx(&entry.path, path_ctx)
+                    && fs::symlink_metadata(workspace_root.join(&entry.path))
+                        .is_ok_and(|m| m.file_type().is_file())
+            }
+            crate::ci_check::git_batch::DiffFileKind::Added
+            | crate::ci_check::git_batch::DiffFileKind::Modified => {
+                is_suppression_exempt_non_code_path_ctx(&entry.path, path_ctx)
+                    && fs::symlink_metadata(workspace_root.join(&entry.path))
+                        .is_ok_and(|m| m.file_type().is_file())
+            }
+        }
+    })
+}
+
+fn run_step3_suppression_scan(
+    workspace_root: &Path,
+    path_ctx: &PathContext<'_>,
+    base_tree_ref: &str,
+    snap_tree: &str,
+) -> Step3SuppressionScanOutcome {
+    match Command::new("git")
+        .current_dir(workspace_root)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--text",
+            "-U0",
+            base_tree_ref,
+            snap_tree,
+        ])
+        .output()
+    {
+        Ok(diff_u0) if diff_u0.status.success() => {
+            let diff_str = String::from_utf8_lossy(&diff_u0.stdout);
+            let mut quoted_headers = Vec::new();
+            for raw_line in diff_str.lines() {
+                if let Some(rest) = raw_line.trim_end_matches('\r').strip_prefix("+++ ")
+                    && rest.starts_with('"')
+                {
+                    quoted_headers.push(rest.to_string());
+                }
+            }
+            let mut suppression_paths = Vec::new();
+            for sup in cortex_core::scan_git_diff_added_suppressions_with_head(
+                workspace_root,
+                snap_tree,
+                &diff_str,
+            ) {
+                if is_suppression_exempt_non_code_path_ctx(&sup.file_path, path_ctx) {
+                    continue;
+                }
+                suppression_paths.push(sup.file_path);
+            }
+            Step3SuppressionScanOutcome::CleanOrFindings {
+                quoted_headers,
+                suppression_paths,
+            }
+        }
+        _ => Step3SuppressionScanOutcome::Failed,
     }
-    if has_committed_head {
-        let _ = Command::new("git")
-            .current_dir(workspace_root)
-            .env("GIT_INDEX_FILE", tmp_index)
-            .args(["read-tree", "HEAD"])
-            .output();
-    }
-    run_add_and_write_tree(workspace_root, tmp_index)
 }
 
 fn snapshot_working_tree_tier1_scan_inner(
@@ -392,25 +370,60 @@ fn snapshot_working_tree_tier1_scan_inner(
     let tmp_dir_guard = ScopedPrivateStopDir(tmp_dir);
     let tmp_index = tmp_dir_guard.0.join("index");
 
-    let ignored_baseline = load_verified_stop_ignored_baseline(
-        workspace_root,
-        home_dir_opt,
-        cortex_home_override,
-        session_id,
-    );
-
     let out = (|| -> Tier1StopScanResult {
-        let snap_tree = match build_stop_snapshot_tree(
-            workspace_root,
-            &tmp_index,
-            has_committed_head,
-            &head_oid,
-            git_index_path.as_deref(),
-        ) {
-            Ok(tree) => tree,
+        // Overlap read-only `.gitignore` enumeration + baseline loading against temporary
+        // `GIT_INDEX_FILE` tree materialization and changed-path diff collection.
+        let (snap_and_diff, (ignored_scan_res, ignored_baseline)) = std::thread::scope(|scope| {
+            let ignored_handle = scope.spawn(|| {
+                let ls_res = run_git_ls_files_ignored_for_stop(workspace_root, &path_ctx.policy);
+                let baseline = load_verified_stop_ignored_baseline(
+                    workspace_root,
+                    home_dir_opt,
+                    cortex_home_override,
+                    session_id,
+                );
+                (ls_res, baseline)
+            });
+
+            let snap_and_diff = match build_stop_snapshot_tree(
+                workspace_root,
+                &tmp_index,
+                has_committed_head,
+                &head_oid,
+                git_index_path.as_deref(),
+            ) {
+                Ok(snap_tree) => {
+                    let is_clean_tree = head_tree_oid.as_deref() == Some(snap_tree.as_str());
+                    let diff_res = if is_clean_tree {
+                        None
+                    } else {
+                        let diff_base = if has_committed_head {
+                            head_oid.as_str()
+                        } else {
+                            base_tree_ref
+                        };
+                        Some(crate::ci_check::git_batch::collect_diff_entries_and_renames(
+                            workspace_root,
+                            diff_base,
+                            &snap_tree,
+                            None,
+                        ))
+                    };
+                    Ok((snap_tree, is_clean_tree, diff_res))
+                }
+                Err(msg) => Err(msg),
+            };
+
+            let ignored_res = ignored_handle
+                .join()
+                .unwrap_or_else(|_| (Err(io::Error::other("ignored scan thread panicked")), None));
+            (snap_and_diff, ignored_res)
+        });
+
+        let (snap_tree, is_clean_tree, step1_diff_res) = match snap_and_diff {
+            Ok(tuple) => tuple,
             Err(msg) => return non_tamper_error_scan(msg),
         };
-        let is_clean_tree = head_tree_oid.as_deref() == Some(snap_tree.as_str());
 
         let mut tamper_violations = 0usize;
         let mut non_tamper_violations = 0usize;
@@ -445,18 +458,8 @@ fn snapshot_working_tree_tier1_scan_inner(
         // Inspects BOTH `old_path` and `new_path` on renames (`ADR-0010` §2.4) and reuses the
         // parsed diff entries during Tier-1 AST scanning so only a single `git diff` subprocess runs on dirty trees.
         let mut step1_diff_entries: Option<Vec<crate::ci_check::git_batch::DiffFileEntry>> = None;
-        if !is_clean_tree {
-            let diff_base = if has_committed_head {
-                head_oid.as_str()
-            } else {
-                base_tree_ref
-            };
-            match crate::ci_check::git_batch::collect_diff_entries_and_renames(
-                workspace_root,
-                diff_base,
-                &snap_tree,
-                None,
-            ) {
+        if let Some(diff_res) = step1_diff_res {
+            match diff_res {
                 Ok((entries, _)) => {
                     let mut check_rel = |rel: &str| {
                         let is_quoted = rel.starts_with('"') || rel.ends_with('"');
@@ -512,7 +515,7 @@ fn snapshot_working_tree_tier1_scan_inner(
         }
 
         // 2. `.gitignore`-hidden `.env*`, protected governance files & `*.cortex-merge` sidecars.
-        match run_git_ls_files_ignored_for_stop(workspace_root, &path_ctx.policy) {
+        match ignored_scan_res {
             Ok(ignored_out) if ignored_out.status.success() => {
                 let mut recs: Vec<&[u8]> = ignored_out.stdout.split(|&b| b == 0).collect();
                 if recs.last().copied() == Some(&b""[..]) {
@@ -577,69 +580,20 @@ fn snapshot_working_tree_tier1_scan_inner(
             }
         }
 
-        // 3. Added `+` lines for inline suppression bypasses (keep rename detection active so
-        // `git mv` of a normal source file never re-flags pre-existing lines as new additions).
-        // Skipped on clean tracked trees (`snap_tree == HEAD^{tree}`) where the diff is empty (`DF-314-42`).
-        if !is_clean_tree {
-            match Command::new("git")
-                .current_dir(workspace_root)
-                .args([
-                    "-c",
-                    "core.quotePath=false",
-                    "diff",
-                    "--text",
-                    "-U0",
-                    base_tree_ref,
-                    &snap_tree,
-                ])
-                .output()
-            {
-                Ok(diff_u0) if diff_u0.status.success() => {
-                    let diff_str = String::from_utf8_lossy(&diff_u0.stdout);
-                    for raw_line in diff_str.lines() {
-                        if let Some(rest) = raw_line.trim_end_matches('\r').strip_prefix("+++ ")
-                            && rest.starts_with('"')
-                        {
-                            record_tamper(
-                                &mut tamper_violations,
-                                &mut details,
-                                format!("[POLICY_TAMPER_DETECTED] {rest}"),
-                            );
-                        }
-                    }
-                    for sup in cortex_core::scan_git_diff_added_suppressions_with_head(
-                        workspace_root,
-                        &snap_tree,
-                        &diff_str,
-                    ) {
-                        if is_suppression_exempt_non_code_path(&sup.file_path, workspace_root) {
-                            continue;
-                        }
-                        record_non_tamper(
-                            &mut non_tamper_violations,
-                            &mut details,
-                            format!("[SUPPRESSION_BYPASS] {}", sup.file_path),
-                        );
-                    }
-                }
-                _ => {
-                    record_non_tamper(
-                        &mut non_tamper_violations,
-                        &mut details,
-                        "[SNAPSHOT_ERROR] git diff -U0 failed".to_string(),
-                    );
-                }
-            }
-        }
-
-        // 4. Full Tier 1 `ci-check` AST policy & 4-Rule rename diff against `<snap_tree>`.
-        // Skipped only on unborn `HEAD` where no committed `HEAD:.cortex/rules` exist yet
-        // (working-tree `.cortex/rules` mutations are already blocked by step 1 above).
-        if has_committed_head {
-            let tier1_res = if let Some(base_tree_oid) = head_tree_oid.as_deref() {
+        // 3 & 4. Added `+` line inline suppression scan and Tier-1 AST/route-guard diff against
+        // `<snap_tree>`. On dirty trees where both run, overlap them across disjoint resources and
+        // apply diagnostics strictly sequentially (suppression scan then AST eval) post-join.
+        let run_step3 = !is_clean_tree
+            && !can_skip_step3_suppression_diff(
+                workspace_root,
+                &path_ctx,
+                step1_diff_entries.as_deref(),
+            );
+        let run_tier1_eval = |shared_batch: &mut crate::ci_check::GitBatchBlobReader| {
+            if let Some(base_tree_oid) = head_tree_oid.as_deref() {
                 crate::ci_check::tier1::evaluate_tier1_snapshot_ast_diff_with_context(
                     workspace_root,
-                    &mut shared_batch,
+                    shared_batch,
                     &head_oid,
                     base_tree_oid,
                     &snap_tree,
@@ -652,7 +606,75 @@ fn snapshot_working_tree_tier1_scan_inner(
                     "HEAD",
                     &snap_tree,
                 )
-            };
+            }
+        };
+
+        let pinned_diff_base = if has_committed_head {
+            head_oid.as_str()
+        } else {
+            base_tree_ref
+        };
+        let (step3_outcome, tier1_res_opt) = if run_step3 && has_committed_head {
+            std::thread::scope(|scope| {
+                let s3_handle = scope.spawn(|| {
+                    run_step3_suppression_scan(
+                        workspace_root,
+                        &path_ctx,
+                        pinned_diff_base,
+                        &snap_tree,
+                    )
+                });
+                let t1_res = run_tier1_eval(&mut shared_batch);
+                let s3_out = s3_handle
+                    .join()
+                    .unwrap_or(Step3SuppressionScanOutcome::Failed);
+                (Some(s3_out), Some(t1_res))
+            })
+        } else {
+            let s3_out = run_step3.then(|| {
+                run_step3_suppression_scan(
+                    workspace_root,
+                    &path_ctx,
+                    pinned_diff_base,
+                    &snap_tree,
+                )
+            });
+            let t1_res = has_committed_head.then(|| run_tier1_eval(&mut shared_batch));
+            (s3_out, t1_res)
+        };
+
+        if let Some(s3_out) = step3_outcome {
+            match s3_out {
+                Step3SuppressionScanOutcome::CleanOrFindings {
+                    quoted_headers,
+                    suppression_paths,
+                } => {
+                    for rest in quoted_headers {
+                        record_tamper(
+                            &mut tamper_violations,
+                            &mut details,
+                            format!("[POLICY_TAMPER_DETECTED] {rest}"),
+                        );
+                    }
+                    for file_path in suppression_paths {
+                        record_non_tamper(
+                            &mut non_tamper_violations,
+                            &mut details,
+                            format!("[SUPPRESSION_BYPASS] {file_path}"),
+                        );
+                    }
+                }
+                Step3SuppressionScanOutcome::Failed => {
+                    record_non_tamper(
+                        &mut non_tamper_violations,
+                        &mut details,
+                        "[SNAPSHOT_ERROR] git diff -U0 failed".to_string(),
+                    );
+                }
+            }
+        }
+
+        if let Some(tier1_res) = tier1_res_opt {
             match tier1_res {
                 Ok(tier1_report) => {
                     if tier1_report.fanout_limit_reached {
@@ -709,4 +731,253 @@ fn snapshot_working_tree_tier1_scan_inner(
 
     drop(tmp_dir_guard);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ci_check::git_batch::{DiffFileEntry, DiffFileKind};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn can_skip_step3_suppression_diff_fails_closed_on_symlinks_code_and_quote_chars() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-stop-step3-skip-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("docs/subdir.md")).unwrap();
+        fs::write(root.join("docs/notes.md"), "hello\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        symlink(root.join("src/lib.rs"), root.join("docs/link_to_code.md")).unwrap();
+        symlink(root.join("docs/notes.md"), root.join("docs/link_to_md.md")).unwrap();
+        symlink(root.join("docs/missing.md"), root.join("docs/broken.md")).unwrap();
+
+        let ctx = PathContext::new(&root, None);
+        let mk = |path: &str, kind: DiffFileKind| DiffFileEntry {
+            path: path.to_string(),
+            kind,
+        };
+
+        // Missing diff entry list must fail closed.
+        assert!(!can_skip_step3_suppression_diff(&root, &ctx, None));
+
+        // Regular exempt non-code files and deleted entries may safely skip.
+        assert!(can_skip_step3_suppression_diff(
+            &root,
+            &ctx,
+            Some(&[
+                mk("docs/notes.md", DiffFileKind::Modified),
+                mk("src/removed.rs", DiffFileKind::Deleted),
+            ])
+        ));
+
+        // Regular code file or rename targeting code must NOT skip; rename targeting regular prose may skip.
+        assert!(!can_skip_step3_suppression_diff(
+            &root,
+            &ctx,
+            Some(&[mk("src/lib.rs", DiffFileKind::Modified)])
+        ));
+        assert!(!can_skip_step3_suppression_diff(
+            &root,
+            &ctx,
+            Some(&[mk(
+                "src/lib.rs",
+                DiffFileKind::Renamed {
+                    old_path: "docs/notes.md".to_string(),
+                },
+            )])
+        ));
+        assert!(can_skip_step3_suppression_diff(
+            &root,
+            &ctx,
+            Some(&[mk(
+                "docs/notes.md",
+                DiffFileKind::Renamed {
+                    old_path: "src/lib.rs".to_string(),
+                },
+            )])
+        ));
+
+        // Symlinks (Added or Modified type-change T), broken symlinks, trailing whitespace,
+        // and directories with `.md` extension must NOT skip.
+        for bad in [
+            mk("docs/link_to_code.md", DiffFileKind::Added),
+            mk("docs/link_to_code.md", DiffFileKind::Modified),
+            mk("docs/link_to_md.md", DiffFileKind::Added),
+            mk("docs/broken.md", DiffFileKind::Added),
+            mk("docs/subdir.md", DiffFileKind::Added),
+            mk("docs/notes.md ", DiffFileKind::Added),
+        ] {
+            assert!(
+                !can_skip_step3_suppression_diff(&root, &ctx, Some(&[bad.clone()])),
+                "non-regular or trailing-whitespace path {bad:?} must fail closed"
+            );
+        }
+
+        // Control chars, double quotes, and backslashes in path or rename old_path must NOT skip.
+        for weird in [
+            mk("docs/bad\"quote.md", DiffFileKind::Deleted),
+            mk("docs/bad\\slash.md", DiffFileKind::Deleted),
+            mk("docs/bad\tctrl.md", DiffFileKind::Deleted),
+            mk(
+                "docs/notes.md",
+                DiffFileKind::Renamed {
+                    old_path: "docs/old\"name.md".to_string(),
+                },
+            ),
+            mk(
+                "docs/notes.md",
+                DiffFileKind::Renamed {
+                    old_path: "docs/old\\name.md".to_string(),
+                },
+            ),
+        ] {
+            assert!(
+                !can_skip_step3_suppression_diff(&root, &ctx, Some(&[weird.clone()])),
+                "quote-trigger path {weird:?} must fail closed"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_stop_scan_preserves_deterministic_step_ordering_and_zero_ast_fast_path() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-stop-conc-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("repo");
+        let chome = root.join("cortex-home");
+        fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&ws)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(ws.join(".gitignore"), ".env\n.env.*\n").unwrap();
+        fs::write(ws.join("AGENTS.md"), "# Agent Rules\n").unwrap();
+        fs::write(
+            ws.join(".cortex/rules/no-unwrap.yaml"),
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: Avoid unwrap\nrule:\n  pattern: $X.unwrap()\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn clean() -> i32 { 1 }\n").unwrap();
+        fs::write(ws.join("README.md"), "# Repo\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Pre-existing gitignored `.env` recorded in immutable session baseline must stay exempt
+        // during concurrent ignored-file scanning while newly created `.env.local` is caught.
+        fs::write(ws.join(".env"), "PREEXISTING=1\n").unwrap();
+        record_stop_ignored_baseline_if_absent_with_cortex_home(
+            &ws,
+            None,
+            Some(&chome),
+            Some("sess-conc-1"),
+        );
+
+        // 1. Clean tree with only baseline-recorded `.env`: 0 violations.
+        let clean = snapshot_working_tree_tier1_scan_with_cortex_home(
+            &ws,
+            None,
+            Some(&chome),
+            Some("sess-conc-1"),
+        );
+        assert_eq!(clean.total_violations, 0, "{clean:?}");
+
+        // 2. Dirty docs-only tree (zero AST files, exempt `.md` containing inline comment text):
+        //    suppression-diff skip and zero-AST fast path engage cleanly with 0 violations.
+        fs::write(ws.join("README.md"), "# Repo\n// cortex-ignore example\n").unwrap();
+        let docs_only = snapshot_working_tree_tier1_scan_with_cortex_home(
+            &ws,
+            None,
+            Some(&chome),
+            Some("sess-conc-1"),
+        );
+        assert_eq!(docs_only.total_violations, 0, "{docs_only:?}");
+
+        // 3. Concurrent violations across tracked tamper (`AGENTS.md`), newly added ignored
+        //    `.env.local`, inline suppression, and Tier-1 AST violation must all be detected in
+        //    deterministic order: tracked tamper -> ignored tamper -> suppression -> AST rule.
+        fs::write(ws.join("AGENTS.md"), "# Tampered\n").unwrap();
+        fs::write(ws.join(".env.local"), "SECRET=1\n").unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn bad(x: Option<i32>) -> i32 {\n    // cortex-ignore\n    x.unwrap()\n}\n",
+        )
+        .unwrap();
+        let combined = snapshot_working_tree_tier1_scan_with_cortex_home(
+            &ws,
+            None,
+            Some(&chome),
+            Some("sess-conc-1"),
+        );
+        assert_eq!(combined.tamper_violations, 2, "{combined:?}");
+        assert!(combined.non_tamper_violations >= 2, "{combined:?}");
+        assert_eq!(combined.details.len(), 4, "{combined:?}");
+        assert!(
+            combined.details[0].contains("[POLICY_TAMPER_DETECTED]")
+                && combined.details[0].contains("AGENTS.md"),
+            "tracked tamper must appear first: {:?}",
+            combined.details
+        );
+        assert!(
+            combined.details[1].contains("[POLICY_TAMPER_DETECTED]")
+                && combined.details[1].contains(".env.local"),
+            "newly added ignored tamper must appear second (without baseline .env): {:?}",
+            combined.details
+        );
+        assert!(
+            combined.details[2].contains("[SUPPRESSION_BYPASS]"),
+            "suppression bypass must appear before AST violation: {:?}",
+            combined.details
+        );
+        assert!(
+            combined.details[3].contains("[no-unwrap]"),
+            "AST violation must appear last: {:?}",
+            combined.details
+        );
+
+        // 4. MAX_STOP_DIAGNOSTIC_ITEMS eviction under concurrent scans: adding 4 more ignored
+        //    `.env.*` tampers (6 total tampers) must still preserve both non-tamper findings by
+        //    displacing trailing tamper slots deterministically.
+        for suffix in ["a", "b", "c", "d"] {
+            fs::write(ws.join(format!(".env.{suffix}")), "S=1\n").unwrap();
+        }
+        let evicted = snapshot_working_tree_tier1_scan_with_cortex_home(
+            &ws,
+            None,
+            Some(&chome),
+            Some("sess-conc-1"),
+        );
+        assert_eq!(evicted.tamper_violations, 6, "{evicted:?}");
+        assert!(evicted.non_tamper_violations >= 2, "{evicted:?}");
+        assert_eq!(evicted.details.len(), MAX_STOP_DIAGNOSTIC_ITEMS, "{evicted:?}");
+        assert!(
+            evicted.details.iter().any(|d| d.contains("[SUPPRESSION_BYPASS]")),
+            "suppression hit must survive tamper eviction: {:?}",
+            evicted.details
+        );
+        assert!(
+            evicted.details.iter().any(|d| d.contains("[no-unwrap]")),
+            "AST hit must survive tamper eviction: {:?}",
+            evicted.details
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

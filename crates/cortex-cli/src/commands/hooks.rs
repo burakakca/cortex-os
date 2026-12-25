@@ -13,8 +13,8 @@ pub use super::hooks_ext::{run_hook_cursor_cli, run_hook_opencode_cli, run_hook_
 use super::common::{read_stdin_json_checked, resolve_home_dir_opt, StdinJsonRead};
 use super::hooks_common::{
     emit_pre_tool_decision, emit_self_test_result, fail_closed_stop_stdin_error,
-    is_continuation_active, maybe_sync_transcript_turn, run_pre_invocation_flow,
-    run_simple_stop_flow, snapshot_tier1_if_active, stop_output_requests_continue,
+    is_continuation_active, run_pre_invocation_flow, run_simple_stop_flow,
+    run_stop_sync_and_tier1_scan, stop_output_requests_continue,
 };
 use crate::cli::{
     HookAgyArgs, HookAgyEvent, HookClaudeArgs, HookClaudeEvent, HookGeminiArgs, HookGeminiEvent,
@@ -122,21 +122,19 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
                             .unwrap_or("");
                         let cont = is_continuation_active(&payload);
                         let skip_sync = cont || (!term.is_empty() && term != "NO_TOOL_CALL");
-                        let sync_telemetry = maybe_sync_transcript_turn(
-                            HarnessId::Antigravity,
-                            skip_sync,
-                            &payload,
-                            ws_opt.as_deref(),
-                            home_opt.as_deref(),
-                            args.socket,
-                            args.db,
-                        );
-                        let (violations, details) = snapshot_tier1_if_active(
-                            cont || term != "NO_TOOL_CALL",
-                            ws_opt.as_deref(),
-                            home_opt.as_deref(),
-                            session_id.as_deref(),
-                        );
+                        let skip_scan = cont || term != "NO_TOOL_CALL";
+                        let (sync_telemetry, (violations, details)) =
+                            run_stop_sync_and_tier1_scan(
+                                HarnessId::Antigravity,
+                                skip_sync,
+                                skip_scan,
+                                &payload,
+                                ws_opt.as_deref(),
+                                home_opt.as_deref(),
+                                session_id.as_deref(),
+                                args.socket,
+                                args.db,
+                            );
                         let kind = if violations > 0 {
                             "stop_violation"
                         } else {
@@ -232,21 +230,18 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         let cont = is_continuation_active(&payload);
-                        let sync_telemetry = maybe_sync_transcript_turn(
-                            HarnessId::GeminiLegacy,
-                            stop_active,
-                            &payload,
-                            ws_opt.as_deref(),
-                            home_opt.as_deref(),
-                            args.socket,
-                            args.db,
-                        );
-                        let (violations, details) = snapshot_tier1_if_active(
-                            stop_active || cont,
-                            ws_opt.as_deref(),
-                            home_opt.as_deref(),
-                            session_id.as_deref(),
-                        );
+                        let (sync_telemetry, (violations, details)) =
+                            run_stop_sync_and_tier1_scan(
+                                HarnessId::GeminiLegacy,
+                                stop_active,
+                                stop_active || cont,
+                                &payload,
+                                ws_opt.as_deref(),
+                                home_opt.as_deref(),
+                                session_id.as_deref(),
+                                args.socket,
+                                args.db,
+                            );
                         let kind = if violations > 0 {
                             "stop_violation"
                         } else {

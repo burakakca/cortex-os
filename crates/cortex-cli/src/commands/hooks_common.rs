@@ -53,8 +53,8 @@ pub(super) use super::hooks_payload::{
     extract_hook_invocation_num, extract_hook_query, is_continuation_active,
 };
 pub(crate) use super::hooks_stop::{
-    fail_closed_stop_stdin_error, maybe_sync_transcript_turn, run_simple_stop_flow,
-    snapshot_tier1_if_active, stop_output_requests_continue,
+    fail_closed_stop_stdin_error, run_simple_stop_flow, run_stop_sync_and_tier1_scan,
+    stop_output_requests_continue,
 };
 #[cfg(test)]
 pub(crate) use super::hooks_stop::evaluate_simple_stop_stdin;
