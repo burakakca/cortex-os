@@ -437,50 +437,161 @@ impl ShellLexer {
         }
     }
 
+    fn lex_pipe(&mut self, chars: &[char], i: &mut usize) {
+        self.flush();
+        let is_or = chars.get(*i + 1) == Some(&'|');
+        *i += if is_or || chars.get(*i + 1) == Some(&'&') { 2 } else { 1 };
+        self.start_next_cmd(is_or);
+        if is_or {
+            self.last_closed_groups.clear();
+            self.after_pipe = false;
+        } else {
+            for idx in self.last_closed_groups.drain(..) {
+                self.group_edges[idx].piped_to_pipe_group = Some(self.pipe_group);
+            }
+            self.after_pipe = true;
+        }
+    }
+
+    fn lex_group_open_or_func_def(&mut self, chars: &[char], i: &mut usize) {
+        let ch = chars[*i];
+        self.flush();
+        if ch == '(' {
+            let mut j = *i + 1;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                j += 1;
+            }
+            if chars.get(j) == Some(&')') {
+                if let Some(last) = self.last_emitted_word()
+                    && last.is_cmd_pos
+                    && last.cmd_idx == self.cmd_idx
+                {
+                    let name = last.assembled.clone();
+                    self.record_shadowed(&name);
+                }
+                *i = j + 1;
+                self.break_chain();
+                return;
+            }
+        }
+        let piped_from = self.after_pipe.then_some(self.pipe_group);
+        self.break_chain();
+        let kind = if ch == '(' { GroupKind::Paren } else { GroupKind::Brace };
+        self.group_stack.push((kind, self.cmd_idx, piped_from));
+        *i += 1;
+    }
+
+    fn lex_single_quote(&mut self, chars: &[char], i: &mut usize) {
+        self.in_word = true;
+        self.word_had_quotes = true;
+        self.env_eq_valid = false;
+        *i += 1;
+        let mut closed = false;
+        while *i < chars.len() {
+            if chars[*i] == '\'' {
+                *i += 1;
+                closed = true;
+                break;
+            }
+            self.assembled.push(chars[*i]);
+            self.raw.push(chars[*i]);
+            *i += 1;
+        }
+        if !closed {
+            self.unclosed_quote = true;
+        }
+    }
+
+    fn lex_backslash(&mut self, chars: &[char], i: &mut usize) {
+        self.in_word = true;
+        self.word_had_quotes = true;
+        self.env_eq_valid = false;
+        if *i + 1 < chars.len() {
+            if chars[*i + 1] != '\n' {
+                self.assembled.push(chars[*i + 1]);
+                self.raw.push('\\');
+                self.raw.push(chars[*i + 1]);
+            }
+            *i += 2;
+        } else {
+            self.assembled.push('\\');
+            self.raw.push('\\');
+            *i += 1;
+        }
+    }
+
+    fn lex_plain_word_char(&mut self, chars: &[char], i: &mut usize) {
+        let ch = chars[*i];
+        self.in_word = true;
+        if ch == '{' && (*i == 0 || chars[*i - 1] != '$') {
+            self.has_unquoted_brace = true;
+        }
+        if matches!(ch, '*' | '?' | '[') {
+            self.has_unquoted_glob = true;
+        }
+        if ch == '$' {
+            self.has_expandable_dollar = true;
+            self.has_unquoted_dollar_or_subst = true;
+        }
+        if ch == '=' {
+            if self.env_eq_valid && !self.assembled.is_empty() && self.at_cmd_start && !self.next_is_redir {
+                self.has_unquoted_env_assign = true;
+            }
+            self.env_eq_valid = false;
+        } else if self.env_eq_valid {
+            let ok = if self.assembled.is_empty() {
+                ch.is_ascii_alphabetic() || ch == '_'
+            } else {
+                ch.is_ascii_alphanumeric() || ch == '_'
+            };
+            if !ok {
+                self.env_eq_valid = false;
+            }
+        }
+        self.assembled.push(ch);
+        self.raw.push(ch);
+        *i += 1;
+    }
+
     fn lex(mut self, cmd_str: &str) -> ParsedShell {
         let (chars, mut i) = (cmd_str.chars().collect::<Vec<_>>(), 0usize);
         while i < chars.len() {
             let ch = chars[i];
             if ch == '\n' {
-                self.flush(); i += 1;
-                if !self.pending_heredocs.is_empty() { self.consume_heredocs(&chars, &mut i); }
-                self.break_chain();
-            } else if ch == '#' && !self.in_word { while i < chars.len() && chars[i] != '\n' { i += 1; } }
-            else if matches!(ch, ' ' | '\t') { self.flush(); i += 1; }
-            else if ch == '|' {
                 self.flush();
-                let is_or = chars.get(i + 1) == Some(&'|');
-                i += if is_or || chars.get(i + 1) == Some(&'&') { 2 } else { 1 };
-                self.start_next_cmd(is_or);
-                if is_or { self.last_closed_groups.clear(); self.after_pipe = false; }
-                else {
-                    for idx in self.last_closed_groups.drain(..) { self.group_edges[idx].piped_to_pipe_group = Some(self.pipe_group); }
-                    self.after_pipe = true;
-                }
-            } else if ch == ';' {
-                self.flush(); i += if chars.get(i + 1) == Some(&';') { 2 } else { 1 }; self.break_chain();
-            } else if ch == '(' || (ch == '{' && !self.in_word && chars.get(i + 1).is_none_or(|n| {
-                matches!(n, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '{' | '}')
-            })) {
-                self.flush();
-                if ch == '(' {
-                    let mut j = i + 1;
-                    while j < chars.len() && matches!(chars[j], ' ' | '\t') { j += 1; }
-                    if chars.get(j) == Some(&')') {
-                        if let Some(last) = self.last_emitted_word() && last.is_cmd_pos && last.cmd_idx == self.cmd_idx {
-                            let name = last.assembled.clone(); self.record_shadowed(&name);
-                        }
-                        i = j + 1; self.break_chain(); continue;
-                    }
-                }
-                let piped_from = self.after_pipe.then_some(self.pipe_group);
-                self.break_chain();
-                let kind = if ch == '(' { GroupKind::Paren } else { GroupKind::Brace };
-                self.group_stack.push((kind, self.cmd_idx, piped_from));
                 i += 1;
-            } else if ch == ')' || (ch == '}' && !self.in_word && chars.get(i + 1).is_none_or(|n| {
-                matches!(n, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '}')
-            })) {
+                if !self.pending_heredocs.is_empty() {
+                    self.consume_heredocs(&chars, &mut i);
+                }
+                self.break_chain();
+            } else if ch == '#' && !self.in_word {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            } else if matches!(ch, ' ' | '\t') {
+                self.flush();
+                i += 1;
+            } else if ch == '|' {
+                self.lex_pipe(&chars, &mut i);
+            } else if ch == ';' {
+                self.flush();
+                i += if chars.get(i + 1) == Some(&';') { 2 } else { 1 };
+                self.break_chain();
+            } else if ch == '('
+                || (ch == '{'
+                    && !self.in_word
+                    && chars.get(i + 1).is_none_or(|n| {
+                        matches!(n, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '{' | '}')
+                    }))
+            {
+                self.lex_group_open_or_func_def(&chars, &mut i);
+            } else if ch == ')'
+                || (ch == '}'
+                    && !self.in_word
+                    && chars.get(i + 1).is_none_or(|n| {
+                        matches!(n, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '}')
+                    }))
+            {
                 self.flush();
                 if ch == ')' && self.close_proc_subst() {
                     i += 1;
@@ -492,49 +603,44 @@ impl ShellLexer {
             } else if ch == '&' {
                 self.flush();
                 if chars.get(i + 1) == Some(&'>') {
-                    self.next_is_redir = true; i += if chars.get(i + 2) == Some(&'>') { 3 } else { 2 };
-                } else { i += if chars.get(i + 1) == Some(&'&') { 2 } else { 1 }; self.break_chain(); }
+                    self.next_is_redir = true;
+                    i += if chars.get(i + 2) == Some(&'>') { 3 } else { 2 };
+                } else {
+                    i += if chars.get(i + 1) == Some(&'&') { 2 } else { 1 };
+                    self.break_chain();
+                }
             } else if matches!(ch, '<' | '>') && chars.get(i + 1) == Some(&'(') {
                 self.enter_proc_subst(ch == '>');
                 i += 2;
-            } else if matches!(ch, '<' | '>') { self.scan_redir_op(&chars, &mut i); }
-            else if ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') { self.scan_arith(&chars, &mut i, false); }
-            else if (ch == '$' && chars.get(i + 1) == Some(&'(')) || ch == '`' { self.scan_cmd_subst(&chars, &mut i, ch == '`', false); }
-            else if ch == '$' && chars.get(i + 1) == Some(&'\'') {
-                self.in_word = true; self.word_had_quotes = true; self.env_eq_valid = false;
-                decode_ansi_c_quote(&chars, &mut i, &mut self.assembled, &mut self.raw, &mut self.unclosed_quote, &mut self.undecodable_ansi_c);
-            } else if ch == '$' && chars.get(i + 1) == Some(&'"') { i += 1; self.scan_double_quote(&chars, &mut i); }
-            else if ch == '\'' {
-                self.in_word = true; self.word_had_quotes = true; self.env_eq_valid = false; i += 1;
-                let mut closed = false;
-                while i < chars.len() {
-                    if chars[i] == '\'' { i += 1; closed = true; break; }
-                    self.assembled.push(chars[i]); self.raw.push(chars[i]); i += 1;
-                }
-                if !closed { self.unclosed_quote = true; }
-            } else if ch == '"' { self.scan_double_quote(&chars, &mut i); }
-            else if ch == '\\' {
-                self.in_word = true; self.word_had_quotes = true; self.env_eq_valid = false;
-                if i + 1 < chars.len() {
-                    if chars[i + 1] != '\n' { self.assembled.push(chars[i + 1]); self.raw.push('\\'); self.raw.push(chars[i + 1]); }
-                    i += 2;
-                } else { self.assembled.push('\\'); self.raw.push('\\'); i += 1; }
-            } else {
+            } else if matches!(ch, '<' | '>') {
+                self.scan_redir_op(&chars, &mut i);
+            } else if ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') {
+                self.scan_arith(&chars, &mut i, false);
+            } else if (ch == '$' && chars.get(i + 1) == Some(&'(')) || ch == '`' {
+                self.scan_cmd_subst(&chars, &mut i, ch == '`', false);
+            } else if ch == '$' && chars.get(i + 1) == Some(&'\'') {
                 self.in_word = true;
-                if ch == '{' && (i == 0 || chars[i - 1] != '$') { self.has_unquoted_brace = true; }
-                if matches!(ch, '*' | '?' | '[') { self.has_unquoted_glob = true; }
-                if ch == '$' {
-                    self.has_expandable_dollar = true;
-                    self.has_unquoted_dollar_or_subst = true;
-                }
-                if ch == '=' {
-                    if self.env_eq_valid && !self.assembled.is_empty() && self.at_cmd_start && !self.next_is_redir { self.has_unquoted_env_assign = true; }
-                    self.env_eq_valid = false;
-                } else if self.env_eq_valid {
-                    let ok = if self.assembled.is_empty() { ch.is_ascii_alphabetic() || ch == '_' } else { ch.is_ascii_alphanumeric() || ch == '_' };
-                    if !ok { self.env_eq_valid = false; }
-                }
-                self.assembled.push(ch); self.raw.push(ch); i += 1;
+                self.word_had_quotes = true;
+                self.env_eq_valid = false;
+                decode_ansi_c_quote(
+                    &chars,
+                    &mut i,
+                    &mut self.assembled,
+                    &mut self.raw,
+                    &mut self.unclosed_quote,
+                    &mut self.undecodable_ansi_c,
+                );
+            } else if ch == '$' && chars.get(i + 1) == Some(&'"') {
+                i += 1;
+                self.scan_double_quote(&chars, &mut i);
+            } else if ch == '\'' {
+                self.lex_single_quote(&chars, &mut i);
+            } else if ch == '"' {
+                self.scan_double_quote(&chars, &mut i);
+            } else if ch == '\\' {
+                self.lex_backslash(&chars, &mut i);
+            } else {
+                self.lex_plain_word_char(&chars, &mut i);
             }
         }
         self.flush();
@@ -555,9 +661,13 @@ impl ShellLexer {
             self.unclosed_quote = true;
         }
         ParsedShell {
-            words: self.out, heredoc_bodies: self.heredoc_bodies, shadowed_cmds: self.shadowed_cmds,
-            group_edges: self.group_edges, proc_subst_edges: self.proc_subst_edges,
-            unclosed_quote: self.unclosed_quote, undecodable_ansi_c: self.undecodable_ansi_c,
+            words: self.out,
+            heredoc_bodies: self.heredoc_bodies,
+            shadowed_cmds: self.shadowed_cmds,
+            group_edges: self.group_edges,
+            proc_subst_edges: self.proc_subst_edges,
+            unclosed_quote: self.unclosed_quote,
+            undecodable_ansi_c: self.undecodable_ansi_c,
         }
     }
 }

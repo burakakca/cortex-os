@@ -248,6 +248,20 @@ fn insert_supersedes_edge_scoped(
     Ok(true)
 }
 
+fn is_supersedes_target_type_allowed(src_node: &NodeRecord, dst_node: &NodeRecord) -> bool {
+    if dst_node.epistemic_status == EpistemicStatus::Constitutional
+        || dst_node.node_type == NodeType::Axiom
+    {
+        return false;
+    }
+    if dst_node.node_type == NodeType::Decision
+        && !matches!(src_node.node_type, NodeType::Decision | NodeType::Axiom)
+    {
+        return false;
+    }
+    true
+}
+
 /// Idempotently create `EdgeRelation::Supersedes` edges from a verified, active ADR node to each
 /// target UID in `supersedes` within the same namespace, enforcing `src_node ∪ dst_node` RBAC
 /// (`ADR-0004`) and soft-deprecating any conflicting active `adr_amendments` row.
@@ -285,7 +299,9 @@ pub fn sync_supersedes_edges_authorized(
         else {
             continue;
         };
-        if !is_adr_edge_authorized_for_pair(src_node, &dst_node, auth) {
+        if !is_supersedes_target_type_allowed(src_node, &dst_node)
+            || !is_adr_edge_authorized_for_pair(src_node, &dst_node, auth)
+        {
             continue;
         }
         if insert_supersedes_edge_scoped(conn, rcu, src_node, &dst_uid, edge_ts)? {
@@ -327,7 +343,11 @@ pub fn sync_supersedes_edges_idempotent(
     };
     let mut inserted_count = 0usize;
     for dst_uid in targets {
-        if db::get_node_by_namespace_and_uid(conn, &src_node.namespace, &dst_uid)?.is_none() {
+        let Some(dst_node) = db::get_node_by_namespace_and_uid(conn, &src_node.namespace, &dst_uid)?
+        else {
+            continue;
+        };
+        if !is_supersedes_target_type_allowed(src_node, &dst_node) {
             continue;
         }
         if insert_supersedes_edge_scoped(conn, rcu, src_node, &dst_uid, edge_ts)? {
@@ -519,4 +539,106 @@ pub fn frontmatter_amends_match_records(
         .filter(|s| !s.is_empty())
         .collect();
     incoming_set == existing_set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{ApprovalAttestation, SqlitePool, insert_node_attested};
+    use crate::schema::{NewNode, Sensitivity};
+
+    #[test]
+    fn supersedes_sync_enforces_decision_and_axiom_target_type_parity() {
+        let pool = SqlitePool::open_cortex_in_memory(1).expect("pool");
+        let conn = pool.acquire().expect("conn");
+        let rcu = RcuIndex::new("det");
+        let ns = "ws:md-sync-supersedes-parity";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "lead".to_string(),
+        };
+        let seed = |uid: &str, node_type: NodeType, epistemic: EpistemicStatus| {
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: uid.to_string(),
+                    namespace: ns.to_string(),
+                    node_type,
+                    title: uid.to_string(),
+                    body: format!("Body for {uid}"),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: epistemic,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("seed node")
+        };
+
+        let old_dec = seed("ADR-OLD-DEC", NodeType::Decision, EpistemicStatus::HumanVerified);
+        let new_dec = seed("ADR-NEW-DEC", NodeType::Decision, EpistemicStatus::HumanVerified);
+        let old_rule = seed("RULE-OLD-1", NodeType::Rule, EpistemicStatus::HumanVerified);
+        let new_rule = seed("RULE-NEW-1", NodeType::Rule, EpistemicStatus::HumanVerified);
+        let const_ax = seed("AX-CONST-1", NodeType::Axiom, EpistemicStatus::Constitutional);
+        let hv_ax = seed("AX-HV-1", NodeType::Axiom, EpistemicStatus::HumanVerified);
+
+        let auth = SupersedesAuthorizationContext {
+            maintainers: None,
+            policy_lock: None,
+            verified_approvers: &[],
+            verified_vetoers: &[],
+            src_path_globs: &[],
+            src_risk_tags: &[],
+            now_iso: "2026-12-25T12:00:00Z",
+        };
+        let forbidden_for_rule = vec![
+            old_dec.uid.clone(),
+            const_ax.uid.clone(),
+            hv_ax.uid.clone(),
+        ];
+        assert_eq!(
+            sync_supersedes_edges_authorized(&conn, &rcu, &new_rule, &forbidden_for_rule, &auth)
+                .expect("auth rule"),
+            0
+        );
+        assert_eq!(
+            sync_supersedes_edges_idempotent(
+                &conn,
+                &rcu,
+                &new_rule,
+                &forbidden_for_rule,
+                "2026-12-25T12:00:00Z",
+            )
+            .expect("idempotent rule"),
+            0
+        );
+
+        let mixed_for_dec = vec![
+            old_dec.uid.clone(),
+            const_ax.uid.clone(),
+            hv_ax.uid.clone(),
+        ];
+        assert_eq!(
+            sync_supersedes_edges_authorized(&conn, &rcu, &new_dec, &mixed_for_dec, &auth)
+                .expect("auth dec"),
+            1,
+            "Decision may supersede Decision but never Constitutional or Axiom"
+        );
+        assert_eq!(
+            sync_supersedes_edges_idempotent(
+                &conn,
+                &rcu,
+                &new_rule,
+                std::slice::from_ref(&old_rule.uid),
+                "2026-12-25T12:00:00Z",
+            )
+            .expect("rule -> rule"),
+            1
+        );
+    }
 }

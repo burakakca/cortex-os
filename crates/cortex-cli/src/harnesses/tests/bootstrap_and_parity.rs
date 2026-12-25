@@ -135,6 +135,7 @@ fn d12_d13_bootstrap_five_harnesses_pin_bin_lean_profile_and_gemini_dedup() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn all_six_harnesses_pre_tool_pre_invocation_and_stop_evaluators_parity() {
     let tmp = temp_test_dir("parity6");
     let home = tmp.join("home");

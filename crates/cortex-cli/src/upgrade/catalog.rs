@@ -275,6 +275,175 @@ fn default_constitution_yaml_bytes() -> Vec<u8> {
     core_const.to_yaml_string().into_bytes()
 }
 
+fn push_core_skills(catalog: &mut BTreeMap<String, CanonicalTemplate>, skills_dir: &str) {
+    for name in CORE_SKILL_NAMES {
+        if let Some(md) = render_skill_markdown(name) {
+            push_full(
+                catalog,
+                format!("{skills_dir}/{name}/SKILL.md"),
+                md.as_bytes().to_vec(),
+                0o644,
+            );
+        }
+    }
+}
+
+fn populate_harness_templates(
+    workspace_root: &Path,
+    existing_manifest: Option<&ManagedLockManifest>,
+    opts: &BootstrapOptions,
+    catalog: &mut BTreeMap<String, CanonicalTemplate>,
+) {
+    // 3. Antigravity plugin layout (if `.agents/plugins/cortex-os` present or tracked).
+    if has_non_symlink_path(workspace_root, ".agents/plugins/cortex-os")
+        || manifest_tracks_prefix(existing_manifest, ".agents/plugins/cortex-os/")
+    {
+        if let Ok(b) = serialize_pretty_json(&antigravity_plugin_json()) {
+            push_full(catalog, ".agents/plugins/cortex-os/plugin.json", b, 0o644);
+        }
+        if let Ok(val) = canonical_mcp_config_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, ".agents/plugins/cortex-os/mcp_config.json", b, 0o644);
+        }
+        if let Ok(val) = antigravity_hooks_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, ".agents/plugins/cortex-os/hooks.json", b, 0o644);
+        }
+        push_full(
+            catalog,
+            ".agents/plugins/cortex-os/rules/AGENTS.md",
+            render_harness_rules_md(HarnessId::Antigravity, opts).into_bytes(),
+            0o644,
+        );
+        push_core_skills(catalog, ".agents/plugins/cortex-os/skills");
+    }
+
+    // 4. Claude Code layout (if `.claude` or `.mcp.json` present or tracked).
+    if has_non_symlink_path(workspace_root, ".claude")
+        || has_non_symlink_path(workspace_root, ".mcp.json")
+        || manifest_tracks_prefix(existing_manifest, ".claude/")
+        || manifest_tracks_prefix(existing_manifest, ".mcp.json")
+    {
+        if let Ok(val) = canonical_mcp_config_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, ".mcp.json", b, 0o644);
+        }
+        if let Ok(val) = claude_settings_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, ".claude/settings.json", b, 0o644);
+        }
+        push_full(
+            catalog,
+            ".claude/CLAUDE.md",
+            render_harness_rules_md(HarnessId::Claude, opts).into_bytes(),
+            0o644,
+        );
+        push_core_skills(catalog, ".claude/skills");
+    }
+
+    // 5. Cursor layout (if `.cursor` present or tracked).
+    if has_non_symlink_path(workspace_root, ".cursor")
+        || manifest_tracks_prefix(existing_manifest, ".cursor/")
+    {
+        if let Ok(val) = cursor_mcp_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, ".cursor/mcp.json", b, 0o644);
+        }
+        if let Ok(val) = cursor_hooks_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, ".cursor/hooks.json", b, 0o644);
+        }
+        push_full(
+            catalog,
+            ".cursor/rules/cortex-os.mdc",
+            render_harness_rules_md(HarnessId::Cursor, opts).into_bytes(),
+            0o644,
+        );
+        if has_non_symlink_path(workspace_root, ".cursor/rules/cortex-adr.mdc")
+            || manifest_tracks_prefix(existing_manifest, ".cursor/rules/cortex-adr.mdc")
+        {
+            push_full(
+                catalog,
+                ".cursor/rules/cortex-adr.mdc",
+                render_cursor_adr_mdc().as_bytes().to_vec(),
+                0o644,
+            );
+        }
+        push_core_skills(catalog, ".cursor/skills");
+    }
+
+    // 6. OpenCode layout (if `.opencode` or `opencode.json` present or tracked).
+    if has_non_symlink_path(workspace_root, ".opencode")
+        || has_non_symlink_path(workspace_root, "opencode.json")
+        || manifest_tracks_prefix(existing_manifest, ".opencode/")
+        || manifest_tracks_prefix(existing_manifest, "opencode.json")
+    {
+        if let Ok(val) = opencode_config_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, "opencode.json", b, 0o644);
+        }
+        if let Ok(ts) = opencode_plugin_ts(opts) {
+            push_full(catalog, ".opencode/plugins/cortex-os.ts", ts.into_bytes(), 0o644);
+        }
+        push_core_skills(catalog, ".opencode/skills");
+    }
+
+    // 7. Pi Coding Agent layout (if `.pi` present or tracked).
+    if has_non_symlink_path(workspace_root, ".pi")
+        || manifest_tracks_prefix(existing_manifest, ".pi/")
+    {
+        if let Ok(val) = pi_mcp_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, ".pi/mcp.json", b, 0o644);
+        }
+        if let Ok(ts) = pi_extension_ts(opts) {
+            push_full(catalog, ".pi/extensions/cortex-os.ts", ts.into_bytes(), 0o644);
+        }
+        push_core_skills(catalog, ".pi/skills");
+    }
+
+    // 8. Legacy Gemini CLI layout (ONLY if `.gemini` present or tracked).
+    if has_non_symlink_path(workspace_root, ".gemini")
+        || manifest_tracks_prefix(existing_manifest, ".gemini/")
+    {
+        if let Ok(val) = gemini_settings_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(catalog, ".gemini/settings.json", b, 0o644);
+        }
+        if (has_non_symlink_path(
+            workspace_root,
+            ".gemini/extensions/cortex-os/gemini-extension.json",
+        ) || manifest_tracks_prefix(
+            existing_manifest,
+            ".gemini/extensions/cortex-os/gemini-extension.json",
+        )) && let Ok(val) = gemini_extension_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(
+                catalog,
+                ".gemini/extensions/cortex-os/gemini-extension.json",
+                b,
+                0o644,
+            );
+        }
+        push_full(
+            catalog,
+            ".gemini/GEMINI.md",
+            render_harness_rules_md(HarnessId::GeminiLegacy, opts).into_bytes(),
+            0o644,
+        );
+    }
+}
+
 /// Build the workspace-scoped canonical managed template catalog sourced directly from existing
 /// Cortex SSOT constants and harness renderers.
 ///
@@ -342,199 +511,7 @@ pub fn build_workspace_template_catalog(
         );
     }
 
-    // 3. Antigravity plugin layout (if `.agents/plugins/cortex-os` present or tracked).
-    if has_non_symlink_path(workspace_root, ".agents/plugins/cortex-os")
-        || manifest_tracks_prefix(existing_manifest, ".agents/plugins/cortex-os/")
-    {
-        if let Ok(b) = serialize_pretty_json(&antigravity_plugin_json()) {
-            push_full(&mut catalog, ".agents/plugins/cortex-os/plugin.json", b, 0o644);
-        }
-        if let Ok(val) = canonical_mcp_config_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, ".agents/plugins/cortex-os/mcp_config.json", b, 0o644);
-        }
-        if let Ok(val) = antigravity_hooks_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, ".agents/plugins/cortex-os/hooks.json", b, 0o644);
-        }
-        push_full(
-            &mut catalog,
-            ".agents/plugins/cortex-os/rules/AGENTS.md",
-            render_harness_rules_md(HarnessId::Antigravity, opts).into_bytes(),
-            0o644,
-        );
-        for name in CORE_SKILL_NAMES {
-            if let Some(md) = render_skill_markdown(name) {
-                push_full(
-                    &mut catalog,
-                    format!(".agents/plugins/cortex-os/skills/{name}/SKILL.md"),
-                    md.as_bytes().to_vec(),
-                    0o644,
-                );
-            }
-        }
-    }
-
-    // 4. Claude Code layout (if `.claude` or `.mcp.json` present or tracked).
-    if has_non_symlink_path(workspace_root, ".claude")
-        || has_non_symlink_path(workspace_root, ".mcp.json")
-        || manifest_tracks_prefix(existing_manifest, ".claude/")
-        || manifest_tracks_prefix(existing_manifest, ".mcp.json")
-    {
-        if let Ok(val) = canonical_mcp_config_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, ".mcp.json", b, 0o644);
-        }
-        if let Ok(val) = claude_settings_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, ".claude/settings.json", b, 0o644);
-        }
-        push_full(
-            &mut catalog,
-            ".claude/CLAUDE.md",
-            render_harness_rules_md(HarnessId::Claude, opts).into_bytes(),
-            0o644,
-        );
-        for name in CORE_SKILL_NAMES {
-            if let Some(md) = render_skill_markdown(name) {
-                push_full(
-                    &mut catalog,
-                    format!(".claude/skills/{name}/SKILL.md"),
-                    md.as_bytes().to_vec(),
-                    0o644,
-                );
-            }
-        }
-    }
-
-    // 5. Cursor layout (if `.cursor` present or tracked).
-    if has_non_symlink_path(workspace_root, ".cursor")
-        || manifest_tracks_prefix(existing_manifest, ".cursor/")
-    {
-        if let Ok(val) = cursor_mcp_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, ".cursor/mcp.json", b, 0o644);
-        }
-        if let Ok(val) = cursor_hooks_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, ".cursor/hooks.json", b, 0o644);
-        }
-        push_full(
-            &mut catalog,
-            ".cursor/rules/cortex-os.mdc",
-            render_harness_rules_md(HarnessId::Cursor, opts).into_bytes(),
-            0o644,
-        );
-        if has_non_symlink_path(workspace_root, ".cursor/rules/cortex-adr.mdc")
-            || manifest_tracks_prefix(existing_manifest, ".cursor/rules/cortex-adr.mdc")
-        {
-            push_full(
-                &mut catalog,
-                ".cursor/rules/cortex-adr.mdc",
-                render_cursor_adr_mdc().as_bytes().to_vec(),
-                0o644,
-            );
-        }
-        for name in CORE_SKILL_NAMES {
-            if let Some(md) = render_skill_markdown(name) {
-                push_full(
-                    &mut catalog,
-                    format!(".cursor/skills/{name}/SKILL.md"),
-                    md.as_bytes().to_vec(),
-                    0o644,
-                );
-            }
-        }
-    }
-
-    // 6. OpenCode layout (if `.opencode` or `opencode.json` present or tracked).
-    if has_non_symlink_path(workspace_root, ".opencode")
-        || has_non_symlink_path(workspace_root, "opencode.json")
-        || manifest_tracks_prefix(existing_manifest, ".opencode/")
-        || manifest_tracks_prefix(existing_manifest, "opencode.json")
-    {
-        if let Ok(val) = opencode_config_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, "opencode.json", b, 0o644);
-        }
-        if let Ok(ts) = opencode_plugin_ts(opts) {
-            push_full(&mut catalog, ".opencode/plugins/cortex-os.ts", ts.into_bytes(), 0o644);
-        }
-        for name in CORE_SKILL_NAMES {
-            if let Some(md) = render_skill_markdown(name) {
-                push_full(
-                    &mut catalog,
-                    format!(".opencode/skills/{name}/SKILL.md"),
-                    md.as_bytes().to_vec(),
-                    0o644,
-                );
-            }
-        }
-    }
-
-    // 7. Pi Coding Agent layout (if `.pi` present or tracked).
-    if has_non_symlink_path(workspace_root, ".pi")
-        || manifest_tracks_prefix(existing_manifest, ".pi/")
-    {
-        if let Ok(val) = pi_mcp_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, ".pi/mcp.json", b, 0o644);
-        }
-        if let Ok(ts) = pi_extension_ts(opts) {
-            push_full(&mut catalog, ".pi/extensions/cortex-os.ts", ts.into_bytes(), 0o644);
-        }
-        for name in CORE_SKILL_NAMES {
-            if let Some(md) = render_skill_markdown(name) {
-                push_full(
-                    &mut catalog,
-                    format!(".pi/skills/{name}/SKILL.md"),
-                    md.as_bytes().to_vec(),
-                    0o644,
-                );
-            }
-        }
-    }
-
-    // 8. Legacy Gemini CLI layout (ONLY if `.gemini` present or tracked).
-    if has_non_symlink_path(workspace_root, ".gemini")
-        || manifest_tracks_prefix(existing_manifest, ".gemini/")
-    {
-        if let Ok(val) = gemini_settings_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(&mut catalog, ".gemini/settings.json", b, 0o644);
-        }
-        if (has_non_symlink_path(
-            workspace_root,
-            ".gemini/extensions/cortex-os/gemini-extension.json",
-        ) || manifest_tracks_prefix(
-            existing_manifest,
-            ".gemini/extensions/cortex-os/gemini-extension.json",
-        )) && let Ok(val) = gemini_extension_json_with_options(opts)
-            && let Ok(b) = serialize_pretty_json(&val)
-        {
-            push_full(
-                &mut catalog,
-                ".gemini/extensions/cortex-os/gemini-extension.json",
-                b,
-                0o644,
-            );
-        }
-        push_full(
-            &mut catalog,
-            ".gemini/GEMINI.md",
-            render_harness_rules_md(HarnessId::GeminiLegacy, opts).into_bytes(),
-            0o644,
-        );
-    }
+    populate_harness_templates(workspace_root, existing_manifest, opts, &mut catalog);
 
     // 9. Workstation-local managed Git hooks (`ADR-0023` §2, §4): include ONLY when already
     //    installed on disk with `MANAGED_HOOK_MARKER` (never driven by legacy manifest keys).

@@ -59,21 +59,7 @@ enum VerifiedClientOpen {
 fn count_accepted_ugate_outcomes(outcomes: &[cortex_core::UGateIngestOutcome]) -> usize {
     outcomes
         .iter()
-        .filter(|o| {
-            o.stage_error.is_none()
-                && o.conflict_suppression.is_none()
-                && matches!(
-                    (&o.decision, &o.shadow_outcome),
-                    (
-                        cortex_core::UGateV2Decision::ShadowStage { .. },
-                        Some(
-                            cortex_core::db::ShadowUpsertOutcome::Inserted { .. }
-                                | cortex_core::db::ShadowUpsertOutcome::Corroborated { .. }
-                                | cortex_core::db::ShadowUpsertOutcome::PromotedToHitl { .. }
-                        ),
-                    ) | (cortex_core::UGateV2Decision::EscalateConflict { .. }, None)
-                )
-        })
+        .filter(|o| crate::serve::ingest_worker::is_ugate_outcome_accepted(o))
         .count()
 }
 

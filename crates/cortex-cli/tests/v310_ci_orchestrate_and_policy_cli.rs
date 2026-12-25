@@ -631,6 +631,7 @@ fn common_output_guard_honors_verified_repo_path_policy() {
 // ============================================================================
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn cortex_policy_cli_agent_isolation_solo_baseline_pin_gate_reseal_and_init_preservation() {
     let tmp = TempDirGuard::in_tmp("policy_cli");
     let ws = tmp.path().join("ws");

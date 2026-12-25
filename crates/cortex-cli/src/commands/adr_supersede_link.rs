@@ -33,7 +33,8 @@ use cortex_core::db::record_hitl_approval;
 use cortex_core::util::next_monotonic_iso;
 use cortex_core::{
     CortexEngine, EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction, MaintainersRegistry,
-    NewEdge, NodeRecord, StageStatus, effective_quorum_floor, verify_policy_lock_nofollow,
+    NewEdge, NodeRecord, NodeType, StageStatus, effective_quorum_floor,
+    verify_policy_lock_nofollow,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
@@ -164,6 +165,7 @@ fn validate_superseding_replacement_in_tx(
     conn: &Connection,
     namespace: &str,
     old_uid: &str,
+    old_node_type: NodeType,
     by_uid: &str,
 ) -> Result<NodeRecord, RevokeErr> {
     if by_uid == old_uid {
@@ -193,6 +195,14 @@ fn validate_superseding_replacement_in_tx(
             "SUPERSEDES_TARGET_INVALID: replacement UID '{by_uid}' must be ACTIVE and HUMAN_VERIFIED or CONSTITUTIONAL (got stage={}, epistemic={})",
             by_node.stage_status.as_str(),
             by_node.epistemic_status.as_str()
+        )));
+    }
+    if old_node_type == NodeType::Decision
+        && !matches!(by_node.node_type, NodeType::Decision | NodeType::Axiom)
+    {
+        return Err(usage_err(format!(
+            "DECISION_SUPERSEDES_FORBIDDEN: non-DECISION/AXIOM node '{by_uid}' ({}) cannot supersede DECISION ADR '{old_uid}'",
+            by_node.node_type.as_str()
         )));
     }
     let creates_cycle = has_supersedes_path_in_namespace(conn, namespace, old_uid, by_uid)
@@ -277,11 +287,12 @@ pub(super) fn execute_atomic_revoke_tx(
             ))
         })?;
 
-    if req.forbid_constitutional_target
-        && old_live.epistemic_status == EpistemicStatus::Constitutional
+    if (req.forbid_constitutional_target || req.superseded_by_uid.is_some())
+        && (old_live.epistemic_status == EpistemicStatus::Constitutional
+            || old_live.node_type == NodeType::Axiom)
     {
         return Err(tamper_err(format!(
-            "CONSTITUTIONAL_SUPERSEDES_FORBIDDEN: cannot supersede CONSTITUTIONAL node '{}'",
+            "CONSTITUTIONAL_SUPERSEDES_FORBIDDEN: cannot supersede CONSTITUTIONAL or AXIOM node '{}'",
             old_live.uid
         )));
     }
@@ -291,6 +302,7 @@ pub(super) fn execute_atomic_revoke_tx(
             &tx,
             &old_live.namespace,
             &old_live.uid,
+            old_live.node_type,
             by_uid,
         )?),
         None => None,
@@ -585,6 +597,14 @@ where
                 ))
             })?;
         let by_node_opt = if let Some(by_uid) = superseded_by_uid.as_deref() {
+            if existing.epistemic_status == EpistemicStatus::Constitutional
+                || existing.node_type == NodeType::Axiom
+            {
+                return Err(tamper_err(format!(
+                    "CONSTITUTIONAL_SUPERSEDES_FORBIDDEN: cannot supersede CONSTITUTIONAL or AXIOM node '{}'",
+                    existing.uid
+                )));
+            }
             if by_uid == existing.uid {
                 return Err(usage_err(format!(
                     "SUPERSEDES_SELF_FORBIDDEN: '{}' cannot supersede itself",
@@ -603,6 +623,7 @@ where
                 &conn,
                 &existing.namespace,
                 &existing.uid,
+                existing.node_type,
                 by_uid,
             )?)
         } else {
@@ -677,7 +698,7 @@ where
             actor: "local_human_adr_revoke",
             reason: &params.reason,
             approvals: &approvals,
-            forbid_constitutional_target: false,
+            forbid_constitutional_target: superseded_by_uid.is_some(),
             revocation_kind: None,
         };
         let outcome = execute_atomic_revoke_tx(&mut conn, &tx_req)?;
@@ -937,6 +958,35 @@ mod tests {
         let code_const =
             run_ok_tty(&dir, &db, "ADR-OLD-CONST", "replaced by AX-001", Some("AX-001"));
         assert_eq!(code_const, ExitCode::from(EXIT_OK));
+
+        // Targets that are CONSTITUTIONAL or HumanVerified NodeType::Axiom must fail closed
+        // under `cortex adr revoke --superseded-by` with EXIT 78 and remain ACTIVE.
+        {
+            let engine = CortexEngine::open(&db, None, None, None, 2).expect("reopen for hv ax");
+            seed_node(
+                &engine,
+                &ns,
+                SeedSpec {
+                    uid: "AX-HV-NO-SUP",
+                    title: "HumanVerified Axiom",
+                    body: "Cannot be superseded via revoke --superseded-by.",
+                    node_type: NodeType::Axiom,
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic: EpistemicStatus::HumanVerified,
+                    stage: StageStatus::Active,
+                },
+            );
+        }
+        assert_eq!(
+            run_ok_tty(&dir, &db, "AX-001", "attempt supersede const", Some("ADR-NEW")),
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "revoke --superseded-by on CONSTITUTIONAL target must exit 78"
+        );
+        assert_eq!(
+            run_ok_tty(&dir, &db, "AX-HV-NO-SUP", "attempt supersede hv axiom", Some("ADR-NEW")),
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "revoke --superseded-by on HumanVerified Axiom target must exit 78"
+        );
 
         let engine = CortexEngine::open(&db, None, None, None, 2).expect("reopen");
         let conn = engine.cortex_pool().acquire().expect("conn");
@@ -1419,5 +1469,108 @@ pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForRevokeTest000000000
             )
             .expect("count approvals");
         assert_eq!(approval_count, 2);
+
+        // 3. HumanVerified NodeType::Axiom target is rejected under forbid_constitutional_target,
+        //    and non-Decision Rule cannot supersede a Decision ADR.
+        let hv_ax = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "AX-HV-LOCKED".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Axiom,
+                title: "HumanVerified Axiom".to_string(),
+                body: "Immutable axiom node.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-01-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(365),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed hv axiom");
+        let hv_ax_err = execute_atomic_revoke_tx(
+            &mut conn,
+            &RevokeTxRequest {
+                namespace: ns,
+                target_uid: &hv_ax.uid,
+                superseded_by_uid: Some(&new_adr.uid),
+                mut_id: "HITL-SUP-HV-AX",
+                actor: "alice",
+                reason: "attempt supersede hv axiom",
+                approvals: &approvals,
+                forbid_constitutional_target: true,
+                revocation_kind: None,
+            },
+        )
+        .err()
+        .expect("HumanVerified Axiom target must fail closed");
+        assert_eq!(hv_ax_err.0, CanonicalExitCode::PolicyTamperDetected);
+        assert!(hv_ax_err.1.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN"));
+
+        let rule_node = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "RULE-NO-SUP-DEC".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Rule,
+                title: "Standing Rule".to_string(),
+                body: "Must not supersede a Decision ADR.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-01-02T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-01-02T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed rule");
+        let dec_target = insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "ADR-PROTECTED-DEC".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Decision,
+                title: "Protected Decision".to_string(),
+                body: "## Decision\n\nProtected.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-01-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("seed protected decision");
+        let rule_err = execute_atomic_revoke_tx(
+            &mut conn,
+            &RevokeTxRequest {
+                namespace: ns,
+                target_uid: &dec_target.uid,
+                superseded_by_uid: Some(&rule_node.uid),
+                mut_id: "HITL-SUP-RULE-DEC",
+                actor: "alice",
+                reason: "rule superseding decision",
+                approvals: &approvals,
+                forbid_constitutional_target: true,
+                revocation_kind: None,
+            },
+        )
+        .err()
+        .expect("Rule superseding Decision must fail closed");
+        assert_eq!(rule_err.0, CanonicalExitCode::ShallowRepoOrUsage);
+        assert!(rule_err.1.contains("DECISION_SUPERSEDES_FORBIDDEN"));
     }
 }

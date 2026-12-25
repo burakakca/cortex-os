@@ -164,6 +164,7 @@ fn find_clap_node<'a>(root: &'a Command, path: &[&str]) -> Option<&'a Command> {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
     let root = Cli::command();
 

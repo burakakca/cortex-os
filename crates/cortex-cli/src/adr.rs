@@ -589,13 +589,20 @@ pub fn stamp_markdown_document_with_sig(
         serde_yaml::Value::String("epistemic_status".to_string()),
         serde_yaml::Value::String("HUMAN_VERIFIED".to_string()),
     );
-    if !map.contains_key(serde_yaml::Value::String("reversibility".to_string())) {
+    let is_missing_or_blank = |m: &serde_yaml::Mapping, k: &str| {
+        match m.get(serde_yaml::Value::String(k.to_string())) {
+            None | Some(serde_yaml::Value::Null) => true,
+            Some(serde_yaml::Value::String(s)) => s.trim().is_empty(),
+            Some(_) => false,
+        }
+    };
+    if is_missing_or_blank(&map, "reversibility") {
         map.insert(
             serde_yaml::Value::String("reversibility".to_string()),
             serde_yaml::Value::String("one_way_door".to_string()),
         );
     }
-    if !map.contains_key(serde_yaml::Value::String("sensitivity".to_string())) {
+    if is_missing_or_blank(&map, "sensitivity") {
         map.insert(
             serde_yaml::Value::String("sensitivity".to_string()),
             serde_yaml::Value::String("shareable".to_string()),

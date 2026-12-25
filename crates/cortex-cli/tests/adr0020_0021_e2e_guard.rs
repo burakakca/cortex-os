@@ -367,6 +367,7 @@ fn write_valid_legacy_v1_2_lock(ws: &Path, controls: &PolicyControls) {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn adr0020_e2e_external_host_postures_tier_matrix_op_routing_and_tampered_lock() {
     let (_guard, home, cortex_home, grants_dir, ws_unlocked) = fresh_env("adr20-matrix");
     let base = ws_unlocked.parent().unwrap();

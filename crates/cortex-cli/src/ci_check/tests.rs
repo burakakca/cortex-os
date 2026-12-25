@@ -865,6 +865,7 @@ fn df314_35_severity_rank_maps_note_and_hint_to_1_and_applies_monotone_ast_floor
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn df314_35_tier1_advisory_rules_emit_sarif_pass_ci_and_stop_until_elevated_by_policy_lock() {
     use crate::exit_codes::{EXIT_CI_VIOLATION, EXIT_OK, POLICY_TAMPER_DETECTED};
     use crate::harnesses::stop_gate::{

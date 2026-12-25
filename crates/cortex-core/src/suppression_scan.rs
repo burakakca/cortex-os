@@ -421,9 +421,114 @@ fn scan_js_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+enum ActiveDelimStep {
+    Advanced(usize),
+    BreakLine,
+    NotInDelim,
+}
+
+struct LineScanCursor {
+    st: BlockCommentState,
+    in_dq: bool,
+    in_sq: bool,
+    hit: bool,
+}
+
+fn step_active_delimited_state(
+    b: &[u8],
+    i: usize,
+    targets: &[usize],
+    cur: &mut LineScanCursor,
+    lang: ScanLanguage,
+) -> ActiveDelimStep {
+    let allow_nested_slash_block = matches!(lang, ScanLanguage::Rust | ScanLanguage::Generic);
+    let js_template = lang == ScanLanguage::JsTs;
+    let backtick_is_raw_go = lang == ScanLanguage::Go;
+
+    if cur.st.slash_depth > 0 {
+        if allow_nested_slash_block && b[i..].starts_with(b"/*") {
+            cur.st.slash_depth += 1;
+            return ActiveDelimStep::Advanced(i + 2);
+        }
+        if b[i..].starts_with(b"*/") {
+            cur.st.slash_depth = if allow_nested_slash_block {
+                cur.st.slash_depth.saturating_sub(1)
+            } else {
+                0
+            };
+            return ActiveDelimStep::Advanced(i + 2);
+        }
+        cur.hit |= targets.contains(&i);
+        return ActiveDelimStep::Advanced(i + 1);
+    }
+    if cur.st.in_html {
+        if b[i..].starts_with(b"-->") {
+            cur.st.in_html = false;
+            return ActiveDelimStep::Advanced(i + 3);
+        }
+        cur.hit |= targets.contains(&i);
+        return ActiveDelimStep::Advanced(i + 1);
+    }
+    if let Some(k) = cur.st.raw_hashes {
+        return match find_rust_raw_string_close(b, i, k) {
+            Some(next_i) => {
+                cur.st.raw_hashes = None;
+                ActiveDelimStep::Advanced(next_i)
+            }
+            None => ActiveDelimStep::BreakLine,
+        };
+    }
+    if cur.st.in_triple_dq {
+        return if b[i] == b'\\' && i + 1 < b.len() {
+            ActiveDelimStep::Advanced(i + 2)
+        } else if b[i..].starts_with(b"\"\"\"") {
+            cur.st.in_triple_dq = false;
+            ActiveDelimStep::Advanced(i + 3)
+        } else {
+            ActiveDelimStep::Advanced(i + 1)
+        };
+    }
+    if cur.st.in_triple_sq {
+        return if b[i] == b'\\' && i + 1 < b.len() {
+            ActiveDelimStep::Advanced(i + 2)
+        } else if b[i..].starts_with(b"'''") {
+            cur.st.in_triple_sq = false;
+            ActiveDelimStep::Advanced(i + 3)
+        } else {
+            ActiveDelimStep::Advanced(i + 1)
+        };
+    }
+    if cur.st.in_backtick {
+        if !backtick_is_raw_go && b[i] == b'\\' && i + 1 < b.len() {
+            return ActiveDelimStep::Advanced(i + 2);
+        }
+        if js_template && b[i..].starts_with(b"${") {
+            cur.st.in_backtick = false;
+            cur.st.template_brace_depths.push(0);
+            return ActiveDelimStep::Advanced(i + 2);
+        }
+        if b[i] == b'`' {
+            cur.st.in_backtick = false;
+        }
+        return ActiveDelimStep::Advanced(i + 1);
+    }
+    if cur.in_dq || cur.in_sq {
+        let q = if cur.in_dq { b'"' } else { b'\'' };
+        if b[i] == b'\\' && i + 1 < b.len() {
+            return ActiveDelimStep::Advanced(i + 2);
+        }
+        if b[i] == q {
+            cur.in_dq = false;
+            cur.in_sq = false;
+        }
+        return ActiveDelimStep::Advanced(i + 1);
+    }
+    ActiveDelimStep::NotInDelim
+}
+
 fn scan_line_lower_with_lookahead_lang(
     line_lower: &str,
-    mut st: BlockCommentState,
+    st: BlockCommentState,
     rest_lower: Option<&str>,
     lang: ScanLanguage,
 ) -> (BlockCommentState, bool) {
@@ -441,54 +546,32 @@ fn scan_line_lower_with_lookahead_lang(
     let js_template = lang == ScanLanguage::JsTs;
     let backtick_is_raw_go = lang == ScanLanguage::Go;
     let allow_slash_block = !matches!(lang, ScanLanguage::Python | ScanLanguage::HashComment);
-    let allow_nested_slash_block = matches!(lang, ScanLanguage::Rust | ScanLanguage::Generic);
 
-    let (mut in_dq, mut in_sq, mut hit, mut i) = (false, false, false, 0usize);
+    let mut cur = LineScanCursor {
+        st,
+        in_dq: false,
+        in_sq: false,
+        hit: false,
+    };
+    let mut i = 0usize;
     while i < b.len() {
-        if st.slash_depth > 0 {
-            if allow_nested_slash_block && b[i..].starts_with(b"/*") { st.slash_depth += 1; i += 2; }
-            else if b[i..].starts_with(b"*/") {
-                st.slash_depth = if allow_nested_slash_block { st.slash_depth.saturating_sub(1) } else { 0 };
-                i += 2;
-            }
-            else { hit |= targets.contains(&i); i += 1; }
-        } else if st.in_html {
-            if b[i..].starts_with(b"-->") { st.in_html = false; i += 3; }
-            else { hit |= targets.contains(&i); i += 1; }
-        } else if let Some(k) = st.raw_hashes {
-            if let Some(next_i) = find_rust_raw_string_close(b, i, k) {
-                st.raw_hashes = None;
+        match step_active_delimited_state(b, i, &targets, &mut cur, lang) {
+            ActiveDelimStep::Advanced(next_i) => {
                 i = next_i;
-            } else {
-                break;
+                continue;
             }
-        } else if st.in_triple_dq {
-            if b[i] == b'\\' && i + 1 < b.len() { i += 2; }
-            else if b[i..].starts_with(b"\"\"\"") { st.in_triple_dq = false; i += 3; }
-            else { i += 1; }
-        } else if st.in_triple_sq {
-            if b[i] == b'\\' && i + 1 < b.len() { i += 2; }
-            else if b[i..].starts_with(b"'''") { st.in_triple_sq = false; i += 3; }
-            else { i += 1; }
-        } else if st.in_backtick {
-            if !backtick_is_raw_go && b[i] == b'\\' && i + 1 < b.len() { i += 2; }
-            else if js_template && b[i..].starts_with(b"${") {
-                st.in_backtick = false;
-                st.template_brace_depths.push(0);
-                i += 2;
-            } else if b[i] == b'`' { st.in_backtick = false; i += 1; }
-            else { i += 1; }
-        } else if in_dq || in_sq {
-            let q = if in_dq { b'"' } else { b'\'' };
-            if b[i] == b'\\' && i + 1 < b.len() { i += 2; }
-            else { if b[i] == q { in_dq = false; in_sq = false; } i += 1; }
-        } else if allow_rust_raw
+            ActiveDelimStep::BreakLine => break,
+            ActiveDelimStep::NotInDelim => {}
+        }
+        if allow_rust_raw
             && let Some((k, body_start)) = parse_rust_raw_string_open(b, i)
         {
             if let Some(next_i) = find_rust_raw_string_close(b, body_start, k) {
                 i = next_i;
-            } else if rest_lower.is_some_and(|r| find_rust_raw_string_close(r.as_bytes(), 0, k).is_some()) {
-                st.raw_hashes = Some(k);
+            } else if rest_lower
+                .is_some_and(|r| find_rust_raw_string_close(r.as_bytes(), 0, k).is_some())
+            {
+                cur.st.raw_hashes = Some(k);
                 break;
             } else {
                 i += 1;
@@ -497,14 +580,14 @@ fn scan_line_lower_with_lookahead_lang(
             if has_triple_quote_on_line(&b[i + 3..], b'"')
                 || rest_lower.is_some_and(|r| r.contains("\"\"\""))
             {
-                st.in_triple_dq = true;
+                cur.st.in_triple_dq = true;
             }
             i += 3;
         } else if allow_triple_quotes && b[i..].starts_with(b"'''") {
             if has_triple_quote_on_line(&b[i + 3..], b'\'')
                 || rest_lower.is_some_and(|r| r.contains("'''"))
             {
-                st.in_triple_sq = true;
+                cur.st.in_triple_sq = true;
             }
             i += 3;
         } else if b[i] == b'`' {
@@ -514,43 +597,53 @@ fn scan_line_lower_with_lookahead_lang(
                 has_unescaped_quote(&b[i + 1..], b'`')
             };
             if closes_on_line || rest_lower.is_some_and(|r| r.contains('`')) {
-                st.in_backtick = true;
+                cur.st.in_backtick = true;
             }
             i += 1;
-        } else if b[i] == b'"' && has_unescaped_quote(&b[i + 1..], b'"') { in_dq = true; i += 1; }
-        else if b[i] == b'\''
+        } else if b[i] == b'"' && has_unescaped_quote(&b[i + 1..], b'"') {
+            cur.in_dq = true;
+            i += 1;
+        } else if b[i] == b'\''
             && !(allow_rust_lifetime && is_rust_lifetime_start(b, i))
             && has_unescaped_quote(&b[i + 1..], b'\'')
         {
-            in_sq = true;
+            cur.in_sq = true;
             i += 1;
-        } else if allow_slash_block && b[i..].starts_with(b"/*") { st.slash_depth += 1; i += 2; }
-        else if b[i..].starts_with(b"<!--") { st.in_html = true; i += 4; }
-        else if is_line_comment_start(b, i, lang) { hit |= targets.iter().any(|&t| t >= i); break; }
-        else if allow_js_regex
+        } else if allow_slash_block && b[i..].starts_with(b"/*") {
+            cur.st.slash_depth += 1;
+            i += 2;
+        } else if b[i..].starts_with(b"<!--") {
+            cur.st.in_html = true;
+            i += 4;
+        } else if is_line_comment_start(b, i, lang) {
+            cur.hit |= targets.iter().any(|&t| t >= i);
+            break;
+        } else if allow_js_regex
             && b[i] == b'/'
             && is_js_regex_prefix(b, i)
             && let Some(next_i) = scan_js_regex_literal(b, i)
         {
             i = next_i;
-        } else if js_template && !st.template_brace_depths.is_empty() && b[i] == b'{' {
-            if let Some(depth) = st.template_brace_depths.last_mut() {
+        } else if js_template && !cur.st.template_brace_depths.is_empty() && b[i] == b'{' {
+            if let Some(depth) = cur.st.template_brace_depths.last_mut() {
                 *depth += 1;
             }
             i += 1;
-        } else if js_template && !st.template_brace_depths.is_empty() && b[i] == b'}' {
-            if let Some(depth) = st.template_brace_depths.last_mut() {
+        } else if js_template && !cur.st.template_brace_depths.is_empty() && b[i] == b'}' {
+            if let Some(depth) = cur.st.template_brace_depths.last_mut() {
                 if *depth > 0 {
                     *depth -= 1;
                 } else {
-                    st.template_brace_depths.pop();
-                    st.in_backtick = true;
+                    cur.st.template_brace_depths.pop();
+                    cur.st.in_backtick = true;
                 }
             }
             i += 1;
-        } else { i += 1; }
+        } else {
+            i += 1;
+        }
     }
-    (st, hit)
+    (cur.st, cur.hit)
 }
 
 /// Return `true` iff `line` contains an inline AST/policy suppression directive inside a comment.
@@ -1036,6 +1129,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn df314_38_language_aware_comment_gating_and_block_nesting() {
         // 1. ScanLanguage::from_path classification across extensions and basenames.
         assert_eq!(ScanLanguage::from_path("src/lib.rs"), ScanLanguage::Rust);

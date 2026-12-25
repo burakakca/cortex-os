@@ -202,7 +202,7 @@ pub fn execute_steelman_challenge_with_options(
     let (recall, mut shared_query_vec) =
         crate::retrieval::execute_hybrid_recall_with_path_scope_and_qvec_with_head(
             cortex_pool,
-            code_pool_opt,
+            None,
             rcu,
             embedder,
             decision_head,
@@ -276,31 +276,36 @@ pub fn execute_steelman_challenge_with_options(
                     &code_conn,
                     Some(fanout_dl),
                 );
-                if let Ok((alert_opt, degraded_cause)) =
-                    crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens_guarded(
-                        &code_conn,
-                        req.namespace,
-                        req.egress_mode,
-                        opts.changed_files,
-                        Some(fanout_dl),
-                    )
-                {
-                    if let Some(fanout_alert) = alert_opt {
-                        risk_lenses.escalates_rationale = true;
-                        risk_lenses.blind_spots.push(fanout_alert);
+                match crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens_guarded(
+                    &code_conn,
+                    req.namespace,
+                    req.egress_mode,
+                    opts.changed_files,
+                    Some(fanout_dl),
+                ) {
+                    Ok((alert_opt, degraded_cause)) => {
+                        if let Some(fanout_alert) = alert_opt {
+                            risk_lenses.escalates_rationale = true;
+                            risk_lenses.blind_spots.push(fanout_alert);
+                        }
+                        if let Some(cause) = degraded_cause {
+                            scip_timeout_cause = Some(cause.to_string());
+                        }
                     }
-                    if let Some(cause) = degraded_cause {
-                        scip_timeout_cause = Some(cause.to_string());
-                    }
+                    Err(err) if err.to_string().contains("no such table") => {}
+                    Err(err) => return Err(err),
                 }
             }
             Ok(None) => {
                 scip_timeout_cause = Some("steelman_acquire_busy".to_string());
             }
-            Err(err) if crate::db::code_search_store::is_sqlite_interrupted_or_busy(&err) => {
+            Err(err) if crate::db::code_search_store::is_sqlite_interrupted(&err) => {
+                scip_timeout_cause = Some("steelman_acquire_timeout".to_string());
+            }
+            Err(err) if crate::db::code_search_store::is_sqlite_busy_or_locked(&err) => {
                 scip_timeout_cause = Some("steelman_acquire_busy".to_string());
             }
-            Err(_) => {}
+            Err(err) => return Err(err),
         }
     }
 
@@ -1518,6 +1523,70 @@ mod tests {
         assert!(
             !tw_resp.requires_explicit_rationale,
             "TwoWayDoor hitting only a TwoWayDoor active ADR must not falsely escalate"
+        );
+    }
+
+    #[test]
+    fn steelman_skips_scip_recall_when_changed_files_empty_and_reports_acquire_busy_when_non_empty()
+    {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let code_pool = SqlitePool::open_code_in_memory(1).expect("code pool");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(emb.model_id());
+        let cache = crate::retrieval::QueryLruCache::new(32);
+        let empty_const = Constitution::default_profile();
+        let ns = "ws:steelman-no-scip-recall";
+
+        // Hold the sole connection of the 1-slot `code_pool`: any unexpected SCIP access during
+        // recall will block/timeout, proving `execute_steelman_challenge_with_options` never runs
+        // unused SCIP recall.
+        let held = code_pool.acquire().expect("hold sole code_pool slot");
+        let resp_empty = execute_steelman_challenge_with_options(
+            &pool,
+            Some(&code_pool),
+            &rcu,
+            &emb,
+            None,
+            &cache,
+            &empty_const,
+            &SteelmanRequest {
+                decision_summary: "Introduce pluggable compaction strategy for WAL segments",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: ns,
+                egress_mode: "cloud_llm",
+            },
+            &SteelmanChallengeOptions::default(),
+        )
+        .expect("empty changed_files must not touch code_pool");
+        assert!(!resp_empty.scip_timed_out);
+        assert!(resp_empty.scip_timeout_cause.is_none());
+
+        let changed = vec!["src/cache.rs".to_string()];
+        let resp_busy = execute_steelman_challenge_with_options(
+            &pool,
+            Some(&code_pool),
+            &rcu,
+            &emb,
+            None,
+            &cache,
+            &empty_const,
+            &SteelmanRequest {
+                decision_summary: "Introduce pluggable compaction strategy for WAL segments",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: ns,
+                egress_mode: "cloud_llm",
+            },
+            &SteelmanChallengeOptions {
+                changed_files: &changed,
+                ..SteelmanChallengeOptions::default()
+            },
+        )
+        .expect("non-empty changed_files fails soft on busy code_pool");
+        drop(held);
+        assert!(resp_busy.scip_timed_out);
+        assert_eq!(
+            resp_busy.scip_timeout_cause.as_deref(),
+            Some("steelman_acquire_busy")
         );
     }
 }

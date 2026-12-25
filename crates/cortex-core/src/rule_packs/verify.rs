@@ -218,6 +218,112 @@ pub fn verify_rule_pack(
     verify_rule_pack_with_policy(pack, maintainers_opt, false, now_iso)
 }
 
+fn validate_bundled_critic_packs(pack: &RulePackManifest, errors: &mut Vec<String>) {
+    let mut seen_critic_ids = HashSet::with_capacity(pack.critic_packs.len());
+    for cp in &pack.critic_packs {
+        if !seen_critic_ids.insert(cp.pack_id.to_ascii_lowercase()) {
+            errors.push(format!(
+                "duplicate bundled critic_pack `pack_id` `{}` (case-insensitive)",
+                cp.pack_id
+            ));
+        }
+        if let Err(e) = validate_cortex_pack_schema(cp, &cp.pack_id) {
+            errors.push(format!("bundled critic_pack `{}` invalid: {e}", cp.pack_id));
+            continue;
+        }
+        if let Some(ref claimed_raw) = cp.blake3 {
+            let claimed = claimed_raw.trim().to_ascii_lowercase();
+            match compute_cortex_pack_canonical_json_and_digest(cp) {
+                Ok((_json, actual)) => {
+                    if claimed.is_empty()
+                        || !constant_time_eq(claimed.as_bytes(), actual.as_bytes())
+                    {
+                        errors.push(format!(
+                            "BUNDLED_CRITIC_PACK_DIGEST_MISMATCH: critic_pack `{}` expected `{claimed}`, computed `{actual}`",
+                            cp.pack_id
+                        ));
+                    }
+                }
+                Err(e) => errors.push(format!(
+                    "bundled critic_pack `{}` canonical digest failed: {e}",
+                    cp.pack_id
+                )),
+            }
+        }
+    }
+}
+
+fn verify_pack_signature_state(
+    pack: &RulePackManifest,
+    canonical_digest: &str,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    require_signature: bool,
+    now_iso: &str,
+    errors: &mut Vec<String>,
+) -> (bool, bool, Option<String>) {
+    let sig_opt = pack
+        .signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let signature_present = sig_opt.is_some();
+    let active_reg = maintainers_opt.filter(|r| !r.maintainers.is_empty());
+    let (mut signature_verified, mut verified_signer_id) = (false, None);
+    if let Some(sig) = sig_opt {
+        if let Some(reg) = active_reg {
+            let verified_opt = if canonical_digest.is_empty() {
+                None
+            } else if pack.schema_version == RULE_PACK_SCHEMA_VERSION_V1 {
+                verify_adr_signature(
+                    reg,
+                    pack.pack_id.trim(),
+                    canonical_digest,
+                    sig,
+                    pack.signer_id.as_deref(),
+                    now_iso,
+                )
+            } else if pack.schema_version == RULE_PACK_SCHEMA_VERSION {
+                verify_rule_pack_v1_1_sshsig(
+                    reg,
+                    pack.pack_id.trim(),
+                    canonical_digest,
+                    sig,
+                    pack.signer_id.as_deref(),
+                    now_iso,
+                )
+            } else {
+                None
+            };
+            match verified_opt {
+                Some(signer) => {
+                    signature_verified = true;
+                    verified_signer_id = Some(signer);
+                }
+                None => errors
+                    .push("PACK_SIGNATURE_INVALID: signature failed or signer revoked".to_string()),
+            }
+        } else {
+            errors.push(
+                "PACK_SIGNATURE_UNVERIFIABLE: signature present but _genesis/maintainers.toml is missing or empty"
+                    .to_string(),
+            );
+        }
+    }
+    if require_signature {
+        if active_reg.is_none() {
+            errors.push(
+                "SIGNATURE_REQUIRED: _genesis/maintainers.toml is missing or contains no maintainers"
+                    .to_string(),
+            );
+        } else if !signature_verified {
+            errors.push(
+                "SIGNATURE_REQUIRED: pack lacks a verified active maintainer signature".to_string(),
+            );
+        }
+    }
+    (signature_present, signature_verified, verified_signer_id)
+}
+
 /// Verify signature authenticity (optionally requiring a verified active maintainer signature
 /// fail-closed), schema bounds, `ast-grep` acceptance fixtures, bundled `CortexPack` digests,
 /// and bundled ADR lint rules (`ADR-0004`, `ADR-0025`).
@@ -292,38 +398,7 @@ pub fn verify_rule_pack_with_policy(
         ));
     }
 
-    let mut seen_critic_ids = HashSet::with_capacity(pack.critic_packs.len());
-    for cp in &pack.critic_packs {
-        if !seen_critic_ids.insert(cp.pack_id.to_ascii_lowercase()) {
-            errors.push(format!(
-                "duplicate bundled critic_pack `pack_id` `{}` (case-insensitive)",
-                cp.pack_id
-            ));
-        }
-        if let Err(e) = validate_cortex_pack_schema(cp, &cp.pack_id) {
-            errors.push(format!("bundled critic_pack `{}` invalid: {e}", cp.pack_id));
-            continue;
-        }
-        if let Some(ref claimed_raw) = cp.blake3 {
-            let claimed = claimed_raw.trim().to_ascii_lowercase();
-            match compute_cortex_pack_canonical_json_and_digest(cp) {
-                Ok((_json, actual)) => {
-                    if claimed.is_empty()
-                        || !constant_time_eq(claimed.as_bytes(), actual.as_bytes())
-                    {
-                        errors.push(format!(
-                            "BUNDLED_CRITIC_PACK_DIGEST_MISMATCH: critic_pack `{}` expected `{claimed}`, computed `{actual}`",
-                            cp.pack_id
-                        ));
-                    }
-                }
-                Err(e) => errors.push(format!(
-                    "bundled critic_pack `{}` canonical digest failed: {e}",
-                    cp.pack_id
-                )),
-            }
-        }
-    }
+    validate_bundled_critic_packs(pack, &mut errors);
 
     let canonical_digest = match canonical_pack_digest(pack) {
         Ok(d) => d,
@@ -333,66 +408,14 @@ pub fn verify_rule_pack_with_policy(
         }
     };
 
-    let sig_opt = pack
-        .signature
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let signature_present = sig_opt.is_some();
-    let active_reg = maintainers_opt.filter(|r| !r.maintainers.is_empty());
-    let (mut signature_verified, mut verified_signer_id) = (false, None);
-    if let Some(sig) = sig_opt {
-        if let Some(reg) = active_reg {
-            let verified_opt = if canonical_digest.is_empty() {
-                None
-            } else if pack.schema_version == RULE_PACK_SCHEMA_VERSION_V1 {
-                verify_adr_signature(
-                    reg,
-                    pack.pack_id.trim(),
-                    &canonical_digest,
-                    sig,
-                    pack.signer_id.as_deref(),
-                    now_iso,
-                )
-            } else if pack.schema_version == RULE_PACK_SCHEMA_VERSION {
-                verify_rule_pack_v1_1_sshsig(
-                    reg,
-                    pack.pack_id.trim(),
-                    &canonical_digest,
-                    sig,
-                    pack.signer_id.as_deref(),
-                    now_iso,
-                )
-            } else {
-                None
-            };
-            match verified_opt {
-                Some(signer) => {
-                    signature_verified = true;
-                    verified_signer_id = Some(signer);
-                }
-                None => errors
-                    .push("PACK_SIGNATURE_INVALID: signature failed or signer revoked".to_string()),
-            }
-        } else {
-            errors.push(
-                "PACK_SIGNATURE_UNVERIFIABLE: signature present but _genesis/maintainers.toml is missing or empty"
-                    .to_string(),
-            );
-        }
-    }
-    if require_signature {
-        if active_reg.is_none() {
-            errors.push(
-                "SIGNATURE_REQUIRED: _genesis/maintainers.toml is missing or contains no maintainers"
-                    .to_string(),
-            );
-        } else if !signature_verified {
-            errors.push(
-                "SIGNATURE_REQUIRED: pack lacks a verified active maintainer signature".to_string(),
-            );
-        }
-    }
+    let (signature_present, signature_verified, verified_signer_id) = verify_pack_signature_state(
+        pack,
+        &canonical_digest,
+        maintainers_opt,
+        require_signature,
+        now_iso,
+        &mut errors,
+    );
 
     let mut seen_rules = HashSet::with_capacity(pack.rules.len());
     let mut rule_results = Vec::with_capacity(pack.rules.len());

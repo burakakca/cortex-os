@@ -499,6 +499,222 @@ struct DeferredEdgeSync {
     src_risk_tags: Vec<String>,
 }
 
+struct MdSyncAuthorityEval {
+    verified_approvers: BTreeSet<String>,
+    verified_vetoers: BTreeSet<String>,
+    adr_vetoed: bool,
+    signature_invalid: bool,
+    quorum_insufficient: bool,
+    hitl_allows_promotion: bool,
+    verified_body_stamp_lower: Option<String>,
+}
+
+struct MdSyncAuthorityInput<'a> {
+    conn: &'a rusqlite::Connection,
+    namespace: &'a str,
+    uid: &'a str,
+    raw_md: &'a str,
+    parsed_body_trimmed: &'a str,
+    fm: &'a MarkdownFrontmatter,
+    claimed: EpistemicStatus,
+    has_veto_sig_entry: bool,
+    has_approved_hitl_for_content: bool,
+    existing_opt: Option<&'a NodeRecord>,
+    maintainers_opt: Option<&'a MaintainersRegistry>,
+    scope_target: &'a DecisionScopeTarget<'a>,
+    lock_quorum_floor: usize,
+    now_iso: &'a str,
+}
+
+fn evaluate_md_sync_authority(input: &MdSyncAuthorityInput<'_>) -> anyhow::Result<MdSyncAuthorityEval> {
+    let mut out = MdSyncAuthorityEval {
+        verified_approvers: BTreeSet::new(),
+        verified_vetoers: BTreeSet::new(),
+        adr_vetoed: false,
+        signature_invalid: false,
+        quorum_insufficient: false,
+        hitl_allows_promotion: false,
+        verified_body_stamp_lower: None,
+    };
+    if input.claimed != EpistemicStatus::HumanVerified && !input.has_veto_sig_entry {
+        return Ok(out);
+    }
+    let fm = input.fm;
+    let mut file_sig_failed = false;
+    let sb = fm.stamped_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cs = fm.cortex_stamp.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let stamps_conflict = matches!(
+        (sb, cs),
+        (Some(a), Some(b))
+            if !constant_time_eq(a.to_ascii_lowercase().as_bytes(), b.to_ascii_lowercase().as_bytes())
+    );
+    if stamps_conflict && input.claimed == EpistemicStatus::HumanVerified {
+        out.signature_invalid = true;
+        file_sig_failed = true;
+    }
+    let stamp_opt = if stamps_conflict { None } else { sb.or(cs) };
+    let claimed_bound_opt = fm.cortex_bound_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let has_any_sig = fm.cortex_sig.as_deref().is_some_and(|s| !s.trim().is_empty()) || !fm.cortex_sigs.is_empty();
+
+    let body_stamp_verified_lower: Option<String> = if let Some(stamp_hex) = stamp_opt {
+        let is_hex64 = stamp_hex.len() == 64 && stamp_hex.bytes().all(|b| b.is_ascii_hexdigit());
+        let stamp_lower = stamp_hex.to_ascii_lowercase();
+        let raw_body_trimmed_start = raw_body_after_frontmatter(input.raw_md).trim_start_matches(['\r', '\n']);
+        let raw_body_trimmed_nl = raw_body_trimmed_start.trim_end_matches(['\r', '\n']);
+        let raw_blake3 = blake3::hash(raw_body_trimmed_start.as_bytes()).to_hex().to_string();
+        let stripped_nl_blake3 = blake3::hash(raw_body_trimmed_nl.as_bytes()).to_hex().to_string();
+        let trimmed_blake3 = blake3::hash(input.parsed_body_trimmed.as_bytes()).to_hex().to_string();
+        let hash_matches = is_hex64
+            && (constant_time_eq(raw_blake3.as_bytes(), stamp_lower.as_bytes())
+                || constant_time_eq(stripped_nl_blake3.as_bytes(), stamp_lower.as_bytes())
+                || constant_time_eq(trimmed_blake3.as_bytes(), stamp_lower.as_bytes()));
+        if hash_matches {
+            out.verified_body_stamp_lower = Some(stamp_lower.clone());
+            Some(stamp_lower)
+        } else {
+            if input.claimed == EpistemicStatus::HumanVerified {
+                out.signature_invalid = true;
+                file_sig_failed = true;
+            }
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut bound_verified = false;
+    if let Some(claimed_bound) = claimed_bound_opt {
+        if let Some(ref stamp_lower) = body_stamp_verified_lower {
+            let is_hex64 = claimed_bound.len() == 64 && claimed_bound.bytes().all(|b| b.is_ascii_hexdigit());
+            let expected_bound = adr_frontmatter_signing_digest(fm, stamp_lower);
+            if is_hex64 && constant_time_eq(claimed_bound.to_ascii_lowercase().as_bytes(), expected_bound.as_bytes()) {
+                bound_verified = true;
+            } else if input.claimed == EpistemicStatus::HumanVerified {
+                out.signature_invalid = true;
+                file_sig_failed = true;
+            }
+        } else if input.claimed == EpistemicStatus::HumanVerified {
+            out.signature_invalid = true;
+            file_sig_failed = true;
+        }
+    }
+
+    if input.maintainers_opt.is_none() && input.claimed == EpistemicStatus::HumanVerified && !file_sig_failed {
+        let existing_meta_differs =
+            crate::db::adr_epistemic_ops::get_adr_epistemic_meta(input.conn, input.namespace, input.uid)?
+                .is_some_and(|m| !epistemic_meta_matches_frontmatter(&m, fm));
+        let existing_frontmatter_amends =
+            crate::db::adr_epistemic_ops::list_active_frontmatter_amendments_by_src(
+                input.conn, input.namespace, input.uid,
+            )?;
+        let existing_amends_differ = !existing_frontmatter_amends.is_empty()
+            && !crate::md_sync_edges::frontmatter_amends_match_records(&fm.amends, &existing_frontmatter_amends);
+        if (has_any_epistemic_frontmatter_field(fm) || existing_meta_differs || existing_amends_differ)
+            && (body_stamp_verified_lower.is_none() || !bound_verified)
+        {
+            out.signature_invalid = true;
+            file_sig_failed = true;
+        }
+    }
+
+    if let (Some(reg), Some(stamp_lower)) = (input.maintainers_opt, body_stamp_verified_lower.as_deref())
+        && has_any_sig
+    {
+        let bound = adr_frontmatter_signing_digest(fm, stamp_lower);
+        let audit = verify_adr_signatures_against_policy(
+            reg, input.uid, &bound, fm.cortex_sig.as_deref(), fm.cortex_signer.as_deref(),
+            &fm.cortex_sigs, input.scope_target, input.lock_quorum_floor, input.now_iso,
+        );
+        out.verified_vetoers = audit.verified_vetoers;
+        if audit.verdict.is_vetoed() {
+            out.adr_vetoed = true;
+            file_sig_failed = true;
+        } else if input.claimed == EpistemicStatus::HumanVerified && !file_sig_failed && audit.verdict.is_approved() {
+            out.verified_approvers = audit.verified_approvers;
+        } else if input.claimed == EpistemicStatus::HumanVerified {
+            out.quorum_insufficient = true;
+            file_sig_failed = true;
+        }
+    } else if input.claimed == EpistemicStatus::HumanVerified
+        && input.maintainers_opt.is_some()
+        && (has_any_sig || stamp_opt.is_some())
+    {
+        out.signature_invalid = true;
+        file_sig_failed = true;
+    }
+
+    if input.claimed == EpistemicStatus::HumanVerified
+        && !out.adr_vetoed
+        && !file_sig_failed
+        && input.has_approved_hitl_for_content
+    {
+        match input.maintainers_opt {
+            None => {
+                out.hitl_allows_promotion = input.lock_quorum_floor <= 1;
+                if !out.hitl_allows_promotion {
+                    out.quorum_insufficient = true;
+                }
+            }
+            Some(reg) => {
+                if let Some(ex) = input.existing_opt {
+                    let (hitl_approvers, hitl_vetoers) = query_crypto_hitl_approvals_for_node(input.conn, ex)?;
+                    let hitl_verdict = reg.evaluate_decision_signatures(
+                        input.scope_target, input.lock_quorum_floor, input.now_iso,
+                        &hitl_approvers, &hitl_vetoers,
+                    );
+                    out.hitl_allows_promotion = hitl_verdict.is_approved();
+                    if !out.hitl_allows_promotion && out.verified_approvers.is_empty() {
+                        out.quorum_insufficient = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn classify_h8_downgrade_reason(
+    adr_vetoed: bool,
+    signature_invalid: bool,
+    quorum_insufficient: bool,
+    verified_vetoers: &BTreeSet<String>,
+) -> (&'static str, String, String) {
+    if adr_vetoed {
+        let primary_vetoer = verified_vetoers
+            .iter()
+            .next()
+            .map(String::as_str)
+            .unwrap_or("maintainer_veto");
+        (
+            "md_sync_veto_revoked",
+            primary_vetoer.to_string(),
+            format!(
+                "md_sync atomic veto revocation by [{}]",
+                verified_vetoers.iter().cloned().collect::<Vec<_>>().join(", ")
+            ),
+        )
+    } else if signature_invalid {
+        (
+            "md_sync_downgrade_signature_invalid",
+            "md_sync_integrity_guard".to_string(),
+            "md_sync atomic downgrade: body/frontmatter digest or signature invalid".to_string(),
+        )
+    } else if quorum_insufficient {
+        (
+            "md_sync_downgrade_quorum_or_revoked",
+            "md_sync_integrity_guard".to_string(),
+            "md_sync atomic downgrade: quorum insufficient or signer revoked".to_string(),
+        )
+    } else {
+        (
+            "md_sync_downgrade_provisional",
+            "md_sync_integrity_guard".to_string(),
+            "md_sync atomic downgrade: ADR no longer satisfies HUMAN_VERIFIED verification"
+                .to_string(),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_markdown_file_readonly_inner(
     md_path: &Path,
@@ -534,9 +750,6 @@ fn sync_markdown_file_readonly_inner(
     } else {
         parsed.body
     };
-    // Preserve YAML frontmatter `path_globs` inside stored `nodes.body` when not already present
-    // in the Markdown body so `path_globs::apply_path_globs_filter_and_boost` can scope/boost
-    // frontmatter-scoped ADRs during `recall_context` (`ADR-0003`).
     let frontmatter_globs = if !fm.path_globs.is_empty() {
         fm.path_globs.clone()
     } else {
@@ -592,16 +805,8 @@ fn sync_markdown_file_readonly_inner(
         .iter()
         .any(|ax| ax.id == uid && ax.statement.trim() == body.trim());
 
-    let mut verified_approvers: BTreeSet<String> = BTreeSet::new();
-    let mut verified_vetoers: BTreeSet<String> = BTreeSet::new();
-    let mut adr_vetoed = false;
-    let mut signature_invalid = false;
-    let mut quorum_insufficient = false;
-    let mut file_sig_failed = false;
-    let mut hitl_allows_promotion = false;
     let mut policy_lock_for_file: Option<PolicyLockfile> = None;
     let mut maintainers_for_file: Option<MaintainersRegistry> = None;
-    let mut verified_body_stamp_lower: Option<String> = None;
 
     let existing_is_hv = existing_opt
         .as_ref()
@@ -640,187 +845,30 @@ fn sync_markdown_file_readonly_inner(
         is_constitutional,
     };
 
-    if claimed == EpistemicStatus::HumanVerified || has_veto_sig_entry {
-        let maintainers_opt = maintainers_for_file.as_ref();
-
-        let sb = fm.stamped_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let cs = fm.cortex_stamp.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let stamps_conflict = matches!(
-            (sb, cs),
-            (Some(a), Some(b))
-                if !constant_time_eq(
-                    a.to_ascii_lowercase().as_bytes(),
-                    b.to_ascii_lowercase().as_bytes()
-                )
-        );
-        if stamps_conflict && claimed == EpistemicStatus::HumanVerified {
-            signature_invalid = true;
-            file_sig_failed = true;
-        }
-        let stamp_opt = if stamps_conflict { None } else { sb.or(cs) };
-        let claimed_bound_opt = fm
-            .cortex_bound_blake3
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let has_any_sig = fm
-            .cortex_sig
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || !fm.cortex_sigs.is_empty();
-
-        // Verify `stamped_blake3` and `cortex_bound_blake3` unconditionally in BOTH solo and team modes.
-        let body_stamp_verified_lower: Option<String> = if let Some(stamp_hex) = stamp_opt {
-            let is_hex64 = stamp_hex.len() == 64 && stamp_hex.bytes().all(|b| b.is_ascii_hexdigit());
-            let stamp_lower = stamp_hex.to_ascii_lowercase();
-            let raw_body_trimmed_start =
-                raw_body_after_frontmatter(&raw_md).trim_start_matches(['\r', '\n']);
-            let raw_body_trimmed_nl = raw_body_trimmed_start.trim_end_matches(['\r', '\n']);
-            let raw_blake3 = blake3::hash(raw_body_trimmed_start.as_bytes()).to_hex().to_string();
-            let stripped_nl_blake3 = blake3::hash(raw_body_trimmed_nl.as_bytes()).to_hex().to_string();
-            let trimmed_blake3 = blake3::hash(parsed_body_trimmed.as_bytes()).to_hex().to_string();
-            let hash_matches = is_hex64
-                && (constant_time_eq(raw_blake3.as_bytes(), stamp_lower.as_bytes())
-                    || constant_time_eq(stripped_nl_blake3.as_bytes(), stamp_lower.as_bytes())
-                    || constant_time_eq(trimmed_blake3.as_bytes(), stamp_lower.as_bytes()));
-            if hash_matches {
-                verified_body_stamp_lower = Some(stamp_lower.clone());
-                Some(stamp_lower)
-            } else {
-                if claimed == EpistemicStatus::HumanVerified {
-                    signature_invalid = true;
-                    file_sig_failed = true;
-                }
-                None
-            }
-        } else {
-            None
-        };
-
-        let mut bound_verified = false;
-        if let Some(claimed_bound) = claimed_bound_opt {
-            if let Some(ref stamp_lower) = body_stamp_verified_lower {
-                let is_hex64 =
-                    claimed_bound.len() == 64 && claimed_bound.bytes().all(|b| b.is_ascii_hexdigit());
-                let expected_bound = adr_frontmatter_signing_digest(&fm, stamp_lower);
-                if is_hex64
-                    && constant_time_eq(
-                        claimed_bound.to_ascii_lowercase().as_bytes(),
-                        expected_bound.as_bytes(),
-                    )
-                {
-                    bound_verified = true;
-                } else if claimed == EpistemicStatus::HumanVerified {
-                    signature_invalid = true;
-                    file_sig_failed = true;
-                }
-            } else if claimed == EpistemicStatus::HumanVerified {
-                signature_invalid = true;
-                file_sig_failed = true;
-            }
-        }
-
-        // Uniform Solo Unbounded-Frontmatter Guard (`ADR-20261222-BD73E9` §2.3):
-        // Require BOTH verified `stamped_blake3` AND verified `cortex_bound_blake3` in solo mode
-        // whenever any epistemic field is non-empty or differs from existing `adr_epistemic_meta`
-        // or active `origin = 'frontmatter'` `adr_amendments` rows.
-        if maintainers_opt.is_none() && claimed == EpistemicStatus::HumanVerified && !file_sig_failed
-        {
-            let existing_meta_differs =
-                crate::db::adr_epistemic_ops::get_adr_epistemic_meta(&conn, namespace, &uid)?
-                    .is_some_and(|m| !epistemic_meta_matches_frontmatter(&m, &fm));
-            let existing_frontmatter_amends =
-                crate::db::adr_epistemic_ops::list_active_frontmatter_amendments_by_src(
-                    &conn, namespace, &uid,
-                )?;
-            let existing_amends_differ = !existing_frontmatter_amends.is_empty()
-                && !crate::md_sync_edges::frontmatter_amends_match_records(
-                    &fm.amends,
-                    &existing_frontmatter_amends,
-                );
-            if (has_any_epistemic_frontmatter_field(&fm)
-                || existing_meta_differs
-                || existing_amends_differ)
-                && (body_stamp_verified_lower.is_none() || !bound_verified)
-            {
-                signature_invalid = true;
-                file_sig_failed = true;
-            }
-        }
-
-        if let (Some(reg), Some(stamp_lower)) = (maintainers_opt, body_stamp_verified_lower.as_deref())
-            && has_any_sig
-        {
-            let bound = adr_frontmatter_signing_digest(&fm, stamp_lower);
-            let audit = verify_adr_signatures_against_policy(
-                reg,
-                &uid,
-                &bound,
-                fm.cortex_sig.as_deref(),
-                fm.cortex_signer.as_deref(),
-                &fm.cortex_sigs,
-                &scope_target,
-                lock_quorum_floor,
-                now_iso,
-            );
-            verified_vetoers = audit.verified_vetoers;
-            if audit.verdict.is_vetoed() {
-                adr_vetoed = true;
-                file_sig_failed = true;
-            } else if claimed == EpistemicStatus::HumanVerified && !file_sig_failed && audit.verdict.is_approved() {
-                verified_approvers = audit.verified_approvers;
-            } else if claimed == EpistemicStatus::HumanVerified {
-                quorum_insufficient = true;
-                file_sig_failed = true;
-            }
-        } else if claimed == EpistemicStatus::HumanVerified
-            && maintainers_opt.is_some()
-            && (has_any_sig || stamp_opt.is_some())
-        {
-            signature_invalid = true;
-            file_sig_failed = true;
-        }
-
-        // Uniform quorum-1 / unsigned-TTY closure (`ADR-0004` Section 3):
-        // - When `_genesis/maintainers.toml` is PRESENT: unsigned `/dev/tty` (`tty_pin_verified` /
-        //   `local_human_tty`) NEVER authorizes promotion (even at quorum 1). Existing SQLite HITL
-        //   lineage only satisfies promotion if backed by cryptographic maintainer approvals
-        //   passing the unified policy evaluator (and never if the ADR carries a verified veto or
-        //   failed/tampered file-level signatures).
-        // - When `_genesis/maintainers.toml` is ABSENT (solo dev): local HITL approval is
-        //   permitted iff `policy.lock.json` quorum floor <= 1.
-        if claimed == EpistemicStatus::HumanVerified
-            && !adr_vetoed
-            && !file_sig_failed
-            && has_approved_hitl_for_content
-        {
-            match maintainers_opt {
-                None => {
-                    hitl_allows_promotion = lock_quorum_floor <= 1;
-                    if !hitl_allows_promotion {
-                        quorum_insufficient = true;
-                    }
-                }
-                Some(reg) => {
-                    if let Some(ex) = existing_opt.as_ref() {
-                        let (hitl_approvers, hitl_vetoers) =
-                            query_crypto_hitl_approvals_for_node(&conn, ex)?;
-                        let hitl_verdict = reg.evaluate_decision_signatures(
-                            &scope_target,
-                            lock_quorum_floor,
-                            now_iso,
-                            &hitl_approvers,
-                            &hitl_vetoers,
-                        );
-                        hitl_allows_promotion = hitl_verdict.is_approved();
-                        if !hitl_allows_promotion && verified_approvers.is_empty() {
-                            quorum_insufficient = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let MdSyncAuthorityEval {
+        verified_approvers,
+        verified_vetoers,
+        adr_vetoed,
+        signature_invalid,
+        quorum_insufficient,
+        hitl_allows_promotion,
+        verified_body_stamp_lower,
+    } = evaluate_md_sync_authority(&MdSyncAuthorityInput {
+        conn: &conn,
+        namespace,
+        uid: &uid,
+        raw_md: &raw_md,
+        parsed_body_trimmed: &parsed_body_trimmed,
+        fm: &fm,
+        claimed,
+        has_veto_sig_entry,
+        has_approved_hitl_for_content,
+        existing_opt: existing_opt.as_ref(),
+        maintainers_opt: maintainers_for_file.as_ref(),
+        scope_target: &scope_target,
+        lock_quorum_floor,
+        now_iso,
+    })?;
 
     let (effective, mut downgraded) = match claimed {
         EpistemicStatus::Provisional => (EpistemicStatus::Provisional, false),
@@ -994,45 +1042,12 @@ fn sync_markdown_file_readonly_inner(
             let nonce = generate_csprng_nonce_hex()?;
             let short_nonce = &nonce[..12];
             let demote_mut_id = format!("HITL-MDSYNC-DEMOTE-{short_nonce}");
-            let (change_reason, actor, reason_desc) = if adr_vetoed {
-                let primary_vetoer = verified_vetoers
-                    .iter()
-                    .next()
-                    .map(String::as_str)
-                    .unwrap_or("maintainer_veto");
-                (
-                    "md_sync_veto_revoked",
-                    primary_vetoer.to_string(),
-                    format!(
-                        "md_sync atomic veto revocation by [{}]",
-                        verified_vetoers
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                )
-            } else if signature_invalid {
-                (
-                    "md_sync_downgrade_signature_invalid",
-                    "md_sync_integrity_guard".to_string(),
-                    "md_sync atomic downgrade: body/frontmatter digest or signature invalid"
-                        .to_string(),
-                )
-            } else if quorum_insufficient {
-                (
-                    "md_sync_downgrade_quorum_or_revoked",
-                    "md_sync_integrity_guard".to_string(),
-                    "md_sync atomic downgrade: quorum insufficient or signer revoked".to_string(),
-                )
-            } else {
-                (
-                    "md_sync_downgrade_provisional",
-                    "md_sync_integrity_guard".to_string(),
-                    "md_sync atomic downgrade: ADR no longer satisfies HUMAN_VERIFIED verification"
-                        .to_string(),
-                )
-            };
+            let (change_reason, actor, reason_desc) = classify_h8_downgrade_reason(
+                adr_vetoed,
+                signature_invalid,
+                quorum_insufficient,
+                &verified_vetoers,
+            );
 
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             db::request_hitl_mutation_for_namespace(

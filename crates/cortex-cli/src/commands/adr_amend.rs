@@ -250,6 +250,182 @@ where
     cmd_adr_amend_verified(params, confirm_tty)
 }
 
+struct LoadedAmendGovernance {
+    policy_lock_opt: Option<cortex_core::PolicyLockfile>,
+    reg_opt: Option<MaintainersRegistry>,
+    gov_binding: GovernanceDigestBinding,
+}
+
+fn load_amend_governance_and_guard_target(
+    ws: &Path,
+    old_trimmed: &str,
+    now_iso: &str,
+) -> Result<LoadedAmendGovernance, ExitCode> {
+    let policy_lock_opt = match verify_policy_lock_nofollow(ws) {
+        Ok(l) => l,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        }
+    };
+    let (reg_opt, maint_blake3) =
+        match MaintainersRegistry::load_from_workspace_nofollow_with_blake3(ws) {
+            Ok(Some((r, d))) => (Some(r), Some(d)),
+            Ok(None) => (None, None),
+            Err(e) => {
+                eprintln!("POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}");
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+        };
+    if let Err(msg) = ensure_registry_has_active_maintainers(reg_opt.as_ref(), now_iso) {
+        eprintln!("{msg}");
+        return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+    }
+    if let Ok((constitution, true)) = cortex_core::Constitution::load_from_workspace(ws)
+        && constitution
+            .axioms
+            .iter()
+            .any(|a| a.id.trim().eq_ignore_ascii_case(old_trimmed))
+    {
+        eprintln!(
+            "CONSTITUTIONAL_AMENDS_FORBIDDEN: cannot amend CONSTITUTIONAL axiom `{old_trimmed}`"
+        );
+        return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+    }
+    if let Err((code, msg)) = super::adr_review_helpers::ensure_not_deprecated_in_verified_ledger(
+        ws,
+        old_trimmed,
+        reg_opt.as_ref(),
+        policy_lock_opt.as_ref(),
+        now_iso,
+    ) {
+        eprintln!("{msg}");
+        return Err(ExitCode::from(code));
+    }
+    let gov_binding = GovernanceDigestBinding::from_loaded(policy_lock_opt.as_ref(), maint_blake3);
+    Ok(LoadedAmendGovernance {
+        policy_lock_opt,
+        reg_opt,
+        gov_binding,
+    })
+}
+
+fn verify_amend_file_unchanged_post_pin(ws: &Path, pf: &PrePinFileState) -> Result<(), ExitCode> {
+    let cur_raw = match read_regular_file_nofollow(ws, &pf.rel_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "POLICY_TAMPER_DETECTED: FILE_CHANGED_SINCE_REVIEW (`{}` unreadable post-PIN: {e})",
+                pf.rel_str
+            );
+            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        }
+    };
+    let cur_b3 = blake3::hash(cur_raw.as_bytes()).to_hex().to_string();
+    if !constant_time_eq(pf.raw_blake3.as_bytes(), cur_b3.as_bytes()) {
+        eprintln!(
+            "POLICY_TAMPER_DETECTED: FILE_CHANGED_SINCE_REVIEW (`{}` modified while awaiting PIN confirmation)",
+            pf.rel_str
+        );
+        return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+    }
+    Ok(())
+}
+
+struct PreparedAmendFileUpdate {
+    file_updated: bool,
+    updated_file_rel: String,
+    updated_file_raw: String,
+    pending_file_write: Option<(PathBuf, String, String)>,
+}
+
+struct AmendFilePrepCtx<'a> {
+    old_trimmed: &'a str,
+    by_trimmed: &'a str,
+    now_iso: &'a str,
+    signer: Option<&'a str>,
+    sign_key: Option<&'a Path>,
+    reg_opt: Option<&'a MaintainersRegistry>,
+    policy_lock_opt: Option<&'a cortex_core::PolicyLockfile>,
+}
+
+fn prepare_amend_file_update(
+    pf: PrePinFileState,
+    ctx: &AmendFilePrepCtx<'_>,
+) -> Result<PreparedAmendFileUpdate, ExitCode> {
+    let (mut next_raw, changed) = match update_adr_amends_frontmatter(&pf.raw, ctx.old_trimmed) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("cortex adr amend failed updating frontmatter: {e}");
+            return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+        }
+    };
+    let mut wrote = changed;
+    if ctx.sign_key.is_some() {
+        match stamp_markdown_document_with_sig(
+            &next_raw,
+            &pf.rel_str,
+            ctx.now_iso,
+            ctx.signer,
+            ctx.sign_key,
+        ) {
+            Ok((signed, _, _)) => {
+                if let Some(reg) = ctx.reg_opt
+                    && let Some(s_id) = ctx.signer.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    match verify_markdown_adr_stamp_and_vetoers(
+                        &signed,
+                        ctx.by_trimmed,
+                        reg,
+                        ctx.policy_lock_opt,
+                        ctx.now_iso,
+                    ) {
+                        Ok(verified) if verified.approvers.iter().any(|a| a == s_id) => {}
+                        Ok(_) => {
+                            eprintln!(
+                                "POLICY_TAMPER_DETECTED: `--sign-key` does not verify against active maintainer `{s_id}` in `_genesis/maintainers.toml`"
+                            );
+                            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+                        }
+                        Err(msg) => {
+                            eprintln!("{msg}");
+                            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+                        }
+                    }
+                }
+                next_raw = signed;
+                wrote = true;
+            }
+            Err(e) => {
+                eprintln!("cortex adr amend signing failed: {e}");
+                return Err(exit_for_io(&e));
+            }
+        }
+    } else if ctx.reg_opt.is_none() && changed && pf.was_human_verified {
+        match stamp_markdown_document(&next_raw, &pf.rel_str, ctx.now_iso) {
+            Ok((restamped, _, _)) => {
+                next_raw = restamped;
+            }
+            Err(e) => {
+                eprintln!("cortex adr amend solo re-stamp failed: {e}");
+                return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+            }
+        }
+    } else if ctx.reg_opt.is_some() && changed {
+        eprintln!(
+            "note: updating `amends:` on `{}` cleared stale maintainer signatures; co-sign via `cortex adr stamp --staged --signer <ID> --sign-key <KEY>` before sealing.",
+            pf.rel_str
+        );
+    }
+    let pending_file_write = wrote.then(|| (pf.rel_path, pf.rel_str.clone(), next_raw.clone()));
+    Ok(PreparedAmendFileUpdate {
+        file_updated: wrote,
+        updated_file_rel: pf.rel_str,
+        updated_file_raw: next_raw,
+        pending_file_write,
+    })
+}
+
 fn cmd_adr_amend_verified<F>(params: AdrAmendParams, confirm_tty: F) -> ExitCode
 where
     F: FnOnce(&str, &[String]) -> Result<String, String>,
@@ -280,46 +456,15 @@ where
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
-    let policy_lock_opt = match verify_policy_lock_nofollow(&ws) {
-        Ok(l) => l,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
-    let (reg_opt, maint_blake3) = match MaintainersRegistry::load_from_workspace_nofollow_with_blake3(
-        &ws,
-    ) {
-        Ok(Some((r, d))) => (Some(r), Some(d)),
-        Ok(None) => (None, None),
-        Err(e) => {
-            eprintln!("POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-    };
     let now_iso = monotonic_iso8601_utc();
-    if let Err(msg) = ensure_registry_has_active_maintainers(reg_opt.as_ref(), &now_iso) {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-    if let Ok((constitution, true)) = cortex_core::Constitution::load_from_workspace(&ws)
-        && constitution
-            .axioms
-            .iter()
-            .any(|a| a.id.trim().eq_ignore_ascii_case(old_trimmed))
-    {
-        eprintln!(
-            "CONSTITUTIONAL_AMENDS_FORBIDDEN: cannot amend CONSTITUTIONAL axiom `{old_trimmed}`"
-        );
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-    if let Err((code, msg)) = super::adr_review_helpers::ensure_not_deprecated_in_verified_ledger(
-        &ws, old_trimmed, reg_opt.as_ref(), policy_lock_opt.as_ref(), &now_iso,
-    ) {
-        eprintln!("{msg}");
-        return ExitCode::from(code);
-    }
-    let gov_binding = GovernanceDigestBinding::from_loaded(policy_lock_opt.as_ref(), maint_blake3);
+    let LoadedAmendGovernance {
+        policy_lock_opt,
+        reg_opt,
+        gov_binding,
+    } = match load_amend_governance_and_guard_target(&ws, old_trimmed, &now_iso) {
+        Ok(g) => g,
+        Err(code) => return code,
+    };
 
     let pre_file = if let Some(ref fp) = file {
         match load_and_validate_amend_file_pre_pin(
@@ -367,25 +512,10 @@ where
         eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
-    if let Some(ref pf) = pre_file {
-        let cur_raw = match read_regular_file_nofollow(&ws, &pf.rel_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "POLICY_TAMPER_DETECTED: FILE_CHANGED_SINCE_REVIEW (`{}` unreadable post-PIN: {e})",
-                    pf.rel_str
-                );
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        };
-        let cur_b3 = blake3::hash(cur_raw.as_bytes()).to_hex().to_string();
-        if !constant_time_eq(pf.raw_blake3.as_bytes(), cur_b3.as_bytes()) {
-            eprintln!(
-                "POLICY_TAMPER_DETECTED: FILE_CHANGED_SINCE_REVIEW (`{}` modified while awaiting PIN confirmation)",
-                pf.rel_str
-            );
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
+    if let Some(ref pf) = pre_file
+        && let Err(code) = verify_amend_file_unchanged_post_pin(&ws, pf)
+    {
+        return code;
     }
 
     // Prepare updated `--file` contents in memory BEFORE any DB commit or disk write.
@@ -395,77 +525,25 @@ where
     let mut pending_file_write: Option<(PathBuf, String, String)> = None;
 
     if let Some(pf) = pre_file {
-        let (mut next_raw, changed) = match update_adr_amends_frontmatter(&pf.raw, old_trimmed) {
-            Ok(pair) => pair,
-            Err(e) => {
-                eprintln!("cortex adr amend failed updating frontmatter: {e}");
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            }
+        let prepared = match prepare_amend_file_update(
+            pf,
+            &AmendFilePrepCtx {
+                old_trimmed,
+                by_trimmed,
+                now_iso: &now_iso,
+                signer: signer.as_deref(),
+                sign_key: sign_key.as_deref(),
+                reg_opt: reg_opt.as_ref(),
+                policy_lock_opt: policy_lock_opt.as_ref(),
+            },
+        ) {
+            Ok(p) => p,
+            Err(code) => return code,
         };
-        let mut wrote = changed;
-        if sign_key.is_some() {
-            match stamp_markdown_document_with_sig(
-                &next_raw,
-                &pf.rel_str,
-                &now_iso,
-                signer.as_deref(),
-                sign_key.as_deref(),
-            ) {
-                Ok((signed, _, _)) => {
-                    if let Some(reg) = reg_opt.as_ref()
-                        && let Some(s_id) =
-                            signer.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                    {
-                        match verify_markdown_adr_stamp_and_vetoers(
-                            &signed,
-                            by_trimmed,
-                            reg,
-                            policy_lock_opt.as_ref(),
-                            &now_iso,
-                        ) {
-                            Ok(verified) if verified.approvers.iter().any(|a| a == s_id) => {}
-                            Ok(_) => {
-                                eprintln!(
-                                    "POLICY_TAMPER_DETECTED: `--sign-key` does not verify against active maintainer `{s_id}` in `_genesis/maintainers.toml`"
-                                );
-                                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                            }
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                            }
-                        }
-                    }
-                    next_raw = signed;
-                    wrote = true;
-                }
-                Err(e) => {
-                    eprintln!("cortex adr amend signing failed: {e}");
-                    return exit_for_io(&e);
-                }
-            }
-        } else if reg_opt.is_none() && changed && pf.was_human_verified {
-            match stamp_markdown_document(&next_raw, &pf.rel_str, &now_iso) {
-                Ok((restamped, _, _)) => {
-                    next_raw = restamped;
-                }
-                Err(e) => {
-                    eprintln!("cortex adr amend solo re-stamp failed: {e}");
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                }
-            }
-        } else if reg_opt.is_some() && changed {
-            eprintln!(
-                "note: updating `amends:` on `{}` cleared stale maintainer signatures; co-sign via `cortex adr stamp --staged --signer <ID> --sign-key <KEY>` before sealing.",
-                pf.rel_str
-            );
-        }
-        if wrote {
-            pending_file_write = Some((pf.rel_path, pf.rel_str.clone(), next_raw.clone()));
-        }
-        file_updated = wrote;
-        updated_file_rel = Some(pf.rel_str);
-        updated_file_raw = Some(next_raw);
+        file_updated = prepared.file_updated;
+        updated_file_rel = Some(prepared.updated_file_rel);
+        updated_file_raw = Some(prepared.updated_file_raw);
+        pending_file_write = prepared.pending_file_write;
     }
 
     let mut db_synced = false;

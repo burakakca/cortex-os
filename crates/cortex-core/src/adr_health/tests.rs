@@ -2305,6 +2305,7 @@ fn historical_amends_to_superseded_by_evolution_chronology_and_fail_closed_guard
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn polyglot_module_splits_parity_across_citations_glob_hygiene_and_steelman_drift() {
     use std::os::unix::fs::symlink;
 

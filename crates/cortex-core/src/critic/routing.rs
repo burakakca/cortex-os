@@ -37,6 +37,200 @@ pub struct PackRoutingOutcome {
     pub dropped: Vec<RoutedPackSelection>,
 }
 
+fn score_pack_constitution_alignment(
+    pack: &CortexPack,
+    pack_tags_lower: &[String],
+    constitution: &Constitution,
+    reasons: &mut Vec<String>,
+) -> (u32, bool) {
+    let mut constitution_score = 0u32;
+    let mut is_strict_guardian = false;
+    for gw in &constitution.expertise_map.guardian_watch {
+        let gw_trimmed = gw.domain.trim();
+        let gw_lower = gw_trimmed.to_ascii_lowercase();
+        if gw_lower.is_empty() {
+            continue;
+        }
+        let domain_matches = pack.guardian_domains.iter().any(|gd| {
+            let gd_trimmed = gd.trim();
+            !gd_trimmed.is_empty()
+                && (gd_trimmed.eq_ignore_ascii_case(gw_trimmed)
+                    || gw_lower.contains(&gd_trimmed.to_ascii_lowercase()))
+        }) || pack_tags_lower.iter().any(|t| {
+            t.len() >= 4 && keyword_matches_haystack(gw_trimmed, &gw_lower, t.as_str())
+        });
+        if domain_matches {
+            let boost = if gw.sensitivity.eq_ignore_ascii_case("STRICT") {
+                is_strict_guardian = true;
+                12
+            } else if gw.sensitivity.eq_ignore_ascii_case("HIGH") {
+                8
+            } else {
+                5
+            };
+            constitution_score = constitution_score.saturating_add(boost);
+            reasons.push(format!("guardian_watch:{}", gw.domain));
+        }
+    }
+    for ax in &constitution.axioms {
+        if pack
+            .axiom_refs
+            .iter()
+            .any(|ar| ar.eq_ignore_ascii_case(&ax.id))
+        {
+            let boost = ((ax.weight.clamp(0.0, 1.0)) * 6.0).round() as u32;
+            constitution_score = constitution_score.saturating_add(boost.max(1));
+            reasons.push(format!("axiom_ref:{}", ax.id));
+        }
+    }
+    (constitution_score, is_strict_guardian)
+}
+
+fn score_single_pack_candidate(
+    pack: &CortexPack,
+    changed_files: &[String],
+    one_hop_neighbors: &[ScipNeighborHit],
+    constitution: &Constitution,
+    hint_raw: &str,
+    hint_lower: &str,
+    has_explicit_context: bool,
+) -> Option<(u32, u32, bool, RoutedPackSelection)> {
+    let mut file_glob_score: u32 = 0;
+    let mut file_tag_score: u32 = 0;
+    let mut concrete_score: u32 = 0;
+    let mut reasons: Vec<String> = Vec::new();
+
+    let pack_tags_lower: Vec<String> = pack
+        .domain_tags
+        .iter()
+        .map(|t| normalize_tag_token(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let pack_sym_kw_lower: Vec<String> = pack
+        .symbol_keywords
+        .iter()
+        .map(|k| k.to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+
+    let mut non_glob_files: Vec<&String> = Vec::new();
+    for cf in changed_files {
+        if pack.path_globs.iter().any(|g| glob_matches_path(g, cf)) {
+            file_glob_score = file_glob_score
+                .saturating_add(40)
+                .min(MAX_FILE_GLOB_SCORE_PER_PACK);
+            reasons.push(format!("changed_path_glob:{cf}"));
+        } else {
+            non_glob_files.push(cf);
+        }
+    }
+
+    let suppression = evaluate_routing_guards(
+        pack.routing_guards.as_ref(),
+        file_glob_score,
+        changed_files,
+        hint_raw,
+        hint_lower,
+        one_hop_neighbors,
+    );
+
+    for cf in non_glob_files {
+        let cf_lower = cf.to_ascii_lowercase();
+        for tag in &pack_tags_lower {
+            if !suppression.skips_token(tag)
+                && tag.len() >= 3
+                && cf_lower.split(['/', '_', '-', '.']).any(|seg| seg == tag)
+            {
+                file_tag_score = file_tag_score
+                    .saturating_add(18)
+                    .min(MAX_FILE_TAG_SCORE_PER_PACK);
+                reasons.push(format!("changed_path_tag:{cf}:{tag}"));
+                break;
+            }
+        }
+    }
+    concrete_score = concrete_score
+        .saturating_add(file_glob_score)
+        .saturating_add(file_tag_score);
+
+    for nb in one_hop_neighbors {
+        if nb.neighbor_file != "<external>"
+            && pack
+                .path_globs
+                .iter()
+                .any(|g| glob_matches_path(g, &nb.neighbor_file))
+        {
+            concrete_score = concrete_score.saturating_add(25);
+            reasons.push(format!("scip_1hop_file:{}", nb.neighbor_file));
+        }
+        let sym_haystack_raw = format!(
+            "{} {} {}",
+            nb.neighbor_symbol, nb.neighbor_display_name, nb.changed_symbol
+        );
+        let sym_haystack_lower = sym_haystack_raw.to_ascii_lowercase();
+        for kw in &pack_sym_kw_lower {
+            if !suppression.skips_token(kw)
+                && keyword_matches_haystack(&sym_haystack_raw, &sym_haystack_lower, kw.as_str())
+            {
+                concrete_score = concrete_score.saturating_add(20);
+                reasons.push(format!("scip_1hop_symbol:{kw}"));
+                break;
+            }
+        }
+    }
+
+    if !hint_lower.is_empty() {
+        for tag in &pack_tags_lower {
+            if !suppression.skips_token(tag)
+                && tag.len() >= 3
+                && keyword_matches_haystack(hint_raw, hint_lower, tag.as_str())
+            {
+                concrete_score = concrete_score.saturating_add(14);
+                reasons.push(format!("context_tag:{tag}"));
+            }
+        }
+        for kw in &pack_sym_kw_lower {
+            if !suppression.skips_token(kw)
+                && kw.len() >= 3
+                && keyword_matches_haystack(hint_raw, hint_lower, kw.as_str())
+            {
+                concrete_score = concrete_score.saturating_add(16);
+                reasons.push(format!("context_symbol_kw:{kw}"));
+            }
+        }
+    }
+
+    let (constitution_score, is_strict_guardian) =
+        score_pack_constitution_alignment(pack, &pack_tags_lower, constitution, &mut reasons);
+
+    let total_score = if has_explicit_context {
+        if concrete_score == 0 {
+            0
+        } else {
+            concrete_score.saturating_add(constitution_score)
+        }
+    } else {
+        constitution_score
+    };
+
+    if total_score == 0 {
+        return None;
+    }
+    reasons.dedup();
+    Some((
+        total_score,
+        pack.priority,
+        is_strict_guardian,
+        RoutedPackSelection {
+            pack_id: pack.pack_id.clone(),
+            title: pack.title.clone(),
+            priority: pack.priority,
+            score: total_score,
+            matched_reasons: reasons,
+        },
+    ))
+}
+
 /// Deterministic Tag Router selecting **at most [`MAX_ACTIVE_PACKS`] (`2`)** `.cortex-pack`
 /// cartridges while reserving Slot 1 (inside the strict `<= 2` ceiling) for the highest-ranked
 /// matched `STRICT` Security/Compliance guardian pack, deduplicating `pack_id` case-insensitively,
@@ -60,7 +254,6 @@ pub fn route_packs_for_context_with_dropped(
     let has_explicit_context =
         !changed_files.is_empty() || !one_hop_neighbors.is_empty() || !hint_lower.trim().is_empty();
 
-    // `(total_score, priority, is_strict_guardian, selection)`
     let mut candidates: Vec<(u32, u32, bool, RoutedPackSelection)> = Vec::new();
     let mut seen_pack_ids_lower: HashSet<String> = HashSet::with_capacity(packs.len());
 
@@ -68,185 +261,16 @@ pub fn route_packs_for_context_with_dropped(
         if !seen_pack_ids_lower.insert(pack.pack_id.to_ascii_lowercase()) {
             continue;
         }
-        let mut file_glob_score: u32 = 0;
-        let mut file_tag_score: u32 = 0;
-        let mut concrete_score: u32 = 0;
-        let mut constitution_score: u32 = 0;
-        let mut is_strict_guardian = false;
-        let mut reasons: Vec<String> = Vec::new();
-
-        let pack_tags_lower: Vec<String> = pack
-            .domain_tags
-            .iter()
-            .map(|t| normalize_tag_token(t))
-            .filter(|t| !t.is_empty())
-            .collect();
-        let pack_sym_kw_lower: Vec<String> = pack
-            .symbol_keywords
-            .iter()
-            .map(|k| k.to_ascii_lowercase())
-            .filter(|k| !k.is_empty())
-            .collect();
-
-        // 1a. Direct changed-file `path_globs` matches (unaffected by `routing_guards`).
-        let mut non_glob_files: Vec<&String> = Vec::new();
-        for cf in changed_files {
-            if pack.path_globs.iter().any(|g| glob_matches_path(g, cf)) {
-                file_glob_score = file_glob_score
-                    .saturating_add(40)
-                    .min(MAX_FILE_GLOB_SCORE_PER_PACK);
-                reasons.push(format!("changed_path_glob:{cf}"));
-            } else {
-                non_glob_files.push(cf);
-            }
-        }
-
-        // Evaluate declarative `routing_guards` after computing `file_glob_score` (`ADR-0025` §4.1).
-        let suppression = evaluate_routing_guards(
-            pack.routing_guards.as_ref(),
-            file_glob_score,
+        if let Some(cand) = score_single_pack_candidate(
+            pack,
             changed_files,
+            one_hop_neighbors,
+            constitution,
             hint_raw,
             &hint_lower,
-            one_hop_neighbors,
-        );
-
-        // 1b. Changed-file path-segment tags (respecting `routing_guards` keyword suppression).
-        for cf in non_glob_files {
-            let cf_lower = cf.to_ascii_lowercase();
-            for tag in &pack_tags_lower {
-                if suppression.skips_token(tag) {
-                    continue;
-                }
-                if tag.len() >= 3 && cf_lower.split(['/', '_', '-', '.']).any(|seg| seg == tag) {
-                    file_tag_score = file_tag_score
-                        .saturating_add(18)
-                        .min(MAX_FILE_TAG_SCORE_PER_PACK);
-                    reasons.push(format!("changed_path_tag:{cf}:{tag}"));
-                    break;
-                }
-            }
-        }
-        concrete_score = concrete_score
-            .saturating_add(file_glob_score)
-            .saturating_add(file_tag_score);
-
-        // 2. `cortex_code.sqlite` 1..=3-hop SCIP symbol & neighbor file matches
-        for nb in one_hop_neighbors {
-            if nb.neighbor_file != "<external>"
-                && pack
-                    .path_globs
-                    .iter()
-                    .any(|g| glob_matches_path(g, &nb.neighbor_file))
-            {
-                concrete_score = concrete_score.saturating_add(25);
-                reasons.push(format!("scip_1hop_file:{}", nb.neighbor_file));
-            }
-
-            let sym_haystack_raw = format!(
-                "{} {} {}",
-                nb.neighbor_symbol, nb.neighbor_display_name, nb.changed_symbol
-            );
-            let sym_haystack_lower = sym_haystack_raw.to_ascii_lowercase();
-            for kw in &pack_sym_kw_lower {
-                if suppression.skips_token(kw) {
-                    continue;
-                }
-                if keyword_matches_haystack(&sym_haystack_raw, &sym_haystack_lower, kw.as_str()) {
-                    concrete_score = concrete_score.saturating_add(20);
-                    reasons.push(format!("scip_1hop_symbol:{kw}"));
-                    break;
-                }
-            }
-        }
-
-        // 3. Diff or summary hint keywords
-        if !hint_lower.is_empty() {
-            for tag in &pack_tags_lower {
-                if suppression.skips_token(tag) {
-                    continue;
-                }
-                if tag.len() >= 3 && keyword_matches_haystack(hint_raw, &hint_lower, tag.as_str()) {
-                    concrete_score = concrete_score.saturating_add(14);
-                    reasons.push(format!("context_tag:{tag}"));
-                }
-            }
-            for kw in &pack_sym_kw_lower {
-                if suppression.skips_token(kw) {
-                    continue;
-                }
-                if kw.len() >= 3 && keyword_matches_haystack(hint_raw, &hint_lower, kw.as_str()) {
-                    concrete_score = concrete_score.saturating_add(16);
-                    reasons.push(format!("context_symbol_kw:{kw}"));
-                }
-            }
-        }
-
-        // 4. `_genesis/constitution.yaml` `guardian_watch` & `:Axiom` alignment
-        for gw in &constitution.expertise_map.guardian_watch {
-            let gw_trimmed = gw.domain.trim();
-            let gw_lower = gw_trimmed.to_ascii_lowercase();
-            if gw_lower.is_empty() {
-                continue;
-            }
-            let domain_matches = pack.guardian_domains.iter().any(|gd| {
-                let gd_trimmed = gd.trim();
-                !gd_trimmed.is_empty()
-                    && (gd_trimmed.eq_ignore_ascii_case(gw_trimmed)
-                        || gw_lower.contains(&gd_trimmed.to_ascii_lowercase()))
-            }) || pack_tags_lower.iter().any(|t| {
-                t.len() >= 4 && keyword_matches_haystack(gw_trimmed, &gw_lower, t.as_str())
-            });
-            if domain_matches {
-                let boost = if gw.sensitivity.eq_ignore_ascii_case("STRICT") {
-                    is_strict_guardian = true;
-                    12
-                } else if gw.sensitivity.eq_ignore_ascii_case("HIGH") {
-                    8
-                } else {
-                    5
-                };
-                constitution_score = constitution_score.saturating_add(boost);
-                reasons.push(format!("guardian_watch:{}", gw.domain));
-            }
-        }
-
-        for ax in &constitution.axioms {
-            if pack
-                .axiom_refs
-                .iter()
-                .any(|ar| ar.eq_ignore_ascii_case(&ax.id))
-            {
-                let boost = ((ax.weight.clamp(0.0, 1.0)) * 6.0).round() as u32;
-                constitution_score = constitution_score.saturating_add(boost.max(1));
-                reasons.push(format!("axiom_ref:{}", ax.id));
-            }
-        }
-
-        let total_score = if has_explicit_context {
-            if concrete_score == 0 {
-                0
-            } else {
-                concrete_score.saturating_add(constitution_score)
-            }
-        } else {
-            constitution_score
-        };
-
-        if total_score > 0 {
-            reasons.dedup();
-            candidates.push((
-                total_score,
-                pack.priority,
-                is_strict_guardian,
-                RoutedPackSelection {
-                    pack_id: pack.pack_id.clone(),
-                    title: pack.title.clone(),
-                    priority: pack.priority,
-                    score: total_score,
-                    matched_reasons: reasons,
-                },
-            ));
+            has_explicit_context,
+        ) {
+            candidates.push(cand);
         }
     }
 

@@ -370,6 +370,7 @@ fn adr0025_list_and_verify_builtins_and_v1_smuggling_rejection() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn adr0025_multi_pack_install_lock_adr_guards_and_upgrade_preservation() {
     let tmp = TempDirGuard::new("multi_install_guards");
     let ws = tmp.path().join("ws");

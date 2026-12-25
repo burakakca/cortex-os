@@ -54,7 +54,7 @@ use crate::exit_codes::{
     POLICY_TAMPER_DETECTED, SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
 };
 use cortex_core::{
-    AstRuleViolation, CiPathClassification, DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES,
+    AstRuleViolation, DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES,
     DEFAULT_MIN_NORMALIZED_TOKENS, MIN_RENAME_JACCARD, MovedSymbolCandidate, POLICY_LOCK_FILENAME,
     PolicyLockfile, RepoPathPolicy, ScipAssertionViolation, Tier1AstDiffConfig,
     build_combined_sarif_log_with_metadata, collect_tier1_sarif_rule_metadata,
@@ -71,8 +71,11 @@ use policy_lock::{
     verify_required_axioms_on_workspace,
 };
 use protected::{
-    collect_gitignored_protected_paths_in_worktree_with_policy, read_nofollow_utf8_file,
-    scan_added_suppression_lines, verify_policy_dir_no_intermediate_symlink, write_sarif_checked,
+    classify_diff_tamper_paths, collect_diff_quarantine_warnings,
+    collect_gitignored_protected_paths_in_worktree_with_policy, collect_unborn_quarantine_warnings,
+    format_suppression_bypass_error, read_nofollow_utf8_file, scan_added_suppression_lines,
+    scan_unborn_worktree_suppressions, verify_policy_dir_no_intermediate_symlink,
+    write_sarif_checked,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -491,24 +494,12 @@ fn execute_unborn_head_ci_check(
     report.custom_tier2a_audit_paths = custom_tier2a_audit.into_iter().collect();
 
     if !opts.policy_approved {
-        for rel in &worktree_files {
-            if is_pr_frontmatter_quarantine_md_path(rel) {
-                match read_nofollow_utf8_file(&opts.workspace.join(rel), MAX_CI_SOURCE_BLOB_BYTES) {
-                    Ok(md_blob) => {
-                        if markdown_asserts_human_verified(&md_blob) {
-                            report.provisional_quarantine_warnings.push(format!(
-                                "PROVISIONAL_QUARANTINE: External PR frontmatter `epistemic_status: HUMAN_VERIFIED` in `{rel}` downgraded to `PROVISIONAL` quarantine"
-                            ));
-                        }
-                    }
-                    Err(_) => {
-                        report.provisional_quarantine_warnings.push(format!(
-                            "PROVISIONAL_QUARANTINE: Non-regular or unscannable ADR/decision markdown `{rel}` forced into `PROVISIONAL` quarantine"
-                        ));
-                    }
-                }
-            }
-        }
+        report
+            .provisional_quarantine_warnings
+            .extend(collect_unborn_quarantine_warnings(
+                &opts.workspace,
+                &worktree_files,
+            ));
     }
 
     if !report.tampered_paths.is_empty() && !opts.policy_approved {
@@ -525,68 +516,20 @@ fn execute_unborn_head_ci_check(
     // Scan staged + untracked worktree files for inline suppression directives (`L14`), using the
     // full stateful multiline comment/string scanner so multiline block comments are caught and
     // multiline raw/triple-quoted string literals are spared.
-    let mut suppression_hits = Vec::new();
-    for rel in &worktree_files {
-        if crate::harnesses::guard_core::is_suppression_exempt_non_code_path(rel, &opts.workspace) {
-            continue;
-        }
-        if let Ok(src) = read_nofollow_utf8_file(&opts.workspace.join(rel), MAX_CI_SOURCE_BLOB_BYTES)
-            && cortex_core::suppression_scan::text_has_inline_suppression_comment_for_path(rel, &src)
-        {
-            let before = suppression_hits.len();
-            for raw_line in src.lines() {
-                if cortex_core::suppression_scan::line_has_inline_suppression_comment_for_path(
-                    rel, raw_line,
-                ) {
-                    suppression_hits.push(AddedSuppressionHit {
-                        file_path: rel.clone(),
-                        added_line: raw_line.trim().to_string(),
-                    });
-                }
-            }
-            if suppression_hits.len() == before {
-                let tok_cx = concat!("cortex", "-ignore");
-                let tok_ag = concat!("ast-grep", "-ignore");
-                let matched_line = src
-                    .lines()
-                    .find(|l| {
-                        let lo = l.to_ascii_lowercase();
-                        lo.contains(tok_cx) || lo.contains(tok_ag)
-                    })
-                    .unwrap_or("<multiline block-comment suppression>")
-                    .trim()
-                    .to_string();
-                suppression_hits.push(AddedSuppressionHit {
-                    file_path: rel.clone(),
-                    added_line: matched_line,
-                });
-            }
-        }
-    }
-    report.added_suppressions = suppression_hits;
+    report.added_suppressions =
+        scan_unborn_worktree_suppressions(&opts.workspace, &worktree_files);
     let lock_forbids_suppressions = unborn_lock
         .as_ref()
         .is_some_and(|lock| !lock.effective_controls.allow_inline_suppressions);
     if !report.added_suppressions.is_empty()
         && (!opts.suppression_approved || lock_forbids_suppressions)
     {
-        let preview: Vec<String> = report
-            .added_suppressions
-            .iter()
-            .take(5)
-            .map(|h| format!("{}: +{}", h.file_path, h.added_line))
-            .collect();
-        let detail = if lock_forbids_suppressions && opts.suppression_approved {
-            format!(
-                "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: policy.lock.json sets `allow_inline_suppressions: false`, rejecting `--suppression-approved` bypass on: [{}]",
-                preview.join("; ")
-            )
-        } else {
-            format!(
-                "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: Inline suppression comment(s) detected on unborn HEAD without `--suppression-approved`: [{}]",
-                preview.join("; ")
-            )
-        };
+        let detail = format_suppression_bypass_error(
+            &report.added_suppressions,
+            lock_forbids_suppressions,
+            opts.suppression_approved,
+            "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: Inline suppression comment(s) detected on unborn HEAD without `--suppression-approved`",
+        );
         return report.fail_with(
             SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
             CanonicalExitCode::SuppressionBypassRequiresApproval.symbol(),
@@ -1210,18 +1153,8 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         }
     }
 
-    let mut custom_tier2a_audit: BTreeSet<String> = BTreeSet::new();
-    for p in &touched_paths_for_tamper {
-        match is_ci_protected_tamper_path_with_policy(p, &base_repo_policy) {
-            CiPathClassification::HardTamper => {
-                tampered.insert(p.clone());
-            }
-            CiPathClassification::CustomTier2aAudit => {
-                custom_tier2a_audit.insert(p.clone());
-            }
-            CiPathClassification::Allowed => {}
-        }
-    }
+    let mut custom_tier2a_audit =
+        classify_diff_tamper_paths(&touched_paths_for_tamper, &base_repo_policy, &mut tampered);
 
     let mut gitignored_hard_hits: BTreeSet<String> = BTreeSet::new();
     if head_is_tree && !opts.skip_worktree_ignored_probe {
@@ -1240,25 +1173,13 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     // 2. Check unapproved PR `.md` (`_cortex/decisions/*.md`, `docs/adr/*.md`) asserting
     //    `epistemic_status: HUMAN_VERIFIED` -> emit `PROVISIONAL` downgrade quarantine warning!
     if !opts.policy_approved {
-        for head_path in &changed_head_paths {
-            if is_pr_frontmatter_quarantine_md_path(head_path) {
-                match batch_reader.inspect_blob(&head_oid, head_path, MAX_CI_SOURCE_BLOB_BYTES) {
-                    GitTreeBlobOutcome::RegularUtf8(md_blob) => {
-                        if markdown_asserts_human_verified(&md_blob) {
-                            report.provisional_quarantine_warnings.push(format!(
-                                "PROVISIONAL_QUARANTINE: External PR frontmatter `epistemic_status: HUMAN_VERIFIED` in `{head_path}` downgraded to `PROVISIONAL` quarantine"
-                            ));
-                        }
-                    }
-                    GitTreeBlobOutcome::Missing => {}
-                    _ => {
-                        report.provisional_quarantine_warnings.push(format!(
-                            "PROVISIONAL_QUARANTINE: Non-regular or unscannable ADR/decision markdown `{head_path}` forced into `PROVISIONAL` quarantine"
-                        ));
-                    }
-                }
-            }
-        }
+        report
+            .provisional_quarantine_warnings
+            .extend(collect_diff_quarantine_warnings(
+                &mut batch_reader,
+                &head_oid,
+                &changed_head_paths,
+            ));
     }
 
     // 2b. `H6` / `ADR-0011`: Enforce monotonic `PolicyControls` ratchet + 2-step `parent_controls_floor`
@@ -1349,23 +1270,12 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     if !report.added_suppressions.is_empty()
         && (!opts.suppression_approved || lock_forbids_suppressions)
     {
-        let preview: Vec<String> = report
-            .added_suppressions
-            .iter()
-            .take(5)
-            .map(|h| format!("{}: +{}", h.file_path, h.added_line))
-            .collect();
-        let detail = if lock_forbids_suppressions && opts.suppression_approved {
-            format!(
-                "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: policy.lock.json sets `allow_inline_suppressions: false`, rejecting `--suppression-approved` bypass on: [{}]",
-                preview.join("; ")
-            )
-        } else {
-            format!(
-                "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: Newly added inline suppression comment(s) detected in diff without `--suppression-approved`: [{}]",
-                preview.join("; ")
-            )
-        };
+        let detail = format_suppression_bypass_error(
+            &report.added_suppressions,
+            lock_forbids_suppressions,
+            opts.suppression_approved,
+            "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: Newly added inline suppression comment(s) detected in diff without `--suppression-approved`",
+        );
         return report.fail_with(
             SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
             CanonicalExitCode::SuppressionBypassRequiresApproval.symbol(),

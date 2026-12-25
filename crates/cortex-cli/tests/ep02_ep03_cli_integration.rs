@@ -165,6 +165,7 @@ fn ac_03_1_calibrate_cli_twelve_dilemmas_and_missing_constitution_fallback() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     let tmp = ScopedShortTempDir::new("mcp");
     let repo_dir = tmp.path().join("repo");

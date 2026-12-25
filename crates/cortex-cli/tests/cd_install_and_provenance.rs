@@ -1082,6 +1082,7 @@ fn run_macos_signing_script(
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn release_yml_macos_signing_and_notarization_invariants() {
     let raw_yaml =
         fs::read_to_string(release_workflow_path()).expect("read .github/workflows/release.yml");

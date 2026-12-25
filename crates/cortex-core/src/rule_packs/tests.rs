@@ -397,6 +397,7 @@ fn all_curated_builtin_starter_packs_verify_cleanly_with_zero_adr_warnings() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn multi_pack_install_adr_lock_overwrite_rollback_and_uninstall_lifecycle() {
     let ws = unique_tmp_dir("lifecycle");
     let rules_dir = ws.join(".cortex/rules");

@@ -266,6 +266,7 @@ fn serve_detach_and_stop_cli_enforce_flags_headless_tty_subagent_and_tamper_gate
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn detached_daemon_spawns_isolated_scrubbed_session_replaces_without_flock_race_and_stops() {
     let root = short_tmp_root("detach-e2e");
     let ch = root.join("ch");

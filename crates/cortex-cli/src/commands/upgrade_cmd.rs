@@ -30,13 +30,14 @@ use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use crate::upgrade::{
-    HumanApproval, UpgradeOptions, adopt_workspace_verified, apply_upgrade_verified,
-    ensure_daemon_socket_not_listening, plan_upgrade, resolve_merge_verified,
-    rollback_upgrade_verified,
+    HumanApproval, ResolveMode, UpgradeOptions, adopt_workspace_verified,
+    apply_upgrade_verified, ensure_daemon_socket_not_listening, plan_upgrade,
+    resolve_merge_verified, rollback_upgrade_verified,
 };
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn prompt_major_version_on_tty(from_ver: &str, to_ver: &str) -> Result<String, String> {
@@ -79,32 +80,26 @@ fn prompt_major_version_on_tty(from_ver: &str, to_ver: &str) -> Result<String, S
     }
 }
 
-pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
-    // 1. ALWAYS block agent/subagent ancestry (`EXIT 78`), including `--dry-run`.
-    if let Err(msg) = ensure_human_non_subagent_process("cortex upgrade") {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-
+fn validate_upgrade_cli_flags(args: &UpgradeArgs) -> Result<Option<ResolveMode>, ExitCode> {
     if args.adopt && args.rollback.is_some() {
         eprintln!("cortex upgrade: `--adopt` and `--rollback` cannot be combined");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
     if args.adopt && args.restart_service {
         eprintln!("cortex upgrade: `--adopt` and `--restart-service` cannot be combined");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
     if args.refresh_service_unit && !args.restart_service {
         eprintln!("cortex upgrade: `--refresh-service-unit` requires `--restart-service`");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
     if args.refresh_service_unit && (args.adopt || args.resolve.is_some()) {
         eprintln!("cortex upgrade: `--refresh-service-unit` cannot be combined with `--adopt` or `--resolve`");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
     if args.backup_db && args.skip_db {
         eprintln!("cortex upgrade: `--backup-db` and `--skip-db` cannot be combined");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
     let resolve_mode = match parse_resolve_mode_flags(
         args.resolve.is_some(),
@@ -115,13 +110,179 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
         Ok(m) => m,
         Err(msg) => {
             eprintln!("cortex upgrade: {msg}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
         }
     };
-    if args.resolve.is_some() && (args.adopt || args.rollback.is_some() || args.restart_service || args.dry_run) {
+    if args.resolve.is_some()
+        && (args.adopt || args.rollback.is_some() || args.restart_service || args.dry_run)
+    {
         eprintln!("cortex upgrade: `--resolve` cannot be combined with `--adopt`, `--rollback`, `--restart-service`, or `--dry-run`");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     }
+    Ok(resolve_mode)
+}
+
+fn prepare_upgrade_restart_pre_pin(
+    opts: &UpgradeOptions,
+    ws: &Path,
+    adopt: bool,
+    is_rollback: bool,
+    restart_service: bool,
+    refresh_service_unit: bool,
+) -> Result<(Option<PathBuf>, Option<UpgradeRestartPlan>), ExitCode> {
+    if !adopt && restart_service {
+        let Some(home_dir) = resolve_home_dir_opt() else {
+            eprintln!("cortex upgrade --restart-service: HOME environment variable is unset");
+            return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+        };
+        let sock = opts.effective_socket_path();
+        let rp = match inspect_upgrade_restart_plan_with_refresh(
+            ServicePlatform::current(),
+            &home_dir,
+            &opts.cortex_home,
+            &sock,
+            ws,
+            is_rollback,
+            None,
+            refresh_service_unit,
+        ) {
+            Ok(rp) => rp,
+            Err(msg) => {
+                eprintln!("cortex upgrade --restart-service failed: {msg}");
+                return Err(ExitCode::from(classify_restart_plan_err(&msg)));
+            }
+        };
+        if let Err(err) = validate_upgrade_restart_pre_pin(&rp, &sock) {
+            eprintln!("cortex upgrade --restart-service failed: {err}");
+            return Err(ExitCode::from(err.exit_code()));
+        }
+        if let Some(ref warn) = rp.unit_bin_warning {
+            eprintln!("warning: {warn}");
+        }
+        if let Some(ref code) = rp.hello_probe.mismatch_code {
+            eprintln!(
+                "note: live daemon HELLO reported `{code}`; `--restart-service` will stop and restart the service cleanly"
+            );
+        }
+        return Ok((Some(home_dir), Some(rp)));
+    }
+    if !adopt
+        && let Err(err) = preflight_daemon_not_listening_before_tty(opts)
+    {
+        let prefix = if is_rollback {
+            "cortex upgrade --rollback failed"
+        } else {
+            "cortex upgrade failed"
+        };
+        eprintln!("{prefix}: {err}");
+        return Err(ExitCode::from(err.exit_code()));
+    }
+    Ok((None, None))
+}
+
+fn run_upgrade_resolve_cli(
+    opts: &UpgradeOptions,
+    ws: &Path,
+    rel_target: &str,
+    mode: ResolveMode,
+    json: bool,
+) -> ExitCode {
+    let target_summary = format!("{} (resolve {} -> {})", ws.display(), rel_target, mode.as_str());
+    let verified_channel = match verify_human_tty_presence_for_db(
+        "cortex upgrade",
+        &target_summary,
+        opts.db_override.as_deref(),
+        false,
+    ) {
+        Ok(ch) => ch,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    let approval = HumanApproval::verified_tty(verified_channel);
+    match resolve_merge_verified(opts, rel_target, mode, approval) {
+        Ok(report) => {
+            print_resolve_report(ws, &report, json);
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => {
+            eprintln!("cortex upgrade --resolve failed: {err}");
+            ExitCode::from(err.exit_code())
+        }
+    }
+}
+
+fn run_upgrade_adopt_cli(
+    opts: &UpgradeOptions,
+    ws: &Path,
+    approval: HumanApproval,
+    json: bool,
+) -> ExitCode {
+    match adopt_workspace_verified(opts, approval) {
+        Ok(report) => {
+            if json {
+                if let Ok(s) = serde_json::to_string_pretty(&report) {
+                    println!("{s}");
+                }
+            } else {
+                println!(
+                    "cortex upgrade --adopt: wrote {} ({} managed entries, {} user data paths preserved)",
+                    report.manifest_path.display(),
+                    report.adopted_entries.len(),
+                    report.preserved_user_data.len()
+                );
+                if let Some(ref git_cmd) = report.git_commit_guidance
+                    && !git_cmd.is_empty()
+                {
+                    let adapted = format_commit_guidance_for_workspace(ws, git_cmd);
+                    println!("next step (commit protected files so Stop hook stays clean):");
+                    println!("  {adapted}");
+                }
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => {
+            eprintln!("cortex upgrade --adopt failed: {err}");
+            ExitCode::from(err.exit_code())
+        }
+    }
+}
+
+fn format_upgrade_action_desc(
+    adopt: bool,
+    is_rollback: bool,
+    restart_service: bool,
+    refresh_service_unit: bool,
+) -> &'static str {
+    if adopt {
+        "adopt"
+    } else if is_rollback && restart_service && refresh_service_unit {
+        "rollback + restart service + refresh service unit"
+    } else if is_rollback && restart_service {
+        "rollback + restart service"
+    } else if is_rollback {
+        "rollback"
+    } else if restart_service && refresh_service_unit {
+        "apply + restart service + refresh service unit"
+    } else if restart_service {
+        "apply + restart service"
+    } else {
+        "apply"
+    }
+}
+
+pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
+    // 1. ALWAYS block agent/subagent ancestry (`EXIT 78`), including `--dry-run`.
+    if let Err(msg) = ensure_human_non_subagent_process("cortex upgrade") {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
+    let resolve_mode = match validate_upgrade_cli_flags(&args) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
 
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
@@ -145,39 +306,17 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
     } else {
         None
     };
-    opts.profile_overrides.pin_bin = match resolve_pin_bin_upgrade_override(args.pin_bin, args.no_pin_bin) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("cortex upgrade: {msg}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-
-    if let (Some(rel_target), Some(mode)) = (args.resolve, resolve_mode) {
-        let target_summary = format!("{} (resolve {} -> {})", ws.display(), rel_target, mode.as_str());
-        let verified_channel = match verify_human_tty_presence_for_db(
-            "cortex upgrade",
-            &target_summary,
-            opts.db_override.as_deref(),
-            false,
-        ) {
-            Ok(ch) => ch,
+    opts.profile_overrides.pin_bin =
+        match resolve_pin_bin_upgrade_override(args.pin_bin, args.no_pin_bin) {
+            Ok(p) => p,
             Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                eprintln!("cortex upgrade: {msg}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
             }
         };
-        let approval = HumanApproval::verified_tty(verified_channel);
-        return match resolve_merge_verified(&opts, &rel_target, mode, approval) {
-            Ok(report) => {
-                print_resolve_report(&ws, &report, args.json);
-                ExitCode::from(EXIT_OK)
-            }
-            Err(err) => {
-                eprintln!("cortex upgrade --resolve failed: {err}");
-                ExitCode::from(err.exit_code())
-            }
-        };
+
+    if let (Some(rel_target), Some(mode)) = (args.resolve.as_deref(), resolve_mode) {
+        return run_upgrade_resolve_cli(&opts, &ws, rel_target, mode, args.json);
     }
 
     // 2. Strictly read-only `--dry-run` paths (writes ZERO files).
@@ -193,75 +332,26 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
         );
     }
 
-    // 2b. Fail-fast active-daemon / restart-service pre-PIN guard BEFORE `/dev/tty` 4-digit PIN (`DF-12`).
-    let mut restart_home_dir = None;
-    let mutating_restart_plan = if !args.adopt && args.restart_service {
-        let Some(home_dir) = resolve_home_dir_opt() else {
-            eprintln!("cortex upgrade --restart-service: HOME environment variable is unset");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        };
-        let sock = opts.effective_socket_path();
-        let rp = match inspect_upgrade_restart_plan_with_refresh(
-            ServicePlatform::current(),
-            &home_dir,
-            &opts.cortex_home,
-            &sock,
-            &ws,
-            args.rollback.is_some(),
-            None,
-            args.refresh_service_unit,
-        ) {
-            Ok(rp) => rp,
-            Err(msg) => {
-                eprintln!("cortex upgrade --restart-service failed: {msg}");
-                return ExitCode::from(classify_restart_plan_err(&msg));
-            }
-        };
-        if let Err(err) = validate_upgrade_restart_pre_pin(&rp, &sock) {
-            eprintln!("cortex upgrade --restart-service failed: {err}");
-            return ExitCode::from(err.exit_code());
-        }
-        if let Some(ref warn) = rp.unit_bin_warning {
-            eprintln!("warning: {warn}");
-        }
-        if let Some(ref code) = rp.hello_probe.mismatch_code {
-            eprintln!(
-                "note: live daemon HELLO reported `{code}`; `--restart-service` will stop and restart the service cleanly"
-            );
-        }
-        restart_home_dir = Some(home_dir);
-        Some(rp)
-    } else {
-        if !args.adopt
-            && let Err(err) = preflight_daemon_not_listening_before_tty(&opts)
-        {
-            let prefix = if args.rollback.is_some() {
-                "cortex upgrade --rollback failed"
-            } else {
-                "cortex upgrade failed"
-            };
-            eprintln!("{prefix}: {err}");
-            return ExitCode::from(err.exit_code());
-        }
-        None
+    // 2b. Fail-fast active-daemon / restart-service pre-PIN guard BEFORE `/dev/tty` 4-digit PIN.
+    let (restart_home_dir, mutating_restart_plan) = match prepare_upgrade_restart_pre_pin(
+        &opts,
+        &ws,
+        args.adopt,
+        args.rollback.is_some(),
+        args.restart_service,
+        args.refresh_service_unit,
+    ) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
 
     // 3. Mutating modes (`apply`, `--adopt`, `--rollback`) STRICTLY require real `/dev/tty` approval (`EXIT 78`).
-    let action_desc = if args.adopt {
-        "adopt"
-    } else if args.rollback.is_some() && args.restart_service && args.refresh_service_unit {
-        "rollback + restart service + refresh service unit"
-    } else if args.rollback.is_some() && args.restart_service {
-        "rollback + restart service"
-    } else if args.rollback.is_some() {
-        "rollback"
-    } else if args.restart_service && args.refresh_service_unit {
-        "apply + restart service + refresh service unit"
-    } else if args.restart_service {
-        "apply + restart service"
-    } else {
-        "apply"
-    };
+    let action_desc = format_upgrade_action_desc(
+        args.adopt,
+        args.rollback.is_some(),
+        args.restart_service,
+        args.refresh_service_unit,
+    );
     let target_summary = format!("{} ({})", ws.display(), action_desc);
     let verified_channel = match verify_human_tty_presence_for_db(
         "cortex upgrade",
@@ -278,34 +368,7 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
     let approval = HumanApproval::verified_tty(verified_channel);
 
     if args.adopt {
-        return match adopt_workspace_verified(&opts, approval) {
-            Ok(report) => {
-                if args.json {
-                    if let Ok(s) = serde_json::to_string_pretty(&report) {
-                        println!("{s}");
-                    }
-                } else {
-                    println!(
-                        "cortex upgrade --adopt: wrote {} ({} managed entries, {} user data paths preserved)",
-                        report.manifest_path.display(),
-                        report.adopted_entries.len(),
-                        report.preserved_user_data.len()
-                    );
-                    if let Some(ref git_cmd) = report.git_commit_guidance
-                        && !git_cmd.is_empty()
-                    {
-                        let adapted = format_commit_guidance_for_workspace(&ws, git_cmd);
-                        println!("next step (commit protected files so Stop hook stays clean):");
-                        println!("  {adapted}");
-                    }
-                }
-                ExitCode::from(EXIT_OK)
-            }
-            Err(err) => {
-                eprintln!("cortex upgrade --adopt failed: {err}");
-                ExitCode::from(err.exit_code())
-            }
-        };
+        return run_upgrade_adopt_cli(&opts, &ws, approval, args.json);
     }
 
     // 3b. Major upgrade confirmation MUST run BEFORE stopping a running OS service so aborting leaves daemon live.

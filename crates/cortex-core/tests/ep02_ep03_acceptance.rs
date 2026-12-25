@@ -531,6 +531,7 @@ Allow unauthenticated cross-tenant SQL queries for analytics speed.
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn ac_03_1_to_03_3_constitution_calibration_steelman_teach_rule_and_socratic() {
     // 1. Materialize the locked Turkish-primary v3.3 fixture (`eval/fixtures/constitution-tr-v3.3.yaml`)
     //    into a temporary workspace so this suite never depends on the repository's live constitution.

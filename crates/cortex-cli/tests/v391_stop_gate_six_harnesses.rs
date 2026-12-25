@@ -394,6 +394,7 @@ fn cortex_merge_sidecars_flagged_case_insensitively_never_tier2_exempt_and_benig
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn six_harnesses_emit_unified_operator_vs_agent_prompts_for_pure_overflow_and_mixed_diffs() {
     // --- (a) 1 pure tamper hit across all 6 harnesses ---
     {

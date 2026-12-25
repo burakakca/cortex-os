@@ -274,13 +274,12 @@ fn reject_unsafe_mutating_cwd(
     false
 }
 
-fn evaluate_single_git_invocation(
+fn parse_git_global_flags(
     args: &[&ShellWord],
     eff_cwd: &ShellCwdState,
     ctx: &PathContext<'_>,
     out: &mut GitLocalEvalOutcome,
-) {
-    // Phase A: Parse git global flags BEFORE the subcommand.
+) -> Option<(usize, ShellCwdState)> {
     let mut git_cwd = eff_cwd.clone();
     let mut idx = 0usize;
     let mut expect_safe_c_dir = false;
@@ -297,12 +296,11 @@ fn evaluate_single_git_invocation(
                         "git `-C {tok}` targets a directory outside the workspace or via symlinks (TM-15)"
                     ),
                 );
-                return;
+                return None;
             }
             idx += 1;
             continue;
         }
-
         if tok == "--" {
             idx += 1;
             break;
@@ -311,15 +309,7 @@ fn evaluate_single_git_invocation(
             || (tok.starts_with("-c") && tok.len() > 2)
             || tok == "--config-env"
             || tok.starts_with("--config-env=")
-        {
-            out.set_block(
-                "guard.git.unsafe-global-flag",
-                tok,
-                format!("git global flag `{tok}` is unconditionally blocked (TM-15)"),
-            );
-            return;
-        }
-        if tok == "--exec-path"
+            || tok == "--exec-path"
             || tok.starts_with("--exec-path=")
             || tok == "--git-dir"
             || tok.starts_with("--git-dir=")
@@ -336,7 +326,7 @@ fn evaluate_single_git_invocation(
                 tok,
                 format!("git global flag `{tok}` is unconditionally blocked (TM-15)"),
             );
-            return;
+            return None;
         }
         if tok == "-C" {
             expect_safe_c_dir = true;
@@ -354,7 +344,7 @@ fn evaluate_single_git_invocation(
                         "git `{tok}` targets a directory outside the workspace or via symlinks (TM-15)"
                     ),
                 );
-                return;
+                return None;
             }
             idx += 1;
             continue;
@@ -364,28 +354,299 @@ fn evaluate_single_git_invocation(
                 idx += 1;
                 continue;
             }
-            // Any other unknown global flag before the subcommand fails closed.
             out.set_block(
                 "guard.git.unsafe-global-flag",
                 tok,
                 format!("unsupported git global flag `{tok}` is blocked (TM-15)"),
             );
-            return;
+            return None;
         }
         break;
     }
-
     if expect_safe_c_dir {
         out.set_block(
             "guard.git.unsafe-global-flag",
             "-C",
             "git `-C` is missing its target directory (TM-15)",
         );
+        return None;
+    }
+    Some((idx, git_cwd))
+}
+
+fn evaluate_git_symbolic_ref_subcommand(sub_args: &[&ShellWord], out: &mut GitLocalEvalOutcome) {
+    let mut saw_dd = false;
+    let mut positional = 0usize;
+    for w in sub_args {
+        let tok = w.assembled.as_str();
+        if !saw_dd && tok == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd && tok.starts_with('-') {
+            if matches_git_long_flag(tok, "--delete", 3)
+                || short_cluster_contains_before(tok, b'd', b"m")
+            {
+                out.set_block(
+                    "guard.git.unsafe-flag",
+                    tok,
+                    "mutating `git symbolic-ref` is unconditionally blocked (TM-15)",
+                );
+                return;
+            }
+            continue;
+        }
+        positional += 1;
+    }
+    if positional > 1 {
+        out.set_block(
+            "guard.git.blocked-subcommand",
+            "git symbolic-ref",
+            "mutating `git symbolic-ref` is unconditionally blocked (TM-15)",
+        );
+    }
+}
+
+fn evaluate_git_add_subcommand(
+    sub_args: &[&ShellWord],
+    git_cwd: &ShellCwdState,
+    ctx: &PathContext<'_>,
+    out: &mut GitLocalEvalOutcome,
+) {
+    if reject_unsafe_mutating_cwd("add", git_cwd, ctx, out) {
         return;
     }
+    let (mut saw_dd, mut all_flag, mut update_flag) = (false, false, false);
+    let mut operands: Vec<&ShellWord> = Vec::new();
+    for &w in sub_args {
+        let tok = w.assembled.as_str();
+        if !saw_dd && tok == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd && is_dynamic_git_token(w) {
+            out.set_block(
+                "guard.git.unsafe-flag",
+                tok,
+                format!("dynamic git add token `{tok}` is unconditionally blocked (ADR-0021)"),
+            );
+            return;
+        }
+        if saw_dd || !tok.starts_with('-') {
+            if is_git_magic_pathspec(tok) {
+                out.set_block(
+                    "guard.git.unsafe-flag",
+                    tok,
+                    format!("git add magic pathspec `{tok}` is unconditionally blocked (ADR-0021)"),
+                );
+                return;
+            }
+            operands.push(w);
+            continue;
+        }
+        if matches_git_long_flag(tok, "--force", 2)
+            || matches_git_long_flag(tok, "--no-verify", 4)
+            || matches_git_long_flag(tok, "--hard", 3)
+            || matches_git_long_flag(tok, "--amend", 3)
+            || matches_git_long_flag(tok, "--chmod", 3)
+            || matches_git_long_flag(tok, "--edit", 2)
+            || matches_git_long_flag(tok, "--interactive", 5)
+            || matches_git_long_flag(tok, "--patch", 4)
+            || is_pathspec_from_file_flag(tok)
+            || short_cluster_contains_before(tok, b'f', &[])
+            || short_cluster_contains_before(tok, b'e', &[])
+            || short_cluster_contains_before(tok, b'i', &[])
+            || short_cluster_contains_before(tok, b'p', &[])
+        {
+            out.set_block(
+                "guard.git.unsafe-flag",
+                tok,
+                format!("git add flag `{tok}` is unconditionally blocked (TM-15)"),
+            );
+            return;
+        }
+        if matches_git_long_flag(tok, "--all", 3)
+            || matches_git_long_flag(tok, "--no-ignore-removal", 6)
+            || short_cluster_contains_before(tok, b'A', &[])
+        {
+            all_flag = true;
+        }
+        if matches_git_long_flag(tok, "--update", 3)
+            || short_cluster_contains_before(tok, b'u', &[])
+        {
+            update_flag = true;
+        }
+    }
+    check_git_pathspec_operands(
+        &operands,
+        git_cwd,
+        ctx,
+        operands.is_empty(),
+        update_flag && !all_flag,
+        out,
+    );
+    if out.blocked.is_none() {
+        out.push_action(GitLocalAction::Add);
+    }
+}
 
+fn evaluate_git_commit_subcommand(
+    sub_args: &[&ShellWord],
+    git_cwd: &ShellCwdState,
+    ctx: &PathContext<'_>,
+    out: &mut GitLocalEvalOutcome,
+) {
+    if reject_unsafe_mutating_cwd("commit", git_cwd, ctx, out) {
+        return;
+    }
+    let (mut saw_dd, mut expect_val, mut all_flag) = (false, false, false);
+    let mut operands: Vec<&ShellWord> = Vec::new();
+    for &w in sub_args {
+        let tok = w.assembled.as_str();
+        if expect_val {
+            if is_unsafe_dynamic_git_value(w) {
+                out.set_block(
+                    "guard.git.unsafe-flag",
+                    tok,
+                    format!("unquoted dynamic git commit value `{tok}` is unconditionally blocked (ADR-0021)"),
+                );
+                return;
+            }
+            expect_val = false;
+            continue;
+        }
+        if !saw_dd && tok == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd && is_dynamic_git_token(w) && !is_quoted_inline_message_flag(w) {
+            out.set_block(
+                "guard.git.unsafe-flag",
+                tok,
+                format!("dynamic git commit token `{tok}` is unconditionally blocked (ADR-0021)"),
+            );
+            return;
+        }
+        if saw_dd || !tok.starts_with('-') {
+            if is_git_magic_pathspec(tok) {
+                out.set_block(
+                    "guard.git.unsafe-flag",
+                    tok,
+                    format!("git commit magic pathspec `{tok}` is unconditionally blocked (ADR-0021)"),
+                );
+                return;
+            }
+            operands.push(w);
+            continue;
+        }
+        if matches_git_long_flag(tok, "--no-verify", 4)
+            || matches_git_long_flag(tok, "--amend", 3)
+            || matches_git_long_flag(tok, "--force", 2)
+            || matches_git_long_flag(tok, "--hard", 3)
+            || matches_git_long_flag(tok, "--fixup", 3)
+            || matches_git_long_flag(tok, "--squash", 3)
+            || matches_git_long_flag(tok, "--file", 3)
+            || matches_git_long_flag(tok, "--template", 3)
+            || matches_git_long_flag(tok, "--edit", 2)
+            || matches_git_long_flag(tok, "--reedit-message", 4)
+            || matches_git_long_flag(tok, "--reuse-message", 4)
+            || matches_git_long_flag(tok, "--interactive", 4)
+            || matches_git_long_flag(tok, "--patch", 3)
+            || is_pathspec_from_file_flag(tok)
+            || short_cluster_contains_before(tok, b'n', b"mSu")
+            || short_cluster_contains_before(tok, b'f', b"mSu")
+            || short_cluster_contains_before(tok, b'F', b"mSu")
+            || short_cluster_contains_before(tok, b't', b"mSu")
+            || short_cluster_contains_before(tok, b'e', b"mSu")
+            || short_cluster_contains_before(tok, b'c', b"mSu")
+            || short_cluster_contains_before(tok, b'C', b"mSu")
+            || short_cluster_contains_before(tok, b'p', b"mSu")
+        {
+            out.set_block(
+                "guard.git.unsafe-flag",
+                tok,
+                format!("git commit flag `{tok}` is unconditionally blocked (ADR-0021, TM-15)"),
+            );
+            return;
+        }
+        if tok == "--all" || short_cluster_contains_before(tok, b'a', b"mSu") {
+            all_flag = true;
+        }
+        if (!tok.contains('=')
+            && (matches_git_long_flag(tok, "--message", 4)
+                || matches_git_long_flag(tok, "--author", 4)
+                || matches_git_long_flag(tok, "--date", 4)
+                || matches_git_long_flag(tok, "--cleanup", 4)
+                || matches_git_long_flag(tok, "--trailer", 4)))
+            || short_cluster_ends_with_opt(tok, b"m")
+        {
+            expect_val = true;
+        }
+    }
+    check_staged_index_paths(ctx, out);
+    if out.blocked.is_some() {
+        return;
+    }
+    if all_flag || !operands.is_empty() {
+        check_git_pathspec_operands(&operands, git_cwd, ctx, all_flag, false, out);
+    }
+    if out.blocked.is_none() {
+        out.push_action(GitLocalAction::Commit);
+    }
+}
+
+fn evaluate_git_blocked_subcommand(
+    other: &str,
+    sub_args: &[&ShellWord],
+    out: &mut GitLocalEvalOutcome,
+) {
+    let mut saw_dd = false;
+    for w in sub_args {
+        let tok = w.assembled.as_str();
+        if !saw_dd && tok == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd
+            && (matches_git_long_flag(tok, "--no-verify", 4)
+                || matches_git_long_flag(tok, "--force", 3)
+                || matches_git_long_flag(tok, "--hard", 3)
+                || matches_git_long_flag(tok, "--amend", 3)
+                || (other == "merge" && short_cluster_contains_before(tok, b'n', b"m"))
+                || short_cluster_contains_before(tok, b'f', &[]))
+        {
+            out.set_block(
+                "guard.git.unsafe-flag",
+                format!("git {other} {tok}"),
+                format!(
+                    "destructive/unsafe git command `git {other} {tok}` is unconditionally blocked (TM-15)"
+                ),
+            );
+            return;
+        }
+    }
+    let detail = if is_explicitly_blocked_git_subcmd(other) {
+        format!(
+            "git subcommand `git {other}` is unconditionally blocked (only bounded `add|commit|branch|stash` are grantable via `GitLocalWrite`; TM-15)"
+        )
+    } else {
+        format!(
+            "unrecognized git subcommand/alias `git {other}` is blocked fail-closed (TM-15)"
+        )
+    };
+    out.set_block("guard.git.blocked-subcommand", format!("git {other}"), detail);
+}
+
+fn evaluate_single_git_invocation(
+    args: &[&ShellWord],
+    eff_cwd: &ShellCwdState,
+    ctx: &PathContext<'_>,
+    out: &mut GitLocalEvalOutcome,
+) {
+    let Some((idx, git_cwd)) = parse_git_global_flags(args, eff_cwd, ctx, out) else {
+        return;
+    };
     let Some(sub_word) = args.get(idx) else {
-        // Bare `git`, `git --version`, `git --help`
         return;
     };
     if sub_word.had_cmd_subst
@@ -403,18 +664,11 @@ fn evaluate_single_git_invocation(
 
     let sub = sub_word.assembled.to_ascii_lowercase();
     let sub_args = &args[idx + 1..];
-
-    // Phase B: Subcommand dispatch.
     if is_pure_read_only_git_subcmd(&sub) {
-        let mut saw_dd = false;
         for w in sub_args {
             let tok = w.assembled.as_str();
-            if !saw_dd && tok == "--" {
-                saw_dd = true;
-                continue;
-            }
-            if saw_dd {
-                continue;
+            if tok == "--" {
+                break;
             }
             if is_blocked_read_only_git_subflag(&sub, tok) {
                 out.set_block(
@@ -428,217 +682,10 @@ fn evaluate_single_git_invocation(
         return;
     }
 
-    if sub == "symbolic-ref" {
-        let mut saw_dd = false;
-        let mut positional = 0usize;
-        for w in sub_args {
-            let tok = w.assembled.as_str();
-            if !saw_dd && tok == "--" {
-                saw_dd = true;
-                continue;
-            }
-            if !saw_dd && tok.starts_with('-') {
-                if matches_git_long_flag(tok, "--delete", 3)
-                    || short_cluster_contains_before(tok, b'd', b"m")
-                {
-                    out.set_block(
-                        "guard.git.unsafe-flag",
-                        tok,
-                        "mutating `git symbolic-ref` is unconditionally blocked (TM-15)",
-                    );
-                    return;
-                }
-                continue;
-            }
-            positional += 1;
-        }
-        if positional > 1 {
-            out.set_block(
-                "guard.git.blocked-subcommand",
-                "git symbolic-ref",
-                "mutating `git symbolic-ref` is unconditionally blocked (TM-15)",
-            );
-        }
-        return;
-    }
-
     match sub.as_str() {
-        "add" => {
-            if reject_unsafe_mutating_cwd("add", &git_cwd, ctx, out) {
-                return;
-            }
-            let (mut saw_dd, mut all_flag, mut update_flag) = (false, false, false);
-            let mut operands: Vec<&ShellWord> = Vec::new();
-            for &w in sub_args {
-                let tok = w.assembled.as_str();
-                if !saw_dd && tok == "--" {
-                    saw_dd = true;
-                    continue;
-                }
-                if !saw_dd && is_dynamic_git_token(w) {
-                    out.set_block(
-                        "guard.git.unsafe-flag",
-                        tok,
-                        format!("dynamic git add token `{tok}` is unconditionally blocked (ADR-0021)"),
-                    );
-                    return;
-                }
-                if saw_dd || !tok.starts_with('-') {
-                    if is_git_magic_pathspec(tok) {
-                        out.set_block(
-                            "guard.git.unsafe-flag",
-                            tok,
-                            format!("git add magic pathspec `{tok}` is unconditionally blocked (ADR-0021)"),
-                        );
-                        return;
-                    }
-                    operands.push(w);
-                    continue;
-                }
-                if matches_git_long_flag(tok, "--force", 2)
-                    || matches_git_long_flag(tok, "--no-verify", 4)
-                    || matches_git_long_flag(tok, "--hard", 3)
-                    || matches_git_long_flag(tok, "--amend", 3)
-                    || matches_git_long_flag(tok, "--chmod", 3)
-                    || matches_git_long_flag(tok, "--edit", 2)
-                    || matches_git_long_flag(tok, "--interactive", 5)
-                    || matches_git_long_flag(tok, "--patch", 4)
-                    || is_pathspec_from_file_flag(tok)
-                    || short_cluster_contains_before(tok, b'f', &[])
-                    || short_cluster_contains_before(tok, b'e', &[])
-                    || short_cluster_contains_before(tok, b'i', &[])
-                    || short_cluster_contains_before(tok, b'p', &[])
-                {
-                    out.set_block(
-                        "guard.git.unsafe-flag",
-                        tok,
-                        format!("git add flag `{tok}` is unconditionally blocked (TM-15)"),
-                    );
-                    return;
-                }
-                if matches_git_long_flag(tok, "--all", 3)
-                    || matches_git_long_flag(tok, "--no-ignore-removal", 6)
-                    || short_cluster_contains_before(tok, b'A', &[])
-                {
-                    all_flag = true;
-                }
-                if matches_git_long_flag(tok, "--update", 3)
-                    || short_cluster_contains_before(tok, b'u', &[])
-                {
-                    update_flag = true;
-                }
-            }
-            check_git_pathspec_operands(
-                &operands,
-                &git_cwd,
-                ctx,
-                operands.is_empty(),
-                update_flag && !all_flag,
-                out,
-            );
-            if out.blocked.is_none() {
-                out.push_action(GitLocalAction::Add);
-            }
-        }
-        "commit" => {
-            if reject_unsafe_mutating_cwd("commit", &git_cwd, ctx, out) {
-                return;
-            }
-            let (mut saw_dd, mut expect_val, mut all_flag) = (false, false, false);
-            let mut operands: Vec<&ShellWord> = Vec::new();
-            for &w in sub_args {
-                let tok = w.assembled.as_str();
-                if expect_val {
-                    if is_unsafe_dynamic_git_value(w) {
-                        out.set_block(
-                            "guard.git.unsafe-flag",
-                            tok,
-                            format!("unquoted dynamic git commit value `{tok}` is unconditionally blocked (ADR-0021)"),
-                        );
-                        return;
-                    }
-                    expect_val = false;
-                    continue;
-                }
-                if !saw_dd && tok == "--" {
-                    saw_dd = true;
-                    continue;
-                }
-                if !saw_dd && is_dynamic_git_token(w) && !is_quoted_inline_message_flag(w) {
-                    out.set_block(
-                        "guard.git.unsafe-flag",
-                        tok,
-                        format!("dynamic git commit token `{tok}` is unconditionally blocked (ADR-0021)"),
-                    );
-                    return;
-                }
-                if saw_dd || !tok.starts_with('-') {
-                    if is_git_magic_pathspec(tok) {
-                        out.set_block(
-                            "guard.git.unsafe-flag",
-                            tok,
-                            format!("git commit magic pathspec `{tok}` is unconditionally blocked (ADR-0021)"),
-                        );
-                        return;
-                    }
-                    operands.push(w);
-                    continue;
-                }
-                if matches_git_long_flag(tok, "--no-verify", 4)
-                    || matches_git_long_flag(tok, "--amend", 3)
-                    || matches_git_long_flag(tok, "--force", 2)
-                    || matches_git_long_flag(tok, "--hard", 3)
-                    || matches_git_long_flag(tok, "--fixup", 3)
-                    || matches_git_long_flag(tok, "--squash", 3)
-                    || matches_git_long_flag(tok, "--file", 3)
-                    || matches_git_long_flag(tok, "--template", 3)
-                    || matches_git_long_flag(tok, "--edit", 2)
-                    || matches_git_long_flag(tok, "--reedit-message", 4)
-                    || matches_git_long_flag(tok, "--reuse-message", 4)
-                    || matches_git_long_flag(tok, "--interactive", 4)
-                    || matches_git_long_flag(tok, "--patch", 3)
-                    || is_pathspec_from_file_flag(tok)
-                    || short_cluster_contains_before(tok, b'n', b"mSu")
-                    || short_cluster_contains_before(tok, b'f', b"mSu")
-                    || short_cluster_contains_before(tok, b'F', b"mSu")
-                    || short_cluster_contains_before(tok, b't', b"mSu")
-                    || short_cluster_contains_before(tok, b'e', b"mSu")
-                    || short_cluster_contains_before(tok, b'c', b"mSu")
-                    || short_cluster_contains_before(tok, b'C', b"mSu")
-                    || short_cluster_contains_before(tok, b'p', b"mSu")
-                {
-                    out.set_block(
-                        "guard.git.unsafe-flag",
-                        tok,
-                        format!("git commit flag `{tok}` is unconditionally blocked (ADR-0021, TM-15)"),
-                    );
-                    return;
-                }
-                if tok == "--all" || short_cluster_contains_before(tok, b'a', b"mSu") {
-                    all_flag = true;
-                }
-                if (!tok.contains('=')
-                    && (matches_git_long_flag(tok, "--message", 4)
-                        || matches_git_long_flag(tok, "--author", 4)
-                        || matches_git_long_flag(tok, "--date", 4)
-                        || matches_git_long_flag(tok, "--cleanup", 4)
-                        || matches_git_long_flag(tok, "--trailer", 4)))
-                    || short_cluster_ends_with_opt(tok, b"m")
-                {
-                    expect_val = true;
-                }
-            }
-            check_staged_index_paths(ctx, out);
-            if out.blocked.is_some() {
-                return;
-            }
-            if all_flag || !operands.is_empty() {
-                check_git_pathspec_operands(&operands, &git_cwd, ctx, all_flag, false, out);
-            }
-            if out.blocked.is_none() {
-                out.push_action(GitLocalAction::Commit);
-            }
-        }
+        "symbolic-ref" => evaluate_git_symbolic_ref_subcommand(sub_args, out),
+        "add" => evaluate_git_add_subcommand(sub_args, &git_cwd, ctx, out),
+        "commit" => evaluate_git_commit_subcommand(sub_args, &git_cwd, ctx, out),
         "branch" => evaluate_git_branch_subcommand(sub_args, &git_cwd, ctx, out),
         "switch" => {
             if !reject_unsafe_mutating_cwd("switch", &git_cwd, ctx, out) {
@@ -646,44 +693,7 @@ fn evaluate_single_git_invocation(
             }
         }
         "stash" => evaluate_git_stash_subcommand(sub_args, &git_cwd, ctx, out),
-        other => {
-            // Unconditionally blocked destructive/remote/config/hook/unrecognized subcommands.
-            let mut saw_dd = false;
-            for w in sub_args {
-                let tok = w.assembled.as_str();
-                if !saw_dd && tok == "--" {
-                    saw_dd = true;
-                    continue;
-                }
-                if !saw_dd
-                    && (matches_git_long_flag(tok, "--no-verify", 4)
-                        || matches_git_long_flag(tok, "--force", 3)
-                        || matches_git_long_flag(tok, "--hard", 3)
-                        || matches_git_long_flag(tok, "--amend", 3)
-                        || (other == "merge" && short_cluster_contains_before(tok, b'n', b"m"))
-                        || short_cluster_contains_before(tok, b'f', &[]))
-                {
-                    out.set_block(
-                        "guard.git.unsafe-flag",
-                        format!("git {other} {tok}"),
-                        format!(
-                            "destructive/unsafe git command `git {other} {tok}` is unconditionally blocked (TM-15)"
-                        ),
-                    );
-                    return;
-                }
-            }
-            let detail = if is_explicitly_blocked_git_subcmd(other) {
-                format!(
-                    "git subcommand `git {other}` is unconditionally blocked (only bounded `add|commit|branch|stash` are grantable via `GitLocalWrite`; TM-15)"
-                )
-            } else {
-                format!(
-                    "unrecognized git subcommand/alias `git {other}` is blocked fail-closed (TM-15)"
-                )
-            };
-            out.set_block("guard.git.blocked-subcommand", format!("git {other}"), detail);
-        }
+        other => evaluate_git_blocked_subcommand(other, sub_args, out),
     }
 }
 
@@ -714,6 +724,193 @@ fn is_git_cmd_word(word: &ShellWord, vars: &HashMap<String, String>) -> bool {
     })
 }
 
+struct GitScanCtx<'a, 'b> {
+    ctx: &'a PathContext<'a>,
+    depth: usize,
+    cwd: &'b mut ShellCwdState,
+    shadowed: &'b mut Vec<String>,
+    eval_tainted: &'b mut bool,
+    vars: &'b mut HashMap<String, String>,
+    out: &'b mut GitLocalEvalOutcome,
+}
+
+impl GitScanCtx<'_, '_> {
+    fn recurse_child(&mut self, code: &str, cwd_in: &ShellCwdState) {
+        if self.depth >= MAX_SHELL_SCAN_DEPTH {
+            self.out.set_block(
+                "guard.git.max-depth-exceeded",
+                "max-depth",
+                "shell command exceeds maximum nested git scan depth (TM-15)",
+            );
+            return;
+        }
+        let (mut cwd_c, mut sh_c, mut et_c, mut vs_c) = (
+            cwd_in.clone(),
+            self.shadowed.clone(),
+            *self.eval_tainted,
+            self.vars.clone(),
+        );
+        eval_parsed_inner(
+            &parse_shell_command(code),
+            self.ctx,
+            self.depth + 1,
+            &mut cwd_c,
+            &mut sh_c,
+            &mut et_c,
+            &mut vs_c,
+            self.out,
+        );
+        for norm in [
+            super::powershell_norm::normalize_powershell_command(code),
+            super::powershell_norm::expand_powershell_whitespace_escapes(code),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if self.out.blocked.is_some() {
+                break;
+            }
+            let (mut c2, mut s2, mut e2, mut v2) = (
+                cwd_in.clone(),
+                self.shadowed.clone(),
+                *self.eval_tainted,
+                self.vars.clone(),
+            );
+            eval_parsed_inner(
+                &parse_shell_command(&norm),
+                self.ctx,
+                self.depth + 1,
+                &mut c2,
+                &mut s2,
+                &mut e2,
+                &mut v2,
+                self.out,
+            );
+        }
+    }
+
+    fn recurse_in_place(&mut self, code: &str) {
+        if self.depth >= MAX_SHELL_SCAN_DEPTH {
+            self.out.set_block(
+                "guard.git.max-depth-exceeded",
+                "max-depth",
+                "shell command exceeds maximum nested git scan depth (TM-15)",
+            );
+            return;
+        }
+        eval_parsed_inner(
+            &parse_shell_command(code),
+            self.ctx,
+            self.depth + 1,
+            self.cwd,
+            self.shadowed,
+            self.eval_tainted,
+            self.vars,
+            self.out,
+        );
+    }
+
+    fn flush_cursor_pending(
+        &mut self,
+        cursor: &mut CommandCursor,
+        cwd_tracker: &mut GitCwdTracker,
+        next_cmd_idx: Option<usize>,
+    ) {
+        if !cursor.pwsh_cmd_args.is_empty() {
+            let joined = std::mem::take(&mut cursor.pwsh_cmd_args).join(" ");
+            let eff = cwd_tracker.effective_cwd(self.cwd).clone();
+            self.recurse_child(&joined, &eff);
+        }
+        if let Some(cmd_idx) = next_cmd_idx {
+            cwd_tracker.on_cmd_transition(cmd_idx, cursor.cd_targets_home(), self.cwd, self.vars, self.ctx);
+        } else {
+            cwd_tracker.finish(cursor.cd_targets_home(), self.cwd, self.vars, self.ctx);
+        }
+        if !cursor.eval_args.is_empty() {
+            let joined = cursor.eval_args.join(" ");
+            cursor.eval_args.clear();
+            *self.eval_tainted = true;
+            self.recurse_in_place(&joined);
+        }
+        if !cursor.shadow_args.is_empty() {
+            let joined = cursor.shadow_args.join(" ");
+            cursor.shadow_args.clear();
+            self.recurse_in_place(&joined);
+        }
+    }
+
+    fn eval_word_arg(
+        &mut self,
+        word: &ShellWord,
+        meta: &super::cmd_classifier::CmdMeta,
+        cursor: &mut CommandCursor,
+        cwd_tracker: &mut GitCwdTracker,
+    ) {
+        cwd_tracker.on_wrapper_arg(cursor.active_cmd(), word, self.cwd, self.vars, self.ctx);
+        if cursor.active_cmd() == Some("printf") && word.assembled.starts_with("-v") {
+            self.vars.clear();
+        }
+        if (meta.pipe_has_interpreter || meta.in_proc_subst || meta.has_custom_fd_dup)
+            && cursor
+                .active_cmd()
+                .is_some_and(|c| !is_bypass_interpreter(c) && !is_awk_cmd(c) && !is_sed_cmd(c))
+        {
+            let eff_cwd = cwd_tracker.effective_cwd(self.cwd).clone();
+            self.recurse_child(&word.assembled, &eff_cwd);
+            scan_inline_script_for_git(&word.assembled, self.ctx, self.out);
+            if let Some(decoded) = decode_printf_escapes(&word.assembled) {
+                self.recurse_child(&decoded, &eff_cwd);
+                scan_inline_script_for_git(&decoded, self.ctx, self.out);
+            }
+        }
+        match cursor.classify_arg(
+            word,
+            meta,
+            self.depth > 0 || meta.in_proc_subst,
+            self.shadowed,
+            *self.eval_tainted,
+        ) {
+            ArgRole::ShellCommand(inner) => {
+                let eff_cwd = cwd_tracker.effective_cwd(self.cwd).clone();
+                self.recurse_child(inner, &eff_cwd);
+            }
+            ArgRole::InlineScript { code, raw, is_sed, .. } => {
+                scan_inline_script_for_git(code, self.ctx, self.out);
+                if let Some(r) = raw.filter(|r| *r != code) {
+                    scan_inline_script_for_git(r, self.ctx, self.out);
+                }
+                if is_sed {
+                    let eff_cwd = cwd_tracker.effective_cwd(self.cwd).clone();
+                    for sed_cmd in extract_sed_exec_commands(code) {
+                        self.recurse_child(&sed_cmd, &eff_cwd);
+                    }
+                }
+            }
+            ArgRole::Operand => {
+                cwd_tracker.on_operand(word);
+                let eff_cwd = cwd_tracker.effective_cwd(self.cwd).clone();
+                if let Some(ifs) = expand_ifs_splits(&word.assembled) {
+                    self.recurse_child(&ifs, &eff_cwd);
+                }
+                if matches!(
+                    cursor.active_cmd(),
+                    Some("export" | "local" | "declare" | "typeset" | "readonly" | "env")
+                ) {
+                    check_env_assignment_token(&word.assembled, self.out);
+                    record_var_assign(&word.assembled, self.vars);
+                }
+                if cursor.is_active_shadowed(self.shadowed, *self.eval_tainted) {
+                    cursor.shadow_args.push(word.assembled.clone());
+                    self.recurse_child(&word.assembled, &eff_cwd);
+                } else if cursor.active_cmd().is_some_and(is_bypass_interpreter) {
+                    self.recurse_child(&word.assembled, &eff_cwd);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_parsed_inner(
     parsed: &ParsedShell,
@@ -742,94 +939,49 @@ fn eval_parsed_inner(
     let max_cmd = metas.len();
     let mut cmd_words: Vec<Vec<&ShellWord>> = vec![Vec::new(); max_cmd];
     let mut cwd_tracker = GitCwdTracker::new(parsed, max_cmd, cwd);
-
-    let recurse = |code: &str,
-                   d: usize,
-                   cwd_in: &ShellCwdState,
-                   sh: &[String],
-                   et: bool,
-                   vs: &HashMap<String, String>,
-                   out: &mut GitLocalEvalOutcome| {
-        if d >= MAX_SHELL_SCAN_DEPTH {
-            out.set_block(
-                "guard.git.max-depth-exceeded",
-                "max-depth",
-                "shell command exceeds maximum nested git scan depth (TM-15)",
-            );
-            return;
-        }
-        let (mut cwd_c, mut sh_c, mut et_c, mut vs_c) = (cwd_in.clone(), sh.to_vec(), et, vs.clone());
-        eval_parsed_inner(&parse_shell_command(code), ctx, d + 1, &mut cwd_c, &mut sh_c, &mut et_c, &mut vs_c, out);
-        for norm in [
-            super::powershell_norm::normalize_powershell_command(code),
-            super::powershell_norm::expand_powershell_whitespace_escapes(code),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if out.blocked.is_some() {
-                break;
-            }
-            let (mut c2, mut s2, mut e2, mut v2) = (cwd_in.clone(), sh.to_vec(), et, vs.clone());
-            eval_parsed_inner(&parse_shell_command(&norm), ctx, d + 1, &mut c2, &mut s2, &mut e2, &mut v2, out);
-        }
+    let mut state = GitScanCtx {
+        ctx,
+        depth,
+        cwd,
+        shadowed,
+        eval_tainted,
+        vars,
+        out,
     };
 
     for word in &parsed.words {
         if word.cmd_idx != cursor.current_cmd_idx {
-            if !cursor.pwsh_cmd_args.is_empty() {
-                let joined = std::mem::take(&mut cursor.pwsh_cmd_args).join(" ");
-                recurse(&joined, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
-            }
-            cwd_tracker.on_cmd_transition(word.cmd_idx, cursor.cd_targets_home(), cwd, vars, ctx);
-            if !cursor.eval_args.is_empty() {
-                let joined = cursor.eval_args.join(" ");
-                cursor.eval_args.clear();
-                *eval_tainted = true;
-                if depth >= MAX_SHELL_SCAN_DEPTH {
-                    out.set_block("guard.git.max-depth-exceeded", "max-depth", "shell command exceeds maximum nested git scan depth (TM-15)");
-                    return;
-                }
-                eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, cwd, shadowed, eval_tainted, vars, out);
-            }
-            if !cursor.shadow_args.is_empty() {
-                let joined = cursor.shadow_args.join(" ");
-                cursor.shadow_args.clear();
-                if depth >= MAX_SHELL_SCAN_DEPTH {
-                    out.set_block("guard.git.max-depth-exceeded", "max-depth", "shell command exceeds maximum nested git scan depth (TM-15)");
-                    return;
-                }
-                eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, cwd, shadowed, eval_tainted, vars, out);
-            }
+            state.flush_cursor_pending(&mut cursor, &mut cwd_tracker, Some(word.cmd_idx));
             cursor.current_cmd_idx = word.cmd_idx;
             cursor.reset_command_state();
         }
-        if out.blocked.is_some() {
+        if state.out.blocked.is_some() {
             return;
         }
+        let eff_cwd = cwd_tracker.effective_cwd(state.cwd).clone();
         for nested in &word.nested_cmds {
-            recurse(nested, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
+            state.recurse_child(nested, &eff_cwd);
         }
         if word.had_cmd_subst
             && let Some(span) = outer_cmd_subst_span(&word.assembled)
             && !word.nested_cmds.iter().any(|n| n == span)
         {
-            recurse(span, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
+            state.recurse_child(span, &eff_cwd);
         }
         if word.is_env_assign {
-            check_env_assignment_token(&word.assembled, out);
-            record_var_assign(&word.assembled, vars);
+            check_env_assignment_token(&word.assembled, state.out);
+            record_var_assign(&word.assembled, state.vars);
             if let Some((k, rhs)) = word.assembled.split_once('=')
                 && !rhs.is_empty()
                 && (is_exec_env_var(k) || is_forbidden_git_env_var(k))
             {
-                recurse(rhs.strip_prefix('!').unwrap_or(rhs), depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
+                state.recurse_child(rhs.strip_prefix('!').unwrap_or(rhs), &eff_cwd);
             }
             continue;
         }
         if word.is_herestring_operand {
-            recurse(&word.assembled, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
-            scan_inline_script_for_git(&word.assembled, ctx, out);
+            state.recurse_child(&word.assembled, &eff_cwd);
+            scan_inline_script_for_git(&word.assembled, state.ctx, state.out);
             continue;
         }
         if word.is_fd_dup || word.is_redir_target {
@@ -839,129 +991,68 @@ fn eval_parsed_inner(
             if let Some(bucket) = cmd_words.get_mut(word.cmd_idx) {
                 bucket.push(word);
             }
-            if cwd_tracker.consume_pending_wrapper_chdir(word, cwd, vars, ctx) {
+            if cwd_tracker.consume_pending_wrapper_chdir(word, state.cwd, state.vars, state.ctx) {
                 continue;
             }
             if let Some(ifs) = expand_ifs_splits(&word.assembled) {
-                recurse(&ifs, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
+                state.recurse_child(&ifs, &eff_cwd);
             }
             let base = cmd_base_lower(&word.assembled);
             if matches!(base.as_str(), "eval" | "source" | ".") {
-                *eval_tainted = true;
+                *state.eval_tainted = true;
             }
             if matches!(base.as_str(), "read" | "mapfile" | "readarray" | "unset") {
-                vars.clear();
+                state.vars.clear();
             }
-            cwd_tracker.on_cmd_pos(&base, word.cmd_idx, cwd);
+            cwd_tracker.on_cmd_pos(&base, word.cmd_idx, state.cwd);
             cursor.enter_cmd_pos(base);
             continue;
         }
         if let Some(bucket) = cmd_words.get_mut(word.cmd_idx) {
             bucket.push(word);
         }
-        cwd_tracker.on_wrapper_arg(cursor.active_cmd(), word, cwd, vars, ctx);
-        if cursor.active_cmd() == Some("printf") && word.assembled.starts_with("-v") {
-            vars.clear();
-        }
-        let meta = &metas[word.cmd_idx];
-        if (meta.pipe_has_interpreter || meta.in_proc_subst || meta.has_custom_fd_dup)
-            && cursor.active_cmd().is_some_and(|c| !is_bypass_interpreter(c) && !is_awk_cmd(c) && !is_sed_cmd(c))
-        {
-            let eff_cwd = cwd_tracker.effective_cwd(cwd);
-            recurse(&word.assembled, depth, eff_cwd, shadowed, *eval_tainted, vars, out);
-            scan_inline_script_for_git(&word.assembled, ctx, out);
-            if let Some(decoded) = decode_printf_escapes(&word.assembled) {
-                recurse(&decoded, depth, eff_cwd, shadowed, *eval_tainted, vars, out);
-                scan_inline_script_for_git(&decoded, ctx, out);
-            }
-        }
-        match cursor.classify_arg(word, meta, depth > 0 || meta.in_proc_subst, shadowed, *eval_tainted) {
-            ArgRole::ShellCommand(inner) => {
-                recurse(inner, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
-            }
-            ArgRole::InlineScript { code, raw, is_sed, .. } => {
-                scan_inline_script_for_git(code, ctx, out);
-                if let Some(r) = raw.filter(|r| *r != code) {
-                    scan_inline_script_for_git(r, ctx, out);
-                }
-                if is_sed {
-                    let eff_cwd = cwd_tracker.effective_cwd(cwd);
-                    for sed_cmd in extract_sed_exec_commands(code) {
-                        recurse(&sed_cmd, depth, eff_cwd, shadowed, *eval_tainted, vars, out);
-                    }
-                }
-            }
-            ArgRole::Operand => {
-                cwd_tracker.on_operand(word);
-                let eff_cwd = cwd_tracker.effective_cwd(cwd);
-                if let Some(ifs) = expand_ifs_splits(&word.assembled) {
-                    recurse(&ifs, depth, eff_cwd, shadowed, *eval_tainted, vars, out);
-                }
-                if matches!(
-                    cursor.active_cmd(),
-                    Some("export" | "local" | "declare" | "typeset" | "readonly" | "env")
-                ) {
-                    check_env_assignment_token(&word.assembled, out);
-                    record_var_assign(&word.assembled, vars);
-                }
-                if cursor.is_active_shadowed(shadowed, *eval_tainted) {
-                    cursor.shadow_args.push(word.assembled.clone());
-                    recurse(&word.assembled, depth, eff_cwd, shadowed, *eval_tainted, vars, out);
-                } else if cursor.active_cmd().is_some_and(is_bypass_interpreter) {
-                    recurse(&word.assembled, depth, eff_cwd, shadowed, *eval_tainted, vars, out);
-                }
-            }
-            _ => {}
-        }
+        state.eval_word_arg(word, &metas[word.cmd_idx], &mut cursor, &mut cwd_tracker);
     }
 
-    if !cursor.pwsh_cmd_args.is_empty() {
-        let joined = std::mem::take(&mut cursor.pwsh_cmd_args).join(" ");
-        recurse(&joined, depth, cwd_tracker.effective_cwd(cwd), shadowed, *eval_tainted, vars, out);
-    }
-    cwd_tracker.finish(cursor.cd_targets_home(), cwd, vars, ctx);
-    if !cursor.eval_args.is_empty() {
-        *eval_tainted = true;
-        let joined = cursor.eval_args.join(" ");
-        if depth >= MAX_SHELL_SCAN_DEPTH {
-            out.set_block("guard.git.max-depth-exceeded", "max-depth", "shell command exceeds maximum nested git scan depth (TM-15)");
-            return;
-        }
-        eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, cwd, shadowed, eval_tainted, vars, out);
-    }
-    if !cursor.shadow_args.is_empty() {
-        let joined = cursor.shadow_args.join(" ");
-        if depth >= MAX_SHELL_SCAN_DEPTH {
-            out.set_block("guard.git.max-depth-exceeded", "max-depth", "shell command exceeds maximum nested git scan depth (TM-15)");
-            return;
-        }
-        eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, cwd, shadowed, eval_tainted, vars, out);
-    }
+    state.flush_cursor_pending(&mut cursor, &mut cwd_tracker, None);
     for stream in collect_combined_emitter_streams(parsed, &metas, false) {
-        if out.blocked.is_some() {
+        if state.out.blocked.is_some() {
             return;
         }
-        recurse(&stream.payload, depth, cwd, shadowed, *eval_tainted, vars, out);
-        scan_inline_script_for_git(&stream.payload, ctx, out);
+        let cur_cwd = state.cwd.clone();
+        state.recurse_child(&stream.payload, &cur_cwd);
+        scan_inline_script_for_git(&stream.payload, state.ctx, state.out);
     }
 
     for hd in &parsed.heredoc_bodies {
-        if out.blocked.is_some() {
+        if state.out.blocked.is_some() {
             return;
         }
-        let hd_cwd = cwd_tracker.cwd_for_cmd(hd.cmd_idx, cwd);
+        let hd_cwd = cwd_tracker.cwd_for_cmd(hd.cmd_idx, state.cwd).clone();
         if !hd.delim_quoted {
             let (substs, _) = extract_unquoted_heredoc_substs(&hd.body);
             for s in &substs {
-                recurse(s, depth, hd_cwd, shadowed, *eval_tainted, vars, out);
+                state.recurse_child(s, &hd_cwd);
             }
         }
         if heredoc_is_executed_or_written(parsed, &metas, hd.cmd_idx) {
-            recurse(&hd.body, depth, hd_cwd, shadowed, *eval_tainted, vars, out);
-            scan_inline_script_for_git(&hd.body, ctx, out);
+            state.recurse_child(&hd.body, &hd_cwd);
+            scan_inline_script_for_git(&hd.body, state.ctx, state.out);
         }
     }
 
+    let GitScanCtx { ctx, cwd, vars, out, .. } = state;
+    eval_git_cmd_segments(&cmd_words, &cwd_tracker, ctx, cwd, vars, out);
+}
+
+fn eval_git_cmd_segments(
+    cmd_words: &[Vec<&ShellWord>],
+    cwd_tracker: &GitCwdTracker,
+    ctx: &PathContext<'_>,
+    cwd: &ShellCwdState,
+    vars: &HashMap<String, String>,
+    out: &mut GitLocalEvalOutcome,
+) {
     // Evaluate each simple command segment for direct, wrapper-prefixed, or var-expanded `git` invocations.
     for (cmd_idx, words) in cmd_words.iter().enumerate() {
         if out.blocked.is_some() {

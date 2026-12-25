@@ -11,11 +11,225 @@ use super::shell_quotes::is_long_abbrev;
 use super::wrappers::unwrap_command_wrappers;
 use crate::harnesses::path_policy::{PathContext, is_workspace_root_or_sweep_root_ctx};
 
+fn emit_sweep_ops(path_ops: &[&str], default_dot_if_empty: bool, ctx: &PathContext<'_>, push_sweep: &mut impl FnMut(&str)) {
+    if path_ops.is_empty() && default_dot_if_empty {
+        push_sweep(".");
+    } else {
+        for &op in path_ops {
+            if is_workspace_root_or_sweep_root_ctx(op, ctx) {
+                push_sweep(op);
+            }
+        }
+    }
+}
+
+fn scan_grep_sweep(
+    base: &str,
+    args: &[&ShellWord],
+    meta: &CmdMeta,
+    ctx: &PathContext<'_>,
+    push_sweep: &mut impl FnMut(&str),
+) {
+    let mut cursor = CommandCursor::new();
+    cursor.enter_cmd_pos(base.to_string());
+    let mut path_ops: Vec<&str> = Vec::new();
+    let mut saw_dd = false;
+    for w in args {
+        if !saw_dd && w.assembled == "--" {
+            saw_dd = true;
+            let _ = cursor.classify_arg(w, meta, false, &[], false);
+            continue;
+        }
+        let role = cursor.classify_arg(w, meta, false, &[], false);
+        if matches!(role, ArgRole::Operand) && (saw_dd || !w.assembled.starts_with('-')) {
+            path_ops.push(w.assembled.as_str());
+        }
+    }
+    let risky_grep = if base == "rg" {
+        cursor.is_unrestricted_rg()
+    } else {
+        cursor.is_recursive_grep()
+    };
+    if risky_grep {
+        emit_sweep_ops(&path_ops, true, ctx, push_sweep);
+    }
+}
+
+fn scan_ag_ack_sweep(args: &[&ShellWord], ctx: &PathContext<'_>, push_sweep: &mut impl FnMut(&str)) {
+    let mut unrestricted = false;
+    let mut path_ops: Vec<&str> = Vec::new();
+    let mut saw_pat = false;
+    let mut saw_dd = false;
+    for w in args {
+        let t = w.assembled.as_str();
+        if !saw_dd && t == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd && t.starts_with('-') {
+            if matches!(
+                t,
+                "--unrestricted" | "--hidden" | "--skip-vcs-ignores" | "--all-types" | "--search-files"
+            ) || (!t.starts_with("--") && t[1..].bytes().any(|b| matches!(b, b'u' | b'a')))
+            {
+                unrestricted = true;
+            }
+            continue;
+        }
+        if !saw_pat {
+            saw_pat = true;
+        } else {
+            path_ops.push(t);
+        }
+    }
+    if unrestricted {
+        emit_sweep_ops(&path_ops, true, ctx, push_sweep);
+    }
+}
+
+fn scan_fd_sweep(
+    args: &[&ShellWord],
+    meta: &CmdMeta,
+    ctx: &PathContext<'_>,
+    push_sweep: &mut impl FnMut(&str),
+) {
+    let mut hidden_or_no_ignore = false;
+    let mut has_exec = meta.pipe_has_reader_or_xargs;
+    let mut path_ops: Vec<&str> = Vec::new();
+    let mut saw_pat = false;
+    let mut saw_dd = false;
+    let mut skip_next = false;
+    for w in args {
+        let t = w.assembled.as_str();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !saw_dd && t == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd && t.starts_with('-') {
+            if matches!(t, "--hidden" | "--no-ignore" | "--no-ignore-vcs" | "--unrestricted")
+                || (!t.starts_with("--") && t[1..].bytes().any(|b| matches!(b, b'H' | b'I' | b'u')))
+            {
+                hidden_or_no_ignore = true;
+            }
+            if matches!(t, "-x" | "-X" | "--exec" | "--exec-batch") {
+                has_exec = true;
+                break;
+            }
+            if matches!(
+                t,
+                "-e" | "--extension" | "-t" | "--type" | "-d" | "--max-depth" | "-E" | "--exclude"
+            ) {
+                skip_next = true;
+            }
+            continue;
+        }
+        if !saw_pat {
+            saw_pat = true;
+        } else {
+            path_ops.push(t);
+        }
+    }
+    if hidden_or_no_ignore && has_exec {
+        emit_sweep_ops(&path_ops, true, ctx, push_sweep);
+    }
+}
+
+fn scan_tar_sweep(args: &[&ShellWord], ctx: &PathContext<'_>, push_sweep: &mut impl FnMut(&str)) {
+    let mut creating = false;
+    let mut skip_next = false;
+    let mut path_ops: Vec<&str> = Vec::new();
+    for (idx, w) in args.iter().enumerate() {
+        let t = w.assembled.as_str();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if t == "--create" || is_long_abbrev(t, "--create", 3) {
+            creating = true;
+            continue;
+        }
+        if t.starts_with("--") {
+            if matches!(t, "--file" | "--directory" | "--exclude" | "--exclude-from") {
+                skip_next = true;
+            }
+            continue;
+        }
+        if t.starts_with('-') && t.len() >= 2 {
+            let rest = &t[1..];
+            if rest.bytes().any(|b| b == b'c') {
+                creating = true;
+            }
+            if rest.as_bytes().last().is_some_and(|&b| matches!(b, b'f' | b'C')) {
+                skip_next = true;
+            }
+            continue;
+        }
+        if idx == 0
+            && !t.contains('/')
+            && t.bytes().all(|b| b.is_ascii_alphabetic())
+            && t.contains('c')
+        {
+            creating = true;
+            if t.contains('f') {
+                skip_next = true;
+            }
+            continue;
+        }
+        path_ops.push(t);
+    }
+    if creating {
+        emit_sweep_ops(&path_ops, false, ctx, push_sweep);
+    }
+}
+
+fn scan_archive_or_rsync_sweep(
+    base: &str,
+    args: &[&ShellWord],
+    ctx: &PathContext<'_>,
+    push_sweep: &mut impl FnMut(&str),
+) {
+    let mut skip_next = false;
+    let mut saw_dd = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for w in args {
+        let t = w.assembled.as_str();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !saw_dd && t == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd && t.starts_with('-') && t != "-" {
+            if (base == "zip" && matches!(t, "-x" | "-i" | "-b"))
+                || (base == "rsync"
+                    && matches!(t, "-e" | "--rsh" | "--exclude" | "--exclude-from" | "--include"))
+            {
+                skip_next = true;
+            }
+            continue;
+        }
+        positional.push(t);
+    }
+    let src_ops: &[&str] = match base {
+        "zip" => positional.get(1..).unwrap_or(&[]),
+        "7z" | "7za" if positional.first().copied() == Some("a") => positional.get(2..).unwrap_or(&[]),
+        "rsync" if positional.len() >= 2 => &positional[..positional.len() - 1],
+        _ => &[],
+    };
+    emit_sweep_ops(src_ops, false, ctx, push_sweep);
+}
+
 /// Detect unrestricted recursive workspace-root secret dumps (`grep -rn "" .`, `rg -uuu "" .`,
 /// `rg --no-ignore --hidden`, `ag -u`, `fd -HI`, `find . -exec cat`, `tar`/`zip` archiving `.`)
 /// while sparing targeted subdirectory searches (`rg foo src/`, `grep -rn bar crates/`) and
 /// safe single-negated `find` exclusions (`find . -not -path '*/.git*'`, `find . ! -name '.env*'`)
-/// (`H2`, `ADR-0014` §4, `DF-Q1`).
+/// (`H2`, `ADR-0014` §4).
 pub(super) fn check_workspace_root_sweep(
     parsed: &ParsedShell,
     metas: &[CmdMeta],
@@ -72,267 +286,17 @@ pub(super) fn check_workspace_root_sweep(
         }
 
         if is_grep_cmd(&base) {
-            let mut cursor = CommandCursor::new();
-            cursor.enter_cmd_pos(base.clone());
-            let mut path_ops: Vec<&str> = Vec::new();
-            let mut saw_dd = false;
-            for w in args {
-                if !saw_dd && w.assembled == "--" {
-                    saw_dd = true;
-                    let _ = cursor.classify_arg(w, meta, false, &[], false);
-                    continue;
-                }
-                let role = cursor.classify_arg(w, meta, false, &[], false);
-                if matches!(role, ArgRole::Operand)
-                    && (saw_dd || !w.assembled.starts_with('-'))
-                {
-                    path_ops.push(w.assembled.as_str());
-                }
-            }
-            let risky_grep = if base == "rg" {
-                cursor.is_unrestricted_rg()
-            } else {
-                cursor.is_recursive_grep()
-            };
-            if risky_grep {
-                if path_ops.is_empty() {
-                    push_sweep(".");
-                } else {
-                    for op in path_ops {
-                        if is_workspace_root_or_sweep_root_ctx(op, ctx) {
-                            push_sweep(op);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        if matches!(base.as_str(), "ag" | "ack") {
-            let mut unrestricted = false;
-            let mut path_ops: Vec<&str> = Vec::new();
-            let mut saw_pat = false;
-            let mut saw_dd = false;
-            for w in args {
-                let t = w.assembled.as_str();
-                if !saw_dd && t == "--" {
-                    saw_dd = true;
-                    continue;
-                }
-                if !saw_dd && t.starts_with('-') {
-                    if matches!(
-                        t,
-                        "--unrestricted"
-                            | "--hidden"
-                            | "--skip-vcs-ignores"
-                            | "--all-types"
-                            | "--search-files"
-                    ) || (!t.starts_with("--") && t[1..].bytes().any(|b| matches!(b, b'u' | b'a')))
-                    {
-                        unrestricted = true;
-                    }
-                    continue;
-                }
-                if !saw_pat {
-                    saw_pat = true;
-                } else {
-                    path_ops.push(t);
-                }
-            }
-            if unrestricted {
-                if path_ops.is_empty() {
-                    push_sweep(".");
-                } else {
-                    for op in path_ops {
-                        if is_workspace_root_or_sweep_root_ctx(op, ctx) {
-                            push_sweep(op);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        if matches!(base.as_str(), "fd" | "fdfind") {
-            let mut hidden_or_no_ignore = false;
-            let mut has_exec = meta.pipe_has_reader_or_xargs;
-            let mut path_ops: Vec<&str> = Vec::new();
-            let mut saw_pat = false;
-            let mut saw_dd = false;
-            let mut skip_next = false;
-            for w in args {
-                let t = w.assembled.as_str();
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                if !saw_dd && t == "--" {
-                    saw_dd = true;
-                    continue;
-                }
-                if !saw_dd && t.starts_with('-') {
-                    if matches!(
-                        t,
-                        "--hidden" | "--no-ignore" | "--no-ignore-vcs" | "--unrestricted"
-                    ) || (!t.starts_with("--")
-                        && t[1..].bytes().any(|b| matches!(b, b'H' | b'I' | b'u')))
-                    {
-                        hidden_or_no_ignore = true;
-                    }
-                    if matches!(t, "-x" | "-X" | "--exec" | "--exec-batch") {
-                        has_exec = true;
-                        break;
-                    }
-                    if matches!(
-                        t,
-                        "-e" | "--extension"
-                            | "-t"
-                            | "--type"
-                            | "-d"
-                            | "--max-depth"
-                            | "-E"
-                            | "--exclude"
-                    ) {
-                        skip_next = true;
-                    }
-                    continue;
-                }
-                if !saw_pat {
-                    saw_pat = true;
-                } else {
-                    path_ops.push(t);
-                }
-            }
-            if hidden_or_no_ignore && has_exec {
-                if path_ops.is_empty() {
-                    push_sweep(".");
-                } else {
-                    for op in path_ops {
-                        if is_workspace_root_or_sweep_root_ctx(op, ctx) {
-                            push_sweep(op);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        if base == "find" {
+            scan_grep_sweep(&base, args, meta, ctx, &mut push_sweep);
+        } else if matches!(base.as_str(), "ag" | "ack") {
+            scan_ag_ack_sweep(args, ctx, &mut push_sweep);
+        } else if matches!(base.as_str(), "fd" | "fdfind") {
+            scan_fd_sweep(args, meta, ctx, &mut push_sweep);
+        } else if base == "find" {
             scan_find_command(args, meta, ctx, &mut extra_find_hits, &mut push_sweep);
-            continue;
-        }
-
-        if base == "tar" {
-            let mut creating = false;
-            let mut skip_next = false;
-            let mut path_ops: Vec<&str> = Vec::new();
-            for (idx, w) in args.iter().enumerate() {
-                let t = w.assembled.as_str();
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                if t == "--create" || is_long_abbrev(t, "--create", 3) {
-                    creating = true;
-                    continue;
-                }
-                if t.starts_with("--") {
-                    if matches!(t, "--file" | "--directory" | "--exclude" | "--exclude-from") {
-                        skip_next = true;
-                    }
-                    continue;
-                }
-                if t.starts_with('-') && t.len() >= 2 {
-                    let rest = &t[1..];
-                    if rest.bytes().any(|b| b == b'c') {
-                        creating = true;
-                    }
-                    if rest
-                        .as_bytes()
-                        .last()
-                        .is_some_and(|&b| matches!(b, b'f' | b'C'))
-                    {
-                        skip_next = true;
-                    }
-                    continue;
-                }
-                if idx == 0
-                    && !t.contains('/')
-                    && t.bytes().all(|b| b.is_ascii_alphabetic())
-                    && t.contains('c')
-                {
-                    creating = true;
-                    if t.contains('f') {
-                        skip_next = true;
-                    }
-                    continue;
-                }
-                path_ops.push(t);
-            }
-            if creating {
-                for op in path_ops {
-                    if is_workspace_root_or_sweep_root_ctx(op, ctx) {
-                        push_sweep(op);
-                    }
-                }
-            }
-            continue;
-        }
-
-        if matches!(base.as_str(), "zip" | "7z" | "7za" | "rsync") {
-            let mut skip_next = false;
-            let mut saw_dd = false;
-            let mut positional: Vec<&str> = Vec::new();
-            for w in args {
-                let t = w.assembled.as_str();
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                if !saw_dd && t == "--" {
-                    saw_dd = true;
-                    continue;
-                }
-                if !saw_dd && t.starts_with('-') && t != "-" {
-                    if (base == "zip" && matches!(t, "-x" | "-i" | "-b"))
-                        || (base == "rsync"
-                            && matches!(
-                                t,
-                                "-e" | "--rsh"
-                                    | "--exclude"
-                                    | "--exclude-from"
-                                    | "--include"
-                            ))
-                    {
-                        skip_next = true;
-                    }
-                    continue;
-                }
-                positional.push(t);
-            }
-            let src_ops: &[&str] = match base.as_str() {
-                "zip" => positional.get(1..).unwrap_or(&[]),
-                "7z" | "7za" => {
-                    if positional.first().copied() == Some("a") {
-                        positional.get(2..).unwrap_or(&[])
-                    } else {
-                        &[]
-                    }
-                }
-                "rsync" => {
-                    if positional.len() >= 2 {
-                        &positional[..positional.len() - 1]
-                    } else {
-                        &[]
-                    }
-                }
-                _ => &[],
-            };
-            for op in src_ops {
-                if is_workspace_root_or_sweep_root_ctx(op, ctx) {
-                    push_sweep(op);
-                }
-            }
+        } else if base == "tar" {
+            scan_tar_sweep(args, ctx, &mut push_sweep);
+        } else if matches!(base.as_str(), "zip" | "7z" | "7za" | "rsync") {
+            scan_archive_or_rsync_sweep(&base, args, ctx, &mut push_sweep);
         }
     }
 

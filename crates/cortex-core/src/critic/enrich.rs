@@ -153,22 +153,24 @@ pub fn enrich_steelman_with_packs_scoped_bounded(
                                 crate::exocortex_risk_lenses::SCIP_FANOUT_BLIND_SPOT_PREFIX,
                             )
                         });
-                        if !already_has_fanout && !summary.timed_out && !resp.scip_timed_out {
-                            if let Ok((alert, fanout_cause)) =
-                                crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens_guarded(
-                                    &conn,
-                                    namespace,
-                                    eff_egress,
-                                    changed_files,
-                                    scip_deadline,
-                                )
-                            {
-                                fanout_alert_opt = alert;
-                                if enrich_degraded_cause.is_none()
-                                    && let Some(fc) = fanout_cause
-                                {
-                                    enrich_degraded_cause = Some(fc.to_string());
+                        if !already_has_fanout && !summary.timed_out {
+                            match crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens_guarded(
+                                &conn,
+                                namespace,
+                                eff_egress,
+                                changed_files,
+                                scip_deadline,
+                            ) {
+                                Ok((alert, fanout_cause)) => {
+                                    fanout_alert_opt = alert;
+                                    if enrich_degraded_cause.is_none()
+                                        && let Some(fc) = fanout_cause
+                                    {
+                                        enrich_degraded_cause = Some(fc.to_string());
+                                    }
                                 }
+                                Err(err) if err.to_string().contains("no such table") => {}
+                                Err(err) => return Err(err),
                             }
                         }
                         summary
@@ -177,9 +179,11 @@ pub fn enrich_steelman_with_packs_scoped_bounded(
                         enrich_degraded_cause = Some("steelman_acquire_busy".to_string());
                         ScipThreeHopSummary::default()
                     }
-                    Err(err)
-                        if crate::db::code_search_store::is_sqlite_interrupted_or_busy(&err) =>
-                    {
+                    Err(err) if crate::db::code_search_store::is_sqlite_interrupted(&err) => {
+                        enrich_degraded_cause = Some("steelman_acquire_timeout".to_string());
+                        ScipThreeHopSummary::default()
+                    }
+                    Err(err) if crate::db::code_search_store::is_sqlite_busy_or_locked(&err) => {
                         enrich_degraded_cause = Some("steelman_acquire_busy".to_string());
                         ScipThreeHopSummary::default()
                     }
@@ -653,6 +657,75 @@ mod tests {
         assert_eq!(
             resp_skip_fanout.scip_timeout_cause.as_deref(),
             Some("steelman_drift_timeout")
+        );
+
+        // 6. Prior drift timeout without an existing fanout alert does NOT block LENS-SCIP-FANOUT
+        //    when enrich has a fresh SCIP deadline and 3-hop SCIP succeeds.
+        {
+            let seed_conn = code_pool.acquire().expect("seed fanout callers");
+            for (fp, name) in [
+                ("src/caller_a.rs", "caller_a1"),
+                ("src/caller_a.rs", "caller_a2"),
+                ("src/caller_b.rs", "caller_b1"),
+                ("src/caller_b.rs", "caller_b2"),
+                ("src/caller_c.rs", "caller_c1"),
+            ] {
+                let sym = format!("rust-analyzer cargo app 1.0 callers/{name}().");
+                upsert_scip_symbol_for_namespace(
+                    &seed_conn,
+                    ns,
+                    Sensitivity::Shareable,
+                    &ScipSymbol {
+                        file_path: fp.to_string(),
+                        symbol: sym.clone(),
+                        kind: "Function".to_string(),
+                        display_name: name.to_string(),
+                        doc_summary: None,
+                    },
+                )
+                .expect("upsert fanout caller sym");
+                upsert_scip_relationship_for_namespace(
+                    &seed_conn,
+                    ns,
+                    &ScipRelationship {
+                        src_file_path: fp.to_string(),
+                        src_symbol: sym,
+                        dst_file_path: "src/cache.rs".to_string(),
+                        dst_symbol: sym_cache.to_string(),
+                        rel_kind: "CALLS".to_string(),
+                    },
+                )
+                .expect("upsert fanout caller rel");
+            }
+        }
+        let mut resp_fresh_fanout = empty_steelman();
+        resp_fresh_fanout.scip_timed_out = true;
+        resp_fresh_fanout.scip_timeout_cause = Some("steelman_drift_timeout".to_string());
+        enrich_steelman_with_packs_scoped_bounded(
+            &mut resp_fresh_fanout,
+            &[],
+            Some(&code_pool),
+            &constitution,
+            &changed,
+            ns,
+            "cloud_llm",
+            Some(Instant::now() + std::time::Duration::from_secs(1)),
+        )
+        .expect("fresh deadline fanout enrich");
+        assert!(
+            resp_fresh_fanout.scip_timed_out,
+            "prior drift timeout flag stays preserved"
+        );
+        assert_eq!(
+            resp_fresh_fanout.scip_timeout_cause.as_deref(),
+            Some("steelman_drift_timeout")
+        );
+        assert!(
+            resp_fresh_fanout.risk_lens_blind_spots.iter().any(|s| {
+                s.starts_with(crate::exocortex_risk_lenses::SCIP_FANOUT_BLIND_SPOT_PREFIX)
+            }),
+            "LENS-SCIP-FANOUT must still execute under a fresh enrich deadline despite prior drift timeout: {:?}",
+            resp_fresh_fanout.risk_lens_blind_spots
         );
     }
 }

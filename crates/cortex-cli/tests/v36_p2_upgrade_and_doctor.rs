@@ -203,6 +203,7 @@ fn cli_parses_upgrade_and_service_flags_with_stateless_policy() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn upgrade_dry_run_adopt_apply_merge_migrate_journal_and_rollback_end_to_end() {
     let root = fresh_temp_dir("e2e");
     let ws = root.join("ws");
@@ -1276,6 +1277,7 @@ fn v360_historical_hashes_cover_changed_templates_and_rules_stay_under_budget() 
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback() {
     use cortex_cli::harnesses::stop_gate::snapshot_working_tree_tier1_violation_details;
     use cortex_cli::upgrade::{

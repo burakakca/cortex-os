@@ -1574,6 +1574,7 @@ mod h19_engine_tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn h19_ugate_v2_shadow_corroboration_conflict_escalation_dedup_and_zero_dead_writes() {
         let mock = Arc::new(MockNeuralE5Embedder::new());
         let engine = CortexEngine::open_in_memory_with_embedder(mock.clone()).expect("open engine");

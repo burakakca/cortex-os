@@ -400,6 +400,143 @@ fn collect_skipped_array_nested<'a>(
     }
 }
 
+fn collect_object_str_entry<'a>(
+    ks: &str,
+    s: &'a str,
+    map: &'a serde_json::Map<String, Value>,
+    depth: usize,
+    sink: &mut CollectSink<'a, '_>,
+) {
+    let mut matched_known = false;
+    if matches!(
+        ks,
+        "CommandLine" | "commandLine" | "command" | "Command" | "cmd" | "Cmd" | "script" | "Script"
+    ) {
+        matched_known = true;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            sink.shell_cmds.push(trimmed);
+        }
+    }
+    if matches!(
+        ks,
+        "cwd" | "Cwd" | "worktree" | "working_directory" | "workingDirectory"
+    ) {
+        matched_known = true;
+        let skip_root_cwd = sink.is_top_level_payload
+            && depth == 0
+            && matches!(ks, "cwd" | "Cwd" | "worktree");
+        if !skip_root_cwd {
+            let cleaned = strip_file_uri_prefix(s);
+            if !cleaned.is_empty() {
+                sink.cwd_targets.push(cleaned);
+            }
+        }
+    }
+    if matches!(
+        ks,
+        "Path" | "TargetFile" | "FilePath" | "file_path" | "target_file" | "path"
+            | "filePath" | "filename" | "file_name" | "fileName" | "file"
+            | "notebook_path" | "AbsolutePath" | "TargetPath" | "targetPath"
+            | "target" | "source" | "src" | "from" | "to" | "destination" | "dest"
+            | "src_path" | "sourcePath" | "dest_path" | "destPath" | "old_path"
+            | "new_path" | "output" | "output_path" | "outputPath" | "out_path"
+            | "outPath" | "uri"
+    ) {
+        matched_known = true;
+        let cleaned = strip_file_uri_prefix(s);
+        if !cleaned.is_empty() {
+            sink.targets.push(cleaned);
+            sink.has_non_mcp_fs_target = true;
+        }
+    }
+    if sink.is_first_party_steelman && ks == "draft_adr_path" {
+        matched_known = true;
+        let cleaned = strip_file_uri_prefix(s);
+        if !cleaned.is_empty() {
+            sink.targets.push(cleaned);
+        }
+    }
+    if matches!(
+        ks,
+        "dir_path" | "directory" | "cwd_override" | "workdir" | "dirPath" | "folder"
+            | "SearchPath" | "DirectoryPath"
+    ) {
+        matched_known = true;
+        let cleaned = strip_file_uri_prefix(s);
+        if !cleaned.is_empty() {
+            sink.dir_targets.push(cleaned);
+        }
+    }
+    if matches!(
+        ks,
+        "Content" | "Replacement" | "ReplacementContent" | "content"
+            | "replacement" | "new_str" | "new_string" | "newString"
+            | "new_source" | "newText" | "CodeContent" | "body" | "text"
+            | "contents" | "data" | "code" | "patch" | "patchText"
+            | "diff" | "unified_diff"
+    ) {
+        matched_known = true;
+        sink.contents.push(s);
+    }
+    if matches!(ks, "patch" | "patchText" | "diff" | "unified_diff") && !s.trim().is_empty() {
+        sink.patch_texts.push(s);
+    }
+    if !matched_known
+        && !is_skipped_leaf_key(ks)
+        && !is_edit_search_target_key(ks, map)
+        && !(sink.skip_prose_prompt_leaf && depth == 0 && ks.eq_ignore_ascii_case("prompt"))
+    {
+        let trimmed = s.trim();
+        if looks_like_leaf_path_with_policy(trimmed, sink.policy) {
+            sink.targets.push(strip_file_uri_prefix(trimmed));
+            sink.has_non_mcp_fs_target = true;
+        }
+        if contains_inline_suppression_comment(s) {
+            sink.contents.push(s);
+        }
+    }
+}
+
+fn collect_object_array_entry<'a>(
+    ks: &str,
+    arr: &'a [Value],
+    v: &'a Value,
+    depth: usize,
+    sink: &mut CollectSink<'a, '_>,
+) {
+    if is_skipped_leaf_key(ks) {
+        collect_skipped_array_nested(arr, depth + 1, sink);
+        return;
+    }
+    let is_mcp_path_array = matches!(
+        ks,
+        "changed_files" | "changedFiles" | "active_paths" | "activePaths"
+    );
+    if is_mcp_path_array
+        || matches!(
+            ks,
+            "paths" | "files" | "file_paths" | "target_files" | "targets" | "uris" | "destinations"
+        )
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let cleaned = strip_file_uri_prefix(s);
+                if !cleaned.is_empty() {
+                    sink.targets.push(cleaned);
+                    if !is_mcp_path_array {
+                        sink.has_non_mcp_fs_target = true;
+                    }
+                }
+            } else {
+                collect_inner(item, depth + 1, sink);
+            }
+        }
+    } else {
+        collect_inner(v, depth + 1, sink);
+    }
+}
+
 fn collect_inner<'a>(val: &'a Value, depth: usize, sink: &mut CollectSink<'a, '_>) {
     if depth > MAX_JSON_COLLECT_DEPTH {
         return;
@@ -425,131 +562,9 @@ fn collect_inner<'a>(val: &'a Value, depth: usize, sink: &mut CollectSink<'a, '_
             for (k, v) in map {
                 let ks = k.as_str();
                 if let Some(s) = v.as_str() {
-                    let mut matched_known = false;
-                    if matches!(
-                        ks,
-                        "CommandLine" | "commandLine" | "command" | "Command" | "cmd" | "Cmd" | "script" | "Script"
-                    ) {
-                        matched_known = true;
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            sink.shell_cmds.push(trimmed);
-                        }
-                    }
-                    if matches!(
-                        ks,
-                        "cwd" | "Cwd" | "worktree" | "working_directory" | "workingDirectory"
-                    ) {
-                        matched_known = true;
-                        let skip_root_cwd = sink.is_top_level_payload
-                            && depth == 0
-                            && matches!(ks, "cwd" | "Cwd" | "worktree");
-                        if !skip_root_cwd {
-                            let cleaned = strip_file_uri_prefix(s);
-                            if !cleaned.is_empty() {
-                                sink.cwd_targets.push(cleaned);
-                            }
-                        }
-                    }
-                    if matches!(
-                        ks,
-                        "Path" | "TargetFile" | "FilePath" | "file_path" | "target_file" | "path"
-                            | "filePath" | "filename" | "file_name" | "fileName" | "file"
-                            | "notebook_path" | "AbsolutePath" | "TargetPath" | "targetPath"
-                            | "target" | "source" | "src" | "from" | "to" | "destination" | "dest"
-                            | "src_path" | "sourcePath" | "dest_path" | "destPath" | "old_path"
-                            | "new_path" | "output" | "output_path" | "outputPath" | "out_path"
-                            | "outPath" | "uri"
-                    ) {
-                        matched_known = true;
-                        let cleaned = strip_file_uri_prefix(s);
-                        if !cleaned.is_empty() {
-                            sink.targets.push(cleaned);
-                            sink.has_non_mcp_fs_target = true;
-                        }
-                    }
-                    if sink.is_first_party_steelman && ks == "draft_adr_path" {
-                        matched_known = true;
-                        let cleaned = strip_file_uri_prefix(s);
-                        if !cleaned.is_empty() {
-                            sink.targets.push(cleaned);
-                        }
-                    }
-                    if matches!(
-                        ks,
-                        "dir_path" | "directory" | "cwd_override" | "workdir" | "dirPath" | "folder"
-                            | "SearchPath" | "DirectoryPath"
-                    ) {
-                        matched_known = true;
-                        let cleaned = strip_file_uri_prefix(s);
-                        if !cleaned.is_empty() {
-                            sink.dir_targets.push(cleaned);
-                        }
-                    }
-                    if matches!(
-                        ks,
-                        "Content" | "Replacement" | "ReplacementContent" | "content"
-                            | "replacement" | "new_str" | "new_string" | "newString"
-                            | "new_source" | "newText" | "CodeContent" | "body" | "text"
-                            | "contents" | "data" | "code" | "patch" | "patchText"
-                            | "diff" | "unified_diff"
-                    ) {
-                        matched_known = true;
-                        sink.contents.push(s);
-                    }
-                    if matches!(ks, "patch" | "patchText" | "diff" | "unified_diff")
-                        && !s.trim().is_empty()
-                    {
-                        sink.patch_texts.push(s);
-                    }
-                    if !matched_known
-                        && !is_skipped_leaf_key(ks)
-                        && !is_edit_search_target_key(ks, map)
-                        && !(sink.skip_prose_prompt_leaf
-                            && depth == 0
-                            && ks.eq_ignore_ascii_case("prompt"))
-                    {
-                        let trimmed = s.trim();
-                        if looks_like_leaf_path_with_policy(trimmed, sink.policy) {
-                            sink.targets.push(strip_file_uri_prefix(trimmed));
-                            sink.has_non_mcp_fs_target = true;
-                        }
-                        if contains_inline_suppression_comment(s) {
-                            sink.contents.push(s);
-                        }
-                    }
+                    collect_object_str_entry(ks, s, map, depth, sink);
                 } else if let Value::Array(arr) = v {
-                    if is_skipped_leaf_key(ks) {
-                        collect_skipped_array_nested(arr, depth + 1, sink);
-                        continue;
-                    }
-                    let is_mcp_path_array = matches!(
-                        ks,
-                        "changed_files" | "changedFiles" | "active_paths" | "activePaths"
-                    );
-                    if is_mcp_path_array
-                        || matches!(
-                            ks,
-                            "paths" | "files" | "file_paths" | "target_files" | "targets" | "uris"
-                                | "destinations"
-                        )
-                    {
-                        for item in arr {
-                            if let Some(s) = item.as_str() {
-                                let cleaned = strip_file_uri_prefix(s);
-                                if !cleaned.is_empty() {
-                                    sink.targets.push(cleaned);
-                                    if !is_mcp_path_array {
-                                        sink.has_non_mcp_fs_target = true;
-                                    }
-                                }
-                            } else {
-                                collect_inner(item, depth + 1, sink);
-                            }
-                        }
-                    } else {
-                        collect_inner(v, depth + 1, sink);
-                    }
+                    collect_object_array_entry(ks, arr, v, depth, sink);
                 } else if v.is_object() {
                     collect_inner(v, depth + 1, sink);
                 }

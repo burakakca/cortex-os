@@ -252,6 +252,7 @@ fn build_v1_2_json(
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn v1_3_enums_serde_none_trap_templates_and_minimal_solo_baseline() {
     // 1. Enum rank, ordering, display, FromStr (snake_case + kebab-case), and serde.
     assert!(ExternalHostPolicy::HandsOff < ExternalHostPolicy::ReadonlyAllowed);
@@ -374,6 +375,7 @@ fn v1_3_enums_serde_none_trap_templates_and_minimal_solo_baseline() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn byte_identical_v1_1_and_v1_2_verification_and_repo_path_policy_invariants() {
     let tmp = TempDirGuard::new("n1_parity");
     let ws = tmp.path().join("ws");

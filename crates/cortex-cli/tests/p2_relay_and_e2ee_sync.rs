@@ -442,6 +442,7 @@ fn signed_quorum_conflict_forward_update_and_tombstone_apply_in_process() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
     let tmp = TempDirGuard::new("lifecycle");
     let relay_db = tmp.0.join("relay.sqlite");

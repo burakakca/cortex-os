@@ -39,6 +39,159 @@ pub struct RulePackInstallOptions<'a> {
     pub now_iso: &'a str,
 }
 
+struct GuardedStaleSiblings {
+    rules: Vec<PathBuf>,
+    adrs: Vec<PathBuf>,
+    critic_packs: Vec<PathBuf>,
+    receipts: Vec<PathBuf>,
+    existing_lock: Option<AdrLockfile>,
+}
+
+fn guard_case_insensitive_siblings(
+    entries: &[(String, PathBuf)],
+    canonical_names: &[&str],
+    kind_label: &str,
+    allow_overwrite: bool,
+    seen: &mut HashSet<PathBuf>,
+    stale_out: &mut Vec<PathBuf>,
+) -> Result<(), RulePackError> {
+    let primary = canonical_names[0];
+    for (fname, path) in entries {
+        if canonical_names.iter().any(|c| fname.eq_ignore_ascii_case(c)) {
+            guard_destination_nofollow(path, kind_label, allow_overwrite)?;
+            if allow_overwrite && fname != primary && seen.insert(path.clone()) {
+                stale_out.push(path.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn guard_all_pack_destinations(
+    pack: &RulePackManifest,
+    opts: &RulePackInstallOptions<'_>,
+) -> Result<GuardedStaleSiblings, RulePackError> {
+    let existing_rule_entries = if pack.rules.is_empty() {
+        Vec::new()
+    } else {
+        list_dir_entries_nofollow(opts.dest_rules_dir, "rules dir")?
+    };
+    let mut stale_rules = Vec::new();
+    let mut seen_stale_rules = HashSet::new();
+    for rule in &pack.rules {
+        let canonical_yml = format!("{}.yml", rule.id);
+        let sibling_yaml = format!("{}.yaml", rule.id);
+        for fname in [&canonical_yml, &sibling_yaml] {
+            guard_destination_nofollow(&opts.dest_rules_dir.join(fname), "rule", opts.allow_overwrite)?;
+        }
+        guard_case_insensitive_siblings(
+            &existing_rule_entries,
+            &[&canonical_yml, &sibling_yaml],
+            "rule",
+            opts.allow_overwrite,
+            &mut seen_stale_rules,
+            &mut stale_rules,
+        )?;
+    }
+
+    let existing_adr_entries = if pack.adrs.is_empty() {
+        Vec::new()
+    } else {
+        list_dir_entries_nofollow(opts.dest_adr_dir, "ADR dir")?
+    };
+    let mut stale_adrs = Vec::new();
+    let mut seen_stale_adrs = HashSet::new();
+    let existing_lock = match opts.adr_lockfile_path {
+        Some(lp) if !pack.adrs.is_empty() => {
+            AdrLockfile::load_nofollow(lp).map_err(map_pack_adr_err)?
+        }
+        _ => None,
+    };
+    let own_source_prefix = format!("{PACK_ADR_SOURCE_PREFIX}{}@", pack.pack_id);
+    for adr in &pack.adrs {
+        let adr_fname = format!("{}.md", adr.uid);
+        guard_destination_nofollow(&opts.dest_adr_dir.join(&adr_fname), "ADR", opts.allow_overwrite)?;
+        guard_case_insensitive_siblings(
+            &existing_adr_entries,
+            &[&adr_fname],
+            "ADR",
+            opts.allow_overwrite,
+            &mut seen_stale_adrs,
+            &mut stale_adrs,
+        )?;
+        if let Some(ref lock) = existing_lock {
+            for (k, entry) in &lock.entries {
+                if (k.eq_ignore_ascii_case(&adr.uid)
+                    || entry.file_name.eq_ignore_ascii_case(&adr_fname))
+                    && !opts.allow_overwrite
+                {
+                    let owner_note = if entry.source.starts_with(&own_source_prefix) {
+                        format!("owned by `{}`", entry.source)
+                    } else {
+                        format!("owned by another source `{}`", entry.source)
+                    };
+                    return Err(RulePackError::Tamper(format!(
+                        "POLICY_TAMPER_DETECTED: refusing to overwrite existing `_cortex/adr.lock` entry `{k}` ({owner_note}) without explicit --force authorization"
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut stale_critic_packs = Vec::new();
+    if let Some(cp_dir) = opts.dest_critic_packs_dir
+        && !pack.critic_packs.is_empty()
+    {
+        let existing_cp_entries = list_dir_entries_nofollow(cp_dir, "critic packs dir")?;
+        let mut seen_stale_cps = HashSet::new();
+        for cp in &pack.critic_packs {
+            let rel_fname = format!("{}.pack", cp.pack_id);
+            if !is_safe_leaf_filename(&rel_fname, &["pack"]) {
+                return Err(RulePackError::Tamper(format!(
+                    "POLICY_TAMPER_DETECTED: unsafe critic pack id `{}`",
+                    cp.pack_id
+                )));
+            }
+            guard_destination_nofollow(&cp_dir.join(&rel_fname), "critic pack", opts.allow_overwrite)?;
+            guard_case_insensitive_siblings(
+                &existing_cp_entries,
+                &[&rel_fname],
+                "critic pack",
+                opts.allow_overwrite,
+                &mut seen_stale_cps,
+                &mut stale_critic_packs,
+            )?;
+        }
+    }
+
+    let mut stale_receipts = Vec::new();
+    if let Some(r_dir) = opts.receipts_dir {
+        let receipt_fname = format!("{}.receipt.json", pack.pack_id);
+        guard_destination_nofollow(&r_dir.join(&receipt_fname), "per-pack receipt", opts.allow_overwrite)?;
+        let existing_receipt_entries = list_dir_entries_nofollow(r_dir, "receipts dir")?;
+        let mut seen_stale_receipts = HashSet::new();
+        guard_case_insensitive_siblings(
+            &existing_receipt_entries,
+            &[&receipt_fname],
+            "per-pack receipt",
+            opts.allow_overwrite,
+            &mut seen_stale_receipts,
+            &mut stale_receipts,
+        )?;
+    }
+    if let Some(legacy_p) = opts.legacy_receipt_path {
+        guard_destination_nofollow(legacy_p, "legacy receipt", true)?;
+    }
+
+    Ok(GuardedStaleSiblings {
+        rules: stale_rules,
+        adrs: stale_adrs,
+        critic_packs: stale_critic_packs,
+        receipts: stale_receipts,
+        existing_lock,
+    })
+}
+
 /// Verify `pack` and atomically install rules, `PROVISIONAL` ADRs (synchronized into `_cortex/adr.lock`),
 /// bundled `.cortex-pack` cartridges, per-pack receipt (`_cortex/packs/<id>.receipt.json`), and legacy
 /// mirror (`_cortex/pack-receipt.json`), rolling back all writes on any mid-install error (`ADR-0025`).
@@ -58,17 +211,16 @@ pub fn install_rule_pack_v1_1_nofollow(
     for dir in [opts.dest_rules_dir, opts.dest_adr_dir] {
         verify_no_symlink_chain(dir).map_err(RulePackError::Tamper)?;
     }
-    if let Some(legacy_p) = opts.legacy_receipt_path {
-        verify_no_symlink_chain(legacy_p).map_err(RulePackError::Tamper)?;
-    }
-    if let Some(cp_dir) = opts.dest_critic_packs_dir {
-        verify_no_symlink_chain(cp_dir).map_err(RulePackError::Tamper)?;
-    }
-    if let Some(r_dir) = opts.receipts_dir {
-        verify_no_symlink_chain(r_dir).map_err(RulePackError::Tamper)?;
-    }
-    if let Some(lock_p) = opts.adr_lockfile_path {
-        verify_no_symlink_chain(lock_p).map_err(RulePackError::Tamper)?;
+    for opt_path in [
+        opts.legacy_receipt_path,
+        opts.dest_critic_packs_dir,
+        opts.receipts_dir,
+        opts.adr_lockfile_path,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        verify_no_symlink_chain(opt_path).map_err(RulePackError::Tamper)?;
     }
 
     if !is_valid_pack_id(&pack.pack_id) {
@@ -100,139 +252,14 @@ pub fn install_rule_pack_v1_1_nofollow(
         ));
     }
 
-    // 1. Complete pre-write overwrite & `O_NOFOLLOW | O_NONBLOCK` guard across ALL destinations,
-    //    collecting stale `.yaml`/case-variant siblings to remove atomically under `--force`.
-    let existing_rule_entries = if pack.rules.is_empty() {
-        Vec::new()
-    } else {
-        list_dir_entries_nofollow(opts.dest_rules_dir, "rules dir")?
-    };
-    let mut stale_rule_siblings: Vec<PathBuf> = Vec::new();
-    let mut seen_stale_rules: HashSet<PathBuf> = HashSet::new();
-    for rule in &pack.rules {
-        let canonical_yml = format!("{}.yml", rule.id);
-        let sibling_yaml = format!("{}.yaml", rule.id);
-        for fname in [&canonical_yml, &sibling_yaml] {
-            guard_destination_nofollow(
-                &opts.dest_rules_dir.join(fname),
-                "rule",
-                opts.allow_overwrite,
-            )?;
-        }
-        for (fname, path) in &existing_rule_entries {
-            if fname.eq_ignore_ascii_case(&canonical_yml)
-                || fname.eq_ignore_ascii_case(&sibling_yaml)
-            {
-                guard_destination_nofollow(path, "rule", opts.allow_overwrite)?;
-                if opts.allow_overwrite
-                    && *fname != canonical_yml
-                    && seen_stale_rules.insert(path.clone())
-                {
-                    stale_rule_siblings.push(path.clone());
-                }
-            }
-        }
-    }
-
-    let existing_adr_entries = if pack.adrs.is_empty() {
-        Vec::new()
-    } else {
-        list_dir_entries_nofollow(opts.dest_adr_dir, "ADR dir")?
-    };
-    let mut stale_adr_siblings: Vec<PathBuf> = Vec::new();
-    let mut seen_stale_adrs: HashSet<PathBuf> = HashSet::new();
-    let existing_lock = match opts.adr_lockfile_path {
-        Some(lp) if !pack.adrs.is_empty() => {
-            AdrLockfile::load_nofollow(lp).map_err(map_pack_adr_err)?
-        }
-        _ => None,
-    };
-    let own_source_prefix = format!("{PACK_ADR_SOURCE_PREFIX}{}@", pack.pack_id);
-    for adr in &pack.adrs {
-        let adr_fname = format!("{}.md", adr.uid);
-        let candidate = opts.dest_adr_dir.join(&adr_fname);
-        guard_destination_nofollow(&candidate, "ADR", opts.allow_overwrite)?;
-        for (fname, path) in &existing_adr_entries {
-            if fname.eq_ignore_ascii_case(&adr_fname) {
-                guard_destination_nofollow(path, "ADR", opts.allow_overwrite)?;
-                if opts.allow_overwrite
-                    && *fname != adr_fname
-                    && seen_stale_adrs.insert(path.clone())
-                {
-                    stale_adr_siblings.push(path.clone());
-                }
-            }
-        }
-        if let Some(ref lock) = existing_lock {
-            for (k, entry) in &lock.entries {
-                let uid_collision = k.eq_ignore_ascii_case(&adr.uid);
-                let file_collision = entry.file_name.eq_ignore_ascii_case(&adr_fname);
-                if (uid_collision || file_collision) && !opts.allow_overwrite {
-                    let owner_note = if entry.source.starts_with(&own_source_prefix) {
-                        format!("owned by `{}`", entry.source)
-                    } else {
-                        format!("owned by another source `{}`", entry.source)
-                    };
-                    return Err(RulePackError::Tamper(format!(
-                        "POLICY_TAMPER_DETECTED: refusing to overwrite existing `_cortex/adr.lock` entry `{k}` ({owner_note}) without explicit --force authorization"
-                    )));
-                }
-            }
-        }
-    }
-
-    let mut stale_cp_siblings: Vec<PathBuf> = Vec::new();
-    if let Some(cp_dir) = opts.dest_critic_packs_dir
-        && !pack.critic_packs.is_empty()
-    {
-        let existing_cp_entries = list_dir_entries_nofollow(cp_dir, "critic packs dir")?;
-        let mut seen_stale_cps: HashSet<PathBuf> = HashSet::new();
-        for cp in &pack.critic_packs {
-            let rel_fname = format!("{}.pack", cp.pack_id);
-            if !is_safe_leaf_filename(&rel_fname, &["pack"]) {
-                return Err(RulePackError::Tamper(format!(
-                    "POLICY_TAMPER_DETECTED: unsafe critic pack id `{}`",
-                    cp.pack_id
-                )));
-            }
-            let candidate = cp_dir.join(&rel_fname);
-            guard_destination_nofollow(&candidate, "critic pack", opts.allow_overwrite)?;
-            for (fname, path) in &existing_cp_entries {
-                if fname.eq_ignore_ascii_case(&rel_fname) {
-                    guard_destination_nofollow(path, "critic pack", opts.allow_overwrite)?;
-                    if opts.allow_overwrite
-                        && *fname != rel_fname
-                        && seen_stale_cps.insert(path.clone())
-                    {
-                        stale_cp_siblings.push(path.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut stale_receipt_siblings: Vec<PathBuf> = Vec::new();
-    if let Some(r_dir) = opts.receipts_dir {
-        let receipt_fname = format!("{}.receipt.json", pack.pack_id);
-        let per_pack_candidate = r_dir.join(&receipt_fname);
-        guard_destination_nofollow(
-            &per_pack_candidate,
-            "per-pack receipt",
-            opts.allow_overwrite,
-        )?;
-        let existing_receipt_entries = list_dir_entries_nofollow(r_dir, "receipts dir")?;
-        for (fname, path) in &existing_receipt_entries {
-            if fname.eq_ignore_ascii_case(&receipt_fname) {
-                guard_destination_nofollow(path, "per-pack receipt", opts.allow_overwrite)?;
-                if opts.allow_overwrite && *fname != receipt_fname {
-                    stale_receipt_siblings.push(path.clone());
-                }
-            }
-        }
-    }
-    if let Some(legacy_p) = opts.legacy_receipt_path {
-        guard_destination_nofollow(legacy_p, "legacy receipt", true)?;
-    }
+    // 1. Complete pre-write overwrite & `O_NOFOLLOW | O_NONBLOCK` guard across ALL destinations.
+    let GuardedStaleSiblings {
+        rules: stale_rule_siblings,
+        adrs: stale_adr_siblings,
+        critic_packs: stale_cp_siblings,
+        receipts: stale_receipt_siblings,
+        existing_lock,
+    } = guard_all_pack_destinations(pack, opts)?;
 
     // 2. Full manifest, fixture, signature, ADR lint & bundled critic pack verification.
     let report = verify_rule_pack_with_policy(

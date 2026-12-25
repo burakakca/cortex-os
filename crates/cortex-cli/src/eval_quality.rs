@@ -187,6 +187,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn wave2_all_four_quality_suites_execute_and_pass_gates() {
         let eval_dir = repo_eval_dir();
         let emb: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::default());

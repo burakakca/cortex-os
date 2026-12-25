@@ -113,6 +113,116 @@ pub(super) fn read_on_disk_template_hash(
     Ok(Some((bytes, digest)))
 }
 
+fn plan_local_git_hook_entry(
+    workspace: &Path,
+    rel: &str,
+    template_hash: &str,
+    entries: &mut Vec<PlanEntry>,
+    up_to_date_managed_files: &mut usize,
+) -> Result<(), UpgradeError> {
+    match inspect_local_git_hook_nofollow(workspace, rel) {
+        Ok(LocalGitHookState::Absent) => {}
+        Ok(LocalGitHookState::Foreign { .. }) => {
+            entries.push(PlanEntry {
+                path: rel.to_string(),
+                classification: UpgradeClass::UserDataPreserved,
+                detail: "foreign custom git hook lacks `# CORTEX-OS MANAGED HOOK` marker; preserved untouched (pass `--force-git-hooks` with `cortex bootstrap --git-hooks` in /dev/tty to replace)".to_string(),
+                mode: None,
+            });
+        }
+        Ok(LocalGitHookState::Managed { bytes, .. }) => {
+            let on_disk_hash = sha256_hex(&bytes);
+            if constant_time_eq(on_disk_hash.as_bytes(), template_hash.as_bytes()) {
+                *up_to_date_managed_files += 1;
+            } else {
+                entries.push(PlanEntry {
+                    path: rel.to_string(),
+                    classification: UpgradeClass::SafeTemplateUpdate,
+                    detail: "workstation-local managed git hook will be upgraded in-place (not recorded in .cortex/managed.lock.json)".to_string(),
+                    mode: Some(ManagedMode::FullTemplate),
+                });
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(UpgradeError::PolicyTamper(e.to_string()));
+        }
+        Err(e) => {
+            return Err(UpgradeError::UsageOrIo(format!(
+                "failed inspecting git hook `{rel}`: {e}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn plan_constitution_entry(
+    rel: &str,
+    bytes: &[u8],
+    target_content: &[u8],
+    to_version: &str,
+    entries: &mut Vec<PlanEntry>,
+    up_to_date_managed_files: &mut usize,
+) {
+    let text = String::from_utf8_lossy(bytes);
+    let target_text = String::from_utf8_lossy(target_content);
+    match merge_constitution_yaml_keys(&text, &target_text, to_version) {
+        ConstitutionMergeResult::Merged { changed: false, .. } => {
+            *up_to_date_managed_files += 1;
+            entries.push(PlanEntry {
+                path: rel.to_string(),
+                classification: UpgradeClass::UserDataPreserved,
+                detail: "constitution user axioms preserved; managed keys up to date".to_string(),
+                mode: Some(ManagedMode::KeyManagedConstitution),
+            });
+        }
+        ConstitutionMergeResult::Merged { changed: true, .. } => {
+            entries.push(PlanEntry {
+                path: rel.to_string(),
+                classification: UpgradeClass::SafeTemplateUpdate,
+                detail: "key-level constitution schema update (user axioms preserved verbatim)"
+                    .to_string(),
+                mode: Some(ManagedMode::KeyManagedConstitution),
+            });
+        }
+        ConstitutionMergeResult::Conflict { reason, .. } => {
+            entries.push(PlanEntry {
+                path: rel.to_string(),
+                classification: UpgradeClass::ConflictNeedsMerge,
+                detail: format!("constitution requires manual merge: {reason}"),
+                mode: Some(ManagedMode::KeyManagedConstitution),
+            });
+        }
+    }
+}
+
+fn plan_legacy_git_hook_prunes<'a>(
+    workspace: &Path,
+    manifest_keys: impl Iterator<Item = &'a String>,
+    entries: &mut Vec<PlanEntry>,
+) -> Result<(), UpgradeError> {
+    for rel in manifest_keys {
+        if !is_workstation_local_git_hook_path(rel) {
+            continue;
+        }
+        if let Err(e) = inspect_local_git_hook_nofollow(workspace, rel) {
+            return Err(if e.kind() == io::ErrorKind::PermissionDenied {
+                UpgradeError::PolicyTamper(e.to_string())
+            } else {
+                UpgradeError::UsageOrIo(format!("failed inspecting legacy git hook `{rel}`: {e}"))
+            });
+        }
+        if !entries.iter().any(|e| e.path == *rel) {
+            entries.push(PlanEntry {
+                path: rel.clone(),
+                classification: UpgradeClass::AdditiveSchemaMigration,
+                detail: "legacy workstation-local git hook entry will be pruned from .cortex/managed.lock.json (ADR-0023; on-disk hooks untouched)".to_string(),
+                mode: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Strictly read-only upgrade planner (`cortex upgrade --dry-run`). Writes ZERO files.
 pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> {
     let manifest_opt = load_manifest_nofollow(&opts.workspace).map_err(|e| match e {
@@ -195,40 +305,13 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
         }
 
         if is_workstation_local_git_hook_path(rel) {
-            match inspect_local_git_hook_nofollow(&opts.workspace, rel) {
-                Ok(LocalGitHookState::Absent) => {
-                    // Never auto-install hooks unsolicitedly (`ADR-0023` §2.3).
-                }
-                Ok(LocalGitHookState::Foreign { .. }) => {
-                    entries.push(PlanEntry {
-                        path: rel.clone(),
-                        classification: UpgradeClass::UserDataPreserved,
-                        detail: "foreign custom git hook lacks `# CORTEX-OS MANAGED HOOK` marker; preserved untouched (pass `--force-git-hooks` with `cortex bootstrap --git-hooks` in /dev/tty to replace)".to_string(),
-                        mode: None,
-                    });
-                }
-                Ok(LocalGitHookState::Managed { bytes, .. }) => {
-                    let on_disk_hash = sha256_hex(&bytes);
-                    if constant_time_eq(on_disk_hash.as_bytes(), tpl.template_hash.as_bytes()) {
-                        up_to_date_managed_files += 1;
-                    } else {
-                        entries.push(PlanEntry {
-                            path: rel.clone(),
-                            classification: UpgradeClass::SafeTemplateUpdate,
-                            detail: "workstation-local managed git hook will be upgraded in-place (not recorded in .cortex/managed.lock.json)".to_string(),
-                            mode: Some(ManagedMode::FullTemplate),
-                        });
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    return Err(UpgradeError::PolicyTamper(e.to_string()));
-                }
-                Err(e) => {
-                    return Err(UpgradeError::UsageOrIo(format!(
-                        "failed inspecting git hook `{rel}`: {e}"
-                    )));
-                }
-            }
+            plan_local_git_hook_entry(
+                &opts.workspace,
+                rel,
+                &tpl.template_hash,
+                &mut entries,
+                &mut up_to_date_managed_files,
+            )?;
             continue;
         }
 
@@ -246,37 +329,14 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
             }
             (Some((bytes, on_disk_hash)), recorded) => {
                 if tpl.mode == ManagedMode::KeyManagedConstitution {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let target_text = String::from_utf8_lossy(&tpl.content);
-                    match merge_constitution_yaml_keys(&text, &target_text, &to_version) {
-                        ConstitutionMergeResult::Merged { changed: false, .. } => {
-                            up_to_date_managed_files += 1;
-                            entries.push(PlanEntry {
-                                path: rel.clone(),
-                                classification: UpgradeClass::UserDataPreserved,
-                                detail: "constitution user axioms preserved; managed keys up to date"
-                                    .to_string(),
-                                mode: Some(ManagedMode::KeyManagedConstitution),
-                            });
-                        }
-                        ConstitutionMergeResult::Merged { changed: true, .. } => {
-                            entries.push(PlanEntry {
-                                path: rel.clone(),
-                                classification: UpgradeClass::SafeTemplateUpdate,
-                                detail: "key-level constitution schema update (user axioms preserved verbatim)"
-                                    .to_string(),
-                                mode: Some(ManagedMode::KeyManagedConstitution),
-                            });
-                        }
-                        ConstitutionMergeResult::Conflict { reason, .. } => {
-                            entries.push(PlanEntry {
-                                path: rel.clone(),
-                                classification: UpgradeClass::ConflictNeedsMerge,
-                                detail: format!("constitution requires manual merge: {reason}"),
-                                mode: Some(ManagedMode::KeyManagedConstitution),
-                            });
-                        }
-                    }
+                    plan_constitution_entry(
+                        rel,
+                        &bytes,
+                        &tpl.content,
+                        &to_version,
+                        &mut entries,
+                        &mut up_to_date_managed_files,
+                    );
                     continue;
                 }
 
@@ -360,26 +420,7 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
     // Plan idempotent pruning of any legacy `.git/hooks/*` entries still present in
     // `.cortex/managed.lock.json` without installing or overwriting local hooks (`ADR-0023` §3.2).
     if let Some(ref m) = manifest_opt {
-        for rel in m.entries.keys() {
-            if !is_workstation_local_git_hook_path(rel) {
-                continue;
-            }
-            if let Err(e) = inspect_local_git_hook_nofollow(&opts.workspace, rel) {
-                return Err(if e.kind() == io::ErrorKind::PermissionDenied {
-                    UpgradeError::PolicyTamper(e.to_string())
-                } else {
-                    UpgradeError::UsageOrIo(format!("failed inspecting legacy git hook `{rel}`: {e}"))
-                });
-            }
-            if !entries.iter().any(|e| e.path == *rel) {
-                entries.push(PlanEntry {
-                    path: rel.clone(),
-                    classification: UpgradeClass::AdditiveSchemaMigration,
-                    detail: "legacy workstation-local git hook entry will be pruned from .cortex/managed.lock.json (ADR-0023; on-disk hooks untouched)".to_string(),
-                    mode: None,
-                });
-            }
-        }
+        plan_legacy_git_hook_prunes(&opts.workspace, m.entries.keys(), &mut entries)?;
     }
 
     // Evaluate deprecated managed paths (`DEPRECATED_MANAGED_PATHS` pristine-only retirement).

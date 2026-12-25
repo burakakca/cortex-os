@@ -1299,6 +1299,106 @@ struct AdrSupersedeParams {
     emit_json: bool,
 }
 
+struct SupersedeFileCtx<'a> {
+    ws: &'a Path,
+    file_path: &'a Path,
+    by_trimmed: &'a str,
+    signer: Option<&'a str>,
+    sign_key: Option<&'a Path>,
+    reg_opt: Option<&'a MaintainersRegistry>,
+    policy_lock_opt: Option<&'a PolicyLockfile>,
+    now_iso: &'a str,
+}
+
+fn load_and_validate_supersede_file(
+    ctx: &SupersedeFileCtx<'_>,
+) -> Result<(PathBuf, String, String), ExitCode> {
+    let rel_path = match resolve_workspace_relative_md_path(ctx.ws, ctx.file_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cortex adr supersede aborted: {e}");
+            return Err(if e.kind() == io::ErrorKind::PermissionDenied {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            });
+        }
+    };
+    let rel_str = rel_path.to_string_lossy().into_owned();
+    let raw = match read_regular_file_nofollow(ctx.ws, &rel_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cortex adr supersede failed reading `{rel_str}`: {e}");
+            return Err(if e.kind() == io::ErrorKind::PermissionDenied {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            });
+        }
+    };
+    let parsed = match parse_markdown_adr(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cortex adr supersede failed parsing `{rel_str}`: {e}");
+            return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+        }
+    };
+    if let Some(fm_uid) = parsed
+        .frontmatter
+        .uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && fm_uid != ctx.by_trimmed
+    {
+        eprintln!(
+            "cortex adr supersede: file `{rel_str}` declares `uid: {fm_uid}`, expected `--by {}`",
+            ctx.by_trimmed
+        );
+        return Err(ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+    }
+    if let Some(reg) = ctx.reg_opt {
+        if let Err(veto_msg) = verify_markdown_adr_stamp_and_vetoers(
+            &raw,
+            ctx.by_trimmed,
+            reg,
+            ctx.policy_lock_opt,
+            ctx.now_iso,
+        ) {
+            eprintln!("{veto_msg}");
+            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        }
+        if ctx.signer.is_some() || ctx.sign_key.is_some() {
+            let Some(s_id) = ctx.signer.map(str::trim).filter(|s| !s.is_empty()) else {
+                eprintln!(
+                    "POLICY_TAMPER_DETECTED: `cortex adr supersede --file --sign-key` requires an active `--signer <MAINTAINER_ID>`"
+                );
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            };
+            if ctx.sign_key.is_none() {
+                eprintln!(
+                    "POLICY_TAMPER_DETECTED: `cortex adr supersede --file --signer` requires `--sign-key <KEY_PATH>`"
+                );
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+            let Some(maint) = reg.maintainers.iter().find(|m| m.id == s_id) else {
+                eprintln!(
+                    "POLICY_TAMPER_DETECTED: unknown maintainer `{s_id}` in `_genesis/maintainers.toml`"
+                );
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            };
+            if !maint.is_active_at(ctx.now_iso) {
+                eprintln!(
+                    "POLICY_TAMPER_DETECTED: maintainer `{s_id}` is revoked at `{}`",
+                    ctx.now_iso
+                );
+                return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+            }
+        }
+    }
+    Ok((rel_path, rel_str, raw))
+}
+
 fn cmd_adr_supersede_inner(
     params: AdrSupersedeParams,
     verify_tty: impl FnOnce() -> Result<String, String>,
@@ -1373,89 +1473,19 @@ fn cmd_adr_supersede_inner(
     let mut pending_file_write: Option<(PathBuf, String, String)> = None;
 
     if let Some(ref file_path) = file {
-        let rel_path = match resolve_workspace_relative_md_path(&ws, file_path) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("cortex adr supersede aborted: {e}");
-                return if e.kind() == io::ErrorKind::PermissionDenied {
-                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
-                } else {
-                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-                };
-            }
+        let (rel_path, rel_str, raw) = match load_and_validate_supersede_file(&SupersedeFileCtx {
+            ws: &ws,
+            file_path,
+            by_trimmed,
+            signer: signer.as_deref(),
+            sign_key: sign_key.as_deref(),
+            reg_opt: reg_opt.as_ref(),
+            policy_lock_opt: policy_lock_opt.as_ref(),
+            now_iso: &now_iso,
+        }) {
+            Ok(tuple) => tuple,
+            Err(code) => return code,
         };
-        let rel_str = rel_path.to_string_lossy().into_owned();
-        let raw = match read_regular_file_nofollow(&ws, &rel_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("cortex adr supersede failed reading `{rel_str}`: {e}");
-                return if e.kind() == io::ErrorKind::PermissionDenied {
-                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
-                } else {
-                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-                };
-            }
-        };
-        let parsed = match parse_markdown_adr(&raw) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("cortex adr supersede failed parsing `{rel_str}`: {e}");
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            }
-        };
-        if let Some(fm_uid) = parsed
-            .frontmatter
-            .uid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && fm_uid != by_trimmed
-        {
-            eprintln!(
-                "cortex adr supersede: file `{rel_str}` declares `uid: {fm_uid}`, expected `--by {by_trimmed}`"
-            );
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-
-        // `M4`: Verify existing veto status and active-signer/key eligibility BEFORE mutating disk!
-        if let Some(reg) = reg_opt.as_ref() {
-            if let Err(veto_msg) = verify_markdown_adr_stamp_and_vetoers(
-                &raw,
-                by_trimmed,
-                reg,
-                policy_lock_opt.as_ref(),
-                &now_iso,
-            ) {
-                eprintln!("{veto_msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            if signer.is_some() || sign_key.is_some() {
-                let Some(s_id) = signer.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                    eprintln!(
-                        "POLICY_TAMPER_DETECTED: `cortex adr supersede --file --sign-key` requires an active `--signer <MAINTAINER_ID>`"
-                    );
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                };
-                if sign_key.is_none() {
-                    eprintln!(
-                        "POLICY_TAMPER_DETECTED: `cortex adr supersede --file --signer` requires `--sign-key <KEY_PATH>`"
-                    );
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-                let Some(maint) = reg.maintainers.iter().find(|m| m.id == s_id) else {
-                    eprintln!(
-                        "POLICY_TAMPER_DETECTED: unknown maintainer `{s_id}` in `_genesis/maintainers.toml`"
-                    );
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                };
-                if !maint.is_active_at(&now_iso) {
-                    eprintln!(
-                        "POLICY_TAMPER_DETECTED: maintainer `{s_id}` is revoked at `{now_iso}`"
-                    );
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-            }
-        }
 
         let (mut next_raw, changed) = match update_adr_supersedes_frontmatter(&raw, old_trimmed) {
             Ok(pair) => pair,

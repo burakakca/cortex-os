@@ -253,6 +253,107 @@ fn format_duration_compact(secs: u64) -> String {
     }
 }
 
+fn append_scip_and_stop_telemetry(
+    out: &mut String,
+    report: &crate::quality_metrics::QualityStatsReport,
+) {
+    use std::fmt::Write as _;
+
+    if report.scip_executed_calls > 0 || report.scip_aug_calls > 0 {
+        let mut details = Vec::new();
+        if !report.scip_path_stats_states.is_empty() {
+            let states: Vec<String> = report
+                .scip_path_stats_states
+                .iter()
+                .map(|(k, c)| format!("{k}={c}"))
+                .collect();
+            details.push(format!("states: {}", states.join(", ")));
+        }
+        if report.scip_stats_incomplete_calls > 0 {
+            details.push(format!("incomplete_stats={}", report.scip_stats_incomplete_calls));
+        }
+        if report.scip_aug_calls > 0 {
+            details.push(format!("aug={} ({} timed out)", report.scip_aug_calls, report.scip_aug_timeouts));
+        }
+        let detail_suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", details.join("; "))
+        };
+        let _ = writeln!(
+            out,
+            "  SCIP code-DB:       {} calls (p50={:.2}ms p95={:.2}ms){}",
+            report.scip_executed_calls, report.scip_latency_ms_p50, report.scip_latency_ms_p95, detail_suffix,
+        );
+    }
+    let total_scip_timeouts = report
+        .pre_invocation_code_db_timeouts
+        .saturating_add(report.mcp_code_db_timeouts);
+    if total_scip_timeouts > 0 {
+        let causes_suffix = if report.scip_timeout_causes.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = report.scip_timeout_causes.iter().map(|(k, c)| format!("{k}={c}")).collect();
+            format!(" [causes: {}]", parts.join(", "))
+        };
+        let by_state_suffix = if report.scip_timeout_by_state.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = report.scip_timeout_by_state.iter().map(|(k, c)| format!("{k}={c}")).collect();
+            format!(" [by_state: {}]", parts.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "  SCIP DB timeouts:   {} total (pre_invocation={}, mcp={}){}{}",
+            total_scip_timeouts, report.pre_invocation_code_db_timeouts, report.mcp_code_db_timeouts, causes_suffix, by_state_suffix,
+        );
+    }
+    if !report.stop_outcomes.is_empty() {
+        let stop_summary: Vec<String> = report.stop_outcomes.iter().map(|(k, c)| format!("{k}={c}")).collect();
+        let _ = writeln!(out, "  Stop outcomes:      {}", stop_summary.join(", "));
+    }
+    if !report.stop_transcript_sync_outcomes.is_empty()
+        || !report.stop_transcript_sync_details.is_empty()
+        || report.stop_transcript_sync_accepted_total > 0
+    {
+        let sync_summary: Vec<String> = report
+            .stop_transcript_sync_outcomes
+            .iter()
+            .map(|(k, c)| format!("{k}={c}"))
+            .collect();
+        let detail_suffix = if report.stop_transcript_sync_details.is_empty() {
+            String::new()
+        } else {
+            let mut noop_parts: Vec<String> = Vec::new();
+            let mut noop_total = 0usize;
+            let mut other_parts: Vec<String> = Vec::new();
+            for (k, c) in &report.stop_transcript_sync_details {
+                if crate::quality_metrics::is_stop_transcript_fastpath_noop_detail(k) {
+                    noop_total = noop_total.saturating_add(*c);
+                    noop_parts.push(format!("{k}={c}"));
+                } else {
+                    other_parts.push(format!("{k}={c}"));
+                }
+            }
+            let mut sections: Vec<String> = Vec::new();
+            if !noop_parts.is_empty() {
+                sections.push(format!("fastpath_noop={} ({})", noop_total, noop_parts.join(", ")));
+            }
+            if !other_parts.is_empty() {
+                sections.push(format!("detail: {}", other_parts.join(", ")));
+            }
+            format!(" [{}]", sections.join("; "))
+        };
+        let _ = writeln!(
+            out,
+            "  Stop transcript:    {} (accepted={}){}",
+            if sync_summary.is_empty() { "none".to_string() } else { sync_summary.join(", ") },
+            report.stop_transcript_sync_accepted_total,
+            detail_suffix,
+        );
+    }
+}
+
 fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsReport) -> String {
     use std::fmt::Write as _;
 
@@ -359,132 +460,7 @@ fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsRepo
             small_cohorts.join(", ")
         );
     }
-    if report.scip_executed_calls > 0 || report.scip_aug_calls > 0 {
-        let mut details = Vec::new();
-        if !report.scip_path_stats_states.is_empty() {
-            let states: Vec<String> = report
-                .scip_path_stats_states
-                .iter()
-                .map(|(k, c)| format!("{k}={c}"))
-                .collect();
-            details.push(format!("states: {}", states.join(", ")));
-        }
-        if report.scip_stats_incomplete_calls > 0 {
-            details.push(format!(
-                "incomplete_stats={}",
-                report.scip_stats_incomplete_calls
-            ));
-        }
-        if report.scip_aug_calls > 0 {
-            details.push(format!(
-                "aug={} ({} timed out)",
-                report.scip_aug_calls, report.scip_aug_timeouts
-            ));
-        }
-        let detail_suffix = if details.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", details.join("; "))
-        };
-        let _ = writeln!(
-            out,
-            "  SCIP code-DB:       {} calls (p50={:.2}ms p95={:.2}ms){}",
-            report.scip_executed_calls,
-            report.scip_latency_ms_p50,
-            report.scip_latency_ms_p95,
-            detail_suffix,
-        );
-    }
-    let total_scip_timeouts = report
-        .pre_invocation_code_db_timeouts
-        .saturating_add(report.mcp_code_db_timeouts);
-    if total_scip_timeouts > 0 {
-        let causes_suffix = if report.scip_timeout_causes.is_empty() {
-            String::new()
-        } else {
-            let parts: Vec<String> = report
-                .scip_timeout_causes
-                .iter()
-                .map(|(k, c)| format!("{k}={c}"))
-                .collect();
-            format!(" [causes: {}]", parts.join(", "))
-        };
-        let by_state_suffix = if report.scip_timeout_by_state.is_empty() {
-            String::new()
-        } else {
-            let parts: Vec<String> = report
-                .scip_timeout_by_state
-                .iter()
-                .map(|(k, c)| format!("{k}={c}"))
-                .collect();
-            format!(" [by_state: {}]", parts.join(", "))
-        };
-        let _ = writeln!(
-            out,
-            "  SCIP DB timeouts:   {} total (pre_invocation={}, mcp={}){}{}",
-            total_scip_timeouts,
-            report.pre_invocation_code_db_timeouts,
-            report.mcp_code_db_timeouts,
-            causes_suffix,
-            by_state_suffix,
-        );
-    }
-    if !report.stop_outcomes.is_empty() {
-        let stop_summary: Vec<String> = report
-            .stop_outcomes
-            .iter()
-            .map(|(k, c)| format!("{k}={c}"))
-            .collect();
-        let _ = writeln!(out, "  Stop outcomes:      {}", stop_summary.join(", "));
-    }
-    if !report.stop_transcript_sync_outcomes.is_empty()
-        || !report.stop_transcript_sync_details.is_empty()
-        || report.stop_transcript_sync_accepted_total > 0
-    {
-        let sync_summary: Vec<String> = report
-            .stop_transcript_sync_outcomes
-            .iter()
-            .map(|(k, c)| format!("{k}={c}"))
-            .collect();
-        let detail_suffix = if report.stop_transcript_sync_details.is_empty() {
-            String::new()
-        } else {
-            let mut noop_parts: Vec<String> = Vec::new();
-            let mut noop_total = 0usize;
-            let mut other_parts: Vec<String> = Vec::new();
-            for (k, c) in &report.stop_transcript_sync_details {
-                if crate::quality_metrics::is_stop_transcript_fastpath_noop_detail(k) {
-                    noop_total = noop_total.saturating_add(*c);
-                    noop_parts.push(format!("{k}={c}"));
-                } else {
-                    other_parts.push(format!("{k}={c}"));
-                }
-            }
-            let mut sections: Vec<String> = Vec::new();
-            if !noop_parts.is_empty() {
-                sections.push(format!(
-                    "fastpath_noop={} ({})",
-                    noop_total,
-                    noop_parts.join(", ")
-                ));
-            }
-            if !other_parts.is_empty() {
-                sections.push(format!("detail: {}", other_parts.join(", ")));
-            }
-            format!(" [{}]", sections.join("; "))
-        };
-        let _ = writeln!(
-            out,
-            "  Stop transcript:    {} (accepted={}){}",
-            if sync_summary.is_empty() {
-                "none".to_string()
-            } else {
-                sync_summary.join(", ")
-            },
-            report.stop_transcript_sync_accepted_total,
-            detail_suffix,
-        );
-    }
+    append_scip_and_stop_telemetry(&mut out, report);
     if report.transcript_sync_completed_calls > 0 {
         let completed_summary: Vec<String> = report
             .transcript_sync_completed_outcomes

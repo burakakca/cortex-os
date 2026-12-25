@@ -116,6 +116,7 @@ fn mutation_status(db: &Path, mutation_id: &str) -> String {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn cli_governance_binds_workspace_namespace_and_enforces_maintainer_quorum() {
     let tmp = scoped_tmp("gov");
     let (ws_secure, ws_empty, ws_allrev) =

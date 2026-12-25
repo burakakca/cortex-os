@@ -809,6 +809,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn doc09_catches_opencode_jsonc_spoofed_cortex_bidi_and_unpinned_runners() {
         let tmp = std::env::temp_dir().join(format!("cx-doc09-hardened-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);

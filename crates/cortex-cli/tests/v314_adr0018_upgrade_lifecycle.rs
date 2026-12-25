@@ -692,6 +692,7 @@ fn rt03_profile_preservation_bootstrap_upgrade_adopt_and_doc10() {
 // ============================================================================
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn rt04_default_deny_category_a_and_category_bc_validators_plus_preinvocation_split() {
     let root = fresh_temp_dir("rt04");
     let ws = root.join("ws");
@@ -1057,6 +1058,7 @@ fn rt04_default_deny_category_a_and_category_bc_validators_plus_preinvocation_sp
 // ============================================================================
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn rt05_reconciliation_lifecycle_base_cache_and_offline_git_fallback() {
     let root = fresh_temp_dir("rt05");
     let ws = root.join("ws");

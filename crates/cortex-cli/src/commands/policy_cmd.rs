@@ -48,6 +48,130 @@ fn tamper_err(json: bool, msg: &str) -> ExitCode {
     emit_policy_err(json, ExitCode::from(CanonicalExitCode::PolicyTamperDetected), msg)
 }
 
+fn handle_policy_show(workspace: Option<PathBuf>, json: bool) -> ExitCode {
+    let ws = match resolve_ws(workspace, json) {
+        Ok(w) => w,
+        Err(c) => return c,
+    };
+    match verify_policy_lock_nofollow(&ws) {
+        Ok(Some(lock)) => {
+            let host_pol = lock.effective_controls.effective_external_host_policy();
+            let git_pol = lock.effective_controls.effective_git_local_write_policy();
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "status": "ok",
+                        "present": true,
+                        "external_host_policy": host_pol.as_str(),
+                        "git_local_write_policy": git_pol.as_str(),
+                        "lockfile": lock,
+                    })
+                );
+            } else {
+                println!(
+                    "policy.lock.json: schema={} lock_blake3={} external_host_policy={} git_local_write_policy={} tier1_custom={} tier2a_custom={} relaxed_workflows={} ci_block_custom_tier2a={} has_parent_floor={}",
+                    lock.schema_version,
+                    lock.lock_blake3,
+                    host_pol.as_str(),
+                    git_pol.as_str(),
+                    lock.effective_controls.protected_paths_tier1.len(),
+                    lock.effective_controls.protected_paths_tier2a.len(),
+                    lock.effective_controls.relaxed_default_tier2a_paths.len(),
+                    lock.effective_controls.ci_block_custom_tier2a,
+                    lock.parent_controls_floor.is_some()
+                );
+                println!(
+                    "  posture: Tier 1 (CORTEX kernel/auth/OS trust) & Tier 2B (secrets) strictly enforced; Tier 3 external_host_policy={}; local Git git_local_write_policy={} (configurable via `/dev/tty` `cortex policy`)",
+                    host_pol.as_str(),
+                    git_pol.as_str(),
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Ok(None) => {
+            let host_pol = ExternalHostPolicy::HandsOff;
+            let git_pol = GitLocalWritePolicy::WorkspaceAllowed;
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "status": "ok",
+                        "present": false,
+                        "external_host_policy": host_pol.as_str(),
+                        "git_local_write_policy": git_pol.as_str(),
+                    })
+                );
+            } else {
+                println!(
+                    "policy.lock.json: absent (built-in CORTEX defaults active: external_host_policy={}, git_local_write_policy={}; Tier 1 kernel/auth/OS trust & Tier 2B secrets strictly enforced; configurable via `/dev/tty` `cortex policy`)",
+                    host_pol.as_str(),
+                    git_pol.as_str(),
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(msg) => tamper_err(json, &msg),
+    }
+}
+
+fn handle_policy_verify(
+    parent_policy: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    json: bool,
+) -> ExitCode {
+    let ws = match resolve_ws(workspace, json) {
+        Ok(w) => w,
+        Err(c) => return c,
+    };
+    let lock = match verify_policy_lock_nofollow(&ws) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            if json {
+                println!("{}", json!({ "status": "ok", "present": false, "verified": true }));
+            } else {
+                println!("cortex policy verify: OK (no policy.lock.json present)");
+            }
+            return ExitCode::from(EXIT_OK);
+        }
+        Err(msg) => return tamper_err(json, &msg),
+    };
+    if let Err((c, m)) = verify_workspace_axioms_for_controls(&ws, &lock.effective_controls) {
+        return emit_policy_err(json, c, &m);
+    }
+    if let Some(ref floor) = lock.parent_controls_floor
+        && let Err(v) = merge_policy_ratchet(floor, &lock.effective_controls)
+    {
+        return tamper_err(json, &format!("POLICY_RATCHET_VIOLATION: {}", v.join("; ")));
+    }
+    if let Some(ref pp) = parent_policy {
+        let parent = match PolicyControls::load_from_path_nofollow(pp) {
+            Ok(p) => p,
+            Err(e) => {
+                return tamper_err(
+                    json,
+                    &format!("POLICY_TAMPER_DETECTED: failed loading `{}`: {e}", pp.display()),
+                );
+            }
+        };
+        if let Err(v) = merge_policy_ratchet(&parent, &lock.effective_controls) {
+            return tamper_err(json, &format!("POLICY_RATCHET_VIOLATION: {}", v.join("; ")));
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            json!({ "status": "ok", "present": true, "verified": true, "schema_version": lock.schema_version, "lock_blake3": lock.lock_blake3 })
+        );
+    } else {
+        println!(
+            "cortex policy verify: OK (schema={}, lock_blake3={})",
+            lock.schema_version, lock.lock_blake3
+        );
+    }
+    ExitCode::from(EXIT_OK)
+}
+
 pub fn run_policy_cli_with_tty_gate<F>(args: PolicyArgs, tty_pin_gate: F) -> ExitCode
 where
     F: FnOnce(&str, &str) -> Result<(), String>,
@@ -69,103 +193,12 @@ where
     }
 
     match args.action {
-        PolicySubcommand::Show { workspace, json } => {
-            let ws = match resolve_ws(workspace, json) { Ok(w) => w, Err(c) => return c };
-            match verify_policy_lock_nofollow(&ws) {
-                Ok(Some(lock)) => {
-                    let host_pol = lock.effective_controls.effective_external_host_policy();
-                    let git_pol = lock.effective_controls.effective_git_local_write_policy();
-                    if json {
-                        println!(
-                            "{}",
-                            json!({
-                                "status": "ok",
-                                "present": true,
-                                "external_host_policy": host_pol.as_str(),
-                                "git_local_write_policy": git_pol.as_str(),
-                                "lockfile": lock,
-                            })
-                        );
-                    } else {
-                        println!(
-                            "policy.lock.json: schema={} lock_blake3={} external_host_policy={} git_local_write_policy={} tier1_custom={} tier2a_custom={} relaxed_workflows={} ci_block_custom_tier2a={} has_parent_floor={}",
-                            lock.schema_version, lock.lock_blake3,
-                            host_pol.as_str(),
-                            git_pol.as_str(),
-                            lock.effective_controls.protected_paths_tier1.len(),
-                            lock.effective_controls.protected_paths_tier2a.len(),
-                            lock.effective_controls.relaxed_default_tier2a_paths.len(),
-                            lock.effective_controls.ci_block_custom_tier2a,
-                            lock.parent_controls_floor.is_some()
-                        );
-                        println!(
-                            "  posture: Tier 1 (CORTEX kernel/auth/OS trust) & Tier 2B (secrets) strictly enforced; Tier 3 external_host_policy={}; local Git git_local_write_policy={} (configurable via `/dev/tty` `cortex policy`)",
-                            host_pol.as_str(),
-                            git_pol.as_str(),
-                        );
-                    }
-                    ExitCode::from(EXIT_OK)
-                }
-                Ok(None) => {
-                    let host_pol = ExternalHostPolicy::HandsOff;
-                    let git_pol = GitLocalWritePolicy::WorkspaceAllowed;
-                    if json {
-                        println!(
-                            "{}",
-                            json!({
-                                "status": "ok",
-                                "present": false,
-                                "external_host_policy": host_pol.as_str(),
-                                "git_local_write_policy": git_pol.as_str(),
-                            })
-                        );
-                    } else {
-                        println!(
-                            "policy.lock.json: absent (built-in CORTEX defaults active: external_host_policy={}, git_local_write_policy={}; Tier 1 kernel/auth/OS trust & Tier 2B secrets strictly enforced; configurable via `/dev/tty` `cortex policy`)",
-                            host_pol.as_str(),
-                            git_pol.as_str(),
-                        );
-                    }
-                    ExitCode::from(EXIT_OK)
-                }
-                Err(msg) => tamper_err(json, &msg),
-            }
-        }
-        PolicySubcommand::Verify { parent_policy, workspace, json } => {
-            let ws = match resolve_ws(workspace, json) { Ok(w) => w, Err(c) => return c };
-            let lock = match verify_policy_lock_nofollow(&ws) {
-                Ok(Some(l)) => l,
-                Ok(None) => {
-                    if json { println!("{}", json!({ "status": "ok", "present": false, "verified": true })); }
-                    else { println!("cortex policy verify: OK (no policy.lock.json present)"); }
-                    return ExitCode::from(EXIT_OK);
-                }
-                Err(msg) => return tamper_err(json, &msg),
-            };
-            if let Err((c, m)) = verify_workspace_axioms_for_controls(&ws, &lock.effective_controls) {
-                return emit_policy_err(json, c, &m);
-            }
-            if let Some(ref floor) = lock.parent_controls_floor
-                && let Err(v) = merge_policy_ratchet(floor, &lock.effective_controls)
-            {
-                return tamper_err(json, &format!("POLICY_RATCHET_VIOLATION: {}", v.join("; ")));
-            }
-            if let Some(ref pp) = parent_policy {
-                let parent = match PolicyControls::load_from_path_nofollow(pp) {
-                    Ok(p) => p,
-                    Err(e) => return tamper_err(json, &format!("POLICY_TAMPER_DETECTED: failed loading `{}`: {e}", pp.display())),
-                };
-                if let Err(v) = merge_policy_ratchet(&parent, &lock.effective_controls) {
-                    return tamper_err(json, &format!("POLICY_RATCHET_VIOLATION: {}", v.join("; ")));
-                }
-            }
-            if json {
-                println!("{}", json!({ "status": "ok", "present": true, "verified": true, "schema_version": lock.schema_version, "lock_blake3": lock.lock_blake3 }));
-            } else {
-                println!("cortex policy verify: OK (schema={}, lock_blake3={})", lock.schema_version, lock.lock_blake3);
-            }
-            ExitCode::from(EXIT_OK)
-        }
+        PolicySubcommand::Show { workspace, json } => handle_policy_show(workspace, json),
+        PolicySubcommand::Verify {
+            parent_policy,
+            workspace,
+            json,
+        } => handle_policy_verify(parent_policy, workspace, json),
         PolicySubcommand::Reseal { parent_policy, workspace, json } => {
             let ws = match resolve_ws(workspace, json) { Ok(w) => w, Err(c) => return c };
             let existing = match load_canonical_lock_for_reseal(&ws) {

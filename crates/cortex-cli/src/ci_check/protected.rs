@@ -4,11 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::AddedSuppressionHit;
-use super::git_batch::split_nul_terminated_records;
+use super::{AddedSuppressionHit, MAX_CI_SOURCE_BLOB_BYTES};
+use super::git_batch::{GitBatchBlobReader, GitTreeBlobOutcome, split_nul_terminated_records};
 use crate::exit_codes::{CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED};
 use cortex_core::fs_safe::read_to_string_nofollow;
 use cortex_core::{CiPathClassification, RepoPathPolicy, SarifLog, write_sarif_file_nofollow};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -445,4 +446,142 @@ pub(crate) fn scan_added_suppression_lines(
         .collect();
 
     Ok(hits)
+}
+
+pub(super) fn format_suppression_bypass_error(
+    hits: &[AddedSuppressionHit],
+    lock_forbids: bool,
+    suppression_approved: bool,
+    unapproved_prefix: &str,
+) -> String {
+    let preview: Vec<String> = hits
+        .iter()
+        .take(5)
+        .map(|h| format!("{}: +{}", h.file_path, h.added_line))
+        .collect();
+    if lock_forbids && suppression_approved {
+        format!(
+            "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: policy.lock.json sets `allow_inline_suppressions: false`, rejecting `--suppression-approved` bypass on: [{}]",
+            preview.join("; ")
+        )
+    } else {
+        format!("{unapproved_prefix}: [{}]", preview.join("; "))
+    }
+}
+
+fn quarantine_warning_for_markdown(rel: &str, md_blob: Option<&str>) -> Option<String> {
+    match md_blob {
+        Some(blob) if markdown_asserts_human_verified(blob) => Some(format!(
+            "PROVISIONAL_QUARANTINE: External PR frontmatter `epistemic_status: HUMAN_VERIFIED` in `{rel}` downgraded to `PROVISIONAL` quarantine"
+        )),
+        Some(_) => None,
+        None => Some(format!(
+            "PROVISIONAL_QUARANTINE: Non-regular or unscannable ADR/decision markdown `{rel}` forced into `PROVISIONAL` quarantine"
+        )),
+    }
+}
+
+pub(super) fn collect_unborn_quarantine_warnings(
+    workspace: &Path,
+    worktree_files: &[String],
+) -> Vec<String> {
+    worktree_files
+        .iter()
+        .filter(|rel| is_pr_frontmatter_quarantine_md_path(rel))
+        .filter_map(|rel| {
+            let blob = read_nofollow_utf8_file(&workspace.join(rel), MAX_CI_SOURCE_BLOB_BYTES).ok();
+            quarantine_warning_for_markdown(rel, blob.as_deref())
+        })
+        .collect()
+}
+
+pub(super) fn scan_unborn_worktree_suppressions(
+    workspace: &Path,
+    worktree_files: &[String],
+) -> Vec<AddedSuppressionHit> {
+    let mut suppression_hits = Vec::new();
+    for rel in worktree_files {
+        if crate::harnesses::guard_core::is_suppression_exempt_non_code_path(rel, workspace) {
+            continue;
+        }
+        if let Ok(src) = read_nofollow_utf8_file(&workspace.join(rel), MAX_CI_SOURCE_BLOB_BYTES)
+            && cortex_core::suppression_scan::text_has_inline_suppression_comment_for_path(
+                rel, &src,
+            )
+        {
+            let before = suppression_hits.len();
+            for raw_line in src.lines() {
+                if cortex_core::suppression_scan::line_has_inline_suppression_comment_for_path(
+                    rel, raw_line,
+                ) {
+                    suppression_hits.push(AddedSuppressionHit {
+                        file_path: rel.clone(),
+                        added_line: raw_line.trim().to_string(),
+                    });
+                }
+            }
+            if suppression_hits.len() == before {
+                let tok_cx = concat!("cortex", "-ignore");
+                let tok_ag = concat!("ast-grep", "-ignore");
+                let matched_line = src
+                    .lines()
+                    .find(|l| {
+                        let lo = l.to_ascii_lowercase();
+                        lo.contains(tok_cx) || lo.contains(tok_ag)
+                    })
+                    .unwrap_or("<multiline block-comment suppression>")
+                    .trim()
+                    .to_string();
+                suppression_hits.push(AddedSuppressionHit {
+                    file_path: rel.clone(),
+                    added_line: matched_line,
+                });
+            }
+        }
+    }
+    suppression_hits
+}
+
+pub(super) fn collect_diff_quarantine_warnings(
+    batch_reader: &mut GitBatchBlobReader,
+    head_oid: &str,
+    changed_head_paths: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for head_path in changed_head_paths {
+        if !is_pr_frontmatter_quarantine_md_path(head_path) {
+            continue;
+        }
+        let warn = match batch_reader.inspect_blob(head_oid, head_path, MAX_CI_SOURCE_BLOB_BYTES) {
+            GitTreeBlobOutcome::RegularUtf8(md_blob) => {
+                quarantine_warning_for_markdown(head_path, Some(&md_blob))
+            }
+            GitTreeBlobOutcome::Missing => None,
+            _ => quarantine_warning_for_markdown(head_path, None),
+        };
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
+    }
+    warnings
+}
+
+pub(super) fn classify_diff_tamper_paths(
+    touched_paths: &BTreeSet<String>,
+    base_repo_policy: &RepoPathPolicy,
+    tampered: &mut BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut custom_tier2a_audit = BTreeSet::new();
+    for p in touched_paths {
+        match is_ci_protected_tamper_path_with_policy(p, base_repo_policy) {
+            CiPathClassification::HardTamper => {
+                tampered.insert(p.clone());
+            }
+            CiPathClassification::CustomTier2aAudit => {
+                custom_tier2a_audit.insert(p.clone());
+            }
+            CiPathClassification::Allowed => {}
+        }
+    }
+    custom_tier2a_audit
 }

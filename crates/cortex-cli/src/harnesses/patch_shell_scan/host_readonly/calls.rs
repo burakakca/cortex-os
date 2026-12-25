@@ -208,20 +208,16 @@ pub(super) fn ident_is_rebound_in_host_code(scanned: &ScannedHostCode, ident: &s
     false
 }
 
-/// Strictly enforce closed-world callees, non-rebinding of every bare callee, no computed/chained
-/// bracket dispatch, no Ruby/Perl parenless calls (quoted, ident, array, or block), allowlisted
-/// member calls on EVERY importable stdlib module, and strictly read-only non-pipe `open(...)`
-/// calls across the entire host script (`Step 6` Round-5).
-pub(super) fn all_module_and_open_calls_are_strictly_readonly(
-    raw_code: &str,
-    scanned: &ScannedHostCode,
-    api_low: &str,
-) -> bool {
-    let code = &scanned.code_only;
-    let raw = &scanned.raw_low;
+fn is_in_import_stmt(code: &str, pos: usize) -> bool {
+    let stmt_start = code[..pos].rfind([';', '\n']).map_or(0, |p| p + 1);
+    let prefix = trim_host_ws(&code[stmt_start..pos]);
+    prefix.starts_with("import ")
+        || prefix.starts_with("import\t")
+        || prefix.starts_with("from ")
+        || prefix.starts_with("from\t")
+}
 
-    // 1. Reject computed invocation `](`, curried invocation `)(`, chained indexing `][`, and
-    //    computed indexing `expr[...(...)]` / `expr[[...]]` anywhere in `code_only`.
+fn has_no_computed_calls_or_indexing(code: &str) -> bool {
     for (pos, _) in code.match_indices(']') {
         let after = trim_host_ws(&code[pos + 1..]);
         if after.starts_with('(') || after.starts_with('[') {
@@ -242,8 +238,6 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
         if !is_indexing {
             continue;
         }
-        // Inside an indexing expression `expr[...]`, allow ONLY simple literals/slices/identifiers —
-        // reject nested `[` (`expr[[...]]`) and calls `(` (`expr[join(...)]`).
         let mut depth = 1usize;
         for b in code[pos + 1..].bytes() {
             match b {
@@ -261,19 +255,11 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
             return false;
         }
     }
+    true
+}
 
-    // 2. Closed-world callee allowlist: EVERY `<ident>(` (and Ruby `<ident>?(` / `<ident>!(`)
-    //    invocation in `code_only` MUST name an allowlisted pure read-only callee, AND every bare
-    //    (non-member) callee MUST NOT be rebound/assigned anywhere in the script (kills
-    //    `const p = ...; p(...)` and `const log = ...; log(...)`).
-    let is_in_import_stmt = |pos: usize| -> bool {
-        let stmt_start = code[..pos].rfind([';', '\n']).map_or(0, |p| p + 1);
-        let prefix = trim_host_ws(&code[stmt_start..pos]);
-        prefix.starts_with("import ")
-            || prefix.starts_with("import\t")
-            || prefix.starts_with("from ")
-            || prefix.starts_with("from\t")
-    };
+fn all_callees_in_closed_world_allowlist(scanned: &ScannedHostCode) -> bool {
+    let code = &scanned.code_only;
     for (pos, _) in code.match_indices('(') {
         let before = trim_host_ws_end(&code[..pos]);
         let Some(&last_b) = before.as_bytes().last() else {
@@ -285,8 +271,7 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
                 .bytes()
                 .rposition(|b| !is_ident_byte(b))
                 .map_or(0, |p| p + 1);
-            let callee_with_punct = &before[id_start..];
-            if callee_with_punct != "exist?" {
+            if &before[id_start..] != "exist?" {
                 return false;
             }
             continue;
@@ -299,23 +284,22 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
             .rposition(|b| !is_ident_byte(b))
             .map_or(0, |p| p + 1);
         let callee = &before[id_start..];
-        if callee == "import" && is_in_import_stmt(pos) {
-            continue;
-        }
-        if matches!(
-            callee,
-            "if" | "elif"
-                | "while"
-                | "for"
-                | "return"
-                | "not"
-                | "and"
-                | "or"
-                | "in"
-                | "assert"
-                | "with"
-                | "is"
-        ) {
+        if (callee == "import" && is_in_import_stmt(code, pos))
+            || matches!(
+                callee,
+                "if" | "elif"
+                    | "while"
+                    | "for"
+                    | "return"
+                    | "not"
+                    | "and"
+                    | "or"
+                    | "in"
+                    | "assert"
+                    | "with"
+                    | "is"
+            )
+        {
             continue;
         }
         if !ALLOWED_HOST_CALLEES.contains(&callee) {
@@ -326,11 +310,10 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
             return false;
         }
     }
+    true
+}
 
-    // 3. Structurally eliminate ALL Ruby/Perl parenless calls:
-    //    (a) `ident '...'` / `ident "..."` (quoted arg)
-    //    (b) `word1 word2` (variable/identifier arg, e.g. `trap s, c`)
-    //    (c) `ident [...]` (array arg) and `ident { ... }` (Ruby block arg, e.g. `at_exit { ... }`)
+fn has_no_parenless_calls(code: &str) -> bool {
     const PARENLESS_PREFIX_KEYWORDS: &[&str] = &[
         "import", "from", "as", "with", "for", "in", "if", "elif", "else", "and", "or", "not",
         "is", "const", "let", "var", "return", "assert", "puts", "p", "print",
@@ -362,7 +345,6 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
         }
         let next_b = bytes[i];
         if next_b == b'{' {
-            // Reject Ruby block calls like `at_exit { ... }` / `END { ... }` / `tap { ... }`.
             return false;
         }
         if matches!(next_b, b'\'' | b'"' | b'[') {
@@ -384,8 +366,29 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
             }
         }
     }
+    true
+}
 
-    // 4. Enforce strict closed-world member allowlists on EVERY importable stdlib/runtime module.
+/// Strictly enforce closed-world callees, non-rebinding of every bare callee, no computed/chained
+/// bracket dispatch, no Ruby/Perl parenless calls (quoted, ident, array, or block), allowlisted
+/// member calls on EVERY importable stdlib module, and strictly read-only non-pipe `open(...)`
+/// calls across the entire host script.
+pub(super) fn all_module_and_open_calls_are_strictly_readonly(
+    raw_code: &str,
+    scanned: &ScannedHostCode,
+    api_low: &str,
+) -> bool {
+    let code = &scanned.code_only;
+    let raw = &scanned.raw_low;
+
+    if !has_no_computed_calls_or_indexing(code)
+        || !all_callees_in_closed_world_allowlist(scanned)
+        || !has_no_parenless_calls(code)
+    {
+        return false;
+    }
+
+    // Enforce strict closed-world member allowlists on EVERY importable stdlib/runtime module.
     let check_module_members = |mod_ident: &str, allowed_prefixes: &[&str], allow_fs_decl: bool| -> bool {
         for (pos, _) in code.match_indices(mod_ident) {
             let left_ok = pos == 0 || !is_ident_byte(code.as_bytes()[pos - 1]);
@@ -398,7 +401,7 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
             if !left_ok || !right_ok {
                 continue;
             }
-            if is_in_import_stmt(pos) {
+            if is_in_import_stmt(code, pos) {
                 continue;
             }
             // Ignore attribute suffix like `x.file` unless preceded by non-dot.
@@ -504,7 +507,7 @@ pub(super) fn all_module_and_open_calls_are_strictly_readonly(
         if !left_ok || !right_ok {
             continue;
         }
-        if is_in_import_stmt(pos) {
+        if is_in_import_stmt(code, pos) {
             continue;
         }
         let Some(after_lparen) = trim_host_ws(&raw[after_pos..]).strip_prefix('(') else {

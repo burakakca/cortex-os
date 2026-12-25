@@ -407,39 +407,29 @@ fn verify_socratic_zpd_invariants(
     Ok(mastery_ok && growth_ok && grounded_ok)
 }
 
-pub fn run_cognitive_and_negation_eval(
-    corpus_path: &Path,
-    embedder: Arc<dyn Embedder>,
-) -> Result<(CognitiveAndNegationSummary, Vec<String>), String> {
-    let raw = fs::read_to_string(corpus_path)
-        .map_err(|e| format!("failed reading `{}`: {e}", corpus_path.display()))?;
-    let corpus: NegationAndCognitiveCorpus = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed parsing `{}`: {e}", corpus_path.display()))?;
-
-    let head = DecisionHead::v2_calibrated_mlp();
-    let is_neural = embedder.is_neural_e5();
-    let negation_uses_simulated_scores = !is_neural;
-    let negation_embedder_model_id = embedder.model_id().to_string();
-    let negation_eval_mode = if is_neural {
-        "real_neural_e5".to_string()
+fn safe_eval_ratio(num: usize, den: usize, empty_default: f64) -> f64 {
+    if den == 0 {
+        empty_default
     } else {
-        "simulated_scores_deterministic".to_string()
-    };
+        (num as f64) / (den as f64)
+    }
+}
+
+fn evaluate_negation_flip_pairs(
+    corpus: &NegationAndCognitiveCorpus,
+    embedder: &Arc<dyn Embedder>,
+    head: &DecisionHead,
+    diagnostics: &mut Vec<String>,
+) -> (usize, usize) {
+    let is_neural = embedder.is_neural_e5();
     let strong_rule_score = DecisionHeadScore {
         probs: [0.95, 0.02, 0.02, 0.01],
         best_class: IntentClass::StandingRule,
         rule_prob: 0.95,
         margin: 0.93,
     };
-
     let mut escalated = 0usize;
     let mut silent_drops = 0usize;
-    let mut diagnostics = Vec::new();
-    if negation_uses_simulated_scores {
-        diagnostics.push(format!(
-            "negation_eval_mode=simulated_scores_deterministic (model_id={negation_embedder_model_id}): synthetic s_hat stress fixtures exercise ADR-0015 router only, not neural E5 similarity"
-        ));
-    }
     for pair in &corpus.negation_flip_pairs {
         let (head_score, s_hat_cos) = if is_neural {
             let qv = embedder.embed_query(&pair.flipped_rule);
@@ -459,8 +449,7 @@ pub fn run_cognitive_and_negation_eval(
             sensitivity: Sensitivity::Public,
             s_hat_cos,
         };
-        let dec = route_ugate_v2(&pair.flipped_rule, &head_score, &head, &[cand]);
-        match dec {
+        match route_ugate_v2(&pair.flipped_rule, &head_score, head, &[cand]) {
             UGateV2Decision::EscalateConflict { .. } => escalated += 1,
             UGateV2Decision::DropDuplicate { .. } => {
                 silent_drops += 1;
@@ -477,6 +466,36 @@ pub fn run_cognitive_and_negation_eval(
             }
         }
     }
+    (escalated, silent_drops)
+}
+
+pub fn run_cognitive_and_negation_eval(
+    corpus_path: &Path,
+    embedder: Arc<dyn Embedder>,
+) -> Result<(CognitiveAndNegationSummary, Vec<String>), String> {
+    let raw = fs::read_to_string(corpus_path)
+        .map_err(|e| format!("failed reading `{}`: {e}", corpus_path.display()))?;
+    let corpus: NegationAndCognitiveCorpus = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed parsing `{}`: {e}", corpus_path.display()))?;
+
+    let head = DecisionHead::v2_calibrated_mlp();
+    let is_neural = embedder.is_neural_e5();
+    let negation_uses_simulated_scores = !is_neural;
+    let negation_embedder_model_id = embedder.model_id().to_string();
+    let negation_eval_mode = if is_neural {
+        "real_neural_e5".to_string()
+    } else {
+        "simulated_scores_deterministic".to_string()
+    };
+
+    let mut diagnostics = Vec::new();
+    if negation_uses_simulated_scores {
+        diagnostics.push(format!(
+            "negation_eval_mode=simulated_scores_deterministic (model_id={negation_embedder_model_id}): synthetic s_hat stress fixtures exercise ADR-0015 router only, not neural E5 similarity"
+        ));
+    }
+    let (escalated, silent_drops) =
+        evaluate_negation_flip_pairs(&corpus, &embedder, &head, &mut diagnostics);
 
     let tmp = TempEvalWorkspace::new("cognitive")?;
     let engine = CortexEngine::open_with_embedder(
@@ -645,36 +664,12 @@ pub fn run_cognitive_and_negation_eval(
     }
 
     let negation_pairs_total = corpus.negation_flip_pairs.len();
-    let negation_conflict_recall = if negation_pairs_total == 0 {
-        1.0
-    } else {
-        (escalated as f64) / (negation_pairs_total as f64)
-    };
-    let spurious_ax001_fallback_rate = if non_ax001_total == 0 {
-        0.0
-    } else {
-        (spurious_ax001_hits as f64) / (non_ax001_total as f64)
-    };
-    let spurious_any_axiom_rate = if forbid_axiom_total == 0 {
-        0.0
-    } else {
-        (spurious_any_axiom_hits as f64) / (forbid_axiom_total as f64)
-    };
-    let spurious_guardian_rate = if forbid_guardian_total == 0 {
-        0.0
-    } else {
-        (spurious_guardian_hits as f64) / (forbid_guardian_total as f64)
-    };
-    let spurious_prior_failure_rate = if forbid_revoked_total == 0 {
-        0.0
-    } else {
-        (spurious_revoked_hits as f64) / (forbid_revoked_total as f64)
-    };
-    let positive_axiom_recall = if positive_axiom_total == 0 {
-        1.0
-    } else {
-        (positive_axiom_hits as f64) / (positive_axiom_total as f64)
-    };
+    let negation_conflict_recall = safe_eval_ratio(escalated, negation_pairs_total, 1.0);
+    let spurious_ax001_fallback_rate = safe_eval_ratio(spurious_ax001_hits, non_ax001_total, 0.0);
+    let spurious_any_axiom_rate = safe_eval_ratio(spurious_any_axiom_hits, forbid_axiom_total, 0.0);
+    let spurious_guardian_rate = safe_eval_ratio(spurious_guardian_hits, forbid_guardian_total, 0.0);
+    let spurious_prior_failure_rate = safe_eval_ratio(spurious_revoked_hits, forbid_revoked_total, 0.0);
+    let positive_axiom_recall = safe_eval_ratio(positive_axiom_hits, positive_axiom_total, 1.0);
 
     const MAX_STEELMAN_BOILERPLATE_JACCARD: f64 = 0.35;
     const MAX_SOCRATIC_BOILERPLATE_JACCARD: f64 = 0.35;

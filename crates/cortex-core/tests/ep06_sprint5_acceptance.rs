@@ -371,6 +371,7 @@ fn ac_06_1_subagent_origin_trace_id_quarantine_and_non_self_corroboration() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn ac_06_2_git_index_snapshot_ignored_baseline_tamper_78_bypass_80_and_circuit_breaker_81() {
     let tmp = ScopedTempDir::new("orch_git_guard");
     let repo = tmp.path();

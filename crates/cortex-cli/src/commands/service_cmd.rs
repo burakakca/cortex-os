@@ -688,6 +688,78 @@ fn resolve_service_bin(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     }
 }
 
+fn activate_installed_service_units(
+    platform: ServicePlatform,
+    units: &[RenderedServiceUnit],
+    socket_path: &Path,
+) -> String {
+    match platform {
+        ServicePlatform::MacOsLaunchd => {
+            let uid = crate::ipc::current_euid();
+            let domain_service = format!("gui/{uid}/{MACOS_LAUNCHD_LABEL}");
+            let domain = format!("gui/{uid}");
+            let plist = units[0].path.display().to_string();
+            let _ = Command::new("launchctl")
+                .args(["bootout", &domain_service])
+                .output();
+            for _ in 0..10 {
+                let still_loaded = Command::new("launchctl")
+                    .args(["print", &domain_service])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !still_loaded {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if is_socket_listening(socket_path) {
+                return format!(
+                    "wrote plist; an active daemon is still listening on {} — stop it first and run `cortex service start`",
+                    socket_path.display()
+                );
+            }
+            let _ = Command::new("launchctl")
+                .args(["enable", &domain_service])
+                .output();
+            let mut boot = Command::new("launchctl")
+                .args(["bootstrap", &domain, &plist])
+                .output();
+            if matches!(&boot, Ok(o) if !o.status.success()) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                boot = Command::new("launchctl")
+                    .args(["bootstrap", &domain, &plist])
+                    .output();
+            }
+            match boot {
+                Ok(o) if o.status.success() => "launchd service bootstrapped".to_string(),
+                Ok(o) => format!(
+                    "wrote plist; run `launchctl bootstrap {domain} {plist}` manually ({})",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => format!("wrote plist; launchctl invocation skipped ({e})"),
+            }
+        }
+        ServicePlatform::LinuxSystemd => {
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .output();
+            match Command::new("systemctl")
+                .args(["--user", "enable", "--now", LINUX_SYSTEMD_SOCKET_NAME])
+                .output()
+            {
+                Ok(o) if o.status.success() => {
+                    "systemd user socket enabled and started".to_string()
+                }
+                Ok(o) => format!(
+                    "wrote units; run `systemctl --user enable --now {LINUX_SYSTEMD_SOCKET_NAME}` manually ({})",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => format!("wrote units; systemctl invocation skipped ({e})"),
+            }
+        }
+    }
+}
+
 pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
     // 1. ALWAYS block agent/subagent ancestry (`EXIT 78`).
     if let Err(msg) = ensure_human_non_subagent_process("cortex service") {
@@ -763,74 +835,7 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
             }
 
             // Best-effort service activation using OS native manager.
-            let activation_note = match platform {
-                ServicePlatform::MacOsLaunchd => {
-                    let uid = crate::ipc::current_euid();
-                    let domain_service = format!("gui/{uid}/{MACOS_LAUNCHD_LABEL}");
-                    let domain = format!("gui/{uid}");
-                    let plist = units[0].path.display().to_string();
-                    let _ = Command::new("launchctl")
-                        .args(["bootout", &domain_service])
-                        .output();
-                    // `launchctl bootout` tears down asynchronously; wait briefly for the
-                    // previous job to unload before calling `bootstrap` (avoids EIO / exit 5).
-                    for _ in 0..10 {
-                        let still_loaded = Command::new("launchctl")
-                            .args(["print", &domain_service])
-                            .output()
-                            .is_ok_and(|o| o.status.success());
-                        if !still_loaded {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                    if is_socket_listening(&socket_path) {
-                        format!(
-                            "wrote plist; an active daemon is still listening on {} — stop it first and run `cortex service start`",
-                            socket_path.display()
-                        )
-                    } else {
-                        let _ = Command::new("launchctl")
-                            .args(["enable", &domain_service])
-                            .output();
-                        let mut boot = Command::new("launchctl")
-                            .args(["bootstrap", &domain, &plist])
-                            .output();
-                        if matches!(&boot, Ok(o) if !o.status.success()) {
-                            std::thread::sleep(std::time::Duration::from_millis(250));
-                            boot = Command::new("launchctl")
-                                .args(["bootstrap", &domain, &plist])
-                                .output();
-                        }
-                        match boot {
-                            Ok(o) if o.status.success() => {
-                                "launchd service bootstrapped".to_string()
-                            }
-                            Ok(o) => format!(
-                                "wrote plist; run `launchctl bootstrap {domain} {plist}` manually ({})",
-                                String::from_utf8_lossy(&o.stderr).trim()
-                            ),
-                            Err(e) => format!("wrote plist; launchctl invocation skipped ({e})"),
-                        }
-                    }
-                }
-                ServicePlatform::LinuxSystemd => {
-                    let _ = Command::new("systemctl")
-                        .args(["--user", "daemon-reload"])
-                        .output();
-                    match Command::new("systemctl")
-                        .args(["--user", "enable", "--now", LINUX_SYSTEMD_SOCKET_NAME])
-                        .output()
-                    {
-                        Ok(o) if o.status.success() => "systemd user socket enabled and started".to_string(),
-                        Ok(o) => format!(
-                            "wrote units; run `systemctl --user enable --now {LINUX_SYSTEMD_SOCKET_NAME}` manually ({})",
-                            String::from_utf8_lossy(&o.stderr).trim()
-                        ),
-                        Err(e) => format!("wrote units; systemctl invocation skipped ({e})"),
-                    }
-                }
-            };
+            let activation_note = activate_installed_service_units(platform, &units, &socket_path);
 
             if json {
                 if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({

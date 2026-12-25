@@ -443,6 +443,193 @@ fn parse_node_major_version(version_str: &str) -> Option<u32> {
         .and_then(|s| s.parse::<u32>().ok())
 }
 
+struct Doc05Accumulator {
+    ok: bool,
+    warn: bool,
+    sandbox_restricted: bool,
+    parts: Vec<String>,
+    rem: Option<String>,
+}
+
+impl Doc05Accumulator {
+    fn new() -> Self {
+        Self {
+            ok: true,
+            warn: false,
+            sandbox_restricted: false,
+            parts: Vec::new(),
+            rem: None,
+        }
+    }
+
+    fn inspect_scip_cache_and_node(
+        &mut self,
+        opts: &DoctorOptions,
+        euid: u32,
+        record: &mut impl FnMut(CanonicalExitCode, String),
+    ) {
+        let scip_cache_dir = opts.cortex_home.join("scip-cache");
+        match fs::symlink_metadata(&scip_cache_dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.parts.push(format!(
+                    "scip_cache=0B(target={}GiB,high={}GiB)",
+                    SCIP_CACHE_TARGET_BYTES / (1024 * 1024 * 1024),
+                    SCIP_CACHE_HIGH_WATERMARK_BYTES / (1024 * 1024 * 1024)
+                ));
+            }
+            Err(e) if crate::doctor::is_os_sandbox_eperm_io(&e) => {
+                self.sandbox_restricted = true;
+                let msg = format!(
+                    "SANDBOX_EPERM: DOC-05 cannot inspect `{}` under OS sandbox: {e}",
+                    scip_cache_dir.display()
+                );
+                self.parts.push(msg.clone());
+                if self.rem.is_none() {
+                    self.rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
+                }
+                record(CanonicalExitCode::SandboxUnavailable, msg);
+            }
+            Err(e) => {
+                self.ok = false;
+                let msg = format!("DOC-05 failed lstat `{}`: {e}", scip_cache_dir.display());
+                self.parts.push(msg.clone());
+                record(CanonicalExitCode::PolicyTamperDetected, msg);
+            }
+            Ok(cmeta) => {
+                let mode = cmeta.permissions().mode() & 0o777;
+                if cmeta.file_type().is_symlink()
+                    || !cmeta.file_type().is_dir()
+                    || cmeta.uid() != euid
+                    || (mode & 0o022) != 0
+                {
+                    self.ok = false;
+                    let msg = format!(
+                        "POLICY_TAMPER_DETECTED: DOC-05 `{}` has unsafe mode ({mode:04o})",
+                        scip_cache_dir.display()
+                    );
+                    self.parts.push(msg.clone());
+                    self.rem = Some(format!("chmod 0700 `{}`", scip_cache_dir.display()));
+                    record(CanonicalExitCode::PolicyTamperDetected, msg);
+                } else {
+                    let bytes = scan_readonly_dir_bytes(&scip_cache_dir, 0);
+                    self.parts.push(format!(
+                        "scip_cache_bytes={bytes}(high_watermark={SCIP_CACHE_HIGH_WATERMARK_BYTES})"
+                    ));
+                }
+            }
+        }
+        if let Ok(nout) = Command::new("node").arg("--version").output() {
+            if nout.status.success() {
+                let nv = String::from_utf8_lossy(&nout.stdout).trim().to_string();
+                if let Some(maj) = parse_node_major_version(&nv) {
+                    if maj < MIN_SUPPORTED_NODE_MAJOR {
+                        self.ok = false;
+                        let msg = format!(
+                            "DOC-05 failed: node {nv} < v{MIN_SUPPORTED_NODE_MAJOR} LTS minimum"
+                        );
+                        self.parts.push(msg.clone());
+                        self.rem = Some("Upgrade Node.js to >= 18 LTS".to_string());
+                        record(CanonicalExitCode::ShallowRepoOrUsage, msg);
+                    } else {
+                        self.parts.push(format!("node={nv}"));
+                    }
+                }
+            } else {
+                self.parts.push("node=not_configured".to_string());
+            }
+        } else {
+            self.parts.push("node=not_in_path".to_string());
+        }
+    }
+
+    fn inspect_toolchain_and_models(
+        &mut self,
+        opts: &DoctorOptions,
+        euid: u32,
+        record: &mut impl FnMut(CanonicalExitCode, String),
+    ) {
+        let lockfile_path = opts.workspace.join("toolchains.lock.json");
+        if fs::symlink_metadata(&lockfile_path).is_ok() {
+            match load_model_lockfile_nofollow(&lockfile_path) {
+                Ok(lock) => self.parts.push(format!("lockfile_models={}", lock.models.len())),
+                Err(err) => {
+                    self.ok = false;
+                    let msg = format!("DOC-05 lockfile error: {err}");
+                    self.parts.push(msg.clone());
+                    let code = err.exit_code();
+                    self.rem = Some(match code {
+                        CanonicalExitCode::PolicyTamperDetected => {
+                            "Restore regular non-symlink `toolchains.lock.json`".to_string()
+                        }
+                        _ => "Fix `toolchains.lock.json` JSON syntax".to_string(),
+                    });
+                    record(code, msg);
+                }
+            }
+        }
+        match detect_project_marker(&opts.workspace) {
+            Some(marker) => {
+                let bin = marker.indexer_binary();
+                if find_binary_in_sanitized_path(bin, &opts.workspace).is_some() {
+                    self.parts.push(format!("scip_indexer={bin}:present"));
+                } else {
+                    self.parts.push(format!(
+                        "scip_indexer={bin}:absent (install: {})",
+                        marker.ecosystem_install_hint()
+                    ));
+                }
+            }
+            None => self.parts.push("scip_indexer=none".to_string()),
+        }
+        match verify_installed_models_dir(&opts.cortex_home, euid) {
+            Ok(0) => self.parts.push("models=absent (deterministic fallback)".to_string()),
+            Ok(n) => self.parts.push(format!("verified_models={n}")),
+            Err((CanonicalExitCode::SandboxUnavailable, msg)) => {
+                self.sandbox_restricted = true;
+                self.parts.push(msg.clone());
+                if self.rem.is_none() {
+                    self.rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
+                }
+                record(CanonicalExitCode::SandboxUnavailable, msg);
+            }
+            Err((code, msg)) => {
+                self.ok = false;
+                self.parts.push(msg.clone());
+                self.rem = Some(match code {
+                    CanonicalExitCode::PolicyTamperDetected => {
+                        "Fix permissions (0700 dirs / 0600 files), remove symlinks or unlisted files under `$CORTEX_HOME/models/`, or re-install via `cortex toolchain install <model_id>`".to_string()
+                    }
+                    _ => "Re-install pinned model artifacts via `cortex toolchain install <model_id>`".to_string(),
+                });
+                record(code, msg);
+            }
+        }
+        match crate::neural_embed::resolve_embedder_selection_mode(None) {
+            Ok(mode) => {
+                let eff_model = crate::neural_embed::artifacts::detect_expected_local_model_id_for_mode(
+                    &opts.cortex_home,
+                    mode,
+                );
+                self.parts.push(format!("embedder_mode={}", mode.as_str()));
+                self.parts.push(format!("effective_model_id={eff_model}"));
+                if let Some(notice) = crate::neural_embed::passive_ugate_notice_for_model_id(eff_model)
+                {
+                    self.parts.push(notice.to_string());
+                }
+            }
+            Err(msg) => {
+                self.ok = false;
+                self.parts.push(msg.clone());
+                self.rem = Some(
+                    "Set `CORTEX_EMBEDDER` to `auto`, `neural`, or `deterministic` (or unset it)."
+                        .to_string(),
+                );
+                record(CanonicalExitCode::ShallowRepoOrUsage, msg);
+            }
+        }
+    }
+}
+
 pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     opts: &DoctorOptions,
     euid: u32,
@@ -456,193 +643,39 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     };
 
     // --- DOC-05: SCIP cache, Node >= 18 LTS, & toolchain SHA-256 ---
-    let mut doc05_ok = true;
-    let mut doc05_warn = false;
-    let mut doc05_sandbox_restricted = false;
-    let mut doc05_parts = Vec::new();
-    let mut doc05_rem = None;
-    let scip_cache_dir = opts.cortex_home.join("scip-cache");
-    match fs::symlink_metadata(&scip_cache_dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            doc05_parts.push(format!(
-                "scip_cache=0B(target={}GiB,high={}GiB)",
-                SCIP_CACHE_TARGET_BYTES / (1024 * 1024 * 1024),
-                SCIP_CACHE_HIGH_WATERMARK_BYTES / (1024 * 1024 * 1024)
-            ));
-        }
-        Err(e) if crate::doctor::is_os_sandbox_eperm_io(&e) => {
-            doc05_sandbox_restricted = true;
-            let msg = format!(
-                "SANDBOX_EPERM: DOC-05 cannot inspect `{}` under OS sandbox: {e}",
-                scip_cache_dir.display()
-            );
-            doc05_parts.push(msg.clone());
-            if doc05_rem.is_none() {
-                doc05_rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
-            }
-            record(CanonicalExitCode::SandboxUnavailable, msg);
-        }
-        Err(e) => {
-            doc05_ok = false;
-            let msg = format!("DOC-05 failed lstat `{}`: {e}", scip_cache_dir.display());
-            doc05_parts.push(msg.clone());
-            record(CanonicalExitCode::PolicyTamperDetected, msg);
-        }
-        Ok(cmeta) => {
-            let mode = cmeta.permissions().mode() & 0o777;
-            if cmeta.file_type().is_symlink()
-                || !cmeta.file_type().is_dir()
-                || cmeta.uid() != euid
-                || (mode & 0o022) != 0
-            {
-                doc05_ok = false;
-                let msg = format!(
-                    "POLICY_TAMPER_DETECTED: DOC-05 `{}` has unsafe mode ({mode:04o})",
-                    scip_cache_dir.display()
-                );
-                doc05_parts.push(msg.clone());
-                doc05_rem = Some(format!("chmod 0700 `{}`", scip_cache_dir.display()));
-                record(CanonicalExitCode::PolicyTamperDetected, msg);
-            } else {
-                let bytes = scan_readonly_dir_bytes(&scip_cache_dir, 0);
-                doc05_parts.push(format!(
-                    "scip_cache_bytes={bytes}(high_watermark={SCIP_CACHE_HIGH_WATERMARK_BYTES})"
-                ));
-            }
-        }
-    }
-    if let Ok(nout) = Command::new("node").arg("--version").output() {
-        if nout.status.success() {
-            let nv = String::from_utf8_lossy(&nout.stdout).trim().to_string();
-            if let Some(maj) = parse_node_major_version(&nv) {
-                if maj < MIN_SUPPORTED_NODE_MAJOR {
-                    doc05_ok = false;
-                    let msg = format!(
-                        "DOC-05 failed: node {nv} < v{MIN_SUPPORTED_NODE_MAJOR} LTS minimum"
-                    );
-                    doc05_parts.push(msg.clone());
-                    doc05_rem = Some("Upgrade Node.js to >= 18 LTS".to_string());
-                    record(CanonicalExitCode::ShallowRepoOrUsage, msg);
-                } else {
-                    doc05_parts.push(format!("node={nv}"));
-                }
-            }
-        } else {
-            doc05_parts.push("node=not_configured".to_string());
-        }
-    } else {
-        doc05_parts.push("node=not_in_path".to_string());
-    }
-
-    let lockfile_path = opts.workspace.join("toolchains.lock.json");
-    if fs::symlink_metadata(&lockfile_path).is_ok() {
-        match load_model_lockfile_nofollow(&lockfile_path) {
-            Ok(lock) => doc05_parts.push(format!("lockfile_models={}", lock.models.len())),
-            Err(err) => {
-                doc05_ok = false;
-                let msg = format!("DOC-05 lockfile error: {err}");
-                doc05_parts.push(msg.clone());
-                let code = err.exit_code();
-                doc05_rem = Some(match code {
-                    CanonicalExitCode::PolicyTamperDetected => {
-                        "Restore regular non-symlink `toolchains.lock.json`".to_string()
-                    }
-                    _ => "Fix `toolchains.lock.json` JSON syntax".to_string(),
-                });
-                record(code, msg);
-            }
-        }
-    }
-    match detect_project_marker(&opts.workspace) {
-        Some(marker) => {
-            let bin = marker.indexer_binary();
-            if find_binary_in_sanitized_path(bin, &opts.workspace).is_some() {
-                doc05_parts.push(format!("scip_indexer={bin}:present"));
-            } else {
-                doc05_parts.push(format!(
-                    "scip_indexer={bin}:absent (install: {})",
-                    marker.ecosystem_install_hint()
-                ));
-            }
-        }
-        None => doc05_parts.push("scip_indexer=none".to_string()),
-    }
-    match verify_installed_models_dir(&opts.cortex_home, euid) {
-        Ok(0) => doc05_parts.push("models=absent (deterministic fallback)".to_string()),
-        Ok(n) => doc05_parts.push(format!("verified_models={n}")),
-        Err((CanonicalExitCode::SandboxUnavailable, msg)) => {
-            doc05_sandbox_restricted = true;
-            doc05_parts.push(msg.clone());
-            if doc05_rem.is_none() {
-                doc05_rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
-            }
-            record(CanonicalExitCode::SandboxUnavailable, msg);
-        }
-        Err((code, msg)) => {
-            doc05_ok = false;
-            doc05_parts.push(msg.clone());
-            doc05_rem = Some(match code {
-                CanonicalExitCode::PolicyTamperDetected => {
-                    "Fix permissions (0700 dirs / 0600 files), remove symlinks or unlisted files under `$CORTEX_HOME/models/`, or re-install via `cortex toolchain install <model_id>`".to_string()
-                }
-                _ => "Re-install pinned model artifacts via `cortex toolchain install <model_id>`".to_string(),
-            });
-            record(code, msg);
-        }
-    }
-    match crate::neural_embed::resolve_embedder_selection_mode(None) {
-        Ok(mode) => {
-            let eff_model = crate::neural_embed::artifacts::detect_expected_local_model_id_for_mode(
-                &opts.cortex_home,
-                mode,
-            );
-            doc05_parts.push(format!("embedder_mode={}", mode.as_str()));
-            doc05_parts.push(format!("effective_model_id={eff_model}"));
-            if let Some(notice) = crate::neural_embed::passive_ugate_notice_for_model_id(eff_model)
-            {
-                doc05_parts.push(notice.to_string());
-            }
-        }
-        Err(msg) => {
-            doc05_ok = false;
-            doc05_parts.push(msg.clone());
-            doc05_rem = Some(
-                "Set `CORTEX_EMBEDDER` to `auto`, `neural`, or `deterministic` (or unset it)."
-                    .to_string(),
-            );
-            record(CanonicalExitCode::ShallowRepoOrUsage, msg);
-        }
-    }
+    let mut doc05 = Doc05Accumulator::new();
+    doc05.inspect_scip_cache_and_node(opts, euid, &mut record);
+    doc05.inspect_toolchain_and_models(opts, euid, &mut record);
     let scip_adv = run_doc05_scip_and_lockfile_advisories(opts, euid);
-    doc05_parts.extend(scip_adv.detail_parts);
+    doc05.parts.extend(scip_adv.detail_parts);
     if let Some((code, msg)) = scip_adv.failure {
-        doc05_ok = false;
+        doc05.ok = false;
         record(code, msg);
     }
     if scip_adv.sandbox_restricted {
-        doc05_sandbox_restricted = true;
+        doc05.sandbox_restricted = true;
     }
     if scip_adv.warn {
-        doc05_warn = true;
+        doc05.warn = true;
     }
-    if doc05_rem.is_none() {
-        doc05_rem = scip_adv.remediation;
+    if doc05.rem.is_none() {
+        doc05.rem = scip_adv.remediation;
     }
     checks.push(DoctorCheckResult {
         id: "DOC-05".to_string(),
         title: "SCIP 8-10 GiB Cache, Node Runtime & Toolchain SHA-256".to_string(),
-        status: if !doc05_ok {
+        status: if !doc05.ok {
             "failed"
-        } else if doc05_sandbox_restricted {
+        } else if doc05.sandbox_restricted {
             "sandbox_restricted"
-        } else if doc05_warn {
+        } else if doc05.warn {
             "warn"
         } else {
             "ok"
         }
         .to_string(),
-        detail: doc05_parts.join("; "),
-        remediation: doc05_rem,
+        detail: doc05.parts.join("; "),
+        remediation: doc05.rem,
     });
 
     // --- DOC-06: `0600` `snapshot.key` (32B) & `0700` `~/.cortex/run` ---

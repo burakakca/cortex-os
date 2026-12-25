@@ -310,6 +310,72 @@ fn line_has_stale_provisional_status_prose(trimmed: &str) -> bool {
     val.contains("provisional") || val.starts_with("draft")
 }
 
+struct AmendsTableContext<'a> {
+    own_upper: Option<&'a str>,
+    amends_upper: &'a BTreeSet<String>,
+    supersedes_upper: &'a BTreeSet<String>,
+    table_state: TableParseState,
+    missing_amends: BTreeMap<String, String>,
+    first_mismatch_line: Option<usize>,
+}
+
+fn scan_amends_table_row(trimmed: &str, line_no: usize, ctx: &mut AmendsTableContext<'_>) {
+    if trimmed.is_empty() {
+        ctx.table_state = TableParseState::Outside;
+        return;
+    }
+    match ctx.table_state {
+        TableParseState::Outside => {
+            if has_unescaped_pipe(trimmed) && !is_markdown_table_separator(trimmed) {
+                ctx.table_state = TableParseState::MaybeHeader;
+            }
+        }
+        TableParseState::MaybeHeader => {
+            if is_markdown_table_separator(trimmed) {
+                ctx.table_state = TableParseState::InBody;
+            } else if !has_unescaped_pipe(trimmed) {
+                ctx.table_state = TableParseState::Outside;
+            }
+        }
+        TableParseState::InBody => {
+            if is_markdown_table_separator(trimmed) {
+                return;
+            }
+            let Some(col1) = first_table_cell(trimmed) else {
+                ctx.table_state = TableParseState::Outside;
+                return;
+            };
+            for_each_inline_backtick_span(col1, |span| {
+                let tok = span.trim();
+                if !tok.contains('-')
+                    || tok.ends_with('-')
+                    || tok.contains("--")
+                    || !tok.bytes().any(|b| b.is_ascii_digit())
+                    || !is_valid_adr_uid(tok)
+                {
+                    return;
+                }
+                let up = tok.to_ascii_uppercase();
+                if up.starts_with("AX-")
+                    || up.starts_with("RULE-")
+                    || up.starts_with("DOC-")
+                    || ctx.own_upper == Some(up.as_str())
+                    || ctx.amends_upper.contains(&up)
+                    || ctx.supersedes_upper.contains(&up)
+                {
+                    return;
+                }
+                if ctx.first_mismatch_line.is_none() {
+                    ctx.first_mismatch_line = Some(line_no);
+                }
+                ctx.missing_amends
+                    .entry(up)
+                    .or_insert_with(|| tok.to_string());
+            });
+        }
+    }
+}
+
 /// Emit non-blocking ADR hygiene warnings (missing recommended sections, multi-milestone task
 /// bloat, stale `Status: Provisional` prose on sealed ADRs, oversized files, umbrella `amends:`
 /// lists, and relationship-table UIDs omitted from YAML `amends:`).
@@ -387,9 +453,14 @@ pub(crate) fn collect_adr_hygiene_warnings(
     let mut checkbox_count = 0usize;
     let mut first_checkbox_line: Option<usize> = None;
     let mut in_amends_section = false;
-    let mut table_state = TableParseState::Outside;
-    let mut missing_table_amends: BTreeMap<String, String> = BTreeMap::new();
-    let mut first_mismatch_line: Option<usize> = None;
+    let mut amends_ctx = AmendsTableContext {
+        own_upper: own_upper.as_deref(),
+        amends_upper: &distinct_valid_amends_upper,
+        supersedes_upper: &declared_supersedes_upper,
+        table_state: TableParseState::Outside,
+        missing_amends: BTreeMap::new(),
+        first_mismatch_line: None,
+    };
 
     for (line_no, raw_line) in body_lines {
         let trimmed = raw_line.trim();
@@ -397,7 +468,7 @@ pub(crate) fn collect_adr_hygiene_warnings(
             match open_fence {
                 None => {
                     open_fence = Some((ch, len));
-                    table_state = TableParseState::Outside;
+                    amends_ctx.table_state = TableParseState::Outside;
                 }
                 Some((open_ch, open_len))
                     if open_ch == ch
@@ -415,21 +486,11 @@ pub(crate) fn collect_adr_hygiene_warnings(
         }
         if let Some((hash_count, heading)) = parse_atx_heading(trimmed) {
             let lower = heading.to_ascii_lowercase();
-            if lower.contains("context") {
-                has_context = true;
-            }
-            if lower.contains("decision") {
-                has_decision = true;
-            }
-            if lower.contains("alternative") {
-                has_alternatives = true;
-            }
-            if lower.contains("consequence") {
-                has_consequences = true;
-            }
-            if lower.contains("steelman") {
-                has_steelman = true;
-            }
+            has_context |= lower.contains("context");
+            has_decision |= lower.contains("decision");
+            has_alternatives |= lower.contains("alternative");
+            has_consequences |= lower.contains("consequence");
+            has_steelman |= lower.contains("steelman");
             if let Some(marker) = extract_heading_sequence_marker(&lower) {
                 if first_marker_line.is_none() {
                     first_marker_line = Some(line_no);
@@ -441,61 +502,9 @@ pub(crate) fn collect_adr_hygiene_warnings(
             } else if hash_count == 2 {
                 in_amends_section = is_amends_relationship_heading(&lower);
             }
-            table_state = TableParseState::Outside;
+            amends_ctx.table_state = TableParseState::Outside;
         } else if check_amends_table && in_amends_section {
-            if trimmed.is_empty() {
-                table_state = TableParseState::Outside;
-            } else {
-                match table_state {
-                    TableParseState::Outside => {
-                        if has_unescaped_pipe(trimmed) && !is_markdown_table_separator(trimmed) {
-                            table_state = TableParseState::MaybeHeader;
-                        }
-                    }
-                    TableParseState::MaybeHeader => {
-                        if is_markdown_table_separator(trimmed) {
-                            table_state = TableParseState::InBody;
-                        } else if !has_unescaped_pipe(trimmed) {
-                            table_state = TableParseState::Outside;
-                        }
-                    }
-                    TableParseState::InBody => {
-                        if is_markdown_table_separator(trimmed) {
-                            // Ignore duplicate separator rows cleanly.
-                        } else if let Some(col1) = first_table_cell(trimmed) {
-                            for_each_inline_backtick_span(col1, |span| {
-                                let tok = span.trim();
-                                if !tok.contains('-')
-                                    || tok.ends_with('-')
-                                    || tok.contains("--")
-                                    || !tok.bytes().any(|b| b.is_ascii_digit())
-                                    || !is_valid_adr_uid(tok)
-                                {
-                                    return;
-                                }
-                                let up = tok.to_ascii_uppercase();
-                                if up.starts_with("AX-")
-                                    || up.starts_with("RULE-")
-                                    || up.starts_with("DOC-")
-                                    || own_upper.as_deref() == Some(up.as_str())
-                                    || distinct_valid_amends_upper.contains(&up)
-                                    || declared_supersedes_upper.contains(&up)
-                                {
-                                    return;
-                                }
-                                if first_mismatch_line.is_none() {
-                                    first_mismatch_line = Some(line_no);
-                                }
-                                missing_table_amends
-                                    .entry(up)
-                                    .or_insert_with(|| tok.to_string());
-                            });
-                        } else {
-                            table_state = TableParseState::Outside;
-                        }
-                    }
-                }
-            }
+            scan_amends_table_row(trimmed, line_no, &mut amends_ctx);
         }
         if is_markdown_task_checkbox(trimmed) {
             checkbox_count += 1;
@@ -516,6 +525,9 @@ pub(crate) fn collect_adr_hygiene_warnings(
             });
         }
     }
+
+    let missing_table_amends = amends_ctx.missing_amends;
+    let first_mismatch_line = amends_ctx.first_mismatch_line;
 
     if !missing_table_amends.is_empty() {
         let shown: Vec<String> = missing_table_amends

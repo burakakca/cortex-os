@@ -1120,6 +1120,7 @@ fn adr0027_v2_guardrails_cli_flags_and_untrusted_request_hint() {
 // ============================================================================
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn adr0027_v3_quarantined_subagent_batch_conjunction_stop_gate_and_active_grants() {
     let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("v3-subagent");
     let events_db = cortex_home.join("events.sqlite");
@@ -1629,6 +1630,7 @@ fn adr0027_v3_quarantined_subagent_batch_conjunction_stop_gate_and_active_grants
 // ============================================================================
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn adr0027_v4_live_pid1_orphan_reauth_anti_laundering_and_cli_lockout() {
     let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("v4-orphan");
     let base = ws.parent().expect("base dir").to_path_buf();

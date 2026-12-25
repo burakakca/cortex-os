@@ -383,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn all_fifteen_template_preset_combinations_pass_required_axioms_and_roundtrips() {
         for template in ALL_TEMPLATES {
             for preset in ConstitutionPreset::ALL {

@@ -223,11 +223,37 @@ fn fit_relations_only_labels(mut rels: Vec<String>, max_esc_bytes: usize) -> (St
     (String::new(), 0)
 }
 
+fn is_canonical_legacy_scip_relation_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    const CANONICAL_REL_KINDS: [&str; 6] = [
+        "CALLS",
+        "REFERENCES",
+        "IMPLEMENTS",
+        "EXPORTS",
+        "TYPE_DEF",
+        "TYPE_REF",
+    ];
+    for kind in CANONICAL_REL_KINDS {
+        if let Some(after_kind) = trimmed.strip_prefix(kind)
+            && let Some(target) = after_kind
+                .strip_prefix(" -> ")
+                .or_else(|| after_kind.strip_prefix(' '))
+        {
+            let target_trimmed = target.trim();
+            return !target_trimmed.is_empty()
+                && target_trimmed != "->"
+                && target_trimmed.chars().any(char::is_alphanumeric);
+        }
+    }
+    false
+}
+
 /// Single-stage unified fitter for a `<symbol>` summary returning `(escaped_summary, rel_count)`
 /// where `rel_count` is the exact number of packed outgoing relations before XML escaping.
 /// Combines optional doc prose and structured `outgoing_relations` (falling back to legacy
-/// `" | relations: "` / `"relations: "` parsing when `outgoing_relations` is empty) and collapses
-/// whitespace on all relation labels so untrusted SCIP strings never inject extra lines.
+/// `" | relations: "` / `"relations: "` parsing when `outgoing_relations` is empty and every
+/// parsed relation carries a canonical SCIP relation prefix) and collapses whitespace on all
+/// relation labels so untrusted SCIP strings never inject extra lines.
 pub fn fit_escaped_symbol_summary_with_rel_count(
     raw_doc: Option<&str>,
     outgoing_relations: &[String],
@@ -261,22 +287,34 @@ pub fn fit_escaped_symbol_summary_with_rel_count(
             .strip_prefix(RELATIONS_PREFIX)
             .or_else(|| normalized.strip_prefix(RELATIONS_SEP.trim_start()))
         {
-            let labels = split_whole_relations(rel_body)
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect();
-            (None, labels)
-        } else if let Some((doc_part, rel_body)) = normalized.split_once(RELATIONS_SEP) {
-            let doc_clean = if doc_part.chars().any(char::is_alphanumeric) {
-                Some(doc_part.trim().to_string())
+            let parsed = split_whole_relations(rel_body);
+            if !parsed.is_empty()
+                && parsed
+                    .iter()
+                    .all(|label| is_canonical_legacy_scip_relation_label(label))
+            {
+                let labels = parsed.into_iter().map(ToOwned::to_owned).collect();
+                (None, labels)
             } else {
-                None
-            };
-            let labels = split_whole_relations(rel_body)
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect();
-            (doc_clean, labels)
+                (Some(normalized), Vec::new())
+            }
+        } else if let Some((doc_part, rel_body)) = normalized.split_once(RELATIONS_SEP) {
+            let parsed = split_whole_relations(rel_body);
+            if !parsed.is_empty()
+                && parsed
+                    .iter()
+                    .all(|label| is_canonical_legacy_scip_relation_label(label))
+            {
+                let doc_clean = if doc_part.chars().any(char::is_alphanumeric) {
+                    Some(doc_part.trim().to_string())
+                } else {
+                    None
+                };
+                let labels = parsed.into_iter().map(ToOwned::to_owned).collect();
+                (doc_clean, labels)
+            } else {
+                (Some(normalized), Vec::new())
+            }
         } else {
             (Some(normalized), Vec::new())
         }
@@ -399,5 +437,42 @@ mod tests {
         let (full_sum, full_cnt) =
             fit_escaped_symbol_summary_with_rel_count(Some(prose_doc), &prose_rels, 200);
         assert_eq!(full_cnt, 1, "single packed relation must count 1: {full_sum:?}");
+
+        // Zero-relation doc prose containing `" | relations: "` must not be mis-split as relations.
+        let (prose_only_sum, prose_only_cnt) =
+            fit_escaped_symbol_summary_with_rel_count(Some(prose_doc), &[], 200);
+        assert_eq!(prose_only_cnt, 0);
+        assert!(prose_only_sum.contains("| relations: a, b, c"));
+
+        // Legacy canonical SCIP relation strings still parse when outgoing_relations is empty,
+        // including targets containing Rust function arrows (`Fn() -> A`), while uppercase prose
+        // arrows (`K -> V`, `_ -> default`) stay doc prose with 0 relations.
+        let (legacy_sum, legacy_cnt) = fit_escaped_symbol_summary_with_rel_count(
+            Some("Legacy doc | relations: CALLS callee(), IMPLEMENTS Trait"),
+            &[],
+            200,
+        );
+        assert_eq!(legacy_cnt, 2);
+        assert!(legacy_sum.contains("CALLS callee()"));
+
+        let (fn_arrow_sum, fn_arrow_cnt) = fit_escaped_symbol_summary_with_rel_count(
+            Some("relations: CALLS mod/Map<Fn() -> A, B>::get()"),
+            &[],
+            200,
+        );
+        assert_eq!(fn_arrow_cnt, 1);
+        assert!(fn_arrow_sum.contains("CALLS mod/Map&lt;Fn() -&gt; A, B&gt;::get()"));
+
+        for prose_arrow in [
+            "Converts map | relations: K -> V",
+            "relations: _ -> default",
+        ] {
+            let (arrow_sum, arrow_cnt) =
+                fit_escaped_symbol_summary_with_rel_count(Some(prose_arrow), &[], 200);
+            assert_eq!(
+                arrow_cnt, 0,
+                "non-canonical arrow prose must stay 0 relations: {arrow_sum:?}"
+            );
+        }
     }
 }

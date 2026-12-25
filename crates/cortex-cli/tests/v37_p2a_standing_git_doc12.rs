@@ -692,6 +692,7 @@ fn git_local_write_positive_negative_and_zero_consumption_matrix_tm15() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn doc12_doctor_check_status_summary_and_tm23_repo_committed_grants_defense() {
     let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("doc12-status");
     fs::create_dir_all(ws.join(".github/workflows")).unwrap();

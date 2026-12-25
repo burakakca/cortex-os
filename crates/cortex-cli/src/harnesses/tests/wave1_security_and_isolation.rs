@@ -299,6 +299,7 @@ fn h3_pre_tool_use_applies_language_aware_suppression_scan_for_go_and_ts() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn h5_and_df01_all_six_harnesses_full_6x6_cross_harness_isolation_matrix() {
     let tmp = temp_test_dir("h5-6x6-matrix");
     let ws = tmp.join("ws");

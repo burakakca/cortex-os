@@ -78,6 +78,25 @@ fn fallback_unprivileged_trace(allowed: bool, sess: &AuthenticatedSession) -> Op
     }
 }
 
+fn classify_backend_err_code(
+    message: &str,
+    prefix_codes: &[&'static str],
+    match_permission_contains: bool,
+    default_code: &'static str,
+) -> &'static str {
+    for &code in prefix_codes {
+        if message.starts_with(code) {
+            return code;
+        }
+    }
+    if match_permission_contains
+        && (message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED"))
+    {
+        return "PERMISSION_DENIED";
+    }
+    default_code
+}
+
 /// Dispatch one authenticated `IpcRequest`, returning `(response, close_connection)`.
 pub(crate) fn dispatch_authenticated_request(
     sess: &AuthenticatedSession,
@@ -124,23 +143,20 @@ pub(crate) fn dispatch_authenticated_request(
                 ) {
                     Ok(ok) => IpcResponse::SteelmanChallenge(ok),
                     Err(message) => {
-                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
-                            "POLICY_TAMPER_DETECTED"
-                        } else if message.starts_with("POLICY_EGRESS_DENIED") {
-                            "POLICY_EGRESS_DENIED"
-                        } else if message.starts_with("PERMISSION_DENIED") {
-                            "PERMISSION_DENIED"
-                        } else if message.starts_with("NAMESPACE_BOLA_DENIED") {
-                            "NAMESPACE_BOLA_DENIED"
-                        } else if message.starts_with("ADR_LINT_FAILED") {
-                            "ADR_LINT_FAILED"
-                        } else if message.starts_with("INVALID_PARAMS") {
-                            "INVALID_PARAMS"
-                        } else if message.starts_with("INVALID_REQUEST") {
-                            "INVALID_REQUEST"
-                        } else {
-                            "STEELMAN_BACKEND_ERROR"
-                        };
+                        let code = classify_backend_err_code(
+                            &message,
+                            &[
+                                "POLICY_TAMPER_DETECTED",
+                                "POLICY_EGRESS_DENIED",
+                                "PERMISSION_DENIED",
+                                "NAMESPACE_BOLA_DENIED",
+                                "ADR_LINT_FAILED",
+                                "INVALID_PARAMS",
+                                "INVALID_REQUEST",
+                            ],
+                            false,
+                            "STEELMAN_BACKEND_ERROR",
+                        );
                         err_resp(code, message)
                     }
                 },
@@ -162,15 +178,12 @@ pub(crate) fn dispatch_authenticated_request(
                 ) {
                     Ok(ok) => IpcResponse::TeachRule(ok),
                     Err(message) => {
-                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
-                            "POLICY_TAMPER_DETECTED"
-                        } else if message.starts_with("POLICY_EGRESS_DENIED") {
-                            "POLICY_EGRESS_DENIED"
-                        } else if message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED") {
-                            "PERMISSION_DENIED"
-                        } else {
-                            "TEACH_RULE_BACKEND_ERROR"
-                        };
+                        let code = classify_backend_err_code(
+                            &message,
+                            &["POLICY_TAMPER_DETECTED", "POLICY_EGRESS_DENIED"],
+                            true,
+                            "TEACH_RULE_BACKEND_ERROR",
+                        );
                         err_resp(code, message)
                     }
                 },
@@ -188,15 +201,12 @@ pub(crate) fn dispatch_authenticated_request(
                 ) {
                     Ok(ok) => IpcResponse::SocraticExplain(ok),
                     Err(message) => {
-                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
-                            "POLICY_TAMPER_DETECTED"
-                        } else if message.starts_with("POLICY_EGRESS_DENIED") {
-                            "POLICY_EGRESS_DENIED"
-                        } else if message.starts_with("INVALID_REQUEST") {
-                            "INVALID_REQUEST"
-                        } else {
-                            "SOCRATIC_BACKEND_ERROR"
-                        };
+                        let code = classify_backend_err_code(
+                            &message,
+                            &["POLICY_TAMPER_DETECTED", "POLICY_EGRESS_DENIED", "INVALID_REQUEST"],
+                            false,
+                            "SOCRATIC_BACKEND_ERROR",
+                        );
                         err_resp(code, message)
                     }
                 },
@@ -276,15 +286,12 @@ pub(crate) fn dispatch_authenticated_request(
                     match run_res {
                         Ok(ok) => IpcResponse::RunScip(ok),
                         Err(message) => {
-                            let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
-                                "POLICY_TAMPER_DETECTED"
-                            } else if message.starts_with("INVALID_REQUEST") {
-                                "INVALID_REQUEST"
-                            } else if message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED") {
-                                "PERMISSION_DENIED"
-                            } else {
-                                "RUN_SCIP_BACKEND_ERROR"
-                            };
+                            let code = classify_backend_err_code(
+                                &message,
+                                &["POLICY_TAMPER_DETECTED", "INVALID_REQUEST"],
+                                true,
+                                "RUN_SCIP_BACKEND_ERROR",
+                            );
                             err_resp(code, message)
                         }
                     }
@@ -306,17 +313,17 @@ pub(crate) fn dispatch_authenticated_request(
                 ) {
                     Ok(ok) => IpcResponse::AdrHealth(ok),
                     Err(message) => {
-                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
-                            "POLICY_TAMPER_DETECTED"
-                        } else if message.starts_with("POLICY_EGRESS_DENIED") {
-                            "POLICY_EGRESS_DENIED"
-                        } else if message.starts_with("NAMESPACE_BOLA_DENIED") {
-                            "NAMESPACE_BOLA_DENIED"
-                        } else if message.starts_with("CLI_USAGE_ERROR") {
-                            "CLI_USAGE_ERROR"
-                        } else {
-                            "ADR_HEALTH_BACKEND_ERROR"
-                        };
+                        let code = classify_backend_err_code(
+                            &message,
+                            &[
+                                "POLICY_TAMPER_DETECTED",
+                                "POLICY_EGRESS_DENIED",
+                                "NAMESPACE_BOLA_DENIED",
+                                "CLI_USAGE_ERROR",
+                            ],
+                            false,
+                            "ADR_HEALTH_BACKEND_ERROR",
+                        );
                         err_resp(code, message)
                     }
                 },

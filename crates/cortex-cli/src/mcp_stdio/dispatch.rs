@@ -1054,6 +1054,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn adr0009_mcp_teach_rule_schema_validation_subagent_and_egress_redaction() {
         use crate::ipc::{RelatedRuleCandidateDto, TeachRuleResponse};
         use std::path::PathBuf;

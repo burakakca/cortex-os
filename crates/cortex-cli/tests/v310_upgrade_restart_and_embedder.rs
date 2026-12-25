@@ -416,6 +416,7 @@ ExecStart=-\"/opt/my tools/cortex\" serve --systemd-notify
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn cortex_embedder_ssot_precedence_hello_and_db_thrash_guard() {
     let root = short_tmp_root("v310-emb");
     let ws = root.join("ws");

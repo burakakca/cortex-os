@@ -1375,6 +1375,7 @@ jobs:
 "#;
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
     assert_eq!(HISTORICAL_V3110_HASHES.len(), 9);
 
