@@ -8,8 +8,9 @@ use crate::harnesses::guard_core::resolve_git_head_oid;
 use crate::harnesses::path_policy::{PathContext, is_protected_governance_path_ctx};
 use crate::harnesses::stop_gate_diag::strip_cortex_merge_sidecar_suffix;
 #[cfg(test)]
-pub(crate) use crate::harnesses::stop_index::prepare_safe_git_index_for_stop_seed;
-pub(crate) use crate::harnesses::stop_index::seed_stop_temp_index_from_git_index;
+pub(crate) use crate::harnesses::stop_index::{
+    prepare_safe_git_index_for_stop_seed, seed_stop_temp_index_from_git_index,
+};
 use cortex_core::policy_ratchet::{
     MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, PolicyLockfile,
     load_verified_repo_path_policy_fast, verify_policy_lock_str_canonical,
