@@ -28,8 +28,10 @@ pub use crate::ast_synthesis_blind_gate::{
     verify_blind_dual_agent_synthesis,
 };
 pub use crate::yaml_rule_severity::{
-    INVALID_YAML_RULE_SEVERITY, collect_yaml_rule_mappings, effective_yaml_rule_severity,
+    INVALID_YAML_RULE_SEVERITY, collect_yaml_rule_entries_with_enforces,
+    collect_yaml_rule_mappings, effective_yaml_rule_severity,
     extract_yaml_rule_severities_from_str, is_scip_path_assertion_mapping,
+    strip_cortex_keys_for_ast_grep,
 };
 
 /// Upper bound (`256 KiB`) per `.cortex/rules/*.yml` policy file.
@@ -58,6 +60,7 @@ pub struct CompiledAstPolicyRule {
     pub language: SupportLang,
     pub severity: String,
     pub message: String,
+    pub enforces: Vec<String>,
     pub files: Vec<String>,
     pub ignores: Vec<String>,
     pub config: RuleConfig<SupportLang>,
@@ -132,14 +135,11 @@ pub(crate) fn extract_string_list(val: Option<&serde_yaml::Value>) -> Vec<String
     }
 }
 
-fn compile_single_rule_value(
-    doc_val: &serde_yaml::Value,
+fn compile_single_rule_mapping(
+    map: &serde_yaml::Mapping,
+    enforces: Vec<String>,
     source_hint: &str,
 ) -> Result<Option<CompiledAstPolicyRule>, String> {
-    let Some(map) = doc_val.as_mapping() else {
-        return Ok(None);
-    };
-
     // Skip Tier-2 `scip_path_assertion` YAML files cleanly when loading Tier-1 AST rules.
     if is_scip_path_assertion_mapping(map) {
         return Ok(None);
@@ -161,21 +161,13 @@ fn compile_single_rule_value(
     let files = extract_string_list(map.get(serde_yaml::Value::String("files".to_string())));
     let ignores = extract_string_list(map.get(serde_yaml::Value::String("ignores".to_string())));
 
-    // Strip explicit `severity: null` so `ast-grep-config` resolves omitted/null identically to `"hint"`.
-    let cleaned_doc;
-    let effective_doc = if matches!(
-        map.get(serde_yaml::Value::String("severity".to_string())),
-        Some(serde_yaml::Value::Null)
-    ) {
-        let mut cloned = map.clone();
-        cloned.remove(serde_yaml::Value::String("severity".to_string()));
-        cleaned_doc = serde_yaml::Value::Mapping(cloned);
-        &cleaned_doc
-    } else {
-        doc_val
-    };
+    // Strip CORTEX-only governance keys (`enforces`, `sensitivity`, `epistemic_status`, etc.)
+    // and explicit `severity: null` before handing YAML to `ast-grep-config`.
+    let mut cleaned_map = map.clone();
+    strip_cortex_keys_for_ast_grep(&mut cleaned_map);
+    let cleaned_doc = serde_yaml::Value::Mapping(cleaned_map);
 
-    let normalized_yaml = serde_yaml::to_string(effective_doc)
+    let normalized_yaml = serde_yaml::to_string(&cleaned_doc)
         .map_err(|e| format!("failed re-serializing rule `{source_hint}`: {e}"))?;
     let globals = GlobalRules::<SupportLang>::default();
     let mut cfgs = from_yaml_string::<SupportLang>(&normalized_yaml, &globals)
@@ -196,7 +188,7 @@ fn compile_single_rule_value(
 
     let tsx_config = if cfg.language == SupportLang::TypeScript {
         Some(compile_tsx_variant_from_doc_val(
-            effective_doc,
+            &cleaned_doc,
             &globals,
             &cfg.id,
             source_hint,
@@ -210,6 +202,7 @@ fn compile_single_rule_value(
         language: cfg.language,
         severity: sev,
         message: msg,
+        enforces,
         files,
         ignores,
         config: cfg,
@@ -261,21 +254,10 @@ pub fn load_ast_rules_from_yaml_str(
     for doc_res in serde_yaml::Deserializer::from_str(raw_yaml) {
         let val: serde_yaml::Value = serde::Deserialize::deserialize(doc_res)
             .map_err(|e| format!("YAML syntax error in `{source_hint}`: {e}"))?;
-        if val.is_null() {
-            continue;
-        }
-        if let Some(seq) = val
-            .as_mapping()
-            .and_then(|m| m.get(serde_yaml::Value::String("rules".to_string())))
-            .and_then(|v| v.as_sequence())
-        {
-            for item in seq {
-                if let Some(r) = compile_single_rule_value(item, source_hint)? {
-                    compiled.push(r);
-                }
+        for (map, enforces) in collect_yaml_rule_entries_with_enforces(&val, source_hint)? {
+            if let Some(r) = compile_single_rule_mapping(map, enforces, source_hint)? {
+                compiled.push(r);
             }
-        } else if let Some(r) = compile_single_rule_value(&val, source_hint)? {
-            compiled.push(r);
         }
     }
     Ok(compiled)

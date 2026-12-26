@@ -179,7 +179,11 @@ impl AdminReadStore {
         };
         drop(conn);
 
-        let rules_count = self.list_rules().map(|r| r.len()).unwrap_or(0);
+        let rules_count = match self.list_rules() {
+            Ok(r) => r.len(),
+            Err(e) if e.to_string().contains("POLICY_TAMPER_DETECTED") => return Err(e),
+            Err(_) => 0,
+        };
         let adr_count = self.workspace_root.as_deref().map(count_workspace_adrs).unwrap_or(0);
 
         Ok(AdminOverviewSnapshot {

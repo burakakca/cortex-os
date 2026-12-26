@@ -261,20 +261,55 @@ pub(crate) fn scan_docs_adr_files_nofollow(
     Ok((true, files))
 }
 
+#[derive(Default)]
+pub(crate) struct ExternalDecisionsScan {
+    pub(crate) uids: HashSet<String>,
+    pub(crate) raw_files: Vec<RawAdrFile>,
+    pub(crate) sandbox_restricted: bool,
+}
+
+fn record_external_decision_uids(
+    path: &Path,
+    fm_opt: Option<&crate::md_sync::MarkdownFrontmatter>,
+    uids: &mut HashSet<String>,
+) {
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let up = stem.trim().to_ascii_uppercase();
+        if !up.is_empty() {
+            uids.insert(up);
+        }
+        if let Some(dated) = extract_leading_dated_adr_uid_from_stem(stem) {
+            uids.insert(dated);
+        }
+    }
+    if let Some(fm) = fm_opt
+        && let Some(uid) = fm
+            .uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        uids.insert(uid.to_ascii_uppercase());
+    }
+}
+
 pub(crate) fn scan_external_decisions_uids_nofollow(
     canon_ws_root: &Path,
     expected_euid: u32,
     strictly_local: bool,
-) -> Result<(HashSet<String>, Vec<RawAdrFile>, bool), AdrHealthError> {
+) -> Result<ExternalDecisionsScan, AdrHealthError> {
     let ext_dir = match verify_subdir_chain_nofollow(
         canon_ws_root,
         &["_cortex", "decisions"],
         expected_euid,
     ) {
         Ok(Some(d)) => d,
-        Ok(None) => return Ok((HashSet::new(), Vec::new(), false)),
+        Ok(None) => return Ok(ExternalDecisionsScan::default()),
         Err(AdrHealthError::UsageOrLimit(msg)) if msg.contains("sandbox EPERM") => {
-            return Ok((HashSet::new(), Vec::new(), true));
+            return Ok(ExternalDecisionsScan {
+                sandbox_restricted: true,
+                ..Default::default()
+            });
         }
         Err(e) => return Err(e),
     };
@@ -380,27 +415,17 @@ pub(crate) fn scan_external_decisions_uids_nofollow(
                     continue;
                 }
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                let up = stem.trim().to_ascii_uppercase();
-                if !up.is_empty() {
-                    uids.insert(up);
-                }
-                if let Some(dated) = extract_leading_dated_adr_uid_from_stem(stem) {
-                    uids.insert(dated);
-                }
-            }
-            if let Some(parsed) = parsed_opt
-                && let Some(uid) = parsed
-                    .frontmatter
-                    .uid
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                uids.insert(uid.to_ascii_uppercase());
-            }
+            record_external_decision_uids(
+                &path,
+                parsed_opt.as_ref().map(|p| &p.frontmatter),
+                &mut uids,
+            );
         }
     }
     raw_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    Ok((uids, raw_files, sandbox_restricted))
+    Ok(ExternalDecisionsScan {
+        uids,
+        raw_files,
+        sandbox_restricted,
+    })
 }

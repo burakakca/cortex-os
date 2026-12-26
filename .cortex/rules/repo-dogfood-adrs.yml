@@ -1,10 +1,13 @@
 # File: .cortex/rules/repo-dogfood-adrs.yml
 id: "CORTEX-REPO-DOGFOOD-ADRS"
 tier: 1
+sensitivity: public
+epistemic_status: HUMAN_VERIFIED
 rules:
   - id: "ADR-0002-NO-TMP-CORTEX-FALLBACK"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-20261223-812C58"]
     message: "ADR-0002 (TM-29) violation: World-shared `/tmp/.cortex` fallback is forbidden; fail closed or use a UID-scoped private path."
     files:
       - "crates/**/*.rs"
@@ -23,6 +26,7 @@ rules:
   - id: "ADR-0003-NO-POLICY-LOCK-ERROR-SWALLOW"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0003"]
     message: "ADR-0003 violation: Never swallow `verify_policy_lock_nofollow` errors via `.ok()` or `.unwrap_or*`; propagate tamper errors fail-closed."
     files:
       - "crates/**/*.rs"
@@ -40,6 +44,7 @@ rules:
   - id: "ADR-0005-NO-FORGED-HITL-OR-SWALLOWED-AUDIT"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-20261223-80D037"]
     message: "ADR-0005 (H13/M7) violation: Forged `cortex_engine_verified`/`cortex_engine_seed` reviewer IDs and `let _ =` swallowed audit-ledger appends are forbidden."
     files:
       - "crates/**/*.rs"
@@ -60,6 +65,7 @@ rules:
   - id: "ADR-0006-NO-MMAP-OR-PROCESS-ENV-MUTATION"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0006"]
     message: "ADR-0006 (P3) violation: Memory-mapped I/O (`mmap`/`Mmap*`) and process-global `std::env::{set_var,remove_var}` mutations are forbidden."
     files:
       - "crates/**/*.rs"
@@ -86,6 +92,7 @@ rules:
   - id: "ADR-0007-NO-CWD-TOOLCHAINS-LOCKFILE"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0007"]
     message: "ADR-0007 violation: `neural_embed` must never fall back to untrusted CWD `toolchains.lock.json`."
     files:
       - "crates/cortex-cli/src/neural_embed/**/*.rs"
@@ -115,6 +122,7 @@ rules:
   - id: "ADR-0010-NO-CORTEX-OS-REPO-BACKDOOR"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0010"]
     message: "ADR-0010 violation: Universal path classification forbids `is_cortex_os_repo` self-repo backdoors."
     files:
       - "crates/**/*.rs"
@@ -125,6 +133,7 @@ rules:
   - id: "ADR-0011-NO-REGEX-IN-PATH-POLICY-GLOB"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0011"]
     message: "ADR-0011 violation: `path_policy_glob` must remain bounded linear DP with zero `Regex::new` / regex backtracking."
     files:
       - "crates/cortex-core/src/path_policy_glob/**/*.rs"
@@ -140,6 +149,7 @@ rules:
   - id: "ADR-0014-HARNESS-SCOPED-PRETOOLUSE"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0014"]
     message: "ADR-0014 violation: Production harness adapters must call `evaluate_pre_tool_use_for_harness(HarnessId::..., ...)` instead of harness-less `evaluate_pre_tool_use_payload`."
     files:
       - "crates/cortex-cli/src/harnesses/antigravity.rs"
@@ -156,6 +166,7 @@ rules:
   - id: "ADR-0014-NO-READ-DIR-IN-GUARD-CORE"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0014"]
     message: "ADR-0014 violation: Zero-I/O `PreToolUse` guard modules (`guard_core*.rs`, `guard_search_sweep.rs`) must not perform `read_dir` directory walks."
     files:
       - "crates/cortex-cli/src/harnesses/guard_core*.rs"
@@ -168,6 +179,7 @@ rules:
   - id: "ADR-0016-NO-LOCAL-ENGINE-IN-HOOKS-STOP"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0016"]
     message: "ADR-0016 violation: Hook and `Stop`-gate modules must never call `open_local_cli_engine*` (zero in-process SQLite/E5 opens during hooks)."
     files:
       - "crates/cortex-cli/src/commands/hooks*.rs"
@@ -185,6 +197,7 @@ rules:
   - id: "ADR-0018-NO-LS-TREE-LONG-IN-UPGRADE"
     language: "Rust"
     severity: "error"
+    enforces: ["ADR-0018"]
     message: "ADR-0018 violation: Offline upgrade Git base lookup must use tree-only `ls-tree -z` without `-l`/`--long` (prevents partial-clone lazy blob fetch)."
     files:
       - "crates/cortex-cli/src/upgrade/**/*.rs"

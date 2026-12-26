@@ -63,11 +63,13 @@ fn print_health_text(report: &AdrHealthReport) {
         "OK"
     };
     println!(
-        "cortex adr health: {status_label} (files={}, active_sealed={}, provisional={}, retired={}, errors={}, warnings={}, db={}, scip={})",
+        "cortex adr health: {status_label} (files={}, active_sealed={}, provisional={}, retired={}, enforced_in_ci={}, advisory_enforced={}, errors={}, warnings={}, db={}, scip={})",
         s.total_files,
         s.active_sealed_adrs,
         s.provisional_adrs,
         s.superseded_or_deprecated_adrs,
+        s.enforced_in_ci_adrs,
+        s.advisory_enforced_adrs,
         s.error_count,
         s.warning_count,
         s.db_sync_status.as_str(),

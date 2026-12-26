@@ -76,11 +76,10 @@ pub struct ScipPathAssertionRule {
     pub follow_implementations: bool,
     #[serde(default = "default_max_hops")]
     pub max_hops: usize,
-    /// Optional explicit list of SCIP relationship kinds (`CALLS`, `REFERENCES`, `TYPE_REF`,
-    /// `IMPLEMENTS`, `TYPE_DEF`, `EXPORTS`) to traverse during BFS. Defaults to `CALLS`-only
-    /// when empty (`H17`).
     #[serde(default)]
     pub edge_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforces: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,20 +136,18 @@ pub fn load_scip_assertions_from_yaml_str(
     for doc_res in serde_yaml::Deserializer::from_str(raw_yaml) {
         let val: serde_yaml::Value = serde::Deserialize::deserialize(doc_res)
             .map_err(|e| format!("YAML syntax error in `{source_hint}`: {e}"))?;
-        for map in crate::yaml_rule_severity::collect_yaml_rule_mappings(&val, source_hint)? {
+        for (map, enforces) in
+            crate::yaml_rule_severity::collect_yaml_rule_entries_with_enforces(&val, source_hint)?
+        {
             let Some(norm_val) =
                 crate::yaml_rule_severity::normalize_scip_assertion_mapping(map, source_hint)?
-            else {
-                continue;
-            };
-            let parsed: ScipPathAssertionRule = serde_yaml::from_value(norm_val).map_err(|e| {
-                format!("invalid scip_path_assertion schema in `{source_hint}`: {e}")
-            })?;
+            else { continue };
+            let mut parsed: ScipPathAssertionRule = serde_yaml::from_value(norm_val)
+                .map_err(|e| format!("invalid scip_path_assertion schema in `{source_hint}`: {e}"))?;
             if parsed.id.trim().is_empty() {
-                return Err(format!(
-                    "scip_path_assertion in `{source_hint}` has empty `id`"
-                ));
+                return Err(format!("scip_path_assertion in `{source_hint}` has empty `id`"));
             }
+            parsed.enforces = enforces;
             rules.push(parsed);
         }
     }
@@ -1709,6 +1706,7 @@ mod tests {
             follow_implementations: true,
             max_hops: 5,
             edge_kinds: Vec::new(),
+            enforces: Vec::new(),
         };
         let v_default = evaluate_scip_assertions_single_graph(
             std::slice::from_ref(&default_rule),
@@ -1829,6 +1827,7 @@ mod tests {
             follow_implementations: true,
             max_hops: 5,
             edge_kinds: Vec::new(),
+            enforces: Vec::new(),
         };
         let mut sources = BTreeMap::new();
         sources.insert(

@@ -14,6 +14,7 @@ mod churn;
 pub(crate) mod citations;
 pub(crate) mod conflicts;
 mod db_sync;
+mod enforcement;
 pub(crate) mod glob_hygiene;
 mod lifecycle;
 mod links;
@@ -71,6 +72,10 @@ pub const CODE_ADR_LIFECYCLE_UNPINNED: &str = "ADR_LIFECYCLE_UNPINNED";
 pub const CODE_AXIOM_DUPLICATE_ID: &str = "AXIOM_DUPLICATE_ID";
 pub const CODE_AXIOM_UNIT_CONFLICT: &str = "AXIOM_UNIT_CONFLICT";
 pub const CODE_AXIOM_NEAR_DUPLICATE: &str = "AXIOM_NEAR_DUPLICATE";
+pub const CODE_RULE_DANGLING_ADR_LINK: &str = "RULE_DANGLING_ADR_LINK";
+pub const CODE_RULE_ENFORCES_RETIRED_ADR: &str = "RULE_ENFORCES_RETIRED_ADR";
+pub const CODE_RULE_ENFORCES_PROVISIONAL_ADR: &str = "RULE_ENFORCES_PROVISIONAL_ADR";
+pub const CODE_ADR_VERIFIED_BY_MISMATCH: &str = "ADR_VERIFIED_BY_MISMATCH";
 
 pub const DEFAULT_CHURN_MIN_AGE_DAYS: i64 = 30;
 pub const DEFAULT_CHURN_COMMIT_THRESHOLD: usize = 25;
@@ -150,6 +155,17 @@ impl ScipHealthStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdrEnforcementBadge {
+    pub uid: String,
+    pub badge: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforcing_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisory_rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdrHealthSummary {
     pub docs_adr_present: bool,
     pub total_files: usize,
@@ -157,6 +173,14 @@ pub struct AdrHealthSummary {
     pub provisional_adrs: usize,
     pub superseded_or_deprecated_adrs: usize,
     pub local_only_skipped_adrs: usize,
+    /// Pre-truncation count of `enforcement_badges` entries with `"enforced_in_ci"` status
+    /// (covering active sealed ADRs, active verified DB-only decisions when DB-checked, and
+    /// enforced visible constitutional axioms).
+    #[serde(default)]
+    pub enforced_in_ci_adrs: usize,
+    /// Pre-truncation count of `enforcement_badges` entries with `"advisory"` status.
+    #[serde(default)]
+    pub advisory_enforced_adrs: usize,
     pub error_count: usize,
     pub warning_count: usize,
     pub info_count: usize,
@@ -180,6 +204,8 @@ pub struct AdrHealthReport {
     pub strict: bool,
     pub summary: AdrHealthSummary,
     pub findings: Vec<AdrHealthFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforcement_badges: Vec<AdrEnforcementBadge>,
 }
 
 #[derive(Debug, Clone)]
@@ -648,7 +674,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         }
     }
 
-    // 6. `ADR_DANGLING_LINK` across `supersedes:`, `amends:`, `verified_by:`, and ledger `superseded_by`.
+    // 6. `ADR_DANGLING_LINK`, rule `enforces:` checks, `verified_by:` parity, and enforcement badges.
     links::check_dangling_links(
         &parsed_adrs,
         &visible_docs_adr_uids,
@@ -657,6 +683,18 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         &ws_ctx,
         &db_outcome,
         strictly_local,
+        &mut findings,
+    );
+    let enforcement_badges = enforcement::evaluate_rule_enforcement_health(
+        &enforcement::EnforcementHealthInput {
+            parsed_adrs: &parsed_adrs,
+            visible_docs_adr_uids: &visible_docs_adr_uids,
+            superseded_on_disk: &superseded_on_disk,
+            ledger_deprecated_visible_meta: &lc_outcome.ledger_deprecated_visible_meta,
+            ws_ctx: &ws_ctx,
+            db_outcome: &db_outcome,
+            strictly_local,
+        },
         &mut findings,
     );
 
@@ -685,8 +723,8 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         config.expected_euid,
         &mut findings,
     );
-    let scip_outcome = scip_drift::check_scip_symbol_drift(&parsed_adrs, &ws_ctx, config)?;
-    findings.extend(scip_outcome.findings);
+    let mut scip_outcome = scip_drift::check_scip_symbol_drift(&parsed_adrs, &ws_ctx, config)?;
+    findings.extend(std::mem::take(&mut scip_outcome.findings));
 
     let churn_outcome =
         churn::check_review_and_churn(&parsed_adrs, &ws_ctx, &merged_last_reviewed, config);
@@ -695,7 +733,39 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     conflicts::check_unit_param_conflicts_indexed(&parsed_adrs, &tracked_index, &mut findings);
     axiom_coherence::check_constitution_axiom_coherence(&ws_ctx, &mut findings);
 
-    // Deterministic sort across all findings.
+    Ok(assemble_adr_health_report(
+        config.strict,
+        &ws_ctx,
+        active_sealed_adrs,
+        provisional_adrs,
+        superseded_or_deprecated_adrs,
+        local_only_skipped_adrs,
+        db_outcome.status,
+        db_outcome.detail,
+        lc_outcome.pin_sandbox_restricted,
+        scip_outcome,
+        churn_outcome.git_log_truncated,
+        findings,
+        enforcement_badges,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_adr_health_report(
+    strict: bool,
+    ws_ctx: &workspace_files::WorkspaceContext,
+    active_sealed_adrs: usize,
+    provisional_adrs: usize,
+    superseded_or_deprecated_adrs: usize,
+    local_only_skipped_adrs: usize,
+    db_sync_status: DbSyncStatus,
+    db_detail_opt: Option<String>,
+    pin_sandbox_restricted: bool,
+    scip_outcome: scip_drift::ScipDriftOutcome,
+    git_log_truncated: bool,
+    mut findings: Vec<AdrHealthFinding>,
+    enforcement_badges: Vec<AdrEnforcementBadge>,
+) -> AdrHealthReport {
     findings.sort_by(|a, b| {
         a.severity
             .cmp(&b.severity)
@@ -705,7 +775,6 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
             .then_with(|| a.related_uid.cmp(&b.related_uid))
             .then_with(|| a.message.cmp(&b.message))
     });
-
     let error_count = findings
         .iter()
         .filter(|f| f.severity == AdrHealthSeverity::Error)
@@ -718,23 +787,28 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         .iter()
         .filter(|f| f.severity == AdrHealthSeverity::Info)
         .count();
-    let ok = error_count == 0 && (!config.strict || warning_count == 0);
-
-    let mut db_detail_parts: Vec<String> = Vec::new();
-    if let Some(d) = db_outcome.detail {
+    let enforced_in_ci_adrs = enforcement_badges
+        .iter()
+        .filter(|b| b.status == "enforced_in_ci")
+        .count();
+    let advisory_enforced_adrs = enforcement_badges
+        .iter()
+        .filter(|b| b.status == "advisory")
+        .count();
+    let ok = error_count == 0 && (!strict || warning_count == 0);
+    let mut db_detail_parts = Vec::new();
+    if let Some(d) = db_detail_opt {
         db_detail_parts.push(d);
     }
     if ws_ctx.governance_sandbox_restricted {
         db_detail_parts.push("governance lockfile sandbox_restricted".to_string());
     }
-    if lc_outcome.pin_sandbox_restricted {
+    if pin_sandbox_restricted {
         db_detail_parts.push("lifecycle pin sandbox_restricted".to_string());
     }
-    let db_detail = (!db_detail_parts.is_empty()).then(|| db_detail_parts.join("; "));
-
-    Ok(AdrHealthReport {
+    AdrHealthReport {
         ok,
-        strict: config.strict,
+        strict,
         summary: AdrHealthSummary {
             docs_adr_present: ws_ctx.docs_adr_present,
             total_files: ws_ctx.adr_files.len(),
@@ -742,20 +816,23 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
             provisional_adrs,
             superseded_or_deprecated_adrs,
             local_only_skipped_adrs,
+            enforced_in_ci_adrs,
+            advisory_enforced_adrs,
             error_count,
             warning_count,
             info_count,
-            db_sync_status: db_outcome.status,
+            db_sync_status,
             scip_status: scip_outcome.status,
-            git_log_truncated: churn_outcome.git_log_truncated,
+            git_log_truncated,
             shallow_repo: ws_ctx.shallow_repo,
             scip_detail: scip_outcome.detail,
             scip_timed_out: scip_outcome.scip_timed_out,
             scip_timeout_cause: scip_outcome.scip_timeout_cause,
-            db_detail,
+            db_detail: (!db_detail_parts.is_empty()).then(|| db_detail_parts.join("; ")),
         },
         findings,
-    })
+        enforcement_badges,
+    }
 }
 
 #[cfg(test)]

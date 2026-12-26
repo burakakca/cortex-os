@@ -4,6 +4,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod enforces;
+pub mod inventory;
+
+pub use enforces::{
+    MAX_RULE_ENFORCES_UIDS, RuleEnforcementTier, classify_rule_enforcement_tier,
+    collect_yaml_rule_entries_with_enforces, effective_rule_severity_with_lock,
+    parse_rule_enforces_field, prepare_ast_grep_yaml_from_str, resolve_rule_enforces,
+    rule_enforcement_severity_rank, strip_cortex_keys_for_ast_grep,
+};
+pub use inventory::{
+    MAX_RULE_INVENTORY_FILE_BYTES, MAX_RULE_INVENTORY_FILES_CAP, MAX_RULE_INVENTORY_WALK_DEPTH,
+    RuleInventoryError, WorkspaceRuleItem, scan_workspace_rule_inventory_nofollow,
+    scan_workspace_rule_inventory_nofollow_current_euid,
+};
+
 use serde::Deserialize;
 
 /// Sentinel returned by [`effective_yaml_rule_severity`] when a YAML rule specifies an empty,
@@ -112,6 +127,7 @@ pub(crate) fn normalize_scip_assertion_mapping(
         ));
     }
     let mut norm = map.clone();
+    norm.remove(serde_yaml::Value::String("enforces".to_string()));
     norm.insert(
         serde_yaml::Value::String("severity".to_string()),
         serde_yaml::Value::String(sev),

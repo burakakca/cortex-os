@@ -184,14 +184,12 @@ pub(crate) async fn handle_get_route(stream: &mut TcpStream, path: &str, shared:
     match json_res {
         Ok(bytes) => write_http_response(stream, 200, "OK", "application/json", &bytes).await,
         Err(e) => {
-            write_json_err(
-                stream,
-                500,
-                "Internal Server Error",
-                "QUERY_ERROR",
-                &e.to_string(),
-            )
-            .await;
+            let msg = e.to_string();
+            if msg.contains("POLICY_TAMPER_DETECTED") {
+                write_json_err(stream, 403, "Forbidden", "POLICY_TAMPER_DETECTED", &msg).await;
+            } else {
+                write_json_err(stream, 500, "Internal Server Error", "QUERY_ERROR", &msg).await;
+            }
         }
     }
 }

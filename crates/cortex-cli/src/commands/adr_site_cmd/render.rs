@@ -42,9 +42,10 @@ enum MarkdownAdrVerification {
         required_quorum: usize,
     },
     /// Solo workspace (`_genesis/maintainers.toml` absent, `lock_quorum_floor <= 1`, no
-    /// signatures, and no tampered stamp or unbounded epistemic frontmatter): skip emitting from
-    /// Markdown, but do not block a legitimately `HUMAN_VERIFIED + shareable` SQLite row.
-    UnverifiedSolo,
+    /// signatures, and no tampered stamp or unbounded epistemic frontmatter): unstamped files
+    /// stay excluded while validly stamped `docs/adr/` files render as `UNVERIFIED_STAMP_ONLY`
+    /// unless upgraded by a verified SQLite row.
+    UnverifiedSolo { has_valid_stamp: bool },
     Denied,
 }
 
@@ -142,7 +143,7 @@ fn verify_markdown_adr_human_verified(
         {
             return MarkdownAdrVerification::Denied;
         }
-        return MarkdownAdrVerification::UnverifiedSolo;
+        return MarkdownAdrVerification::UnverifiedSolo { has_valid_stamp: verified_stamp_lower.is_some() };
     };
     let Some(stamp_lower) = verified_stamp_lower else {
         return MarkdownAdrVerification::Denied;
@@ -206,6 +207,58 @@ pub(super) struct CollectedMarkdownAdrs {
     pub items: Vec<PortalAdrItem>,
     pub blocked_uids: std::collections::BTreeSet<String>,
     pub amendment_edges: Vec<PortalEdgeItem>,
+    pub policy_lock: Option<PolicyLockfile>,
+    pub solo_ledger_verified: bool,
+}
+
+fn record_denied_non_active_meta(
+    raw: &str,
+    parsed_body: &str,
+    raw_frontmatter_yaml: Option<&str>,
+    fm: &cortex_core::MarkdownFrontmatter,
+    uid: &str,
+    non_active_meta: &mut std::collections::BTreeMap<String, NonActivePortalAdrMeta>,
+) {
+    let Some(st) = fm
+        .stamped_blake3
+        .as_deref()
+        .or(fm.cortex_stamp.as_deref())
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return;
+    };
+    let (_, raw_body_after_fm) = split_markdown_frontmatter(raw);
+    let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
+    let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
+    let st_low = st.to_ascii_lowercase();
+    let h1 = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
+    let h2 = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
+    let h3 = blake3::hash(parsed_body.trim().as_bytes()).to_hex().to_string();
+    if !constant_time_eq(h1.as_bytes(), st_low.as_bytes())
+        && !constant_time_eq(h2.as_bytes(), st_low.as_bytes())
+        && !constant_time_eq(h3.as_bytes(), st_low.as_bytes())
+    {
+        return;
+    }
+    let fg = if !fm.path_globs.is_empty() {
+        fm.path_globs.clone()
+    } else {
+        raw_frontmatter_yaml
+            .map(extract_path_globs_from_text)
+            .unwrap_or_default()
+    };
+    let is_hr =
+        fm.reversibility.unwrap_or(Reversibility::OneWayDoor) == Reversibility::OneWayDoor;
+    non_active_meta.insert(
+        uid.to_ascii_uppercase(),
+        NonActivePortalAdrMeta {
+            path_globs: fg,
+            risk_tags: fm.risk_tags.clone(),
+            is_high_risk: is_hr,
+            target_bound_digest: adr_frontmatter_signing_digest(fm, &st_low),
+        },
+    );
 }
 
 pub(super) fn collect_markdown_adrs_nofollow(
@@ -237,6 +290,7 @@ pub(super) fn collect_markdown_adrs_nofollow(
         load_and_check_portal_ledger(ws, maintainers_opt.as_ref())?;
     let mut md_paths = Vec::new();
     for rel_dir in [&["docs", "adr"][..], &["_cortex", "decisions"][..]] {
+        let is_docs_adr = rel_dir == ["docs", "adr"];
         if !verify_dir_chain_nofollow(ws, rel_dir).map_err(tamper_err)? {
             continue;
         }
@@ -259,14 +313,18 @@ pub(super) fn collect_markdown_adrs_nofollow(
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))
             {
-                md_paths.push(p);
+                md_paths.push((p, is_docs_adr));
             }
         }
     }
     if md_paths.is_empty() && loaded_ledger.is_none() {
-        return Ok(CollectedMarkdownAdrs::default());
+        return Ok(CollectedMarkdownAdrs {
+            policy_lock: policy_lock_opt,
+            solo_ledger_verified,
+            ..Default::default()
+        });
     }
-    md_paths.sort();
+    md_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
     let now_iso = monotonic_iso8601_utc();
     let mut out = Vec::new();
@@ -275,7 +333,7 @@ pub(super) fn collect_markdown_adrs_nofollow(
         std::collections::BTreeMap::new();
     let mut non_active_meta: std::collections::BTreeMap<String, NonActivePortalAdrMeta> =
         std::collections::BTreeMap::new();
-    for path in md_paths {
+    for (path, is_docs_adr) in md_paths {
         let raw = read_nofollow_utf8_with_tamper_code(&path, MAX_ADR_FILE_BYTES as u64)?;
         let stem = path
             .file_stem()
@@ -438,50 +496,25 @@ pub(super) fn collect_markdown_adrs_nofollow(
                         ),
                     )
                 }
-                MarkdownAdrVerification::UnverifiedSolo => continue,
-                MarkdownAdrVerification::Denied => {
-                    // Retain digest-verified non-active metadata (e.g. rotated original signer)
-                    // strictly for verifying `status: deprecated` ledger entries fail-closed.
-                    if let Some(st) = fm
-                        .stamped_blake3
-                        .as_deref()
-                        .or(fm.cortex_stamp.as_deref())
-                        .map(str::trim)
-                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    {
-                        let (_, raw_body_after_fm) = split_markdown_frontmatter(&raw);
-                        let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
-                        let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
-                        let st_low = st.to_ascii_lowercase();
-                        let h1 = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
-                        let h2 = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
-                        let h3 = blake3::hash(parsed.body.trim().as_bytes()).to_hex().to_string();
-                        if constant_time_eq(h1.as_bytes(), st_low.as_bytes())
-                            || constant_time_eq(h2.as_bytes(), st_low.as_bytes())
-                            || constant_time_eq(h3.as_bytes(), st_low.as_bytes())
-                        {
-                            let fg = if !fm.path_globs.is_empty() {
-                                fm.path_globs.clone()
-                            } else {
-                                parsed
-                                    .raw_frontmatter_yaml
-                                    .as_deref()
-                                    .map(extract_path_globs_from_text)
-                                    .unwrap_or_default()
-                            };
-                            let is_hr = fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
-                                == Reversibility::OneWayDoor;
-                            non_active_meta.insert(
-                                uid.to_ascii_uppercase(),
-                                NonActivePortalAdrMeta {
-                                    path_globs: fg,
-                                    risk_tags: fm.risk_tags.clone(),
-                                    is_high_risk: is_hr,
-                                    target_bound_digest: adr_frontmatter_signing_digest(&fm, &st_low),
-                                },
-                            );
-                        }
+                MarkdownAdrVerification::UnverifiedSolo { has_valid_stamp } => {
+                    if !has_valid_stamp || !is_docs_adr {
+                        continue;
                     }
+                    (
+                        "UNVERIFIED_STAMP_ONLY".to_string(),
+                        "UNVERIFIED".to_string(),
+                        "markdown (unverified solo stamp)".to_string(),
+                    )
+                }
+                MarkdownAdrVerification::Denied => {
+                    record_denied_non_active_meta(
+                        &raw,
+                        &parsed.body,
+                        parsed.raw_frontmatter_yaml.as_deref(),
+                        &fm,
+                        &uid,
+                        &mut non_active_meta,
+                    );
                     blocked_uids.insert(uid);
                     continue;
                 }
@@ -510,6 +543,9 @@ pub(super) fn collect_markdown_adrs_nofollow(
             source: effective_source,
             last_reviewed_at: None,
             contest_status: None,
+            enforcement_status: None,
+            enforcing_rules: Vec::new(),
+            advisory_rules: Vec::new(),
         });
     }
 
@@ -546,6 +582,8 @@ pub(super) fn collect_markdown_adrs_nofollow(
         items: out,
         blocked_uids,
         amendment_edges,
+        policy_lock: policy_lock_opt,
+        solo_ledger_verified,
     })
 }
 
@@ -745,6 +783,7 @@ pub(super) fn render_portal_html(data: &PortalData, safe_json: &str) -> String {
                 escape_html(&cf_vec.join(", "))
             ));
         }
+        amend_badges.push_str(&super::enforcement::render_enforcement_badges_html(adr));
         fallback.push_str(&format!(
             "<article class=\"card\"><h3>{} — {}</h3><p class=\"k\">{} · {} · {} · {} · {}</p>{}<p>{}</p></article>\n",
             escape_html(&adr.uid), escape_html(&adr.title), escape_html(&adr.epistemic_status),
@@ -761,10 +800,10 @@ r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewpo
 <style>:root{{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}header,.controls{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 20px;background:var(--panel);border-bottom:1px solid var(--border)}}.brand{{font-weight:700;color:var(--acc)}}input,select{{background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font:inherit}}main{{padding:20px;max-width:1200px;margin:0 auto;display:grid;gap:14px}}.card{{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:8px}}.k{{color:var(--muted);font-size:12px}}.badge{{display:inline-block;padding:2px 6px;border-radius:4px;border:1px solid var(--border);font-size:11px;margin-right:6px}}.badge.ok{{border-color:var(--ok);color:var(--ok)}}.badge.warn{{border-color:var(--warn);color:var(--warn)}}h2{{margin:4px 0 8px 0;font-size:16px;color:var(--acc)}}</style>
 </head><body>
 <header><div class="brand">CORTEX-OS Static ADR Portal ({proj})</div><div class="k">Generated: {generated_ts} · Zero-CDN · local_only excluded</div></header>
-<div class="controls"><input id="q" type="search" size="34" placeholder="Filter ADRs, axioms, rules..."><select id="st"><option value="">All Epistemic</option><option value="CONSTITUTIONAL">CONSTITUTIONAL</option><option value="HUMAN_VERIFIED">HUMAN_VERIFIED</option><option value="VETOED">VETOED</option></select></div>
+<div class="controls"><input id="q" type="search" size="34" placeholder="Filter ADRs, axioms, rules..."><select id="st"><option value="">All Epistemic</option><option value="CONSTITUTIONAL">CONSTITUTIONAL</option><option value="HUMAN_VERIFIED">HUMAN_VERIFIED</option><option value="UNVERIFIED_STAMP_ONLY">UNVERIFIED_STAMP_ONLY</option><option value="VETOED">VETOED</option></select></div>
 <main id="app"><section id="static-summary"><h2>Decisions &amp; ADRs</h2>{fallback}</section></main>
 <script id="portal-data" type="application/json">{safe_json}</script>
-<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,a.epistemic_status==="VETOED"?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,a.stage_status==="VETOED"?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));if(a.last_reviewed_at)m.appendChild(el("span","Reviewed: "+String(a.last_reviewed_at).slice(0,10),"badge ok"));if(a.contest_status==="contested")m.appendChild(el("span","CONTESTED","badge warn"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));const dep=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.src_uid===a.uid).map(e=>e.dst_uid))].sort();if(dep.length)m.appendChild(el("span","Depends on: "+dep.join(", "),"badge"));const depb=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.dst_uid===a.uid).map(e=>e.src_uid))].sort();if(depb.length)m.appendChild(el("span","Depended on by: "+depb.join(", "),"badge"));const cf=[...new Set((d.edges||[]).filter(e=>e.relation==="CONFLICTS_WITH"&&(e.src_uid===a.uid||e.dst_uid===a.uid)).map(e=>e.src_uid===a.uid?e.dst_uid:e.src_uid))].sort();if(cf.length)m.appendChild(el("span","Conflicts with: "+cf.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path,"k"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
+<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,(a.epistemic_status==="VETOED"||a.epistemic_status==="UNVERIFIED_STAMP_ONLY")?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,(a.stage_status==="VETOED"||a.stage_status==="UNVERIFIED")?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));if(Array.isArray(a.enforcing_rules)&&a.enforcing_rules.length)m.appendChild(el("span","Enforced in CI: "+a.enforcing_rules.join(", "),"badge ok"));if(Array.isArray(a.advisory_rules)&&a.advisory_rules.length)m.appendChild(el("span","Advisory: "+a.advisory_rules.join(", "),"badge warn"));if(a.last_reviewed_at)m.appendChild(el("span","Reviewed: "+String(a.last_reviewed_at).slice(0,10),"badge ok"));if(a.contest_status==="contested")m.appendChild(el("span","CONTESTED","badge warn"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));const dep=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.src_uid===a.uid).map(e=>e.dst_uid))].sort();if(dep.length)m.appendChild(el("span","Depends on: "+dep.join(", "),"badge"));const depb=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.dst_uid===a.uid).map(e=>e.src_uid))].sort();if(depb.length)m.appendChild(el("span","Depended on by: "+depb.join(", "),"badge"));const cf=[...new Set((d.edges||[]).filter(e=>e.relation==="CONFLICTS_WITH"&&(e.src_uid===a.uid||e.dst_uid===a.uid)).map(e=>e.src_uid===a.uid?e.dst_uid:e.src_uid))].sort();if(cf.length)m.appendChild(el("span","Conflicts with: "+cf.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path+" ","k"));if(Array.isArray(r.enforces)&&r.enforces.length)c.appendChild(el("span","Enforces: "+r.enforces.join(", "),"badge"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
 </body></html>
 "#
     )
@@ -917,7 +956,8 @@ veto_roles = [\"architect\"]
         assert!(vetoed.source.contains("vetoed by bob-arch"), "source={}", vetoed.source);
 
         // 4. Nested `.cortex/rules/**` discovered recursively; symlinked rule fails closed (`H11`).
-        let rules = collect_portal_rules_nofollow(&ws).expect("collect recursive rules");
+        let rules = collect_portal_rules_nofollow(&ws, collected.policy_lock.as_ref())
+            .expect("collect recursive rules");
         assert!(rules.iter().any(|r| r.id == "nested-sec-rule" && r.source_path == ".cortex/rules/nested/deep/nested-rule.yaml"));
 
         let outside = tmp.join("outside.yaml");
@@ -929,7 +969,7 @@ veto_roles = [\"architect\"]
         symlink(&outside, ws.join(".cortex/rules/sym.yaml")).unwrap();
 
         assert!(
-            collect_portal_rules_nofollow(&ws).is_err(),
+            collect_portal_rules_nofollow(&ws, None).is_err(),
             "H11: symlinked rule in .cortex/rules must fail closed"
         );
         assert!(

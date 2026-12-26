@@ -146,6 +146,7 @@ fn globs_conflict(must_reach_glob: &str, must_not_reach_glob: &str) -> bool {
 
 fn lint_single_rule_mapping(
     map: &serde_yaml::Mapping,
+    inherited_enforces: Option<&[String]>,
     file_label: &str,
     seen_ids: &mut HashMap<String, String>,
     loaded_severities: &mut std::collections::BTreeMap<String, String>,
@@ -173,6 +174,12 @@ fn lint_single_rule_mapping(
         ));
     }
     loaded_severities.insert(rule_id.to_string(), sev_str);
+    if let Err(e) =
+        cortex_core::yaml_rule_severity::resolve_rule_enforces(map, inherited_enforces, file_label)
+    {
+        errors.push(format!("{file_label} (`{rule_id}`): {e}"));
+        return false;
+    }
 
     let is_tier2 = is_scip_path_assertion_mapping(map);
 
@@ -304,11 +311,20 @@ fn lint_rule_yaml_file(
             .get(serde_yaml::Value::String("rules".to_string()))
             .and_then(serde_yaml::Value::as_sequence)
         {
+            let wrapper_enforces =
+                match cortex_core::yaml_rule_severity::parse_rule_enforces_field(map, label) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errors.push(format!("{label}: {e}"));
+                        None
+                    }
+                };
             for item in seq {
                 if let Some(sub) = item.as_mapping() {
                     rules_checked += 1;
                     let _ = lint_single_rule_mapping(
                         sub,
+                        wrapper_enforces.as_deref(),
                         label,
                         seen_ids,
                         loaded_severities,
@@ -320,7 +336,7 @@ fn lint_rule_yaml_file(
             }
         } else {
             rules_checked += 1;
-            let _ = lint_single_rule_mapping(map, label, seen_ids, loaded_severities, errors);
+            let _ = lint_single_rule_mapping(map, None, label, seen_ids, loaded_severities, errors);
         }
     }
     Ok(rules_checked)
@@ -591,65 +607,17 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
             let mut rules_checked = 0usize;
 
             for file_path in &yaml_files {
-                let rel_label = file_path
-                    .strip_prefix(&target_dir)
-                    .unwrap_or(file_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let label = if rel_label.is_empty() {
-                    "rule.yml"
-                } else {
-                    rel_label.as_str()
-                };
-                let raw = match read_nofollow_utf8_with_tamper_code(file_path, MAX_POLICY_RULE_YAML_BYTES as u64) {
-                    Ok(s) => s,
+                match lint_rule_yaml_file(
+                    file_path,
+                    &target_dir,
+                    &mut seen_ids,
+                    &mut loaded_severities,
+                    &mut errors,
+                ) {
+                    Ok(n) => rules_checked += n,
                     Err((code, msg)) => {
                         eprintln!("{msg}");
-                        return code;
-                    }
-                };
-                for doc_res in serde_yaml::Deserializer::from_str(&raw) {
-                    let val: serde_yaml::Value = match serde::Deserialize::deserialize(doc_res) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            errors.push(format!("{label}: YAML syntax error: {e}"));
-                            break;
-                        }
-                    };
-                    if val.is_null() {
-                        continue;
-                    }
-                    let Some(map) = val.as_mapping() else {
-                        errors.push(format!("{label}: top-level YAML document must be a mapping"));
-                        continue;
-                    };
-                    if let Some(seq) = map
-                        .get(serde_yaml::Value::String("rules".to_string()))
-                        .and_then(serde_yaml::Value::as_sequence)
-                    {
-                        for item in seq {
-                            if let Some(sub) = item.as_mapping() {
-                                rules_checked += 1;
-                                let _ = lint_single_rule_mapping(
-                                    sub,
-                                    label,
-                                    &mut seen_ids,
-                                    &mut loaded_severities,
-                                    &mut errors,
-                                );
-                            } else {
-                                errors.push(format!("{label}: item inside `rules:` must be a mapping"));
-                            }
-                        }
-                    } else {
-                        rules_checked += 1;
-                        let _ = lint_single_rule_mapping(
-                            map,
-                            label,
-                            &mut seen_ids,
-                            &mut loaded_severities,
-                            &mut errors,
-                        );
+                        return ExitCode::from(code);
                     }
                 }
             }

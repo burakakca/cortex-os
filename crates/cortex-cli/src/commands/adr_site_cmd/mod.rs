@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod enforcement;
 mod lifecycle;
 mod render;
 mod rules_io;
@@ -67,6 +68,12 @@ pub struct PortalAdrItem {
     pub last_reviewed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contest_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforcing_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisory_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,7 +136,7 @@ fn verify_and_prepare_out_dir(ws: &Path, out_dir: &Path) -> Result<(), (ExitCode
     Ok(())
 }
 
-struct SqlitePortalRow {
+pub(super) struct SqlitePortalRow {
     uid: String,
     title: String,
     body: String,
@@ -206,7 +213,7 @@ fn load_sqlite_portal_rows(
     rows.collect()
 }
 
-fn convert_sqlite_portal_row(row: SqlitePortalRow) -> Option<PortalAdrItem> {
+pub(super) fn convert_sqlite_portal_row(row: SqlitePortalRow) -> Option<PortalAdrItem> {
     let eligible = row.stage_status.eq_ignore_ascii_case("ACTIVE")
         && is_portal_visible_epistemic(&row.epistemic_status)
         && is_portal_visible_sensitivity(&row.sensitivity);
@@ -223,6 +230,9 @@ fn convert_sqlite_portal_row(row: SqlitePortalRow) -> Option<PortalAdrItem> {
         source: "sqlite".to_string(),
         last_reviewed_at: row.last_reviewed_at,
         contest_status: row.contest_status,
+        enforcement_status: None,
+        enforcing_rules: Vec::new(),
+        advisory_rules: Vec::new(),
     })
 }
 
@@ -343,22 +353,27 @@ pub fn run_adr_site_cli_impl(
     };
     let mut by_uid: BTreeMap<String, PortalAdrItem> = BTreeMap::new();
     let mut excluded_upper_uids: BTreeSet<String> = BTreeSet::new();
-    let md_amendment_edges = match collect_markdown_adrs_nofollow(&ws, &constitution) {
-        Ok(collected) => {
-            for b in collected.blocked_uids {
-                excluded_upper_uids.insert(b.to_ascii_uppercase());
+    let (policy_lock_opt, solo_ledger_verified, md_amendment_edges) =
+        match collect_markdown_adrs_nofollow(&ws, &constitution) {
+            Ok(collected) => {
+                for b in collected.blocked_uids {
+                    excluded_upper_uids.insert(b.to_ascii_uppercase());
+                }
+                for item in collected.items {
+                    by_uid.insert(item.uid.clone(), item);
+                }
+                (
+                    collected.policy_lock,
+                    collected.solo_ledger_verified,
+                    collected.amendment_edges,
+                )
             }
-            for item in collected.items {
-                by_uid.insert(item.uid.clone(), item);
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return code;
             }
-            collected.amendment_edges
-        }
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            return code;
-        }
-    };
-    let rules = match collect_portal_rules_nofollow(&ws) {
+        };
+    let rules = match collect_portal_rules_nofollow(&ws, policy_lock_opt.as_ref()) {
         Ok(r) => r,
         Err((code, msg)) => {
             eprintln!("{msg}");
@@ -404,38 +419,14 @@ pub fn run_adr_site_cli_impl(
     if let Some(ref conn) = conn_opt
         && let Ok(rows) = load_sqlite_portal_rows(conn, &ns)
     {
-        for row in rows {
-            let upper = row.uid.to_ascii_uppercase();
-            if excluded_upper_uids.contains(&upper) {
-                continue;
-            }
-            let row_uid = row.uid.clone();
-            let row_lr = row.last_reviewed_at.clone();
-            let row_cs = row.contest_status.clone();
-            let row_horizon = row.review_horizon_days;
-            if let Some(c) = convert_sqlite_portal_row(row) {
-                match by_uid.get_mut(&row_uid) {
-                    Some(existing) => {
-                        if existing.last_reviewed_at.is_none() {
-                            existing.last_reviewed_at = row_lr;
-                        }
-                        if existing.contest_status.is_none() {
-                            existing.contest_status = row_cs;
-                        }
-                        if existing.review_horizon_days == 180 && row_horizon != 180 {
-                            existing.review_horizon_days = row_horizon;
-                        }
-                    }
-                    None => {
-                        by_uid.insert(c.uid.clone(), c);
-                    }
-                }
-            } else {
-                excluded_upper_uids.insert(upper);
-                by_uid.retain(|k, _| !k.eq_ignore_ascii_case(&row_uid));
-            }
-        }
+        enforcement::merge_sqlite_portal_rows(
+            rows,
+            solo_ledger_verified,
+            &mut by_uid,
+            &mut excluded_upper_uids,
+        );
     }
+    enforcement::attach_portal_enforcement_badges(&mut by_uid, &rules);
     let edges = collect_portal_edges(
         conn_opt.as_ref(),
         &ns,

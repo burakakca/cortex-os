@@ -358,10 +358,62 @@ fn serialized_adr_health_wire_len(resp: &AdrHealthResponse) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+const MAX_MCP_ADR_HEALTH_BADGES: usize = 256;
+const MAX_BADGE_RULE_ID_BYTES: usize = 128;
+
+fn cap_and_bound_enforcement_badges(resp: &mut AdrHealthResponse, is_cloud_llm: bool, ctx: HostPathSanitizeCtx<'_>) {
+    for badge in &mut resp.report.enforcement_badges {
+        if is_cloud_llm {
+            badge.uid = sanitize_host_paths_for_cloud_llm(&badge.uid, ctx);
+        }
+        badge.uid = cap_text_bytes(&badge.uid, MAX_FINDING_UID_BYTES);
+        badge.badge = cap_text_bytes(&badge.badge, MAX_FINDING_CODE_BYTES);
+        badge.status = cap_text_bytes(&badge.status, MAX_FINDING_CODE_BYTES);
+        for r in &mut badge.enforcing_rules {
+            if is_cloud_llm {
+                *r = sanitize_host_paths_for_cloud_llm(r, ctx);
+            }
+            *r = cap_text_bytes(r, MAX_BADGE_RULE_ID_BYTES);
+        }
+        for r in &mut badge.advisory_rules {
+            if is_cloud_llm {
+                *r = sanitize_host_paths_for_cloud_llm(r, ctx);
+            }
+            *r = cap_text_bytes(r, MAX_BADGE_RULE_ID_BYTES);
+        }
+    }
+    resp.report.enforcement_badges.sort_by(|a, b| a.uid.cmp(&b.uid));
+    if resp.report.enforcement_badges.len() > MAX_MCP_ADR_HEALTH_BADGES {
+        resp.report.enforcement_badges.truncate(MAX_MCP_ADR_HEALTH_BADGES);
+    }
+    if !resp.report.enforcement_badges.is_empty()
+        && serialized_adr_health_wire_len(resp) > MAX_ADR_HEALTH_PAYLOAD_BYTES
+    {
+        let full_badges = std::mem::take(&mut resp.report.enforcement_badges);
+        let mut lo = 0usize;
+        let mut hi = full_badges.len();
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            resp.report.enforcement_badges = full_badges[..mid].to_vec();
+            if serialized_adr_health_wire_len(resp) <= MAX_ADR_HEALTH_PAYLOAD_BYTES {
+                best = mid;
+                lo = mid + 1;
+            } else if mid == 0 {
+                best = 0;
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        resp.report.enforcement_badges = full_badges[..best].to_vec();
+    }
+}
+
 /// Sanitize (`cloud_llm` host paths), defensively sort findings, cap every field UTF-8-safely
 /// (`message <= 2 KiB`, `uid`/`related_uid <= 256 B`, `path <= 512 B`, `code <= 128 B`), and
-/// enforce the bounded findings (`<= 128`) and full wire-frame (`<= 256 KiB`) ceiling while
-/// preserving exact untruncated `report.summary` counts, `report.ok`, and `>= 1` finding.
+/// enforce the bounded findings (`<= 128`), badges (`<= 256`), and full wire-frame (`<= 256 KiB`)
+/// ceiling while preserving exact untruncated `report.summary` counts, `report.ok`, and `>= 1` finding.
 pub(crate) fn finalize_adr_health_response(
     mut resp: AdrHealthResponse,
     is_cloud_llm: bool,
@@ -418,6 +470,8 @@ pub(crate) fn finalize_adr_health_response(
         resp.report.findings.truncate(MAX_MCP_ADR_HEALTH_FINDINGS);
     }
     resp.findings_truncated = resp.report.findings.len() < original_len;
+
+    cap_and_bound_enforcement_badges(&mut resp, is_cloud_llm, ctx);
 
     if resp.report.findings.len() > 1
         && serialized_adr_health_wire_len(&resp) > MAX_ADR_HEALTH_PAYLOAD_BYTES
@@ -756,6 +810,8 @@ mod tests {
                     provisional_adrs: 0,
                     superseded_or_deprecated_adrs: 0,
                     local_only_skipped_adrs: 0,
+                    enforced_in_ci_adrs: 0,
+                    advisory_enforced_adrs: 0,
                     error_count: 1,
                     warning_count: 159,
                     info_count: 0,
@@ -769,6 +825,7 @@ mod tests {
                     db_detail: Some(format!("/Users/bob/.cortex/db {}", "d".repeat(3000))),
                 },
                 findings,
+                enforcement_badges: Vec::new(),
             },
             effective_egress_mode: "cloud_llm".to_string(),
             bound_namespace: "ws:test".to_string(),
@@ -855,5 +912,140 @@ mod tests {
         );
         assert_eq!(unanchored["error"]["code"], JSONRPC_INTERNAL_ERROR);
         assert_eq!(unanchored["error"]["data"]["code"], "ADR_HEALTH_BACKEND_ERROR");
+    }
+
+    #[test]
+    fn finalize_bounds_large_enforcement_badges_under_256kib_even_with_zero_findings() {
+        let mut badges = Vec::new();
+        for i in 0..320 {
+            badges.push(cortex_core::adr_health::AdrEnforcementBadge {
+                uid: format!("ADR-{i:04}"),
+                badge: "Enforced in CI".to_string(),
+                status: "enforced_in_ci".to_string(),
+                enforcing_rules: (0..25)
+                    .map(|j| format!("RULE-{i:04}-{j:02}-{}", "R".repeat(90)))
+                    .collect(),
+                advisory_rules: Vec::new(),
+            });
+        }
+        let resp = AdrHealthResponse {
+            report: AdrHealthReport {
+                ok: true,
+                strict: false,
+                summary: AdrHealthSummary {
+                    docs_adr_present: true,
+                    total_files: 320,
+                    active_sealed_adrs: 320,
+                    provisional_adrs: 0,
+                    superseded_or_deprecated_adrs: 0,
+                    local_only_skipped_adrs: 0,
+                    enforced_in_ci_adrs: 320,
+                    advisory_enforced_adrs: 0,
+                    error_count: 0,
+                    warning_count: 0,
+                    info_count: 0,
+                    db_sync_status: DbSyncStatus::Checked,
+                    scip_status: ScipHealthStatus::Fresh,
+                    git_log_truncated: false,
+                    shallow_repo: false,
+                    scip_detail: None,
+                    scip_timed_out: false,
+                    scip_timeout_cause: None,
+                    db_detail: None,
+                },
+                findings: Vec::new(),
+                enforcement_badges: badges,
+            },
+            effective_egress_mode: "cloud_llm".to_string(),
+            bound_namespace: "ws:test".to_string(),
+            findings_truncated: false,
+            total_findings_before_cap: 0,
+            offline_stateless: false,
+            offline_advisory: None,
+            total_latency_us: 100,
+        };
+        let out = finalize_adr_health_response(
+            resp,
+            true,
+            HostPathSanitizeCtx {
+                cortex_home: None,
+                workspace: None,
+                home_override: None,
+                db_path: None,
+                code_db_path: None,
+            },
+        );
+        assert!(
+            serialized_adr_health_wire_len(&out) <= MAX_ADR_HEALTH_PAYLOAD_BYTES,
+            "large enforcement_badges with 0 findings must stay <= 256 KiB"
+        );
+        assert!(out.report.enforcement_badges.len() <= MAX_MCP_ADR_HEALTH_BADGES);
+        assert_eq!(
+            out.report.summary.enforced_in_ci_adrs, 320,
+            "untruncated summary badge count must be preserved"
+        );
+    }
+
+    #[test]
+    fn finalize_sanitizes_host_paths_inside_enforcement_badge_rule_ids_under_cloud_llm() {
+        let resp = AdrHealthResponse {
+            report: AdrHealthReport {
+                ok: true,
+                strict: false,
+                summary: AdrHealthSummary {
+                    docs_adr_present: true,
+                    total_files: 1,
+                    active_sealed_adrs: 1,
+                    provisional_adrs: 0,
+                    superseded_or_deprecated_adrs: 0,
+                    local_only_skipped_adrs: 0,
+                    enforced_in_ci_adrs: 1,
+                    advisory_enforced_adrs: 0,
+                    error_count: 0,
+                    warning_count: 0,
+                    info_count: 0,
+                    db_sync_status: DbSyncStatus::Checked,
+                    scip_status: ScipHealthStatus::Fresh,
+                    git_log_truncated: false,
+                    shallow_repo: false,
+                    scip_detail: None,
+                    scip_timed_out: false,
+                    scip_timeout_cause: None,
+                    db_detail: None,
+                },
+                findings: Vec::new(),
+                enforcement_badges: vec![cortex_core::adr_health::AdrEnforcementBadge {
+                    uid: "ADR-0001 /Users/bob/repo".to_string(),
+                    badge: "Enforced in CI".to_string(),
+                    status: "enforced_in_ci".to_string(),
+                    enforcing_rules: vec!["RULE:/Users/bob/.cortex/rules/a.yml".to_string()],
+                    advisory_rules: vec!["/Users/bob/repo/rules/b.yml".to_string()],
+                }],
+            },
+            effective_egress_mode: "cloud_llm".to_string(),
+            bound_namespace: "ws:test".to_string(),
+            findings_truncated: false,
+            total_findings_before_cap: 0,
+            offline_stateless: false,
+            offline_advisory: None,
+            total_latency_us: 100,
+        };
+        let out = finalize_adr_health_response(
+            resp,
+            true,
+            HostPathSanitizeCtx {
+                cortex_home: Some(Path::new("/Users/bob/.cortex")),
+                workspace: Some(Path::new("/Users/bob/repo")),
+                home_override: Some(Path::new("/Users/bob")),
+                ..Default::default()
+            },
+        );
+        let b = &out.report.enforcement_badges[0];
+        assert!(!b.uid.contains("/Users/bob"), "{}", b.uid);
+        assert!(b.uid.contains("$WORKSPACE"), "{}", b.uid);
+        assert!(!b.enforcing_rules[0].contains("/Users/bob"), "{}", b.enforcing_rules[0]);
+        assert!(b.enforcing_rules[0].contains("$CORTEX_HOME"), "{}", b.enforcing_rules[0]);
+        assert!(!b.advisory_rules[0].contains("/Users/bob"), "{}", b.advisory_rules[0]);
+        assert!(b.advisory_rules[0].contains("$WORKSPACE"), "{}", b.advisory_rules[0]);
     }
 }

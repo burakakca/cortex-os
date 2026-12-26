@@ -361,6 +361,8 @@ fn run_health_domain(
         "present": rep.summary.docs_adr_present,
         "ok": rep.ok,
         "files_checked": files_checked,
+        "enforced_in_ci_adrs": rep.summary.enforced_in_ci_adrs,
+        "advisory_enforced_adrs": rep.summary.advisory_enforced_adrs,
         "error_count": rep.summary.error_count,
         "warning_count": rep.summary.warning_count,
         "db_sync_status": rep.summary.db_sync_status.as_str(),

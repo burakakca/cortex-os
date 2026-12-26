@@ -14,6 +14,9 @@ use crate::grants::{GrantTier, OperationKind, classify_raw_rel_segments_for_op};
 use crate::maintainers::MaintainersRegistry;
 use crate::path_policy_glob::RepoPathPolicy;
 use crate::policy_ratchet::{PolicyLockfile, verify_policy_lock_nofollow};
+use crate::yaml_rule_severity::{
+    RuleInventoryError, WorkspaceRuleItem, scan_workspace_rule_inventory_nofollow,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
@@ -71,6 +74,7 @@ pub(crate) struct WorkspaceContext {
     pub(crate) external_decision_uids: HashSet<String>,
     pub(crate) external_decision_files: Vec<RawAdrFile>,
     pub(crate) rule_ids: HashSet<String>,
+    pub(crate) rules: Vec<WorkspaceRuleItem>,
     pub(crate) constitution_axiom_ids: HashSet<String>,
     pub(crate) constitution_axioms: Vec<ConstitutionAxiom>,
     pub(crate) tracked_files: Vec<String>,
@@ -373,11 +377,15 @@ pub(crate) fn collect_workspace_context(
     };
 
     let (docs_adr_present, adr_files) = scan_docs_adr_files_nofollow(&canon_ws_root, expected_euid)?;
-    let (external_decision_uids, external_decision_files, ext_sandbox_restricted) =
-        scan_external_decisions_uids_nofollow(&canon_ws_root, expected_euid, strictly_local)?;
+    let ext = scan_external_decisions_uids_nofollow(&canon_ws_root, expected_euid, strictly_local)?;
+    let mut governance_sandbox_restricted = ext.sandbox_restricted;
 
-    let mut governance_sandbox_restricted = ext_sandbox_restricted;
-    let rule_ids = scan_workspace_rule_ids_nofollow(&canon_ws_root, expected_euid, strictly_local)?;
+    let LoadedPolicyAndRules { policy_lock, rules, rule_ids } = load_policy_lock_and_rules_nofollow(
+        &canon_ws_root,
+        expected_euid,
+        strictly_local,
+        &mut governance_sandbox_restricted,
+    )?;
     let (constitution_axiom_ids, constitution_axioms) =
         match Constitution::load_from_workspace(&canon_ws_root) {
             Ok((c, true)) => {
@@ -402,14 +410,6 @@ pub(crate) fn collect_workspace_context(
             Err(_) => (HashSet::new(), Vec::new()),
         };
 
-    let policy_lock = match verify_policy_lock_nofollow(&canon_ws_root) {
-        Ok(l) => l,
-        Err(msg) if is_os_sandbox_eperm_msg(&msg) => {
-            governance_sandbox_restricted = true;
-            None
-        }
-        Err(msg) => return Err(AdrHealthError::Tamper(msg)),
-    };
     let maintainers = match MaintainersRegistry::load_from_workspace_nofollow(&canon_ws_root) {
         Ok(m) => m,
         Err(e) if is_os_sandbox_eperm_io(&e) || is_os_sandbox_eperm_msg(&e.to_string()) => {
@@ -456,9 +456,10 @@ pub(crate) fn collect_workspace_context(
         shallow_repo,
         docs_adr_present,
         adr_files,
-        external_decision_uids,
-        external_decision_files,
+        external_decision_uids: ext.uids,
+        external_decision_files: ext.raw_files,
         rule_ids,
+        rules,
         constitution_axiom_ids,
         constitution_axioms,
         tracked_files,
@@ -528,180 +529,46 @@ pub(crate) fn path_exists_under_ws_nofollow(
     walk_rel_nofollow(canon_ws_root, rel_path, expected_euid, false)
 }
 
-const MAX_RULES_WALK_DEPTH: usize = 8;
-const MAX_RULES_FILES_CAP: usize = 256;
-const MAX_RULE_FILE_BYTES: usize = 256 * 1024;
-
-fn rule_yaml_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Result<Option<&'a str>, ()> {
-    match map.get(serde_yaml::Value::String(key.to_string())) {
-        None | Some(serde_yaml::Value::Null) => Ok(None),
-        Some(serde_yaml::Value::String(s)) => {
-            let t = s.trim();
-            Ok((!t.is_empty()).then_some(t))
-        }
-        Some(_) => Err(()),
-    }
+struct LoadedPolicyAndRules {
+    policy_lock: Option<PolicyLockfile>,
+    rules: Vec<WorkspaceRuleItem>,
+    rule_ids: HashSet<String>,
 }
 
-fn rule_mapping_egress_allowed(
-    map: &serde_yaml::Mapping,
-    inherited_sens: Option<&str>,
-    inherited_epistemic: Option<&str>,
-) -> bool {
-    let Ok(own_sens) = rule_yaml_str_field(map, "sensitivity") else {
-        return false;
-    };
-    let Ok(own_epistemic) = rule_yaml_str_field(map, "epistemic_status") else {
-        return false;
-    };
-    let Ok(own_status) = rule_yaml_str_field(map, "status") else {
-        return false;
-    };
-    let eff_sens = own_sens.or(inherited_sens);
-    let eff_epistemic = own_epistemic.or(own_status).or(inherited_epistemic);
-    let sens_ok = eff_sens.is_some_and(|s| {
-        s.eq_ignore_ascii_case("public") || s.eq_ignore_ascii_case("shareable")
-    });
-    let ep_ok = eff_epistemic.is_some_and(|e| {
-        e.eq_ignore_ascii_case("HUMAN_VERIFIED") || e.eq_ignore_ascii_case("CONSTITUTIONAL")
-    });
-    sens_ok && ep_ok
-}
-
-fn collect_rule_yaml_files_nofollow(
-    dir: &Path,
-    expected_euid: u32,
-    depth: usize,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), AdrHealthError> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| AdrHealthError::UsageOrLimit(format!("read_dir `{}`: {e}", dir.display())))?;
-    let mut children: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-    children.sort();
-    for path in children {
-        let meta = fs::symlink_metadata(&path).map_err(|e| {
-            AdrHealthError::UsageOrLimit(format!("lstat `{}`: {e}", path.display()))
-        })?;
-        if meta.file_type().is_symlink() || meta.uid() != expected_euid {
-            return Err(AdrHealthError::Tamper(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlink or foreign-owned rule path `{}`",
-                path.display()
-            )));
-        }
-        if meta.is_dir() {
-            if depth >= MAX_RULES_WALK_DEPTH {
-                return Err(AdrHealthError::UsageOrLimit(format!(
-                    "`.cortex/rules` recursion depth exceeded {MAX_RULES_WALK_DEPTH}"
-                )));
-            }
-            collect_rule_yaml_files_nofollow(&path, expected_euid, depth + 1, out)?;
-        } else if meta.file_type().is_file() {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") {
-                if out.len() >= MAX_RULES_FILES_CAP {
-                    return Err(AdrHealthError::UsageOrLimit(format!(
-                        "`.cortex/rules` file count exceeded {MAX_RULES_FILES_CAP}"
-                    )));
-                }
-                out.push(path);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Bounded `O_NOFOLLOW` scan of `.cortex/rules/**/*.{yml,yaml}` collecting visible rule IDs
-/// while enforcing fail-closed document-level and per-rule `sensitivity` + `epistemic_status`
-/// filtering under non-`strictly_local` egress (`ADR-20261222-BD73E9` §4.3).
-fn scan_workspace_rule_ids_nofollow(
+fn load_policy_lock_and_rules_nofollow(
     canon_ws_root: &Path,
     expected_euid: u32,
     strictly_local: bool,
-) -> Result<HashSet<String>, AdrHealthError> {
-    let mut cur = canon_ws_root.to_path_buf();
-    for seg in [".cortex", "rules"] {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
-            Err(e) if is_os_sandbox_eperm_io(&e) => return Ok(HashSet::new()),
-            Err(e) => {
-                return Err(AdrHealthError::UsageOrLimit(format!(
-                    "failed inspecting `{}`: {e}",
-                    cur.display()
-                )));
-            }
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != expected_euid {
-                    return Err(AdrHealthError::Tamper(format!(
-                        "POLICY_TAMPER_DETECTED: refusing symlink/non-dir/foreign-owned `{}`",
-                        cur.display()
-                    )));
-                }
-            }
+    governance_sandbox_restricted: &mut bool,
+) -> Result<LoadedPolicyAndRules, AdrHealthError> {
+    let policy_lock = match verify_policy_lock_nofollow(canon_ws_root) {
+        Ok(l) => l,
+        Err(msg) if is_os_sandbox_eperm_msg(&msg) => {
+            *governance_sandbox_restricted = true;
+            None
         }
-    }
-    let mut paths = Vec::new();
-    collect_rule_yaml_files_nofollow(&cur, expected_euid, 0, &mut paths)?;
-    let mut ids = HashSet::new();
-    for path in paths {
-        let Ok(mut f) = crate::fs_safe::open_read_nofollow(&path) else {
-            continue;
-        };
-        let Ok(meta) = f.metadata() else { continue };
-        if !meta.file_type().is_file()
-            || meta.uid() != expected_euid
-            || meta.len() > MAX_RULE_FILE_BYTES as u64
-        {
-            continue;
+        Err(msg) => return Err(AdrHealthError::Tamper(msg)),
+    };
+    let rules = match scan_workspace_rule_inventory_nofollow(
+        canon_ws_root,
+        expected_euid,
+        strictly_local,
+        policy_lock.as_ref(),
+    ) {
+        Ok(list) => list,
+        Err(RuleInventoryError::SandboxRestricted) => {
+            *governance_sandbox_restricted = true;
+            Vec::new()
         }
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_RULE_FILE_BYTES) + 1);
-        if (&mut f).take((MAX_RULE_FILE_BYTES + 1) as u64).read_to_end(&mut buf).is_err()
-            || buf.len() > MAX_RULE_FILE_BYTES
-        {
-            continue;
+        Err(RuleInventoryError::Tamper(msg)) => return Err(AdrHealthError::Tamper(msg)),
+        Err(RuleInventoryError::LimitExceeded(msg) | RuleInventoryError::Io(msg)) => {
+            return Err(AdrHealthError::UsageOrLimit(msg));
         }
-        let Ok(raw) = String::from_utf8(buf) else { continue };
-        for doc in serde_yaml::Deserializer::from_str(&raw) {
-            let Ok(val) = serde::Deserialize::deserialize(doc) else { continue };
-            let Some(map) = serde_yaml::Value::as_mapping(&val) else { continue };
-            if let Some(seq) = map
-                .get(serde_yaml::Value::String("rules".to_string()))
-                .and_then(serde_yaml::Value::as_sequence)
-            {
-                let (doc_sens, doc_ep) = if strictly_local {
-                    (None, None)
-                } else {
-                    let Ok(s_opt) = rule_yaml_str_field(map, "sensitivity") else { continue };
-                    let Ok(e_opt) = rule_yaml_str_field(map, "epistemic_status") else { continue };
-                    let Ok(st_opt) = rule_yaml_str_field(map, "status") else { continue };
-                    let ep_opt = e_opt.or(st_opt);
-                    if s_opt.is_some_and(|s| {
-                        !s.eq_ignore_ascii_case("public") && !s.eq_ignore_ascii_case("shareable")
-                    }) {
-                        continue;
-                    }
-                    if ep_opt.is_some_and(|e| {
-                        !e.eq_ignore_ascii_case("HUMAN_VERIFIED")
-                            && !e.eq_ignore_ascii_case("CONSTITUTIONAL")
-                    }) {
-                        continue;
-                    }
-                    (s_opt, ep_opt)
-                };
-                for item in seq {
-                    if let Some(m) = item.as_mapping()
-                        && (strictly_local || rule_mapping_egress_allowed(m, doc_sens, doc_ep))
-                        && let Ok(Some(id)) = rule_yaml_str_field(m, "id")
-                    {
-                        ids.insert(id.to_string());
-                    }
-                }
-            } else if (strictly_local || rule_mapping_egress_allowed(map, None, None))
-                && let Ok(Some(id)) = rule_yaml_str_field(map, "id")
-            {
-                ids.insert(id.to_string());
-            }
-        }
-    }
-    Ok(ids)
+    };
+    let rule_ids = rules.iter().map(|r| r.id.clone()).collect();
+    Ok(LoadedPolicyAndRules {
+        policy_lock,
+        rules,
+        rule_ids,
+    })
 }

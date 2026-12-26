@@ -417,7 +417,9 @@ fn depends_on_supersede_conflict_lint_cycles_and_adr_site_badges_with_axioms() {
     .unwrap();
     assert_eq!(run_adr_lint_impl(ws.join("docs/adr"), false), ExitCode::from(EXIT_OK));
 
-    // 3a. Solo unverified Markdown-only portal preserves H11 anti-forgery (0 unverified solo ADRs).
+    // 3a. Solo stateless Markdown-only portal preserves H11 anti-forgery: stamped `docs/adr/`
+    //     entries emit strictly as `UNVERIFIED_STAMP_ONLY` / `UNVERIFIED` (never `HUMAN_VERIFIED`),
+    //     emit zero unverified Markdown graph edges, and still exclude `local_only` `ADR-PRIV-3`.
     let site_unverified = ws.join("site-solo-md");
     assert_eq!(
         run_adr_site_cli_impl(site_unverified.clone(), Some(ws.to_path_buf()), None, false),
@@ -425,7 +427,20 @@ fn depends_on_supersede_conflict_lint_cycles_and_adr_site_badges_with_axioms() {
     );
     let unverified_json: Value =
         serde_json::from_str(&fs::read_to_string(site_unverified.join("portal-data.json")).unwrap()).unwrap();
-    assert_eq!(unverified_json["adrs"].as_array().unwrap().len(), 0);
+    let unverified_adrs = unverified_json["adrs"].as_array().unwrap();
+    assert_eq!(unverified_adrs.len(), 2, "{unverified_adrs:?}");
+    assert!(
+        unverified_adrs.iter().all(|a| {
+            a["epistemic_status"] == "UNVERIFIED_STAMP_ONLY"
+                && a["stage_status"] == "UNVERIFIED"
+                && a["uid"] != "ADR-PRIV-3"
+        }),
+        "stateless solo portal must badge stamped docs/adr entries as UNVERIFIED_STAMP_ONLY: {unverified_adrs:?}"
+    );
+    assert!(
+        unverified_json["edges"].as_array().unwrap().is_empty(),
+        "unverified solo Markdown must not synthesize graph edges"
+    );
 
     // 3b. SQLite-backed solo portal surfaces `Depends on: ADR-CYC-2, AX-001` & `Depended on by: ADR-CYC-1`,
     //     while H12 excludes `ADR-PRIV-3`.

@@ -313,6 +313,23 @@ fn early_reject_report(
     }
 }
 
+fn compile_sanitized_blind_draft_yaml(
+    raw_yaml: &str,
+    globals: &GlobalRules<SupportLang>,
+) -> Result<(ast_grep_config::RuleConfig<SupportLang>, Option<serde_yaml::Value>), String> {
+    let (sanitized_yaml, sanitized_docs) =
+        crate::yaml_rule_severity::prepare_ast_grep_yaml_from_str(raw_yaml, "draft.rule_yaml")?;
+    let mut cfgs = from_yaml_string::<SupportLang>(&sanitized_yaml, globals)
+        .map_err(|e| format!("invalid draft ast-grep rule_yaml: {e}"))?;
+    if cfgs.len() != 1 {
+        return Err(format!(
+            "draft rule_yaml must define exactly 1 ast-grep rule (found {})",
+            cfgs.len()
+        ));
+    }
+    Ok((cfgs.remove(0), sanitized_docs.into_iter().next()))
+}
+
 /// Verify a Blind Dual-Agent `ast-grep` synthesis submission strictly in-process (`EXO-V33-03`):
 /// 1. Distinct non-empty `producer_agent_id` and `blind_tester_agent_id`.
 /// 2. Pattern-blind `blind_rule_description` (no `$METAVAR` / `$$$` or raw `pattern:` leakage).
@@ -382,32 +399,20 @@ pub fn verify_blind_dual_agent_synthesis(
     }
 
     let globals = GlobalRules::<SupportLang>::default();
-    let cfgs = match from_yaml_string::<SupportLang>(&draft.rule_yaml, &globals) {
-        Ok(c) if c.len() == 1 => c,
-        Ok(c) => {
-            reasons.push(format!(
-                "draft rule_yaml must define exactly 1 ast-grep rule (found {})",
-                c.len()
-            ));
-            return early_reject_report(
-                pattern_blindness_verified,
-                suite,
-                clean_repo_files.len(),
-                reasons,
-            );
-        }
-        Err(e) => {
-            reasons.push(format!("invalid draft ast-grep rule_yaml: {e}"));
-            return early_reject_report(
-                pattern_blindness_verified,
-                suite,
-                clean_repo_files.len(),
-                reasons,
-            );
-        }
-    };
-
-    let cfg = &cfgs[0];
+    let (cfg, sanitized_first_doc) =
+        match compile_sanitized_blind_draft_yaml(&draft.rule_yaml, &globals) {
+            Ok(res) => res,
+            Err(msg) => {
+                reasons.push(msg);
+                return early_reject_report(
+                    pattern_blindness_verified,
+                    suite,
+                    clean_repo_files.len(),
+                    reasons,
+                );
+            }
+        };
+    let cfg = &cfg;
     let rule_id = cfg.id.clone();
     let language_str = format!("{:?}", cfg.language);
     if let Err(slug_err) = sanitize_synthesized_rule_slug(&rule_id) {
@@ -510,8 +515,8 @@ pub fn verify_blind_dual_agent_synthesis(
     };
 
     let tsx_draft_cfg = if cfg.language == SupportLang::TypeScript {
-        match first_doc {
-            Some(Ok(v)) => {
+        match sanitized_first_doc.as_ref() {
+            Some(v) => {
                 match compile_tsx_variant_from_doc_val(v, &globals, &rule_id, "draft.rule_yaml") {
                     Ok(tsx_cfg) => Some(tsx_cfg),
                     Err(msg) => {
@@ -519,12 +524,6 @@ pub fn verify_blind_dual_agent_synthesis(
                         None
                     }
                 }
-            }
-            Some(Err(e)) => {
-                reasons.push(format!(
-                    "failed compiling TSX variant for TypeScript rule '{rule_id}' in 'draft.rule_yaml': {e}"
-                ));
-                None
             }
             None => {
                 reasons.push(format!(

@@ -320,6 +320,7 @@ fn p1_scip_multi_shard_merge_and_single_graph_eval() {
         follow_implementations: true,
         max_hops: 5,
         edge_kinds: Vec::new(),
+        enforces: Vec::new(),
     }];
 
     let empty_sources = BTreeMap::new();
@@ -701,6 +702,7 @@ fn bench_03_scip_multi_shard_reverse_cone_scale() {
         follow_implementations: true,
         max_hops: 5,
         edge_kinds: Vec::new(),
+        enforces: Vec::new(),
     }];
     let empty = BTreeMap::new();
     let mut changed = BTreeSet::new();

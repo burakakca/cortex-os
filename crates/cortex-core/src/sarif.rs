@@ -725,6 +725,7 @@ mod tests {
             follow_implementations: true,
             max_hops: 4,
             edge_kinds: Vec::new(),
+            enforces: Vec::new(),
         }];
 
         let mut meta = collect_tier1_sarif_rule_metadata(&yaml_rules);
@@ -1225,6 +1226,7 @@ mod tests {
             follow_implementations: true,
             max_hops: 5,
             edge_kinds: vec![],
+            enforces: vec![],
         }]);
         let log_with_meta = build_combined_sarif_log_with_metadata(
             "cortex-ci-tier2",

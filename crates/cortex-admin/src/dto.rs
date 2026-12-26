@@ -2,15 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use cortex_core::fs_safe::{read_to_string_nofollow, verify_dir_chain_nofollow};
-use cortex_core::{TokenStatsSummary, TokenSurfaceBreakdown};
+use cortex_core::fs_safe::verify_dir_chain_nofollow;
+use cortex_core::yaml_rule_severity::scan_workspace_rule_inventory_nofollow_current_euid;
+use cortex_core::{TokenStatsSummary, TokenSurfaceBreakdown, verify_policy_lock_nofollow};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
-
-const MAX_RULE_FILE_BYTES: usize = 256 * 1024;
-const MAX_RULES_WALK_DEPTH: usize = 8;
-const MAX_RULES_FILES_CAP: usize = 512;
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminOverviewSnapshot {
@@ -80,6 +77,8 @@ pub struct AdminRuleItem {
     pub severity: String,
     pub source_path: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforces: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,199 +151,34 @@ pub struct AdminShadowCandidateItem {
     pub excerpt: String,
 }
 
-pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> anyhow::Result<String> {
-    read_to_string_nofollow(path, max_bytes).map_err(Into::into)
-}
-
-fn yaml_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Result<Option<&'a str>, ()> {
-    let Some(val) = map.get(serde_yaml::Value::String(key.to_string())) else {
-        return Ok(None);
-    };
-    let Some(s) = val.as_str() else {
-        return Err(());
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed))
-    }
-}
-
-fn is_egress_visible_sensitivity(s: &str) -> bool {
-    matches!(s.trim().to_ascii_lowercase().as_str(), "public" | "shareable")
-}
-
-fn is_egress_visible_epistemic(s: &str) -> bool {
-    matches!(
-        s.trim().to_ascii_uppercase().as_str(),
-        "HUMAN_VERIFIED" | "CONSTITUTIONAL"
-    )
-}
-
-fn mapping_egress_allowed(
-    map: &serde_yaml::Mapping,
-    inherited_sens: Option<&str>,
-    inherited_epistemic: Option<&str>,
-) -> bool {
-    let Ok(own_sens) = yaml_str_field(map, "sensitivity") else {
-        return false;
-    };
-    let Ok(own_epistemic) = yaml_str_field(map, "epistemic_status") else {
-        return false;
-    };
-    let Ok(own_status) = yaml_str_field(map, "status") else {
-        return false;
-    };
-    let eff_sens = own_sens.or(inherited_sens);
-    let eff_epistemic = own_epistemic.or(own_status).or(inherited_epistemic);
-    eff_sens.is_some_and(is_egress_visible_sensitivity)
-        && eff_epistemic.is_some_and(is_egress_visible_epistemic)
-}
-
-fn collect_rule_yaml_paths_recursive(
-    cur_dir: &Path,
-    depth: usize,
-    paths: &mut Vec<PathBuf>,
-) -> anyhow::Result<()> {
-    let mut children = Vec::new();
-    for entry in fs::read_dir(cur_dir)? {
-        children.push(entry?.path());
-    }
-    children.sort();
-
-    for path in children {
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked rule path: {}",
-                path.display()
-            );
-        }
-        if meta.is_dir() {
-            if depth >= MAX_RULES_WALK_DEPTH {
-                anyhow::bail!(
-                    "POLICY_TAMPER_DETECTED: `.cortex/rules` recursion depth exceeds {MAX_RULES_WALK_DEPTH} at {}",
-                    path.display()
-                );
-            }
-            collect_rule_yaml_paths_recursive(&path, depth + 1, paths)?;
-            continue;
-        }
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !ext.eq_ignore_ascii_case("yml") && !ext.eq_ignore_ascii_case("yaml") {
-            continue;
-        }
-        if paths.len() >= MAX_RULES_FILES_CAP {
-            anyhow::bail!(
-                "POLICY_TAMPER_DETECTED: `.cortex/rules` file count exceeds {MAX_RULES_FILES_CAP} cap at {}",
-                path.display()
-            );
-        }
-        paths.push(path);
-    }
-    Ok(())
-}
-
 pub(crate) fn list_rules_nofollow(
     ws: &Path,
     include_local_and_provisional: bool,
 ) -> anyhow::Result<Vec<AdminRuleItem>> {
-    let Some(rules_dir) = verify_dir_chain_nofollow(ws, &[".cortex", "rules"])? else {
-        return Ok(Vec::new());
-    };
-
-    let mut paths = Vec::new();
-    collect_rule_yaml_paths_recursive(&rules_dir, 0, &mut paths)?;
-    paths.sort();
-
-    let mut items = Vec::new();
-    for path in paths {
-        let raw = read_regular_nofollow(&path, MAX_RULE_FILE_BYTES)?;
-        let rel = path
-            .strip_prefix(ws)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        for doc in serde_yaml::Deserializer::from_str(&raw) {
-            let Ok(val) = serde::Deserialize::deserialize(doc) else {
-                continue;
-            };
-            let Some(map) = serde_yaml::Value::as_mapping(&val) else {
-                continue;
-            };
-            if let Some(seq) = map
-                .get(serde_yaml::Value::String("rules".to_string()))
-                .and_then(serde_yaml::Value::as_sequence)
-            {
-                let (doc_sens, doc_epistemic) = if include_local_and_provisional {
-                    (None, None)
-                } else {
-                    let Ok(s_opt) = yaml_str_field(map, "sensitivity") else {
-                        continue;
-                    };
-                    let Ok(e_opt) = yaml_str_field(map, "epistemic_status") else {
-                        continue;
-                    };
-                    let Ok(st_opt) = yaml_str_field(map, "status") else {
-                        continue;
-                    };
-                    let ep_opt = e_opt.or(st_opt);
-                    if s_opt.is_some_and(|s| !is_egress_visible_sensitivity(s)) {
-                        continue;
-                    }
-                    if ep_opt.is_some_and(|e| !is_egress_visible_epistemic(e)) {
-                        continue;
-                    }
-                    (s_opt, ep_opt)
-                };
-                for item in seq {
-                    if let Some(m) = item.as_mapping() {
-                        if !include_local_and_provisional
-                            && !mapping_egress_allowed(m, doc_sens, doc_epistemic)
-                        {
-                            continue;
-                        }
-                        push_rule_mapping(m, &rel, &mut items);
-                    }
-                }
-            } else {
-                if !include_local_and_provisional && !mapping_egress_allowed(map, None, None) {
-                    continue;
-                }
-                push_rule_mapping(map, &rel, &mut items);
-            }
+    let policy_lock = verify_policy_lock_nofollow(ws).map_err(|msg| {
+        if msg.contains("POLICY_TAMPER_DETECTED") {
+            anyhow::anyhow!("{msg}")
+        } else {
+            anyhow::anyhow!("POLICY_TAMPER_DETECTED: {msg}")
         }
-    }
-    Ok(items)
-}
-
-fn push_rule_mapping(map: &serde_yaml::Mapping, rel_path: &str, out: &mut Vec<AdminRuleItem>) {
-    let str_key = |k: &str| {
-        map.get(serde_yaml::Value::String(k.to_string()))
-            .and_then(serde_yaml::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
-    let Some(id) = str_key("id") else {
-        return;
-    };
-    let kind = str_key("type").unwrap_or_else(|| "ast_grep".to_string());
-    let severity = str_key("severity").unwrap_or_else(|| "warning".to_string());
-    let summary = str_key("message")
-        .or_else(|| str_key("description"))
-        .unwrap_or_else(|| format!("{kind} rule {id}"));
-    out.push(AdminRuleItem {
-        id,
-        kind,
-        severity,
-        source_path: rel_path.to_string(),
-        summary,
-    });
+    })?;
+    let items = scan_workspace_rule_inventory_nofollow_current_euid(
+        ws,
+        include_local_and_provisional,
+        policy_lock.as_ref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(items
+        .into_iter()
+        .map(|r| AdminRuleItem {
+            id: r.id,
+            kind: r.kind,
+            severity: r.severity,
+            source_path: r.source_path,
+            summary: r.summary,
+            enforces: r.enforces,
+        })
+        .collect())
 }
 
 pub(crate) fn count_workspace_adrs(ws: &Path) -> usize {
@@ -373,6 +207,10 @@ pub(crate) fn count_workspace_adrs(ws: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cortex_core::yaml_rule_severity::{
+        MAX_RULE_INVENTORY_FILES_CAP as MAX_RULES_FILES_CAP,
+        MAX_RULE_INVENTORY_WALK_DEPTH as MAX_RULES_WALK_DEPTH,
+    };
     use std::os::unix::fs::symlink;
 
     #[test]

@@ -55,10 +55,29 @@ pub(crate) struct DbSyncOutcome {
     pub(crate) detail: Option<String>,
     pub(crate) known_db_uids: HashSet<String>,
     pub(crate) eligible_depends_on_db_uids: HashSet<String>,
+    pub(crate) eligible_decision_uid_by_upper: HashMap<String, String>,
+    pub(crate) provisional_db_uids: HashSet<String>,
     pub(crate) deprecated_or_archived_uids: HashSet<String>,
     pub(crate) db_last_reviewed_by_upper: HashMap<String, String>,
     pub(crate) db_contested_uids: HashSet<String>,
     pub(crate) findings: Vec<AdrHealthFinding>,
+}
+
+impl DbSyncOutcome {
+    fn empty(status: DbSyncStatus, detail: Option<String>) -> Self {
+        Self {
+            status,
+            detail,
+            known_db_uids: HashSet::new(),
+            eligible_depends_on_db_uids: HashSet::new(),
+            eligible_decision_uid_by_upper: HashMap::new(),
+            provisional_db_uids: HashSet::new(),
+            deprecated_or_archived_uids: HashSet::new(),
+            db_last_reviewed_by_upper: HashMap::new(),
+            db_contested_uids: HashSet::new(),
+            findings: Vec::new(),
+        }
+    }
 }
 
 fn parse_reversibility(raw: &str) -> Option<Reversibility> {
@@ -266,6 +285,8 @@ struct LoadedVisibleDbNodes {
     nodes_by_upper: HashMap<String, VisibleDbNode>,
     known_db_uids: HashSet<String>,
     eligible_depends_on_db_uids: HashSet<String>,
+    eligible_decision_uid_by_upper: HashMap<String, String>,
+    provisional_db_uids: HashSet<String>,
     deprecated_or_archived_uids: HashSet<String>,
 }
 
@@ -277,6 +298,8 @@ fn load_visible_db_nodes(
     let mut nodes_by_upper: HashMap<String, VisibleDbNode> = HashMap::new();
     let mut known_db_uids = HashSet::new();
     let mut eligible_depends_on_db_uids = HashSet::new();
+    let mut eligible_decision_uid_by_upper = HashMap::new();
+    let mut provisional_db_uids = HashSet::new();
     let mut deprecated_or_archived_uids = HashSet::new();
 
     let mut stmt = conn
@@ -309,17 +332,23 @@ fn load_visible_db_nodes(
         ) {
             deprecated_or_archived_uids.insert(upper.clone());
         }
+        let nt_upper = node_type.trim().to_ascii_uppercase();
         if parsed_stage == Some(StageStatus::Active)
             && matches!(
                 parsed_epi,
                 Some(EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional)
             )
-            && matches!(
-                node_type.trim().to_ascii_uppercase().as_str(),
-                "DECISION" | "AXIOM"
-            )
+            && matches!(nt_upper.as_str(), "DECISION" | "AXIOM")
         {
             eligible_depends_on_db_uids.insert(upper.clone());
+            if nt_upper == "DECISION" {
+                eligible_decision_uid_by_upper.insert(upper.clone(), uid.clone());
+            }
+        } else if parsed_stage == Some(StageStatus::Active)
+            && parsed_epi == Some(EpistemicStatus::Provisional)
+            && nt_upper == "DECISION"
+        {
+            provisional_db_uids.insert(upper.clone());
         }
         known_db_uids.insert(upper.clone());
         nodes_by_upper.insert(
@@ -339,6 +368,8 @@ fn load_visible_db_nodes(
         nodes_by_upper,
         known_db_uids,
         eligible_depends_on_db_uids,
+        eligible_decision_uid_by_upper,
+        provisional_db_uids,
         deprecated_or_archived_uids,
     })
 }
@@ -349,16 +380,7 @@ pub(crate) fn inspect_db_sync_and_superseded(
     ledger_deprecated_uids: &HashSet<String>,
     config: &AdrHealthConfig,
 ) -> Result<DbSyncOutcome, AdrHealthError> {
-    let empty_outcome = |status: DbSyncStatus, detail: Option<String>| DbSyncOutcome {
-        status,
-        detail,
-        known_db_uids: HashSet::new(),
-        eligible_depends_on_db_uids: HashSet::new(),
-        deprecated_or_archived_uids: HashSet::new(),
-        db_last_reviewed_by_upper: HashMap::new(),
-        db_contested_uids: HashSet::new(),
-        findings: Vec::new(),
-    };
+    let empty_outcome = DbSyncOutcome::empty;
     let Some(db_path) = config.db_path.as_deref() else {
         return Ok(empty_outcome(DbSyncStatus::Absent, None));
     };
@@ -402,6 +424,8 @@ pub(crate) fn inspect_db_sync_and_superseded(
         nodes_by_upper,
         known_db_uids,
         eligible_depends_on_db_uids,
+        eligible_decision_uid_by_upper,
+        provisional_db_uids,
         deprecated_or_archived_uids,
     } = match load_visible_db_nodes(&conn, &config.namespace, egress) {
         Ok(loaded) => loaded,
@@ -562,6 +586,8 @@ pub(crate) fn inspect_db_sync_and_superseded(
         detail: edges_note,
         known_db_uids,
         eligible_depends_on_db_uids,
+        eligible_decision_uid_by_upper,
+        provisional_db_uids,
         deprecated_or_archived_uids,
         db_last_reviewed_by_upper,
         db_contested_uids,

@@ -2,6 +2,8 @@
 id: "AX-001-RAW-SQL-BAN"
 axiom_ref: "AX-001"
 tier: 1
+sensitivity: public
+epistemic_status: HUMAN_VERIFIED
 rules:
   - id: "AX-001-RAW-SQL-TS"
     language: "TypeScript"

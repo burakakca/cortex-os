@@ -176,6 +176,16 @@ pub(super) fn apply_verified_lifecycle_ledger_to_portal(
         };
 
         if !verified {
+            // Unpinned stateless solo portal: `_cortex/adr_lifecycle.json` is Tier-1 protected;
+            // apply `status: deprecated` strictly monotonically to suppress `UNVERIFIED_STAMP_ONLY`
+            // solo Markdown items without modifying `blocked_uids`, SQLite-verified rows, or
+            // applying `Active` badges.
+            if maintainers_opt.is_none() && entry.status == AdrLifecycleStatus::Deprecated {
+                out.retain(|item| {
+                    !(item.epistemic_status == "UNVERIFIED_STAMP_ONLY"
+                        && item.uid.eq_ignore_ascii_case(entry_uid))
+                });
+            }
             continue;
         }
         if entry.status == AdrLifecycleStatus::Deprecated {

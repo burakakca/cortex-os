@@ -37,6 +37,35 @@ fn fallback_fixture_path_for_lang(lang: SupportLang) -> &'static str {
     }
 }
 
+fn validate_pack_rule_ast_yaml(rule: &PackAstRule, expected_lang: SupportLang, errors: &mut Vec<String>) {
+    let sanitized_yaml = match crate::yaml_rule_severity::prepare_ast_grep_yaml_from_str(&rule.yaml, &rule.id) {
+        Ok((yaml, _)) => yaml,
+        Err(e) => {
+            errors.push(e);
+            return;
+        }
+    };
+    match from_yaml_string::<SupportLang>(&sanitized_yaml, &GlobalRules::default()) {
+        Ok(cfgs) if cfgs.len() == 1 => {
+            if cfgs[0].id != rule.id {
+                errors.push(format!(
+                    "rule `{}` id disagrees with YAML id `{}`",
+                    rule.id, cfgs[0].id
+                ));
+            }
+            if cfgs[0].language != expected_lang {
+                errors.push(format!("rule `{}` language disagrees with YAML language", rule.id));
+            }
+        }
+        Ok(cfgs) => errors.push(format!(
+            "rule `{}` must define 1 ast-grep rule (got {})",
+            rule.id,
+            cfgs.len()
+        )),
+        Err(e) => errors.push(format!("rule `{}` invalid ast-grep YAML: {e}", rule.id)),
+    }
+}
+
 fn evaluate_single_pack_rule(rule: &PackAstRule) -> RuleEvalSummary {
     let mut errors = Vec::new();
     let fail = |errors: Vec<String>| RuleEvalSummary {
@@ -77,28 +106,7 @@ fn evaluate_single_pack_rule(rule: &PackAstRule) -> RuleEvalSummary {
         }
         Err(e) => errors.push(e),
     }
-    match from_yaml_string::<SupportLang>(&rule.yaml, &GlobalRules::default()) {
-        Ok(cfgs) if cfgs.len() == 1 => {
-            if cfgs[0].id != rule.id {
-                errors.push(format!(
-                    "rule `{}` id disagrees with YAML id `{}`",
-                    rule.id, cfgs[0].id
-                ));
-            }
-            if cfgs[0].language != expected_lang {
-                errors.push(format!(
-                    "rule `{}` language disagrees with YAML language",
-                    rule.id
-                ));
-            }
-        }
-        Ok(cfgs) => errors.push(format!(
-            "rule `{}` must define 1 ast-grep rule (got {})",
-            rule.id,
-            cfgs.len()
-        )),
-        Err(e) => errors.push(format!("rule `{}` invalid ast-grep YAML: {e}", rule.id)),
-    }
+    validate_pack_rule_ast_yaml(rule, expected_lang, &mut errors);
     let compiled = match load_ast_rules_from_yaml_str(&rule.yaml, &rule.id) {
         Ok(c) if c.len() == 1 => c,
         Ok(c) => {

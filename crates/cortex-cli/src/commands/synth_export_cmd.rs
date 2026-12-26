@@ -63,11 +63,18 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn render_exported_rule_scaffold(uid: &str, slug: &str, title: &str, body: &str) -> String {
+fn render_exported_rule_scaffold(
+    uid: &str,
+    slug: &str,
+    title: &str,
+    body: &str,
+    sensitivity: cortex_core::Sensitivity,
+) -> String {
     let msg_json = serde_json::to_string(&format!("{title}: {}", body.trim()))
         .unwrap_or_else(|_| "\"Exported CORTEX-OS rule\"".to_string());
     format!(
-        "# Exported from verified CORTEX-OS node `{uid}`\nid: {slug}\nlanguage: Rust\nseverity: off\nmessage: {msg_json}\nrule:\n  pattern: \"cortex_rule_placeholder_replace_me()\"\n"
+        "# Exported from verified CORTEX-OS node `{uid}`\nid: {slug}\nlanguage: Rust\nseverity: off\nepistemic_status: PROVISIONAL\nsensitivity: {}\nmessage: {msg_json}\nrule:\n  pattern: \"cortex_rule_placeholder_replace_me()\"\n",
+        sensitivity.as_str()
     )
 }
 
@@ -239,7 +246,7 @@ pub fn run_export_rule_cli(args: ExportRuleArgs) -> ExitCode {
     } else if body_is_policy_yaml {
         node.body.clone()
     } else {
-        render_exported_rule_scaffold(&node.uid, &slug, &node.title, &node.body)
+        render_exported_rule_scaffold(&node.uid, &slug, &node.title, &node.body, node.sensitivity)
     };
 
     if let Err(e) = write_regular_nofollow(&dest, content.as_bytes()) {
@@ -470,6 +477,7 @@ must_reach_any:
             "rule-demo-1",
             "No direct legacy calls",
             "Use the bound query helper instead.",
+            cortex_core::Sensitivity::Shareable,
         );
         assert!(
             !scaffold.contains("$CORTEX_RULE_PLACEHOLDER"),
@@ -477,6 +485,8 @@ must_reach_any:
         );
         assert!(scaffold.contains("cortex_rule_placeholder_replace_me()"));
         assert!(scaffold.contains("severity: off"));
+        assert!(scaffold.contains("epistemic_status: PROVISIONAL"));
+        assert!(scaffold.contains("sensitivity: shareable"));
 
         // Even if an operator flips `severity: off` -> `severity: error`, the scaffold must
         // compile cleanly and produce 0 false positives on normal Rust code!

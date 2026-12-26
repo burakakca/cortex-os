@@ -138,6 +138,7 @@ fn is_scip_assertion_mapping(map: &serde_yaml::Mapping) -> bool {
 
 fn validate_single_ast_rule_metadata(
     doc_val: &serde_yaml::Value,
+    inherited_enforces: Option<&[String]>,
     source_hint: &str,
     loaded_sevs: &mut BTreeMap<String, String>,
 ) -> Result<(), (u8, String)> {
@@ -147,6 +148,12 @@ fn validate_single_ast_rule_metadata(
             format!("invalid policy YAML `{source_hint}`: expected mapping"),
         ));
     };
+    let _ = cortex_core::yaml_rule_severity::resolve_rule_enforces(
+        map,
+        inherited_enforces,
+        source_hint,
+    )
+    .map_err(|e| (CORTEX_ERR_SHALLOW_REPO, e))?;
     if is_scip_assertion_mapping(map) {
         return Ok(());
     }
@@ -287,22 +294,30 @@ pub(crate) fn validate_clean_tree_rules_metadata_from_git(
             if val.is_null() {
                 continue;
             }
-            if let Some(seq) = val
-                .as_mapping()
-                .and_then(|m| m.get(serde_yaml::Value::String("rules".to_string())))
-                .and_then(|v| v.as_sequence())
+            if let Some(map) = val.as_mapping()
+                && let Some(seq) = map
+                    .get(serde_yaml::Value::String("rules".to_string()))
+                    .and_then(|v| v.as_sequence())
             {
+                let wrapper_enforces =
+                    cortex_core::yaml_rule_severity::parse_rule_enforces_field(map, &hint)
+                        .map_err(|e| (CORTEX_ERR_SHALLOW_REPO, e))?;
                 for item in seq {
                     if item.as_mapping().is_some_and(is_scip_assertion_mapping) {
                         has_scip_doc = true;
                     } else {
-                        validate_single_ast_rule_metadata(item, &hint, &mut loaded_sevs)?;
+                        validate_single_ast_rule_metadata(
+                            item,
+                            wrapper_enforces.as_deref(),
+                            &hint,
+                            &mut loaded_sevs,
+                        )?;
                     }
                 }
             } else if val.as_mapping().is_some_and(is_scip_assertion_mapping) {
                 has_scip_doc = true;
             } else {
-                validate_single_ast_rule_metadata(&val, &hint, &mut loaded_sevs)?;
+                validate_single_ast_rule_metadata(&val, None, &hint, &mut loaded_sevs)?;
             }
         }
         if has_scip_doc {
