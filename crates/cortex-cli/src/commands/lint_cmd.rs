@@ -371,7 +371,50 @@ fn render_lint_human(report: &LintReport, mode: OutputMode) {
     if report.diagnostics.is_empty() {
         return;
     }
+    render_lint_grouped_files(report, &mode);
+}
 
+fn strip_redundant_diag_prefix<'a>(file: &str, line: Option<usize>, message: &'a str) -> &'a str {
+    let trimmed = message.trim_start();
+    let basename = Path::new(file)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file);
+    let mut candidates: Vec<String> = Vec::with_capacity(6);
+    if let Some(l) = line {
+        candidates.push(format!("{file}:{l}: "));
+        candidates.push(format!("{file}:{l}:"));
+        if basename != file {
+            candidates.push(format!("{basename}:{l}: "));
+            candidates.push(format!("{basename}:{l}:"));
+        }
+    }
+    candidates.push(format!("{file}: "));
+    if basename != file {
+        candidates.push(format!("{basename}: "));
+    }
+    for prefix in &candidates {
+        if let Some(rest) = trimmed.strip_prefix(prefix.as_str()) {
+            let cleaned = rest.trim_start();
+            return if cleaned.is_empty() { trimmed } else { cleaned };
+        }
+    }
+    trimmed
+}
+
+fn format_lint_diagnostic_line(d: &LintDiagnostic, mode: &OutputMode) -> String {
+    let sev_tag = match d.severity.as_str() {
+        "error" => mode.red("ERROR"),
+        "warning" => mode.yellow("WARN"),
+        _ => mode.dim("INFO"),
+    };
+    let loc = d.line.map(|l| format!("L{l} ")).unwrap_or_default();
+    let concise = strip_redundant_diag_prefix(&d.file, d.line, &d.message);
+    let (safe_msg, _) = crate::tui::escape_for_terminal_review(concise);
+    format!("  {loc}[{sev_tag}] [{}] ({}) {safe_msg}", d.code, d.domain)
+}
+
+fn render_lint_grouped_files(report: &LintReport, mode: &OutputMode) {
     let mut by_file: BTreeMap<&str, Vec<&LintDiagnostic>> = BTreeMap::new();
     for d in &report.diagnostics {
         by_file.entry(d.file.as_str()).or_default().push(d);
@@ -392,14 +435,7 @@ fn render_lint_human(report: &LintReport, mode: OutputMode) {
         let (safe_file, _) = crate::tui::escape_for_terminal_review(file);
         println!("\n{}", mode.bold(&safe_file));
         for d in items {
-            let sev_tag = match d.severity.as_str() {
-                "error" => mode.red("ERROR"),
-                "warning" => mode.yellow("WARN"),
-                _ => mode.dim("INFO"),
-            };
-            let loc = d.line.map(|l| format!("L{l} ")).unwrap_or_default();
-            let (safe_msg, _) = crate::tui::escape_for_terminal_review(&d.message);
-            println!("  {loc}[{sev_tag}] [{}] ({}) {safe_msg}", d.code, d.domain);
+            println!("{}", format_lint_diagnostic_line(d, mode));
             if let Some(ref hint) = d.fix_hint {
                 let (safe_hint, _) = crate::tui::escape_for_terminal_review(hint);
                 println!("    {}", mode.dim(&format!("hint: {safe_hint}")));
@@ -917,5 +953,32 @@ mod tests {
             db: None,
         });
         assert_eq!(rc_sym, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+    }
+
+    #[test]
+    fn lint_human_line_strips_redundant_file_and_line_prefix() {
+        let diag = LintDiagnostic {
+            domain: "adr".to_string(),
+            severity: "warning".to_string(),
+            code: "ADR_STALE_PROVISIONAL_STATUS_PROSE".to_string(),
+            file: "docs/adr/ADR-0002-scoped-access-grants.md".to_string(),
+            line: Some(14),
+            message: "docs/adr/ADR-0002-scoped-access-grants.md:14: stale `Status: Provisional` prose"
+                .to_string(),
+            fix_hint: None,
+        };
+        let rendered = format_lint_diagnostic_line(&diag, &OutputMode::plain());
+        assert_eq!(
+            rendered,
+            "  L14 [WARN] [ADR_STALE_PROVISIONAL_STATUS_PROSE] (adr) stale `Status: Provisional` prose"
+        );
+        let base_prefixed = LintDiagnostic {
+            message: "ADR-0002-scoped-access-grants.md:14: stale prose".to_string(),
+            ..diag
+        };
+        assert_eq!(
+            format_lint_diagnostic_line(&base_prefixed, &OutputMode::plain()),
+            "  L14 [WARN] [ADR_STALE_PROVISIONAL_STATUS_PROSE] (adr) stale prose"
+        );
     }
 }

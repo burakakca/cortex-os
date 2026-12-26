@@ -118,15 +118,40 @@ pub struct PreToolUseDecision {
     pub rule_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_human_tty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_human_command: Option<String>,
 }
 
 impl PreToolUseDecision {
     pub fn allow() -> Self {
-        Self { decision: "allow".to_string(), reason: None, rule_id: None, matched_token: None }
+        Self {
+            decision: "allow".to_string(),
+            reason: None,
+            rule_id: None,
+            matched_token: None,
+            requires_human_tty: None,
+            blocked_by: None,
+            recommended_human_command: None,
+        }
     }
 
     pub fn deny(reason: impl Into<String>) -> Self {
-        Self { decision: "deny".to_string(), reason: Some(reason.into()), rule_id: None, matched_token: None }
+        let reason_str = reason.into();
+        let (requires_human_tty, blocked_by, recommended_human_command) =
+            crate::harnesses::guard_core_denials::infer_pre_tool_handoff(None, None, &reason_str);
+        Self {
+            decision: "deny".to_string(),
+            reason: Some(reason_str),
+            rule_id: None,
+            matched_token: None,
+            requires_human_tty,
+            blocked_by,
+            recommended_human_command,
+        }
     }
 
     pub fn deny_with_diag(
@@ -134,11 +159,23 @@ impl PreToolUseDecision {
         matched_token: Option<String>,
         reason: impl Into<String>,
     ) -> Self {
+        let rule_str = rule_id.into();
+        let reason_str = reason.into();
+        let trunc_tok = matched_token.map(|t| truncate_token(&t));
+        let (requires_human_tty, blocked_by, recommended_human_command) =
+            crate::harnesses::guard_core_denials::infer_pre_tool_handoff(
+                Some(rule_str.as_str()),
+                trunc_tok.as_deref(),
+                &reason_str,
+            );
         Self {
             decision: "deny".to_string(),
-            reason: Some(reason.into()),
-            rule_id: Some(rule_id.into()),
-            matched_token: matched_token.map(|t| truncate_token(&t)),
+            reason: Some(reason_str),
+            rule_id: Some(rule_str),
+            matched_token: trunc_tok,
+            requires_human_tty,
+            blocked_by,
+            recommended_human_command,
         }
     }
 }

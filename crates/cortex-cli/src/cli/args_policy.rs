@@ -143,7 +143,7 @@ pub enum PolicySubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Set Tier-3 external non-secret host path posture (`hands-off`, `readonly-allowed`, `strict-grant-required`; `ADR-0020`).
+    /// Set Tier-3 external non-secret host path posture (`hands-off`, `readonly-allowed`, `strict-grant-required`).
     #[command(name = "external-host")]
     ExternalHost {
         #[arg(value_enum)]
@@ -161,7 +161,7 @@ pub enum PolicySubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Set bounded local reversible Git write posture (`workspace-allowed`, `grant-required`; `ADR-0021`).
+    /// Set bounded local reversible Git write posture (`workspace-allowed`, `grant-required`).
     #[command(name = "git-local-write")]
     GitLocalWrite {
         #[arg(value_enum)]

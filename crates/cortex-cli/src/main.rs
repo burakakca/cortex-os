@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
+use cortex_cli::cli::help::{is_root_help_invocation, render_grouped_root_help};
 use cortex_cli::cli::Cli;
 use cortex_cli::commands::dispatch_command;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
+use cortex_cli::fmt::OutputMode;
 use cortex_cli::runtime_init::{
     active_quant_profile_id, set_process_runtime_capability, verify_in_process_ast_engine,
     RuntimeCapabilityTier, SubcommandLazyResource,
@@ -15,6 +17,13 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             let kind = e.kind();
+            if kind == clap::error::ErrorKind::DisplayHelp
+                && is_root_help_invocation(std::env::args_os())
+            {
+                let mode = OutputMode::detect_stdout();
+                print!("{}", render_grouped_root_help(&mode));
+                return ExitCode::from(EXIT_OK);
+            }
             let _ = e.print();
             return match kind {
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {

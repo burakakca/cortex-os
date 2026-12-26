@@ -1894,3 +1894,152 @@ fn adr20261226_dfbcab_cortex_doctor_allow_and_deny_matrix() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn adr20261226_deafc9_cortex_inbox_unconditional_deny_and_handoff_matrix() {
+    let (base, ws, home) = make_ws("deafc9-inbox");
+
+    for denied_cmd in [
+        "cortex inbox",
+        "cortex inbox --json",
+        "cortex inbox --workspace /tmp",
+        "cortex inbox --db /tmp/cortex.sqlite",
+        "cortex inbox --cortex-home /tmp/ch",
+        "CORTEX inbox",
+        "c\"\"ortex inbox",
+        "/usr/local/bin/cortex inbox --json",
+        "bash -c 'cortex inbox'",
+        "$(which cortex) inbox",
+        "$(get_bin) inbox $VAR",
+        "python3 -c \"import subprocess; subprocess.run(['cortex', 'inbox', '--json'])\"",
+    ] {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "command": denied_cmd }));
+        assert_eq!(
+            dec.decision, "deny",
+            "expected DENY for `{denied_cmd}`, got {dec:?}"
+        );
+        assert_eq!(dec.requires_human_tty, Some(true));
+        assert_eq!(dec.blocked_by.as_deref(), Some("policy_tamper"));
+    }
+
+    // Verify exact structured handoff fields on direct `cortex inbox` and Tier-2 grant denials.
+    let inbox_dec = eval_agy(&ws, &home, "run_command", json!({ "command": "cortex inbox" }));
+    assert_eq!(inbox_dec.requires_human_tty, Some(true));
+    assert_eq!(inbox_dec.blocked_by.as_deref(), Some("policy_tamper"));
+    assert_eq!(
+        inbox_dec.recommended_human_command.as_deref(),
+        Some("cortex inbox")
+    );
+
+    // Verify deterministic structured handoff fields on Tier-2A, Tier-2B, and Tier-0 denials
+    // independent of whether the test process runs inside an agent sandbox or host terminal.
+    let tier2a_dec = crate::harnesses::guard_core_denials::deny_tier2a_required(
+        "guard.path.protected-write",
+        ".github/workflows/ci.yml",
+        cortex_core::grants::GrantCapability::FsWrite,
+    );
+    assert_eq!(tier2a_dec.decision, "deny");
+    assert_eq!(tier2a_dec.requires_human_tty, Some(true));
+    assert_eq!(tier2a_dec.blocked_by.as_deref(), Some("tier2_grant_required"));
+    assert_eq!(
+        tier2a_dec.recommended_human_command.as_deref(),
+        Some("cortex grant approve <REQUEST_ID>")
+    );
+
+    let tier2b_dec = crate::harnesses::guard_core_denials::deny_tier2b_file(
+        "guard.path.secret-read",
+        ".env",
+        true,
+    );
+    assert_eq!(tier2b_dec.requires_human_tty, Some(true));
+    assert_eq!(tier2b_dec.blocked_by.as_deref(), Some("tier2_grant_required"));
+    assert_eq!(
+        tier2b_dec.recommended_human_command.as_deref(),
+        Some("cortex grant approve <REQUEST_ID> --ack-secret-risk")
+    );
+
+    let tier0_dec = crate::harnesses::guard_core_denials::deny_tier0_managed(
+        "guard.path.managed-template",
+        "AGENTS.md",
+        "modified",
+    );
+    assert_eq!(tier0_dec.requires_human_tty, Some(true));
+    assert_eq!(tier0_dec.blocked_by.as_deref(), Some("policy_tamper"));
+    assert_eq!(
+        tier0_dec.recommended_human_command.as_deref(),
+        Some("cortex upgrade")
+    );
+
+    // Verify unconditional `cortex inbox` denial across ALL 6 supported harnesses.
+    for harness in [
+        HarnessId::Antigravity,
+        HarnessId::Claude,
+        HarnessId::Cursor,
+        HarnessId::OpenCode,
+        HarnessId::Pi,
+        HarnessId::GeminiLegacy,
+    ] {
+        let dec = evaluate_pre_tool_use_for_harness(
+            harness,
+            &json!({
+                "tool_name": "run_command",
+                "tool_input": { "command": "cortex inbox --json" }
+            }),
+            Some(&ws),
+            Some(&home),
+        );
+        assert_eq!(
+            dec.decision, "deny",
+            "expected DENY for `cortex inbox` on {harness:?}, got {dec:?}"
+        );
+        assert_eq!(dec.requires_human_tty, Some(true));
+        assert_eq!(dec.blocked_by.as_deref(), Some("policy_tamper"));
+        assert_eq!(
+            dec.recommended_human_command.as_deref(),
+            Some("cortex inbox")
+        );
+    }
+
+    // Diagnostic sentinel tokens and hidden plumbing commands must NEVER emit fake `cortex <sentinel>` commands.
+    for sentinel in [
+        "inline-script",
+        "dynamic-arg",
+        "redirection",
+        "xargs",
+        "Start-Process",
+        "critic --files",
+        "hook-agy",
+        "--bogus",
+    ] {
+        let (req, blk, cmd) = crate::harnesses::guard_core_denials::infer_pre_tool_handoff(
+            Some("guard.shell.governance-bypass"),
+            Some(sentinel),
+            "POLICY_TAMPER_DETECTED: agent shell bypass blocked",
+        );
+        assert_eq!(req, Some(true));
+        assert_eq!(blk.as_deref(), Some("policy_tamper"));
+        assert!(
+            cmd.is_none(),
+            "sentinel `{sentinel}` must not emit synthetic command `{cmd:?}`"
+        );
+    }
+
+    // Tampered grant store and non-grantable Tier-2B directory denials must classify as `policy_tamper`.
+    let dir_dec = crate::harnesses::guard_core_denials::deny_tier2b_dir(
+        "guard.path.secret-dir",
+        "~/.ssh",
+    );
+    assert_eq!(dir_dec.blocked_by.as_deref(), Some("policy_tamper"));
+    assert!(dir_dec.recommended_human_command.is_none());
+
+    let (req_t, blk_t, cmd_t) = crate::harnesses::guard_core_denials::infer_pre_tool_handoff(
+        Some("guard.path.protected-write"),
+        Some(".github/workflows/ci.yml"),
+        "POLICY_TAMPER_DETECTED: TIER2_GRANTABLE (GRANT_STORE_TAMPERED: bad MAC)",
+    );
+    assert_eq!(req_t, Some(true));
+    assert_eq!(blk_t.as_deref(), Some("policy_tamper"));
+    assert_eq!(cmd_t.as_deref(), Some("cortex doctor --only governance"));
+
+    let _ = fs::remove_dir_all(&base);
+}

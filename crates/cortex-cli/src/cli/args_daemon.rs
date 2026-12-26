@@ -32,6 +32,23 @@ impl LintDomainArg {
     }
 }
 
+/// Human-only strictly read-only unified governance inbox (`SqliteOnlyZeroModel`, zero sidecars).
+#[derive(Debug, Clone, Default, Args)]
+pub struct InboxArgs {
+    /// Target workspace directory (defaults to current working directory).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Explicit `cortex.sqlite` path override (defaults to `<cortex_home>/cortex.sqlite`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Explicit `$CORTEX_HOME` directory override for grants and default SQLite resolution.
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
+    /// Emit structured JSON output (compact when piped, pretty on TTY).
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Unified read-only workspace linter (defaults to `adr`, `rules`, and `policy`).
 #[derive(Debug, Clone, Args)]
 pub struct LintArgs {
@@ -139,7 +156,7 @@ pub struct RecallArgs {
     #[arg(long = "token-budget", default_value_t = 2048)]
     pub token_budget: usize,
 
-    /// Filter and boost memories scoped to matching workspace relative path globs (`P1-4`).
+    /// Filter and boost memories scoped to matching workspace relative path globs.
     #[arg(long = "active-path")]
     pub active_paths: Vec<String>,
 
@@ -263,33 +280,44 @@ pub enum ToolchainSubcommand {
 
 #[derive(Debug, Clone, Args)]
 pub struct TuiArgs {
+    /// Target workspace directory (defaults to current working directory).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
     #[arg(long)]
     pub db: Option<PathBuf>,
+    /// Path to `events.sqlite` (defaults to `$CORTEX_HOME/events.sqlite`).
     #[arg(long = "events-db")]
     pub events_db: Option<PathBuf>,
+    /// Rolling telemetry window in days.
     #[arg(long, default_value_t = 30)]
     pub days: u32,
     /// Print single ANSI-free snapshot report and exit immediately.
     #[arg(long)]
     pub snapshot: bool,
+    /// Emit structured JSON output.
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct UiArgs {
+    /// Loopback bind address (`127.0.0.1` or `::1`).
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
+    /// Local TCP port for the embedded web console.
     #[arg(long, default_value_t = 7733)]
     pub port: u16,
+    /// Target workspace directory (defaults to current working directory).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
     #[arg(long)]
     pub db: Option<PathBuf>,
+    /// Path to `events.sqlite` (defaults to `$CORTEX_HOME/events.sqlite`).
     #[arg(long = "events-db")]
     pub events_db: Option<PathBuf>,
+    /// Override WebAuthn credentials store file path.
     #[arg(long = "webauthn-store")]
     pub webauthn_store: Option<PathBuf>,
 }
@@ -304,26 +332,34 @@ pub struct StatsArgs {
 pub enum StatsSubcommand {
     /// Summarize FinOps token usage and deduplication savings from `events.sqlite`.
     Tokens {
+        /// Target workspace directory (defaults to current working directory).
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Path to `events.sqlite` (defaults to `$CORTEX_HOME/events.sqlite`).
         #[arg(long = "events-db")]
         events_db: Option<PathBuf>,
+        /// Rolling lookback window in days.
         #[arg(long, default_value_t = 30)]
         days: u32,
+        /// Emit structured JSON output.
         #[arg(long)]
         json: bool,
     },
     /// Summarize local hook and MCP quality telemetry from `$CORTEX_HOME/metrics.jsonl`.
     Quality {
+        /// Rolling lookback window in days.
         #[arg(long, default_value_t = 7)]
         days: u32,
+        /// Override local `metrics.jsonl` path.
         #[arg(long = "metrics-file")]
         metrics_file: Option<PathBuf>,
         /// Filter events to records emitted by the current `cortex` build version.
         #[arg(long = "since-current-build")]
         since_current_build: bool,
+        /// Emit structured JSON output.
         #[arg(long)]
         json: bool,
     },
@@ -331,12 +367,16 @@ pub enum StatsSubcommand {
 
 #[derive(Debug, Clone, Args)]
 pub struct GcArgs {
+    /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
     #[arg(long)]
     pub db: Option<PathBuf>,
+    /// Path to `events.sqlite` (defaults to `$CORTEX_HOME/events.sqlite`).
     #[arg(long = "events-db")]
     pub events_db: Option<PathBuf>,
+    /// Event retention window in days before pruning.
     #[arg(long, default_value_t = 90)]
     pub days: u32,
+    /// Emit structured JSON output.
     #[arg(long)]
     pub json: bool,
 }
@@ -349,7 +389,7 @@ pub struct RelayArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum RelaySubcommand {
-    /// Start the self-hosted HTTP/1.1 `Cortex Relay` append-only event server (`P2-A`).
+    /// Start the self-hosted HTTP/1.1 `Cortex Relay` append-only event server.
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -397,7 +437,7 @@ pub enum SyncSubcommand {
         key_id: Option<String>,
         #[arg(long)]
         uid: Option<String>,
-        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (`ADR-0004`).
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
         #[arg(long)]
         signer: Option<String>,
         /// Optional Ed25519 SSH private key path used to sign pushed relay event(s).
@@ -446,7 +486,7 @@ pub enum SyncSubcommand {
         key_id: String,
         #[arg(long)]
         uid: String,
-        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (`ADR-0004`).
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
         #[arg(long)]
         signer: Option<String>,
         /// Optional Ed25519 SSH private key path used to sign the published `RedactedTombstone`.
@@ -486,17 +526,21 @@ pub enum AuditSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// List versioned node and edge revisions scoped to the current workspace namespace (`DC-6`).
+    /// List versioned node and edge revisions scoped to the current workspace namespace.
     Revisions {
+        /// Target workspace directory (defaults to current working directory).
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
         #[arg(long)]
         db: Option<PathBuf>,
         /// Optional node UID or edge ID filter.
         #[arg(long = "entity-id")]
         entity_id: Option<String>,
+        /// Maximum number of revisions to return.
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        /// Emit structured JSON output.
         #[arg(long)]
         json: bool,
     },
@@ -504,8 +548,10 @@ pub enum AuditSubcommand {
 
 #[derive(Debug, Clone, Args)]
 pub struct ConsolidateArgs {
+    /// Target workspace directory (defaults to current working directory).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
     #[arg(long)]
     pub db: Option<PathBuf>,
     /// Minimum cosine similarity threshold for duplicate consolidation pairs (`0.0..=1.0`, default `0.85`).
@@ -541,6 +587,7 @@ pub struct ConsolidateArgs {
         conflicts_with_all = ["stage", "stage_shadow", "show_shadow", "all_shadow", "threshold"]
     )]
     pub dismiss_shadow: Vec<String>,
+    /// Emit structured JSON output.
     #[arg(long)]
     pub json: bool,
 }

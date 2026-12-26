@@ -71,15 +71,15 @@ fn deny_reserved_subagent_name(raw_name: &str) -> PreToolUseDecision {
 fn validate_define_subagent_name(
     args: &Value,
     has_explicit_args: bool,
-) -> Result<(), PreToolUseDecision> {
+) -> Option<PreToolUseDecision> {
     if !has_explicit_args {
-        return Err(deny_invalid_delegation_args(
+        return Some(deny_invalid_delegation_args(
             "define_subagent",
             "requires an explicit structured JSON arguments object",
         ));
     }
     let Some(map) = args.as_object() else {
-        return Err(deny_invalid_delegation_args(
+        return Some(deny_invalid_delegation_args(
             "define_subagent",
             "requires a JSON object arguments payload",
         ));
@@ -90,19 +90,19 @@ fn validate_define_subagent_name(
         .filter(|(k, _)| k.eq_ignore_ascii_case("name"))
         .collect();
     if name_entries.is_empty() {
-        return Err(deny_invalid_delegation_args(
+        return Some(deny_invalid_delegation_args(
             "define_subagent",
             "requires an explicit string `Name` field",
         ));
     }
     if name_entries.len() > 1 {
-        return Err(deny_conflicting_delegation_args(
+        return Some(deny_conflicting_delegation_args(
             "define_subagent",
             "contains duplicate case-variant `name` keys",
         ));
     }
     let Some(raw_name) = name_entries[0].1.as_str() else {
-        return Err(deny_invalid_delegation_args(
+        return Some(deny_invalid_delegation_args(
             "define_subagent",
             "`Name` must be a printable ASCII string",
         ));
@@ -113,16 +113,16 @@ fn validate_define_subagent_name(
         || raw_name.bytes().any(|b| b < 0x20 || b == 0x7f)
         || raw_name.trim().is_empty()
     {
-        return Err(deny_invalid_delegation_args(
+        return Some(deny_invalid_delegation_args(
             "define_subagent",
             "`Name` must be a non-empty printable ASCII identifier (<= 64 bytes, no control/non-ASCII chars)",
         ));
     }
     let canonical = raw_name.trim().to_ascii_lowercase().replace('_', "-");
     if RESERVED_BUILTIN_SUBAGENTS.contains(&canonical.as_str()) {
-        return Err(deny_reserved_subagent_name(raw_name.trim()));
+        return Some(deny_reserved_subagent_name(raw_name.trim()));
     }
-    Ok(())
+    None
 }
 
 /// `ADR-0017` §3.3 & `ADR-0019` §2.3: Reject duplicate normalized top-level alias keys
@@ -286,7 +286,7 @@ pub(crate) fn evaluate_delegation_or_schedule_tool(
     // Non-Antigravity harnesses (`ADR-0017` §1 & `ADR-0019` §1–§2): structural denials only; never allow!
     if harness_opt != Some(HarnessId::Antigravity) {
         if tool_low == "define_subagent"
-            && let Err(deny) = validate_define_subagent_name(args, has_explicit_args)
+            && let Some(deny) = validate_define_subagent_name(args, has_explicit_args)
         {
             return Some(deny);
         }
@@ -309,7 +309,7 @@ pub(crate) fn evaluate_delegation_or_schedule_tool(
     let map = args.as_object().expect("checked is_object");
 
     if tool_low == "define_subagent"
-        && let Err(deny) = validate_define_subagent_name(args, has_explicit_args)
+        && let Some(deny) = validate_define_subagent_name(args, has_explicit_args)
     {
         return Some(deny);
     }

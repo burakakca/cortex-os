@@ -61,7 +61,7 @@ flowchart TD
 
 | Section / Experiment | CORTEX-OS Layer Tested | Verified Behavior / Exit Code |
 | :--- | :--- | :--- |
-| **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..13` pass (see [Integrations & Isolation](./integrations-and-isolation.md)), `/mcp` `cortex-os` (`5` tools) active |
+| **Sections 0–2** | `calibrate`, `init --target all`, `doctor`, `lint`, `inbox`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..14` pass (see [Integrations & Isolation](./integrations-and-isolation.md)), `/mcp` `cortex-os` (`6` tools) active |
 | **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` trust-zone `<cortex_context_<nonce>>` XML (query-guided `## Decision`-first distillation, water-filling slot budgeting, `superseded_by`, `truncated="true"`, `omitted_clauses="N"`) within `1200`-token BPE budget |
 | **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Evidence-grounded counter-thesis + blind spots (including egress-safe 1-hop SCIP blast-radius blind spots when code index is present) citing only matched axioms/ADRs/guardians (explicit `"Unanchored: ..."` when unmatched) |
 | **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | `SymbolKind`-aware Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
@@ -284,30 +284,32 @@ Notice `mastery` (`Frontend Architecture...`, `Container Orchestration...`), `ac
 
 ---
 
-## Section 2 — `cortex bootstrap`, Baseline Commit, `cortex serve` & `agy` `/mcp` Check
+## Section 2 — `cortex init --target`, Baseline Commit, `cortex serve` & `agy` `/mcp` Check
 
-### 2.1 Bootstrap Harness Plugins (**Terminal 2**)
+### 2.1 Initialize Harness Plugins (**Terminal 2**)
 
-Run `cortex bootstrap --target antigravity` (or `--target all` to materialize all 5 first-class harnesses—**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi**—plus universal `AGENTS.md`, 3 `SKILL.md` bundles, and `.cortex/managed.lock.json`):
+Run `cortex init --target antigravity` (or `--target all` to materialize all 5 first-class harnesses—**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi**—plus universal `AGENTS.md`, 3 refreshed `SKILL.md` bundles, and `.cortex/managed.lock.json`):
 
 ```bash
-cortex bootstrap --target all --db "$CORTEX_HOME/cortex.sqlite"
+cortex init --target all --db "$CORTEX_HOME/cortex.sqlite"
 cat .agents/plugins/cortex-os/mcp_config.json
 cat .agents/plugins/cortex-os/hooks.json
 ```
 
-*(For enterprise/Vertex setups using classic Gemini CLI, run `cortex bootstrap --target gemini-legacy` explicitly.)*
+*(For enterprise/Vertex setups using classic Gemini CLI, run `cortex init --target gemini-legacy` explicitly.)*
 
-### 2.2 Create Baseline Git Commit & Run `cortex doctor` (`DOC-01..13`)
+### 2.2 Create Baseline Git Commit & Run `cortex doctor` (`DOC-01..14`), `cortex lint` & `cortex inbox`
 
 ```bash
 git add .
-git commit -s -m 'chore: bootstrap checkout-api with cortex-os 5-harness setup'
+git commit -s -m 'chore: initialize checkout-api with cortex-os 5-harness setup'
 
 cortex doctor --json
+cortex lint --diff
+cortex inbox
 ```
 
-Verify all 13 checks (`DOC-01..13`) pass in the JSON report (see the full check matrix and remediation table in [Integrations & Isolation](./integrations-and-isolation.md)).
+Verify all 14 checks (`DOC-01..14`) pass in the JSON report (see the full check matrix and remediation table in [Integrations & Isolation](./integrations-and-isolation.md)). Use human-only `cortex inbox` at any point in this lab to inspect all pending HITL rules, grants, unstamped `PROVISIONAL` ADRs, and corroborated shadow candidates in one read-only view.
 
 > [!WARNING]
 > **Why `.agents/` and `.cortex/rules/` Must Be Committed to `HEAD`:** `cortex ci-check` and `Stop` read policies strictly from trusted `git show HEAD:...` and treat uncommitted changes to `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `opencode.json`, `.pi/**`, or `.cortex/rules/**` as `EXIT 78` (`POLICY_TAMPER_DETECTED`).

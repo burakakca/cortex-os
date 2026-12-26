@@ -28,14 +28,17 @@ pub struct RulesArgs {
 pub enum RulesSubcommand {
     /// Statically lint `.cortex/rules/*.yml` for duplicate IDs, invalid `ast-grep` YAML, and conflicting Tier 2 targets.
     Lint {
+        /// Target workspace directory (defaults to current working directory).
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Explicit rules directory override.
         #[arg(long = "rules-dir")]
         rules_dir: Option<PathBuf>,
+        /// Emit structured JSON output.
         #[arg(long)]
         json: bool,
     },
-    /// List, verify, install, uninstall, or sign acceptance-tested rule/ADR/critic cartridges (`ADR-0025`).
+    /// List, verify, install, uninstall, or sign acceptance-tested rule/ADR/critic cartridges.
     Pack {
         #[command(subcommand)]
         action: RulesPackSubcommand,

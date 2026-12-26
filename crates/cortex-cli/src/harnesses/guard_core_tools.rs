@@ -672,24 +672,24 @@ pub(crate) fn evaluate_run_workflow_tool(
         collect_workflow_scoped_items(&residual_val, 0, &WorkflowStepCwd::Inherit, &mut scoped);
         let mut step_rebased_files: Vec<String> = Vec::new();
         let mut step_rebased_dirs: Vec<String> = Vec::new();
-        let resolve_step = |step_cwd: &WorkflowStepCwd<'_>| -> Result<Option<Vec<String>>, PreToolUseDecision> {
+        let resolve_step = |step_cwd: &WorkflowStepCwd<'_>| -> Result<Option<Vec<String>>, Box<PreToolUseDecision>> {
             match step_cwd {
                 WorkflowStepCwd::Inherit => Ok(None),
-                WorkflowStepCwd::Conflict => Err(deny_tier1_invariant(
+                WorkflowStepCwd::Conflict => Err(Box::new(deny_tier1_invariant(
                     "guard.workflow.protected-cwd", tool_name, "conflicting working directory aliases in workflow step",
-                )),
+                ))),
                 WorkflowStepCwd::Chain(chain) => resolve_workflow_step_cwd_rel(chain, top_cwd_rel.as_deref(), ctx)
                     .map(Some)
-                    .ok_or_else(|| deny_tier1_invariant(
+                    .ok_or_else(|| Box::new(deny_tier1_invariant(
                         "guard.workflow.protected-cwd", chain.last().copied().unwrap_or(tool_name),
                         "workflow step working directory escapes or cannot resolve within workspace",
-                    )),
+                    ))),
             }
         };
         for (step_cwd, kind, raw_val) in &scoped.targets {
             let resolved_step = match resolve_step(step_cwd) {
                 Ok(v) => v,
-                Err(dec) => return Some(dec),
+                Err(dec) => return Some(*dec),
             };
             let Some(eff_rel) = resolved_step.as_deref().or(top_cwd_rel.as_deref()) else {
                 continue;
@@ -749,7 +749,7 @@ pub(crate) fn evaluate_run_workflow_tool(
         for (step_cwd, cmd) in &scoped.cmds {
             let resolved_step = match resolve_step(step_cwd) {
                 Ok(v) => v,
-                Err(dec) => return Some(dec),
+                Err(dec) => return Some(*dec),
             };
             let eff_rel = resolved_step.as_deref().or(top_cwd_rel.as_deref());
             if let Some(dec) = collect_shell_command_phase1_pub(

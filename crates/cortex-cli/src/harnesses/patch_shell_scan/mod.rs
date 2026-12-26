@@ -69,10 +69,11 @@ pub(crate) use git_local::{
 };
 pub(crate) use git_local_inline::scan_workflow_script_git;
 
+pub(crate) use cortex_cli_policy::MUTATING_FORBIDDEN_CLI_PATHS;
 #[cfg(test)]
 pub(crate) use cortex_cli_policy::{
-    CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS, CortexCliClass, MUTATING_FORBIDDEN_CLI_PATHS,
-    READ_ONLY_SAFE_SPECS, TOP_LEVEL_ALLOWED_BOOL_FLAGS, classify_cortex_cli_tokens, is_cli_flag,
+    CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS, CortexCliClass, READ_ONLY_SAFE_SPECS,
+    TOP_LEVEL_ALLOWED_BOOL_FLAGS, classify_cortex_cli_tokens, is_cli_flag,
     is_forbidden_or_conditional_cortex_subcmd,
 };
 pub(crate) use first_party_mcp::{

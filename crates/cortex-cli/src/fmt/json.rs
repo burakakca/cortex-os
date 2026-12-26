@@ -49,6 +49,84 @@ fn default_error_code_for_exit(exit_code: CanonicalExitCode, message: &str) -> &
     }
 }
 
+fn infer_cli_handoff_metadata(
+    exit_code: CanonicalExitCode,
+    code_str: &str,
+    message: &str,
+) -> Option<(bool, &'static str, Option<String>)> {
+    if exit_code != CanonicalExitCode::PolicyTamperDetected {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    let is_grant_store_tamper = message.contains("GRANT_STORE_TAMPERED")
+        || message.contains("GRANT_ROLLBACK_DETECTED")
+        || message.contains("grants.key");
+    let is_non_grantable_tier2b_dir = message.contains("single exact canonical file ONLY")
+        || (message.contains("TIER2_SENSITIVE_BREAK_GLASS")
+            && !message.contains("ACCESS_GRANT_REQUIRED")
+            && !message.contains("cortex_request_access")
+            && code_str != "ACCESS_GRANT_REQUIRED");
+    let blocked_by = if message.contains("SelfCorroborationForbidden")
+        || message.contains("CORTEX_ORIGIN_TRACE_ID")
+        || lower.contains("subagent session")
+        || lower.contains("quarantined subagent")
+    {
+        "subagent_quarantine"
+    } else if message.contains("TTY_REQUIRED")
+        || lower.contains("controlling tty")
+        || lower.contains("interactive `/dev/tty`")
+        || lower.contains("physical `/dev/tty`")
+        || lower.contains("no controlling terminal")
+        || (lower.contains("/dev/tty") && (lower.contains("unavailable") || lower.contains("failed opening")))
+    {
+        "no_controlling_tty"
+    } else if is_grant_store_tamper || is_non_grantable_tier2b_dir {
+        "policy_tamper"
+    } else if message.contains("ACCESS_GRANT_REQUIRED")
+        || message.contains("TIER2_GRANTABLE")
+        || message.contains("TIER2_SENSITIVE_BREAK_GLASS")
+        || code_str == "ACCESS_GRANT_REQUIRED"
+    {
+        "tier2_grant_required"
+    } else {
+        "policy_tamper"
+    };
+
+    let recommended = extract_recommended_human_command(blocked_by, message);
+    Some((true, blocked_by, recommended))
+}
+
+fn extract_recommended_human_command(blocked_by: &str, message: &str) -> Option<String> {
+    if blocked_by == "tier2_grant_required" {
+        return Some(if message.contains("TIER2_SENSITIVE_BREAK_GLASS") {
+            "cortex grant approve <REQUEST_ID> --ack-secret-risk".to_string()
+        } else {
+            "cortex grant approve <REQUEST_ID>".to_string()
+        });
+    }
+    if let Some((_, rest)) = message.split_once("cannot invoke `")
+        && let Some((cmd, _)) = rest.split_once('`')
+    {
+        let trimmed = cmd.trim();
+        if trimmed.starts_with("cortex ") && trimmed.len() <= 96 && !trimmed.contains('\n') {
+            return Some(trimmed.to_string());
+        }
+    }
+    if message.contains("TIER0_MANAGED_TEMPLATE") || message.contains("managed.lock.json") {
+        return Some("cortex upgrade".to_string());
+    }
+    if message.contains("policy.lock.json") {
+        return Some("cortex policy verify".to_string());
+    }
+    if message.contains("GRANT_STORE_TAMPERED")
+        || message.contains("GRANT_ROLLBACK_DETECTED")
+        || message.contains("grants.key")
+    {
+        return Some("cortex doctor --only governance".to_string());
+    }
+    None
+}
+
 /// Build the additive CLI JSON error envelope while preserving command-specific extra fields.
 pub fn build_cli_json_error_value(
     exit_code: CanonicalExitCode,
@@ -69,6 +147,18 @@ pub fn build_cli_json_error_value(
         Value::String(code_str.to_string()),
     );
     obj.insert("message".to_string(), Value::String(message.to_string()));
+    if let Some((requires_tty, blocked_by, recommended)) =
+        infer_cli_handoff_metadata(exit_code, code_str, message)
+    {
+        obj.insert("requires_human_tty".to_string(), Value::Bool(requires_tty));
+        obj.insert(
+            "blocked_by".to_string(),
+            Value::String(blocked_by.to_string()),
+        );
+        if let Some(cmd) = recommended {
+            obj.insert("recommended_human_command".to_string(), Value::String(cmd));
+        }
+    }
     if let Some(extra) = extra_fields {
         for (k, v) in extra {
             if !obj.contains_key(&k) {
@@ -201,5 +291,73 @@ mod tests {
         );
         assert_eq!(safe["ok"], json!(false));
         assert_eq!(safe["hint"], json!("retry"));
+        assert_eq!(safe["requires_human_tty"], json!(true));
+        assert_eq!(safe["blocked_by"], json!("policy_tamper"));
+    }
+
+    #[test]
+    fn error_envelope_emits_structured_handoff_fields_by_denial_category() {
+        let subagent = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "POLICY_TAMPER_DETECTED: SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID=t1) cannot invoke `cortex inbox`.",
+            None,
+        );
+        assert_eq!(subagent["requires_human_tty"], json!(true));
+        assert_eq!(subagent["blocked_by"], json!("subagent_quarantine"));
+        assert_eq!(subagent["recommended_human_command"], json!("cortex inbox"));
+
+        let no_tty = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            None,
+            "POLICY_TAMPER_DETECTED: interactive `/dev/tty` unavailable for approval PIN",
+            None,
+        );
+        assert_eq!(no_tty["requires_human_tty"], json!(true));
+        assert_eq!(no_tty["blocked_by"], json!("no_controlling_tty"));
+        assert!(no_tty.get("recommended_human_command").is_none());
+
+        let tampered_grants = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            None,
+            "POLICY_TAMPER_DETECTED: TIER2_GRANTABLE (GRANT_STORE_TAMPERED: bad MAC)",
+            None,
+        );
+        assert_eq!(tampered_grants["blocked_by"], json!("policy_tamper"));
+        assert_eq!(
+            tampered_grants["recommended_human_command"],
+            json!("cortex doctor --only governance")
+        );
+
+        let dir_denied = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            None,
+            "POLICY_TAMPER_DETECTED: TIER2_SENSITIVE_BREAK_GLASS: break-glass grants are single exact canonical file ONLY",
+            None,
+        );
+        assert_eq!(dir_denied["blocked_by"], json!("policy_tamper"));
+        assert!(dir_denied.get("recommended_human_command").is_none());
+
+        let grant = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("ACCESS_GRANT_REQUIRED"),
+            "POLICY_TAMPER_DETECTED: TIER2_GRANTABLE (ACCESS_GRANT_REQUIRED)",
+            None,
+        );
+        assert_eq!(grant["requires_human_tty"], json!(true));
+        assert_eq!(grant["blocked_by"], json!("tier2_grant_required"));
+        assert_eq!(
+            grant["recommended_human_command"],
+            json!("cortex grant approve <REQUEST_ID>")
+        );
+
+        let usage = build_cli_json_error_value(
+            CanonicalExitCode::ShallowRepoOrUsage,
+            None,
+            "bad flag",
+            None,
+        );
+        assert!(usage.get("blocked_by").is_none());
+        assert!(usage.get("requires_human_tty").is_none());
     }
 }

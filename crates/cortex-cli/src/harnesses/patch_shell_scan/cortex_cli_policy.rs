@@ -390,15 +390,22 @@ pub(super) fn cortex_args_look_mutating(words: &[ShellWord], idx: usize) -> bool
         .map(|s| s.to_ascii_lowercase());
     match classify_cortex_cli_tokens(&arg_tokens) {
         CortexCliClass::MutatingForbidden(_) => true,
-        CortexCliClass::UnknownOrAmbiguous(_) => match top_low.as_deref() {
-            Some(
-                "ci-check" | "scip" | "critic" | "recall" | "adr" | "rules" | "eval" | "doctor"
-                | "lint",
-            ) => true,
-            Some("audit") => matches!(sub1_low.as_deref(), Some("verify" | "revisions")),
-            Some("stats") => sub1_low.as_deref() == Some("quality"),
-            _ => false,
-        },
+        CortexCliClass::UnknownOrAmbiguous(_) => {
+            if let Some(top) = top_low.as_deref()
+                && MUTATING_FORBIDDEN_CLI_PATHS.iter().any(|p| p[0] == top)
+            {
+                return true;
+            }
+            match top_low.as_deref() {
+                Some(
+                    "ci-check" | "scip" | "critic" | "recall" | "adr" | "rules" | "eval"
+                    | "doctor" | "lint",
+                ) => true,
+                Some("audit") => matches!(sub1_low.as_deref(), Some("verify" | "revisions")),
+                Some("stats") => sub1_low.as_deref() == Some("quality"),
+                _ => false,
+            }
+        }
         CortexCliClass::ReadOnlySafe {
             workspace_confined, ..
         } => workspace_confined || top_low.as_deref() == Some("critic"),

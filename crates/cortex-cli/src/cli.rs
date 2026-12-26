@@ -13,6 +13,7 @@ pub mod args_hooks;
 pub mod args_policy;
 pub mod args_rules;
 pub mod args_upgrade;
+pub mod help;
 
 pub use args_adr::*;
 pub use args_analysis::*;
@@ -54,9 +55,11 @@ pub enum Commands {
     Recall(RecallArgs),
     /// Inspect authenticated `cortex serve` daemon health and workspace status.
     Status(StatusArgs),
+    /// Unified human-only review queue for pending HITL rules, grants, provisional ADRs, and shadow candidates.
+    Inbox(InboxArgs),
     /// Stateless Tier 1 / Tier 2 PR governance gate (`< 120 MB` RSS, zero model/SQLite init).
     CiCheck(CiCheckArgs),
-    /// Preflight environment, socket, toolchain, 5-harness, MCP, template-drift, PATH, grants, policy-lock, and ADR-health audit (`DOC-01..14`).
+    /// Preflight environment, harness, MCP, policy-lock, grants, and ADR-health audit (`DOC-01..14`).
     Doctor(DoctorArgs),
     /// Unified read-only workspace linter for ADRs, AST rules, policy lockfile, ADR health, and local diffs.
     Lint(LintArgs),
@@ -89,11 +92,11 @@ pub enum Commands {
     Init(InitArgs),
     /// Interactive or deterministic 12-dilemma constitution calibration (`_genesis/constitution.yaml`).
     Calibrate(CalibrateArgs),
-    /// Bootstrap repository decisions and 5-harness native plugins/configs (`D12`, `D13`).
+    /// Legacy harness & workspace bootstrap (deprecated: prefer `cortex init --target <harness>`).
     Bootstrap(BootstrapArgs),
     /// Record a direct local human architectural decision (`HUMAN_VERIFIED`).
     Decide(DecideArgs),
-    /// Approve a pending HITL mutation (`PROMOTE_TEACH_RULE`, `DEPRECATE`, `MODIFY_CONSTITUTIONAL`).
+    /// Approve a pending HITL mutation (`PROMOTE_TEACH_RULE`, `DEPRECATE`, `ARCHIVE`).
     Approve(ApproveArgs),
     /// Reject a pending HITL mutation (`REJECTED`) after `/dev/tty` human PIN presence check.
     Reject(RejectArgs),
@@ -101,7 +104,7 @@ pub enum Commands {
     Grant(GrantArgs),
     /// Manage repository path policy, lockfile verification, resealing, and ratchet co-signing (`policy.lock.json`).
     Policy(PolicyArgs),
-    /// Architectural Decision Record (ADR) utilities (`stamp`, `new-id`, `health`, `review`, `veto`, `supersede`, `amend`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
+    /// Architectural Decision Record (ADR) lifecycle, stamping, linting, and health commands.
     Adr(AdrArgs),
     /// Convert EARS Markdown specifications to `PROVISIONAL` ADRs (`cortex spec to-adr`).
     Spec(SpecArgs),
@@ -111,15 +114,15 @@ pub enum Commands {
     Tui(TuiArgs),
     /// Loopback-only embedded web admin console with WebAuthn / TTY PIN (`cortex ui`).
     Ui(UiArgs),
-    /// Read-only FinOps token telemetry and savings summaries (`cortex stats tokens`).
+    /// Read-only FinOps token telemetry and local hook/MCP quality summaries (`tokens`, `quality`).
     Stats(StatsArgs),
     /// Bounded 90-day event retention GC, SQLite `incremental_vacuum`, and FTS5 optimization.
     Gc(GcArgs),
-    /// Self-hosted HTTP/1.1 `Cortex Relay` append-only event server (`P2-A`).
+    /// Self-hosted HTTP/1.1 `Cortex Relay` append-only event server.
     Relay(RelayArgs),
     /// Signed / E2EE logical event synchronization with a `Cortex Relay` (`push`, `pull`, `shred`).
     Sync(SyncArgs),
-    /// Verify or export tamper-evident `BLAKE3` hash-chained `audit_ledger` (`verify`, `export`).
+    /// Verify, export, or inspect revisions in tamper-evident `BLAKE3` hash-chained audit logs (`verify`, `export`, `revisions`).
     Audit(AuditArgs),
     /// Analyze duplicate decisions, expired review horizons, and stale candidates (`consolidate`).
     Consolidate(ConsolidateArgs),
@@ -138,11 +141,11 @@ pub enum Commands {
     IngestHook(IngestHookArgs),
     /// Run quantitative `U-Gate` (`FP/FN <= 5%`) and `recall_context` (`MRR@5 >= 0.80`) benchmark gates.
     Eval(EvalArgs),
-    /// Daemon-mediated secret-protected SCIP sandbox indexer & `cortex_code.sqlite` ingestor (`EP-04`).
+    /// Daemon-mediated secret-protected SCIP sandbox indexer & `cortex_code.sqlite` ingestor.
     Scip(ScipArgs),
-    /// `.cortex-pack` Tag Router (`<= 2` cartridges) & `3-Hop` `falsifiable_if` (`>= 0.75`) Chess Critic (`EP-04`).
+    /// Tag-routed `.cortex-pack` critic (`<= 2` cartridges) with 3-hop `falsifiable_if` checks.
     Critic(CriticArgs),
-    /// Blind Dual-Agent in-process `ast-grep-core` rule synthesis gate (`EXO-V33-03`, `EP-04`).
+    /// Blind dual-agent in-process `ast-grep-core` rule synthesis gate.
     #[command(name = "synthesize-rule")]
     SynthesizeRule(SynthesizeRuleArgs),
     /// Thin meta-harness over external `srt` / `container-use` isolation.
@@ -158,7 +161,7 @@ impl Commands {
     ///   `toolchain`, `spec`, `devcontainer`, `service`, `serve --detach|--stop`,
     ///   `adr lint`/`audit`/`add`/`stamp --no-db`, and all tool/prompt/`--self-test` hooks).
     /// - `SqliteOnlyZeroModel`: SQLite read/write allowed, strictly 0 ML model loads (`upgrade`,
-    ///   `grant`, `audit`, `stats`, `tui --snapshot|--json`,
+    ///   `inbox`, `grant`, `audit`, `stats`, `tui --snapshot|--json`,
     ///   `consolidate --show-shadow|--dismiss-shadow`, `adr site`, `adr conflict`, `adr veto`,
     ///   `adr review`, `adr supersede`, `adr amend`, `reject`, `gc`, `feedback`, `scip`, `critic`,
     ///   `sync push`, `mcp-stdio`).
@@ -175,14 +178,12 @@ impl Commands {
             | Self::Toolchain(_)
             | Self::Spec(_)
             | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroDb,
-            Self::Calibrate(a) => {
-                if a.db.is_some() && !a.personal {
-                    CommandInitPolicy::LazyStatefulAllowed
-                } else {
-                    CommandInitPolicy::StatelessZeroDb
-                }
+            Self::Calibrate(a) if a.db.is_some() && !a.personal => {
+                CommandInitPolicy::LazyStatefulAllowed
             }
+            Self::Calibrate(_) => CommandInitPolicy::StatelessZeroDb,
             Self::Upgrade(_)
+            | Self::Inbox(_)
             | Self::Grant(_)
             | Self::Audit(_)
             | Self::Stats(_)
@@ -228,125 +229,18 @@ impl Commands {
             {
                 CommandInitPolicy::SqliteOnlyZeroModel
             }
-            Self::Adr(adr) => match &adr.action {
-                AdrSubcommand::Stamp { no_db: true, .. }
-                | AdrSubcommand::Review {
-                    co_sign: true,
-                    db: None,
-                    ..
-                }
-                | AdrSubcommand::Supersede {
-                    file: Some(_),
-                    db: None,
-                    ..
-                }
-                | AdrSubcommand::Amend {
-                    file: Some(_),
-                    db: None,
-                    ..
-                }
-                | AdrSubcommand::Add { .. }
-                | AdrSubcommand::NewId { .. }
-                | AdrSubcommand::Health { .. }
-                | AdrSubcommand::Lint { .. }
-                | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
-                AdrSubcommand::Site { .. }
-                | AdrSubcommand::Conflict(_)
-                | AdrSubcommand::Review { .. }
-                | AdrSubcommand::Veto { .. }
-                | AdrSubcommand::Supersede { .. }
-                | AdrSubcommand::Amend { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
-                AdrSubcommand::Stamp { no_db: false, .. }
-                | AdrSubcommand::Adopt { .. }
-                | AdrSubcommand::Revoke { .. }
-                | AdrSubcommand::Update { .. } => CommandInitPolicy::LazyStatefulAllowed,
-            },
-            Self::HookAgy(args) => {
-                if args.self_test
-                    || matches!(
-                        args.event,
-                        Some(HookAgyEvent::PreToolUse | HookAgyEvent::PreInvocation)
-                    )
-                {
-                    CommandInitPolicy::StatelessZeroDb
-                } else {
-                    CommandInitPolicy::LazyStatefulAllowed
-                }
+            Self::Adr(adr) => Self::adr_init_policy(&adr.action),
+            Self::HookAgy(_)
+            | Self::HookGemini(_)
+            | Self::HookClaude(_)
+            | Self::HookCursor(_)
+            | Self::HookOpenCode(_)
+            | Self::HookPi(_) => self.hook_init_policy(),
+            Self::Serve(args) if args.detach || args.stop || args.replace || args.json => {
+                CommandInitPolicy::StatelessZeroDb
             }
-            Self::HookGemini(args) => {
-                if args.self_test
-                    || matches!(
-                        args.event,
-                        Some(HookGeminiEvent::BeforeTool | HookGeminiEvent::BeforeAgent)
-                    )
-                {
-                    CommandInitPolicy::StatelessZeroDb
-                } else {
-                    CommandInitPolicy::LazyStatefulAllowed
-                }
-            }
-            Self::HookClaude(args) => {
-                if args.self_test
-                    || matches!(
-                        args.event,
-                        Some(HookClaudeEvent::PreToolUse | HookClaudeEvent::UserPromptSubmit)
-                    )
-                {
-                    CommandInitPolicy::StatelessZeroDb
-                } else {
-                    CommandInitPolicy::LazyStatefulAllowed
-                }
-            }
-            Self::HookCursor(args) => {
-                if args.self_test
-                    || matches!(
-                        args.event,
-                        Some(
-                            HookCursorEvent::SessionStart
-                                | HookCursorEvent::BeforePrompt
-                                | HookCursorEvent::BeforeReadFile
-                                | HookCursorEvent::BeforeShell
-                                | HookCursorEvent::PreToolUse
-                        )
-                    )
-                {
-                    CommandInitPolicy::StatelessZeroDb
-                } else {
-                    CommandInitPolicy::LazyStatefulAllowed
-                }
-            }
-            Self::HookOpenCode(args) => {
-                if args.self_test
-                    || matches!(
-                        args.event,
-                        Some(HookOpenCodeEvent::PreToolUse | HookOpenCodeEvent::PreInvocation)
-                    )
-                {
-                    CommandInitPolicy::StatelessZeroDb
-                } else {
-                    CommandInitPolicy::LazyStatefulAllowed
-                }
-            }
-            Self::HookPi(args) => {
-                if args.self_test
-                    || matches!(
-                        args.event,
-                        Some(HookPiEvent::PreToolUse | HookPiEvent::BeforeAgent)
-                    )
-                {
-                    CommandInitPolicy::StatelessZeroDb
-                } else {
-                    CommandInitPolicy::LazyStatefulAllowed
-                }
-            }
-            Self::Serve(args) => {
-                if args.detach || args.stop || args.replace || args.json {
-                    CommandInitPolicy::StatelessZeroDb
-                } else {
-                    CommandInitPolicy::LazyStatefulAllowed
-                }
-            }
-            Self::Recall(_)
+            Self::Serve(_)
+            | Self::Recall(_)
             | Self::Status(_)
             | Self::Init(_)
             | Self::Bootstrap(_)
@@ -361,6 +255,101 @@ impl Commands {
             | Self::IngestHook(_)
             | Self::Eval(_)
             | Self::Orchestrate(_) => CommandInitPolicy::LazyStatefulAllowed,
+        }
+    }
+
+    fn adr_init_policy(action: &AdrSubcommand) -> CommandInitPolicy {
+        match action {
+            AdrSubcommand::Stamp { no_db: true, .. }
+            | AdrSubcommand::Review {
+                co_sign: true,
+                db: None,
+                ..
+            }
+            | AdrSubcommand::Supersede {
+                file: Some(_),
+                db: None,
+                ..
+            }
+            | AdrSubcommand::Amend {
+                file: Some(_),
+                db: None,
+                ..
+            }
+            | AdrSubcommand::Add { .. }
+            | AdrSubcommand::NewId { .. }
+            | AdrSubcommand::Health { .. }
+            | AdrSubcommand::Lint { .. }
+            | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
+            AdrSubcommand::Site { .. }
+            | AdrSubcommand::Conflict(_)
+            | AdrSubcommand::Review { .. }
+            | AdrSubcommand::Veto { .. }
+            | AdrSubcommand::Supersede { .. }
+            | AdrSubcommand::Amend { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
+            AdrSubcommand::Stamp { no_db: false, .. }
+            | AdrSubcommand::Adopt { .. }
+            | AdrSubcommand::Revoke { .. }
+            | AdrSubcommand::Update { .. } => CommandInitPolicy::LazyStatefulAllowed,
+        }
+    }
+
+    fn hook_init_policy(&self) -> CommandInitPolicy {
+        let is_stateless = match self {
+            Self::HookAgy(a) => {
+                a.self_test
+                    || matches!(
+                        a.event,
+                        Some(HookAgyEvent::PreToolUse | HookAgyEvent::PreInvocation)
+                    )
+            }
+            Self::HookGemini(a) => {
+                a.self_test
+                    || matches!(
+                        a.event,
+                        Some(HookGeminiEvent::BeforeTool | HookGeminiEvent::BeforeAgent)
+                    )
+            }
+            Self::HookClaude(a) => {
+                a.self_test
+                    || matches!(
+                        a.event,
+                        Some(HookClaudeEvent::PreToolUse | HookClaudeEvent::UserPromptSubmit)
+                    )
+            }
+            Self::HookCursor(a) => {
+                a.self_test
+                    || matches!(
+                        a.event,
+                        Some(
+                            HookCursorEvent::SessionStart
+                                | HookCursorEvent::BeforePrompt
+                                | HookCursorEvent::BeforeReadFile
+                                | HookCursorEvent::BeforeShell
+                                | HookCursorEvent::PreToolUse
+                        )
+                    )
+            }
+            Self::HookOpenCode(a) => {
+                a.self_test
+                    || matches!(
+                        a.event,
+                        Some(HookOpenCodeEvent::PreToolUse | HookOpenCodeEvent::PreInvocation)
+                    )
+            }
+            Self::HookPi(a) => {
+                a.self_test
+                    || matches!(
+                        a.event,
+                        Some(HookPiEvent::PreToolUse | HookPiEvent::BeforeAgent)
+                    )
+            }
+            _ => false,
+        };
+        if is_stateless {
+            CommandInitPolicy::StatelessZeroDb
+        } else {
+            CommandInitPolicy::LazyStatefulAllowed
         }
     }
 }

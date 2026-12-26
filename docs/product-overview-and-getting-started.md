@@ -179,7 +179,7 @@ git init
 cortex init --target claude
 ```
 
-*(Need interactive 12-dilemma constitution calibration before bootstrapping? Run `cortex calibrate` followed by `cortex bootstrap --target <harness>`.)*
+*(Need interactive 12-dilemma constitution calibration before bootstrapping? Run `cortex calibrate` followed by `cortex init --target <harness>`.)*
 
 ### Step 2b (Optional): Full-Power Setup for Cloud Harnesses (`e5-small` + SCIP)
 
@@ -221,9 +221,10 @@ cortex decide \
 git add .
 git commit -s -m 'chore: initialize CORTEX-OS constitution and 5-harness setup'
 
-# Read-only preflight audit (DOC-01..DOC-14) and unified local linter (ADRs, rules, policy, diff)
+# Read-only preflight audit (DOC-01..DOC-14), unified local linter, and human-only approval inbox
 cortex doctor
 cortex lint --diff
+cortex inbox
 ```
 
 Open **`agy`**, **Claude Code**, **Cursor**, **OpenCode**, or **Pi**—your agent immediately sees the currency rule, protects `.env*` and governance paths, and exposes all **6 Exocortex MCP tools** (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`, `cortex_request_access`, and `cortex_adr_health`).
@@ -245,7 +246,7 @@ You rarely type `cortex decide` manually. Your coding agent drafts **95% of the 
 
 ### Zero-Disruption Monorepo Adoption
 Existing 10-year-old repositories are never blocked by pre-existing technical debt:
-1. **Zero Code Changes Needed:** Run `cortex calibrate` (or `cortex calibrate --personal` for individual developer ZPD overlays in `$CORTEX_HOME/profile.yaml` without touching `_genesis/constitution.yaml`) and `cortex bootstrap --target all` at the repo root.
+1. **Zero Code Changes Needed:** Run `cortex calibrate` (or `cortex calibrate --personal` for individual developer ZPD overlays in `$CORTEX_HOME/profile.yaml` without touching `_genesis/constitution.yaml`) and `cortex init --target all` at the repo root.
 2. **Seal & Synchronize New or Updated ADRs:**
    `cortex bootstrap` already indexes tracked `docs/adr/*.md` files read-only into local SQLite. To seal newly added or updated Markdown ADRs (with YAML frontmatter staged in Git) into `HUMAN_VERIFIED` state:
    ```bash

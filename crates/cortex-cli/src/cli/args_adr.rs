@@ -51,7 +51,7 @@ pub enum AdrSubcommand {
         /// Optional Ed25519 SSH private key (or test-ring key) path to attach `cortex_sig`.
         #[arg(long = "sign-key")]
         sign_key: Option<PathBuf>,
-        /// Explicitly allow intentional in-place re-stamping of a modified `HUMAN_VERIFIED` ADR (`ADR-20261215-2C9408`).
+        /// Explicitly allow intentional in-place re-stamping of a modified `HUMAN_VERIFIED` ADR.
         #[arg(long = "allow-restamp")]
         allow_restamp: bool,
         /// Stamp staged `.md` files only with strictly 0 SQLite opens and 0 `/dev/tty` prompts (`StatelessZeroDb`).
@@ -88,7 +88,7 @@ pub enum AdrSubcommand {
         uid: String,
         #[arg(long)]
         reason: String,
-        /// Optional active `HUMAN_VERIFIED` or `CONSTITUTIONAL` replacement ADR/rule UID in the same namespace (`ADR-0009`).
+        /// Optional active `HUMAN_VERIFIED` or `CONSTITUTIONAL` replacement ADR/rule UID in the same namespace.
         #[arg(long = "superseded-by")]
         superseded_by: Option<String>,
         #[arg(long)]
@@ -165,7 +165,7 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Sign and record a domain-separated Git ADR veto (`cortex-adr-veto-v1`) on a staged or explicit ADR file (`ADR-0004`).
+    /// Sign and record a domain-separated Git ADR veto (`cortex-adr-veto-v1`) on a staged or explicit ADR file.
     Veto {
         /// Explicit ADR Markdown file path (mutually exclusive with `--staged`).
         target: Option<PathBuf>,
@@ -211,7 +211,7 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Record a non-deprecating ADR amendment (`--by <NEW_UID>` amends `<OLD_UID>`) in frontmatter and/or SQLite (`ADR-20261222-BD73E9`).
+    /// Record a non-deprecating ADR amendment (`--by <NEW_UID>` amends `<OLD_UID>`) in frontmatter and/or SQLite.
     Amend {
         /// Amended (existing active `HUMAN_VERIFIED`) ADR UID (e.g. `ADR-0001`).
         old_uid: String,
@@ -238,8 +238,7 @@ pub enum AdrSubcommand {
         json: bool,
     },
     /// Record an ADR lifecycle review action (`--reaffirm`, `--contest`, `--resolve-contest`,
-    /// `--deprecate`, `--co-sign`, or `--import-ledger`) via `/dev/tty` human confirmation
-    /// (`ADR-20261222-9807F7`).
+    /// `--deprecate`, `--co-sign`, or `--import-ledger`) via `/dev/tty` human confirmation.
     #[command(group(
         ArgGroup::new("review_mode")
             .required(true)
@@ -257,47 +256,50 @@ pub enum AdrSubcommand {
         /// Target ADR or decision UID (required for all modes except `--import-ledger`).
         uid: Option<String>,
         /// Reaffirm an uncontested active `HUMAN_VERIFIED` ADR and reset its review/churn anchor.
-        #[arg(long)]
+        #[arg(long, help_heading = "Lifecycle Actions")]
         reaffirm: bool,
         /// Flag an active `HUMAN_VERIFIED` ADR as contested with a mandatory `--reason`.
-        #[arg(long)]
+        #[arg(long, help_heading = "Lifecycle Actions")]
         contest: bool,
         /// Resolve an active contested `HUMAN_VERIFIED` ADR and reset its review/churn anchor.
-        #[arg(long = "resolve-contest")]
+        #[arg(long = "resolve-contest", help_heading = "Lifecycle Actions")]
         resolve_contest: bool,
         /// Deprecate a `HUMAN_VERIFIED` ADR (or attach `--superseded-by` to an already-deprecated ADR).
-        #[arg(long)]
+        #[arg(long, help_heading = "Lifecycle Actions")]
         deprecate: bool,
         /// Append a maintainer co-signature to an existing `_cortex/adr_lifecycle.json` entry without bumping revision.
-        #[arg(long = "co-sign")]
+        #[arg(long = "co-sign", help_heading = "Lifecycle Actions")]
         co_sign: bool,
         /// Verify and reconcile `_cortex/adr_lifecycle.json` into local SQLite and (in solo mode) write the host pin.
-        #[arg(long = "import-ledger")]
+        #[arg(long = "import-ledger", help_heading = "Lifecycle Actions")]
         import_ledger: bool,
         /// Concise rationale (required for `--contest`, optional for `--resolve-contest` and `--deprecate`).
-        #[arg(long)]
+        #[arg(long, help_heading = "Metadata & Deprecation")]
         reason: Option<String>,
         /// Structured revocation taxonomy for `--deprecate`.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, help_heading = "Metadata & Deprecation")]
         kind: Option<AdrRevocationKindArg>,
         /// Replacement verified ADR UID linked via `SUPERSEDES` during `--deprecate`.
-        #[arg(long = "superseded-by")]
+        #[arg(long = "superseded-by", help_heading = "Metadata & Deprecation")]
         superseded_by: Option<String>,
         /// Maintainer signer ID from `_genesis/maintainers.toml` (required in team repos).
-        #[arg(long)]
+        #[arg(long, help_heading = "Team Signing")]
         signer: Option<String>,
         /// Ed25519 SSH private key path used to sign `cortex-adr-lifecycle-v1` payloads.
-        #[arg(long = "sign-key")]
+        #[arg(long = "sign-key", help_heading = "Team Signing")]
         sign_key: Option<PathBuf>,
-        #[arg(long)]
+        /// Target workspace directory (defaults to current working directory).
+        #[arg(long, help_heading = "Paths & Output")]
         workspace: Option<PathBuf>,
-        #[arg(long)]
+        /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
+        #[arg(long, help_heading = "Paths & Output")]
         db: Option<PathBuf>,
-        #[arg(long)]
+        /// Emit structured JSON output.
+        #[arg(long, help_heading = "Paths & Output")]
         json: bool,
     },
     /// Declare or resolve a symmetric SQLite-local `CONFLICTS_WITH` edge between two active
-    /// `HUMAN_VERIFIED` Decision ADRs via `/dev/tty` human confirmation (`ADR-20261223-63CB25`).
+    /// `HUMAN_VERIFIED` Decision ADRs via `/dev/tty` human confirmation.
     Conflict(AdrConflictArgs),
 }
 

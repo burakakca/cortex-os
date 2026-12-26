@@ -39,58 +39,60 @@ impl From<ConstitutionPresetArg> for ConstitutionPreset {
 #[derive(Debug, Clone, Default, Args)]
 pub struct InitArgs {
     /// Zero-friction OSS contributor setup (`0` tracked-file modifications, `0` maintainer keys required).
-    #[arg(long)]
+    #[arg(long, help_heading = "Constitution & Policy")]
     pub contributor: bool,
     /// Alias for `--contributor` (`--oss-contributor`).
-    #[arg(long = "oss-contributor")]
+    #[arg(long = "oss-contributor", help_heading = "Constitution & Policy")]
     pub oss_contributor: bool,
     /// Governance rigor template (`strict`, `balanced`, or `startup`; defaults to `balanced` when `--preset` is supplied alone).
-    #[arg(long)]
+    #[arg(long, help_heading = "Constitution & Policy")]
     pub template: Option<String>,
     /// Domain archetype constitution preset (`web-saas`, `systems-security`, `library-sdk`, `data-ml`, or `minimal`; orthogonal to `--template`).
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help_heading = "Constitution & Policy")]
     pub preset: Option<ConstitutionPresetArg>,
     /// Parent policy file enforced via monotonic strictness ratchet (`PolicyControls`).
-    #[arg(long = "parent-policy")]
+    #[arg(long = "parent-policy", help_heading = "Constitution & Policy")]
     pub parent_policy: Option<PathBuf>,
     /// Compute and write `policy.lock.json` (`BLAKE3`-sealed ratchet lockfile).
-    #[arg(long = "write-policy-lock")]
+    #[arg(long = "write-policy-lock", help_heading = "Constitution & Policy")]
     pub write_policy_lock: bool,
     /// Explicitly reset an existing `policy.lock.json` instead of preserving verified `effective_controls` & `parent_controls_floor`.
-    #[arg(long = "force-reset-policy")]
+    #[arg(long = "force-reset-policy", help_heading = "Constitution & Policy")]
     pub force_reset_policy: bool,
-    /// Opt-in Tier-3 external non-secret host path posture (`hands-off`, `readonly-allowed`, `strict-grant-required`; `ADR-0020`).
-    #[arg(long = "external-host", value_enum)]
+    /// Opt-in Tier-3 external non-secret host path posture (`hands-off`, `readonly-allowed`, `strict-grant-required`).
+    #[arg(long = "external-host", value_enum, help_heading = "Constitution & Policy")]
     pub external_host: Option<ExternalHostPolicyArg>,
-    /// Opt-in bounded local reversible Git write posture (`workspace-allowed`, `grant-required`; `ADR-0021`).
-    #[arg(long = "git-local-write", value_enum)]
+    /// Opt-in bounded local reversible Git write posture (`workspace-allowed`, `grant-required`).
+    #[arg(long = "git-local-write", value_enum, help_heading = "Constitution & Policy")]
     pub git_local_write: Option<GitLocalWritePolicyArg>,
     /// Materialize native harness plugins, hooks, MCP configs, and skills in the same command (`antigravity`, `claude`, `cursor`, `opencode`, `pi`, `all`, or `gemini-legacy`).
-    #[arg(long, value_enum, conflicts_with_all = ["contributor", "oss_contributor"])]
+    #[arg(long, value_enum, help_heading = "Harness Integration", conflicts_with_all = ["contributor", "oss_contributor"])]
     pub target: Option<BootstrapTarget>,
     /// Rule directive profile for `--target` bootstrap (`default`/`socratic` or `lean`; omits to inherit existing `managed.lock.json` profile).
-    #[arg(long, value_enum, requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
+    #[arg(long, value_enum, help_heading = "Harness Integration", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
     pub profile: Option<BootstrapProfile>,
     /// Install managed `.git/hooks/pre-commit` and `pre-push` governance bridges alongside `--target`.
-    #[arg(long = "git-hooks", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
+    #[arg(long = "git-hooks", help_heading = "Harness Integration", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
     pub git_hooks: bool,
     /// Overwrite existing non-CORTEX `.git/hooks/*` scripts when `--git-hooks` is passed.
-    #[arg(long = "force-git-hooks", requires = "git_hooks", conflicts_with_all = ["contributor", "oss_contributor"])]
+    #[arg(long = "force-git-hooks", help_heading = "Harness Integration", requires = "git_hooks", conflicts_with_all = ["contributor", "oss_contributor"])]
     pub force_git_hooks: bool,
     /// Wrap generated shell hook commands in POSIX `command -v cortex` fallback so teammates without `cortex` on `PATH` are not blocked.
     #[arg(
         long = "graceful-hooks",
+        help_heading = "Harness Integration",
         requires = "target",
         conflicts_with_all = ["contributor", "oss_contributor", "no_graceful_hooks"]
     )]
     pub graceful_hooks: bool,
     /// Explicitly disable POSIX `command -v cortex` hook fallback (overrides inherited `managed.lock.json` profile).
-    #[arg(long = "no-graceful-hooks", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
+    #[arg(long = "no-graceful-hooks", help_heading = "Harness Integration", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
     pub no_graceful_hooks: bool,
     /// Pin absolute `/.../cortex` binary path in generated MCP and hook configs (workstation-scoped).
     /// Pass bare `--pin-bin` to auto-resolve the running `cortex` executable, or `--pin-bin <PATH>`.
     #[arg(
         long = "pin-bin",
+        help_heading = "Harness Integration",
         num_args = 0..=1,
         default_missing_value = "auto",
         value_name = "PATH",
@@ -99,22 +101,25 @@ pub struct InitArgs {
     )]
     pub pin_bin: Option<PathBuf>,
     /// Explicitly clear any inherited workstation-scoped `--pin-bin` preference in `local_prefs.json` and render PATH-resolved `"cortex"`.
-    #[arg(long = "no-pin-bin", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
+    #[arg(long = "no-pin-bin", help_heading = "Harness Integration", requires = "target", conflicts_with_all = ["contributor", "oss_contributor"])]
     pub no_pin_bin: bool,
     /// Full-Power Setup: PIN-confirmed `scip_sensitivity: shareable` opt-in (only when unset) plus pinned `multilingual-e5-small` install. Works with any `--target` or alone on an existing repository.
-    #[arg(long = "full-power", conflicts_with_all = ["contributor", "oss_contributor", "no_full_power"])]
+    #[arg(long = "full-power", help_heading = "Full-Power Setup", conflicts_with_all = ["contributor", "oss_contributor", "no_full_power"])]
     pub full_power: bool,
     /// Skip the interactive Full-Power Setup offer shown during `--target` bootstrap.
-    #[arg(long = "no-full-power", conflicts_with_all = ["contributor", "oss_contributor"])]
+    #[arg(long = "no-full-power", help_heading = "Full-Power Setup", conflicts_with_all = ["contributor", "oss_contributor"])]
     pub no_full_power: bool,
     /// Explicit `$CORTEX_HOME` directory override (personal profile, default SQLite store, `local_prefs.json`, and upgrade base cache).
-    #[arg(long = "cortex-home")]
+    #[arg(long = "cortex-home", help_heading = "Paths & Output")]
     pub cortex_home: Option<PathBuf>,
-    #[arg(long)]
+    /// Target workspace directory (defaults to current working directory).
+    #[arg(long, help_heading = "Paths & Output")]
     pub workspace: Option<PathBuf>,
-    #[arg(long)]
+    /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
+    #[arg(long, help_heading = "Paths & Output")]
     pub db: Option<PathBuf>,
-    #[arg(long)]
+    /// Emit structured JSON output.
+    #[arg(long, help_heading = "Paths & Output")]
     pub json: bool,
 }
 
@@ -180,7 +185,7 @@ pub struct DecideArgs {
     pub uid: Option<String>,
     #[arg(long)]
     pub namespace: Option<String>,
-    /// Optional maintainer signer ID from `_genesis/maintainers.toml` (`ADR-0004`).
+    /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
     #[arg(long)]
     pub signer: Option<String>,
     /// Optional Ed25519 SSH private key path used to sign the `cortex-hitl-decide-v1` payload.
@@ -219,7 +224,7 @@ pub struct ApproveArgs {
     /// Target sensitivity when promoting `PROMOTE_TEACH_RULE` (`local_only` default, `shareable`, or `public`).
     #[arg(long, default_value = "local_only")]
     pub sensitivity: String,
-    /// Optional active `HUMAN_VERIFIED` rule UID in the same namespace to supersede atomically (`ADR-0009`).
+    /// Optional active `HUMAN_VERIFIED` rule UID in the same namespace to supersede atomically.
     #[arg(long)]
     pub supersede: Option<String>,
     #[arg(long)]
@@ -237,7 +242,7 @@ pub struct RejectArgs {
     pub reviewer: String,
     #[arg(long)]
     pub reason: String,
-    /// Optional maintainer signer ID from `_genesis/maintainers.toml` (`ADR-0004`).
+    /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
     #[arg(long)]
     pub signer: Option<String>,
     /// Optional Ed25519 SSH private key path used to sign the `cortex-hitl-reject-v1` veto payload.
@@ -265,7 +270,7 @@ pub struct SpecArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum SpecSubcommand {
-    /// Convert an EARS Markdown specification into a `PROVISIONAL` ADR (`P1-4`).
+    /// Convert an EARS Markdown specification into a `PROVISIONAL` ADR.
     #[command(name = "to-adr")]
     ToAdr {
         spec: PathBuf,
@@ -413,90 +418,94 @@ pub enum GrantSubcommand {
         /// Pending request ID (e.g. `GRQ-7A4F9C2E`).
         request_id: String,
         /// Single atomic use (`<= 10m` idle cap).
-        #[arg(long)]
+        #[arg(long, help_heading = "Duration & Review")]
         once: bool,
         /// Time-bounded lease (`1m..=8h`; Tier 2B capped at `30m`).
-        #[arg(long)]
+        #[arg(long, help_heading = "Duration & Review")]
         ttl: Option<String>,
         /// Harness session-bound grant (`<= 12h` cap; Tier 2A only).
-        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        #[arg(long, help_heading = "Duration & Review", num_args = 0..=1, default_missing_value = "")]
         session: Option<String>,
         /// Local-only standing grant with mandatory review horizon (Tier 2A only; never `GitLocalWrite`).
-        #[arg(long, alias = "standing")]
+        #[arg(long, alias = "standing", help_heading = "Duration & Review")]
         permanent: bool,
         /// Mandatory review horizon in days for `--permanent` (`1..=90`, default `30`).
-        #[arg(long = "review-days")]
+        #[arg(long = "review-days", help_heading = "Duration & Review")]
         review_days: Option<u16>,
         /// Optional maintainer signer ID from `_genesis/maintainers.toml` (for `--permanent` SSHSIG).
-        #[arg(long)]
+        #[arg(long, help_heading = "Team Signing & Risk")]
         signer: Option<String>,
         /// Optional Ed25519 SSH private key path to sign `--permanent` standing grant approval (`ssh-keygen -Y sign`).
-        #[arg(long = "sign-key")]
+        #[arg(long = "sign-key", help_heading = "Team Signing & Risk")]
         sign_key: Option<PathBuf>,
         /// Optional pre-signed Ed25519 SSHSIG armor string or `.sig` path for `--permanent` standing grant approval.
-        #[arg(long)]
+        #[arg(long, help_heading = "Team Signing & Risk")]
         sig: Option<String>,
         /// Explicit secret/exfiltration risk acknowledgement required for Tier-2B break-glass targets.
-        #[arg(long = "ack-secret-risk")]
+        #[arg(long = "ack-secret-risk", help_heading = "Team Signing & Risk")]
         ack_secret_risk: bool,
         /// Opt-in subagent read-only delegation (Tier-2A FsRead path grants only; --once or --ttl <= 2h).
-        #[arg(long = "allow-subagents")]
+        #[arg(long = "allow-subagents", help_heading = "Team Signing & Risk")]
         allow_subagents: bool,
-        #[arg(long)]
+        /// Target workspace directory (defaults to current working directory).
+        #[arg(long, help_heading = "Paths & Output")]
         workspace: Option<PathBuf>,
-        #[arg(long)]
+        /// Emit structured JSON output.
+        #[arg(long, help_heading = "Paths & Output")]
         json: bool,
     },
     /// Proactively mint a scoped Tier-2 path or bounded `--git-local` access grant via `/dev/tty`.
     Add {
         /// Canonical or workspace-relative Tier-2 path (mutually exclusive with `--git-local`).
-        #[arg(long)]
+        #[arg(long, help_heading = "Target & Scope")]
         path: Option<String>,
         /// Access mode for `--path` (`read` or `write`).
-        #[arg(long)]
+        #[arg(long, help_heading = "Target & Scope")]
         mode: Option<String>,
         /// For Tier-2A directory targets only: authorize subtree (Tier 1/0/2B still unconditionally denied).
-        #[arg(long)]
+        #[arg(long, help_heading = "Target & Scope")]
         recursive: bool,
         /// Comma-separated safe local git actions (`add,commit,branch,stash`; `--permanent` disallowed).
-        #[arg(long = "git-local")]
+        #[arg(long = "git-local", help_heading = "Target & Scope")]
         git_local: Option<String>,
         /// Single atomic use (`<= 10m` idle cap).
-        #[arg(long)]
+        #[arg(long, help_heading = "Duration & Review")]
         once: bool,
         /// Time-bounded lease (`1m..=8h`; Tier 2B capped at `30m`).
-        #[arg(long)]
+        #[arg(long, help_heading = "Duration & Review")]
         ttl: Option<String>,
         /// Harness session-bound grant (`<= 12h` cap; Tier 2A only).
-        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        #[arg(long, help_heading = "Duration & Review", num_args = 0..=1, default_missing_value = "")]
         session: Option<String>,
         /// Local-only standing grant with mandatory review horizon (Tier 2A only; never `GitLocalWrite`).
-        #[arg(long, alias = "standing")]
+        #[arg(long, alias = "standing", help_heading = "Duration & Review")]
         permanent: bool,
         /// Mandatory review horizon in days for `--permanent` (`1..=90`, default `30`).
-        #[arg(long = "review-days")]
+        #[arg(long = "review-days", help_heading = "Duration & Review")]
         review_days: Option<u16>,
         /// Optional maintainer signer ID from `_genesis/maintainers.toml` (for `--permanent` SSHSIG).
-        #[arg(long)]
+        #[arg(long, help_heading = "Team Signing & Risk")]
         signer: Option<String>,
         /// Optional Ed25519 SSH private key path to sign `--permanent` standing grant (`ssh-keygen -Y sign`).
-        #[arg(long = "sign-key")]
+        #[arg(long = "sign-key", help_heading = "Team Signing & Risk")]
         sign_key: Option<PathBuf>,
         /// Optional pre-signed Ed25519 SSHSIG armor string or `.sig` path for `--permanent` standing grant.
-        #[arg(long)]
+        #[arg(long, help_heading = "Team Signing & Risk")]
         sig: Option<String>,
         /// Explicit secret/exfiltration risk acknowledgement required for Tier-2B break-glass targets.
-        #[arg(long = "ack-secret-risk")]
+        #[arg(long = "ack-secret-risk", help_heading = "Team Signing & Risk")]
         ack_secret_risk: bool,
         /// Opt-in subagent read-only delegation (Tier-2A FsRead path grants only; --once or --ttl <= 2h).
-        #[arg(long = "allow-subagents")]
+        #[arg(long = "allow-subagents", help_heading = "Team Signing & Risk")]
         allow_subagents: bool,
         /// Optional concise justification recorded in `audit_ledger`.
-        #[arg(long)]
+        #[arg(long, help_heading = "Target & Scope")]
         reason: Option<String>,
-        #[arg(long)]
+        /// Target workspace directory (defaults to current working directory).
+        #[arg(long, help_heading = "Paths & Output")]
         workspace: Option<PathBuf>,
-        #[arg(long)]
+        /// Emit structured JSON output.
+        #[arg(long, help_heading = "Paths & Output")]
         json: bool,
     },
     /// Renew an active or overdue `--permanent` standing grant via `/dev/tty` (+ SSHSIG if maintainers active).
@@ -552,7 +561,7 @@ pub enum GrantSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Re-authenticate a legitimate PID-1 / systemd --user orphan parent session via `/dev/tty` PIN (`ADR-0027`).
+    /// Re-authenticate a legitimate PID-1 / systemd --user orphan parent session via `/dev/tty` PIN.
     #[command(name = "reauth-session")]
     ReauthSession {
         /// Live target parent process PID to attest (mutually exclusive with `--revoke`/`--revoke-all`).
@@ -567,8 +576,10 @@ pub enum GrantSubcommand {
         /// Revoke all re-authentication attestations for the current workspace.
         #[arg(long = "revoke-all")]
         revoke_all: bool,
+        /// Target workspace directory (defaults to current working directory).
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Emit structured JSON output.
         #[arg(long)]
         json: bool,
     },

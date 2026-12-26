@@ -141,10 +141,10 @@ pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
     "- **Primary Capture Channel (All 6/6 Harnesses):** Whenever the user states a standing engineering rule or updates/revokes an existing one in **any language**, proactively call MCP `cortex_teach_rule` (`Antigravity`, `Claude`, `Cursor`, `Gemini CLI`, `OpenCode`, `Pi`).\n",
     "- **Passive `Stop`-Hook Safety Net Only:** Passive transcript harvesting acts only as a secondary safety net on supported harnesses and fails closed when real `multilingual-e5-small` weights are unavailable; never rely on passive hooks instead of calling `cortex_teach_rule`.\n",
     "1. Call MCP `cortex_teach_rule` (`title`, `body`, `reversibility`, plus optional `supersedes_uid` and `polarity_hint` — `\"affirmative\"`, `\"negative\"`, or `\"revocation\"` — when replacing or revoking an existing rule) to stage the candidate as `PROVISIONAL` and inspect any returned `related_candidates` and `adr_unit_conflicts`.\n",
-    "2. Present the returned `mutation_id` (and any conflicting `related_candidates` or active-ADR `adr_unit_conflicts`) to the user and ask them to run in their interactive terminal:\n",
+    "2. Present the returned `mutation_id` (and any conflicting `related_candidates` or active-ADR `adr_unit_conflicts`) to the user and ask them to run in their interactive terminal (or review all pending items at once via `cortex inbox`):\n",
     "   ```sh\n   cortex approve <MUTATION_ID> --sensitivity shareable\n   ```\n",
     "   (`cortex approve <MUTATION_ID>` defaults fail-closed to `sensitivity=local_only`, which hides the rule from default `cloud_llm` harnesses; pass `--sensitivity shareable` or `public` when cloud-harness agents should recall it, and `--supersede <EXISTING_UID>` to atomically deprecate a conflicting verified rule during approval.)\n",
-    "3. Never invoke mutating governance CLI commands (`cortex approve`, `cortex decide`, `cortex adr stamp|veto|supersede|amend|review|conflict|revoke|add|update`, `cortex grant`, `cortex policy`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, `cortex calibrate`, or `gh pr edit --add-label`) from an agent shell tool. Read-only inspection commands (`cortex adr lint`, `cortex adr audit`, `cortex adr health`, `cortex rules lint`, `cortex rules pack verify`, `cortex status`, `cortex doctor`, `cortex ci-check`) and read-only MCP `cortex_adr_health` (preferred in sandboxed shells for full daemon-backed DB/SCIP/lifecycle-pin checks) are agent-callable.\n\n",
+    "3. Never invoke mutating or human-only governance CLI commands (`cortex approve`, `cortex decide`, `cortex inbox`, `cortex adr stamp|veto|supersede|amend|review|conflict|revoke|add|update`, `cortex grant`, `cortex policy`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, `cortex calibrate`, or `gh pr edit --add-label`) from an agent shell tool. Read-only inspection commands (`cortex lint`, `cortex lint --health`, `cortex lint --diff`, `cortex lint --only adr,rules,policy,health,diff`, `cortex adr lint`, `cortex adr audit`, `cortex adr health`, `cortex rules lint`, `cortex rules pack verify`, `cortex status`, `cortex doctor`, `cortex doctor --only env|harness|governance|adr`, `cortex ci-check`) and read-only MCP `cortex_adr_health` (preferred in sandboxed shells for full daemon-backed DB/SCIP/lifecycle-pin checks) are agent-callable.\n\n",
     "## 4. Loop-Free `Stop` Gate Remediation\n",
     "- If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.\n",
     "- If the `Stop` hook reports ONLY `[POLICY_TAMPER_DETECTED]` on uncommitted Tier-1/managed files or `*.cortex-merge` sidecars, do **NOT** touch those files — ask the human operator to commit `/dev/tty` patches or reconcile any `*.cortex-merge` sidecars via `cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template` (Category A security files allow `--accept-template` only).\n",
@@ -172,14 +172,14 @@ pub const SKILL_CORTEX_ADR_MD: &str = concat!(
     "- **Explicit `path_globs`, `risk_tags` & Optional Epistemic Metadata:** Declare targeted `path_globs` in YAML frontmatter (enabling `recall_context`'s `1.25x` path-scope boost and domain-RBAC scoping) alongside accurate `risk_tags` (e.g., `security`, `governance`, `one_way_door`). Optional signed frontmatter fields include `amends: [ADR-YYYY]`, `assumptions: [...]`, `revisit_if: [...]`, `exclude_path_globs: [...]` (strictly recall-only; never narrows RBAC), and `verified_by: [<rule_id>]`.\n",
     "- **Durable-Contract Principle:** Write ADRs as timeless, repo-agnostic architectural contracts. Omit volatile source line numbers, scratch/plan/board/dogfood IDs, implementation task checklists, and one-off sealing shell commands from ADR body prose.\n",
     "- **Never Write `_cortex/decisions/**`:** Protected by `EXIT 78`. Create `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md` with `epistemic_status: \"PROVISIONAL\"` in YAML frontmatter. Track sealing status strictly via YAML frontmatter using `- **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter (epistemic_status, stamped_blake3, cortex_sig / cortex_sigs).` — never hardcode `- **Status:** Provisional` in body prose (`cortex adr lint` flags stale status prose and missing sections as non-blocking `[WARN]` hints).\n",
-    "- **Agent-Callable Read-Only Verification:** Agents can call read-only MCP `cortex_adr_health` (preferred in sandboxed sessions for full daemon-backed SQLite sync, fresh SCIP symbol drift, active `CONFLICTS_WITH`, and verified solo lifecycle pin checks when `$CORTEX_HOME` is sandbox-restricted; degrades cleanly to zero-DB offline checks when `cortex serve` is offline) and run read-only CLI `cortex adr new-id` (or `cortex adr new-id --json` to mint a collision-safe UID), `cortex adr lint docs/adr` (to verify frontmatter schema, durable-contract hygiene, and Trojan-Source safety), `cortex adr health` (or `cortex adr health --json` / `--strict` to detect dead `path_globs`, broken file/symbol citations, review-horizon/churn staleness, sync drift, contested/invalid lifecycle ledger state, active `CONFLICTS_WITH` edges, and decision unit conflicts), and `cortex adr audit` (when `_cortex/adr.lock` exists) before stopping for human `/dev/tty` sealing. Mutating `cortex adr stamp|veto|supersede|amend|review|conflict|revoke|add|update` remain human `/dev/tty`-only.\n",
+    "- **Agent-Callable Read-Only Verification:** Agents can call read-only MCP `cortex_adr_health` (preferred in sandboxed sessions for full daemon-backed SQLite sync, fresh SCIP symbol drift, active `CONFLICTS_WITH`, and verified solo lifecycle pin checks when `$CORTEX_HOME` is sandbox-restricted; degrades cleanly to zero-DB offline checks when `cortex serve` is offline) and run unified read-only `cortex lint --health --json` (or `cortex lint --only adr,health`), `cortex adr new-id` (or `cortex adr new-id --json` to mint a collision-safe UID), `cortex adr lint docs/adr` (to verify frontmatter schema, durable-contract hygiene, and Trojan-Source safety), `cortex adr health` (or `cortex adr health --json` / `--strict` to detect dead `path_globs`, broken file/symbol citations, review-horizon/churn staleness, sync drift, contested/invalid lifecycle ledger state, active `CONFLICTS_WITH` edges, and decision unit conflicts), and `cortex adr audit` (when `_cortex/adr.lock` exists) before stopping for human `/dev/tty` sealing. Mutating `cortex adr stamp|veto|supersede|amend|review|conflict|revoke|add|update` remain human `/dev/tty`-only.\n",
     "- **Hard Stop Before Coding (`one_way_door` Gate):** After drafting `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md` (`PROVISIONAL`), **STOP** and obtain explicit human approval before writing implementation code. Unstamped `PROVISIONAL` ADRs are intentionally ignored by stateless recall and `md_sync` until sealed by a human.\n\n",
     "## 3. Full Supersession vs. Narrow Amendment\n",
     "- **Narrow Amendment (Refining Specific Clauses):** When modifying or narrowing specific clauses of prior ADR(s) while keeping the rest of those ADR(s) in force, **omit** `supersedes:` in YAML frontmatter, declare `amends: [ADR-YYYY]` (non-deprecating provenance surfaced via `amended_by` in recall; mutually exclusive with `supersedes:`), include a `## Relationship to Prior ADRs / Amended Clauses` table mapping each amended clause vs. clauses remaining in force, and list targeted `path_globs` so `recall_context` boosts the amending ADR. Humans can also record or update amendment provenance via `/dev/tty`:\n",
     "  ```sh\n",
     "  cortex adr amend ADR-YYYY --by ADR-XXXX --file docs/adr/ADR-XXXX-<slug>.md --reason '<REASON>'\n",
     "  ```\n",
-    "- **Full Supersession (`cortex adr supersede`):** Set `supersedes: [ADR-YYYY]` in frontmatter and record SQLite `SUPERSEDES` edges **ONLY** when retiring/replacing the entire prior ADR (use `cortex adr revoke` only when fully revoking an obsolete ADR):\n",
+    "- **Full Supersession (`cortex adr supersede`):** Set `supersedes: [ADR-YYYY]` in frontmatter and record SQLite `SUPERSEDES` edges **ONLY** when retiring/replacing the entire prior ADR (prefer `cortex adr review ADR-YYYY --deprecate` to deprecate an obsolete ADR durably via the signed lifecycle ledger):\n",
     "  ```sh\n",
     "  cortex adr supersede ADR-YYYY --by ADR-XXXX --file docs/adr/ADR-XXXX-<slug>.md\n",
     "  ```\n\n",
@@ -209,7 +209,7 @@ pub const SKILL_CORTEX_ADR_MD: &str = concat!(
     "  cortex adr conflict ADR-XXXX ADR-YYYY --declare --reason '<REASON>'\n",
     "  cortex adr conflict ADR-XXXX ADR-YYYY --resolve --reason '<REASON>'\n",
     "  ```\n",
-    "- **Deferred Seal:** Only commit an unstamped `PROVISIONAL` ADR when the human explicitly approves deferring `/dev/tty` sealing (e.g., until post-release); `cortex doctor` (`DOC-10`) and `cortex status` will passively remind the human about pending `PROVISIONAL` ADRs.\n"
+    "- **Deferred Seal:** Only commit an unstamped `PROVISIONAL` ADR when the human explicitly approves deferring `/dev/tty` sealing (e.g., until post-release); `cortex inbox`, `cortex doctor` (`DOC-10`), and `cortex status` will passively remind the human about pending `PROVISIONAL` ADRs.\n"
 );
 
 pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
@@ -223,13 +223,13 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "- Ask the user to install `cortex` onto their `PATH` (or pin the binary path), resolve any `DOC-11` duplicate `cortex` binaries on `PATH`, and reload their IDE/CLI:\n",
     "  ```sh\n",
     "  install -m 0755 ./target/release/cortex ~/.local/bin/cortex\n",
-    "  cortex bootstrap --target all --pin-bin ~/.local/bin/cortex\n",
+    "  cortex init --target all --pin-bin ~/.local/bin/cortex\n",
     "  ```\n",
     "- Note: `--pin-bin` is workstation-scoped (persisted in `$CORTEX_HOME/upgrades/<ws>/local_prefs.json`); shared team repos should prefer `--no-pin-bin` so harness configs stay `PATH`-resolved (`\"cortex\"`).\n\n",
     "## 2. Offline `cortex serve` UDS Socket, `BUILD_HASH_MISMATCH` (`EXIT 76`), Service & `CORTEX_EMBEDDER`\n",
     "- When `[CORTEX-OS: daemon offline — stateless Git snapshot active]` appears, hooks serve read-only keyword-matched `_genesis/constitution.yaml` axioms and **SSHSIG-signed** `docs/adr/*.md` (requiring `_genesis/maintainers.toml` with valid maintainer signatures; solo repos with unsigned ADRs require `cortex serve` for ADR recall) without SQLite, routing verified `_cortex/adr_lifecycle.json` revocations into `<revoked_decisions>`.\n",
-    "- Ask the user to start the local daemon (`cortex serve`), install the persistent OS background service (`cortex service install` for macOS `launchd` or Linux `systemd --user`; check with `cortex service status`), or inspect health via `cortex status` and `cortex doctor`.\n",
-    "- **`EXIT 76` (`BUILD_HASH_MISMATCH`):** After upgrading or rebuilding `cortex`, the running daemon and any long-lived IDE MCP bridge (`cortex mcp-stdio`) may hold stale binary digests (structured MCP errors indicate whether `stale_side` is `daemon` or `mcp_client`). Run `cortex service restart` AND reload the IDE/editor MCP server so client and daemon digests match; isolate development builds with `--cortex-home <DIR>` and `--socket <PATH>`.\n",
+    "- Ask the user to start the local daemon (`cortex serve`), install the persistent OS background service (`cortex service install` for macOS `launchd` or Linux `systemd --user`; check with `cortex service status`), inspect health via `cortex status`, `cortex lint --json`, or scoped `cortex doctor --only env|harness|governance|adr`, or review all pending governance queues in one view via human-only `cortex inbox`.\n",
+    "- **`EXIT 76` (`BUILD_HASH_MISMATCH`):** After upgrading or rebuilding `cortex`, the running daemon and any long-lived IDE MCP bridge (`cortex mcp-stdio`) may hold stale binary digests (structured MCP errors indicate whether `stale_side` is `daemon` or `mcp_client`). Ask the user to run `cortex service restart` AND reload the IDE/editor MCP server so client and daemon digests match; isolate development builds with `--cortex-home <DIR>` and `--socket <PATH>`.\n",
     "- Set `CORTEX_EMBEDDER=auto|neural|deterministic` (`--embedder` overrides env on `cortex eval`) to control the local embedding backend; `cortex status` and `cortex doctor` (`DOC-05`) report `embedder_mode`, `effective_model_id`, and `passive U-Gate disabled (non-neural)` whenever a non-neural embedder is active.\n\n",
     "## 3. Template Drift & Non-Destructive Upgrades (`DOC-10`)\n",
     "- When `cortex doctor` (`DOC-10`) reports managed template drift or version skew, ask the user to preview and apply non-destructive updates in their own terminal (use `--restart-service` to stop and restart an installed OS daemon service cleanly, and add `--refresh-service-unit` when switching the installed `cortex` binary path):\n",
@@ -242,7 +242,7 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "- `DOC-10` also passively surfaces pending unstamped `PROVISIONAL` ADRs in `docs/adr/`.\n\n",
     "## 4. Scoped Access Grants Audit (`DOC-12`)\n",
     "- `DOC-12` audits `$CORTEX_HOME/grants/` (`0700` dir / `0600` files), `grants.key` `BLAKE3_keyed` MAC integrity, expired or overdue standing (`--permanent`) grants (`> 90d` review horizon), and `HEAD`-bound `Stop` receipts.\n",
-    "- Ask the human user to inspect or maintain grants in `/dev/tty` via `cortex grant list`, `cortex grant review`, `cortex grant revoke <ID>`, or `cortex grant prune`.\n\n",
+    "- Ask the human user to inspect or maintain grants in `/dev/tty` via `cortex grant list`, `cortex grant review <ID>`, `cortex grant revoke <ID>`, or `cortex grant prune`.\n\n",
     "## 5. Policy Lockfile, Custom Path Tiers & Required Axioms Integrity (`DOC-13`)\n",
     "- `DOC-13` verifies `policy.lock.json` (`schema_version = \"1.1\" | \"1.2\" | \"1.3\"`) `BLAKE3` digests across `_genesis/constitution.yaml`, `.cortex/rules/**`, `_genesis/maintainers.toml`, and `.cortex-pack/*.pack`, along with locked `required_axiom_ids`, `rule_severities`, `egress_mode` floors, `parent_controls_floor`, v1.2 custom repo path tiers (`protected_paths_tier1`, `protected_paths_tier2a`, `relaxed_default_tier2a_paths`, `ci_block_custom_tier2a`), and v1.3 posture fields (`external_host_policy`, `git_local_write_policy`).\n",
     "- Legacy `1.0` lockfiles migrate non-destructively via `cortex upgrade`; intentional governance edits, custom path policies, or posture locks must be managed strictly in human `/dev/tty` via `cortex policy show|verify|reseal|protect|relax-default|ci-block-tier2a|external-host|git-local-write|sign` (or `cortex init --write-policy-lock`).\n\n",
@@ -557,6 +557,9 @@ mod tests {
             "related_candidates",
             "cortex approve <MUTATION_ID> --sensitivity shareable",
             "sensitivity=local_only",
+            "cortex lint",
+            "cortex inbox",
+            "cortex doctor --only",
             "cloud_llm",
             "--supersede <EXISTING_UID>",
             "secondary safety net",
@@ -583,6 +586,9 @@ mod tests {
             );
         }
         for required in [
+            "cortex init --target all --pin-bin",
+            "cortex lint --json",
+            "cortex inbox",
             "--refresh-service-unit",
             "--no-pin-bin",
             "--oss-contributor",
@@ -643,6 +649,21 @@ mod tests {
             !SKILL_CORTEX_ADR_MD.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"),
             "SKILL_CORTEX_ADR_MD must not recommend legacy hardcoded --db default"
         );
+        assert!(
+            SKILL_CORTEX_ADR_MD.contains("cortex adr review ADR-YYYY --deprecate"),
+            "SKILL_CORTEX_ADR_MD must recommend canonical `cortex adr review --deprecate`"
+        );
+        for (name, md) in [
+            ("SKILL_CORTEX_WORKFLOW_MD", SKILL_CORTEX_WORKFLOW_MD),
+            ("SKILL_CORTEX_ADR_MD", SKILL_CORTEX_ADR_MD),
+            ("SKILL_CORTEX_DIAGNOSTICS_MD", SKILL_CORTEX_DIAGNOSTICS_MD),
+        ] {
+            assert!(
+                md.len() <= 24 * 1024,
+                "{name} exceeded 24 KiB budget: {} bytes",
+                md.len()
+            );
+        }
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub(crate) mod hooks_common;
 pub mod hooks_ext;
 pub(crate) mod hooks_payload;
 pub(crate) mod hooks_stop;
+pub mod inbox_cmd;
+mod inbox_scan;
 pub mod init_bootstrap;
 pub mod init_cmd;
 mod init_full_power;
@@ -231,6 +233,10 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
     match command {
         Commands::Doctor(args) => daemon::run_doctor_cli(args, heavy_gate),
         Commands::Lint(args) => lint_cmd::run_lint_cli(args, heavy_gate),
+        Commands::Inbox(args) => {
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
+            inbox_cmd::run_inbox_cli(args)
+        }
         Commands::Upgrade(args) => {
             assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             upgrade_cmd::run_upgrade_cli(args)

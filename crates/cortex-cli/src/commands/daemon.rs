@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use super::common::{
-    emit_cli_json_error, ensure_private_dir, resolve_cortex_home_dir, resolve_workspace_namespace,
-    resolve_workspace_or_cwd, try_resolve_cortex_home_dir,
+    compute_workspace_namespace_readonly, emit_cli_json_error, ensure_private_dir,
+    resolve_cortex_home_dir, resolve_workspace_or_cwd, try_resolve_cortex_home_dir,
 };
 use crate::cli::{
     DoctorArgs, McpStdioArgs, RecallArgs, ServeArgs, StatusArgs, ToolchainArgs, ToolchainSubcommand,
@@ -350,7 +350,7 @@ pub fn summarize_workspace_active_grants(
     now_unix: u64,
 ) -> ActiveGrantsStatusSummary {
     let grants_dir = cortex_home.join("grants");
-    let ws_ns = resolve_workspace_namespace(workspace, None);
+    let ws_ns = compute_workspace_namespace_readonly(workspace);
     let snap_res = audit_grants_store_readonly(&grants_dir, &ws_ns);
     let snap_opt = match snap_res {
         Ok(None) => {
@@ -576,6 +576,178 @@ pub fn format_status_embedder_line(embedder_mode: &str, model_id: &str) -> Strin
     }
 }
 
+fn format_tty_drift_summary(template_drift: &crate::upgrade::WorkspaceDriftStatus) -> String {
+    match template_drift {
+        crate::upgrade::WorkspaceDriftStatus::UpToDate {
+            version,
+            managed_count,
+            customized_files,
+        } => {
+            if customized_files.is_empty() {
+                format!("up_to_date (v{version}, {managed_count} files)")
+            } else {
+                format!(
+                    "up_to_date (v{version}, {managed_count} files, {} customized)",
+                    customized_files.len()
+                )
+            }
+        }
+        crate::upgrade::WorkspaceDriftStatus::NotCortexWorkspace => "none".to_string(),
+        crate::upgrade::WorkspaceDriftStatus::LegacyUnmanaged { .. } => {
+            "warn (legacy; run `cortex upgrade --adopt --dry-run`)".to_string()
+        }
+        crate::upgrade::WorkspaceDriftStatus::Drifted {
+            from_version,
+            to_version,
+            drifted_files,
+            ..
+        } => {
+            let (from_safe, _) = crate::tui::escape_for_terminal_review(from_version);
+            format!(
+                "warn ({from_safe} -> {to_version}, {} drifted; run `cortex upgrade --dry-run`)",
+                drifted_files.len()
+            )
+        }
+        crate::upgrade::WorkspaceDriftStatus::TamperedOrMalformed { detail } => {
+            let (safe, _) = crate::tui::escape_for_terminal_review(detail);
+            format!("failed ({safe})")
+        }
+    }
+}
+
+/// Render compact aligned TTY status block while keeping non-TTY pinned line formatting intact.
+pub fn format_status_tty_block(
+    st: &crate::ipc::DaemonStatusResponse,
+    effective_mode: &str,
+    template_drift: &crate::upgrade::WorkspaceDriftStatus,
+    pending_provisional_adrs: &[crate::upgrade::PendingProvisionalAdr],
+    active_grants: &ActiveGrantsStatusSummary,
+    mode: &crate::fmt::OutputMode,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let is_tampered = active_grants.status == "tampered"
+        || matches!(
+            template_drift,
+            crate::upgrade::WorkspaceDriftStatus::TamperedOrMalformed { .. }
+        );
+    let is_warn = matches!(
+        template_drift,
+        crate::upgrade::WorkspaceDriftStatus::LegacyUnmanaged { .. }
+            | crate::upgrade::WorkspaceDriftStatus::Drifted { .. }
+    ) || !pending_provisional_adrs.is_empty()
+        || active_grants.pending > 0
+        || active_grants.overdue_standing > 0
+        || active_grants.standing > 0;
+    let badge = if is_tampered {
+        mode.badge(crate::fmt::Badge::Fail)
+    } else if is_warn {
+        mode.badge(crate::fmt::Badge::Warn)
+    } else {
+        mode.badge(crate::fmt::Badge::Ok)
+    };
+    let _ = writeln!(
+        out,
+        "{badge} {} (v{}, uptime={}s)",
+        mode.bold("cortex serve running"),
+        st.version,
+        st.uptime_secs
+    );
+    let drift_summary = format_tty_drift_summary(template_drift);
+    let ugate = crate::neural_embed::passive_ugate_notice_for_model_id(&st.model_id)
+        .unwrap_or("passive U-Gate active");
+    let (ns_safe, _) = crate::tui::escape_for_terminal_review(&st.bound_namespace);
+    let grants_val = if let Some(ref detail) = active_grants.detail {
+        let (safe_detail, _) = crate::tui::escape_for_terminal_review(detail);
+        format!(
+            "{} (active={}, standing={}, overdue={}, pending={}; {safe_detail})",
+            active_grants.status,
+            active_grants.active,
+            active_grants.standing,
+            active_grants.overdue_standing,
+            active_grants.pending
+        )
+    } else {
+        format!(
+            "{} (active={}, standing={}, overdue={}, pending={})",
+            active_grants.status,
+            active_grants.active,
+            active_grants.standing,
+            active_grants.overdue_standing,
+            active_grants.pending
+        )
+    };
+    let rows = [
+        (
+            "Daemon",
+            format!(
+                "build={}  schema={}  git={}",
+                st.build_version, st.schema_version, st.git_sha
+            ),
+        ),
+        (
+            "Runtime",
+            format!(
+                "model={}  mode={}  egress={}  ({ugate})",
+                st.model_id, effective_mode, st.effective_egress_mode
+            ),
+        ),
+        (
+            "Workspace",
+            format!(
+                "namespace={ns_safe}  active_nodes={}  templates={drift_summary}",
+                st.active_nodes
+            ),
+        ),
+        ("Grants", grants_val),
+        (
+            "Queues",
+            format!(
+                "provisional_adrs={}, pending_grants={}, overdue_grants={} (run `cortex inbox` for HITL/shadow)",
+                pending_provisional_adrs.len(),
+                active_grants.pending,
+                active_grants.overdue_standing
+            ),
+        ),
+    ];
+    for (label, value) in &rows {
+        let padded = format!("{label:<10}");
+        let _ = writeln!(out, "  {} {value}", mode.cyan(&padded));
+    }
+    for adr in pending_provisional_adrs.iter().take(3) {
+        let (path_safe, _) = crate::tui::escape_for_terminal_review(&adr.path);
+        let (reason_safe, _) = crate::tui::escape_for_terminal_review(&adr.reason);
+        let _ = writeln!(out, "  {} {path_safe} ({reason_safe})", mode.dim("ADR:"));
+    }
+    if pending_provisional_adrs.len() > 3 {
+        let _ = writeln!(
+            out,
+            "  {}",
+            mode.dim(&format!(
+                "... and {} more unsealed ADR(s)",
+                pending_provisional_adrs.len() - 3
+            ))
+        );
+    }
+    if active_grants.status == "tampered" {
+        let _ = writeln!(
+            out,
+            "  {}",
+            mode.red("Run `cortex doctor --only governance` to inspect grant store tamper.")
+        );
+    } else if !pending_provisional_adrs.is_empty()
+        || active_grants.pending > 0
+        || active_grants.overdue_standing > 0
+    {
+        let _ = writeln!(
+            out,
+            "  {}",
+            mode.dim("Run `cortex inbox` in your terminal to inspect all pending items.")
+        );
+    }
+    out
+}
+
 pub fn run_status_cli(args: StatusArgs) -> ExitCode {
     let env_embedder_mode = match crate::neural_embed::resolve_embedder_selection_mode(None) {
         Ok(m) => m,
@@ -638,24 +810,39 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
                     .embedder_mode
                     .as_deref()
                     .unwrap_or_else(|| env_embedder_mode.as_str());
-                println!(
-                    "cortex serve: version={} build={} git_sha={} schema={} model={} embedder_mode={} egress={} namespace={} active_nodes={} uptime={}s",
-                    st.version,
-                    st.build_version,
-                    st.git_sha,
-                    st.schema_version,
-                    st.model_id,
-                    effective_mode,
-                    st.effective_egress_mode,
-                    st.bound_namespace,
-                    st.active_nodes,
-                    st.uptime_secs
-                );
-                println!("{}", format_status_embedder_line(effective_mode, &st.model_id));
-                for line in format_status_workspace_lines(&template_drift, &pending_provisional_adrs) {
-                    println!("{line}");
+                let mode = crate::fmt::OutputMode::detect_stdout();
+                if mode.is_tty {
+                    print!(
+                        "{}",
+                        format_status_tty_block(
+                            &st,
+                            effective_mode,
+                            &template_drift,
+                            &pending_provisional_adrs,
+                            &active_grants,
+                            &mode
+                        )
+                    );
+                } else {
+                    println!(
+                        "cortex serve: version={} build={} git_sha={} schema={} model={} embedder_mode={} egress={} namespace={} active_nodes={} uptime={}s",
+                        st.version,
+                        st.build_version,
+                        st.git_sha,
+                        st.schema_version,
+                        st.model_id,
+                        effective_mode,
+                        st.effective_egress_mode,
+                        st.bound_namespace,
+                        st.active_nodes,
+                        st.uptime_secs
+                    );
+                    println!("{}", format_status_embedder_line(effective_mode, &st.model_id));
+                    for line in format_status_workspace_lines(&template_drift, &pending_provisional_adrs) {
+                        println!("{line}");
+                    }
+                    println!("{}", format_status_grants_line(&active_grants));
                 }
-                println!("{}", format_status_grants_line(&active_grants));
             }
             ExitCode::from(EXIT_OK)
         }
@@ -810,4 +997,82 @@ pub fn run_toolchain_cli(tc: ToolchainArgs) -> ExitCode {
         }
     }
     ExitCode::from(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_status_tty_block_renders_aligned_fields_and_neutralizes_ansi() {
+        let st = crate::ipc::DaemonStatusResponse {
+            version: "3.22.0".to_string(),
+            build_version: "3.22.0".to_string(),
+            git_sha: "abc1234".to_string(),
+            protocol_version: "1".to_string(),
+            schema_version: "3.6.0".to_string(),
+            model_id: "multilingual-e5-small-q8".to_string(),
+            embedder_mode: Some("auto".to_string()),
+            effective_egress_mode: "LOCAL_ONLY".to_string(),
+            bound_namespace: "repo\x1b[31m-ns".to_string(),
+            uptime_secs: 42,
+            active_nodes: 7,
+        };
+        let drift = crate::upgrade::WorkspaceDriftStatus::UpToDate {
+            version: "3.22.0".to_string(),
+            managed_count: 18,
+            customized_files: Vec::new(),
+        };
+        let grants = ActiveGrantsStatusSummary {
+            status: "warn".to_string(),
+            active: 1,
+            standing: 1,
+            overdue_standing: 1,
+            pending: 2,
+            detail: None,
+        };
+        let rendered = format_status_tty_block(
+            &st,
+            "auto",
+            &drift,
+            &[],
+            &grants,
+            &crate::fmt::OutputMode::plain(),
+        );
+        assert!(rendered.contains("cortex serve running (v3.22.0, uptime=42s)"));
+        assert!(rendered.contains("Daemon"));
+        assert!(rendered.contains("Runtime"));
+        assert!(rendered.contains("Grants"));
+        assert!(rendered.contains("Queues"));
+        assert!(rendered.contains("Run `cortex inbox` in your terminal"));
+        assert!(!rendered.contains('\x1b'));
+        assert!(rendered.contains("<U+001B>"));
+
+        // Color TTY pads label BEFORE applying ANSI escapes and surfaces tampered grant detail.
+        let tampered_grants = ActiveGrantsStatusSummary {
+            status: "tampered".to_string(),
+            active: 0,
+            standing: 0,
+            overdue_standing: 0,
+            pending: 0,
+            detail: Some("GRANT_STORE_TAMPERED: bad MAC".to_string()),
+        };
+        let color_mode = crate::fmt::OutputMode {
+            is_tty: true,
+            color: true,
+            rich: true,
+            width: 100,
+        };
+        let colored = format_status_tty_block(
+            &st,
+            "auto",
+            &drift,
+            &[],
+            &tampered_grants,
+            &color_mode,
+        );
+        assert!(colored.contains("\x1b[36mDaemon    \x1b[0m"));
+        assert!(colored.contains("GRANT_STORE_TAMPERED: bad MAC"));
+        assert!(colored.contains("cortex doctor --only governance"));
+    }
 }

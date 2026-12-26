@@ -1,6 +1,6 @@
 # CORTEX-OS Features and Full CLI Reference
 
-- **Document Scope:** Root Flags, 3-Tier `CommandInitPolicy`, Complete Reference for all 45 CLI Subcommands, Flags & Environment Variables (`CORTEX_EMBEDDER`, `CORTEX_UI_FORMAT`), Canonical Exit Codes, `+0 MB` Exocortex MCP Tools & 6 Prompt Workflows, `DIL-01..12` Calibration Matrix, `.cortex-pack` Critic, and Blind Dual-Agent AST Rule Synthesis
+- **Document Scope:** Root Flags, 3-Tier `CommandInitPolicy`, Grouped 5-Section `cortex --help`, Complete Reference for all 46 CLI Subcommands, Flags & Environment Variables (`CORTEX_EMBEDDER`, `CORTEX_UI_FORMAT`), Canonical Exit Codes & Structured Handoff Metadata, `+0 MB` Exocortex MCP Tools & 6 Prompt Workflows, `DIL-01..12` Calibration Matrix, `.cortex-pack` Critic, and Blind Dual-Agent AST Rule Synthesis
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
 - **Navigation:** [Home (`README.md`)](../README.md) | [Docs Index & ADR Registry](./README.md) | [Getting Started](./product-overview-and-getting-started.md) | [Team Governance](./team-and-multi-discipline-governance.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md)
 
@@ -41,7 +41,7 @@ cortex --version --ast-grep
 | Policy Class | Mechanical Runtime Guarantee | Subcommands Covered |
 | :--- | :--- | :--- |
 | **`StatelessZeroDb`** | **0 SQLite opens AND 0 ML model weight loads**; guarantees `< 15 ms` hook latency and `< 120 MB` CI RSS. | `ci-check`, `lint`, `synthesize-rule`, `doctor`, `calibrate` *(default & all `--personal` invocations; without `--db`)*, `policy` (`show\|verify\|reseal\|protect\|relax-default\|ci-block-tier2a\|external-host\|git-local-write\|sign`), `toolchain`, `spec to-adr`, `devcontainer init`, `service` (`install\|uninstall\|status\|start\|stop\|restart`), `serve --detach\|--stop`, `adr stamp --no-db`, `adr supersede --file` (without `--db`), `adr amend --file` (without `--db`), `adr review --co-sign` (without `--db`), `adr add\|lint\|audit\|health\|new-id`, `rules lint`, `rules pack` (`list\|verify\|install\|uninstall\|sign` — all 5 subcommands `StatelessZeroDb` per `ADR-0025`), all `--self-test` flags, `hook-agy pre-invocation\|pre-tool-use`, `hook-claude user-prompt-submit\|pre-tool-use`, `hook-cursor before-prompt\|before-shell\|pre-tool-use`, `hook-opencode pre-invocation\|pre-tool-use`, `hook-pi before-agent\|pre-tool-use`, `hook-gemini before-agent\|before-tool` |
-| **`SqliteOnlyZeroModel`** | SQLite read/write allowed; **0 ML model weight loads** (zero tensor allocation). | `upgrade`, `grant` (`approve\|add\|review\|list\|revoke\|prune\|reauth-session`), `audit verify\|export\|revisions`, `stats tokens\|quality`, `reject`, `gc`, `feedback`, `scip`, `critic`, `sync push`, `tui --snapshot\|--json`, `consolidate --show-shadow\|--dismiss-shadow\|--all-shadow` *(shadow-only)*, `adr veto\|supersede\|amend\|review\|conflict\|site` *(DB-backed modes)*, `mcp-stdio` (zero-RAM stdio bridge + offline `cortex_request_access`) |
+| **`SqliteOnlyZeroModel`** | SQLite read/write allowed; **0 ML model weight loads** (zero tensor allocation). | `upgrade`, `inbox` *(strictly read-only, zero sidecars)*, `grant` (`approve\|add\|review\|list\|revoke\|prune\|reauth-session`), `audit verify\|export\|revisions`, `stats tokens\|quality`, `reject`, `gc`, `feedback`, `scip`, `critic`, `sync push`, `tui --snapshot\|--json`, `consolidate --show-shadow\|--dismiss-shadow\|--all-shadow` *(shadow-only)*, `adr veto\|supersede\|amend\|review\|conflict\|site` *(DB-backed modes)*, `mcp-stdio` (zero-RAM stdio bridge + offline `cortex_request_access`) |
 | **`LazyStatefulAllowed`** | Full SQLite + lazy single-load (`OnceLock`) neural embedding worker (`2 MiB` stacks) initialized only when required. | `serve`, `recall`, `status`, `init`, `bootstrap`, `calibrate --db <PATH>` *(project calibration only)*, `decide`, `approve`, `adr stamp` *(default & `--db <PATH>`)*, `adr adopt\|revoke\|update`, `tui` (interactive), `ui`, `relay serve`, `sync pull\|shred`, `consolidate` *(other modes)*, `export-rule`, `outbox`, `ingest-hook`, `eval`, `orchestrate`, `hook-agy stop`, `hook-claude stop`, `hook-cursor stop`, `hook-opencode stop`, `hook-pi stop`, `hook-gemini after-agent` |
 
 > [!NOTE]
@@ -49,12 +49,12 @@ cortex --version --ast-grep
 
 ---
 
-## 2. Complete CLI Command & Flag Reference (All 45 Top-Level Commands)
+## 2. Complete CLI Command & Flag Reference (All 46 Top-Level Commands)
 
 > [!NOTE]
-> **Focused `cortex --help` Surface:** Nine machine-invoked plumbing and legacy dormant commands (`hook-agy`, `hook-claude`, `hook-cursor`, `hook-gemini`, `hook-opencode`, `hook-pi`, `mcp-stdio`, `ingest-hook`, and `outbox`) are marked `#[command(hide = true)]` so interactive `cortex --help` stays focused on human operator commands. All 9 remain 100% callable, governed by `ADR-0022`, and fully documented below.
+> **Grouped 5-Section `cortex --help` Surface:** Top-level `cortex --help` dynamically renders all 37 visible operator commands from `Cli::command().get_subcommands()` into five sections — **Daily & Diagnostics**, **Governance & Approvals (`/dev/tty`)**, **Rules, Policy & Verification**, **Setup & Workspace Tools**, and **Daemon, Maintenance & Sync** — keeping every useful niche command visible while an exhaustive CI parity test prevents drift. Nine machine-invoked plumbing and legacy dormant commands (`hook-agy`, `hook-claude`, `hook-cursor`, `hook-gemini`, `hook-opencode`, `hook-pi`, `mcp-stdio`, `ingest-hook`, and `outbox`) stay hidden from root `--help` while remaining 100% callable, governed by `ADR-0022`, and documented below.
 
-### 2.1 Memory Daemon, Health & Hybrid Retrieval (`serve`, `recall`, `status`, `mcp-stdio`)
+### 2.1 Memory Daemon, Health, Inbox & Hybrid Retrieval (`serve`, `recall`, `status`, `inbox`, `mcp-stdio`)
 
 #### `cortex serve`
 Starts the `0600` `UDS` memory, `U-Gate`, and `SCIP` broker daemon (supports `launchd` and `systemd --user` socket activation, plus `BoundSocketGuard` `flock`-locked stale-UDS reboot recovery). Honors `CORTEX_EMBEDDER=auto|neural|deterministic` (`EXIT 64` on invalid values); `HELLO` negotiates any known CORTEX `model_id` and returns `HelloAck.active_model_id`. Pre-warms the neural embedder, cognitive passage caches, and non-blocking `scip_meta`-only SCIP path stats on boot with foreground yield guards; offloads heavy synchronous RPCs (`RecallContext`, `SteelmanChallenge`, `TeachRule`, `SocraticExplain`, `IngestTranscript`, and `RunScip`) off Tokio async worker threads onto bounded `tokio::task::spawn_blocking` (`max_blocking_threads = worker_threads.max(4) * 2`, `2 MiB` stacks) and bounded inference permits with a coalesced async `Stop` transcript ingest worker (`<= 64` total / `<= 8` per namespace, bounded shutdown drain), cooperative `shutdown_flag` process-group cancellation, and a bounded `3s` Tokio runtime shutdown (`rt.shutdown_timeout(3s)`), keeping `Status`/`Shutdown`/`RequestAccess` and concurrent hook/MCP RPCs responsive during neural embedding or SCIP runs. For interactive human `/dev/tty` sessions (e.g. macOS workspaces inside `~/Documents` without code signing or `launchd`), `--detach` (`StatelessZeroDb` in the launcher, blocked for agents/subagents with `EXIT 78`, requiring `/dev/tty` 4-digit PIN and refusing when an active OS service manages the same socket) spawns `cortex serve` in a new POSIX session (`setsid`) with a scrubbed allowlisted environment, EUID-owned `0700` directories, and `0600` `O_NOFOLLOW` log files; `--detach --replace` gracefully stops any running standalone/detached daemon (including stale binaries returning `BUILD_HASH_MISMATCH`) and waits for full process exit before spawning the replacement; and `--stop` gracefully shuts down a standalone/detached daemon via authenticated UDS shutdown or verified same-EUID `cortex` peer `SIGTERM`.
@@ -79,8 +79,22 @@ cortex recall "SQLite physical delete and HITL approval rules" \
 ```
 
 #### `cortex status`
-Reports authenticated `cortex serve` health, active `model_id`, `embedder_mode` (`CORTEX_EMBEDDER`), `effective_model_id`, `passive U-Gate disabled (non-neural)` visibility whenever non-neural, `RCU` epoch, active grant summary, and workspace binding.
+Reports authenticated `cortex serve` health, active `model_id`, `embedder_mode` (`CORTEX_EMBEDDER`), `effective_model_id`, `passive U-Gate disabled (non-neural)` visibility whenever non-neural, `RCU` epoch, template drift, active grant summary, and workspace binding. On interactive TTYs, renders a compact aligned status block (Daemon, Runtime, Workspace, Grants, and Inbox pending counts with a `cortex inbox` pointer when items await review); piped/non-TTY output preserves the pinned line-oriented format for automation.
 - **Flags:** `--workspace <DIR>`, `--socket <PATH>`, `--json`
+
+#### `cortex inbox` (`SqliteOnlyZeroModel`, `ADR-20261226-DEAFC9`)
+Unified human-only, strictly read-only operator queue consolidating every governance item awaiting review in the current workspace across four storage surfaces with zero disk writes and zero SQLite sidecar creation:
+1. **Pending HITL Rules & Decisions** (`pending_hitl_mutations` joined with `nodes`, strictly workspace-namespace-scoped, surfacing `stale` revision flags, partial quorum `approvals_count`, and accurate solo/team/stale `cortex approve` or `cortex reject --reason` commands).
+2. **Pending & Overdue Tier-2 Access Grants** (`audit_grants_store_readonly`, `audit_reauth_store_readonly`, and `list_pending_requests`, surfacing `--ack-secret-risk` for Tier-2B requests and `--signer`/`--sign-key` for team standing grant renewals while omitting `session_id`, `mac_hex`, `grants.key`, and `ws_cap.token`).
+3. **Unstamped `PROVISIONAL` ADRs** (fail-closed `64 KiB` recursive `O_NOFOLLOW` scan over `docs/adr/` and `_cortex/decisions/` verifying `_cortex/adr.lock` and file EUID, emitting single-quoted `git add '<PATH>' && cortex adr stamp --staged` commands).
+4. **Corroborated (`hits >= 2`) Active Unpromoted Shadow Candidates** (`shadow_rule_candidates` exact workspace-root namespace with `promoted_mutation_id IS NULL`, omitting raw `first_session_id`, `last_session_id`, and `embedding_q8`, plus a compact count of omitted `hits == 1` rows).
+
+Classified unconditionally `MutatingForbidden` in agent shells (`ADR-0022`) and guarded at binary entry by `ensure_human_non_subagent_process("cortex inbox")` (`EXIT 78`). Enforces `try_resolve_cortex_home_dir()` (zero `/tmp` fallback), anchored root-to-leaf symlink-chain checks on `--workspace`/`--cortex-home`/`--db`, `compute_workspace_namespace_readonly`, hot `-journal` refusal, `open_sqlite_readonly_wal_safe(..., false)`, N-1 Schema v4 probing, lossless `<U+XXXX>` human-stdout escaping, and deterministic exit-code precedence `78` (tamper/subagent) `>` `77` (sandbox `EPERM`) `>` `64` (usage/missing explicit `--db`/unreadable cold WAL or hot `-journal`) `>` `0`.
+- **Flags:** `--workspace <DIR>`, `--db <PATH>`, `--cortex-home <DIR>`, `--json`
+```bash
+cortex inbox
+cortex inbox --json
+```
 
 #### `cortex mcp-stdio`
 Zero-extra-RAM (`+0 MB`, `SqliteOnlyZeroModel`) `JSON-RPC 2.0` (`2024-11-05`) stdio MCP bridge maintaining a persistent single-slot authenticated UDS session pool (`McpUdsSessionPool`, keyed strictly by `(socket, workspace, egress, local_endpoint_verified, origin_trace_id)` so parent and subagent sessions never share a `HELLO` connection, with automatic reconnect retries restricted to idempotent read-only tools and zero retry on `TimedOut` for `cortex_adr_health`) forwarding tool calls to `cortex serve` and serving `prompts/list` & `prompts/get` (auto-detects newline-delimited and `Content-Length` framing). When the daemon is offline (`HookConnectError::DaemonOffline` strictly — never on `AuthOrProtocol`), `recall_context`, `cortex_steelman_challenge`, `cortex_socratic_explain`, and `cortex_adr_health` degrade cleanly to stateless read-only fallback (`"offline_stateless": true`, zero disk SQLite/models, fail-closed `policy.lock.json` / `cloud_llm` / BOLA checks; `cortex_teach_rule` and `cortex_request_access` remain daemon-required). On `BUILD_HASH_MISMATCH`, preserves the immutable process-lifetime `BINARY_BUILD_HASH` (`OnceLock`), reports structured `data: { code, stale_side, action, hint }`, and flushes the error before exiting cleanly (`Ok(())`) strictly when `stale_side == "mcp_client"` (`on_disk != in_memory`) so IDE harnesses respawn the rebuilt binary automatically while staying alive for `stale_side == "daemon"` (`cortex service restart`).
@@ -299,7 +313,7 @@ All hook bridges read JSON from `stdin` and return pure single-line JSON on `std
 
 ---
 
-### 2.6 Self-Hosted Relay, E2EE Team Sync, Audit Ledger, Memory Consolidation & Admin UI (`P1` / `P2`)
+### 2.6 Self-Hosted Relay, E2EE Team Sync, Audit Ledger, Memory Consolidation & Admin UI
 
 > [!NOTE]
 > **Local-First & Open-Core Architectural Principle:** Multi-tenant SaaS billing, external IdP/OIDC login, and commercial SaaS hosting are permanently excluded from CORTEX-OS. `cortex relay serve`, `cortex ui`, and `cortex adr site` operate strictly as self-hosted or local-loopback components.
@@ -341,6 +355,13 @@ All hook bridges read JSON from `stdin` and return pure single-line JSON on `std
 | `79` | `SUPPRESSION_BYPASS_REQUIRES_APPROVAL` | Newly added (`+` line) `// cortex-ignore` or `// ast-grep-ignore` without `--suppression-approved` (pure `.md`/`.markdown` files exempt). |
 | `80` | `HITL_BYPASS_REVIEW` | Inline suppression added during `cortex orchestrate` subagent run; halted for human review. |
 | `81` | `NEEDS_HUMAN_INTERVENTION` | `cortex orchestrate` exhausted `1 + max_retries` mechanical repair budget; circuit breaker tripped. |
+
+### Structured Machine-Actionable Handoff Metadata (`--json` Errors & `PreToolUse` Denials)
+
+To help AI harnesses surface exact human next steps instead of guessing or retrying blocked operations, CLI `--json` `EXIT 78` errors and `PreToolUseDecision` denials (emitted directly by OpenCode, Pi, and Gemini Legacy hooks; Antigravity `{"decision","reason"}`, Claude Code `hookSpecificOutput`, and Cursor native envelopes preserve their wire schemas) include three additive fields alongside existing diagnostic keys:
+- **`requires_human_tty`** (`bool`): `true` when the blocked action requires an interactive human terminal outside agent/subagent ancestry.
+- **`blocked_by`** (`string`): canonical machine-readable category — `"subagent_quarantine"`, `"no_controlling_tty"`, `"tier2_grant_required"`, or `"policy_tamper"`.
+- **`recommended_human_command`** (`string`, optional): copy-pasteable operator command (for example `cortex inbox`, `cortex grant approve <REQUEST_ID>`, `cortex grant approve <REQUEST_ID> --ack-secret-risk`, or `cortex upgrade`).
 
 ---
 

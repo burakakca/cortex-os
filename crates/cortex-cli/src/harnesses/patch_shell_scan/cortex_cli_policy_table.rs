@@ -208,8 +208,9 @@ pub(crate) const READ_ONLY_SAFE_SPECS: &[ReadOnlyCliSpec] = &[
 /// Exhaustive set of `MutatingForbidden` Clap DFS leaf paths unconditionally denied in agent
 /// shells, workflows, inline scripts, and PTY input (`ADR-0022` §1).
 pub(crate) const MUTATING_FORBIDDEN_CLI_PATHS: &[&[&str]] = &[
-    // Unconditional mutating top-level leaves (24)
+    // Unconditional mutating top-level leaves (25)
     &["serve"],
+    &["inbox"],
     &["upgrade"],
     &["hook-agy"],
     &["hook-gemini"],

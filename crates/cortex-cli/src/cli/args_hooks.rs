@@ -191,7 +191,7 @@ pub enum BootstrapProfile {
 pub struct BootstrapArgs {
     #[arg(long, value_enum, default_value_t = BootstrapTarget::Antigravity)]
     pub target: BootstrapTarget,
-    /// Pin absolute `/.../cortex` binary path in generated MCP and hook configs (`GAP-01`, workstation-scoped).
+    /// Pin absolute `/.../cortex` binary path in generated MCP and hook configs (workstation-scoped).
     /// Pass bare `--pin-bin` to auto-resolve the running `cortex` executable, or `--pin-bin <PATH>`.
     #[arg(
         long = "pin-bin",
@@ -201,10 +201,10 @@ pub struct BootstrapArgs {
         conflicts_with = "no_pin_bin"
     )]
     pub pin_bin: Option<PathBuf>,
-    /// Explicitly clear any inherited workstation-scoped `--pin-bin` preference in `local_prefs.json` and render PATH-resolved `"cortex"` (`ADR-0018` §2).
+    /// Explicitly clear any inherited workstation-scoped `--pin-bin` preference in `local_prefs.json` and render PATH-resolved `"cortex"`.
     #[arg(long = "no-pin-bin")]
     pub no_pin_bin: bool,
-    /// Wrap shell hook commands in POSIX `command -v cortex` advisory fallback (`D10`).
+    /// Wrap shell hook commands in POSIX `command -v cortex` advisory fallback.
     #[arg(long = "oss-contributor", conflicts_with = "no_oss_contributor")]
     pub oss_contributor: bool,
     /// Explicitly disable POSIX `--oss-contributor` wrapper (overrides inherited `managed.lock.json` profile).
@@ -213,7 +213,7 @@ pub struct BootstrapArgs {
     /// Rule directive profile (`default`/`socratic` enables proactive Socratic coaching; `lean` omits it; omits to inherit existing `managed.lock.json` profile).
     #[arg(long, value_enum)]
     pub profile: Option<BootstrapProfile>,
-    /// Install managed `.git/hooks/pre-commit` and `pre-push` governance bridges (`GAP-05`).
+    /// Install managed `.git/hooks/pre-commit` and `pre-push` governance bridges.
     #[arg(long = "git-hooks")]
     pub git_hooks: bool,
     /// Overwrite existing non-CORTEX `.git/hooks/*` scripts when `--git-hooks` is passed.
@@ -222,11 +222,13 @@ pub struct BootstrapArgs {
     /// Overwrite reconciled Category B/C customized managed files instead of preserving them.
     #[arg(long)]
     pub force: bool,
+    /// Target workspace directory (defaults to current working directory).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     /// Explicit `$CORTEX_HOME` directory override (for out-of-tree `local_prefs.json` and base cache).
     #[arg(long = "cortex-home")]
     pub cortex_home: Option<PathBuf>,
+    /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
     #[arg(long)]
     pub db: Option<PathBuf>,
     /// Emit machine-readable JSON output to `stdout`.
