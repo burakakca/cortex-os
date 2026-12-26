@@ -73,8 +73,7 @@ pub fn run_recall_real_adr_e2e_eval(
         let stage = parse_stage(&seed.stage_status);
         let sens = parse_sensitivity(&seed.sensitivity);
         if stage == StageStatus::Active && sens != Sensitivity::LocalOnly {
-            active_passage_vecs
-                .push((seed.uid.clone(), embedder.embed_passage(&seed.title, &body)));
+            active_passage_vecs.push((seed.uid.clone(), cortex_core::embed_node_passage(embedder.as_ref(), NodeType::Decision, &seed.title, &body)));
         }
         let node = NewNode {
             uid: seed.uid.clone(),

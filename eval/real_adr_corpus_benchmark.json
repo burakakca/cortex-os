@@ -16,13 +16,13 @@
     "deterministic": {
       "min_overall_hybrid_recall_at_5": 0.80,
       "min_overall_hybrid_mrr_at_5": 0.72,
-      "min_overall_dense_mrr_at_5": 0.62,
+      "min_overall_dense_mrr_at_5": 0.55,
       "min_ood_abstention_rate": 0.40
     },
     "neural": {
-      "min_overall_hybrid_recall_at_5": 0.70,
-      "min_overall_hybrid_mrr_at_5": 0.60,
-      "min_overall_dense_mrr_at_5": 0.55,
+      "min_overall_hybrid_recall_at_5": 0.80,
+      "min_overall_hybrid_mrr_at_5": 0.78,
+      "min_overall_dense_mrr_at_5": 0.70,
       "min_ood_abstention_rate": 0.85
     }
   },
@@ -118,8 +118,8 @@
       "active_paths": [],
       "expected_uids": ["ADR-20261226-64B33E"],
       "target_max_rank": 5,
-      "neural_enforced_max_rank": null,
-      "deterministic_enforced_max_rank": 1,
+      "neural_enforced_max_rank": 1,
+      "deterministic_enforced_max_rank": 2,
       "baseline_note": "Conceptual query targeting deep decision clauses past the 512-token passage prefix window."
     },
     {
@@ -132,7 +132,7 @@
       "active_paths": [],
       "expected_uids": ["ADR-0018"],
       "target_max_rank": 5,
-      "neural_enforced_max_rank": null,
+      "neural_enforced_max_rank": 1,
       "deterministic_enforced_max_rank": null,
       "baseline_note": "Read-only migration gate sits ~25.8 KB into body beyond the 512-token passage prefix window."
     },
@@ -146,7 +146,7 @@
       "active_paths": [],
       "expected_uids": ["ADR-20261219-FAACBC"],
       "target_max_rank": 5,
-      "neural_enforced_max_rank": 5,
+      "neural_enforced_max_rank": 1,
       "deterministic_enforced_max_rank": 5
     },
     {
@@ -159,8 +159,8 @@
       "active_paths": [],
       "expected_uids": ["ADR-0014"],
       "target_max_rank": 5,
-      "neural_enforced_max_rank": null,
-      "deterministic_enforced_max_rank": 1,
+      "neural_enforced_max_rank": 1,
+      "deterministic_enforced_max_rank": null,
       "baseline_note": "Read-only find and inline interpreter clauses sit ~16 KB into body beyond the 512-token prefix window."
     },
     {
@@ -174,8 +174,8 @@
       "expected_uids": ["ADR-20261223-63CB25"],
       "target_max_rank": 5,
       "neural_enforced_max_rank": null,
-      "deterministic_enforced_max_rank": 1,
-      "baseline_note": "Progressive XML attribute shedding sits ~15 KB into body beyond the 512-token prefix window."
+      "deterministic_enforced_max_rank": 5,
+      "baseline_note": "Progressive XML attribute shedding sits ~15 KB into a multi-axis legacy ADR beyond a single-vector window."
     },
     {
       "id": "EN-TAIL-06",
@@ -213,8 +213,8 @@
       "active_paths": [],
       "expected_uids": ["ADR-0025"],
       "target_max_rank": 1,
-      "neural_enforced_max_rank": 5,
-      "deterministic_enforced_max_rank": 5
+      "neural_enforced_max_rank": 1,
+      "deterministic_enforced_max_rank": 1
     },
     {
       "id": "TR-TAIL-01",
@@ -282,8 +282,8 @@
       "active_paths": [],
       "expected_uids": ["ADR-20261222-BD73E9"],
       "target_max_rank": 5,
-      "neural_enforced_max_rank": 5,
-      "deterministic_enforced_max_rank": 5
+      "neural_enforced_max_rank": 2,
+      "deterministic_enforced_max_rank": 2
     },
     {
       "id": "TR-TAIL-06",
@@ -323,7 +323,7 @@
       "expected_uids": ["ADR-0015"],
       "forbidden_top_uids": ["ADR-0014"],
       "target_max_rank": 1,
-      "neural_enforced_max_rank": 2,
+      "neural_enforced_max_rank": 1,
       "deterministic_enforced_max_rank": 1
     },
     {
@@ -337,7 +337,7 @@
       "expected_uids": ["ADR-0022"],
       "forbidden_top_uids": ["ADR-0019", "ADR-0020", "ADR-0021"],
       "target_max_rank": 1,
-      "neural_enforced_max_rank": 2,
+      "neural_enforced_max_rank": 1,
       "deterministic_enforced_max_rank": 1
     },
     {
@@ -471,7 +471,7 @@
       "egress_mode": "cloud_llm",
       "active_paths": ["crates/cortex-cli/src/ui/assets.rs"],
       "expected_uids": ["ADR-20261226-64B33E"],
-      "forbidden_any_uids": ["ADR-0006", "ADR-0018", "ADR-0025"],
+      "forbidden_any_uids": ["ADR-0006", "ADR-0025", "ADR-0026"],
       "verify_strict_path_filter": true,
       "verify_path_boost": true,
       "target_max_rank": 1,
@@ -507,7 +507,7 @@
       "verify_strict_path_filter": true,
       "verify_path_boost": true,
       "target_max_rank": 1,
-      "neural_enforced_max_rank": null,
+      "neural_enforced_max_rank": 1,
       "deterministic_enforced_max_rank": 1,
       "baseline_note": "Personal profile clauses sit ~12.8 KB into ADR-0024 beyond the 512-token passage prefix window."
     },

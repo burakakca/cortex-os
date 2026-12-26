@@ -25,7 +25,7 @@ pub use conflicts::{
 pub use counter::PagedAtomicCounter;
 pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
 pub use snapshot_codec::{
-    MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36, SNAPSHOT_MAGIC_V37,
+    MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36, SNAPSHOT_MAGIC_V37, SNAPSHOT_MAGIC_V38,
     extract_verified_embeddings_for_namespace, load_or_create_snapshot_key, load_snapshot_key_readonly, load_verified_snapshot_readonly, read_verified_snapshot, write_snapshot_atomic, write_verified_snapshot,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -1270,7 +1270,7 @@ pub fn recover_rcu_index_from_wal(
             for rec in list_nodes_since_wal_seq(conn, base_wal)? {
                 let indexed = IndexedNode::from_record(&rec);
                 if indexed.is_live_recallable() {
-                    let vec = embedder.embed_passage(&indexed.title, &indexed.body);
+                    let vec = crate::bpe_budget::embed_node_passage(embedder, indexed.node_type, &indexed.title, &indexed.body);
                     rcu.upsert_node(None, indexed, vec, &rec.updated_at)?;
                 } else {
                     rcu.mark_deprecated_in_namespace(
@@ -1294,7 +1294,7 @@ pub fn recover_rcu_index_from_wal(
             let (epistemic_state, ep_wal) = SnapshotEpistemicState::load_all_from_conn(conn)?;
             let mut max_wal = ep_wal;
             let mut entries = Vec::with_capacity(active_nodes.len());
-            for rec in active_nodes { max_wal = max_wal.max(rec.wal_seq.max(0) as u64); let vec = embedder.embed_passage(&rec.title, &rec.body); entries.push((IndexedNode::from_record(&rec), vec)); }
+            for rec in active_nodes { max_wal = max_wal.max(rec.wal_seq.max(0) as u64); let vec = crate::bpe_budget::embed_node_passage(embedder, rec.node_type, &rec.title, &rec.body); entries.push((IndexedNode::from_record(&rec), vec)); }
             let mut idx_edges = Vec::with_capacity(active_edges.len());
             for erec in active_edges { max_wal = max_wal.max(erec.wal_seq.max(0) as u64); idx_edges.push(IndexedEdge::from_record(&erec)); }
             let mut built = ActiveSnapshot::build(1, max_wal, model_id, embedder.dim(), entries, idx_edges, Arc::new(DeltaOverlay::new()));

@@ -273,7 +273,7 @@ impl RevokedDfAccumulator {
         let cur_gen = self.cur_gen;
         let total_want = matcher.len();
         let mut matched = 0usize;
-        for text in [title, body] {
+        let mut scan_line = |text: &str| -> bool {
             crate::retrieval::fts_tokens::for_each_fts_token(
                 text,
                 false,
@@ -295,9 +295,12 @@ impl RevokedDfAccumulator {
                     })
                 },
             );
-            if matched == total_want {
-                break;
-            }
+            matched < total_want
+        };
+        if scan_line(title) {
+            crate::bpe_budget::for_each_adr_body_line(body, |line, meta| {
+                meta.is_non_decision_boilerplate || scan_line(line)
+            });
         }
     }
 }
@@ -379,6 +382,51 @@ fn collect_matched_revoked_tokens(
             })
         },
     );
+    count
+}
+
+/// Collect which query token slots in `matcher` appear in `body` (skipping `## Steelman Coverage`
+/// and non-decision boilerplate blocks) via folded-diacritic exact or bounded morphological matching.
+fn collect_matched_revoked_body_tokens(
+    body: &str,
+    matcher: &FtsQueryMatcher,
+    buf: &mut String,
+    fold_buf: &mut String,
+    out: &mut [bool],
+    exact_out: &mut [bool],
+) -> usize {
+    out.fill(false);
+    let total_want = matcher.len();
+    if total_want == 0 {
+        return 0;
+    }
+    let mut count = 0usize;
+    crate::bpe_budget::for_each_adr_body_line(body, |line, meta| {
+        if meta.in_steelman || meta.is_non_decision_boilerplate {
+            return true;
+        }
+        crate::retrieval::fts_tokens::for_each_fts_token(
+            line,
+            false,
+            buf,
+            |low, _, _, is_pure_num| {
+                if is_pure_num && low.chars().count() < 3 {
+                    return true;
+                }
+                matcher.for_each_match(low, fold_buf, |idx, is_exact| {
+                    if !out[idx] {
+                        out[idx] = true;
+                        count += 1;
+                    }
+                    if is_exact {
+                        exact_out[idx] = true;
+                    }
+                    true
+                })
+            },
+        );
+        true
+    });
     count
 }
 
@@ -770,7 +818,7 @@ pub(crate) fn search_revoked_decisions_strict_with_snapshot_and_df(
             &mut title_matched_flags,
             &mut exact_matched_flags,
         );
-        let _ = collect_matched_revoked_tokens(
+        let _ = collect_matched_revoked_body_tokens(
             &rec.body,
             &eval_matcher,
             &mut tok_buf,

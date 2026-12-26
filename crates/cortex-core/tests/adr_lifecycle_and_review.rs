@@ -1,5 +1,5 @@
 //! Integration tests for signed Git ADR lifecycle ledger (`_cortex/adr_lifecycle.json`),
-//! `CXSNAP37` 8-field `IndexedEpistemicMeta` snapshots, `md_sync_lifecycle` DB-wipe restoration,
+//! `CXSNAP38` 8-field `IndexedEpistemicMeta` snapshots, `md_sync_lifecycle` DB-wipe restoration,
 //! `H8` `vetoed_security` revocation taxonomy, solo host-local keyed-MAC pinning, future-date
 //! review-anchor clamping, and `adr_health` lifecycle diagnostics (`ADR-20261222-9807F7`).
 
@@ -953,16 +953,16 @@ fn cxsnap37_roundtrip_all_8_fields_empty_lists_deprecation_eviction_and_future_c
     }
 
     let raw_snap = fs::read(&snap_path).unwrap();
-    assert_eq!(&raw_snap[..8], b"CXSNAP37", "snapshot must carry CXSNAP37 magic");
+    assert_eq!(&raw_snap[..8], b"CXSNAP38", "snapshot must carry CXSNAP38 magic");
 
-    // Reopen strictly from `CXSNAP37` and verify all lifecycle fields survived despite empty 4 lists.
+    // Reopen strictly from `CXSNAP38` and verify all lifecycle fields survived despite empty 4 lists.
     let reopened =
         CortexEngine::open(&db_path, None, Some(&snap_path), Some(&key_path), 2).unwrap();
     {
         let snap = reopened.rcu().load_snapshot();
         let lc = snap
             .epistemic_meta_for(ns, "ADR-4001")
-            .expect("reaffirmed/contested legacy ADR must NOT be evicted on CXSNAP37 reload");
+            .expect("reaffirmed/contested legacy ADR must NOT be evicted on CXSNAP38 reload");
         assert_eq!(lc.last_reviewed_at.as_deref(), Some("2026-12-10T00:00:00Z"));
         assert_eq!(lc.contest_status, "contested");
         assert_eq!(

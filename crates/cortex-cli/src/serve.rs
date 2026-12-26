@@ -469,11 +469,12 @@ impl CortexCoreBackend {
         for rec in delta_nodes {
             let indexed = cortex_core::rcu::IndexedNode::from_record(&rec);
             let vec_opt = if indexed.is_live_recallable() {
-                Some(
-                    self.engine
-                        .embedder()
-                        .embed_passage(&indexed.title, &indexed.body),
-                )
+                Some(cortex_core::embed_node_passage(
+                    self.engine.embedder().as_ref(),
+                    indexed.node_type,
+                    &indexed.title,
+                    &indexed.body,
+                ))
             } else {
                 None
             };

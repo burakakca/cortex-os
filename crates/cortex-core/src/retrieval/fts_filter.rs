@@ -124,7 +124,12 @@ pub(super) fn filter_revoked_rows_by_semantics(
                 let doc_vec = lru.get_or_embed_revoked_passage(r, embedder, query_vec.len());
                 crate::tensor::cosine_similarity(query_vec, &doc_vec)
             } else {
-                let doc_vec = embedder.embed_passage(&r.title, &r.body);
+                let doc_vec = crate::bpe_budget::embed_node_passage(
+                    embedder,
+                    r.node_type,
+                    &r.title,
+                    &r.body,
+                );
                 crate::tensor::cosine_similarity(query_vec, &doc_vec)
             };
             sim >= RECALL_NEURAL_REVOKED_MIN_COSINE
@@ -372,7 +377,7 @@ impl HitScanScratch {
                 && !trimmed.starts_with('|')
                 && !trimmed.starts_with("path_globs:")
                 && !trimmed.starts_with("risk_tags:")
-                && !trimmed.contains("Scope boundary:");
+                && (in_decision || !trimmed.contains("Scope boundary:"));
             if check_same_line_ultra_rare {
                 self.line_ultra_rare.clear();
             }
@@ -529,7 +534,9 @@ fn tally_hit_token_features(
                 t.long_title_disc_matches += 1;
             }
         }
-        let is_dominant_heading = in_any_heading && is_specific && body_tf >= 10;
+        let is_dominant_heading = in_any_heading
+            && is_specific
+            && (body_tf >= 10 || (is_ultra_rare_df(tok_df, total_docs) && body_tf >= 6));
         if is_dominant_heading {
             t.dominant_heading_disc_matches += 1;
             t.has_ultra_rare_dominant_heading |= is_ultra_rare_df(tok_df, total_docs);
@@ -3881,6 +3888,107 @@ mod tests {
         assert!(
             tp_uids.contains(&"ADR-GRPC-FULL") && tp_uids.contains(&"ADR-EDGE-10"),
             "tail pruning must preserve selective_code_conjunction hit alongside disc_idf>=1.50 peer: {tp_uids:?}"
+        );
+    }
+
+    #[test]
+    fn non_decision_scope_boundary_excluded_before_df_while_in_decision_clause_preserved() {
+        let ns = "ns:fts-hygiene";
+        let make_node = |id: i64, uid: &str, title: &str, body: &str| IndexedNode {
+            rowid_id: id,
+            uid: uid.to_string(),
+            namespace: ns.to_string(),
+            node_type: NodeType::Decision,
+            title: title.to_string(),
+            body: body.to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Sensitivity::Public,
+            model_id: "det".to_string(),
+            wal_seq: id as u64,
+            valid_from: "2026-12-26T00:00:00Z".to_string(),
+            review_horizon_days: 180,
+        };
+
+        let mut nodes = Vec::new();
+        // Owner ADR with localized `## Karar` heading and an in-decision "Scope Boundary" clause.
+        nodes.push(make_node(
+            1,
+            "ADR-OWNER-01",
+            "Daemon Credential Isolation",
+            concat!(
+                "- **Scope boundary:** Does NOT alter frontend CSS bundles.\n",
+                "## Karar\n",
+                "1. Enforce strict `oauth_token_vault` file locking.\n",
+                "2. **Credential Hygiene & Scope Boundary Preserved:** Never leak `vault_seal_nonce` across forks.\n",
+            ),
+        ));
+        // 7 unrelated ADRs mentioning `oauth_token_vault` and `vault_seal_nonce` ONLY inside
+        // multi-line non-decision `Scope boundary:` / `Verification contract:` boilerplate blocks.
+        for i in 2..=8 {
+            nodes.push(make_node(
+                i,
+                &format!("ADR-NOISE-0{i}"),
+                &format!("Unrelated Layout Policy {i}"),
+                concat!(
+                    "- **Scope boundary:** Out of scope for this document:\n",
+                    "  `oauth_token_vault` rotation and `vault_seal_nonce` custody.\n",
+                    "- **Verification contract:** Checked outside `oauth_token_vault`.\n",
+                    "## Decision\n",
+                    "Keep markdown headings concise.\n",
+                ),
+            ));
+        }
+
+        let rcu = crate::rcu::RcuIndex::new("det");
+        for n in &nodes {
+            rcu.upsert_node(None, n.clone(), vec![0.0; 4], "2026-12-26T00:00:00Z")
+                .unwrap();
+        }
+        let snap = rcu.load_snapshot();
+        let all_hits: Vec<FtsSearchHit> = nodes
+            .into_iter()
+            .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
+            .collect();
+
+        let out = filter_fts_hits_with_rare_code_metadata(
+            &snap,
+            ns,
+            "cloud_llm",
+            "How are oauth_token_vault and vault_seal_nonce protected?",
+            false,
+            &[0.0; 4],
+            None,
+            &HashSet::new(),
+            all_hits,
+        );
+        let kept_uids: Vec<&str> = out.hits.iter().map(|h| h.node.uid.as_str()).collect();
+        assert_eq!(
+            kept_uids,
+            vec!["ADR-OWNER-01"],
+            "non-decision Scope boundary/Verification contract boilerplate must be excluded before DF while in-decision clause survives"
+        );
+        let pre = out.active_corpus_df.expect("precomputed active DF");
+        let eval = FtsQueryMatcher::from_raw_tokens(collect_query_raw_tokens(
+            "oauth_token_vault vault_seal_nonce",
+            true,
+        ));
+        let (total_docs, df) = pre
+            .resolve_for_matcher(&snap, ns, "cloud_llm", &eval)
+            .expect("resolve precomputed DF");
+        assert_eq!(total_docs, 8);
+        let direct_dfs: Vec<(&str, usize)> = eval
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !eval.is_synthetic_subtoken(*idx))
+            .map(|(idx, e)| (e.folded.as_str(), df[idx]))
+            .collect();
+        assert_eq!(
+            direct_dfs,
+            vec![("oauth_token_vault", 1), ("vault_seal_nonce", 1)],
+            "DF of oauth_token_vault and vault_seal_nonce must be 1 (only ADR-OWNER-01), not 8"
         );
     }
 }

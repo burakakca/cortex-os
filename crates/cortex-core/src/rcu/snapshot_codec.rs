@@ -1,4 +1,4 @@
-//! Authenticated RCU snapshot persistence (`CXSNAP37` compact binary) protected by a `0600`
+//! Authenticated RCU snapshot persistence (`CXSNAP38` compact binary) protected by a `0600`
 //! 256-bit BLAKE3 MAC key (`D3`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -18,6 +18,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Legacy `v3.3` JSON-bodied snapshot magic (cleanly rejected on read so startup rebuilds from SQLite).
 pub const SNAPSHOT_MAGIC_V33: &[u8; 8] = b"CXSNAP33";
@@ -32,9 +33,17 @@ pub const SNAPSHOT_MAGIC_V35: &[u8; 8] = b"CXSNAP35";
 /// cleanly rejected on read so startup performs a one-time deterministic rebuild from SQLite).
 pub const SNAPSHOT_MAGIC_V36: &[u8; 8] = b"CXSNAP36";
 
-/// Compact Schema v6 little-endian binary snapshot magic (encodes `IndexedEdge.namespace`,
-/// active `adr_amendments`, and all 8 `adr_epistemic_meta` fields) written by `write_verified_snapshot`.
+/// Legacy Schema v6 binary snapshot magic (embedded `NodeType::Decision` passages without
+/// Decision-first extraction; cleanly rejected on read so startup performs a one-time
+/// deterministic rebuild from SQLite without purging `shadow_rule_candidates`).
 pub const SNAPSHOT_MAGIC_V37: &[u8; 8] = b"CXSNAP37";
+
+/// Compact Schema v6 little-endian binary snapshot magic (encodes `IndexedEdge.namespace`,
+/// active `adr_amendments`, all 8 `adr_epistemic_meta` fields, and `NodeType::Decision`
+/// Decision-first passage vectors) written by `write_verified_snapshot`.
+pub const SNAPSHOT_MAGIC_V38: &[u8; 8] = b"CXSNAP38";
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Hard upper bound (`256 MiB`) on `snapshot.bin` reads (`#14`).
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
@@ -491,7 +500,7 @@ fn decode_cxsnap37_body(body: &[u8], expected_model_id: &str) -> io::Result<Acti
     if cursor != body.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "snapshot.bin trailing unconsumed bytes in CXSNAP37 payload",
+            "snapshot.bin trailing unconsumed bytes in CXSNAP38 payload",
         ));
     }
 
@@ -508,9 +517,9 @@ fn decode_cxsnap37_body(body: &[u8], expected_model_id: &str) -> io::Result<Acti
     Ok(snap)
 }
 
-fn compute_cxsnap37_mac(mac_key: &[u8; 32], body: &[u8]) -> blake3::Hash {
+fn compute_cxsnap38_mac(mac_key: &[u8; 32], body: &[u8]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new_keyed(mac_key);
-    hasher.update(SNAPSHOT_MAGIC_V37);
+    hasher.update(SNAPSHOT_MAGIC_V38);
     hasher.update(body);
     hasher.finalize()
 }
@@ -526,22 +535,24 @@ fn write_framed_atomic(
     {
         fs::create_dir_all(parent)?;
     }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.tmp",
+        "{}.tmp.{}.{}",
         snapshot_path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("snapshot.bin")
+            .unwrap_or("snapshot.bin"),
+        std::process::id(),
+        seq
     );
     let tmp_path = snapshot_path.with_file_name(tmp_name);
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        let raw_file = opts.open(&tmp_path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    let raw_file = opts.open(&tmp_path)?;
+    let write_res = (|| -> io::Result<()> {
         let mut writer = BufWriter::new(raw_file);
         writer.write_all(magic)?;
         writer.write_all(mac)?;
@@ -549,9 +560,17 @@ fn write_framed_atomic(
         writer.write_all(body_bytes)?;
         let inner = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
         inner.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    fs::rename(&tmp_path, snapshot_path)?;
+    if let Err(err) = fs::rename(&tmp_path, snapshot_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     if let Some(parent) = snapshot_path.parent()
         && let Ok(dir_file) = File::open(parent)
     {
@@ -560,7 +579,7 @@ fn write_framed_atomic(
     Ok(())
 }
 
-/// Persist `ActiveSnapshot` + `DeltaOverlay` in compact binary `CXSNAP37` framing with keyed BLAKE3 MAC.
+/// Persist `ActiveSnapshot` + `DeltaOverlay` in compact binary `CXSNAP38` framing with keyed BLAKE3 MAC.
 pub fn write_verified_snapshot(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
@@ -568,11 +587,11 @@ pub fn write_verified_snapshot(
 ) -> io::Result<()> {
     let (entries, edges) = collect_sorted_live_entries_and_edges(snap);
     let body_bytes = encode_cxsnap37_body(snap, &entries, &edges)?;
-    let mac = compute_cxsnap37_mac(mac_key, &body_bytes);
-    write_framed_atomic(snapshot_path, SNAPSHOT_MAGIC_V37, mac.as_bytes(), &body_bytes)
+    let mac = compute_cxsnap38_mac(mac_key, &body_bytes);
+    write_framed_atomic(snapshot_path, SNAPSHOT_MAGIC_V38, mac.as_bytes(), &body_bytes)
 }
 
-/// Canonical atomic snapshot writer (delegates to [`write_verified_snapshot`] `CXSNAP37`).
+/// Canonical atomic snapshot writer (delegates to [`write_verified_snapshot`] `CXSNAP38`).
 pub fn write_snapshot_atomic(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
@@ -604,8 +623,8 @@ pub fn write_legacy_cxsnap33_snapshot(
     write_framed_atomic(snapshot_path, SNAPSHOT_MAGIC_V33, mac.as_bytes(), &body_bytes)
 }
 
-/// Read, bound-check, and MAC-authenticate a `CXSNAP37` `snapshot.bin` frame, cleanly rejecting
-/// legacy `CXSNAP33`..`CXSNAP36` frames so startup rebuilds deterministically from SQLite.
+/// Read, bound-check, and MAC-authenticate a `CXSNAP38` `snapshot.bin` frame, cleanly rejecting
+/// legacy `CXSNAP33`..`CXSNAP37` frames so startup rebuilds deterministically from SQLite.
 fn read_and_authenticate_snapshot_frame(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
@@ -641,13 +660,14 @@ fn read_and_authenticate_snapshot_frame(
         || &magic == SNAPSHOT_MAGIC_V34
         || &magic == SNAPSHOT_MAGIC_V35
         || &magic == SNAPSHOT_MAGIC_V36
+        || &magic == SNAPSHOT_MAGIC_V37
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "snapshot.bin legacy CXSNAP33..CXSNAP36 format requires deterministic SQLite rebuild",
+            "snapshot.bin legacy CXSNAP33..CXSNAP37 format requires deterministic SQLite rebuild",
         ));
     }
-    if &magic != SNAPSHOT_MAGIC_V37 {
+    if &magic != SNAPSHOT_MAGIC_V38 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "snapshot.bin magic mismatch",
@@ -691,7 +711,7 @@ fn read_and_authenticate_snapshot_frame(
         ));
     }
 
-    let computed = compute_cxsnap37_mac(mac_key, &body);
+    let computed = compute_cxsnap38_mac(mac_key, &body);
     if !constant_time_eq(stored_mac, computed.as_bytes()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -720,8 +740,8 @@ pub fn read_verified_snapshot_model_id(
     read_str(&body, &mut cursor)
 }
 
-/// Read and authenticate compact `CXSNAP37` binary `snapshot.bin` frames, cleanly rejecting
-/// legacy `CXSNAP33`..`CXSNAP36` frames for deterministic SQLite rebuild and enforcing
+/// Read and authenticate compact `CXSNAP38` binary `snapshot.bin` frames, cleanly rejecting
+/// legacy `CXSNAP33`..`CXSNAP37` frames for deterministic SQLite rebuild and enforcing
 /// `MAX_SNAPSHOT_BYTES` bounded reads (`#14`), keyed BLAKE3 MAC, `schema_version`, and `model_id`.
 pub fn read_verified_snapshot(
     snapshot_path: &Path,
@@ -866,25 +886,25 @@ mod tests {
         });
         snap.epistemic = Arc::new(ep);
 
-        let p37 = dir.join("snap37.bin");
+        let p38 = dir.join("snap38.bin");
         let p33 = dir.join("snap33.bin");
-        write_verified_snapshot(&p37, &key, &snap).expect("write v37");
+        write_verified_snapshot(&p38, &key, &snap).expect("write v38");
         write_legacy_cxsnap33_snapshot(&p33, &key, &snap).expect("write v33");
 
-        assert_eq!(&fs::read(&p37).unwrap()[..8], SNAPSHOT_MAGIC_V37);
-        assert!(fs::metadata(&p37).unwrap().len() < fs::metadata(&p33).unwrap().len());
+        assert_eq!(&fs::read(&p38).unwrap()[..8], SNAPSHOT_MAGIC_V38);
+        assert!(fs::metadata(&p38).unwrap().len() < fs::metadata(&p33).unwrap().len());
 
-        let r37 = read_verified_snapshot(&p37, &key, "m1").expect("read v37");
-        assert_eq!(read_verified_snapshot_model_id(&p37, &key).expect("v37 mid"), "m1");
-        assert_eq!(r37.active_node_count(), 1);
-        assert_eq!(r37.decision_protected_slots.len(), 1);
-        assert_eq!(r37.edges_by_id.get("EDGE-SNAP-01"), Some(&edge));
-        assert_eq!(r37.epistemic.as_ref(), snap.epistemic.as_ref());
-        assert!(r37.epistemic_meta_for("ns", "DEC-LEGACY-01").is_some());
-        assert!(r37.ivf.is_none(), "IVF must remain disabled below 50k threshold");
-        assert!(read_verified_snapshot(&p37, &key, "wrong-model").is_err());
+        let r38 = read_verified_snapshot(&p38, &key, "m1").expect("read v38");
+        assert_eq!(read_verified_snapshot_model_id(&p38, &key).expect("v38 mid"), "m1");
+        assert_eq!(r38.active_node_count(), 1);
+        assert_eq!(r38.decision_protected_slots.len(), 1);
+        assert_eq!(r38.edges_by_id.get("EDGE-SNAP-01"), Some(&edge));
+        assert_eq!(r38.epistemic.as_ref(), snap.epistemic.as_ref());
+        assert!(r38.epistemic_meta_for("ns", "DEC-LEGACY-01").is_some());
+        assert!(r38.ivf.is_none(), "IVF must remain disabled below 50k threshold");
+        assert!(read_verified_snapshot(&p38, &key, "wrong-model").is_err());
 
-        // Legacy CXSNAP33..CXSNAP36 payloads must all be cleanly rejected for deterministic SQLite rebuild.
+        // Legacy CXSNAP33..CXSNAP37 payloads must all be cleanly rejected for deterministic SQLite rebuild.
         assert_eq!(
             read_verified_snapshot(&p33, &key, "m1")
                 .err()
@@ -897,6 +917,7 @@ mod tests {
             ("legacy_snap34.bin", SNAPSHOT_MAGIC_V34),
             ("legacy_snap35.bin", SNAPSHOT_MAGIC_V35),
             ("legacy_snap36.bin", SNAPSHOT_MAGIC_V36),
+            ("legacy_snap37.bin", SNAPSHOT_MAGIC_V37),
         ] {
             let p_old = dir.join(name);
             let mut h_old = blake3::Hasher::new_keyed(&key);
@@ -912,12 +933,12 @@ mod tests {
             assert!(read_verified_snapshot_model_id(&p_old, &key).is_err());
         }
 
-        let mut bytes = fs::read(&p37).unwrap();
+        let mut bytes = fs::read(&p38).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0x55;
-        fs::write(&p37, bytes).unwrap();
-        assert!(read_verified_snapshot(&p37, &key, "m1").is_err());
-        assert!(read_verified_snapshot_model_id(&p37, &key).is_err());
+        fs::write(&p38, bytes).unwrap();
+        assert!(read_verified_snapshot(&p38, &key, "m1").is_err());
+        assert!(read_verified_snapshot_model_id(&p38, &key).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -944,7 +965,7 @@ mod tests {
         // 2. Declared `body_len = u64::MAX` in 48-byte header rejected cleanly without overflow.
         let bad_len_path = dir.join("bad_len.bin");
         let mut hdr = Vec::with_capacity(48);
-        hdr.extend_from_slice(SNAPSHOT_MAGIC_V37);
+        hdr.extend_from_slice(SNAPSHOT_MAGIC_V38);
         hdr.extend_from_slice(&[0u8; 32]);
         hdr.extend_from_slice(&u64::MAX.to_le_bytes());
         fs::write(&bad_len_path, &hdr).expect("write bad hdr");
@@ -953,7 +974,7 @@ mod tests {
             .expect("overflowing body_len must fail");
         assert_eq!(bad_len_err.kind(), io::ErrorKind::InvalidData);
 
-        // 3. Valid-MAC CXSNAP37 payload claiming `node_count = u32::MAX` rejected before allocating.
+        // 3. Valid-MAC CXSNAP38 payload claiming `node_count = u32::MAX` rejected before allocating.
         let mut forged_body = Vec::new();
         put_str(&mut forged_body, CORTEX_SCHEMA_VERSION).unwrap();
         put_str(&mut forged_body, "m1").unwrap();
@@ -962,14 +983,82 @@ mod tests {
         forged_body.extend_from_slice(&384u32.to_le_bytes()); // dim
         forged_body.extend_from_slice(&u32::MAX.to_le_bytes()); // node_count
         forged_body.extend_from_slice(&0u32.to_le_bytes()); // edge_count
-        let mac = compute_cxsnap37_mac(&key, &forged_body);
+        let mac = compute_cxsnap38_mac(&key, &forged_body);
         let forged_path = dir.join("forged_counts.bin");
-        write_framed_atomic(&forged_path, SNAPSHOT_MAGIC_V37, mac.as_bytes(), &forged_body)
+        write_framed_atomic(&forged_path, SNAPSHOT_MAGIC_V38, mac.as_bytes(), &forged_body)
             .expect("write forged");
         let count_err = read_verified_snapshot(&forged_path, &key, "m1")
             .err()
             .expect("forged node_count must fail");
         assert_eq!(count_err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_write_snapshot_atomic_has_no_tmp_collisions_or_leftovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx_snap_concurrent_{}_{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let snap_path = Arc::new(dir.join("snapshot.bin"));
+        let key = [0x42u8; 32];
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let path = Arc::clone(&snap_path);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..8usize {
+                    let node = IndexedNode {
+                        rowid_id: (tid * 100 + iter + 1) as i64,
+                        uid: format!("ADR-CONC-{tid}-{iter}"),
+                        namespace: "ws:concurrent".to_string(),
+                        node_type: NodeType::Decision,
+                        title: format!("Concurrent Snapshot {tid}-{iter}"),
+                        body: "## Decision\nAtomic temp files must be unique per writer.".to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Sensitivity::LocalOnly,
+                        model_id: "m1".to_string(),
+                        wal_seq: (tid * 100 + iter + 1) as u64,
+                        valid_from: "2026-12-26T00:00:00Z".to_string(),
+                        review_horizon_days: 180,
+                    };
+                    let snap = ActiveSnapshot::build(
+                        (tid * 10 + iter + 1) as u64,
+                        node.wal_seq,
+                        "m1".to_string(),
+                        E5_HIDDEN_SIZE,
+                        vec![(node, vec![0.25f32; E5_HIDDEN_SIZE])],
+                        Vec::new(),
+                        Arc::new(DeltaOverlay::new()),
+                    );
+                    write_snapshot_atomic(&path, &key, &snap)
+                        .expect("concurrent atomic snapshot write must never collide");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread completed cleanly");
+        }
+
+        let loaded = read_verified_snapshot(&snap_path, &key, "m1")
+            .expect("final snapshot after concurrent writes must verify cleanly");
+        assert_eq!(loaded.active_node_count(), 1);
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "concurrent writes must leave zero .tmp files, found: {leftovers:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -993,7 +1082,7 @@ mod tests {
         );
         assert!(!key_path.exists(), "readonly loader must never create snapshot.key");
 
-        // 2. Write valid key + CXSNAP37 snapshot and verify extraction.
+        // 2. Write valid key + CXSNAP38 snapshot and verify extraction.
         let key = load_or_create_snapshot_key(&key_path).expect("create key");
         let node = IndexedNode {
             rowid_id: 42,

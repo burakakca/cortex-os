@@ -61,58 +61,19 @@ fn mask_is_zero(mask: &ExactMask) -> bool {
     *mask == ZERO_MASK
 }
 
-/// Walk every line of `body`, tracking fenced code blocks, `## Decision` `### ` headings, and
-/// `## Steelman Coverage` boundaries. Stops early if `visit` returns `false`.
-fn for_each_body_line(body: &str, mut visit: impl FnMut(&str, bool, bool, bool, bool) -> bool) {
-    let mut in_decision = false;
-    let mut in_steelman = false;
-    let mut fence_state: Option<(u8, usize)> = None;
-    for line in body.lines() {
-        let trimmed = line.trim();
-        let first_b = trimmed.as_bytes().first().copied();
-        if let Some((f_char, f_len)) = fence_state {
-            if first_b == Some(f_char) {
-                let run = trimmed.bytes().take_while(|&b| b == f_char).count();
-                if run >= f_len && trimmed[run..].trim().is_empty() {
-                    fence_state = None;
-                }
-            }
-        } else if matches!(first_b, Some(b'`') | Some(b'~')) {
-            let f_char = first_b.unwrap();
-            let run = trimmed.bytes().take_while(|&b| b == f_char).count();
-            if run >= 3 && (f_char == b'~' || !trimmed[run..].contains('`')) {
-                fence_state = Some((f_char, run));
-            }
-        }
-        let in_fence = fence_state.is_some();
-        if !in_fence && let Some(h2) = trimmed.strip_prefix("## ") {
-            let h2_t = h2.trim();
-            in_decision = h2_t.eq_ignore_ascii_case("decision");
-            in_steelman = h2_t.eq_ignore_ascii_case("steelman coverage");
-        }
-        let is_decision_h3 = !in_fence && !in_steelman && in_decision && trimmed.starts_with("### ");
-        if !visit(line, in_fence, is_decision_h3, in_decision, in_steelman) {
-            break;
-        }
-    }
-}
-
-/// Walk every line of `body` outside `## Steelman Coverage`, tracking fenced code blocks and
-/// emitting `(line, in_fence, is_decision_h3, in_decision)`. Shared with per-document scoring so
-/// `## Steelman Coverage` cross-references never drift between corpus scanning and scoring.
+/// Walk every line of `body` outside `## Steelman Coverage` and non-decision boilerplate blocks,
+/// tracking fenced code blocks and all localized `## Decision` heading variants. Emits
+/// `(line, in_fence, is_decision_h3, in_decision)` so corpus scanning and scoring stay aligned.
 pub(super) fn for_each_non_steelman_line(
     body: &str,
     mut visit: impl FnMut(&str, bool, bool, bool),
 ) {
-    for_each_body_line(
-        body,
-        |line, in_fence, is_decision_h3, in_decision, in_steelman| {
-            if !in_steelman {
-                visit(line, in_fence, is_decision_h3, in_decision);
-            }
-            true
-        },
-    );
+    crate::bpe_budget::for_each_adr_body_line(body, |line, meta| {
+        if !meta.in_steelman && !meta.is_non_decision_boilerplate {
+            visit(line, meta.in_fence, meta.is_decision_h3, meta.in_decision);
+        }
+        true
+    });
 }
 
 pub(super) struct CorpusConjunctionState {
@@ -206,10 +167,10 @@ pub(super) fn build_corpus_conjunction_state(
             keep_going
         };
         if scan_text(node.title.as_str(), true) {
-            // Single-pass body scan: update full corpus DF across every line while excluding
-            // `## Steelman Coverage` cross-references from `non_steelman_df` and `doc_exact_masks`.
-            for_each_body_line(node.body.as_str(), |line, _, _, _, in_steelman| {
-                scan_text(line, !in_steelman)
+            // Single-pass body scan: skip non-decision boilerplate blocks before updating `df`,
+            // while excluding `## Steelman Coverage` from `non_steelman_df` and `doc_exact_masks`.
+            crate::bpe_budget::for_each_adr_body_line(node.body.as_str(), |line, meta| {
+                meta.is_non_decision_boilerplate || scan_text(line, !meta.in_steelman)
             });
         }
         doc_exact_masks.push(exact_mask);

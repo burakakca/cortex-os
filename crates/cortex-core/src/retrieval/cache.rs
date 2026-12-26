@@ -37,14 +37,31 @@ pub(super) struct CacheKey {
 struct RevokedEmbedKey {
     namespace: String,
     uid: String,
+    node_type: crate::schema::NodeType,
     rev_seq: i64,
     wal_seq: i64,
     model_id: String,
     content_hash: [u8; 32],
 }
 
-fn compute_revoked_content_hash(title: &str, body: &str) -> [u8; 32] {
+fn compute_text_content_hash(title: &str, body: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
+    h.update(&(title.len() as u64).to_le_bytes());
+    h.update(title.as_bytes());
+    h.update(&(body.len() as u64).to_le_bytes());
+    h.update(body.as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn compute_revoked_content_hash(
+    node_type: crate::schema::NodeType,
+    title: &str,
+    body: &str,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    let nt = node_type.as_str();
+    h.update(&(nt.len() as u64).to_le_bytes());
+    h.update(nt.as_bytes());
     h.update(&(title.len() as u64).to_le_bytes());
     h.update(title.as_bytes());
     h.update(&(body.len() as u64).to_le_bytes());
@@ -179,9 +196,9 @@ impl QueryLruCache {
     }
 
     /// Return the cached passage embedding for a `DEPRECATED` [`NodeRecord`], or compute & cache
-    /// it outside the mutex lock (keyed strictly by `(namespace, uid, rev_seq, wal_seq, model_id,
-    /// length-prefixed 32-byte blake3(title, body))` for full tenant, model, and raw-SQL mutation
-    /// isolation).
+    /// it outside the mutex lock (keyed strictly by `(namespace, uid, node_type, rev_seq, wal_seq,
+    /// model_id, length-prefixed 32-byte blake3(node_type, title, body))` for full tenant,
+    /// node-type, model, and raw-SQL mutation isolation).
     pub(super) fn get_or_embed_revoked_passage(
         &self,
         rec: &NodeRecord,
@@ -191,10 +208,11 @@ impl QueryLruCache {
         let key = RevokedEmbedKey {
             namespace: rec.namespace.clone(),
             uid: rec.uid.clone(),
+            node_type: rec.node_type,
             rev_seq: rec.rev_seq,
             wal_seq: rec.wal_seq,
             model_id: embedder.model_id().to_string(),
-            content_hash: compute_revoked_content_hash(&rec.title, &rec.body),
+            content_hash: compute_revoked_content_hash(rec.node_type, &rec.title, &rec.body),
         };
         {
             let mut guard = self
@@ -215,7 +233,12 @@ impl QueryLruCache {
             }
         }
         // Run potentially expensive neural passage inference WITHOUT holding the cache mutex.
-        let computed: Arc<[f32]> = Arc::from(embedder.embed_passage(&rec.title, &rec.body));
+        let computed: Arc<[f32]> = Arc::from(crate::bpe_budget::embed_node_passage(
+            embedder,
+            rec.node_type,
+            &rec.title,
+            &rec.body,
+        ));
         if expected_dim > 0
             && computed.len() == expected_dim
             && computed.iter().all(|v| v.is_finite())
@@ -258,7 +281,7 @@ impl QueryLruCache {
         let key = CognitiveEmbedKey {
             namespace: namespace.to_string(),
             model_id: embedder.model_id().to_string(),
-            content_hash: compute_revoked_content_hash(title, body),
+            content_hash: compute_text_content_hash(title, body),
         };
         {
             let mut guard = self

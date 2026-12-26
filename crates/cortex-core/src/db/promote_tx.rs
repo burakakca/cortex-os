@@ -410,7 +410,12 @@ pub fn apply_promotion_outcome_to_rcu_checked(
     embedder: &dyn Embedder,
     outcome: &PromoteTeachRuleOutcome,
 ) -> rusqlite::Result<bool> {
-    let vec = embedder.embed_passage(&outcome.promoted_node.title, &outcome.promoted_node.body);
+    let vec = crate::bpe_budget::embed_node_passage(
+        embedder,
+        outcome.promoted_node.node_type,
+        &outcome.promoted_node.title,
+        &outcome.promoted_node.body,
+    );
     rcu.upsert_node(conn_opt, IndexedNode::from_record(&outcome.promoted_node), vec, &outcome.apply_ts)?;
     if let Some(old) = &outcome.superseded_node {
         rcu.mark_deprecated_in_namespace(

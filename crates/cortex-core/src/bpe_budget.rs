@@ -10,12 +10,15 @@
 
 mod clause_extract;
 mod colon_prefix;
+pub(crate) mod passage;
 mod query_rank;
 mod sentence;
 
 pub(crate) use clause_extract::{
     StructuredClause, extract_decision_clauses_with_heading, extract_structured_clauses,
 };
+pub(crate) use passage::for_each_adr_body_line;
+pub use passage::{build_node_passage_text, embed_node_passage};
 pub(crate) use query_rank::{
     collect_present_query_tokens, extract_distill_tokens_with_flags,
     extract_normative_decision_headings_and_body, extract_query_word_token_groups,

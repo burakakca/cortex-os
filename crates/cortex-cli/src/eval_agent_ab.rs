@@ -303,7 +303,7 @@ pub fn run_agent_ab_eval(
             )
             .map_err(|e| format!("seed ADR `{}` failed: {e}", adr.uid))?;
             if stage == StageStatus::Active {
-                let vec = engine.embedder().embed_passage(&rec.title, &rec.body);
+                let vec = cortex_core::embed_node_passage(engine.embedder().as_ref(), rec.node_type, &rec.title, &rec.body);
                 engine
                     .rcu()
                     .upsert_node(

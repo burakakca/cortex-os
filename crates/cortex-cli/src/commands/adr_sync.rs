@@ -725,7 +725,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
             verified_approvers,
             verified_vetoers,
         } => {
-            let vec = engine.embedder().embed_passage(&node.title, &node.body);
+            let vec = cortex_core::embed_node_passage(engine.embedder().as_ref(), node.node_type, &node.title, &node.body);
             engine
                 .rcu()
                 .upsert_node(Some(&conn), IndexedNode::from_record(&node), vec, &ts)

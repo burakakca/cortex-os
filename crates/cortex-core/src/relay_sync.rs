@@ -998,7 +998,7 @@ pub fn apply_relay_event_to_engine_at_with_policy(
         }
         let updated = get_node_by_namespace_and_uid(&conn, &existing.namespace, &existing.uid).map_err(|e| format!("DB reload failed: {e}"))?.ok_or_else(|| "updated node disappeared".to_string())?;
         let indexed = IndexedNode::from_record(&updated);
-        let vec = if indexed.is_live_recallable() { engine.embedder().embed_passage(&updated.title, &updated.body) } else { Vec::new() };
+        let vec = if indexed.is_live_recallable() { crate::bpe_budget::embed_node_passage(engine.embedder().as_ref(), updated.node_type, &updated.title, &updated.body) } else { Vec::new() };
         engine.rcu().upsert_node(Some(&conn), indexed, vec, &updated.updated_at).map_err(|e| format!("RCU upsert failed: {e}"))?;
         drop(conn);
         if quorum_met {

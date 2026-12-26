@@ -1023,7 +1023,7 @@ fn sync_markdown_file_readonly_inner(
             }
             let promoted = db::get_node_by_namespace_and_uid(&conn, namespace, &uid)?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let vec = embedder.embed_passage(&promoted.title, &promoted.body);
+            let vec = crate::bpe_budget::embed_node_passage(embedder, promoted.node_type, &promoted.title, &promoted.body);
             rcu.upsert_node(
                 Some(&conn),
                 IndexedNode::from_record(&promoted),
@@ -1260,7 +1260,7 @@ fn sync_markdown_file_readonly_inner(
         }
         let indexed = IndexedNode::from_record(&inserted);
         let vec = if indexed.is_live_recallable() {
-            embedder.embed_passage(&inserted.title, &inserted.body)
+            crate::bpe_budget::embed_node_passage(embedder, inserted.node_type, &inserted.title, &inserted.body)
         } else {
             Vec::new()
         };

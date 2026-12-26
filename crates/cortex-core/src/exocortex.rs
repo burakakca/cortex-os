@@ -568,7 +568,7 @@ pub fn execute_human_decide_attested(
         created_at: req.now_iso.to_string(),
     };
     let rec = insert_node_attested(&conn, &new_node, attestation)?;
-    let vec = embedder.embed_passage(&rec.title, &rec.body);
+    let vec = crate::bpe_budget::embed_node_passage(embedder, rec.node_type, &rec.title, &rec.body);
     rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, req.now_iso)?;
     Ok(rec)
 }
@@ -691,7 +691,7 @@ pub fn sync_constitution_axioms_into_store(
 
             let rec = db::get_node_by_namespace_and_uid(&conn, namespace, &ax.id)?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let vec = embedder.embed_passage(&rec.title, &rec.body);
+            let vec = crate::bpe_budget::embed_node_passage(embedder, rec.node_type, &rec.title, &rec.body);
             rcu.upsert_node(
                 Some(&conn),
                 IndexedNode::from_record(&rec),
@@ -722,7 +722,7 @@ pub fn sync_constitution_axioms_into_store(
             constitution_blake3: constitution.canonical_blake3(),
         };
         let rec = db::insert_node_attested(&conn, &new_node, &attestation)?;
-        let vec = embedder.embed_passage(&rec.title, &rec.body);
+        let vec = crate::bpe_budget::embed_node_passage(embedder, rec.node_type, &rec.title, &rec.body);
         rcu.upsert_node(
             Some(&conn),
             IndexedNode::from_record(&rec),

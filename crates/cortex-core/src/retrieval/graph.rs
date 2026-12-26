@@ -125,7 +125,13 @@ pub(super) fn append_amending_source_nodes(
     if seed_uids.is_empty() || snap.epistemic.amendments_by_dst.is_empty() {
         return;
     }
-    let mut seen: HashSet<String> = graph_ranked.iter().cloned().collect();
+    // Exclude existing direct `seed_uids` (matching `expand_2hop_neighbors`) so an already-seeded
+    // amending ADR cannot double-dip a third `GRAPH_RRF_WEIGHT` channel to outrank the `#1` seed.
+    let mut seen: HashSet<String> = graph_ranked
+        .iter()
+        .chain(seed_uids.iter())
+        .cloned()
+        .collect();
     for dst_uid in seed_uids {
         for (_, src_node) in snap.active_amending_sources_for(namespace, dst_uid, effective_egress) {
             if !src_node.is_live_recallable()
@@ -445,5 +451,53 @@ mod tests {
         );
         let uids: Vec<&str> = out.iter().map(|n| n.uid.as_str()).collect();
         assert_eq!(uids, vec!["ADR-VISIBLE"]);
+    }
+
+    #[test]
+    fn append_amending_source_nodes_co_recalls_unseeded_amendments_without_double_dipping_seeds() {
+        let rcu = RcuIndex::new("det");
+        let ns = "ws:amend-seed-dedup";
+        let vec = vec![0.0; 4];
+        for (id, uid) in [(1, "ADR-PARENT"), (2, "ADR-AMEND-SEEDED"), (3, "ADR-AMEND-UNSEEDED")] {
+            rcu.upsert_node(
+                None,
+                make_node(ns, id, uid, Sensitivity::Public),
+                vec.clone(),
+                "2026-12-26T00:00:00Z",
+            )
+            .unwrap();
+        }
+        for (wal_seq, src_uid) in [(10, "ADR-AMEND-SEEDED"), (11, "ADR-AMEND-UNSEEDED")] {
+            rcu.apply_amendment_mutation(&crate::AdrAmendmentRecord {
+                namespace: ns.to_string(),
+                src_uid: src_uid.to_string(),
+                dst_uid: "ADR-PARENT".to_string(),
+                origin: crate::AdrAmendmentOrigin::Frontmatter,
+                stage_status: StageStatus::Active,
+                rev_seq: 1,
+                wal_seq,
+                valid_from: "2026-12-26T00:00:00Z".to_string(),
+                valid_until: None,
+                change_reason: None,
+                updated_at: "2026-12-26T00:00:00Z".to_string(),
+            });
+        }
+        let snap = rcu.load_snapshot();
+        let seeds = vec!["ADR-PARENT".to_string(), "ADR-AMEND-SEEDED".to_string()];
+        let mut node_lookup = HashMap::new();
+        let mut graph_ranked = Vec::new();
+        append_amending_source_nodes(
+            &snap,
+            ns,
+            "cloud_llm",
+            &seeds,
+            &mut node_lookup,
+            &mut graph_ranked,
+        );
+        assert_eq!(
+            graph_ranked,
+            vec!["ADR-AMEND-UNSEEDED".to_string()],
+            "unseeded amending ADR must be co-recalled while already-seeded ADR must not double-dip graph_ranked"
+        );
     }
 }

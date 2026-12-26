@@ -18,13 +18,13 @@
 use cortex_core::db::edges_ops::{insert_edge_for_namespace, list_active_edges, list_edges_since_wal_seq};
 use cortex_core::rcu::snapshot_codec::{
     SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36, SNAPSHOT_MAGIC_V37,
-    read_verified_snapshot_model_id,
+    SNAPSHOT_MAGIC_V38, read_verified_snapshot_model_id,
 };
 use cortex_core::retrieval::expand_2hop_neighbors;
 use cortex_core::{
     ActiveSnapshot, ApprovalAttestation, CortexEngine, DeltaOverlay, DeterministicEmbedder,
     EdgeRelation, Embedder, EpistemicStatus, IndexedEdge, IndexedNode, MAX_GRAPH_DEGREE, NewEdge,
-    NewNode, NodeType, RecallRequest, Reversibility, Sensitivity, StageStatus,
+    NewNode, NodeType, RecallRequest, Reversibility, Sensitivity, StageStatus, embed_node_passage,
     load_or_create_snapshot_key, read_verified_snapshot, recover_rcu_index_from_wal,
     write_verified_snapshot,
 };
@@ -435,18 +435,18 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         engine.persist_snapshot().expect("persist CXSNAP35 snapshot");
     }
 
-    // 2. Verify on-disk snapshot uses `CXSNAP37` magic and roundtrips `IndexedEdge.namespace` verbatim!
-    let raw_v37 = fs::read(&snap_path).expect("read CXSNAP37 snapshot.bin");
-    assert_eq!(&raw_v37[..8], SNAPSHOT_MAGIC_V37);
+    // 2. Verify on-disk snapshot uses `CXSNAP38` magic and roundtrips `IndexedEdge.namespace` verbatim!
+    let raw_v38 = fs::read(&snap_path).expect("read CXSNAP38 snapshot.bin");
+    assert_eq!(&raw_v38[..8], SNAPSHOT_MAGIC_V38);
     let mac_key = load_or_create_snapshot_key(&key_path).expect("load mac key");
     let embedder = DeterministicEmbedder::default();
     assert_eq!(
-        read_verified_snapshot_model_id(&snap_path, &mac_key).expect("v37 model_id"),
+        read_verified_snapshot_model_id(&snap_path, &mac_key).expect("v38 model_id"),
         embedder.model_id()
     );
-    let loaded_v37 =
-        read_verified_snapshot(&snap_path, &mac_key, embedder.model_id()).expect("read CXSNAP37");
-    let rt_edge = loaded_v37
+    let loaded_v38 =
+        read_verified_snapshot(&snap_path, &mac_key, embedder.model_id()).expect("read CXSNAP38");
+    let rt_edge = loaded_v38
         .edges_by_id
         .get("EDGE-SNAP-A-1")
         .expect("roundtripped edge present");
@@ -455,18 +455,18 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
     assert_eq!(rt_edge.dst_uid, "ADR-0002");
     assert!(
         expand_2hop_neighbors(
-            &loaded_v37,
+            &loaded_v38,
             &["ADR-0009".to_string()],
             "ws:repo-b",
             "cloud_llm",
             MAX_GRAPH_DEGREE,
         )
         .is_empty(),
-        "roundtripped CXSNAP37 snapshot must keep ws:repo-b isolated from ws:repo-a edges"
+        "roundtripped CXSNAP38 snapshot must keep ws:repo-b isolated from ws:repo-a edges"
     );
     assert_eq!(
         expand_2hop_neighbors(
-            &loaded_v37,
+            &loaded_v38,
             &["ADR-0009".to_string()],
             "ws:repo-a",
             "cloud_llm",
@@ -476,10 +476,10 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         1
     );
 
-    // 3. Overwrite `snapshot.bin` with validly MAC-authenticated legacy `CXSNAP34`, `CXSNAP35`, and `CXSNAP36` payloads
+    // 3. Overwrite `snapshot.bin` with validly MAC-authenticated legacy `CXSNAP34`..`CXSNAP37` payloads
     //    and prove BOTH direct rejection AND deterministic SQLite rebuild via `recover_rcu_index_from_wal`!
     let legacy_snap_path = tmp.path().join("legacy_v34.bin");
-    write_framed_legacy_snapshot(&legacy_snap_path, SNAPSHOT_MAGIC_V34, &mac_key, &raw_v37[48..]);
+    write_framed_legacy_snapshot(&legacy_snap_path, SNAPSHOT_MAGIC_V34, &mac_key, &raw_v38[48..]);
 
     let v34_err = read_verified_snapshot(&legacy_snap_path, &mac_key, embedder.model_id())
         .err()
@@ -491,7 +491,7 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
     );
 
     let legacy_v35_path = tmp.path().join("legacy_v35.bin");
-    write_framed_legacy_snapshot(&legacy_v35_path, SNAPSHOT_MAGIC_V35, &mac_key, &raw_v37[48..]);
+    write_framed_legacy_snapshot(&legacy_v35_path, SNAPSHOT_MAGIC_V35, &mac_key, &raw_v38[48..]);
     let v35_err = read_verified_snapshot(&legacy_v35_path, &mac_key, embedder.model_id())
         .err()
         .expect("CXSNAP35 payload must be rejected");
@@ -502,7 +502,7 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
     );
 
     let legacy_v36_path = tmp.path().join("legacy_v36.bin");
-    write_framed_legacy_snapshot(&legacy_v36_path, SNAPSHOT_MAGIC_V36, &mac_key, &raw_v37[48..]);
+    write_framed_legacy_snapshot(&legacy_v36_path, SNAPSHOT_MAGIC_V36, &mac_key, &raw_v38[48..]);
     let v36_err = read_verified_snapshot(&legacy_v36_path, &mac_key, embedder.model_id())
         .err()
         .expect("CXSNAP36 payload must be rejected");
@@ -512,6 +512,17 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         "read_verified_snapshot_model_id must reject CXSNAP36 so CortexEngine triggers rebuild"
     );
 
+    let legacy_v37_path = tmp.path().join("legacy_v37.bin");
+    write_framed_legacy_snapshot(&legacy_v37_path, SNAPSHOT_MAGIC_V37, &mac_key, &raw_v38[48..]);
+    let v37_err = read_verified_snapshot(&legacy_v37_path, &mac_key, embedder.model_id())
+        .err()
+        .expect("CXSNAP37 payload must be rejected");
+    assert_eq!(v37_err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        read_verified_snapshot_model_id(&legacy_v37_path, &mac_key).is_err(),
+        "read_verified_snapshot_model_id must reject CXSNAP37 so CortexEngine triggers rebuild"
+    );
+
     // Direct `recover_rcu_index_from_wal` must fall back cleanly to SQLite with full edge namespaces.
     {
         let pool = cortex_core::SqlitePool::open_cortex(&db_path, 2).expect("open sqlite pool");
@@ -519,10 +530,10 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         let recovered = recover_rcu_index_from_wal(
             &conn,
             &embedder,
-            Some(&legacy_v36_path),
+            Some(&legacy_v37_path),
             Some(&mac_key),
         )
-        .expect("recover_rcu_index_from_wal must rebuild cleanly from SQLite on CXSNAP36");
+        .expect("recover_rcu_index_from_wal must rebuild cleanly from SQLite on CXSNAP37");
         let rec_snap = recovered.load_snapshot();
         assert_eq!(rec_snap.active_node_count(), 4);
         assert_eq!(
@@ -544,17 +555,17 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
         );
     }
 
-    // 4. End-to-end `CortexEngine::open` with a legacy `CXSNAP36` `snapshot.bin` must rebuild
-    //    deterministically from SQLite AND upgrade `snapshot.bin` on disk to `CXSNAP37`!
-    write_framed_legacy_snapshot(&snap_path, SNAPSHOT_MAGIC_V36, &mac_key, &raw_v37[48..]);
-    assert_eq!(&fs::read(&snap_path).unwrap()[..8], SNAPSHOT_MAGIC_V36);
+    // 4. End-to-end `CortexEngine::open` with a legacy `CXSNAP37` `snapshot.bin` must rebuild
+    //    deterministically from SQLite AND upgrade `snapshot.bin` on disk to `CXSNAP38`!
+    write_framed_legacy_snapshot(&snap_path, SNAPSHOT_MAGIC_V37, &mac_key, &raw_v38[48..]);
+    assert_eq!(&fs::read(&snap_path).unwrap()[..8], SNAPSHOT_MAGIC_V37);
 
     let upgraded = CortexEngine::open(&db_path, None, Some(&snap_path), Some(&key_path), 2)
-        .expect("CortexEngine::open must cleanly upgrade legacy CXSNAP36 snapshot");
+        .expect("CortexEngine::open must cleanly upgrade legacy CXSNAP37 snapshot");
     assert_eq!(
         &fs::read(&snap_path).unwrap()[..8],
-        SNAPSHOT_MAGIC_V37,
-        "CortexEngine::open must atomically rewrite rejected CXSNAP36 snapshot as CXSNAP37"
+        SNAPSHOT_MAGIC_V38,
+        "CortexEngine::open must atomically rewrite rejected CXSNAP37 snapshot as CXSNAP38"
     );
     let up_snap = upgraded.rcu().load_snapshot();
     assert_eq!(
@@ -619,4 +630,176 @@ fn cxsnap35_roundtrip_preserves_edge_namespace_and_cxsnap34_triggers_determinist
             Some("ws:repo-b")
         );
     }
+}
+
+#[test]
+fn cxsnap37_to_cxsnap38_upgrade_rebuilds_decision_vectors_with_zero_shadow_purge() {
+    let tmp = TempDirGuard::new("cxsnap38_shadow_preserve");
+    let db_path = tmp.path().join("cortex.sqlite");
+    let snap_path = tmp.path().join("snapshot.bin");
+    let key_path = tmp.path().join("snapshot.key");
+    let ns = "ws:cxsnap38-upgrade";
+
+    let decision_title = "Session Token Custody Boundary";
+    let decision_body = concat!(
+        "- **Scope boundary:** Does NOT govern unrelated Redis caching or GraphQL gateways.\n\n",
+        "## Context\n",
+        "Legacy CLI wrappers stored tokens in unencrypted temp files across workspace builds.\n\n",
+        "## Decision\n",
+        "### 1. Ephemeral Custody\n",
+        "All daemon authentication secrets must live in 0600 files opened with O_NOFOLLOW.\n\n",
+        "### 2. Zero-TTL Rotation\n",
+        "Rotate per-process session nonces whenever the daemon restarts.\n\n",
+        "## Steelman Coverage\n",
+        "- Addressed: symlink substitution during restart.\n",
+    );
+    let rule_title = "Always use parameterized queries";
+    let rule_body = "## Context\nNever interpolate untrusted SQL parameters.\n## Decision\nUse rusqlite::params! everywhere.";
+
+    {
+        let engine = CortexEngine::open(&db_path, None, Some(&snap_path), Some(&key_path), 2)
+            .expect("open engine");
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "HITL-CXSNAP38".to_string(),
+        };
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "ADR-9838".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: decision_title.to_string(),
+                    body: decision_body.to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-12-26T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-26T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert structured decision");
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "RULE-9838".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Rule,
+                    title: rule_title.to_string(),
+                    body: rule_body.to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-12-26T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-26T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert standing rule");
+
+        // Seed a Tier-2 `shadow_rule_candidates` row that MUST survive CXSNAP37 -> CXSNAP38 intact.
+        let conn = engine.cortex_pool().acquire().expect("conn");
+        conn.execute(
+            "INSERT INTO shadow_rule_candidates (
+                candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                created_at, updated_at, expires_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12)",
+            rusqlite::params![
+                "SHAD-KEEP-38",
+                ns,
+                "dedup-keep-38",
+                "Never use unwrap in daemon IPC parsers.",
+                0.88_f64,
+                vec![0u8; 384],
+                "sess-keep-1",
+                "sess-keep-1",
+                1_i64,
+                "2026-12-26T00:00:00Z",
+                "2026-12-26T00:00:00Z",
+                "2027-01-26T00:00:00Z",
+            ],
+        )
+        .expect("seed shadow_rule_candidates");
+        drop(conn);
+
+        engine.compact().expect("compact");
+        engine.persist_snapshot().expect("persist CXSNAP38");
+    }
+
+    // Rewrite `snapshot.bin` on disk as a validly MAC-authenticated legacy `CXSNAP37` frame.
+    let raw_v38 = fs::read(&snap_path).expect("read v38");
+    assert_eq!(&raw_v38[..8], SNAPSHOT_MAGIC_V38);
+    let mac_key = load_or_create_snapshot_key(&key_path).expect("load mac key");
+    write_framed_legacy_snapshot(&snap_path, SNAPSHOT_MAGIC_V37, &mac_key, &raw_v38[48..]);
+    assert_eq!(&fs::read(&snap_path).unwrap()[..8], SNAPSHOT_MAGIC_V37);
+
+    // Reopen: must deterministically rebuild from SQLite, rewrite as CXSNAP38, preserve 100% of
+    // `shadow_rule_candidates`, and produce Decision-first vectors for Decision nodes only.
+    let reopened = CortexEngine::open(&db_path, None, Some(&snap_path), Some(&key_path), 2)
+        .expect("upgrade CXSNAP37 -> CXSNAP38");
+    assert_eq!(
+        &fs::read(&snap_path).unwrap()[..8],
+        SNAPSHOT_MAGIC_V38,
+        "CXSNAP37 snapshot must upgrade atomically to CXSNAP38"
+    );
+    assert_eq!(
+        reopened.shadow_buffer_purged_on_model_change(),
+        0,
+        "CXSNAP37 -> CXSNAP38 rebuild must purge 0 shadow_rule_candidates rows"
+    );
+    {
+        let conn = reopened.cortex_pool().acquire().expect("conn");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM shadow_rule_candidates WHERE candidate_id = 'SHAD-KEEP-38'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count shadow rows");
+        assert_eq!(count, 1, "seeded shadow_rule_candidates row must survive intact");
+    }
+
+    let embedder = DeterministicEmbedder::default();
+    let expected_decision_vec =
+        embed_node_passage(&embedder, NodeType::Decision, decision_title, decision_body);
+    let raw_decision_vec = embedder.embed_passage(decision_title, decision_body);
+    assert_ne!(
+        expected_decision_vec, raw_decision_vec,
+        "structured Decision passage must differ from raw unfiltered body embedding"
+    );
+    let expected_rule_vec = embedder.embed_passage(rule_title, rule_body);
+
+    let snap = reopened.rcu().load_snapshot();
+    let dec_idx = snap
+        .nodes
+        .iter()
+        .position(|n| n.uid == "ADR-9838")
+        .expect("ADR-9838 indexed");
+    let rule_idx = snap
+        .nodes
+        .iter()
+        .position(|n| n.uid == "RULE-9838")
+        .expect("RULE-9838 indexed");
+    let dim = snap.dim;
+    let stored_dec_vec = &snap.vectors[dec_idx * dim..(dec_idx + 1) * dim];
+    let stored_rule_vec = &snap.vectors[rule_idx * dim..(rule_idx + 1) * dim];
+    assert_eq!(
+        stored_dec_vec,
+        expected_decision_vec.as_slice(),
+        "rebuilt CXSNAP38 snapshot must store Decision-first vector for NodeType::Decision"
+    );
+    assert_eq!(
+        stored_rule_vec,
+        expected_rule_vec.as_slice(),
+        "rebuilt CXSNAP38 snapshot must keep non-Decision vectors unchanged"
+    );
 }

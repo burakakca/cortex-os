@@ -220,6 +220,41 @@ fn validate_prompt_adr_uid(raw_uid: &str) -> Result<&str, (i64, String)> {
     Ok(raw_uid)
 }
 
+fn render_adr_draft_prompt(args: &Value) -> Result<(&'static str, String), (i64, String)> {
+    let topic = require_str_arg(args, "topic")?;
+    let explicit_uid = args
+        .get("uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (header, step1, draft_target) = if let Some(uid_raw) = explicit_uid {
+        let uid = validate_prompt_adr_uid(uid_raw)?;
+        (
+            format!(
+                "Draft a PROVISIONAL Architecture Decision Record (`{uid}`) for topic: {topic}."
+            ),
+            "1. Call `recall_context` and `cortex_steelman_challenge` first.",
+            format!("`docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"`"),
+        )
+    } else {
+        (
+            format!("Draft a PROVISIONAL Architecture Decision Record for topic: {topic}."),
+            "1. Call `recall_context` and `cortex_steelman_challenge` first; use the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) returned by `cortex_steelman_challenge`, or run read-only `cortex adr new-id`.",
+            "`docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"`"
+                .to_string(),
+        )
+    };
+    let body = format!(
+        "{header}\n\n\
+         Steps:\n\
+         {step1}\n\
+         2. Write {draft_target} (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter. Keep the body concise (~400–900 words, <= 8 KiB excluding frontmatter and `## Steelman Coverage`): lead `## Decision` with binding invariants, answer applicable Steelman blind spots concisely, and omit `Scope boundary:`/`Verification contract:` boilerplate, internal helper inventories, and raw code snippets.\n\
+         3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health`) to verify schema and codebase-reality hygiene.\n\
+         4. Provide `cortex adr stamp --staged` (add `--no-db` strictly for stateless Git-only co-signing without a local DB; or hand off `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` for non-Markdown decisions) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
+    );
+    Ok(("Draft a PROVISIONAL ADR under docs/adr/", body))
+}
+
 /// Render a standard MCP `prompts/get` payload for `name` and `args`.
 pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String)> {
     let (description, text) = match name {
@@ -252,35 +287,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                 ),
             )
         }
-        "cortex-adr-draft" => {
-            let topic = require_str_arg(args, "topic")?;
-            let explicit_uid = args
-                .get("uid")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let body = if let Some(uid_raw) = explicit_uid {
-                let uid = validate_prompt_adr_uid(uid_raw)?;
-                format!(
-                    "Draft a PROVISIONAL Architecture Decision Record (`{uid}`) for topic: {topic}.\n\n\
-                     Steps:\n\
-                     1. Call `recall_context` and `cortex_steelman_challenge` first.\n\
-                     2. Write `docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter.\n\
-                     3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health`) to verify schema and codebase-reality hygiene.\n\
-                     4. Provide `cortex adr stamp --staged` (add `--no-db` strictly for stateless Git-only co-signing without a local DB; or hand off `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` for non-Markdown decisions) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
-                )
-            } else {
-                format!(
-                    "Draft a PROVISIONAL Architecture Decision Record for topic: {topic}.\n\n\
-                     Steps:\n\
-                     1. Call `recall_context` and `cortex_steelman_challenge` first; use the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) returned by `cortex_steelman_challenge`, or run read-only `cortex adr new-id`.\n\
-                     2. Write `docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter.\n\
-                     3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health`) to verify schema and codebase-reality hygiene.\n\
-                     4. Provide `cortex adr stamp --staged` (add `--no-db` strictly for stateless Git-only co-signing without a local DB; or hand off `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` for non-Markdown decisions) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
-                )
-            };
-            ("Draft a PROVISIONAL ADR under docs/adr/", body)
-        }
+        "cortex-adr-draft" => render_adr_draft_prompt(args)?,
         "cortex-socratic" => {
             let concept = require_str_arg(args, "concept")?;
             let symbol = opt_str_arg(args, "scip_symbol", "(none)");
@@ -350,7 +357,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                      1. Call `cortex_steelman_challenge` with `draft_adr_path: \"{draft_path}\"` and `reversibility: \"one_way_door\"` to audit the draft against active canon, risk lenses, unit conflicts, and bounded codebase drift.\n\
                      2. Call `recall_context` for the draft's target subsystem and referenced ADRs to verify active, amended, contested, and revoked precedents within egress visibility.\n\
                      3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/conflict/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health --json`) to verify frontmatter hygiene, citations, and codebase reality.\n\
-                     4. Critique both directions explicitly: (a) blind spots, unstated assumptions, reversibility hazards, and unaddressed conflicts in `{draft_path}`, and (b) stale, overdue, contested, or reality-drifted premises in prior ADRs.\n\
+                     4. Critique explicitly: (a) blind spots, unstated assumptions, reversibility hazards, and unaddressed conflicts in `{draft_path}`, (b) stale, overdue, contested, or reality-drifted premises in prior ADRs, and (c) conciseness and retrieval hygiene (body ~400–900 words / <= 8 KiB excl. frontmatter & Steelman, no `Scope boundary:`/`Verification contract:` boilerplate, helper lists, or code dumps).\n\
                      5. Report severity-ranked findings and exact human `/dev/tty` handoff commands (`cortex adr stamp --staged`, `cortex adr amend`, or `cortex adr review`); never modify sealed `HUMAN_VERIFIED` ADRs or invoke mutating `cortex` CLI commands."
                 ),
             )

@@ -56,7 +56,12 @@ pub(super) fn seed_decision_record(
         },
     )
     .map_err(|e| e.to_string())?;
-    let vec = engine.embedder().embed_passage(&rec.title, &rec.body);
+    let vec = cortex_core::embed_node_passage(
+        engine.embedder().as_ref(),
+        rec.node_type,
+        &rec.title,
+        &rec.body,
+    );
     engine
         .rcu()
         .upsert_node(

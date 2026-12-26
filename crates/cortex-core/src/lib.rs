@@ -152,12 +152,11 @@ pub use audit_ledger::{
 #[cfg(any(test, feature = "test-support"))]
 pub use bpe_budget::estimate_envelope_bpe_tokens;
 pub use bpe_budget::{
-    DEFAULT_HOOK_TOKEN_BUDGET, DistilledBody, HEX_NONCE_PAIR_TOKENS, distill_decision_body_bytes,
-    distill_decision_body_bytes_detailed, distill_decision_body_bytes_detailed_for_query,
+    DEFAULT_HOOK_TOKEN_BUDGET, DistilledBody, HEX_NONCE_PAIR_TOKENS, build_node_passage_text,
+    distill_decision_body_bytes, distill_decision_body_bytes_detailed, distill_decision_body_bytes_detailed_for_query,
     distill_decision_body_bytes_for_query, distill_decision_body_to_token_budget,
-    distill_decision_body_to_token_budget_detailed_for_query,
-    distill_decision_body_to_token_budget_for_query, distill_stage2_body_bytes,
-    distill_stage2_body_bytes_detailed, estimate_bpe_tokens,
+    distill_decision_body_to_token_budget_detailed_for_query, distill_decision_body_to_token_budget_for_query,
+    distill_stage2_body_bytes, distill_stage2_body_bytes_detailed, embed_node_passage, estimate_bpe_tokens,
     max_utf8_bytes_for_token_budget, strip_bare_bullet_lines, strip_node_metadata_headers,
     truncate_utf8_to_token_budget, truncate_utf8_word_boundary_bytes,
 };
@@ -399,7 +398,7 @@ pub use rcu::{
     MAX_AMENDED_BY_ATTR_BYTES, MAX_AMENDED_BY_ITEMS, MAX_CONFLICTS_WITH_ATTR_BYTES,
     MAX_CONFLICTS_WITH_ITEMS, MAX_CONFLICTS_WITH_RESOLVED, NodeLifecycleView, PagedAtomicCounter,
     RcuIndex, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36,
-    SNAPSHOT_MAGIC_V37, SnapshotEpistemicState, format_amended_by_attr_xml_escaped,
+    SNAPSHOT_MAGIC_V37, SNAPSHOT_MAGIC_V38, SnapshotEpistemicState, format_amended_by_attr_xml_escaped,
     format_amended_by_entry, format_conflicts_with_attr_xml_escaped, load_or_create_snapshot_key,
     read_verified_snapshot, recover_rcu_index_from_wal, search_ivf_cosine_top_k_with_floor,
     search_snapshot_cosine_top_k_with_floor, write_snapshot_atomic, write_verified_snapshot,
@@ -812,7 +811,7 @@ impl CortexEngine {
         };
         let indexed = IndexedNode::from_record(&rec);
         let vec = if indexed.is_live_recallable() {
-            self.embedder.embed_passage(&rec.title, &rec.body)
+            crate::bpe_budget::embed_node_passage(self.embedder.as_ref(), rec.node_type, &rec.title, &rec.body)
         } else {
             Vec::new()
         };

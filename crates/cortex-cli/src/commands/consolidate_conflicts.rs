@@ -142,7 +142,10 @@ fn prepare_pairwise_nodes<'a>(
                 .unwrap_or_else(|| {
                     let distilled =
                         truncate_utf8_to_token_budget(&normative, CONSOLIDATE_DISTILL_MAX_TOKENS);
-                    embedder.embed_passage(&n.title, distilled)
+                    // `extract_normative_text_for_node` already prepends `n.title`, so pass an
+                    // empty title here to avoid double-title encoding while preserving
+                    // `ADR-20261223-63CB25`'s Context-excluded consolidation contract.
+                    embedder.embed_passage("", distilled)
                 });
             let verbatim_key = canonical_verbatim_normative_key(&normative);
             let globs = extract_path_globs_from_text(&n.body);

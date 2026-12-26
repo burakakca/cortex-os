@@ -248,9 +248,14 @@ fn draft_err_to_backend_string(err: DraftAdrError) -> String {
     }
 }
 
+/// Priority-ordered cap on total blind spots surfaced in [`SteelmanResponse::blind_spots`].
+/// Core rubric, draft-audit, risk-lens, and drift findings always precede SCIP-impact and
+/// cartridge pack blind spots so high-severity warnings are never truncated by pack checklists.
+const MAX_STEELMAN_BLIND_SPOTS: usize = 10;
+
 /// Unified DTO mapper shared across daemon `exec_steelman` and stateless offline Steelman
-/// responses, chaining all rubric, pack, SCIP impact, risk lens, drift, and draft-audit blind
-/// spots alongside `revocation_kind`-tagged `prior_failures`.
+/// responses, chaining rubric, draft-audit, risk-lens, drift, SCIP-impact, and relevance-gated
+/// pack blind spots in priority order alongside `revocation_kind`-tagged `prior_failures`.
 pub(crate) fn map_steelman_challenge_to_response(
     out: SteelmanChallengeResponse,
     suggested_adr_uid: Option<String>,
@@ -265,11 +270,12 @@ pub(crate) fn map_steelman_challenge_to_response(
                 b.slot, b.category, b.challenge_question, b.anchored_evidence
             )
         })
-        .chain(out.pack_blind_spots.iter().cloned())
-        .chain(out.scip_impact_blind_spots.iter().cloned())
+        .chain(out.draft_audit_blind_spots.iter().cloned())
         .chain(out.risk_lens_blind_spots.iter().cloned())
         .chain(out.drift_blind_spots.iter().cloned())
-        .chain(out.draft_audit_blind_spots.iter().cloned())
+        .chain(out.scip_impact_blind_spots.iter().cloned())
+        .chain(out.pack_blind_spots.iter().cloned())
+        .take(MAX_STEELMAN_BLIND_SPOTS)
         .collect();
 
     let guardian_domains = out
@@ -786,5 +792,64 @@ mod tests {
         assert!(tamper_err.contains("POLICY_TAMPER_DETECTED"), "{tamper_err}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn map_steelman_challenge_caps_blind_spots_in_priority_order() {
+        use cortex_core::exocortex::{BlindSpotDimension, SteelmanChallengeResponse};
+        use cortex_core::Reversibility;
+
+        let dim = |slot: u8| BlindSpotDimension {
+            slot,
+            category: "Core".to_string(),
+            challenge_question: format!("Rubric Q{slot}"),
+            anchored_evidence: format!("Anchor {slot}"),
+        };
+        let out = SteelmanChallengeResponse {
+            decision_summary: "Update snapshot framing".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            counter_thesis: "Consider migration risk.".to_string(),
+            blind_spot_rubric: [dim(1), dim(2), dim(3)],
+            guardian_alerts: Vec::new(),
+            cited_axioms: Vec::new(),
+            revoked_decisions: Vec::new(),
+            requires_explicit_rationale: true,
+            active_pack_ids: vec!["pack-a".to_string()],
+            dropped_pack_ids: Vec::new(),
+            pack_blind_spots: vec![
+                "[pack-a] Pack 1".to_string(),
+                "[pack-a] Pack 2".to_string(),
+                "[pack-a] Pack 3".to_string(),
+            ],
+            scip_impact_blind_spots: vec![
+                "SCIP 1".to_string(),
+                "SCIP 2".to_string(),
+            ],
+            risk_lens_blind_spots: vec![
+                "RISK 1".to_string(),
+                "RISK 2".to_string(),
+            ],
+            drift_blind_spots: vec![
+                "DRIFT 1".to_string(),
+                "DRIFT 2".to_string(),
+            ],
+            draft_audit_blind_spots: vec![
+                "AUDIT 1".to_string(),
+                "AUDIT 2".to_string(),
+            ],
+            scip_timed_out: false,
+            scip_timeout_cause: None,
+        };
+
+        let resp = map_steelman_challenge_to_response(out, None, None);
+        assert_eq!(resp.blind_spots.len(), MAX_STEELMAN_BLIND_SPOTS);
+        assert!(resp.blind_spots[0].starts_with("[1: Core]"));
+        assert_eq!(resp.blind_spots[3], "AUDIT 1");
+        assert_eq!(resp.blind_spots[4], "AUDIT 2");
+        assert_eq!(resp.blind_spots[5], "RISK 1");
+        assert_eq!(resp.blind_spots[6], "RISK 2");
+        assert_eq!(resp.blind_spots[7], "DRIFT 1");
+        assert_eq!(resp.blind_spots[8], "DRIFT 2");
+        assert_eq!(resp.blind_spots[9], "SCIP 1");
     }
 }

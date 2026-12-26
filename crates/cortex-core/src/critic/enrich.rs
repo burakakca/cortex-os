@@ -220,17 +220,148 @@ pub fn enrich_steelman_with_packs_scoped_bounded(
     resp.dropped_pack_ids = routing.dropped.iter().map(|s| s.pack_id.clone()).collect();
     let mut blind_spots = Vec::new();
     for sel in &routing.selected {
+        let remaining = MAX_PACK_BLIND_SPOTS.saturating_sub(blind_spots.len());
+        if remaining == 0 {
+            break;
+        }
         if let Some(pack) = packs
             .iter()
             .find(|p| p.pack_id.eq_ignore_ascii_case(&sel.pack_id))
         {
-            for bs in &pack.blind_spots {
-                blind_spots.push(format!("[{}] {}", pack.pack_id, bs));
-            }
+            blind_spots.extend(select_relevant_pack_blind_spots(
+                pack,
+                changed_files,
+                &neighbors,
+                &resp.decision_summary,
+                remaining,
+            ));
         }
     }
     resp.pack_blind_spots = blind_spots;
     Ok(())
+}
+
+/// Hard cap on pack-contributed blind spots surfaced in a single Steelman challenge response.
+const MAX_PACK_BLIND_SPOTS: usize = 3;
+
+fn is_pack_blind_spot_stopword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "verify"
+            | "check"
+            | "ensure"
+            | "always"
+            | "never"
+            | "cannot"
+            | "without"
+            | "across"
+            | "outside"
+            | "remain"
+            | "remains"
+            | "every"
+            | "their"
+            | "these"
+            | "those"
+            | "error"
+            | "fields"
+            | "files"
+    )
+}
+
+fn select_relevant_pack_blind_spots(
+    pack: &CortexPack,
+    changed_files: &[String],
+    neighbors: &[ScipNeighborHit],
+    decision_summary: &str,
+    remaining_cap: usize,
+) -> Vec<String> {
+    if remaining_cap == 0 || pack.blind_spots.is_empty() {
+        return Vec::new();
+    }
+    if pack.critic_rules.is_empty() && pack.blind_spots.len() <= 2 {
+        return pack
+            .blind_spots
+            .iter()
+            .take(remaining_cap)
+            .map(|bs| format!("[{}] {}", pack.pack_id, bs))
+            .collect();
+    }
+
+    let summary_lower = decision_summary.to_ascii_lowercase();
+    let rule_hits: Vec<bool> = pack
+        .critic_rules
+        .iter()
+        .map(|rule| {
+            super::rule_matches_changes(
+                rule,
+                changed_files,
+                neighbors,
+                decision_summary,
+                &summary_lower,
+            )
+            .0
+        })
+        .collect();
+
+    let mut context_blob = String::with_capacity(decision_summary.len() + 256);
+    context_blob.push_str(&summary_lower);
+    for cf in changed_files {
+        context_blob.push(' ');
+        context_blob.push_str(&cf.to_ascii_lowercase());
+    }
+    for nb in neighbors {
+        context_blob.push(' ');
+        context_blob.push_str(&nb.neighbor_symbol.to_ascii_lowercase());
+        context_blob.push(' ');
+        context_blob.push_str(&nb.neighbor_display_name.to_ascii_lowercase());
+        context_blob.push(' ');
+        context_blob.push_str(&nb.neighbor_file.to_ascii_lowercase());
+    }
+    for (rule, &hit) in pack.critic_rules.iter().zip(&rule_hits) {
+        if hit {
+            context_blob.push(' ');
+            context_blob.push_str(&rule.title.to_ascii_lowercase());
+            for kw in &rule.match_keywords {
+                context_blob.push(' ');
+                context_blob.push_str(&kw.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut scored: Vec<(usize, usize, &str)> = pack
+        .blind_spots
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, bs)| {
+            let direct_rule_hit =
+                pack.critic_rules.len() == pack.blind_spots.len() && rule_hits[idx];
+            let token_overlap = bs
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|w| w.len() >= 5 && !is_pack_blind_spot_stopword(w))
+                .filter(|w| context_blob.contains(&w.to_ascii_lowercase()))
+                .count();
+            let score = if direct_rule_hit { 10 } else { 0 } + token_overlap;
+            (score > 0).then_some((score, idx, bs.as_str()))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if !scored.is_empty() {
+        return scored
+            .into_iter()
+            .take(remaining_cap)
+            .map(|(_, _, bs)| format!("[{}] {}", pack.pack_id, bs))
+            .collect();
+    }
+    if pack.blind_spots.len() <= 2 {
+        return pack
+            .blind_spots
+            .iter()
+            .take(1.min(remaining_cap))
+            .map(|bs| format!("[{}] {}", pack.pack_id, bs))
+            .collect();
+    }
+    Vec::new()
 }
 
 /// Namespace- and egress-scoped `.cortex-pack` enrichment for [`SteelmanChallengeResponse`] (`ADR-0003`):
@@ -727,5 +858,79 @@ mod tests {
             "LENS-SCIP-FANOUT must still execute under a fresh enrich deadline despite prior drift timeout: {:?}",
             resp_fresh_fanout.risk_lens_blind_spots
         );
+    }
+
+    #[test]
+    fn select_relevant_pack_blind_spots_filters_unrelated_rules_and_enforces_cap() {
+        let make_rule = |id: &str, glob: &str, kw: &str| crate::critic::PackRule {
+            id: id.to_string(),
+            title: format!("Rule {id}"),
+            severity: "high".to_string(),
+            match_path_globs: vec![glob.to_string()],
+            match_keywords: vec![kw.to_string()],
+            match_symbols: Vec::new(),
+            hop_1_trigger: "trigger".to_string(),
+            hop_2_propagation: "prop".to_string(),
+            hop_3_blast_radius: "blast".to_string(),
+            falsifiable_if: "safe".to_string(),
+            confidence: 0.9,
+            axiom_refs: Vec::new(),
+        };
+        let pack = CortexPack {
+            schema_version: "3.3.0".to_string(),
+            pack_id: "gov-kernel".to_string(),
+            version: "3.3.0".to_string(),
+            title: "Kernel".to_string(),
+            description: "Kernel".to_string(),
+            priority: 100,
+            domain_tags: vec!["governance".to_string()],
+            guardian_domains: Vec::new(),
+            path_globs: vec!["**/crates/**".to_string()],
+            symbol_keywords: Vec::new(),
+            axiom_refs: Vec::new(),
+            routing_guards: Default::default(),
+            blind_spots: vec![
+                "Check symlink O_NOFOLLOW boundary.".to_string(),
+                "Check human SSHSIG authority.".to_string(),
+                "Check cloud_llm egress redaction.".to_string(),
+                "Check unsafe FFI and bounded RCU snapshots.".to_string(),
+                "Check SQLite migration compatibility.".to_string(),
+            ],
+            hop_templates: Vec::new(),
+            critic_rules: vec![
+                make_rule("R1", "**/fs_safe.rs", "o_nofollow"),
+                make_rule("R2", "**/exocortex.rs", "sshsig"),
+                make_rule("R3", "**/retrieval/**", "cloud_llm"),
+                make_rule("R4", "**/rcu/**", "snapshot"),
+                make_rule("R5", "**/migrations.rs", "migration"),
+            ],
+            blake3: None,
+        };
+
+        let rcu_only = select_relevant_pack_blind_spots(
+            &pack,
+            &["crates/cortex-core/src/rcu/snapshot_codec.rs".to_string()],
+            &[],
+            "Bump snapshot magic for Decision-first passage vectors",
+            MAX_PACK_BLIND_SPOTS,
+        );
+        assert_eq!(rcu_only.len(), 1, "only matching RCU blind spot should surface: {rcu_only:?}");
+        assert!(rcu_only[0].contains("bounded RCU snapshots"));
+
+        // Matching 4+ rules still caps total pack blind spots at MAX_PACK_BLIND_SPOTS (3).
+        let multi = select_relevant_pack_blind_spots(
+            &pack,
+            &[
+                "crates/cortex-core/src/fs_safe.rs".to_string(),
+                "crates/cortex-core/src/exocortex.rs".to_string(),
+                "crates/cortex-core/src/retrieval/fts.rs".to_string(),
+                "crates/cortex-core/src/rcu/snapshot_codec.rs".to_string(),
+                "crates/cortex-core/src/db/migrations.rs".to_string(),
+            ],
+            &[],
+            "Broad audit across kernel modules",
+            MAX_PACK_BLIND_SPOTS,
+        );
+        assert_eq!(multi.len(), MAX_PACK_BLIND_SPOTS);
     }
 }
