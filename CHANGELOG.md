@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.22.0`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.23.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces. Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.x.y`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.6.0"`, Migration v6 / `user_version = 6`):**
@@ -12,6 +12,100 @@ All notable changes in this project are documented in accordance with [Keep a Ch
    - Upgrading older (`user_version < 6`) databases to `3.6.0` (`ADR-20261222-BD73E9`) runs automatically with a verified `0600` `O_NOFOLLOW` SQLite Online Backup (`$CORTEX_HOME/backups/cortex-pre-v6-<utc-ts>.sqlite`), `PRAGMA integrity_check`, atomic rollback on failure, and `restore_pre_v6_backup` recovery.
 
 ---
+
+## [3.23.0] - 2026-12-26
+
+### Security
+- fix(security,stop,init): harden ancestry/grant/dedup guards, Stop concurrency, and full-power init (`023c84d`)
+
+### Added
+- feat(cli,core): retire duplicate CLI commands behind StatelessZeroDb stubs (ADR-20261226-7C2B59) (`c9de464`)
+- feat(cli,admin): upgrade cortex tui/ui consoles, bootstrap nonce, and init summary (`228d76b`)
+- feat(cli): add grouped --help, cortex inbox, TTY status, and harness handoffs (`08f9144`)
+- feat(cli,core): add ReviewCard, cortex lint, parallel doctor/sha2, and RO consolidate (`26c4baa`)
+- feat(cli,core): add shared fmt/JSON contract, fix 6 CLI bugs, and zero-ADR perf wins (`157b6ad`)
+- feat(modularity,ci): enforce Structural Rust Modularity v2 and generalized zero-unsafe boundary (ADR-20261225-0DADD2) (`a45ad61`)
+- feat(modularity,ci): enforce Structural Rust Modularity v2 and generalized zero-unsafe boundary (ADR-20261225-0DADD2) (`01f1f8d`)
+- feat(ugate): enforce 30-day rejection cooldown, two-stage conflict burst cap, and suppression accounting (ADR-20261225-461687) (`0c6f4d7`)
+- feat(ugate,promote): isolate Decision/Axiom ADRs in passive U-Gate and forbid non-Decision SUPERSEDES (ADR-20261225-7E6822) (`d2005ba`)
+- feat(mcp,scip): bound non-recall SCIP queries and add zero-distortion degradation telemetry (`4041218`)
+- feat(telemetry): add observed span, exact cap detection, windowed HITL stats, and Stop noop clarity (`95dcff3`)
+- feat(adr): default cortex adr stamp --staged to DB sync and add pure --no-db (ADR-20261225-3CBE7C) (`c4ba62e`)
+- feat(init): opt-in Full-Power Setup (PIN-confirmed shareable SCIP + pinned e5-small) (`79e411e`)
+- feat(mcp): implement read-only daemon-backed cortex_adr_health bridge (ADR-20261223-98F827) (`936ce24`)
+- feat(consolidate): zero-model --show-shadow/--dismiss-shadow, subagent quarantine, and grouped stdout (`4d1ea6b`)
+- feat(ugate): structural prefilter hygiene, exact-UID dedup, and per-block shadow burst cap (`12bf0c1`)
+- feat(conflicts): active CONFLICTS_WITH graph, H12 edge_revisions, adr conflict & consolidate clauses (`f24ea2e`)
+- feat(steelman): bi-directional dialectic, confined draft_adr_path, Socratic epistemic tags & epistemic evals (`6b11025`)
+- feat(adr): signed Git lifecycle ledger, CXSNAP37 snapshots, offline parity & adr review (`9b2cb2e`)
+- feat(adr): epistemic frontmatter, additive schema v6 (3.6.0), H12 recall parity & adr amend (`544bd5a`)
+- feat(adr): add pre-seal review cards, blocking pre-stamp lint, axiom coherence, and repo-grounded risk lenses (`0f3347d`)
+- feat(adr): add read-only cortex adr health and advisory DOC-14 check (`016fd14`)
+- feat(ancestry): implement decoupled 3-tier peer ancestry trust and live daemon reauth alignment (`9e439cc`)
+- feat(sys): add authoritative getpwuid_r home_dir_for_uid helper (`595af0e`)
+- feat(macos): add Developer ID release signing, launchd kickstart, and detached serve (`e2edf44`)
+- feat(governance): atomically archive rejected HITL targets and enforce 30-day shadow re-proposal cooldown (`8e55fa0`)
+- feat(shadow): calibrate corroboration precision, live-promotion hygiene, unclipped evidence, and blocking eval gate (`9673eba`)
+- feat(shadow): enforce verified-transcript session provenance, adoption, and two-slot distinctness (`f976a7b`)
+- feat(shadow): surface HV and constitutional review evidence, metadata flags, and pre-PIN constitutional warning (`dcc8626`)
+- feat(eval): add report-only corroboration precision suite, E5 histogram dump, and 30d review telemetry (`c37e6a0`)
+- feat(hitl): render lossless review evidence before PIN with TOCTOU binding (`d36ecc9`)
+
+### Fixed
+- fix(doctor): ignore mise shim proxies in DOC-11 PATH shadowing check (`153188e`)
+- fix(ugate,retrieval,rcu): tighten U-Gate/promote isolation, FTS/revoked recall, and RCU top-k/IVF (`33ce34f`)
+- fix(adr): align ExistingHumanVerifiedUnchanged quorum to node risk and reject unsigned team stamps (ADR-20261225-4142C7) (`8c37197`)
+- fix(scip,drift): enforce parent_controls_floor SCIP ceiling parity and bounded drift timeouts (ADR-20261225-3DE7CC) (`175b1c1`)
+- perf(stop): overlap Stop transcript sync and Tier-1 snapshot stages with fail-closed zero-AST and exempt-diff skips (`93b5c98`)
+- fix(scip): preserve total_changes on busy drop, time pre-stamp wait, and tighten guard/cache telemetry (`fa9dfb9`)
+- perf(scip): fix FTS5 join inversion, bound lock waits, prewarm on HELLO, and add SCIP telemetry (`1fa1852`)
+- fix(adr-health): exempt historical evolved amends and resolve polyglot module splits (`c4c09b0`)
+- fix(adr-health): filter optional governance citations, add bloat/glob-fanout lints, and anchor SCIP probes (`b1928f5`)
+- fix(ugate): strip compaction/metadata transcript envelopes and structural CLI echo lines (`b4e1c15`)
+- fix(adr-health): tighten SCIP impl-descriptor and owner precision (`aafebd9`)
+- fix(epistemic): harden recall recency, relation-aware graph, local adr lint, veto recall, and steelman freshness (`e3e9a34`)
+- fix(ancestry): harden MCP reserved-prefix downgrade, trim fallback traces, and expand live VC tests (`bea2fe1`)
+- fix(ancestry): resolve review findings, extract test modules, and complete VC coverage (`4e200be`)
+- fix(scip,xml,dedup): fix XML text escaping, SCIP doc/relation formatting, FTS5 diacritics, and symbol dedup (`ddec2d6`)
+- fix(transcript,telemetry,scip): accept Antigravity USER_EXPLICIT turns and harden quality telemetry (`14c4f2b`)
+- fix(db): roll back open transactions and discard poisoned handles on pooled connection drop (`b1608e4`)
+- fix(shadow): harden buffer quotas, provisional dedup, async subagent guard, model-drift purge, and Q8 skip telemetry (`e7dcb41`)
+- fix(consolidate): replace bulk shadow staging with explicit --stage-shadow on shared promotion helper (`39cc514`)
+- fix(shadow): make promotion idempotent with generation slots and ingest fault isolation (`8e99306`)
+
+### Changed
+- refactor(modularity): reduce production cognitive complexity to <= 35 across workspace (`5e4afd8`)
+- refactor(ancestry): deduplicate reserved-trace sentinel, simplify peer tier match, and preserve Unverified startup reasons (`e091481`)
+- refactor: split shadow corroboration, review evidence, and ingest worker modules for check-modularity (`b3c4f11`)
+
+### Documentation
+- docs(adr): seal ADR-20261226-7C2B59 (`1e90022`)
+- docs(adr): seal ADR-20261226-64B33E (`5c94479`)
+- docs(adr): seal ADR-20261226-DEAFC9 (`4496c33`)
+- docs(adr): seal ADR-20261226-DFBCAB and ADR-20261226-5F1F4E (`2ff1a6d`)
+- docs(living): sync modularity v2, SCIP ceiling parity, and team ADR stamp governance docs (`4558c81`)
+- docs(adr): seal ADR-20261225-3DE7CC, ADR-20261225-4142C7, and ADR-20261225-0DADD2 (`ca033b2`)
+- docs(living): register ADR-20261225-7E6822 and ADR-20261225-461687, sync SCIP/telemetry/U-Gate/Stop living docs, and gate test-only re-export (`66e1e55`)
+- docs(adr): seal ADR-20261225-461687 (`0079f9e`)
+- docs(adr): seal ADR-20261225-7E6822 (`4a8db7e`)
+- docs(readme): register ADR-20261224-10203A and ADR-20261224-EC704B; mark ADR-0009 superseded (`0a5e9d8`)
+- docs(adr): draft provisional ADR for cortex init full-power setup (`a605cf8`)
+- docs: add optional full-power setup step and SCIP/rule visibility FAQ (`75fe236`)
+- docs(adr): supersede ADR-0009 with focused ADR-20261224-10203A and ADR-20261224-EC704B (`1ff87d9`)
+- docs(adr): supersede ADR-0008 with focused ADR-20261223-DC0E2E (`8dbae0a`)
+- docs(adr): supersede unscoped ADR-0002 with focused ADR-20261223-812C58 (`c4dae3a`)
+- docs(adr): record ADR-0005 supersession in lifecycle ledger (`abf8ce5`)
+- docs(adr): decompose and supersede ADR-0005 into three atomic ADRs (`e860834`)
+- docs(adr): deprecate ADR-0017 via lifecycle ledger (superseded by ADR-0019) (`e69f1cf`)
+- docs(adr): seal ADR-20261223-98F827 (`a8b1c97`)
+- docs(adr): seal ADR-20261223-BF2BA3 and ADR-20261223-44AC36 (`896bf17`)
+- docs(adr): seal ADR-20261223-63CB25 (`62fc901`)
+- docs(adr): seal ADR-20261223-4A6AF8 (`b395713`)
+- docs(adr): seal ADR-20261222-9807F7 (`b113b26`)
+- docs(adr): seal ADR-20261222-2B1AED (`9eea9cd`)
+- docs(adr): seal ADR-20261222-29EB87 (`718893e`)
+- docs(adr): seal ADR-20261219-BF757B, ADR-20261219-DF5688, and ADR-20261219-FAACBC (`f63e06b`)
+- docs: sync shadow corroboration, pre-PIN review evidence, and pool rollback behavior (`b056800`)
 
 ## [3.22.0] - 2026-12-16
 

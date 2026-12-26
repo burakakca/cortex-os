@@ -3718,6 +3718,238 @@
         "path": "scripts/cortex-scip-linux-sandbox.sh",
         "sha256": "41dd0728c4f8b71277d7fa5df1324f4b06557ed29cef6b6dd33f3bc77a47fa95"
       }
+    ],
+    "3.23.0": [
+      {
+        "path": ".agents/plugins/cortex-os/hooks.json",
+        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
+        "profile": "default"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/hooks.json",
+        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87",
+        "profile": "oss"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/mcp_config.json",
+        "sha256": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/plugin.json",
+        "sha256": "d3dd0a42a056f949f1bd95c47b3a719c29ae09085ace10edc42eaf586b0c8f0f"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "sha256": "e0717ef786beff07013de33460690fa560becb7174eaf24f770663381e9d2c5e",
+        "profile": "socratic"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "sha256": "f958359d39d802396081714cc3837b9d9c466a1d483791972bb144cfd9742629",
+        "profile": "lean"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "4aca837794d253080cb1d780c4d50bb5dcc376530ff062dcdc8b4c0d9957577f"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "b44d8e89f65fa1b1ea5244662528d9c277e73ff200d245e512d0d45d5525e107"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        "sha256": "9f3f23ba3911ba4fb6a66c8f0bc8ca5e8ba098328e4af3edee85de3e308eacb0"
+      },
+      {
+        "path": ".claude/CLAUDE.md",
+        "sha256": "020a0a984dad04e136983ed1a5cae18e576d3246404a50394c5cfeb6f80b9213",
+        "profile": "socratic"
+      },
+      {
+        "path": ".claude/CLAUDE.md",
+        "sha256": "99790bde7ca061567746c9dc03dba961d92cdb4e4a00909160c7049545e61fa7",
+        "profile": "lean"
+      },
+      {
+        "path": ".claude/settings.json",
+        "sha256": "4778ac6e716808a57b16a4f856c9579a80cef14a523fe40c535cdef5dfbeab17",
+        "profile": "default"
+      },
+      {
+        "path": ".claude/settings.json",
+        "sha256": "943d3ba3dfbf0158f7476fc0b07825583fb0e96b5c32397dd869123207901fa6",
+        "profile": "oss"
+      },
+      {
+        "path": ".claude/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "4aca837794d253080cb1d780c4d50bb5dcc376530ff062dcdc8b4c0d9957577f"
+      },
+      {
+        "path": ".claude/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "b44d8e89f65fa1b1ea5244662528d9c277e73ff200d245e512d0d45d5525e107"
+      },
+      {
+        "path": ".claude/skills/cortex-workflow/SKILL.md",
+        "sha256": "9f3f23ba3911ba4fb6a66c8f0bc8ca5e8ba098328e4af3edee85de3e308eacb0"
+      },
+      {
+        "path": ".container-use/environment.json",
+        "sha256": "6cf8703fdc132e0e8fba4d148b48e2c31e822fab6b24d1dfafb07b8e0f8129de"
+      },
+      {
+        "path": ".cursor/hooks.json",
+        "sha256": "087b01678a8a972e31e9370b1702eb0c18b1e614adabb073855a08dc3ee155b1",
+        "profile": "oss"
+      },
+      {
+        "path": ".cursor/hooks.json",
+        "sha256": "b2f3e7d162b64d789199a4cb97690a8238f5eeb630e2f0e057b55c158b2a7048",
+        "profile": "default"
+      },
+      {
+        "path": ".cursor/mcp.json",
+        "sha256": "d96ebd01eb836bb673fb215ccc19010944b510756027e49d1cb9aac35f96410e"
+      },
+      {
+        "path": ".cursor/rules/cortex-adr.mdc",
+        "sha256": "ef6c8e98255270124499101cb46b69a7d6671389712de8e7ef35d7d20353c653"
+      },
+      {
+        "path": ".cursor/rules/cortex-os.mdc",
+        "sha256": "1e8d35d083ec7b0e266c47e59afce2486769e99427a0d04aa716f45b487fa7da",
+        "profile": "socratic"
+      },
+      {
+        "path": ".cursor/rules/cortex-os.mdc",
+        "sha256": "9b5e1488d91a3bfcee44818d1340a5bb0293b2c765bcf62a0e52b6ada675d652",
+        "profile": "lean"
+      },
+      {
+        "path": ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "4aca837794d253080cb1d780c4d50bb5dcc376530ff062dcdc8b4c0d9957577f"
+      },
+      {
+        "path": ".cursor/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "b44d8e89f65fa1b1ea5244662528d9c277e73ff200d245e512d0d45d5525e107"
+      },
+      {
+        "path": ".cursor/skills/cortex-workflow/SKILL.md",
+        "sha256": "9f3f23ba3911ba4fb6a66c8f0bc8ca5e8ba098328e4af3edee85de3e308eacb0"
+      },
+      {
+        "path": ".gemini/GEMINI.md",
+        "sha256": "0b3ed7561a2af3c4e60ba173a4532f5e6cc11733a5529f6859bf4af488bc72bb",
+        "profile": "socratic"
+      },
+      {
+        "path": ".gemini/GEMINI.md",
+        "sha256": "9cc9a87f9f50e1a790bf10d9646288c320283331a3807d364085529756b46781",
+        "profile": "lean"
+      },
+      {
+        "path": ".gemini/extensions/cortex-os/gemini-extension.json",
+        "sha256": "937bfe4ce67bb5699d4ea3a1d55df9f31f457b7bf9264f24ad3ea7b0ea71b96b"
+      },
+      {
+        "path": ".gemini/settings.json",
+        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b",
+        "profile": "oss"
+      },
+      {
+        "path": ".gemini/settings.json",
+        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2",
+        "profile": "default"
+      },
+      {
+        "path": ".git/hooks/pre-commit",
+        "sha256": "3d5e0531c7d60f64bfa1081b48edfb197c0a85abc991a095809474e1736c5af1"
+      },
+      {
+        "path": ".git/hooks/pre-push",
+        "sha256": "4467433114c8db340ef1d77cedef130892ad2021138c1ac4f285d858efebdcbe"
+      },
+      {
+        "path": ".github/workflows/cortex-ci.yml",
+        "sha256": "4365983230ebc29e7714b53185cfd7dd0db81a193564244cdb5657fc73478271"
+      },
+      {
+        "path": ".mcp.json",
+        "sha256": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0"
+      },
+      {
+        "path": ".opencode/plugins/cortex-os.ts",
+        "sha256": "59575156d4a6c7d898aaf833d5523e0fc74a7f89dc0885d7725971e0ddb0421a",
+        "profile": "oss"
+      },
+      {
+        "path": ".opencode/plugins/cortex-os.ts",
+        "sha256": "7e103f136c7a3510063f7163c11cf4026b496f37547965e02092e10d027daf55",
+        "profile": "default"
+      },
+      {
+        "path": ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "4aca837794d253080cb1d780c4d50bb5dcc376530ff062dcdc8b4c0d9957577f"
+      },
+      {
+        "path": ".opencode/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "b44d8e89f65fa1b1ea5244662528d9c277e73ff200d245e512d0d45d5525e107"
+      },
+      {
+        "path": ".opencode/skills/cortex-workflow/SKILL.md",
+        "sha256": "9f3f23ba3911ba4fb6a66c8f0bc8ca5e8ba098328e4af3edee85de3e308eacb0"
+      },
+      {
+        "path": ".pi/extensions/cortex-os.ts",
+        "sha256": "30fcc49469594bf6371ad380594d16618bbd2b98869fe657001f4007fff05aa7",
+        "profile": "default"
+      },
+      {
+        "path": ".pi/extensions/cortex-os.ts",
+        "sha256": "33037f49b6afc317806f5a2831706714e7d8fffa362fa05e78b4f2c8250a0ab7",
+        "profile": "oss"
+      },
+      {
+        "path": ".pi/mcp.json",
+        "sha256": "58fb8cd2f2caa3f271e9df09e9ca5fa659bee5ea6ff3a13c3aa93861a286f2d5"
+      },
+      {
+        "path": ".pi/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "4aca837794d253080cb1d780c4d50bb5dcc376530ff062dcdc8b4c0d9957577f"
+      },
+      {
+        "path": ".pi/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "b44d8e89f65fa1b1ea5244662528d9c277e73ff200d245e512d0d45d5525e107"
+      },
+      {
+        "path": ".pi/skills/cortex-workflow/SKILL.md",
+        "sha256": "9f3f23ba3911ba4fb6a66c8f0bc8ca5e8ba098328e4af3edee85de3e308eacb0"
+      },
+      {
+        "path": "AGENTS.md",
+        "sha256": "c24ecc122fc1f9e9303205d4ac179435a0530be51ee22155bcf85b6b21b7f84a",
+        "profile": "lean"
+      },
+      {
+        "path": "AGENTS.md",
+        "sha256": "eda3feafcc87ebe4f9e0441f57208d378f7bfc1268fbabbe95b7dbba071822f5",
+        "profile": "socratic"
+      },
+      {
+        "path": "opencode.json",
+        "sha256": "d6f5cbff92d68dab3731bbdb28ecde25bbef29283de97ddbb1bcdb02f6726fd5"
+      },
+      {
+        "path": "profiles/.srt-settings.json",
+        "sha256": "4c35faef74e09c304d65c855100bcc97101ed14b442296d6cb5d1c9082000973"
+      },
+      {
+        "path": "profiles/scip-macos-seatbelt.sb",
+        "sha256": "e05eea24858f12778cb74579b74ecda33a867d2b2c7df4ce95200a91a00542aa"
+      },
+      {
+        "path": "scripts/cortex-scip-linux-sandbox.sh",
+        "sha256": "41dd0728c4f8b71277d7fa5df1324f4b06557ed29cef6b6dd33f3bc77a47fa95"
+      }
     ]
   }
 }
