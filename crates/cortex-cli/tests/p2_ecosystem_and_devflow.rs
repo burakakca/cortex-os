@@ -1,12 +1,12 @@
-//! Phase P2 Integration Suite: Ecosystem & DevFlow (`p2-ecosystem-devflow`)
-//! 1. `adr site` static portal (`F8`: `local_only` exclusion, XSS escaping, `O_NOFOLLOW` `EXIT 78`).
-//! 2. `consolidate` (`F10`: cosine duplicate + expired horizon + stale provisional detection,
+//! Integration suite covering ecosystem & developer workflows:
+//! 1. `adr site` static portal (`local_only` exclusion, XSS escaping, `O_NOFOLLOW` `EXIT 78`).
+//! 2. `consolidate` (cosine duplicate + expired horizon + stale provisional detection,
 //!    dry-run zero-write, `--stage` HITL queue & subagent block).
-//! 3. `secret_proxy` (`F9` + `02-P2`: `SecretEnvSanitizer` stripping & output redaction,
+//! 3. `secret_proxy` (`SecretEnvSanitizer` stripping & output redaction,
 //!    `OrchestrateResumeCheckpoint` `0600` `O_NOFOLLOW` persistence & `--resume` hint formatting).
-//! 4. `git_hooks` (`GAP-05` + `07-P2`: managed hook installation, foreign-hook refusal,
-//!    Cursor ADR `.mdc` & rule-authoring `SKILL.md`).
-//! 5. `mcp_prompts` (`07-P1`: `prompts/list` 5 workflows & `prompts/get` rendering).
+//! 4. `git_hooks` (managed hook installation, foreign-hook refusal, Cursor ADR `.mdc`,
+//!    and consolidated rule lifecycle in `SKILL_CORTEX_WORKFLOW_MD`).
+//! 5. `mcp_prompts` (`prompts/list` 6 workflows & `prompts/get` rendering).
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +14,7 @@ use cortex_cli::commands::adr_site_cmd::*;
 use cortex_cli::commands::consolidate_cmd::*;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
 use cortex_cli::harnesses::git_hooks::*;
+use cortex_cli::harnesses::skills_templates::SKILL_CORTEX_WORKFLOW_MD;
 use cortex_cli::mcp_prompts::*;
 use cortex_cli::orchestrate::secret_proxy::*;
 use cortex_core::db::{SqlitePool, insert_node, list_pending_hitl_mutations, read_cortex_meta};
@@ -617,17 +618,23 @@ fn git_hooks_installs_managed_hooks_refuses_foreign_and_renders_templates() {
     assert_eq!(err.kind(), ErrorKind::AlreadyExists);
     assert!(install_managed_git_hooks(&ws, true).is_ok());
 
-    // Cursor .mdc & rule authoring skill assertions.
+    // Cursor .mdc & consolidated rule-lifecycle skill assertions.
     let mdc = render_cursor_adr_mdc();
     assert!(mdc.len() <= 2048);
     assert!(mdc.contains("docs/adr/**/*.md"));
     assert!(mdc.contains("*routes*"));
     assert!(mdc.contains("**/route.*"));
+    assert!(mdc.contains(".cursor/skills/cortex-adr-and-decisions/SKILL.md"));
 
-    let skill = render_rule_authoring_skill_md();
-    assert!(skill.contains("cortex_teach_rule"));
-    assert!(skill.contains("cortex rules lint"));
-    assert!(!skill.contains("--lang") && !skill.contains("--title"));
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("cortex_teach_rule"));
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("cortex rules lint"));
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("cortex export-rule"));
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("enforces: [ADR-UID]"));
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("cortex policy reseal"));
+    assert!(
+        !SKILL_CORTEX_WORKFLOW_MD.contains("--lang")
+            && !SKILL_CORTEX_WORKFLOW_MD.contains("--title")
+    );
 }
 
 #[test]

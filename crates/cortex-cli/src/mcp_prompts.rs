@@ -1,4 +1,4 @@
-//! MCP `prompts/list` & `prompts/get` Exocortex Prompt Workflows (`07-P1-3`, `#62`).
+//! MCP `prompts/list` & `prompts/get` Exocortex prompt workflows.
 
 #![forbid(unsafe_code)]
 
@@ -220,6 +220,21 @@ fn validate_prompt_adr_uid(raw_uid: &str) -> Result<&str, (i64, String)> {
     Ok(raw_uid)
 }
 
+fn render_teach_rule_prompt(args: &Value) -> Result<(&'static str, String), (i64, String)> {
+    let title = require_str_arg(args, "rule_title")?;
+    let body = require_str_arg(args, "rule_body")?;
+    let text = format!(
+        "Stage the following standing rule without self-approving:\n\
+         - Title: {title}\n\
+         - Body: {body}\n\n\
+         Steps:\n\
+         1. Call `cortex_teach_rule` (pass optional `supersedes_uid` and `polarity_hint` — `\"affirmative\"`, `\"negative\"`, or `\"revocation\"` — when replacing or revoking an existing rule) to stage a `PROVISIONAL` node and pending `PROMOTE_TEACH_RULE` record; inspect any returned `related_candidates` and `adr_unit_conflicts`.\n\
+         2. Return the `mutation_id` so the human operator can run `/dev/tty` `cortex approve <MUTATION_ID> --sensitivity shareable` (bare `cortex approve` defaults fail-closed to `sensitivity=local_only`, which hides the rule from `cloud_llm` harnesses and blocks `cortex export-rule` under `cloud_llm`; add `--supersede <EXISTING_UID>` to deprecate a superseded rule).\n\
+         3. For CI AST/SCIP enforcement, remember `.cortex/rules/**` and `policy.lock.json` are Tier-1 write-denied (`EXIT 78` — never edit them directly from an agent tool). Prepare the YAML diff for the human operator to run `/dev/tty` `cortex export-rule <RULE_UID>` (emits a `PROVISIONAL`, `severity: off` placeholder scaffold), replace the placeholder pattern and set a non-`off` active `severity`, annotate canonical `enforces: [ADR-UID]` plus explicit/inherited `sensitivity: public|shareable` and `epistemic_status: HUMAN_VERIFIED`, then verify via read-only `cortex rules lint` and seal via `/dev/tty` `cortex policy reseal`."
+    );
+    Ok(("Stage persistent rule in PROVISIONAL HITL quarantine", text))
+}
+
 fn render_adr_draft_prompt(args: &Value) -> Result<(&'static str, String), (i64, String)> {
     let topic = require_str_arg(args, "topic")?;
     let explicit_uid = args
@@ -239,7 +254,7 @@ fn render_adr_draft_prompt(args: &Value) -> Result<(&'static str, String), (i64,
     } else {
         (
             format!("Draft a PROVISIONAL Architecture Decision Record for topic: {topic}."),
-            "1. Call `recall_context` and `cortex_steelman_challenge` first; use the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) returned by `cortex_steelman_challenge`, or run read-only `cortex adr new-id`.",
+            "1. Call `recall_context` and `cortex_steelman_challenge` first; reuse the collision-checked `suggested_adr_uid` (`ADR-YYYYMMDD-<6HEX>`) or run read-only `cortex adr new-id --template standard|lightweight`.",
             "`docs/adr/<UID>-<slug>.md` with `uid: <UID>` and `epistemic_status: \"PROVISIONAL\"`"
                 .to_string(),
         )
@@ -248,11 +263,78 @@ fn render_adr_draft_prompt(args: &Value) -> Result<(&'static str, String), (i64,
         "{header}\n\n\
          Steps:\n\
          {step1}\n\
-         2. Write {draft_target} (never modify `_cortex/decisions/**` directly); optionally include `amends:`, `assumptions:`, `revisit_if:`, `exclude_path_globs:` (recall-only), and `verified_by:` in frontmatter. Keep the body concise (~400–900 words, <= 8 KiB excluding frontmatter and `## Steelman Coverage`): lead `## Decision` with binding invariants, answer applicable Steelman blind spots concisely, and omit `Scope boundary:`/`Verification contract:` boilerplate, internal helper inventories, and raw code snippets.\n\
-         3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health`) to verify schema and codebase-reality hygiene.\n\
-         4. Provide `cortex adr stamp --staged` (add `--no-db` strictly for stateless Git-only co-signing without a local DB; or hand off `cortex adr amend` for narrow non-deprecating amendments, `cortex adr review` for lifecycle reaffirm/contest/deprecate transitions, or `cortex decide` for non-Markdown decisions) as human `/dev/tty` handoff commands (never invoke mutating `cortex adr` commands yourself)."
+         2. Write {draft_target} (never edit sealed `HUMAN_VERIFIED` ADRs or `_cortex/decisions/**`); optionally include `amends:`, `depends_on:`, `assumptions:`, `revisit_if:`, and `exclude_path_globs:` (recall-only) in frontmatter. Prefer rule-side `enforces: [ADR-UID]` in `.cortex/rules/*.yml` over ADR-side `verified_by:` so sealed ADRs stay immutable and avoid `ADR_VERIFIED_BY_MISMATCH`. Keep the core body concise (~400–900 words, <= 8 KiB excluding frontmatter and `## Steelman Coverage`): lead `## Decision` with binding invariants, answer applicable Steelman blind spots concisely, and omit boilerplate bullets, internal helper inventories, and raw code snippets.\n\
+         3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or `cortex lint --health --json`) to verify schema, citations, and rule-enforcement parity.\n\
+         4. Provide `/dev/tty` handoff commands: `cortex adr stamp --staged` (add `--no-db` strictly for stateless Git-only co-signing; or hand off `cortex adr amend`, `cortex adr review`, or `cortex decide` for non-Markdown decisions); never invoke mutating `cortex adr` commands yourself."
     );
     Ok(("Draft a PROVISIONAL ADR under docs/adr/", body))
+}
+
+fn render_consolidate_review_prompt(args: &Value) -> Result<(&'static str, String), (i64, String)> {
+    let ws = opt_str_arg(args, "workspace", ".");
+    let thresh = opt_str_arg(args, "similarity_threshold", "0.85");
+    let text = format!(
+        "Audit architectural memory hygiene for workspace `{ws}` (cosine threshold `{thresh}`).\n\n\
+         Steps:\n\
+         1. Call MCP `cortex_adr_health` (or run read-only `cortex adr health --json` in unsandboxed shells) to inspect codebase-reality ADR drift, dead `path_globs`, broken file/symbol citations, review horizons, and rule-enforcement link findings (`RULE_DANGLING_ADR_LINK`, `RULE_ENFORCES_RETIRED_ADR`, `RULE_ENFORCES_PROVISIONAL_ADR`, `ADR_VERIFIED_BY_MISMATCH`).\n\
+         2. Provide the human `/dev/tty` dry-run handoff command `cortex consolidate --json` so the operator can inspect `duplicate_pair`, `expired_review_horizon`, and `stale_provisional` candidates (never invoke mutating governance CLI commands from an agent shell).\n\
+         3. Summarize recommended human `/dev/tty` handoff commands (such as `cortex adr review <UID> --reaffirm|--contest|--deprecate`) for human approval; never auto-mutate `HUMAN_VERIFIED` nodes."
+    );
+    Ok((
+        "Review memory consolidation candidates for HITL approval",
+        text,
+    ))
+}
+
+fn render_adr_adversarial_review_prompt(
+    args: &Value,
+) -> Result<(&'static str, String), (i64, String)> {
+    validate_prompt_allowed_keys(
+        args,
+        &["draft_adr_path", "uid"],
+        "cortex-adr-adversarial-review",
+    )?;
+    let raw_path = args
+        .get("draft_adr_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            (
+                JSONRPC_INVALID_PARAMS,
+                "prompt requires string argument `draft_adr_path`".to_string(),
+            )
+        })?;
+    let draft_path = validate_prompt_draft_adr_path(raw_path)?;
+    let uid_clause = match args.get("uid") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                let uid = validate_prompt_adr_uid(trimmed)?;
+                format!(" (`{uid}`)")
+            }
+        }
+        Some(_) => {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "optional argument `uid` must be a string".to_string(),
+            ));
+        }
+    };
+    let text = format!(
+        "Perform an unprimed, evidence-grounded adversarial review of the PROVISIONAL ADR draft at `{draft_path}`{uid_clause}.\n\n\
+         Steps:\n\
+         1. Call `cortex_steelman_challenge` with `draft_adr_path: \"{draft_path}\"` and `reversibility: \"one_way_door\"` to audit the draft against active canon, risk lenses, unit conflicts, and bounded codebase drift.\n\
+         2. Call `recall_context` for the draft's target subsystem and referenced ADRs to verify active, amended, contested, and revoked precedents within egress visibility.\n\
+         3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/conflict/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or `cortex adr health --json`) to verify frontmatter hygiene (`amends:`/`supersedes:`/`depends_on:` cycles), citations, and rule-enforcement findings (`RULE_DANGLING_ADR_LINK`, `RULE_ENFORCES_RETIRED_ADR`, `RULE_ENFORCES_PROVISIONAL_ADR`, `ADR_VERIFIED_BY_MISMATCH`).\n\
+         4. Critique explicitly: (a) blind spots, unstated assumptions, reversibility hazards, and unaddressed conflicts in `{draft_path}`, (b) stale, overdue, contested, or reality-drifted premises in prior ADRs, and (c) conciseness and retrieval hygiene (core body ~400–900 words / <= 8 KiB excl. frontmatter & Steelman, no boilerplate bullets, helper lists, or code dumps).\n\
+         5. Report severity-ranked findings and exact human `/dev/tty` handoff commands (`cortex adr stamp --staged`, `cortex adr amend`, or `cortex adr review`); never modify sealed `HUMAN_VERIFIED` ADRs or invoke mutating `cortex` CLI commands."
+    );
+    Ok((
+        "Unprimed adversarial review of a PROVISIONAL ADR draft",
+        text,
+    ))
 }
 
 /// Render a standard MCP `prompts/get` payload for `name` and `args`.
@@ -272,21 +354,7 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                 ),
             )
         }
-        "cortex-teach-rule" => {
-            let title = require_str_arg(args, "rule_title")?;
-            let body = require_str_arg(args, "rule_body")?;
-            (
-                "Stage persistent rule in PROVISIONAL HITL quarantine",
-                format!(
-                    "Stage the following team invariant without self-approving:\n\
-                     - Title: {title}\n\
-                     - Body: {body}\n\n\
-                     Steps:\n\
-                     1. Call `cortex_teach_rule` to create a PROVISIONAL node and pending `PROMOTE_TEACH_RULE` record.\n\
-                     2. Return the `mutation_id` so the human operator can run `cortex approve <MUTATION_ID>` in `/dev/tty`."
-                ),
-            )
-        }
+        "cortex-teach-rule" => render_teach_rule_prompt(args)?,
         "cortex-adr-draft" => render_adr_draft_prompt(args)?,
         "cortex-socratic" => {
             let concept = require_str_arg(args, "concept")?;
@@ -301,67 +369,8 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
                 ),
             )
         }
-        "cortex-consolidate-review" => {
-            let ws = opt_str_arg(args, "workspace", ".");
-            let thresh = opt_str_arg(args, "similarity_threshold", "0.85");
-            (
-                "Review memory consolidation candidates for HITL approval",
-                format!(
-                    "Audit architectural memory hygiene for workspace `{ws}` (cosine threshold `{thresh}`).\n\n\
-                     Steps:\n\
-                     1. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/conflict/lifecycle-pin checks, or run read-only `cortex adr health --json` in unsandboxed shells) to inspect codebase-reality ADR drift, dead `path_globs`, broken file/symbol citations, and review horizons.\n\
-                     2. Provide the human `/dev/tty` dry-run handoff command `cortex consolidate --json` so the operator can inspect `duplicate_pair`, `expired_review_horizon`, and `stale_provisional` candidates (never invoke mutating governance CLI commands from an agent shell).\n\
-                     3. Summarize recommended human `/dev/tty` handoff commands (such as `cortex adr review <UID> --reaffirm|--contest|--deprecate`) for human approval; never auto-mutate `HUMAN_VERIFIED` nodes."
-                ),
-            )
-        }
-        "cortex-adr-adversarial-review" => {
-            validate_prompt_allowed_keys(
-                args,
-                &["draft_adr_path", "uid"],
-                "cortex-adr-adversarial-review",
-            )?;
-            let raw_path = args
-                .get("draft_adr_path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    (
-                        JSONRPC_INVALID_PARAMS,
-                        "prompt requires string argument `draft_adr_path`".to_string(),
-                    )
-                })?;
-            let draft_path = validate_prompt_draft_adr_path(raw_path)?;
-            let uid_clause = match args.get("uid") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        String::new()
-                    } else {
-                        let uid = validate_prompt_adr_uid(trimmed)?;
-                        format!(" (`{uid}`)")
-                    }
-                }
-                Some(_) => {
-                    return Err((
-                        JSONRPC_INVALID_PARAMS,
-                        "optional argument `uid` must be a string".to_string(),
-                    ));
-                }
-            };
-            (
-                "Unprimed adversarial review of a PROVISIONAL ADR draft",
-                format!(
-                    "Perform an unprimed, evidence-grounded adversarial review of the PROVISIONAL ADR draft at `{draft_path}`{uid_clause}.\n\n\
-                     Steps:\n\
-                     1. Call `cortex_steelman_challenge` with `draft_adr_path: \"{draft_path}\"` and `reversibility: \"one_way_door\"` to audit the draft against active canon, risk lenses, unit conflicts, and bounded codebase drift.\n\
-                     2. Call `recall_context` for the draft's target subsystem and referenced ADRs to verify active, amended, contested, and revoked precedents within egress visibility.\n\
-                     3. Call MCP `cortex_adr_health` (for full daemon-backed DB/SCIP/conflict/lifecycle-pin checks) and run read-only `cortex adr lint docs/adr` (or CLI `cortex adr health --json`) to verify frontmatter hygiene, citations, and codebase reality.\n\
-                     4. Critique explicitly: (a) blind spots, unstated assumptions, reversibility hazards, and unaddressed conflicts in `{draft_path}`, (b) stale, overdue, contested, or reality-drifted premises in prior ADRs, and (c) conciseness and retrieval hygiene (body ~400–900 words / <= 8 KiB excl. frontmatter & Steelman, no `Scope boundary:`/`Verification contract:` boilerplate, helper lists, or code dumps).\n\
-                     5. Report severity-ranked findings and exact human `/dev/tty` handoff commands (`cortex adr stamp --staged`, `cortex adr amend`, or `cortex adr review`); never modify sealed `HUMAN_VERIFIED` ADRs or invoke mutating `cortex` CLI commands."
-                ),
-            )
-        }
+        "cortex-consolidate-review" => render_consolidate_review_prompt(args)?,
+        "cortex-adr-adversarial-review" => render_adr_adversarial_review_prompt(args)?,
         other => {
             return Err((
                 JSONRPC_INVALID_PARAMS,
@@ -490,10 +499,80 @@ mod tests {
             assert_eq!(err_code, JSONRPC_INVALID_PARAMS);
         }
 
-        // `cortex-consolidate-review` frames `cortex consolidate` as human `/dev/tty` handoff.
+        // `cortex-consolidate-review` frames `cortex consolidate` as human `/dev/tty` handoff
+        // and surfaces rule-enforcement link diagnostics.
         let cons = render_mcp_prompt("cortex-consolidate-review", &json!({})).unwrap();
         let ctext = cons["messages"][0]["content"]["text"].as_str().unwrap();
         assert!(ctext.contains("cortex adr health --json"));
+        assert!(ctext.contains("RULE_DANGLING_ADR_LINK"));
         assert!(ctext.contains("/dev/tty"));
+    }
+
+    #[test]
+    fn teach_rule_and_adr_prompts_cover_rule_lifecycle_depends_on_and_enforces() {
+        let teach = render_mcp_prompt(
+            "cortex-teach-rule",
+            &json!({ "rule_title": "No raw SQL", "rule_body": "Use bound parameters." }),
+        )
+        .unwrap();
+        let ttext = teach["messages"][0]["content"]["text"].as_str().unwrap();
+        for tok in [
+            "supersedes_uid",
+            "polarity_hint",
+            "cortex approve <MUTATION_ID> --sensitivity shareable",
+            "sensitivity=local_only",
+            "cortex export-rule <RULE_UID>",
+            "Tier-1 write-denied",
+            "replace the placeholder pattern",
+            "enforces: [ADR-UID]",
+            "cortex rules lint",
+            "cortex policy reseal",
+        ] {
+            assert!(ttext.contains(tok), "cortex-teach-rule missing `{tok}`");
+        }
+
+        let draft = render_mcp_prompt("cortex-adr-draft", &json!({ "topic": "Auth" })).unwrap();
+        let dtext = draft["messages"][0]["content"]["text"].as_str().unwrap();
+        for tok in [
+            "cortex adr new-id --template standard|lightweight",
+            "depends_on:",
+            "enforces: [ADR-UID]",
+            "ADR_VERIFIED_BY_MISMATCH",
+            "<= 8 KiB",
+        ] {
+            assert!(dtext.contains(tok), "cortex-adr-draft missing `{tok}`");
+        }
+
+        let rev = render_mcp_prompt(
+            "cortex-adr-adversarial-review",
+            &json!({ "draft_adr_path": "docs/adr/ADR-20261226-029805-example.md" }),
+        )
+        .unwrap();
+        let rtext = rev["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(rtext.contains("depends_on:"));
+        assert!(rtext.contains("RULE_DANGLING_ADR_LINK"));
+        assert!(rtext.contains("ADR_VERIFIED_BY_MISMATCH"));
+
+        let steel = render_mcp_prompt(
+            "cortex-steelman",
+            &json!({ "decision_summary": "Switch auth token format" }),
+        )
+        .unwrap();
+        let stext = steel["messages"][0]["content"]["text"].as_str().unwrap();
+        let soc = render_mcp_prompt("cortex-socratic", &json!({ "concept": "RCU" })).unwrap();
+        let soctext = soc["messages"][0]["content"]["text"].as_str().unwrap();
+        let cons = render_mcp_prompt("cortex-consolidate-review", &json!({})).unwrap();
+        let ctext = cons["messages"][0]["content"]["text"].as_str().unwrap();
+        let manifest_json = mcp_prompts_manifest().to_string();
+
+        // Zero internal audit tracking IDs across all 6 rendered prompts and manifest descriptions.
+        for rendered in [ttext, dtext, rtext, stext, soctext, ctext, manifest_json.as_str()] {
+            for forbidden in ["H8", "H11", "H12", "DF-01", "ADR-000"] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "MCP prompt or manifest leaked internal ID `{forbidden}`"
+                );
+            }
+        }
     }
 }

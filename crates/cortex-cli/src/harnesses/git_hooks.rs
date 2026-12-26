@@ -1,5 +1,4 @@
-//! Managed Git Hooks (`--git-hooks`), Cursor Path-Scoped ADR `.mdc`, and Rule-Authoring
-//! `SKILL.md` templates (`GAP-05`, `07-P2`).
+//! Managed Git hooks (`--git-hooks`) and Cursor path-scoped ADR/route-guard `.mdc` template.
 
 #![forbid(unsafe_code)]
 
@@ -64,34 +63,12 @@ globs:
 alwaysApply: false
 ---
 
-# ADR & Route-Boundary Governance
+# ADR & Route-Boundary Guardrails
 
-- **Draft `PROVISIONAL` ADRs (`docs/adr/**/*.md`) — Never Edit Sealed `HUMAN_VERIFIED` ADRs:** Never edit a sealed ADR's body or bound frontmatter (`path_globs`, `risk_tags`) or fabricate `HUMAN_VERIFIED` stamps. Draft `docs/adr/ADR-YYYYMMDD-<6HEX>-<slug>.md` using `suggested_adr_uid` from `cortex_steelman_challenge` (or read-only `cortex adr new-id`) with `epistemic_status: "PROVISIONAL"` until sealed in human `/dev/tty` (`cortex adr stamp --staged`).
-- **Supersession vs. Narrow Amendment:** Use `supersedes: [ADR-YYYY]` (`cortex adr supersede`) only when retiring an entire prior ADR. For narrow clause edits, omit `supersedes:` (mutually exclusive with `amends:`), set `amends: [ADR-YYYY]` (`cortex adr amend`), add a `Relationship to Prior ADRs / Amended Clauses` table, and declare targeted `path_globs` (`1.25x` boost), `risk_tags`, and optional epistemic metadata. Hand off `/dev/tty` `cortex adr review` for `_cortex/adr_lifecycle.json` updates.
-- **Single-Axis Atomic Scope, Concise Size & Durable-Contract Hygiene (`one_way_door`):** Call `cortex_steelman_challenge` first, scope to one `one_way_door` axis, target `400–900` words (`<= 8 KiB` body excl. frontmatter/Steelman), lead `## Decision` with binding invariants, and omit `Scope boundary:`/`Verification contract:` boilerplate, volatile line numbers, code dumps, scratch/plan refs, and checklists. Run read-only `cortex adr lint docs/adr` and `cortex adr health` before human approval.
+- **Sealed ADRs (`docs/adr/**/*.md`):** Never edit sealed `HUMAN_VERIFIED` ADRs or fabricate stamps. For `one_way_door` decisions, call `cortex_steelman_challenge` first, then draft a concise `PROVISIONAL` ADR (`400–900` words, `<= 8 KiB` core body, `path_globs`, `risk_tags`) using `suggested_adr_uid` or read-only `cortex adr new-id --template standard|lightweight`.
+- **Relationships & Executable Enforcement:** Use `amends: [ADR-YYYY]` for narrow clause edits, `supersedes: [ADR-YYYY]` only for full retirement, and `depends_on: [ADR-YYYY]` for prerequisites. Rule-side `enforces: [ADR-UID]` in `.cortex/rules/*.yml` is canonical for CI enforcement.
+- **Full Workflow & Handoff Commands:** Load `.cursor/skills/cortex-adr-and-decisions/SKILL.md` for the MADR skeleton and human `/dev/tty` sealing/review commands, and `.cursor/skills/cortex-workflow/SKILL.md` for the rule lifecycle and Tier-1 remediation.
 - **Route & Auth Handlers (`*routes*`, `**/route.*`):** Preserve session/tenant auth guards and parameterized SQL; never trust client `tenant_id`. Verify with `cortex ci-check --tier 1 --no-ignore`.
-"#;
-
-pub const RULE_AUTHORING_SKILL_MD: &str = r#"---
-name: cortex-rule-authoring
-description: Safe workflow for staging standing rules via MCP cortex_teach_rule and linting .cortex/rules/*.yml via read-only cortex rules lint without inline suppressions.
----
-
-# CORTEX-OS Rule Authoring & Linting
-
-## 1. Stage Standing Rules via MCP (`PROVISIONAL`)
-- Stage standing workspace norms in any language through the MCP tool `cortex_teach_rule` (`title`, `body`, optional `reversibility`, `supersedes_uid`, `polarity_hint`).
-- Share the returned `mutation_id` so a human can review and promote it in `/dev/tty` via `cortex approve <ID>` (add `--sensitivity shareable` for cloud recall). Never claim `HUMAN_VERIFIED`.
-
-## 2. Lint Rules Statically
-- Validate YAML syntax, schema fields (`id`, `language`, `severity`, `message`, `rule`), and non-empty patterns before committing:
-  ```sh
-  cortex rules lint
-  ```
-
-## 3. Human `/dev/tty` Approval Gate
-- Promoting rules (`cortex approve`) or running `cortex synthesize-rule` requires an explicit human terminal without `CORTEX_ORIGIN_TRACE_ID` (`SelfCorroborationForbidden`).
-- Never insert inline suppression workarounds (`EXIT 79` / `80`); fix the underlying AST pattern or source code cleanly.
 "#;
 
 fn policy_tamper_err(msg: impl Into<String>) -> io::Error {
@@ -628,11 +605,6 @@ pub const fn render_cursor_adr_mdc() -> &'static str {
     CURSOR_ADR_MDC
 }
 
-/// Render progressive-disclosure `SKILL.md` for safe rule authoring (`cortex_teach_rule` & `cortex rules lint`).
-pub const fn render_rule_authoring_skill_md() -> &'static str {
-    RULE_AUTHORING_SKILL_MD
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,14 +692,43 @@ mod tests {
     #[test]
     fn cursor_adr_mdc_stays_under_2kb_and_codifies_sealed_adr_immutability() {
         let mdc = render_cursor_adr_mdc();
+        assert!(mdc.len() <= 1400, "CURSOR_ADR_MDC exceeded 1400-byte pointer-first target: {}", mdc.len());
         assert!(mdc.len() <= 2048, "CURSOR_ADR_MDC exceeded 2048 bytes: {}", mdc.len());
-        assert!(mdc.contains("Never Edit Sealed `HUMAN_VERIFIED` ADRs"));
-        assert!(mdc.contains("Narrow Amendment"));
+
+        // Parse YAML 1.2 frontmatter explicitly (Category C validator skips `.cursor/rules/cortex-adr.mdc` FM).
+        let fm_rest = mdc.strip_prefix("---\n").expect("CURSOR_ADR_MDC YAML frontmatter start");
+        let fm_raw = fm_rest.split("\n---\n").next().expect("CURSOR_ADR_MDC YAML frontmatter end");
+        let fm: serde_yaml::Mapping =
+            serde_yaml::from_str(fm_raw).expect("CURSOR_ADR_MDC YAML frontmatter must parse cleanly");
+        let desc = fm
+            .get(serde_yaml::Value::String("description".to_string()))
+            .and_then(serde_yaml::Value::as_str)
+            .expect("description string");
+        assert!(!desc.trim().is_empty());
+        assert_eq!(
+            fm.get(serde_yaml::Value::String("alwaysApply".to_string()))
+                .and_then(serde_yaml::Value::as_bool),
+            Some(false)
+        );
+        let globs: Vec<&str> = fm
+            .get(serde_yaml::Value::String("globs".to_string()))
+            .and_then(serde_yaml::Value::as_sequence)
+            .expect("globs sequence")
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(globs, vec!["docs/adr/**/*.md", "*routes*", "**/route.*"]);
+
+        assert!(mdc.contains("Never edit sealed `HUMAN_VERIFIED` ADRs"));
+        assert!(mdc.contains("amends: [ADR-YYYY]"));
         assert!(mdc.contains("supersedes: [ADR-YYYY]"));
-        assert!(mdc.contains("Relationship to Prior ADRs / Amended Clauses"));
+        assert!(mdc.contains("depends_on: [ADR-YYYY]"));
+        assert!(mdc.contains("enforces: [ADR-UID]"));
         assert!(mdc.contains("path_globs"));
         assert!(mdc.contains("risk_tags"));
-        assert!(mdc.contains("Durable-Contract Hygiene"));
+        assert!(mdc.contains(".cursor/skills/cortex-adr-and-decisions/SKILL.md"));
+        assert!(mdc.contains(".cursor/skills/cortex-workflow/SKILL.md"));
+        assert!(mdc.contains("cortex ci-check --tier 1 --no-ignore"));
         assert!(!mdc.contains("New / Edited ADRs"));
     }
 

@@ -608,8 +608,6 @@ adrs:
 
       # ADR-0101: Forbid Dynamic eval() in TypeScript Services
 
-      - **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter (`epistemic_status`, `cortex_stamp`, `stamped_at`, `cortex_sigs`).
-
       ## Context
       Dynamic `eval()` execution turns untrusted payloads into arbitrary code execution.
 
@@ -735,9 +733,6 @@ cortex_sigs:
 ---
 
 # ADR-0010: Rotate JWT Signing Keys via Dual-Window JWKS
-
-- **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter (`epistemic_status`, `cortex_stamp`, `stamped_at`, `cortex_sigs`).
-- **Scope boundary:** Covers asymmetric JWT signing key rotation across `crates/auth/**` and `proto/auth/**`.
 
 ## Context
 

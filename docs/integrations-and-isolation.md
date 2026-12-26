@@ -8,7 +8,7 @@
 
 ## 1. Five First-Class Agent & IDE Harnesses (`cortex init --target`)
 
-`cortex init --target <antigravity|claude|cursor|opencode|pi|all|gemini-legacy>` generates schema-exact configuration files with `O_NOFOLLOW` symlink protection, a repo-agnostic universal root `AGENTS.md` (all rendered templates strictly `<= 2400 B`; `DOC-08` hard ceiling `< 24 KB`), path-scoped `.cursor/rules/cortex-adr.mdc` (`<= 2048 B`), and **3 progressive-disclosure `SKILL.md` bundles** (`cortex-workflow`, `cortex-adr-and-decisions`, `cortex-diagnostics`, each `<= 24 KiB`, teaching `cortex lint`, `cortex doctor --only`, human-only `cortex inbox`, `cortex init --target <harness>`, and canonical `cortex adr review <UID> --deprecate`). *(Legacy `cortex bootstrap` is retired to a hidden `StatelessZeroDb` migration stub per `ADR-20261226-7C2B59`.)*
+`cortex init --target <antigravity|claude|cursor|opencode|pi|all|gemini-legacy>` generates schema-exact configuration files with `O_NOFOLLOW` symlink protection, a repo-agnostic universal root `AGENTS.md` (all rendered templates strictly `<= 2400 B`; `DOC-08` hard ceiling `< 24 KB`), lean pointer-first path-scoped `.cursor/rules/cortex-adr.mdc` (`<= 2048 B`), and **3 progressive-disclosure `SKILL.md` bundles** (`cortex-workflow` covering hook denials, 4-Tier grants, and the full standing-rule & `.cortex/rules/*.yml` `enforces:` lifecycle; `cortex-adr-and-decisions` with a positive `PROVISIONAL` MADR skeleton, `depends_on:`, `amends:`/`supersedes:`, and `/dev/tty` sealing/review handoffs; and `cortex-diagnostics`, each `<= 24 KiB` with compact `<= 160`-char YAML routing descriptions). *(Legacy `cortex bootstrap` is retired to a hidden `StatelessZeroDb` migration stub per `ADR-20261226-7C2B59`.)*
 
 > [!IMPORTANT]
 > **Google Antigravity Naming & Consumer Gemini CLI Retirement (June 18, 2026):**
@@ -84,7 +84,7 @@ Generated layout:
   - `beforeMCPExecution` (`timeout: 5`, `failClosed: true` -> `cortex hook-cursor pre-tool-use`) and `preToolUse` (`timeout: 5`, `failClosed: true` -> `cortex hook-cursor pre-tool-use`, preserving out-of-band `mcp_server_name` and verifying first-party `cortex-os` server identity before granting staging tool early-return bypasses).
   - `stop` (`timeout: 20`, `loop_limit: 1` -> `cortex hook-cursor stop`, including `ADR-0016` workspace-bound `~/.cursor/projects/<project_slug>/agent-transcripts/**.{jsonl,json}` sync, skipped when `status != "completed"` or `loop_count > 0`).
 - **`.cursor/rules/cortex-os.mdc`:** Workspace-wide governance rules with MDC YAML frontmatter (`description`, `alwaysApply: true`).
-- **`.cursor/rules/cortex-adr.mdc`:** Path-scoped MDC rule (`alwaysApply: false`, `globs: ["docs/adr/**/*.md", "*routes*", "**/route.*"]`) guiding `PROVISIONAL` ADR authoring, `cortex_steelman_challenge` checks on `one_way_door` decisions, and session/tenant route-guard invariants.
+- **`.cursor/rules/cortex-adr.mdc`:** Lean path-scoped MDC guardrail (`alwaysApply: false`, `globs: ["docs/adr/**/*.md", "*routes*", "**/route.*"]`) enforcing sealed-ADR immutability, canonical `enforces:` / `amends:` / `depends_on:` hygiene, and route-guard invariants while pointing to `.cursor/skills/cortex-adr-and-decisions/SKILL.md` and `.cursor/skills/cortex-workflow/SKILL.md` for full procedures.
 - **`.cursor/skills/cortex-{workflow,adr-and-decisions,diagnostics}/SKILL.md`:** Progressive-disclosure skill bundles verified by `DOC-08`.
 
 ---
@@ -125,7 +125,7 @@ For enterprise or Vertex AI deployments still operating the classic `@google/gem
 cortex init --target gemini-legacy
 ```
 
-Produces non-duplicated `.gemini/settings.json` (with **millisecond** timeouts `5000` / `20000` for `BeforeAgent` forwarding live `active_paths`, `BeforeTool` with `matcher: "run_shell_command|write_file|replace|edit_file|patch|read_file|read_many_files|grep_search|glob|list_directory|mcp__.*|mcp_.*"`, and `AfterAgent` with `ADR-0016` workspace `projectRoot`/`cwd` binding on `~/.gemini/tmp/<project>/chats/*.{json,jsonl}` + silent daemon-offline skip), `.gemini/GEMINI.md`, and `.gemini/extensions/cortex-os/`, preserving `gemini_transcript.rs` credential isolation (blocking `~/.gemini/oauth_creds.json` and `~/.gemini/google_accounts.json`). Excluded from `--target all`.
+Produces non-duplicated `.gemini/settings.json` (with **millisecond** timeouts `5000` / `20000` for `BeforeAgent` forwarding live `active_paths`, `BeforeTool` with `matcher: "run_shell_command|write_file|replace|edit_file|patch|read_file|read_many_files|grep_search|glob|list_directory|mcp__.*|mcp_.*"`, and `AfterAgent` with `ADR-0016` workspace `projectRoot`/`cwd` binding on `~/.gemini/tmp/<project>/chats/*.{json,jsonl}` + silent daemon-offline skip), self-contained `.gemini/GEMINI.md` (with zero dangling skill pointers since `gemini-legacy` installs no `skills/` directory), and `.gemini/extensions/cortex-os/`, preserving `gemini_transcript.rs` credential isolation (blocking `~/.gemini/oauth_creds.json` and `~/.gemini/google_accounts.json`). Excluded from `--target all`.
 
 ---
 

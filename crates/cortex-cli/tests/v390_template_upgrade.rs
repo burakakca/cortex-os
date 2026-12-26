@@ -276,7 +276,7 @@ fn v381_managed_workspace_upgrades_to_v390_and_converges_doc10_while_edited_file
 
     let upgraded_skill = fs::read_to_string(ws.join(agy_skill)).unwrap();
     assert_eq!(upgraded_skill, SKILL_CORTEX_WORKFLOW_MD);
-    assert!(upgraded_skill.contains("Primary Capture Channel (All 6/6 Harnesses)"));
+    assert!(upgraded_skill.contains("cortex_teach_rule"));
     assert!(upgraded_skill.contains("supersedes_uid"));
     assert!(upgraded_skill.contains("polarity_hint"));
     assert!(upgraded_skill.contains("multilingual-e5-small"));

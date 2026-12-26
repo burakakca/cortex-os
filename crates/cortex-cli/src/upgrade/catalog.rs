@@ -759,7 +759,8 @@ mod tests {
             "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be"
         );
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex decide --title '<TITLE>' --body '<SUMMARY>'"));
-        assert!(SKILL_CORTEX_ADR_MD.contains("Lifecycle:"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("epistemic_status: PROVISIONAL"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("enforces: [ADR-UID]"));
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex_sigs"));
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr veto"));
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr supersede"));
