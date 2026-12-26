@@ -33,6 +33,9 @@ pub const MAX_ADR_SIGNATURES: usize = 64;
 /// Bounded verification timeout for each `ssh-keygen -Y verify` subprocess invocation (`ADR-0004`).
 pub(crate) const SSH_KEYGEN_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bounded signing timeout for interactive `ssh-keygen -Y sign` invocations (allowing passphrase / hardware-key touch).
+pub(crate) const SSH_KEYGEN_SIGN_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Allowed OpenSSH public-key algorithms for `allowed_signers` verification.
 const ALLOWED_SSH_KEY_TYPES: &[&str] = &[
     "ssh-ed25519",

@@ -175,7 +175,7 @@ fn run_outbox_list(
     };
 
     if emit_json {
-        println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
+        crate::fmt::print_json(&items);
     } else {
         println!("cortex outbox list: {} item(s)", items.len());
         for item in &items {
@@ -626,18 +626,15 @@ fn run_outbox_resolve(
         }
 
         if emit_json {
-            println!(
-                "{}",
-                json!({
-                    "outbox_id": outbox_id,
-                    "status": outcome.target_status,
-                    "promoted": true,
-                    "linked_node_uid": outcome.linked_node_uid,
-                    "linked_mutation_id": outcome.linked_mutation_id,
-                    "note": note_clean,
-                    "updated_at": now_iso,
-                })
-            );
+            crate::fmt::print_json(&json!({
+                "outbox_id": outbox_id,
+                "status": outcome.target_status,
+                "promoted": true,
+                "linked_node_uid": outcome.linked_node_uid,
+                "linked_mutation_id": outcome.linked_mutation_id,
+                "note": note_clean,
+                "updated_at": now_iso,
+            }));
         } else {
             println!(
                 "cortex outbox resolve: {outbox_id} -> COMPLETED (promoted {} via {mutation_id})",
@@ -760,17 +757,14 @@ fn run_outbox_resolve(
         }
         Ok(Some(outcome)) => {
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "outbox_id": outbox_id,
-                        "status": outcome.target_status,
-                        "linked_node_uid": outcome.linked_node_uid,
-                        "linked_mutation_id": outcome.linked_mutation_id,
-                        "note": note_clean,
-                        "updated_at": now_iso,
-                    })
-                );
+                crate::fmt::print_json(&json!({
+                    "outbox_id": outbox_id,
+                    "status": outcome.target_status,
+                    "linked_node_uid": outcome.linked_node_uid,
+                    "linked_mutation_id": outcome.linked_mutation_id,
+                    "note": note_clean,
+                    "updated_at": now_iso,
+                }));
             } else if let (Some(uid), Some(mid)) = (
                 outcome.linked_node_uid.as_deref(),
                 outcome.linked_mutation_id.as_deref(),
@@ -825,29 +819,31 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
                 return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
             }
         };
-        let engine = match open_local_cli_engine(args.db) {
-            Ok(eng) => eng,
+        let db_handle = match super::common::open_local_cli_sqlite_only(args.db) {
+            Ok(h) => h,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::from(if e.contains("invalid CORTEX_EMBEDDER") || e.contains("DB_THRASH_GUARD") { CanonicalExitCode::ShallowRepoOrUsage } else { CanonicalExitCode::SandboxUnavailable });
+                return ExitCode::from(if e.contains("POLICY_TAMPER_DETECTED") {
+                    CanonicalExitCode::PolicyTamperDetected
+                } else {
+                    CanonicalExitCode::SandboxUnavailable
+                });
             }
         };
-        let conn = match engine.cortex_pool().acquire() {
+        let conn = match db_handle.pool.acquire() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("pool acquire failed: {e}");
                 return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
             }
         };
-        let staged_count = stage_sarif_feedback_candidates(
-            &conn,
-            &ns,
-            engine.embedder().model_id(),
-            &now_iso,
-            &doc,
-        );
+        let model_id = super::common::read_sqlite_meta_model_id(&conn);
+        let staged_count =
+            stage_sarif_feedback_candidates(&conn, &ns, &model_id, &now_iso, &doc);
+        drop(conn);
+        db_handle.checkpoint_and_notify_daemon(&ws);
         if args.json {
-            println!("{}", json!({ "staged_sarif_candidates": staged_count, "namespace": ns }));
+            crate::fmt::print_json(&json!({ "staged_sarif_candidates": staged_count, "namespace": ns }));
         } else {
             println!("cortex feedback: staged {staged_count} PROVISIONAL SARIF candidate(s) into outbox_queue");
         }
@@ -857,14 +853,18 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
     if let Some(ref uid) = args.uid
         && (args.useful || args.noisy)
     {
-        let engine = match open_local_cli_engine(args.db) {
-            Ok(eng) => eng,
+        let db_handle = match super::common::open_local_cli_sqlite_only(args.db) {
+            Ok(h) => h,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::from(if e.contains("invalid CORTEX_EMBEDDER") || e.contains("DB_THRASH_GUARD") { CanonicalExitCode::ShallowRepoOrUsage } else { CanonicalExitCode::SandboxUnavailable });
+                return ExitCode::from(if e.contains("POLICY_TAMPER_DETECTED") {
+                    CanonicalExitCode::PolicyTamperDetected
+                } else {
+                    CanonicalExitCode::SandboxUnavailable
+                });
             }
         };
-        let conn = match engine.cortex_pool().acquire() {
+        let conn = match db_handle.pool.acquire() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("pool acquire failed: {e}");
@@ -886,8 +886,10 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
             None,
             &now_iso,
         );
+        drop(conn);
+        db_handle.checkpoint_and_notify_daemon(&ws);
         if args.json {
-            println!("{}", json!({ "outbox_id": oid, "uid": uid, "signal": signal }));
+            crate::fmt::print_json(&json!({ "outbox_id": oid, "uid": uid, "signal": signal }));
         } else {
             println!("cortex feedback: recorded '{signal}' signal for {uid} ({oid})");
         }

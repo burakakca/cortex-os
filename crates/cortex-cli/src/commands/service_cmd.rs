@@ -531,9 +531,7 @@ fn run_service_lifecycle_action(
         let plan =
             plan_service_lifecycle(action, platform, home_dir, &cortex_home, &socket_path, uid);
         if json {
-            if let Ok(s) = serde_json::to_string_pretty(&plan) {
-                println!("{s}");
-            }
+            crate::fmt::print_json(&plan);
         } else {
             println!(
                 "cortex service {} --dry-run (platform={}, installed={}, daemon_listening={}, socket={}):",
@@ -622,7 +620,7 @@ fn run_service_lifecycle_action(
                 CanonicalExitCode::IpcProtocolError.code()
             };
             if json {
-                if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({
+                crate::fmt::print_json(&serde_json::json!({
                     "action": action,
                     "dry_run": false,
                     "platform": platform,
@@ -631,9 +629,7 @@ fn run_service_lifecycle_action(
                     "socket_path": socket_path,
                     "unit_paths": status.unit_paths,
                     "detail": detail,
-                })) {
-                    println!("{s}");
-                }
+                }));
             } else {
                 println!(
                     "cortex service {}: {} (platform={}, daemon_listening={}, socket={}, detail={})",
@@ -794,14 +790,12 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
 
             if dry_run {
                 if json {
-                    if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({
+                    crate::fmt::print_json(&serde_json::json!({
                         "action": "install",
                         "dry_run": true,
                         "platform": platform,
                         "units": units,
-                    })) {
-                        println!("{s}");
-                    }
+                    }));
                 } else {
                     for u in &units {
                         println!("# --- {} ---", u.path.display());
@@ -838,15 +832,13 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
             let activation_note = activate_installed_service_units(platform, &units, &socket_path);
 
             if json {
-                if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({
+                crate::fmt::print_json(&serde_json::json!({
                     "action": "install",
                     "dry_run": false,
                     "platform": platform,
                     "units": units.iter().map(|u| &u.path).collect::<Vec<_>>(),
                     "activation": activation_note,
-                })) {
-                    println!("{s}");
-                }
+                }));
             } else {
                 println!("cortex service install: OK ({activation_note})");
                 for u in &units {
@@ -866,14 +858,12 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
 
             if dry_run {
                 if json {
-                    if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({
+                    crate::fmt::print_json(&serde_json::json!({
                         "action": "uninstall",
                         "dry_run": true,
                         "platform": platform,
                         "unit_paths": status.unit_paths,
-                    })) {
-                        println!("{s}");
-                    }
+                    }));
                 } else {
                     println!("cortex service uninstall --dry-run ({}):", platform.as_str());
                     for p in &status.unit_paths {
@@ -935,14 +925,12 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
             }
 
             if json {
-                if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({
+                crate::fmt::print_json(&serde_json::json!({
                     "action": "uninstall",
                     "dry_run": false,
                     "platform": platform,
                     "removed": removed,
-                })) {
-                    println!("{s}");
-                }
+                }));
             } else {
                 println!(
                     "cortex service uninstall: OK (removed {} unit file(s))",
@@ -960,9 +948,7 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
             let socket_path = socket.unwrap_or_else(|| cortex_home.join("run/daemon.sock"));
             let status = inspect_service_status(platform, &home_dir, &cortex_home, &socket_path);
             if json {
-                if let Ok(s) = serde_json::to_string_pretty(&status) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&status);
             } else {
                 println!(
                     "cortex service status: platform={} installed={} daemon_listening={} socket={}",

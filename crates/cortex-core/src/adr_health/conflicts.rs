@@ -3,11 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::workspace_files::WorkspaceContext;
 use super::{
     AdrHealthFinding, AdrHealthSeverity, CODE_ADR_UNIT_PARAM_CONFLICT, GlobExpansion,
-    ParsedLocalAdr, adr_effective_globs_match_path, expand_normalized_glob,
-    is_strict_normative_decision_heading,
+    ParsedLocalAdr, expand_normalized_glob, is_strict_normative_decision_heading,
 };
 use crate::bpe_budget::{
     extract_decision_clauses_with_heading, extract_distill_tokens_with_flags,
@@ -251,9 +249,9 @@ pub(super) fn format_unit_set(vals: &BTreeSet<u64>, unit: &str) -> String {
 
 /// Detect deterministic conflicting duration (`ms`) and byte-size (`B`) normative decision clauses
 /// across distinct active sealed ADRs with overlapping `path_globs`.
-pub(crate) fn check_unit_param_conflicts(
+pub(crate) fn check_unit_param_conflicts_indexed(
     adrs: &[ParsedLocalAdr],
-    ws_ctx: &WorkspaceContext,
+    tracked_index: &super::glob_hygiene::TrackedFilesIndex<'_>,
     findings: &mut Vec<AdrHealthFinding>,
 ) {
     let active: Vec<&ParsedLocalAdr> = adrs.iter().filter(|a| a.is_active_sealed).collect();
@@ -273,19 +271,8 @@ pub(crate) fn check_unit_param_conflicts(
             if clauses_by_adr[idx].is_empty() || adr.path_globs.is_empty() {
                 return HashSet::new();
             }
-            ws_ctx
-                .tracked_files
-                .iter()
-                .enumerate()
-                .filter_map(|(fi, fp)| {
-                    adr_effective_globs_match_path(
-                        &adr.path_globs,
-                        &adr.frontmatter.exclude_path_globs,
-                        fp,
-                    )
-                    .then_some(fi)
-                })
-                .collect()
+            tracked_index
+                .matched_indices_for_adr(&adr.path_globs, &adr.frontmatter.exclude_path_globs)
         })
         .collect();
 

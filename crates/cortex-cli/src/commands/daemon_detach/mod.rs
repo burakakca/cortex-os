@@ -164,10 +164,12 @@ pub fn stop_detached_daemon_verified_in_cwd(
             });
         }
         if !is_socket_listening(&socket_path) {
+            let pid_label = initial_peer
+                .map(|p| p.pid.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
             return Err(format!(
-                "daemon socket `{}` closed, but previous process PID {:?} did not exit within {}s",
+                "daemon socket `{}` closed, but previous process PID {pid_label} did not exit within {}s",
                 socket_path.display(),
-                initial_peer.map(|p| p.pid),
                 DETACHED_STOP_POLL_TIMEOUT.as_secs()
             ));
         }
@@ -467,9 +469,7 @@ pub fn run_serve_detach_or_stop_cli(args: ServeArgs) -> ExitCode {
                     EXIT_OK
                 };
                 if args.json {
-                    if let Ok(s) = serde_json::to_string_pretty(&outcome) {
-                        println!("{s}");
-                    }
+                    crate::fmt::print_json(&outcome);
                 } else if !outcome.was_running {
                     println!(
                         "cortex serve --stop: already stopped (socket={})",
@@ -564,9 +564,7 @@ pub fn run_serve_detach_or_stop_cli(args: ServeArgs) -> ExitCode {
     ) {
         Ok(outcome) => {
             if args.json {
-                if let Ok(s) = serde_json::to_string_pretty(&outcome) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&outcome);
             } else {
                 println!(
                     "cortex serve --detach: OK (pid={}, replaced={}, socket={}, stderr_log={})",

@@ -497,6 +497,112 @@ pub fn resolve_cortex_db_path(explicit_db: Option<PathBuf>) -> Result<PathBuf, S
     }
 }
 
+/// Pure-SQLite CLI database handle with zero neural embedder or `CortexEngine` initialization.
+///
+/// Enforces explicit-path validation, `-wal`/`-shm` symlink rejection, and the daemon-active
+/// schema-migration guard without ever touching `snapshot.bin` or `cortex_meta.model_id`.
+pub struct LocalCliSqliteHandle {
+    pub pool: cortex_core::db::SqlitePool,
+    pub db_path: PathBuf,
+    pub is_default_db: bool,
+}
+
+impl LocalCliSqliteHandle {
+    /// Checkpoint the SQLite WAL passively, close the pool, and notify any live `cortex serve`
+    /// daemon to replay external WAL updates when targeting the canonical default database.
+    pub fn checkpoint_and_notify_daemon(self, ws: &Path) {
+        if let Ok(conn) = self.pool.acquire() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        let notify = self.is_default_db;
+        drop(self.pool);
+        if notify {
+            crate::commands::adr_cmd::notify_running_daemon_wal_sync(ws);
+        }
+    }
+}
+
+/// Read the active `cortex_meta.model_id` recorded in SQLite without loading any embedder runtime.
+pub(crate) fn read_sqlite_meta_model_id(conn: &rusqlite::Connection) -> String {
+    cortex_core::db::read_cortex_meta(conn)
+        .ok()
+        .map(|m| m.model_id)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::runtime_init::active_quant_profile_id().to_string())
+}
+
+/// Open `cortex.sqlite` strictly through [`cortex_core::db::SqlitePool::open_cortex`] with zero
+/// ML model loading and zero `CortexEngine` / `RcuIndex` construction.
+pub fn open_local_cli_sqlite_only(
+    explicit_db: Option<PathBuf>,
+) -> Result<LocalCliSqliteHandle, String> {
+    let db_path = resolve_cortex_db_path(explicit_db)?;
+    super::common_io::check_sqlite_sidecars_not_symlinks(&db_path)?;
+    guard_default_db_migration_while_daemon_active(&db_path)?;
+    let is_default_db = is_canonical_default_cortex_db(&db_path);
+    let pool = cortex_core::db::SqlitePool::open_cortex(&db_path, 1)
+        .map_err(|e| format!("failed opening local cortex.sqlite `{}`: {e}", db_path.display()))?;
+    Ok(LocalCliSqliteHandle {
+        pool,
+        db_path,
+        is_default_db,
+    })
+}
+
+/// Open `cortex_code.sqlite` directly via [`cortex_core::db::SqlitePool::open_code`] without
+/// opening `cortex.sqlite` or initializing any embedding runtime.
+pub fn open_local_cli_code_db_only(
+    explicit_cortex_home: Option<&Path>,
+    explicit_db_for_parent: Option<&Path>,
+    explicit_code_db: Option<PathBuf>,
+) -> Result<cortex_core::db::SqlitePool, String> {
+    if let Some(h) = explicit_cortex_home {
+        ensure_private_dir(h)
+            .map_err(|e| format!("failed creating {}: {e}", h.display()))?;
+    }
+    let code_db_path = match explicit_code_db {
+        Some(cp) => {
+            validate_explicit_sqlite_path(&cp, "code database")?;
+            if let Some(parent) = cp.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                ensure_private_dir_for_db_parent(parent).map_err(|e| {
+                    format!("failed preparing code DB directory {}: {e}", parent.display())
+                })?;
+            }
+            cp
+        }
+        None => match (explicit_db_for_parent, explicit_cortex_home) {
+            (Some(db), _) => {
+                validate_explicit_sqlite_path(db, "database")?;
+                if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    ensure_private_dir_for_db_parent(parent).map_err(|e| {
+                        format!("failed preparing code DB directory {}: {e}", parent.display())
+                    })?;
+                    parent.join("cortex_code.sqlite")
+                } else {
+                    PathBuf::from("cortex_code.sqlite")
+                }
+            }
+            (None, Some(h)) => h.join("cortex_code.sqlite"),
+            (None, None) => {
+                let home = try_resolve_cortex_home_dir()?;
+                ensure_private_dir(&home)
+                    .map_err(|e| format!("failed creating {}: {e}", home.display()))?;
+                home.join("cortex_code.sqlite")
+            }
+        },
+    };
+    validate_explicit_sqlite_path(&code_db_path, "code database")?;
+    super::common_io::check_sqlite_sidecars_not_symlinks(&code_db_path)?;
+    cortex_core::db::SqlitePool::open_code(&code_db_path, 1).map_err(|e| {
+        format!(
+            "failed opening local cortex_code.sqlite `{}`: {e}",
+            code_db_path.display()
+        )
+    })
+}
+
 pub fn open_local_cli_engine(explicit_db: Option<PathBuf>) -> Result<CortexEngine, String> {
     open_local_cli_engine_with_code_db(explicit_db, None)
 }

@@ -513,7 +513,7 @@ pub fn run_doc11_path_shadowing_check_with_timeout(
                     summary_parts.join("; ")
                 ),
                 remediation: Some(format!(
-                    "Remove stale `cortex` copies from PATH so only one canonical binary remains, or pin explicitly with `cortex bootstrap --pin-bin {primary}`"
+                    "Remove stale `cortex` copies from PATH so only one canonical binary remains, or pin explicitly via `/dev/tty` `cortex init --target <harness> --pin-bin \"{primary}\"` (harness: antigravity|claude|cursor|opencode|pi|all)"
                 )),
             },
             binaries: distinct,

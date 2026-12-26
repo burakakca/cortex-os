@@ -48,14 +48,10 @@ pub(crate) fn emit_json_with_optional_restart<T: Serialize>(
         && let Some(obj) = root.as_object_mut()
     {
         obj.insert(k.to_string(), v);
-        if let Ok(s) = serde_json::to_string_pretty(&root) {
-            println!("{s}");
-        }
+        crate::fmt::print_json(&root);
         return;
     }
-    if let Ok(s) = serde_json::to_string_pretty(payload) {
-        println!("{s}");
-    }
+    crate::fmt::print_json(payload);
 }
 
 /// Resolve `--pin-bin` / `--no-pin-bin` CLI overrides for `cortex upgrade`.
@@ -365,9 +361,7 @@ pub(crate) fn format_commit_guidance_for_workspace(workspace: &Path, guidance: &
 
 pub(crate) fn print_resolve_report(workspace: &Path, report: &ResolveReport, json_mode: bool) {
     if json_mode {
-        if let Ok(s) = serde_json::to_string_pretty(report) {
-            println!("{s}");
-        }
+        crate::fmt::print_json(report);
         return;
     }
     println!(

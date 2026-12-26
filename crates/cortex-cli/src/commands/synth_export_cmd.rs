@@ -252,10 +252,7 @@ pub fn run_export_rule_cli(args: ExportRuleArgs) -> ExitCode {
     }
 
     if args.json {
-        println!(
-            "{}",
-            json!({ "uid": node.uid, "exported_path": dest.display().to_string() })
-        );
+        crate::fmt::print_json(&json!({ "uid": node.uid, "exported_path": dest.display().to_string() }));
     } else {
         println!("cortex export-rule: exported {} -> {}", node.uid, dest.display());
     }
@@ -397,9 +394,7 @@ pub fn run_synthesize_rule_cli(
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("heavy_inits".to_string(), json!(heavy_gate.init_call_count()));
                 }
-                if let Ok(s) = serde_json::to_string_pretty(&val) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&val);
             } else if report.accepted {
                 println!(
                     "cortex synthesize-rule: ACCEPTED rule='{}' (distinct_shapes={}, must_catch={}/{}, must_pass={}, clean_repo_files={}, staged={}, heavy_inits={})",

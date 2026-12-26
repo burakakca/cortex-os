@@ -24,23 +24,40 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::{fs, io};
 
+fn strip_repeated_tamper_prefix(msg: &str) -> &str {
+    let mut clean = msg.trim_start();
+    while let Some(rest) = clean.strip_prefix("POLICY_TAMPER_DETECTED:") {
+        clean = rest.trim_start();
+    }
+    clean
+}
+
 pub(crate) fn emit_pack_tamper(label: &str, msg: &str, emit_json: bool) -> ExitCode {
+    let clean = strip_repeated_tamper_prefix(msg);
     if emit_json {
-        println!(
-            "{}",
-            json!({ "ok": false, "error": "POLICY_TAMPER_DETECTED", "message": msg })
+        let mut extra = serde_json::Map::new();
+        extra.insert("error".to_string(), json!("POLICY_TAMPER_DETECTED"));
+        crate::fmt::emit_cli_json_error_with_fields(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            clean,
+            Some(extra),
         );
     } else {
-        eprintln!("{label}: POLICY_TAMPER_DETECTED: {msg}");
+        eprintln!("{label}: POLICY_TAMPER_DETECTED: {clean}");
     }
     ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
 }
 
 pub(crate) fn emit_pack_usage(label: &str, msg: &str, emit_json: bool) -> ExitCode {
     if emit_json {
-        println!(
-            "{}",
-            json!({ "ok": false, "error": "USAGE_ERROR", "message": msg })
+        let mut extra = serde_json::Map::new();
+        extra.insert("error".to_string(), json!("USAGE_ERROR"));
+        crate::fmt::emit_cli_json_error_with_fields(
+            CanonicalExitCode::ShallowRepoOrUsage,
+            Some("USAGE_ERROR"),
+            msg,
+            Some(extra),
         );
     } else {
         eprintln!("{label}: {msg}");
@@ -50,9 +67,13 @@ pub(crate) fn emit_pack_usage(label: &str, msg: &str, emit_json: bool) -> ExitCo
 
 pub(crate) fn emit_pack_invalid(label: &str, msg: &str, emit_json: bool) -> ExitCode {
     if emit_json {
-        println!(
-            "{}",
-            json!({ "ok": false, "error": "INVALID_RULE_PACK", "message": msg })
+        let mut extra = serde_json::Map::new();
+        extra.insert("error".to_string(), json!("INVALID_RULE_PACK"));
+        crate::fmt::emit_cli_json_error_with_fields(
+            CanonicalExitCode::CiViolation,
+            Some("INVALID_RULE_PACK"),
+            msg,
+            Some(extra),
         );
     } else {
         eprintln!("{label}: {msg}");
@@ -69,17 +90,18 @@ pub(crate) fn load_workspace_policy_and_maintainers(
     emit_json: bool,
 ) -> Result<(PathBuf, Option<MaintainersRegistry>, Option<PolicyLockfile>), ExitCode> {
     if let Err(err) = verify_in_process_ast_engine() {
+        let msg = format!("in-process AST engine error: {err}");
         if emit_json {
-            println!(
-                "{}",
-                json!({
-                    "ok": false,
-                    "error": "SANDBOX_UNAVAILABLE",
-                    "message": format!("in-process AST engine error: {err}"),
-                })
+            let mut extra = serde_json::Map::new();
+            extra.insert("error".to_string(), json!("SANDBOX_UNAVAILABLE"));
+            crate::fmt::emit_cli_json_error_with_fields(
+                CanonicalExitCode::SandboxUnavailable,
+                Some("SANDBOX_UNAVAILABLE"),
+                &msg,
+                Some(extra),
             );
         } else {
-            eprintln!("{label}: in-process AST engine error: {err}");
+            eprintln!("{label}: {msg}");
         }
         return Err(ExitCode::from(CanonicalExitCode::SandboxUnavailable));
     }
@@ -118,17 +140,18 @@ pub(crate) fn load_workspace_policy_and_maintainers(
             return Err(emit_pack_tamper(label, &e.to_string(), emit_json));
         }
         Err(e) => {
+            let msg = e.to_string();
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "error": "INVALID_MAINTAINERS_TOML",
-                        "message": e.to_string(),
-                    })
+                let mut extra = serde_json::Map::new();
+                extra.insert("error".to_string(), json!("INVALID_MAINTAINERS_TOML"));
+                crate::fmt::emit_cli_json_error_with_fields(
+                    CanonicalExitCode::CiViolation,
+                    Some("INVALID_MAINTAINERS_TOML"),
+                    &msg,
+                    Some(extra),
                 );
             } else {
-                eprintln!("{label}: invalid `_genesis/maintainers.toml`: {e}");
+                eprintln!("{label}: invalid `_genesis/maintainers.toml`: {msg}");
             }
             return Err(ExitCode::from(EXIT_CI_VIOLATION));
         }

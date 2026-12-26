@@ -337,25 +337,79 @@ pub(crate) fn execute_bootstrap_plan(
     Ok(report)
 }
 
+fn emit_bootstrap_err(emit_json: bool, code: CanonicalExitCode, msg: &str) -> ExitCode {
+    crate::fmt::emit_cli_error(emit_json, code, None, msg, true)
+}
+
+fn sync_bootstrap_db(
+    ws: &Path,
+    explicit_cortex_home: Option<&Path>,
+    db_path: PathBuf,
+    emit_json: bool,
+) -> Result<usize, ExitCode> {
+    if let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(ws) {
+        return Err(emit_bootstrap_err(emit_json, code, &msg));
+    }
+    let engine = open_local_cli_engine_in_cortex_home(explicit_cortex_home, Some(db_path), None)
+        .map_err(|e| {
+            emit_bootstrap_err(
+                emit_json,
+                CanonicalExitCode::SandboxUnavailable,
+                &format!("cortex bootstrap DB open failed: {e}"),
+            )
+        })?;
+    if let Err(e) = engine.reload_constitution_from_workspace(ws) {
+        let (code, msg) = if e.kind() == io::ErrorKind::PermissionDenied {
+            (
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_TAMPER_DETECTED: {e}"),
+            )
+        } else {
+            (
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!("cortex bootstrap failed reloading constitution: {e}"),
+            )
+        };
+        return Err(emit_bootstrap_err(emit_json, code, &msg));
+    }
+    let ns = resolve_workspace_namespace(ws, None);
+    let now_iso = monotonic_iso8601_utc();
+    let mut synced_nodes = 0usize;
+    if let Ok(n) = engine.sync_constitution_axioms(&ns, &now_iso) {
+        synced_nodes += n;
+    }
+    let fallback_ch = explicit_cortex_home
+        .is_none()
+        .then(|| super::common::try_resolve_cortex_home_dir().ok())
+        .flatten();
+    let effective_ch = explicit_cortex_home.or(fallback_ch.as_deref());
+    for adr_rel in ["_cortex/decisions", "docs/adr"] {
+        let dir = ws.join(adr_rel);
+        if dir.is_dir()
+            && let Ok(items) = engine.sync_markdown_dir_with_home(&dir, &ns, &now_iso, effective_ch)
+        {
+            synced_nodes += items.len();
+        }
+    }
+    let _ = engine.persist_snapshot();
+    Ok(synced_nodes)
+}
+
 pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
+    let emit_json = args.json;
     if let Err(msg) = ensure_human_non_subagent_process("cortex bootstrap") {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        return emit_bootstrap_err(emit_json, CanonicalExitCode::PolicyTamperDetected, &msg);
     }
 
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
+        Err(e) => return emit_bootstrap_err(emit_json, CanonicalExitCode::ShallowRepoOrUsage, &e),
     };
 
     if args.db.is_some()
         && let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(&ws)
     {
-        eprintln!("{msg}");
-        return ExitCode::from(code);
+        return emit_bootstrap_err(emit_json, code, &msg);
     }
 
     let explicit_cortex_home = args.cortex_home.clone();
@@ -376,68 +430,59 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
         "cortex bootstrap",
     ) {
         Ok(p) => p,
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            return ExitCode::from(code);
-        }
+        Err((code, msg)) => return emit_bootstrap_err(emit_json, code, &msg),
     };
 
     let report = match execute_bootstrap_plan(&ws, &plan, "cortex bootstrap") {
         Ok(r) => r,
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            return ExitCode::from(code);
-        }
+        Err((code, msg)) => return emit_bootstrap_err(emit_json, code, &msg),
     };
 
-    let mut synced_nodes = 0usize;
-    if args.db.is_some() {
-        if let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(&ws) {
-            eprintln!("{msg}");
-            return ExitCode::from(code);
+    let db_synced = args.db.is_some();
+    let synced_nodes = if let Some(db_path) = args.db {
+        match sync_bootstrap_db(&ws, explicit_cortex_home.as_deref(), db_path, emit_json) {
+            Ok(n) => n,
+            Err(code) => return code,
         }
-        let engine = match open_local_cli_engine_in_cortex_home(
-            explicit_cortex_home.as_deref(),
-            args.db,
-            None,
-        ) {
-            Ok(eng) => eng,
-            Err(e) => {
-                eprintln!("cortex bootstrap DB open failed: {e}");
-                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-            }
-        };
-        if let Err(e) = engine.reload_constitution_from_workspace(&ws) {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            eprintln!("cortex bootstrap failed reloading constitution: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-        let ns = resolve_workspace_namespace(&ws, None);
-        let now_iso = monotonic_iso8601_utc();
-        if let Ok(n) = engine.sync_constitution_axioms(&ns, &now_iso) {
-            synced_nodes += n;
-        }
-        let ch = super::common::try_resolve_cortex_home_dir().ok();
-        for adr_rel in ["_cortex/decisions", "docs/adr"] {
-            let dir = ws.join(adr_rel);
-            if dir.is_dir()
-                && let Ok(items) = engine.sync_markdown_dir_with_home(&dir, &ns, &now_iso, ch.as_deref())
-            {
-                synced_nodes += items.len();
-            }
-        }
-        let _ = engine.persist_snapshot();
-    }
+    } else {
+        0
+    };
 
-    println!(
-        "cortex bootstrap: generated {} files for target {:?} (synced_nodes={})",
-        report.written_files.len(),
-        report.target,
-        synced_nodes
-    );
+    if emit_json {
+        let written_files: Vec<String> = report
+            .written_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let mut warnings = Vec::new();
+        if let Some(ref p) = plan.options.pin_bin {
+            warnings.push(format!(
+                "--pin-bin ({}) is workstation-scoped and embeds an absolute host path in generated harness configs",
+                p.display()
+            ));
+        }
+        crate::fmt::print_json(&serde_json::json!({
+            "ok": true,
+            "status": "ok",
+            "target": report.target.as_str(),
+            "files_written": written_files.len(),
+            "written_files": written_files,
+            "db_synced": db_synced,
+            "synced_nodes": synced_nodes,
+            "lean_profile": plan.options.lean_profile,
+            "oss_contributor": plan.options.oss_contributor,
+            "git_hooks_installed": plan.options.install_git_hooks,
+            "pin_bin": plan.options.pin_bin.as_ref().map(|p| p.display().to_string()),
+            "warnings": warnings,
+        }));
+    } else {
+        println!(
+            "cortex bootstrap: generated {} files for target {} (synced_nodes={})",
+            report.written_files.len(),
+            report.target.as_str(),
+            synced_nodes
+        );
+    }
     ExitCode::from(EXIT_OK)
 }
 

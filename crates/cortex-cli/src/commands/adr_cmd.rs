@@ -33,9 +33,9 @@ use cortex_core::{
     adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
     parse_markdown_adr, sign_adr_ssh_keygen,
     verify_adr_signature, verify_adr_signatures_against_policy, verify_adr_veto_sshsig,
-    verify_policy_lock_nofollow, CortexEngine, DecisionScopeTarget, EpistemicStatus, HitlAction,
-    IndexedNode, MaintainersRegistry, NodeRecord, NodeType, PolicyLockfile, Reversibility,
-    Sensitivity, StageStatus,
+    verify_policy_lock_nofollow, DecisionScopeTarget, EpistemicStatus, HitlAction,
+    MaintainersRegistry, NodeRecord, NodeType, PolicyLockfile, Reversibility, Sensitivity,
+    StageStatus,
 };
 use rusqlite::TransactionBehavior;
 use serde_json::json;
@@ -84,23 +84,11 @@ pub(super) fn resolve_audit_events_db_if_available(explicit_db: Option<&Path>) -
 
 pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
     match adr_args.action {
-        AdrSubcommand::Stamp {
-            staged,
-            signer,
-            sign_key,
-            allow_restamp,
-            no_db,
-            workspace,
-            db,
-        } => super::adr_stamp_cmd::run_adr_stamp_cli(
-            staged,
-            signer,
-            sign_key,
-            allow_restamp,
-            no_db,
-            workspace,
-            db,
-        ),
+        AdrSubcommand::Stamp { staged, signer, sign_key, allow_restamp, no_db, workspace, db, json } => {
+            super::adr_stamp_cmd::run_adr_stamp_cli(super::adr_stamp_cmd::AdrStampCliArgs {
+                staged, signer, sign_key, allow_restamp, no_db, workspace, explicit_db: db, json,
+            })
+        }
         AdrSubcommand::NewId { workspace, json } => {
             super::adr_new_id::run_adr_new_id_cli(workspace, json)
         }
@@ -209,26 +197,32 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
     }
 }
 
-pub(super) fn resolve_uid_or_md_path(
-    engine: &CortexEngine,
-    ws: &Path,
-    ns: &str,
-    raw_spec: &str,
-    now_iso: &str,
-) -> Result<String, String> {
+pub(super) fn resolve_existing_md_path(ws: &Path, raw_spec: &str) -> Option<PathBuf> {
     let cand = Path::new(raw_spec);
-    let md_path_opt = if cand.is_absolute() && cand.is_file() {
+    if cand.is_absolute() && cand.is_file() {
         Some(cand.to_path_buf())
     } else if ws.join(cand).is_file() {
         Some(ws.join(cand))
     } else {
         None
-    };
-    if let Some(md_path) = md_path_opt {
+    }
+}
+
+pub(super) fn resolve_uid_or_md_path_deferred(
+    explicit_db: Option<&Path>,
+    ws: &Path,
+    ns: &str,
+    raw_spec: &str,
+    now_iso: &str,
+) -> Result<String, String> {
+    if let Some(md_path) = resolve_existing_md_path(ws, raw_spec) {
+        let engine = open_local_cli_engine(explicit_db.map(Path::to_path_buf))?;
+        let _ = engine.reload_constitution_from_workspace(ws);
         let ch = super::common::try_resolve_cortex_home_dir().ok();
         let res = engine
             .sync_markdown_file_with_home(&md_path, ns, now_iso, ch.as_deref())
             .map_err(|e| format!("failed syncing ADR {}: {e}", md_path.display()))?;
+        let _ = engine.persist_snapshot();
         return Ok(res.node.uid);
     }
     Ok(raw_spec.trim().to_string())
@@ -296,127 +290,129 @@ fn run_adr_adopt_cli(
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
     };
-    let engine = match open_local_cli_engine(explicit_db) {
-        Ok(eng) => eng,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-        }
-    };
-    let _ = engine.reload_constitution_from_workspace(&ws);
     let ns = resolve_workspace_namespace(&ws, None);
     let now_iso = monotonic_iso8601_utc();
-    let target_uid = match resolve_uid_or_md_path(&engine, &ws, &ns, &uid_or_path, &now_iso) {
-        Ok(u) => u,
-        Err(e) => {
-            eprintln!("cortex adr adopt failed: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
+    let target_uid =
+        match resolve_uid_or_md_path_deferred(explicit_db.as_deref(), &ws, &ns, &uid_or_path, &now_iso) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("cortex adr adopt failed: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        };
     if let Err(msg) = ensure_registry_has_active_maintainers(reg_opt.as_ref(), &now_iso) {
         eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
-    if let Ok(c) = engine.cortex_pool().acquire()
+    let db_handle = match super::common::open_local_cli_sqlite_only(explicit_db.clone()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{e}");
+            let code = if e.contains("POLICY_TAMPER_DETECTED") { CanonicalExitCode::PolicyTamperDetected } else { CanonicalExitCode::SandboxUnavailable };
+            return ExitCode::from(code);
+        }
+    };
+    if let Ok(c) = db_handle.pool.acquire()
         && let Err(msg) = lookup_ws_node_or_bola(&c, &ws, &ns, &target_uid)
     {
         eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
-    let adopt_res = (|| -> Result<cortex_core::NodeRecord, String> {
-        let mut conn = engine.cortex_pool().acquire().map_err(|e| e.to_string())?;
-        let (rec, promo_ts, promoted) = {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
-            let existing = cortex_core::db::get_node_by_namespace_and_uid(&tx, &ns, &target_uid)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("ADR node '{target_uid}' not found in namespace '{ns}'"))?;
-            ensure_target_within_workspace(&ws, &existing.namespace)?;
-            let promo_ts = monotonic_iso8601_after(&existing.valid_from);
-            let mut_id = format!("HITL-ADOPT-{}", short_nonce_hex());
+    let adopt_res = (|| -> Result<(cortex_core::NodeRecord, bool), String> {
+        let mut conn = db_handle.pool.acquire().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let existing = cortex_core::db::get_node_by_namespace_and_uid(&tx, &ns, &target_uid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("ADR node '{target_uid}' not found in namespace '{ns}'"))?;
+        ensure_target_within_workspace(&ws, &existing.namespace)?;
+        let promo_ts = monotonic_iso8601_after(&existing.valid_from);
+        let mut_id = format!("HITL-ADOPT-{}", short_nonce_hex());
 
-            if existing.epistemic_status == EpistemicStatus::Provisional {
-                let scope = node_scope_for_adr_governance(&existing);
-                let lock_floor = policy_lock_opt
-                    .as_ref()
-                    .map(|l| effective_quorum_floor(&l.effective_controls, scope.is_high_risk))
-                    .unwrap_or(1);
+        if existing.epistemic_status == EpistemicStatus::Provisional {
+            let scope = node_scope_for_adr_governance(&existing);
+            let lock_floor = policy_lock_opt
+                .as_ref()
+                .map(|l| effective_quorum_floor(&l.effective_controls, scope.is_high_risk))
+                .unwrap_or(1);
 
-                if let Some(reg) = reg_opt.as_ref() {
-                    let eff = reg.evaluate_effective_policy(&scope.as_target(), lock_floor, &now_iso);
-                    if let Some(unsat) = eff.unsatisfiable_reason {
-                        return Err(format!("POLICY_TAMPER_DETECTED: {unsat}"));
-                    }
-                    // Uniform quorum-1 closure (`ADR-0004`): stage PENDING only.
-                    cortex_core::db::nodes::request_hitl_mutation_for_namespace(
-                        &tx, &mut_id, &existing.namespace, &existing.uid, existing.rev_seq,
-                        HitlAction::PromoteTeachRule, "local_human_adr_adopt",
-                        "Adopted external ADR via `cortex adr adopt`", &promo_ts,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    tx.commit().map_err(|e| e.to_string())?;
-                    (existing, promo_ts, false)
-                } else {
-                    if lock_floor > 1 {
-                        return Err(format!(
-                            "POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {lock_floor} > 1 but `_genesis/maintainers.toml` is absent"
-                        ));
-                    }
-                    cortex_core::db::nodes::request_hitl_mutation_for_namespace(
-                        &tx, &mut_id, &existing.namespace, &existing.uid, existing.rev_seq,
-                        HitlAction::PromoteTeachRule, "local_human_adr_adopt",
-                        "Adopted external ADR via `cortex adr adopt`", &promo_ts,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let _ = record_hitl_approval(
-                        &tx, &mut_id, "local_human_tty", &verified_channel, None, &promo_ts,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let changed = cortex_core::db::approve_hitl_mutation(&tx, &mut_id, &promo_ts)
-                        .map_err(|e| e.to_string())?;
-                    if changed != 1 {
-                        return Err(format!("approve_hitl_mutation affected {changed} rows"));
-                    }
-                    let rows = tx
-                        .execute(
-                            "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?2, valid_from = ?3, change_reason = 'adr_adopted_by_human', updated_at = ?3 WHERE namespace = ?5 AND uid = ?1 AND rev_seq = ?4 AND epistemic_status = 'PROVISIONAL'",
-                            rusqlite::params![target_uid, target_sens.as_str(), promo_ts, existing.rev_seq, existing.namespace],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    if rows != 1 {
-                        return Err(format!("adopt UPDATE affected {rows} rows"));
-                    }
-                    let updated = cortex_core::db::get_node_by_namespace_and_uid(&tx, &existing.namespace, &target_uid)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "adopted node vanished".to_string())?;
-                    tx.commit().map_err(|e| e.to_string())?;
-                    (updated, promo_ts, true)
+            if let Some(reg) = reg_opt.as_ref() {
+                let eff = reg.evaluate_effective_policy(&scope.as_target(), lock_floor, &now_iso);
+                if let Some(unsat) = eff.unsatisfiable_reason {
+                    return Err(format!("POLICY_TAMPER_DETECTED: {unsat}"));
                 }
-            } else {
-                tx.commit().map_err(|e| e.to_string())?;
-                (existing, promo_ts, false)
-            }
-        };
-        if promoted {
-            let vec = engine.embedder().embed_passage(&rec.title, &rec.body);
-            engine
-                .rcu()
-                .upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &promo_ts)
+                // Uniform quorum-1 closure (`ADR-0004`): stage PENDING only.
+                cortex_core::db::nodes::request_hitl_mutation_for_namespace(
+                    &tx, &mut_id, &existing.namespace, &existing.uid, existing.rev_seq,
+                    HitlAction::PromoteTeachRule, "local_human_adr_adopt",
+                    "Adopted external ADR via `cortex adr adopt`", &promo_ts,
+                )
                 .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok((existing, false))
+            } else {
+                if lock_floor > 1 {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {lock_floor} > 1 but `_genesis/maintainers.toml` is absent"
+                    ));
+                }
+                cortex_core::db::nodes::request_hitl_mutation_for_namespace(
+                    &tx, &mut_id, &existing.namespace, &existing.uid, existing.rev_seq,
+                    HitlAction::PromoteTeachRule, "local_human_adr_adopt",
+                    "Adopted external ADR via `cortex adr adopt`", &promo_ts,
+                )
+                .map_err(|e| e.to_string())?;
+                let _ = record_hitl_approval(
+                    &tx, &mut_id, "local_human_tty", &verified_channel, None, &promo_ts,
+                )
+                .map_err(|e| e.to_string())?;
+                let changed = cortex_core::db::approve_hitl_mutation(&tx, &mut_id, &promo_ts)
+                    .map_err(|e| e.to_string())?;
+                if changed != 1 {
+                    return Err(format!("approve_hitl_mutation affected {changed} rows"));
+                }
+                let rows = tx
+                    .execute(
+                        "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?2, valid_from = ?3, change_reason = 'adr_adopted_by_human', updated_at = ?3 WHERE namespace = ?5 AND uid = ?1 AND rev_seq = ?4 AND epistemic_status = 'PROVISIONAL'",
+                        rusqlite::params![target_uid, target_sens.as_str(), promo_ts, existing.rev_seq, existing.namespace],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if rows != 1 {
+                    return Err(format!("adopt UPDATE affected {rows} rows"));
+                }
+                let updated = cortex_core::db::get_node_by_namespace_and_uid(&tx, &existing.namespace, &target_uid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "adopted node vanished".to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok((updated, true))
+            }
+        } else {
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok((existing, false))
         }
-        Ok(rec)
     })();
 
     match adopt_res {
-        Ok(rec) => {
-            let events_db = engine
-                .cortex_pool()
+        Ok((rec, promoted)) => {
+            let events_db = db_handle
+                .pool
                 .acquire()
                 .ok()
                 .and_then(|c| resolve_events_db_path_for_conn(&c));
-            let _ = engine.persist_snapshot();
+            let is_default_db = db_handle.is_default_db;
+            if promoted {
+                drop(db_handle);
+                if let Ok(eng) = open_local_cli_engine(explicit_db) {
+                    let _ = eng.persist_snapshot();
+                }
+                if is_default_db {
+                    notify_running_daemon_wal_sync(&ws);
+                }
+            } else {
+                db_handle.checkpoint_and_notify_daemon(&ws);
+            }
             if let Err(e) = append_governance_audit_entry(
                 events_db.as_deref(),
                 "local_human_adr_adopt",
@@ -434,15 +430,12 @@ fn run_adr_adopt_cli(
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "uid": rec.uid,
-                        "epistemic_status": rec.epistemic_status.as_str(),
-                        "sensitivity": rec.sensitivity.as_str(),
-                        "verification_channel": verified_channel
-                    })
-                );
+                crate::fmt::print_json(&json!({
+                    "uid": rec.uid,
+                    "epistemic_status": rec.epistemic_status.as_str(),
+                    "sensitivity": rec.sensitivity.as_str(),
+                    "verification_channel": verified_channel
+                }));
             } else {
                 println!(
                     "cortex adr adopt: {} -> {} (sensitivity={})",
@@ -478,7 +471,7 @@ pub struct AdrVetoOptions {
 }
 
 fn propagate_adr_veto_to_sqlite(
-    engine: &CortexEngine,
+    pool: &cortex_core::db::SqlitePool,
     ws: &Path,
     ns: &str,
     uid: &str,
@@ -486,7 +479,7 @@ fn propagate_adr_veto_to_sqlite(
     sig: &str,
     reason: Option<&str>,
 ) -> Result<bool, String> {
-    let mut conn = engine.cortex_pool().acquire().map_err(|e| e.to_string())?;
+    let mut conn = pool.acquire().map_err(|e| e.to_string())?;
     let Some(existing) =
         cortex_core::db::get_node_by_namespace_and_uid(&conn, ns, uid).map_err(|e| e.to_string())?
     else {
@@ -504,7 +497,7 @@ fn propagate_adr_veto_to_sqlite(
         .filter(|s| !s.is_empty())
         .map(|r| format!("adr_vetoed_by_{signer}: {r}"))
         .unwrap_or_else(|| format!("adr_vetoed_by_{signer}"));
-    let updated = {
+    {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -542,19 +535,15 @@ fn propagate_adr_veto_to_sqlite(
         let _ = cortex_core::db::adr_epistemic_ops::set_adr_revocation_kind_if_unset_in_tx(
             &tx, &existing.namespace, &existing.uid, "vetoed_security", &demote_ts,
         );
-        let updated = cortex_core::db::get_node_by_namespace_and_uid(&tx, &existing.namespace, &existing.uid)
+        let _ = cortex_core::db::get_node_by_namespace_and_uid(&tx, &existing.namespace, &existing.uid)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("vetoed ADR `{uid}` vanished after downgrade"))?;
         tx.commit().map_err(|e| e.to_string())?;
-        updated
-    };
-    let _ = engine.rcu().mark_deprecated_in_namespace(
-        Some(&conn), &updated.namespace, &updated.uid, updated.rowid_id, updated.wal_seq.max(0) as u64, &demote_ts,
-    );
+    }
     Ok(true)
 }
 
-pub(super) fn notify_running_daemon_wal_sync(ws: &Path) {
+pub(crate) fn notify_running_daemon_wal_sync(ws: &Path) {
     if tokio::runtime::Handle::try_current().is_ok() {
         return;
     }
@@ -562,7 +551,7 @@ pub(super) fn notify_running_daemon_wal_sync(ws: &Path) {
     if !std::fs::symlink_metadata(&sock).is_ok_and(|m| !m.file_type().is_symlink()) {
         return;
     }
-    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    if let Ok(rt) = crate::runtime_init::build_current_thread_tokio_runtime() {
         let opts = crate::ipc::ClientConnectOptions {
             socket_path: sock,
             workspace_dir: ws.to_path_buf(),
@@ -831,9 +820,9 @@ pub fn cmd_adr_veto_with_options(opts: AdrVetoOptions) -> ExitCode {
             _ => None,
         }
     };
-    let engine_opt = match db_to_propagate.as_ref() {
-        Some(p) => match open_local_cli_engine(Some(p.clone())) {
-            Ok(eng) => Some(eng),
+    let db_handle_opt = match db_to_propagate.as_ref() {
+        Some(p) => match super::common::open_local_cli_sqlite_only(Some(p.clone())) {
+            Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("cortex adr veto failed opening SQLite `{}`: {e}", p.display());
                 return if e.contains("POLICY_TAMPER_DETECTED") {
@@ -859,8 +848,8 @@ pub fn cmd_adr_veto_with_options(opts: AdrVetoOptions) -> ExitCode {
             eprintln!("cortex adr veto failed staging `{rel_str}`: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
-        let sqlite_downgraded = if let Some(ref engine) = engine_opt {
-            match propagate_adr_veto_to_sqlite(engine, &ws, &ws_ns, &uid, signer_trimmed, &sig, reason.as_deref()) {
+        let sqlite_downgraded = if let Some(ref handle) = db_handle_opt {
+            match propagate_adr_veto_to_sqlite(&handle.pool, &ws, &ws_ns, &uid, signer_trimmed, &sig, reason.as_deref()) {
                 Ok(changed) => {
                     sqlite_downgraded_any |= changed;
                     changed
@@ -892,24 +881,18 @@ pub fn cmd_adr_veto_with_options(opts: AdrVetoOptions) -> ExitCode {
         }));
     }
     if sqlite_downgraded_any
-        && let Some(ref engine) = engine_opt
+        && let Some(handle) = db_handle_opt
     {
-        let _ = engine.persist_snapshot();
-        if explicit_db.is_none() {
-            notify_running_daemon_wal_sync(&ws);
-        }
+        handle.checkpoint_and_notify_daemon(&ws);
     }
 
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "ok": true,
-                "decision": "veto",
-                "signer": signer_trimmed,
-                "vetoed": summary_items,
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "ok": true,
+            "decision": "veto",
+            "signer": signer_trimmed,
+            "vetoed": summary_items,
+        }));
     } else {
         println!(
             "cortex adr veto: recorded domain-separated veto by `{}` on {} ADR file(s)",
@@ -1556,14 +1539,18 @@ fn cmd_adr_supersede_inner(
     let uses_explicit_db = explicit_db.is_some();
     let should_sync_db = uses_explicit_db || file.is_none();
     if should_sync_db {
-        let engine = match open_local_cli_engine(explicit_db) {
-            Ok(eng) => eng,
+        let db_handle = match super::common::open_local_cli_sqlite_only(explicit_db) {
+            Ok(h) => h,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+                return ExitCode::from(if e.contains("POLICY_TAMPER_DETECTED") {
+                    CanonicalExitCode::PolicyTamperDetected
+                } else {
+                    CanonicalExitCode::SandboxUnavailable
+                });
             }
         };
-        let mut conn = match engine.cortex_pool().acquire() {
+        let mut conn = match db_handle.pool.acquire() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("cortex adr supersede db error: {e}");
@@ -1790,14 +1777,8 @@ fn cmd_adr_supersede_inner(
             Ok(outcome) => {
                 if !outcome.already_deprecated { old_deprecated = true; }
                 if outcome.inserted_edge.is_some() { edges_inserted = 1; }
-                if let Err((code, msg)) = super::adr_supersede_link::apply_revoke_outcome_to_rcu(
-                    engine.rcu(), &outcome, "cortex adr supersede failed updating RCU index",
-                ) {
-                    eprintln!("{msg}");
-                    return ExitCode::from(code);
-                }
-                let _ = engine.persist_snapshot();
-                if !uses_explicit_db { notify_running_daemon_wal_sync(&ws); }
+                drop(conn);
+                db_handle.checkpoint_and_notify_daemon(&ws);
                 if file.is_none() { super::adr_review_helpers::sync_post_supersede_nodes(&ws, reg_opt.is_some(), &old_node, &by_node, &supersede_reason, &outcome.apply_ts, emit_json); }
             }
             Err((code, msg)) => {
@@ -1828,18 +1809,15 @@ fn cmd_adr_supersede_inner(
     }
 
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "ok": true,
-                "old_uid": old_trimmed,
-                "by_uid": by_trimmed,
-                "file": updated_file_rel,
-                "file_updated": file_updated,
-                "edges_inserted": edges_inserted,
-                "old_deprecated": old_deprecated,
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "ok": true,
+            "old_uid": old_trimmed,
+            "by_uid": by_trimmed,
+            "file": updated_file_rel,
+            "file_updated": file_updated,
+            "edges_inserted": edges_inserted,
+            "old_deprecated": old_deprecated,
+        }));
     } else {
         println!(
             "cortex adr supersede: {} supersedes {} (file_updated={}, edges_inserted={}, old_deprecated={})",
@@ -1852,6 +1830,7 @@ fn cmd_adr_supersede_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cortex_core::{CortexEngine, IndexedNode};
     use std::fs;
     use std::process::Command;
 
@@ -2534,8 +2513,8 @@ veto_roles = [\"frontend\"]
         let policy = cmd.init_policy();
         assert_eq!(
             policy,
-            crate::runtime_init::CommandInitPolicy::LazyStatefulAllowed,
-            "H8/M2: AdrSubcommand::Veto must be LazyStatefulAllowed so SQLite downgrade executes"
+            crate::runtime_init::CommandInitPolicy::SqliteOnlyZeroModel,
+            "AdrSubcommand::Veto executes SQLite downgrade with zero ML model loads"
         );
         let crate::cli::Commands::Adr(adr_args) = cmd else {
             panic!("expected Commands::Adr");
@@ -2543,7 +2522,7 @@ veto_roles = [\"frontend\"]
 
         // 2. Run under active RuntimeCapabilityTier matching `init_policy()`!
         let exit = {
-            let _guard = enter_scoped_runtime_capability(RuntimeCapabilityTier::LazyStatefulAllowed);
+            let _guard = enter_scoped_runtime_capability(RuntimeCapabilityTier::SqliteOnlyZeroModel);
             run_adr_cli(adr_args)
         };
         assert_eq!(exit, ExitCode::from(EXIT_OK));

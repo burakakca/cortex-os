@@ -133,11 +133,18 @@ pub(crate) fn validate_reauth_target_ancestry(
         )),
         PeerTraceInspection::Clean | PeerTraceInspection::Unverified(_) => {
             if !inspection.all_hops_env_clean || inspection.chain.is_empty() {
+                let reason = match &inspection.verdict {
+                    PeerTraceInspection::Unverified(r) => r.as_str(),
+                    PeerTraceInspection::Clean if inspection.chain.is_empty() => {
+                        "incomplete ancestry chain"
+                    }
+                    PeerTraceInspection::Clean => "unverified ancestor process environment",
+                    PeerTraceInspection::FoundTrace(t) => t.as_str(),
+                };
                 return Err((
                     CanonicalExitCode::PolicyTamperDetected,
                     format!(
-                        "SelfCorroborationForbidden: refusing reauth-session for PID {pid} because process ancestry environment could not be verified clean ({:?})",
-                        inspection.verdict
+                        "SelfCorroborationForbidden: refusing reauth-session for PID {pid} because process ancestry environment could not be verified clean ({reason})"
                     ),
                 ));
             }
@@ -273,10 +280,7 @@ fn run_reauth_mint(
     .map_err(map_reauth_store_err)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&attestation).unwrap_or_default()
-        );
+        crate::fmt::print_json(&attestation);
     } else {
         println!(
             "Re-authenticated orphan parent session {} (pid={}, start_time_token={}, exe={}, workspace={}, expires={})",
@@ -335,14 +339,12 @@ fn run_reauth_revoke(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "workspace_ns": ctx.ws_ns,
-                "revoked_reauth_sessions": revoked_ids,
-            }))
-            .unwrap_or_default()
-        );
+        crate::fmt::print_json(&json!({
+            "workspace_ns": ctx.ws_ns,
+            "revoked_reauth_sessions": revoked_ids,
+        }));
+    } else if revoked_ids.is_empty() {
+        println!("Revoked 0 reauth session(s).");
     } else {
         println!(
             "Revoked {} reauth session(s): {}",

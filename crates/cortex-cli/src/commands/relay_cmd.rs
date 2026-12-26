@@ -233,7 +233,7 @@ pub fn run_relay_serve_cli_impl(
     match rt.block_on(async move {
         let handle = start_relay_server(cfg).await?;
         if emit_json {
-            println!("{}", json!({ "status": "listening", "bound_addr": handle.bound_addr.to_string(), "db_path": db_path.display().to_string() }));
+            crate::fmt::print_json(&json!({ "status": "listening", "bound_addr": handle.bound_addr.to_string(), "db_path": db_path.display().to_string() }));
         } else {
             println!("Cortex Relay listening on http://{} (db={})", handle.bound_addr, db_path.display());
         }
@@ -344,9 +344,12 @@ pub fn run_sync_push_cli_with_signing(
         }
     };
     let ns = resolve_workspace_namespace(&ws, None);
-    let engine = match open_local_cli_engine(db_opt) {
-        Ok(eng) => eng,
-        Err(e) => return fail_code(CanonicalExitCode::SandboxUnavailable, format!("cortex sync push open engine failed: {e}")),
+    let db_handle = match super::common::open_local_cli_sqlite_only(db_opt) {
+        Ok(h) => h,
+        Err(e) => {
+            let code = if e.contains("POLICY_TAMPER_DETECTED") { CanonicalExitCode::PolicyTamperDetected } else { CanonicalExitCode::SandboxUnavailable };
+            return fail_code(code, format!("cortex sync push open DB failed: {e}"));
+        }
     };
     let client = match RelayClient::new(relay_url, resolve_relay_token(token_opt)) {
         Ok(c) => c,
@@ -354,31 +357,14 @@ pub fn run_sync_push_cli_with_signing(
     };
 
     let clean_key_id = key_id_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let dek_opt: Option<[u8; 32]> = if let Some(ref kid) = clean_key_id {
-        let kp = resolve_keyring_path(keyring_opt);
-        let mut kr = match LocalDekKeyring::load_nofollow(&kp) {
-            Ok(k) => k,
-            Err(e) => return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync push keyring load failed: {e}")),
-        };
-        match kr.get_dek(kid) {
-            Some(k) => Some(k),
-            None => match kr.generate_csprng_dek(kid.clone()) {
-                Ok(k) => {
-                    if let Err(e) = kr.save_0600_nofollow(&kp) {
-                        return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync push keyring save failed: {e}"));
-                    }
-                    Some(k)
-                }
-                Err(e) => return fail_code(CanonicalExitCode::SandboxUnavailable, format!("cortex sync push DEK generation failed: {e}")),
-            },
-        }
-    } else {
-        None
+    let dek_opt: Option<[u8; 32]> = match load_or_create_push_dek(clean_key_id.as_deref(), keyring_opt) {
+        Ok(k) => k,
+        Err((code, msg)) => return fail_code(code, msg),
     };
 
     let mut skipped_local_only = 0usize;
     let nodes = {
-        let conn = match engine.cortex_pool().acquire() {
+        let conn = match db_handle.pool.acquire() {
             Ok(c) => c,
             Err(e) => return fail_code(CanonicalExitCode::SandboxUnavailable, format!("cortex sync push DB acquire failed: {e}")),
         };
@@ -465,11 +451,43 @@ pub fn run_sync_push_cli_with_signing(
         }
     }
     if emit_json {
-        println!("{}", json!({ "project_id": project_id, "namespace": ns, "pushed": pushed, "duplicates": duplicates, "skipped_local_only": skipped_local_only, "events": results }));
+        crate::fmt::print_json(&json!({ "project_id": project_id, "namespace": ns, "pushed": pushed, "duplicates": duplicates, "skipped_local_only": skipped_local_only, "events": results }));
     } else {
         println!("cortex sync push ({project_id}): pushed={pushed}, duplicates={duplicates}, skipped_local_only={skipped_local_only}");
     }
     ExitCode::from(EXIT_OK)
+}
+
+fn load_or_create_push_dek(
+    key_id: Option<&str>,
+    keyring_opt: Option<PathBuf>,
+) -> Result<Option<[u8; 32]>, (CanonicalExitCode, String)> {
+    let Some(kid) = key_id else {
+        return Ok(None);
+    };
+    let kp = resolve_keyring_path(keyring_opt);
+    let mut kr = LocalDekKeyring::load_nofollow(&kp).map_err(|e| {
+        (
+            CanonicalExitCode::PolicyTamperDetected,
+            format!("cortex sync push keyring load failed: {e}"),
+        )
+    })?;
+    if let Some(k) = kr.get_dek(kid) {
+        return Ok(Some(k));
+    }
+    let k = kr.generate_csprng_dek(kid.to_string()).map_err(|e| {
+        (
+            CanonicalExitCode::SandboxUnavailable,
+            format!("cortex sync push DEK generation failed: {e}"),
+        )
+    })?;
+    kr.save_0600_nofollow(&kp).map_err(|e| {
+        (
+            CanonicalExitCode::PolicyTamperDetected,
+            format!("cortex sync push keyring save failed: {e}"),
+        )
+    })?;
+    Ok(Some(k))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,10 +527,6 @@ pub fn run_sync_pull_cli_impl(
         }
     }
     let ns = resolve_workspace_namespace(&ws, None);
-    let engine = match open_local_cli_engine(db_opt) {
-        Ok(eng) => eng,
-        Err(e) => return fail_code(CanonicalExitCode::SandboxUnavailable, format!("cortex sync pull open engine failed: {e}")),
-    };
     let client = match RelayClient::new(relay_url, resolve_relay_token(token_opt)) {
         Ok(c) => c,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync pull relay URL error: {e}")),
@@ -528,6 +542,29 @@ pub fn run_sync_pull_cli_impl(
     let pulled = match client.pull_events(&project_id, since_seq, limit) {
         Ok(r) => r,
         Err(e) => return fail_code(CanonicalExitCode::IpcProtocolError, format!("cortex sync pull request failed: {e}")),
+    };
+    if pulled.events.is_empty() {
+        if emit_json {
+            crate::fmt::print_json(&json!({
+                "project_id": project_id,
+                "namespace": ns,
+                "pulled": 0,
+                "next_since": pulled.next_since,
+                "vetoed": 0,
+                "applied": Vec::<serde_json::Value>::new(),
+                "errors": Vec::<serde_json::Value>::new(),
+            }));
+        } else {
+            println!(
+                "cortex sync pull ({project_id}): pulled=0, applied=0, errors=0, next_since={}",
+                pulled.next_since
+            );
+        }
+        return ExitCode::from(EXIT_OK);
+    }
+    let engine = match open_local_cli_engine(db_opt) {
+        Ok(eng) => eng,
+        Err(e) => return fail_code(CanonicalExitCode::SandboxUnavailable, format!("cortex sync pull open engine failed: {e}")),
     };
 
     let trusted_now = monotonic_iso8601_utc();
@@ -572,7 +609,7 @@ pub fn run_sync_pull_cli_impl(
     }
     let _ = engine.persist_snapshot();
     if emit_json {
-        println!("{}", json!({ "project_id": project_id, "namespace": ns, "pulled": pulled.events.len(), "next_since": pulled.next_since, "vetoed": vetoed_count, "applied": applied, "errors": errors }));
+        crate::fmt::print_json(&json!({ "project_id": project_id, "namespace": ns, "pulled": pulled.events.len(), "next_since": pulled.next_since, "vetoed": vetoed_count, "applied": applied, "errors": errors }));
     } else if vetoed_count > 0 {
         println!("cortex sync pull ({project_id}): pulled={}, applied={}, vetoed={vetoed_count}, errors={}, next_since={}", pulled.events.len(), applied.len(), errors.len(), pulled.next_since);
     } else {
@@ -729,7 +766,7 @@ pub fn run_sync_shred_cli_with_signing(
                 );
             }
             if emit_json {
-                println!("{}", json!({ "shredded_local_dek": shredded_local, "relay": resp }));
+                crate::fmt::print_json(&json!({ "shredded_local_dek": shredded_local, "relay": resp }));
             } else {
                 println!("cortex sync shred ({project_id}): uid={} key_id={} local_dek_removed={} relay_seq={}", resp.uid, resp.key_id, shredded_local, resp.relay_seq);
             }

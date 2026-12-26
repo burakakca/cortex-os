@@ -120,7 +120,7 @@ pub(crate) fn run_doc08_harness_checks(
             {
                 parts.push("mcp_bin_pin=advisory_unpinned(use_pin_bin)".to_string());
                 remediation = Some(format!(
-                    "Workspace MCP config invokes bare `cortex` while binary sits outside standard system PATH (`{}`); run `cortex bootstrap --pin-bin {}` if IDE/GUI hosts fail to launch the MCP server",
+                    "Workspace MCP config invokes bare `cortex` while binary sits outside standard system PATH (`{}`); run `/dev/tty` `cortex init --target <harness> --pin-bin \"{}\"` (harness: antigravity|claude|cursor|opencode|pi|all) if IDE/GUI hosts fail to launch the MCP server",
                     bin_path.display(),
                     bin_path.display()
                 ));
@@ -129,7 +129,7 @@ pub(crate) fn run_doc08_harness_checks(
         None => {
             parts.push("cortex_bin=not_in_path(advisory_use_pin_bin_or_install)".to_string());
             remediation = Some(
-                "Install `cortex` into `~/.local/bin/cortex` (or run `cortex bootstrap --pin-bin <abs_path>`) so IDE/CLI hooks never fail with exit 127"
+                "Install `cortex` into `~/.local/bin/cortex` (or run `/dev/tty` `cortex init --target <harness> --pin-bin \"<abs_path>\"`) so IDE/CLI hooks never fail with exit 127"
                     .to_string(),
             );
         }
@@ -178,7 +178,7 @@ pub(crate) fn run_doc08_harness_checks(
     let antigravity_plugin = eval_layout_result(
         verify_antigravity_plugin_layout(&opts.workspace),
         "antigravity_plugin",
-        "Run `cortex bootstrap --target antigravity` (`hooks.json` must sit at `.agents/plugins/cortex-os/hooks.json`)",
+        "Run `cortex init --target antigravity` (`hooks.json` must sit at `.agents/plugins/cortex-os/hooks.json`)",
         &mut ok,
         &mut parts,
         &mut remediation,
@@ -187,7 +187,7 @@ pub(crate) fn run_doc08_harness_checks(
     let gemini_cli = eval_layout_result(
         verify_gemini_cli_layout(&opts.workspace),
         "gemini_cli",
-        "Run `cortex bootstrap --target gemini` and ensure `.gemini/settings.json` has no duplicate extension hooks",
+        "Run `cortex init --target gemini-legacy` and ensure `.gemini/settings.json` has no duplicate extension hooks",
         &mut ok,
         &mut parts,
         &mut remediation,
@@ -196,7 +196,7 @@ pub(crate) fn run_doc08_harness_checks(
     let claude_code = eval_layout_result(
         verify_claude_code_layout(&opts.workspace),
         "claude_code",
-        "Run `cortex bootstrap --target claude` and verify `.mcp.json` & `.claude/settings.json`",
+        "Run `cortex init --target claude` and verify `.mcp.json` & `.claude/settings.json`",
         &mut ok,
         &mut parts,
         &mut remediation,
@@ -205,7 +205,7 @@ pub(crate) fn run_doc08_harness_checks(
     let cursor = eval_layout_result(
         verify_cursor_layout(&opts.workspace),
         "cursor",
-        "Run `cortex bootstrap --target cursor` and verify `.cursor/{mcp.json,hooks.json,rules/cortex-os.mdc}`",
+        "Run `cortex init --target cursor` and verify `.cursor/{mcp.json,hooks.json,rules/cortex-os.mdc}`",
         &mut ok,
         &mut parts,
         &mut remediation,
@@ -214,7 +214,7 @@ pub(crate) fn run_doc08_harness_checks(
     let opencode = eval_layout_result(
         verify_opencode_layout(&opts.workspace),
         "opencode",
-        "Re-generate OpenCode files (`opencode.json` & `.opencode/plugins/cortex-os.ts`) via `cortex bootstrap`",
+        "Re-generate OpenCode files (`opencode.json` & `.opencode/plugins/cortex-os.ts`) via `cortex init --target opencode`",
         &mut ok,
         &mut parts,
         &mut remediation,
@@ -223,7 +223,7 @@ pub(crate) fn run_doc08_harness_checks(
     let pi = eval_layout_result(
         verify_pi_layout(&opts.workspace),
         "pi",
-        "Re-generate Pi files (`.pi/mcp.json` & `.pi/extensions/cortex-os.ts`) via `cortex bootstrap`",
+        "Re-generate Pi files (`.pi/mcp.json` & `.pi/extensions/cortex-os.ts`) via `cortex init --target pi`",
         &mut ok,
         &mut parts,
         &mut remediation,

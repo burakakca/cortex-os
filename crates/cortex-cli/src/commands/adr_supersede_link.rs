@@ -4,10 +4,11 @@
 #![forbid(unsafe_code)]
 
 use super::adr_cmd::{
-    lookup_ws_node_or_bola, node_scope_for_adr_governance, resolve_uid_or_md_path, short_nonce_hex,
+    lookup_ws_node_or_bola, node_scope_for_adr_governance, resolve_uid_or_md_path_deferred,
+    short_nonce_hex,
 };
 use super::common::{
-    open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd,
+    open_local_cli_sqlite_only, resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
 use super::governance::{
     append_governance_audit_entry, ensure_registry_has_active_maintainers,
@@ -32,9 +33,8 @@ use cortex_core::db::nodes::{
 use cortex_core::db::record_hitl_approval;
 use cortex_core::util::next_monotonic_iso;
 use cortex_core::{
-    CortexEngine, EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction, MaintainersRegistry,
-    NewEdge, NodeRecord, NodeType, StageStatus, effective_quorum_floor,
-    verify_policy_lock_nofollow,
+    EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction, MaintainersRegistry, NewEdge,
+    NodeRecord, NodeType, StageStatus, effective_quorum_floor, verify_policy_lock_nofollow,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
@@ -83,41 +83,8 @@ pub(super) struct RevokeTxOutcome {
     pub(super) superseded_by_uid: Option<String>,
     pub(super) supersedes_edge_id: Option<String>,
     pub(super) inserted_edge: Option<EdgeRecord>,
-    pub(super) deprecated_amendments: Vec<cortex_core::AdrAmendmentRecord>,
-    pub(super) deprecated_conflict_edges: Vec<EdgeRecord>,
-    pub(super) updated_epistemic_meta: Option<cortex_core::AdrEpistemicMetaRecord>,
     pub(super) apply_ts: String,
     pub(super) already_deprecated: bool,
-}
-
-pub(super) fn apply_revoke_outcome_to_rcu(
-    rcu: &cortex_core::RcuIndex,
-    outcome: &RevokeTxOutcome,
-    err_prefix: &str,
-) -> Result<(), RevokeErr> {
-    if !outcome.already_deprecated {
-        rcu.mark_deprecated_in_namespace(
-            None,
-            &outcome.updated_node.namespace,
-            &outcome.updated_node.uid,
-            outcome.updated_node.rowid_id,
-            outcome.updated_node.wal_seq.max(0) as u64,
-            &outcome.apply_ts,
-        )
-        .map_err(|e| usage_err(format!("{err_prefix}: {e}")))?;
-    }
-    let mut edges = outcome.deprecated_conflict_edges.clone();
-    if let Some(edge) = outcome.inserted_edge.as_ref() {
-        edges.push(edge.clone());
-    }
-    let _ = rcu.apply_edge_mutations(&edges);
-    for rec in &outcome.deprecated_amendments {
-        rcu.apply_amendment_mutation(rec);
-    }
-    if let Some(meta) = outcome.updated_epistemic_meta.as_ref() {
-        rcu.apply_epistemic_meta_mutation(meta);
-    }
-    Ok(())
 }
 
 fn validate_superseded_by_arg(raw: Option<&str>) -> Result<Option<String>, RevokeErr> {
@@ -381,15 +348,12 @@ pub(super) fn execute_atomic_revoke_tx(
         (old_live, true)
     };
 
-    let (mut deprecated_amendments, mut deprecated_conflict_edges) = if already_deprecated {
-        let retired = cortex_core::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
+    if already_deprecated {
+        let _ = cortex_core::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
             &tx, &updated_node.namespace, &updated_node.uid, &apply_ts, req.reason,
         )
         .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating links: {e}")))?;
-        (retired.deprecated_amendments, retired.deprecated_conflict_edges)
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    }
 
     let (superseded_by_uid, supersedes_edge_id, inserted_edge) = if let Some(by_live) = by_live_opt
     {
@@ -397,18 +361,14 @@ pub(super) fn execute_atomic_revoke_tx(
             insert_supersedes_edge_in_tx(&tx, &by_live, &updated_node.uid, &apply_ts, req.mut_id)
                 .map_err(|e| usage_err(format!("cortex adr revoke failed writing SUPERSEDES edge: {e}")))?;
         let conflict_reason = format!("superseded_by:{}", by_live.uid);
-        deprecated_amendments.extend(
-            soft_deprecate_conflicting_amendment_in_tx(
-                &tx, &by_live.namespace, &by_live.uid, &updated_node.uid, &apply_ts, &conflict_reason,
-            )
-            .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating conflicting amendment: {e}")))?,
-        );
-        deprecated_conflict_edges.extend(
-            cortex_core::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(
-                &tx, &by_live.namespace, &by_live.uid, &updated_node.uid, &apply_ts, &conflict_reason,
-            )
-            .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating conflicting CONFLICTS_WITH edge: {e}")))?,
-        );
+        let _ = soft_deprecate_conflicting_amendment_in_tx(
+            &tx, &by_live.namespace, &by_live.uid, &updated_node.uid, &apply_ts, &conflict_reason,
+        )
+        .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating conflicting amendment: {e}")))?;
+        let _ = cortex_core::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(
+            &tx, &by_live.namespace, &by_live.uid, &updated_node.uid, &apply_ts, &conflict_reason,
+        )
+        .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating conflicting CONFLICTS_WITH edge: {e}")))?;
         (Some(by_live.uid), Some(edge_id), inserted)
     } else {
         (None, None, None)
@@ -421,7 +381,7 @@ pub(super) fn execute_atomic_revoke_tx(
             AdrRevocationKind::OutOfScope
         }
     });
-    let updated_epistemic_meta = set_adr_revocation_kind_if_unset_in_tx(
+    let _ = set_adr_revocation_kind_if_unset_in_tx(
         &tx,
         &updated_node.namespace,
         &updated_node.uid,
@@ -438,9 +398,6 @@ pub(super) fn execute_atomic_revoke_tx(
         superseded_by_uid,
         supersedes_edge_id,
         inserted_edge,
-        deprecated_amendments,
-        deprecated_conflict_edges,
-        updated_epistemic_meta,
         apply_ts,
         already_deprecated,
     })
@@ -450,7 +407,7 @@ pub(super) fn execute_atomic_revoke_tx(
 /// workspace governed by `_genesis/maintainers.toml`; maintainers complete it via
 /// `cortex approve --sig` until the M-of-N quorum is met.
 fn stage_pending_adr_revoke(
-    engine: &CortexEngine,
+    pool: &cortex_core::db::SqlitePool,
     existing: &NodeRecord,
     mut_id: &str,
     reason: &str,
@@ -458,8 +415,7 @@ fn stage_pending_adr_revoke(
     required_quorum: usize,
     emit_json: bool,
 ) -> Result<(), RevokeErr> {
-    let conn = engine
-        .cortex_pool()
+    let conn = pool
         .acquire()
         .map_err(|e| usage_err(format!("cortex adr revoke failed staging HITL mutation: {e}")))?;
     request_hitl_mutation_for_namespace(
@@ -486,16 +442,13 @@ fn stage_pending_adr_revoke(
     )
     .map_err(tamper_err)?;
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "status": "quorum_pending",
-                "uid": existing.uid,
-                "stage_status": existing.stage_status.as_str(),
-                "mutation_id": mut_id,
-                "required_quorum": required_quorum,
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "status": "quorum_pending",
+            "uid": existing.uid,
+            "stage_status": existing.stage_status.as_str(),
+            "mutation_id": mut_id,
+            "required_quorum": required_quorum,
+        }));
     } else {
         println!(
             "cortex adr revoke: staged {} for {} (quorum_pending, required_quorum={}); approve with `cortex approve {} --sig` and sync `_cortex/adr_lifecycle.json` via `cortex adr review {} --deprecate --kind out_of_scope --signer <ID> --sign-key <KEY>`",
@@ -577,16 +530,16 @@ where
             "POLICY_TAMPER_DETECTED: `cortex adr revoke --superseded-by` requires maintainer SSHSIG quorum under `_genesis/maintainers.toml`; run `cortex adr revoke {target_label} --reason ...` + `cortex approve <MUT_ID> --sig` and `cortex adr supersede {target_label} --by {by_label} --signer <ID> --sign-key <KEY>` (or `cortex approve <NEW_MUT_ID> --supersede {target_label} --sig`)"
         )));
     }
-    let uses_explicit_db = params.explicit_db.is_some();
-    let engine = open_local_cli_engine(params.explicit_db)
-        .map_err(|e| (CanonicalExitCode::SandboxUnavailable, e))?;
     let ns = resolve_workspace_namespace(&ws, None);
-    let target_uid = resolve_uid_or_md_path(&engine, &ws, &ns, &params.uid_or_path, &now_iso)
+    let target_uid = resolve_uid_or_md_path_deferred(params.explicit_db.as_deref(), &ws, &ns, &params.uid_or_path, &now_iso)
         .map_err(|e| usage_err(format!("cortex adr revoke failed: {e}")))?;
+    let db_handle = open_local_cli_sqlite_only(params.explicit_db).map_err(|e| {
+        if e.contains("POLICY_TAMPER_DETECTED") { tamper_err(e) } else { (CanonicalExitCode::SandboxUnavailable, e) }
+    })?;
 
     let (existing, by_node_opt) = {
-        let conn = engine
-            .cortex_pool()
+        let conn = db_handle
+            .pool
             .acquire()
             .map_err(|e| tamper_err(format!("cortex adr revoke failed acquiring DB connection: {e}")))?;
         let existing = lookup_ws_node_or_bola(&conn, &ws, &ns, &target_uid)
@@ -653,15 +606,9 @@ where
         if let Some(unsat) = old_eff.unsatisfiable_reason {
             return Err(tamper_err(format!("POLICY_TAMPER_DETECTED: {unsat}")));
         }
-        return stage_pending_adr_revoke(
-            &engine,
-            &existing,
-            &mut_id,
-            &params.reason,
-            &rev_ts,
-            old_eff.effective_min_quorum,
-            params.emit_json,
-        );
+        stage_pending_adr_revoke(&db_handle.pool, &existing, &mut_id, &params.reason, &rev_ts, old_eff.effective_min_quorum, params.emit_json)?;
+        db_handle.checkpoint_and_notify_daemon(&ws);
+        return Ok(());
     }
 
     let required_floor = by_scope_and_floor
@@ -681,8 +628,8 @@ where
     )?;
 
     let (outcome, events_db) = {
-        let mut conn = engine
-            .cortex_pool()
+        let mut conn = db_handle
+            .pool
             .acquire()
             .map_err(|e| usage_err(format!("cortex adr revoke failed acquiring DB connection: {e}")))?;
         let approvals = [RevokeApproval {
@@ -702,15 +649,11 @@ where
             revocation_kind: None,
         };
         let outcome = execute_atomic_revoke_tx(&mut conn, &tx_req)?;
-        apply_revoke_outcome_to_rcu(engine.rcu(), &outcome, "cortex adr revoke failed updating RCU index")?;
         (outcome, resolve_events_db_path_for_conn(&conn))
     };
 
     let edges_inserted = usize::from(outcome.inserted_edge.is_some());
-    let _ = engine.persist_snapshot();
-    if !uses_explicit_db {
-        super::adr_cmd::notify_running_daemon_wal_sync(&ws);
-    }
+    db_handle.checkpoint_and_notify_daemon(&ws);
     let rev_kind = if outcome.superseded_by_uid.is_some() {
         AdrRevocationKind::SupersededByEvolution
     } else {
@@ -767,18 +710,15 @@ fn emit_revoke_output(
     emit_json: bool,
 ) {
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "uid": outcome.updated_node.uid,
-                "stage_status": outcome.updated_node.stage_status.as_str(),
-                "mutation_id": mut_id,
-                "superseded_by": outcome.superseded_by_uid,
-                "supersedes_edge_id": outcome.supersedes_edge_id,
-                "edges_inserted": edges_inserted,
-                "idempotent": outcome.already_deprecated,
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "uid": outcome.updated_node.uid,
+            "stage_status": outcome.updated_node.stage_status.as_str(),
+            "mutation_id": mut_id,
+            "superseded_by": outcome.superseded_by_uid,
+            "supersedes_edge_id": outcome.supersedes_edge_id,
+            "edges_inserted": edges_inserted,
+            "idempotent": outcome.already_deprecated,
+        }));
     } else if let Some(by_uid) = outcome.superseded_by_uid.as_deref() {
         println!(
             "cortex adr revoke: {} -> {} (superseded_by={}, edges_inserted={}, {})",
@@ -801,6 +741,7 @@ fn emit_revoke_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cortex_core::CortexEngine;
     use cortex_core::db::edges_ops::list_active_edges;
     use cortex_core::db::nodes::list_pending_hitl_mutations;
     use cortex_core::db::revoked::resolve_superseded_by_map;

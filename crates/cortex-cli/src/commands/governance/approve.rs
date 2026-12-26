@@ -29,16 +29,39 @@ use crate::ipc::is_namespace_within_boundary;
 use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::HumanTty;
 use crate::tui::{escape_for_terminal_review, sanitize_terminal_text};
-use cortex_core::db::apply_promotion_outcome_to_rcu;
 use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_namespace_and_uid};
 use cortex_core::db::SqlitePool;
 use cortex_core::{MaintainersRegistry, Sensitivity};
 use serde_json::json;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const CANONICAL_LOCAL_TTY_REVIEWER: &str = "local_human_tty";
+
+fn finalize_approved_db_and_snapshot(
+    db_handle: crate::commands::common::LocalCliSqliteHandle,
+    explicit_db: Option<PathBuf>,
+    ws: &Path,
+    needs_embed_snapshot: bool,
+) {
+    let is_default_db = db_handle.is_default_db;
+    if needs_embed_snapshot {
+        if let Ok(conn) = db_handle.pool.acquire() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        drop(db_handle);
+        if let Ok(eng) = open_local_cli_engine(explicit_db) {
+            let _ = eng.persist_snapshot();
+        }
+        if is_default_db {
+            crate::commands::adr_cmd::notify_running_daemon_wal_sync(ws);
+        }
+    } else {
+        db_handle.checkpoint_and_notify_daemon(ws);
+    }
+}
 
 pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<usize>) -> ExitCode {
     let tty_target = match args
@@ -303,11 +326,15 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             }
         };
 
-    let engine = match open_local_cli_engine(args.db) {
-        Ok(eng) => eng,
+    let db_handle = match crate::commands::common::open_local_cli_sqlite_only(args.db.clone()) {
+        Ok(h) => h,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            return ExitCode::from(if e.contains("POLICY_TAMPER_DETECTED") {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::SandboxUnavailable
+            });
         }
     };
 
@@ -399,7 +426,7 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             .filter(|s| !s.is_empty())
     });
 
-    let mut conn = match engine.cortex_pool().acquire() {
+    let mut conn = match db_handle.pool.acquire() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("failed acquiring DB connection: {e}");
@@ -435,6 +462,8 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             missing_roles,
         }) => {
             let events_db = resolve_events_db_path_for_conn(&conn);
+            drop(conn);
+            db_handle.checkpoint_and_notify_daemon(&ws);
             if let Err(msg) = append_governance_audit_entry(
                 events_db.as_deref(),
                 &effective_reviewer,
@@ -456,21 +485,18 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
             if args.json {
-                println!(
-                    "{}",
-                    json!({
-                        "status": "quorum_pending",
-                        "mutation_id": args.mutation_id,
-                        "action": pre_row.requested_action,
-                        "uid": pre_row.target_uid,
-                        "reviewer": effective_reviewer,
-                        "approvals": approvals,
-                        "required_quorum": required_quorum,
-                        "missing_roles": missing_roles,
-                        "verification_channel": approval_channel,
-                        "supersedes_uid": effective_supersedes,
-                    })
-                );
+                crate::fmt::print_json(&json!({
+                    "status": "quorum_pending",
+                    "mutation_id": args.mutation_id,
+                    "action": pre_row.requested_action,
+                    "uid": pre_row.target_uid,
+                    "reviewer": effective_reviewer,
+                    "approvals": approvals,
+                    "required_quorum": required_quorum,
+                    "missing_roles": missing_roles,
+                    "verification_channel": approval_channel,
+                    "supersedes_uid": effective_supersedes,
+                }));
             } else {
                 if missing_roles.is_empty() {
                     println!(
@@ -505,31 +531,10 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             idempotent_replay,
         }) => {
             let events_db = resolve_events_db_path_for_conn(&conn);
-            match pre_row.requested_action.as_str() {
-                "PROMOTE_TEACH_RULE" => {
-                    if let Some(ref po) = promotion_outcome {
-                        let _ = apply_promotion_outcome_to_rcu(
-                            Some(&conn),
-                            engine.rcu(),
-                            engine.embedder().as_ref(),
-                            po,
-                        );
-                    }
-                }
-                "DEPRECATE" | "ARCHIVE" => {
-                    let _ = engine.rcu().mark_deprecated_in_namespace(
-                        Some(&conn),
-                        &rec.namespace,
-                        &rec.uid,
-                        rec.rowid_id,
-                        rec.wal_seq.max(0) as u64,
-                        &apply_ts,
-                    );
-                }
-                _ => {}
-            }
             drop(conn);
-            let _ = engine.persist_snapshot();
+            let needs_embed =
+                !idempotent_replay && pre_row.requested_action == "PROMOTE_TEACH_RULE";
+            finalize_approved_db_and_snapshot(db_handle, args.db, &ws, needs_embed);
             let superseded_uid = promotion_outcome
                 .as_ref()
                 .and_then(|po| po.superseded_node.as_ref())
@@ -586,25 +591,22 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                 );
             }
             if args.json {
-                println!(
-                    "{}",
-                    json!({
-                        "status": "approved",
-                        "mutation_id": args.mutation_id,
-                        "action": pre_row.requested_action,
-                        "uid": rec.uid,
-                        "reviewer": effective_reviewer,
-                        "approvals": approvals,
-                        "required_quorum": required_quorum,
-                        "epistemic_status": rec.epistemic_status.as_str(),
-                        "sensitivity": rec.sensitivity.as_str(),
-                        "stage_status": rec.stage_status.as_str(),
-                        "verification_channel": approval_channel,
-                        "supersedes_uid": recorded_supersedes,
-                        "supersedes_edge_id": supersedes_edge_id,
+                crate::fmt::print_json(&json!({
+                    "status": "approved",
+                    "mutation_id": args.mutation_id,
+                    "action": pre_row.requested_action,
+                    "uid": rec.uid,
+                    "reviewer": effective_reviewer,
+                    "approvals": approvals,
+                    "required_quorum": required_quorum,
+                    "epistemic_status": rec.epistemic_status.as_str(),
+                    "sensitivity": rec.sensitivity.as_str(),
+                    "stage_status": rec.stage_status.as_str(),
+                    "verification_channel": approval_channel,
+                    "supersedes_uid": recorded_supersedes,
+                    "supersedes_edge_id": supersedes_edge_id,
                         "idempotent": idempotent_replay,
-                    })
-                );
+                    }));
             } else {
                 let sup_suffix = recorded_supersedes
                     .map(|s| format!(", supersedes={}", sanitize_terminal_text(s)))

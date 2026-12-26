@@ -74,17 +74,14 @@ alwaysApply: false
 
 pub const RULE_AUTHORING_SKILL_MD: &str = r#"---
 name: cortex-rule-authoring
-description: Safe workflow for authoring, acceptance-testing, and linting CORTEX-OS ast-grep policy rules using cortex synthesize-rule --no-stage and cortex rules lint without inline suppressions.
+description: Safe workflow for staging standing rules via MCP cortex_teach_rule and linting .cortex/rules/*.yml via read-only cortex rules lint without inline suppressions.
 ---
 
-# CORTEX-OS AST Policy Rule Authoring
+# CORTEX-OS Rule Authoring & Linting
 
-## 1. Synthesize & Acceptance-Test Without Mutating State
-- Generate and validate candidate rules with blind dual-agent fixtures (`must_catch` + `must_pass`) before touching `.cortex/rules/`:
-  ```sh
-  cortex synthesize-rule --no-stage --lang typescript --title "<TITLE>" --body "<NORM>"
-  ```
-- Every rule must include at least one concrete `must_catch` violation fixture and non-trivial `must_pass` safe patterns so false positives stay `< 5%`.
+## 1. Stage Standing Rules via MCP (`PROVISIONAL`)
+- Stage standing workspace norms in any language through the MCP tool `cortex_teach_rule` (`title`, `body`, optional `reversibility`, `supersedes_uid`, `polarity_hint`).
+- Share the returned `mutation_id` so a human can review and promote it in `/dev/tty` via `cortex approve <ID>` (add `--sensitivity shareable` for cloud recall). Never claim `HUMAN_VERIFIED`.
 
 ## 2. Lint Rules Statically
 - Validate YAML syntax, schema fields (`id`, `language`, `severity`, `message`, `rule`), and non-empty patterns before committing:
@@ -93,7 +90,7 @@ description: Safe workflow for authoring, acceptance-testing, and linting CORTEX
   ```
 
 ## 3. Human `/dev/tty` Approval Gate
-- Staging a rule into `.cortex/rules/` requires an explicit human terminal without `CORTEX_ORIGIN_TRACE_ID` (`SelfCorroborationForbidden`).
+- Promoting rules (`cortex approve`) or running `cortex synthesize-rule` requires an explicit human terminal without `CORTEX_ORIGIN_TRACE_ID` (`SelfCorroborationForbidden`).
 - Never insert inline suppression workarounds (`EXIT 79` / `80`); fix the underlying AST pattern or source code cleanly.
 "#;
 
@@ -631,8 +628,7 @@ pub const fn render_cursor_adr_mdc() -> &'static str {
     CURSOR_ADR_MDC
 }
 
-/// Render progressive-disclosure `SKILL.md` for safe AST rule authoring (`cortex synthesize-rule --no-stage`
-/// & `cortex rules lint`).
+/// Render progressive-disclosure `SKILL.md` for safe rule authoring (`cortex_teach_rule` & `cortex rules lint`).
 pub const fn render_rule_authoring_skill_md() -> &'static str {
     RULE_AUTHORING_SKILL_MD
 }

@@ -10,10 +10,10 @@ use super::process::{enforce_ci_ephemeral_gate, recommended_node_options};
 use super::worktree::sync_dir_nofollow;
 use crate::exit_codes::EXIT_OK;
 use crate::ipc::{RunScipRequest, RunScipResponse};
+use cortex_core::db::SqlitePool;
 use cortex_core::{
-    CortexEngine, check_lockfiles_changed, ensure_workspace_scip_cache_dirs,
-    prune_scip_cache_with_limits, record_cached_lockfiles_digest, scan_directory_bytes,
-    validate_scip_relative_path,
+    check_lockfiles_changed, ensure_workspace_scip_cache_dirs, prune_scip_cache_with_limits,
+    record_cached_lockfiles_digest, scan_directory_bytes, scip_prune, validate_scip_relative_path,
 };
 use std::fs;
 use std::io;
@@ -23,7 +23,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub struct ScipPipelineContext<'a> {
-    pub engine: &'a CortexEngine,
+    pub code_pool: &'a SqlitePool,
     pub namespace: &'a str,
     pub sensitivity: cortex_core::Sensitivity,
     pub workspace_root: &'a Path,
@@ -121,15 +121,7 @@ fn execute_scip_leader(
         let verified_scip_path =
             verify_scip_regular_file_within_root(&full_scip_path, canon_workspace)
                 .map_err(|e| format!("PermissionDenied: {e}"))?;
-        let summary = ctx
-            .engine
-            .ingest_scip_file_for_namespace(
-                ctx.namespace,
-                ctx.sensitivity,
-                &verified_scip_path,
-                &commit_sha,
-                ctx.now_iso,
-            )
+        let summary = ingest_scip_into_code_pool(ctx, &verified_scip_path, &commit_sha, false)
             .map_err(|e| format!("SCIP ingestion failed: {e}"))?;
         let cache_bytes_after =
             scan_directory_bytes(&cache_root).unwrap_or(prune_report.final_bytes);
@@ -262,14 +254,8 @@ fn execute_scip_leader(
                 }
             };
             let prune_absent_files = req.custom_cmd.is_none();
-            let ingest_res = ctx.engine.ingest_scip_file_for_namespace_with_prune(
-                ctx.namespace,
-                ctx.sensitivity,
-                &verified_out,
-                &commit_sha,
-                ctx.now_iso,
-                prune_absent_files,
-            );
+            let ingest_res =
+                ingest_scip_into_code_pool(ctx, &verified_out, &commit_sha, prune_absent_files);
             dirs.cleanup_ephemeral_tmp();
             let summary = ingest_res.map_err(|e| format!("SCIP output ingestion rejected: {e}"))?;
             ingested_symbols = summary.symbols_upserted;
@@ -295,6 +281,24 @@ fn execute_scip_leader(
             "SCIP sandbox completed (staged_files={copied_files}, symbols={ingested_symbols}, relations={ingested_relations})"
         ),
     })
+}
+
+fn ingest_scip_into_code_pool(
+    ctx: &ScipPipelineContext<'_>,
+    scip_path: &Path,
+    commit_sha: &str,
+    prune_absent_files: bool,
+) -> Result<cortex_core::ScipIngestSummary, cortex_core::ScipIngestError> {
+    let conn = ctx.code_pool.acquire()?;
+    scip_prune::ingest_scip_file_nofollow_for_namespace_with_prune(
+        &conn,
+        ctx.namespace,
+        ctx.sensitivity,
+        scip_path,
+        commit_sha,
+        ctx.now_iso,
+        prune_absent_files,
+    )
 }
 
 /// Fail closed when a default (non-custom) SCIP indexer exits `0` without writing `index.scip`.

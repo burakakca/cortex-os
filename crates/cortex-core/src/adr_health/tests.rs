@@ -2884,6 +2884,7 @@ fn scip_lookup_cache_propagates_interrupt_without_caching_false_and_aborts_adr_h
             .expect("ws ctx");
     let parsed_md = parse_markdown_adr(&adr_md).expect("parse adr");
     let parsed_adrs = vec![ParsedLocalAdr {
+        raw_file_idx: None,
         rel_path: adr_rel.to_string(),
         uid: "ADR-20261225-AA11BB".to_string(),
         title: "SCIP Abort Honesty".to_string(),
@@ -3094,5 +3095,96 @@ fn scip_lookup_cache_propagates_interrupt_without_caching_false_and_aborts_adr_h
     }
 
     drop(pool);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn tracked_files_index_handles_case_collisions_braces_and_preserves_nofollow_disk_checks() {
+    let ws = std::env::temp_dir().join(format!(
+        "cortex-tracked-index-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/live.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(ws.join("src/target.rs"), "pub fn target() {}\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ws.join("src/target.rs"), ws.join("src/link.rs")).unwrap();
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+
+    // Case-colliding tracked paths (`src/Foo.rs` and `src/foo.rs`) must BOTH match a literal glob,
+    // brace expansion `src/{Foo.rs,foo.rs}` must deduplicate matched indices, and trailing slashes
+    // must normalize identically.
+    let mut tracked: Vec<String> = vec![
+        "src/Foo.rs".to_string(),
+        "src/foo.rs".to_string(),
+        "src/live.rs".to_string(),
+        "src/deleted_unstaged.rs".to_string(),
+        "src/link.rs".to_string(),
+        "a/b/file.rs".to_string(),
+        "a/c".to_string(),
+        "src/αΣ/x.rs".to_string(),
+    ];
+    for i in 0..20 {
+        tracked.push(format!("pkg/other_{i:02}.rs"));
+    }
+    let index = super::glob_hygiene::TrackedFilesIndex::build(&tracked);
+
+    // Greek Final_Sigma (`Σ` at end of segment) must fold identically to `glob_matches_path`.
+    let sigma_hits = index.matched_indices_for_adr(&["src/ασ/x.rs".to_string()], &[]);
+    assert!(
+        sigma_hits.contains(&7),
+        "Greek Final_Sigma literal lookup must match `glob_matches_path` semantics: {sigma_hits:?}"
+    );
+
+    // Literal glob `src/foo.rs` matches both `src/Foo.rs` and `src/foo.rs` (2 distinct indices).
+    let fanout = super::glob_hygiene::evaluate_glob_fanout_indexed(
+        &["src/{Foo.rs,foo.rs}".to_string()],
+        &[],
+        &index,
+    );
+    assert!(
+        fanout.is_none(),
+        "2/27 files must stay well below broad-glob threshold"
+    );
+
+    // Verify `matched_indices_for_adr` returns both case-colliding entries without double counting.
+    let matched = index.matched_indices_for_adr(&["src/{Foo.rs,foo.rs}".to_string()], &[]);
+    assert_eq!(matched.len(), 2, "both case-colliding tracked entries must match: {matched:?}");
+    assert!(matched.contains(&0) && matched.contains(&1));
+
+    // Trailing-slash brace literal `a/{b/,c}` matches `a/c`.
+    let brace_hits = index.matched_indices_for_adr(&["a/{b/,c}".to_string()], &[]);
+    assert!(brace_hits.contains(&6), "expected literal `a/c` match: {brace_hits:?}");
+
+    // `find_dead_path_globs_indexed` MUST still inspect the filesystem with `O_NOFOLLOW`:
+    // `src/deleted_unstaged.rs` is in `tracked_files` but absent on disk, and `src/link.rs` is a
+    // symlink on Unix — both must be reported dead while `src/live.rs` passes.
+    let dead = super::glob_hygiene::find_dead_path_globs_indexed(
+        &[
+            "src/live.rs".to_string(),
+            "src/deleted_unstaged.rs".to_string(),
+            #[cfg(unix)]
+            "src/link.rs".to_string(),
+        ],
+        &[],
+        &index,
+        &canon_ws,
+        current_euid_for_test(),
+    );
+    assert!(
+        !dead.contains("src/live.rs"),
+        "existing regular file must not be flagged dead: {dead:?}"
+    );
+    assert!(
+        dead.contains("src/deleted_unstaged.rs"),
+        "unstaged deleted literal file must still be flagged dead via disk check: {dead:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        dead.contains("src/link.rs"),
+        "symlink literal must still be flagged dead via O_NOFOLLOW disk check: {dead:?}"
+    );
+
     let _ = fs::remove_dir_all(&ws);
 }

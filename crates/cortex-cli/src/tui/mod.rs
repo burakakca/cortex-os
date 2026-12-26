@@ -23,10 +23,9 @@ use cortex_core::db::nodes::{
     deprecate_node_in_namespace, get_hitl_mutation_row, get_node_by_namespace_and_uid,
 };
 use cortex_core::db::{
-    apply_promotion_outcome_to_rcu, approve_hitl_mutation, count_hitl_approvals_for_mutation,
-    list_hitl_approvals_for_mutation, promote_teach_rule_in_tx, record_hitl_approval,
-    reject_hitl_mutation_in_namespace, validate_supersedes_target_for_node_type_in_namespace,
-    PromoteTeachRuleRequest,
+    approve_hitl_mutation, count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation,
+    promote_teach_rule_in_tx, record_hitl_approval, reject_hitl_mutation_in_namespace,
+    validate_supersedes_target_for_node_type_in_namespace, PromoteTeachRuleRequest,
 };
 use cortex_core::{
     GovernanceVerdict, MaintainersRegistry, NodeRecord, PolicyLockfile, Sensitivity,
@@ -104,6 +103,33 @@ pub(crate) fn evaluate_tui_hitl_verdict(
     ))
 }
 
+fn finalize_tui_sqlite_mutation(
+    db_handle: crate::commands::common::LocalCliSqliteHandle,
+    cortex_db: &Path,
+    workspace_root: Option<&Path>,
+    needs_embed_snapshot: bool,
+) {
+    let is_default_db = db_handle.is_default_db;
+    if needs_embed_snapshot {
+        if let Ok(conn) = db_handle.pool.acquire() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        drop(db_handle);
+        if let Ok(eng) = open_local_cli_engine(Some(cortex_db.to_path_buf())) {
+            let _ = eng.persist_snapshot();
+        }
+        if is_default_db
+            && let Some(ws) = workspace_root
+        {
+            crate::commands::adr_cmd::notify_running_daemon_wal_sync(ws);
+        }
+    } else if let Some(ws) = workspace_root {
+        db_handle.checkpoint_and_notify_daemon(ws);
+    } else if let Ok(conn) = db_handle.pool.acquire() {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+}
+
 fn handle_interactive_hitl_approve(
     cortex_db: &Path,
     workspace_root: Option<&Path>,
@@ -111,15 +137,16 @@ fn handle_interactive_hitl_approve(
 ) -> Result<String, String> {
     ensure_human_non_subagent_process("cortex tui approve")?;
     let (policy_lock_opt, registry_opt) = load_tui_workspace_governance(workspace_root)?;
-    let engine = open_local_cli_engine(Some(cortex_db.to_path_buf()))?;
+    let db_handle =
+        crate::commands::common::open_local_cli_sqlite_only(Some(cortex_db.to_path_buf()))?;
 
     // Inspect target node and enforce `ADR-0004` Section 3 uniform invariant BEFORE prompting
     // for an unsigned `/dev/tty` PIN: whenever `_genesis/maintainers.toml` is present (even at
     // quorum 1!) or `policy.lock.json` requires quorum > 1, unsigned TUI approval is refused.
     let trust_utc = monotonic_iso8601_utc();
     let (pre_row, pre_node, pre_sup_node) = {
-        let conn = engine
-            .cortex_pool()
+        let conn = db_handle
+            .pool
             .acquire()
             .map_err(|e| format!("sqlite acquire failed: {e}"))?;
         let Some(row) = get_hitl_mutation_row(&conn, mutation_id).ok().flatten() else {
@@ -262,8 +289,8 @@ fn handle_interactive_hitl_approve(
     let channel = HumanTty::acquire_for_db("cortex tui approve", Some(cortex_db))?
         .confirm_with_context("cortex tui approve", &tty_target, &evidence)?;
 
-    let mut conn = engine
-        .cortex_pool()
+    let mut conn = db_handle
+        .pool
         .acquire()
         .map_err(|e| format!("sqlite acquire failed: {e}"))?;
     let tx = conn
@@ -412,25 +439,14 @@ fn handle_interactive_hitl_approve(
     };
     tx.commit().map_err(|e| format!("sqlite commit failed: {e}"))?;
 
-    if let Some(ref po) = promotion_outcome {
-        let _ = apply_promotion_outcome_to_rcu(
-            Some(&conn),
-            engine.rcu(),
-            engine.embedder().as_ref(),
-            po,
-        );
-    } else if action_raw == "DEPRECATE" {
-        let _ = engine.rcu().mark_deprecated_in_namespace(
-            Some(&conn),
-            &updated.namespace,
-            &updated.uid,
-            updated.rowid_id,
-            updated.wal_seq.max(0) as u64,
-            &now_iso,
-        );
-    }
     let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
-    let _ = engine.persist_snapshot();
+    drop(conn);
+    finalize_tui_sqlite_mutation(
+        db_handle,
+        cortex_db,
+        workspace_root,
+        promotion_outcome.is_some(),
+    );
     crate::commands::governance::append_governance_audit_entry(
         events_db.as_deref(),
         "local_human_tty",
@@ -456,12 +472,13 @@ fn handle_interactive_hitl_reject(
 ) -> Result<String, String> {
     ensure_human_non_subagent_process("cortex tui reject")?;
     let (policy_lock_opt, registry_opt) = load_tui_workspace_governance(workspace_root)?;
-    let engine = open_local_cli_engine(Some(cortex_db.to_path_buf()))?;
+    let db_handle =
+        crate::commands::common::open_local_cli_sqlite_only(Some(cortex_db.to_path_buf()))?;
     let trust_utc = monotonic_iso8601_utc();
 
     let (target_uid, target_ns) = {
-        let conn = engine
-            .cortex_pool()
+        let conn = db_handle
+            .pool
             .acquire()
             .map_err(|e| format!("sqlite acquire failed: {e}"))?;
         let Some(row) = get_hitl_mutation_row(&conn, mutation_id).ok().flatten() else {
@@ -520,8 +537,8 @@ fn handle_interactive_hitl_reject(
         Some(cortex_db),
         false,
     )?;
-    let conn = engine
-        .cortex_pool()
+    let conn = db_handle
+        .pool
         .acquire()
         .map_err(|e| format!("sqlite acquire failed: {e}"))?;
     let now_iso = monotonic_iso8601_utc();
@@ -535,6 +552,8 @@ fn handle_interactive_hitl_reject(
     .map_err(|e| e.to_string())?;
     if changed {
         let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
+        drop(conn);
+        finalize_tui_sqlite_mutation(db_handle, cortex_db, workspace_root, false);
         crate::commands::governance::append_governance_audit_entry(
             events_db.as_deref(),
             "local_human_tty",

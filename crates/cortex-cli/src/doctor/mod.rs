@@ -223,7 +223,7 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
                 detail: "no policy.lock.json present (unlocked workspace defaults active: external_host_policy=hands_off, git_local_write_policy=workspace_allowed; Tier 1 kernel/auth/OS trust & Tier 2B secrets strictly enforced; customize via `/dev/tty` `cortex policy`)"
                     .to_string(),
                 remediation: Some(
-                    "Optional: seal governance files and policy floors into `policy.lock.json` via `/dev/tty` `cortex policy reseal` or `cortex init --write-policy-lock`."
+                    "Optional: seal governance files and policy floors into `policy.lock.json` via `/dev/tty` `cortex init --write-policy-lock` or `cortex policy protect add <GLOB> --tier <1|2a>`."
                         .to_string(),
                 ),
             });

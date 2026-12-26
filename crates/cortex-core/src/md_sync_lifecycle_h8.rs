@@ -29,7 +29,7 @@ use std::path::Path;
 #[allow(clippy::too_many_arguments)]
 pub fn apply_verified_lifecycle_veto_h8(
     conn: &mut Connection,
-    rcu: &RcuIndex,
+    rcu: Option<&RcuIndex>,
     namespace: &str,
     uid: &str,
     title: &str,
@@ -225,15 +225,9 @@ pub fn apply_verified_lifecycle_veto_h8(
     )?;
     tx.commit()?;
 
-    apply_deprecated_rcu_updates(
-        conn,
-        rcu,
-        &current,
-        link_res.new_edge,
-        dep_ams,
-        &dep_conflicts,
-        meta_opt.as_ref(),
-    )?;
+    if let Some(rcu_idx) = rcu {
+        apply_deprecated_rcu_updates(conn, rcu_idx, &current, link_res.new_edge, dep_ams, &dep_conflicts, meta_opt.as_ref())?;
+    }
 
     if did_transition && let Some(audit_path) = audit_ledger_path {
         let ledger = AuditLedgerStore::open(audit_path)?;

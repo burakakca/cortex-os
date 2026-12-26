@@ -25,7 +25,9 @@ use super::adr_review_import::{
 use super::adr_review_lifecycle_card::{AdrReviewCardInput, build_adr_review_card_lines};
 use super::common::{compute_workspace_namespace_readonly, resolve_workspace_or_cwd};
 use super::governance::ensure_registry_has_active_maintainers;
-use super::governance::lifecycle_sig::sign_and_audit_lifecycle_entry;
+use super::governance::lifecycle_sig::{
+    preflight_team_lifecycle_signing, sign_and_audit_lifecycle_entry,
+};
 use crate::adr::read_regular_file_nofollow;
 use crate::cli::AdrRevocationKindArg;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -38,11 +40,11 @@ use cortex_core::adr_lifecycle::{
 };
 use cortex_core::ipc_auth::constant_time_eq;
 use cortex_core::{
-    Constitution, EpistemicStatus, MaintainersRegistry, NodeType, Sensitivity, StageStatus,
-    effective_quorum_floor, is_valid_adr_uid, verify_policy_lock_nofollow,
+    Constitution, EpistemicStatus, MaintainersRegistry, NodeType, PolicyLockfile, Sensitivity,
+    StageStatus, effective_quorum_floor, is_valid_adr_uid, verify_policy_lock_nofollow,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +225,157 @@ fn resolve_and_validate_mode(params: &AdrReviewParams) -> Result<ReviewMode, (Ca
         }
     }
     Ok(mode)
+}
+
+struct PreparedTeamSignPlan<'a> {
+    signer_id: &'a str,
+    key_path: &'a Path,
+    owned_scope: super::governance::sig_verify::OwnedDecisionScopeTarget,
+    projected_awaiting_co_signers: bool,
+    projected_required_quorum: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_pre_pin_team_signing<'a>(
+    reg: &MaintainersRegistry,
+    policy_lock_opt: Option<&PolicyLockfile>,
+    ledger_id: &str,
+    uid: &str,
+    next_entry: &cortex_core::adr_lifecycle::AdrLifecycleEntry,
+    backing_opt: Option<&super::adr_review_helpers::BackingAdrRecord>,
+    ro_node_opt: Option<&cortex_core::NodeRecord>,
+    git_vetoers: &BTreeSet<String>,
+    eligible_for_git_ledger: bool,
+    signer_opt: Option<&'a str>,
+    sign_key_opt: Option<&'a Path>,
+    now_iso: &str,
+) -> Result<PreparedTeamSignPlan<'a>, (CanonicalExitCode, String)> {
+    let signer_id = signer_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            tamper_err(
+                "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` is active; provide `--signer <ID> --sign-key <KEY>`",
+            )
+        })?;
+    let key_path = sign_key_opt.ok_or_else(|| {
+        tamper_err(
+            "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` is active; provide `--sign-key <KEY_PATH>`",
+        )
+    })?;
+    let owned_scope = if let Some(b) = backing_opt {
+        super::governance::sig_verify::OwnedDecisionScopeTarget {
+            path_globs: b.path_globs.clone(),
+            risk_tags: b.risk_tags.clone(),
+            is_high_risk: b.is_high_risk,
+            is_constitutional: b.is_constitutional,
+        }
+    } else if let Some(n) = ro_node_opt {
+        node_scope_for_adr_governance(n)
+    } else {
+        super::governance::sig_verify::OwnedDecisionScopeTarget::default()
+    };
+    let pre = preflight_team_lifecycle_signing(
+        reg,
+        policy_lock_opt,
+        ledger_id,
+        uid,
+        next_entry,
+        &owned_scope.as_target(),
+        git_vetoers,
+        eligible_for_git_ledger,
+        signer_id,
+        key_path,
+        now_iso,
+    )
+    .map_err(|msg| {
+        if msg.contains("already signed") {
+            usage_err(msg)
+        } else {
+            tamper_err(msg)
+        }
+    })?;
+    Ok(PreparedTeamSignPlan {
+        signer_id,
+        key_path,
+        owned_scope,
+        projected_awaiting_co_signers: pre.projected_awaiting_co_signers,
+        projected_required_quorum: pre.projected_required_quorum,
+    })
+}
+
+struct FinalizedTeamSigning {
+    awaiting_co_signers: bool,
+    verified_team_signers: Vec<(String, Option<String>)>,
+    required_quorum: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_post_pin_team_signing(
+    reg: &MaintainersRegistry,
+    policy_lock_opt: Option<&PolicyLockfile>,
+    ledger_id: &str,
+    uid: &str,
+    next_entry: &mut cortex_core::adr_lifecycle::AdrLifecycleEntry,
+    bound_digest: &str,
+    target_scope: &cortex_core::DecisionScopeTarget<'_>,
+    git_vetoers: &BTreeSet<String>,
+    eligible_for_git_ledger: bool,
+    signer_id: &str,
+    key_path: &Path,
+    now_iso: &str,
+) -> Result<FinalizedTeamSigning, (CanonicalExitCode, String)> {
+    let sign_out = sign_and_audit_lifecycle_entry(
+        reg,
+        policy_lock_opt,
+        ledger_id,
+        uid,
+        next_entry,
+        bound_digest,
+        target_scope,
+        git_vetoers,
+        signer_id,
+        key_path,
+        now_iso,
+    )
+    .map_err(|msg| {
+        if msg.contains("already signed") {
+            usage_err(msg)
+        } else {
+            tamper_err(msg)
+        }
+    })?;
+    next_entry.signatures.push(sign_out.signature);
+    let required_quorum = sign_out.audit.effective_policy.effective_min_quorum;
+    let verified_team_signers = sign_out
+        .audit
+        .verified_approvers
+        .iter()
+        .map(|approver| {
+            let sig = next_entry
+                .signatures
+                .iter()
+                .find(|s| s.signer == *approver)
+                .map(|s| s.sig.clone());
+            (approver.clone(), sig)
+        })
+        .collect();
+    let awaiting_co_signers = !sign_out.audit.verdict.is_approved();
+    if awaiting_co_signers
+        && !(eligible_for_git_ledger && !sign_out.audit.verified_approvers.is_empty())
+    {
+        return Err(tamper_err(format!(
+            "POLICY_TAMPER_DETECTED: lifecycle review for `{uid}` did not meet required quorum ({}/{}): {}",
+            sign_out.audit.verified_approvers.len(),
+            required_quorum,
+            sign_out.audit.verdict.reason().unwrap_or("denied")
+        )));
+    }
+    Ok(FinalizedTeamSigning {
+        awaiting_co_signers,
+        verified_team_signers,
+        required_quorum,
+    })
 }
 
 fn run_adr_review_verified<F>(
@@ -511,86 +664,35 @@ where
         now_iso: &now_iso,
     })?;
 
-    // Team signing & quorum check OR solo lock floor check BEFORE PIN!
+    // Pre-PIN team preflight (zero `ssh-keygen -Y sign` before review card & `/dev/tty` PIN)
+    // or solo policy.lock quorum floor check.
     let mut awaiting_co_signers = false;
     let mut verified_team_signers: Vec<(String, Option<String>)> = Vec::new();
     let mut required_quorum = 1usize;
+    let empty_vetoers = BTreeSet::new();
+    let git_vetoers = backing_opt
+        .as_ref()
+        .map(|b| &b.git_vetoers)
+        .unwrap_or(&empty_vetoers);
 
-    if let Some(reg) = reg_opt.as_ref() {
-        let signer_id = params
-            .signer
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                tamper_err(
-                    "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` is active; provide `--signer <ID> --sign-key <KEY>`",
-                )
-            })?;
-        let key_path = params.sign_key.as_deref().ok_or_else(|| {
-            tamper_err(
-                "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` is active; provide `--sign-key <KEY_PATH>`",
-            )
-        })?;
-        let owned_scope = if let Some(ref b) = backing_opt {
-            super::governance::sig_verify::OwnedDecisionScopeTarget {
-                path_globs: b.path_globs.clone(),
-                risk_tags: b.risk_tags.clone(),
-                is_high_risk: b.is_high_risk,
-                is_constitutional: b.is_constitutional,
-            }
-        } else if let Some(n) = ro_node_opt {
-            node_scope_for_adr_governance(n)
-        } else {
-            super::governance::sig_verify::OwnedDecisionScopeTarget::default()
-        };
-        let empty_vetoers = BTreeSet::new();
-        let git_vetoers = backing_opt
-            .as_ref()
-            .map(|b| &b.git_vetoers)
-            .unwrap_or(&empty_vetoers);
-        let sign_out = sign_and_audit_lifecycle_entry(
+    let team_sign_plan = if let Some(reg) = reg_opt.as_ref() {
+        let plan = prepare_pre_pin_team_signing(
             reg,
             policy_lock_opt.as_ref(),
             &ledger.ledger_id,
             &uid,
             &next_entry,
-            &bound_digest,
-            &owned_scope.as_target(),
+            backing_opt.as_ref(),
+            ro_node_opt,
             git_vetoers,
-            signer_id,
-            key_path,
+            eligible_for_git_ledger,
+            params.signer.as_deref(),
+            params.sign_key.as_deref(),
             &now_iso,
-        )
-        .map_err(|msg| {
-            if msg.contains("already signed") {
-                usage_err(msg)
-            } else {
-                tamper_err(msg)
-            }
-        })?;
-        next_entry.signatures.push(sign_out.signature);
-        required_quorum = sign_out.audit.effective_policy.effective_min_quorum;
-        for approver in &sign_out.audit.verified_approvers {
-            let sig = next_entry
-                .signatures
-                .iter()
-                .find(|s| s.signer == *approver)
-                .map(|s| s.sig.clone());
-            verified_team_signers.push((approver.clone(), sig));
-        }
-        if !sign_out.audit.verdict.is_approved() {
-            if eligible_for_git_ledger && !sign_out.audit.verified_approvers.is_empty() {
-                awaiting_co_signers = true;
-            } else {
-                return Err(tamper_err(format!(
-                    "POLICY_TAMPER_DETECTED: lifecycle review for `{uid}` did not meet required quorum ({}/{}): {}",
-                    sign_out.audit.verified_approvers.len(),
-                    required_quorum,
-                    sign_out.audit.verdict.reason().unwrap_or("denied")
-                )));
-            }
-        }
+        )?;
+        awaiting_co_signers = plan.projected_awaiting_co_signers;
+        required_quorum = plan.projected_required_quorum;
+        Some(plan)
     } else {
         let is_hr = backing_opt
             .as_ref()
@@ -606,13 +708,15 @@ where
                 "POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {lock_floor} > 1 but `_genesis/maintainers.toml` is absent"
             )));
         }
-    }
+        None
+    };
 
     if eligible_for_git_ledger {
         preflight_ledger_and_solo_pin(&ws, reg_opt.is_some(), cortex_home.as_deref())?;
     }
 
-    let will_sync_db = !awaiting_co_signers && !stateless_cosign;
+    let projected_awaiting_co_signers = awaiting_co_signers;
+    let will_sync_db = !projected_awaiting_co_signers && !stateless_cosign;
     let card_title = backing_opt
         .as_ref()
         .map(|b| b.title.as_str())
@@ -634,11 +738,12 @@ where
         signer: params.signer.as_deref(),
         is_team_mode: reg_opt.is_some(),
         will_sync_db,
+        projected_required_quorum: projected_awaiting_co_signers.then_some(required_quorum),
     });
     let verified_channel = confirm_tty(&target_summary, &review_card).map_err(tamper_err)?;
 
-    // Post-PIN TOCTOU re-verification.
-    if stateless_cosign || awaiting_co_signers {
+    // Post-PIN TOCTOU re-verification strictly BEFORE invoking `ssh-keygen -Y sign`.
+    if stateless_cosign || projected_awaiting_co_signers {
         verify_governance_only_post_pin(&ws, &gov_binding)?;
     } else {
         verify_governance_and_db_unchanged_post_pin(&ws, params.explicit_db.as_deref(), &gov_binding)
@@ -660,6 +765,35 @@ where
         }
     }
     verify_ledger_unchanged_post_pin(&ws, pre_ledger_digest)?;
+
+    // Post-PIN team signing (`ssh-keygen -Y sign`) and final quorum audit.
+    if let (Some(reg), Some(plan)) = (reg_opt.as_ref(), team_sign_plan.as_ref()) {
+        let finalized = finalize_post_pin_team_signing(
+            reg,
+            policy_lock_opt.as_ref(),
+            &ledger.ledger_id,
+            &uid,
+            &mut next_entry,
+            &bound_digest,
+            &plan.owned_scope.as_target(),
+            git_vetoers,
+            eligible_for_git_ledger,
+            plan.signer_id,
+            plan.key_path,
+            &now_iso,
+        )?;
+        awaiting_co_signers = finalized.awaiting_co_signers;
+        verified_team_signers = finalized.verified_team_signers;
+        required_quorum = finalized.required_quorum;
+        if !awaiting_co_signers && !stateless_cosign && projected_awaiting_co_signers {
+            verify_governance_and_db_unchanged_post_pin(
+                &ws,
+                params.explicit_db.as_deref(),
+                &gov_binding,
+            )
+            .map_err(tamper_err)?;
+        }
+    }
 
     commit_review_transition(ReviewCommitInput {
         ws: &ws,
@@ -1319,5 +1453,73 @@ mod tests {
         let conn = engine.cortex_pool().acquire().unwrap();
         let n8102_after = get_node_by_namespace_and_uid(&conn, &ns, "ADR-8102").unwrap().unwrap();
         assert_eq!(n8102_after.rev_seq, rev_before, "post-review md_sync must not oscillate H8");
+    }
+
+    #[test]
+    fn team_review_shows_review_card_and_confirms_tty_before_signing_key_invocation() {
+        let dir = TmpDir::new("pin-before-sign");
+        let ws = dir.path().join("ws");
+        let ch = dir.path().join("ch");
+        let db = dir.path().join("cortex.sqlite");
+        fs::create_dir_all(ws.join("docs/adr")).unwrap();
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        init_git(&ws);
+
+        let (alice_kp, alice_pub) = gen_key(dir.path(), "alice");
+        fs::write(
+            ws.join("_genesis/maintainers.toml"),
+            format!(
+                "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 1\n\n[[maintainers]]\nid = \"alice\"\nrole = \"staff\"\npubkey = \"{alice_pub}\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            ws.join("docs/adr/ADR-8201-order.md"),
+            team_signed_adr("ADR-8201", "Pin Before Sign", "## Decision\nRequire PIN first.", &[("alice", &alice_kp)]),
+        )
+        .unwrap();
+
+        // A valid regular file with non-SSH-key contents passes pre-PIN O_NOFOLLOW key validation
+        // but would fail if `ssh-keygen -Y sign` ran before `confirm_tty`.
+        let dummy_key = dir.path().join("dummy_not_a_real_ssh_key");
+        fs::write(&dummy_key, "not-a-valid-openssh-key\n").unwrap();
+
+        let tty_called = std::cell::Cell::new(false);
+        let mut p = base_params(&ws, Some(db.clone()), &ch);
+        p.uid = Some("ADR-8201".into());
+        p.reaffirm = true;
+        p.signer = Some("alice".into());
+        p.sign_key = Some(dummy_key.clone());
+        let res = run_adr_review_verified(p, |_summary, card| {
+            tty_called.set(true);
+            assert!(
+                card.iter().any(|l| l.contains("ADR-8201")),
+                "review card must show target UID before signing: {card:?}"
+            );
+            Err("operator aborted at PIN".to_string())
+        });
+        assert!(
+            tty_called.get(),
+            "confirm_tty must be invoked BEFORE ssh-keygen -Y sign"
+        );
+        let (code, err_msg) = res.expect_err("PIN abort must fail");
+        assert_eq!(code, CanonicalExitCode::PolicyTamperDetected);
+        assert!(err_msg.contains("operator aborted at PIN"), "got: {err_msg}");
+
+        // Unknown signer must still fail in preflight BEFORE prompting `/dev/tty` PIN.
+        let tty_called_bad = std::cell::Cell::new(false);
+        let mut p_bad = base_params(&ws, Some(db), &ch);
+        p_bad.uid = Some("ADR-8201".into());
+        p_bad.reaffirm = true;
+        p_bad.signer = Some("unknown-maintainer".into());
+        p_bad.sign_key = Some(dummy_key);
+        let err_bad = run_adr_review_verified(p_bad, |_, _| {
+            tty_called_bad.set(true);
+            Ok("tty_pin_verified".into())
+        })
+        .expect_err("unknown signer must fail before PIN");
+        assert!(!tty_called_bad.get(), "unknown signer must reject before confirm_tty");
+        assert_eq!(err_bad.0, CanonicalExitCode::PolicyTamperDetected);
     }
 }

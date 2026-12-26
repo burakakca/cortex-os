@@ -147,21 +147,37 @@ pub(super) fn check_db_path_safe(db_path: &Path) -> Result<(), (ExitCode, String
 
 fn emit_consolidate_runtime_error(emit_json: bool, err: &str) -> ExitCode {
     if err.contains("POLICY_TAMPER_DETECTED") {
-        emit_consolidate_error(emit_json, Some("POLICY_TAMPER_DETECTED"), err);
+        emit_consolidate_error(
+            emit_json,
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            err,
+        );
         ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
     } else {
-        emit_consolidate_error(emit_json, None, &format!("cortex consolidate failed: {err}"));
+        emit_consolidate_error(
+            emit_json,
+            CanonicalExitCode::ShallowRepoOrUsage,
+            None,
+            &format!("cortex consolidate failed: {err}"),
+        );
         ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
     }
 }
 
-pub(super) fn emit_consolidate_error(emit_json: bool, error_code: Option<&str>, msg: &str) {
+pub(super) fn emit_consolidate_error(
+    emit_json: bool,
+    exit_code: CanonicalExitCode,
+    error_code: Option<&str>,
+    msg: &str,
+) {
     if emit_json {
-        if let Some(code) = error_code {
-            println!("{}", json!({ "ok": false, "error": code, "message": msg }));
-        } else {
-            println!("{}", json!({ "ok": false, "message": msg }));
-        }
+        let extra = error_code.map(|code| {
+            let mut m = serde_json::Map::new();
+            m.insert("error".to_string(), json!(code));
+            m
+        });
+        crate::fmt::emit_cli_json_error_with_fields(exit_code, error_code, msg, extra);
     } else {
         eprintln!("{msg}");
     }
@@ -326,20 +342,31 @@ fn run_dismiss_shadow_cli(
         Ok(_) => {
             emit_consolidate_error(
                 emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
                 None,
                 "cortex consolidate error: invalid empty --dismiss-shadow candidate ID list",
             );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
         Err(e) => {
-            emit_consolidate_error(emit_json, None, &format!("cortex consolidate error: {e}"));
+            emit_consolidate_error(
+                emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+                None,
+                &format!("cortex consolidate error: {e}"),
+            );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
     let ws = match resolve_workspace_or_cwd(workspace_opt) {
         Ok(w) => w,
         Err(e) => {
-            emit_consolidate_error(emit_json, None, &format!("cortex consolidate error: {e}"));
+            emit_consolidate_error(
+                emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+                None,
+                &format!("cortex consolidate error: {e}"),
+            );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
@@ -350,16 +377,21 @@ fn run_dismiss_shadow_cli(
             .join("cortex.sqlite")
     });
     if let Err((code, msg)) = check_db_path_safe(&db_path) {
-        let err_code = (code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected))
-            .then_some("POLICY_TAMPER_DETECTED");
-        emit_consolidate_error(emit_json, err_code, &msg);
+        let is_tamper = code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        let canon = if is_tamper {
+            CanonicalExitCode::PolicyTamperDetected
+        } else {
+            CanonicalExitCode::ShallowRepoOrUsage
+        };
+        let err_code = is_tamper.then_some("POLICY_TAMPER_DETECTED");
+        emit_consolidate_error(emit_json, canon, err_code, &msg);
         return code;
     }
 
     match execute_dismiss_shadow_for_workspace(&ws, &db_path, &validated_dismiss_ids, now_iso) {
         Ok(rep) => {
             if emit_json {
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                crate::fmt::print_json(&rep);
             } else {
                 print!("{}", format_dismiss_shadow_report(&rep));
             }
@@ -384,6 +416,7 @@ fn run_show_shadow_cli(
     if trimmed_id.is_empty() {
         emit_consolidate_error(
             emit_json,
+            CanonicalExitCode::ShallowRepoOrUsage,
             None,
             "cortex consolidate error: invalid empty --show-shadow candidate ID",
         );
@@ -394,6 +427,7 @@ fn run_show_shadow_cli(
         Err(e) => {
             emit_consolidate_error(
                 emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
                 None,
                 &format!("cortex consolidate error: {e}"),
             );
@@ -405,6 +439,7 @@ fn run_show_shadow_cli(
         Err(e) => {
             emit_consolidate_error(
                 emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
                 None,
                 &format!("cortex consolidate error: {e}"),
             );
@@ -418,9 +453,14 @@ fn run_show_shadow_cli(
             .join("cortex.sqlite")
     });
     if let Err((code, msg)) = check_db_path_safe(&db_path) {
-        let err_code = (code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected))
-            .then_some("POLICY_TAMPER_DETECTED");
-        emit_consolidate_error(emit_json, err_code, &msg);
+        let is_tamper = code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        let canon = if is_tamper {
+            CanonicalExitCode::PolicyTamperDetected
+        } else {
+            CanonicalExitCode::ShallowRepoOrUsage
+        };
+        let err_code = is_tamper.then_some("POLICY_TAMPER_DETECTED");
+        emit_consolidate_error(emit_json, canon, err_code, &msg);
         return code;
     }
 
@@ -430,6 +470,7 @@ fn run_show_shadow_cli(
         Err(e) => {
             emit_consolidate_error(
                 emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
                 None,
                 &format!("cortex consolidate failed: {e}"),
             );
@@ -441,6 +482,7 @@ fn run_show_shadow_cli(
         Err(e) => {
             emit_consolidate_error(
                 emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
                 None,
                 &format!("cortex consolidate failed: {e}"),
             );
@@ -451,7 +493,7 @@ fn run_show_shadow_cli(
         Ok(view) => {
             if emit_json {
                 let payload = json!({ "ok": true, "candidate": view });
-                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                crate::fmt::print_json(&payload);
             } else {
                 print!("{}", format_shadow_candidate_detail(&view));
             }
@@ -515,7 +557,12 @@ pub(super) fn run_consolidate_cli_args_with_context(
     // in subagent sessions ahead of usage checks, DB opens, or model loading.
     if ctx.origin_trace_opt.is_some_and(|v| !v.trim().is_empty()) {
         let msg = "SelfCorroborationForbidden: subagent sessions cannot execute cortex consolidate.";
-        emit_consolidate_error(emit_json, Some("POLICY_TAMPER_DETECTED"), msg);
+        emit_consolidate_error(
+            emit_json,
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            msg,
+        );
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
@@ -528,6 +575,7 @@ pub(super) fn run_consolidate_cli_args_with_context(
         {
             emit_consolidate_error(
                 emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
                 None,
                 "cortex consolidate error: --show-shadow cannot be combined with --stage, --stage-shadow, --dismiss-shadow, --all-shadow, or --threshold",
             );
@@ -551,6 +599,7 @@ pub(super) fn run_consolidate_cli_args_with_context(
         {
             emit_consolidate_error(
                 emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
                 None,
                 "cortex consolidate error: --dismiss-shadow cannot be combined with --stage, --stage-shadow, --all-shadow, or --threshold",
             );
@@ -569,25 +618,40 @@ pub(super) fn run_consolidate_cli_args_with_context(
     let threshold = args.threshold.unwrap_or(DEFAULT_CONSOLIDATE_SIM_THRESHOLD);
     if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
         let msg = format!("invalid similarity_threshold `{threshold}` (expected 0.0..=1.0)");
-        emit_consolidate_error(emit_json, None, &msg);
+        emit_consolidate_error(emit_json, CanonicalExitCode::ShallowRepoOrUsage, None, &msg);
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
     let validated_shadow_ids = match validate_stage_shadow_ids(&args.stage_shadow) {
         Ok(ids) => ids,
         Err(e) => {
-            emit_consolidate_error(emit_json, None, &format!("cortex consolidate error: {e}"));
+            emit_consolidate_error(
+                emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+                None,
+                &format!("cortex consolidate error: {e}"),
+            );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
     if let Err(e) = crate::neural_embed::resolve_embedder_selection_mode(None) {
-        emit_consolidate_error(emit_json, None, &format!("cortex consolidate error: {e}"));
+        emit_consolidate_error(
+            emit_json,
+            CanonicalExitCode::ShallowRepoOrUsage,
+            None,
+            &format!("cortex consolidate error: {e}"),
+        );
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {
-            emit_consolidate_error(emit_json, None, &format!("cortex consolidate error: {e}"));
+            emit_consolidate_error(
+                emit_json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+                None,
+                &format!("cortex consolidate error: {e}"),
+            );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
@@ -598,9 +662,14 @@ pub(super) fn run_consolidate_cli_args_with_context(
             .join("cortex.sqlite")
     });
     if let Err((code, msg)) = check_db_path_safe(&db_path) {
-        let err_code = (code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected))
-            .then_some("POLICY_TAMPER_DETECTED");
-        emit_consolidate_error(emit_json, err_code, &msg);
+        let is_tamper = code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        let canon = if is_tamper {
+            CanonicalExitCode::PolicyTamperDetected
+        } else {
+            CanonicalExitCode::ShallowRepoOrUsage
+        };
+        let err_code = is_tamper.then_some("POLICY_TAMPER_DETECTED");
+        emit_consolidate_error(emit_json, canon, err_code, &msg);
         return code;
     }
 
@@ -615,7 +684,7 @@ pub(super) fn run_consolidate_cli_args_with_context(
     ) {
         Ok(rep) => {
             if emit_json {
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                crate::fmt::print_json(&rep);
             } else {
                 print!("{}", format_consolidate_human_report(&rep, args.all_shadow));
             }

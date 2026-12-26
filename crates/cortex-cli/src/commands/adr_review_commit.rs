@@ -4,13 +4,12 @@
 #![forbid(unsafe_code)]
 
 use super::adr_cmd::{
-    lookup_ws_node_or_bola, notify_running_daemon_wal_sync, resolve_audit_events_db_if_available,
-    short_nonce_hex,
+    lookup_ws_node_or_bola, resolve_audit_events_db_if_available, short_nonce_hex,
 };
 use super::adr_review_cmd::{ReviewMode, tamper_err, usage_err};
 use super::adr_review_helpers::BackingAdrRecord;
 use super::adr_supersede_link::{RevokeApproval, RevokeTxRequest, execute_atomic_revoke_tx};
-use super::common::{open_local_cli_engine, resolve_workspace_namespace};
+use super::common::resolve_workspace_namespace;
 use super::governance::append_governance_audit_entry;
 use crate::exit_codes::CanonicalExitCode;
 use cortex_core::adr_lifecycle::solo_pin::write_solo_lifecycle_pin;
@@ -292,7 +291,6 @@ pub(super) fn commit_review_transition(
 
     let will_sync_db = !input.awaiting_co_signers && !input.stateless_cosign;
     let mut db_synced = false;
-    let uses_explicit_db = input.explicit_db.is_some();
     let audit_events_db = if will_sync_db {
         resolve_audit_events_db_if_available(input.explicit_db.as_deref())
     } else {
@@ -305,19 +303,20 @@ pub(super) fn commit_review_transition(
     };
 
     if will_sync_db {
-        let engine = open_local_cli_engine(input.explicit_db).map_err(|e| {
+        let db_handle = super::common::open_local_cli_sqlite_only(input.explicit_db).map_err(|e| {
             if e.contains("POLICY_TAMPER_DETECTED") {
                 tamper_err(e)
             } else {
                 (CanonicalExitCode::SandboxUnavailable, e)
             }
         })?;
-        let mut conn = engine.cortex_pool().acquire().map_err(|e| {
+        let mut conn = db_handle.pool.acquire().map_err(|e| {
             (
                 CanonicalExitCode::SandboxUnavailable,
                 format!("DB acquire failed: {e}"),
             )
         })?;
+        let model_id = super::common::read_sqlite_meta_model_id(&conn);
         let live_opt =
             lookup_ws_node_or_bola(&conn, input.ws, &ws_ns, input.uid).map_err(tamper_err)?;
         if let Some(ref n) = live_opt
@@ -365,7 +364,7 @@ pub(super) fn commit_review_transition(
                 };
                 let _ = apply_verified_lifecycle_veto_h8(
                     &mut conn,
-                    engine.rcu(),
+                    None,
                     &ws_ns,
                     input.uid,
                     &backing.title,
@@ -375,7 +374,7 @@ pub(super) fn commit_review_transition(
                     Some(backing.sensitivity),
                     vf,
                     backing.review_horizon_days.unwrap_or(180).max(1),
-                    engine.embedder().model_id(),
+                    &model_id,
                     &matched,
                     &backing.git_vetoer_sigs,
                     input.now_iso,
@@ -433,12 +432,7 @@ pub(super) fn commit_review_transition(
                         revocation_kind: input.next_entry.revocation_kind,
                     },
                 )?;
-                super::adr_supersede_link::apply_revoke_outcome_to_rcu(
-                    engine.rcu(),
-                    &outcome,
-                    "RCU deprecation failed",
-                )?;
-                if let Some(meta) = upsert_adr_epistemic_lifecycle(
+                let _ = upsert_adr_epistemic_lifecycle(
                     &conn,
                     &existing.namespace,
                     &existing.uid,
@@ -448,10 +442,7 @@ pub(super) fn commit_review_transition(
                     input.next_entry.revocation_kind.map(|k| k.as_str()),
                     &outcome.apply_ts,
                 )
-                .map_err(|e| usage_err(format!("epistemic meta update failed: {e}")))?
-                {
-                    engine.rcu().apply_epistemic_meta_mutation(&meta);
-                }
+                .map_err(|e| usage_err(format!("epistemic meta update failed: {e}")))?;
                 db_synced = true;
             } else if let Some(backing) = input.backing_opt {
                 let stored_body = build_canonical_adr_stored_body(
@@ -484,7 +475,7 @@ pub(super) fn commit_review_transition(
                 };
                 let _ = apply_verified_lifecycle_deprecation(
                     &mut conn,
-                    engine.rcu(),
+                    None,
                     &ws_ns,
                     input.uid,
                     &backing.title,
@@ -494,7 +485,7 @@ pub(super) fn commit_review_transition(
                     Some(backing.sensitivity),
                     vf,
                     backing.review_horizon_days.unwrap_or(180).max(1),
-                    engine.embedder().model_id(),
+                    &model_id,
                     &matched,
                     input.now_iso,
                     audit_events_db.as_deref(),
@@ -519,7 +510,7 @@ pub(super) fn commit_review_transition(
                         format!("DB tx failed: {e}"),
                     )
                 })?;
-            let meta_opt = upsert_adr_epistemic_lifecycle(
+            let _ = upsert_adr_epistemic_lifecycle(
                 &tx,
                 &existing.namespace,
                 &existing.uid,
@@ -536,9 +527,6 @@ pub(super) fn commit_review_transition(
                     format!("DB commit failed: {e}"),
                 )
             })?;
-            if let Some(ref meta) = meta_opt {
-                engine.rcu().apply_epistemic_meta_mutation(meta);
-            }
             db_synced = true;
         } else if !input.eligible_for_git_ledger {
             return Err(usage_err(format!(
@@ -549,10 +537,7 @@ pub(super) fn commit_review_transition(
 
         drop(conn);
         if db_synced {
-            let _ = engine.persist_snapshot();
-            if !uses_explicit_db {
-                notify_running_daemon_wal_sync(input.ws);
-            }
+            db_handle.checkpoint_and_notify_daemon(input.ws);
         }
     }
 
@@ -616,27 +601,24 @@ pub(super) fn commit_review_transition(
         "applied"
     };
     if input.emit_json {
-        println!(
-            "{}",
-            json!({
-                "ok": true,
-                "status": status_label,
-                "mode": input.mode.as_str(),
-                "uid": input.uid,
-                "lifecycle_status": input.next_entry.status.as_str(),
-                "contest_status": input.next_entry.contest_status.as_str(),
-                "revocation_kind": input.next_entry.revocation_kind.map(|k| k.as_str()),
-                "superseded_by": input.next_entry.superseded_by,
-                "last_reviewed_at": input.next_entry.last_reviewed_at,
-                "ledger_revision": ledger_written.then_some(input.ledger.revision),
-                "entry_revision": ledger_written.then_some(input.next_entry.revision),
-                "verified_signatures": input.verified_team_signers.len(),
-                "required_quorum": input.required_quorum,
-                "db_synced": db_synced,
-                "ledger_written": ledger_written,
-                "solo_pin_written": solo_pin_written,
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "ok": true,
+            "status": status_label,
+            "mode": input.mode.as_str(),
+            "uid": input.uid,
+            "lifecycle_status": input.next_entry.status.as_str(),
+            "contest_status": input.next_entry.contest_status.as_str(),
+            "revocation_kind": input.next_entry.revocation_kind.map(|k| k.as_str()),
+            "superseded_by": input.next_entry.superseded_by,
+            "last_reviewed_at": input.next_entry.last_reviewed_at,
+            "ledger_revision": ledger_written.then_some(input.ledger.revision),
+            "entry_revision": ledger_written.then_some(input.next_entry.revision),
+            "verified_signatures": input.verified_team_signers.len(),
+            "required_quorum": input.required_quorum,
+            "db_synced": db_synced,
+            "ledger_written": ledger_written,
+            "solo_pin_written": solo_pin_written,
+        }));
     } else if input.awaiting_co_signers {
         println!(
             "AWAITING_CO_SIGNERS: wrote `{}` ({}) to `{ADR_LIFECYCLE_LEDGER_REL_PATH}` ({}/{} signatures); co-sign via `cortex adr review {} --co-sign --signer <ID> --sign-key <KEY>`",

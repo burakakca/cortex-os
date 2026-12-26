@@ -23,23 +23,40 @@ fn has_symlink_target_or_ancestor(path: &Path) -> bool {
     verify_no_symlink_chain(path).is_err()
 }
 
+fn strip_repeated_tamper_prefix(msg: &str) -> &str {
+    let mut cur = msg.trim();
+    while let Some(rest) = cur.strip_prefix("POLICY_TAMPER_DETECTED:") {
+        cur = rest.trim_start();
+    }
+    cur
+}
+
 fn emit_tamper(label: &str, msg: &str, emit_json: bool) -> ExitCode {
+    let clean = strip_repeated_tamper_prefix(msg);
     if emit_json {
-        println!(
-            "{}",
-            json!({ "ok": false, "error": "POLICY_TAMPER_DETECTED", "message": msg })
+        let mut extra = serde_json::Map::new();
+        extra.insert("error".to_string(), json!("POLICY_TAMPER_DETECTED"));
+        crate::fmt::emit_cli_json_error_with_fields(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            clean,
+            Some(extra),
         );
     } else {
-        eprintln!("{label}: POLICY_TAMPER_DETECTED: {msg}");
+        eprintln!("{label}: POLICY_TAMPER_DETECTED: {clean}");
     }
     ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
 }
 
 fn emit_usage(label: &str, msg: &str, emit_json: bool) -> ExitCode {
     if emit_json {
-        println!(
-            "{}",
-            json!({ "ok": false, "error": "USAGE_ERROR", "message": msg })
+        let mut extra = serde_json::Map::new();
+        extra.insert("error".to_string(), json!("USAGE_ERROR"));
+        crate::fmt::emit_cli_json_error_with_fields(
+            CanonicalExitCode::ShallowRepoOrUsage,
+            Some("USAGE_ERROR"),
+            msg,
+            Some(extra),
         );
     } else {
         eprintln!("{label}: {msg}");
@@ -97,7 +114,7 @@ pub fn run_audit_verify_cli_impl(events_db_opt: Option<PathBuf>, emit_json: bool
             failure_reason: None,
         };
         if emit_json {
-            println!("{}", serde_json::to_string(&empty).unwrap_or_default());
+            crate::fmt::print_json(&empty);
         } else {
             println!("cortex audit verify: OK (0 entries)");
         }
@@ -107,7 +124,7 @@ pub fn run_audit_verify_cli_impl(events_db_opt: Option<PathBuf>, emit_json: bool
     match store.verify_chain() {
         Ok(rep) if rep.ok => {
             if emit_json {
-                println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+                crate::fmt::print_json(&rep);
             } else {
                 println!(
                     "cortex audit verify: OK (entries={}, head_seq={})",
@@ -117,23 +134,29 @@ pub fn run_audit_verify_cli_impl(events_db_opt: Option<PathBuf>, emit_json: bool
             ExitCode::from(EXIT_OK)
         }
         Ok(rep) => {
+            let seq_label = rep
+                .first_broken_seq
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let reason = rep.failure_reason.as_deref().unwrap_or("unknown");
+            let msg = format!("audit ledger verification failed at seq={seq_label} ({reason})");
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "error": "POLICY_TAMPER_DETECTED",
-                        "total_entries": rep.total_entries,
-                        "head_seq": rep.head_seq,
-                        "head_hash": rep.head_hash,
-                        "first_broken_seq": rep.first_broken_seq,
-                        "failure_reason": rep.failure_reason,
-                    })
+                let mut extra = serde_json::Map::new();
+                extra.insert("error".to_string(), json!("POLICY_TAMPER_DETECTED"));
+                extra.insert("total_entries".to_string(), json!(rep.total_entries));
+                extra.insert("head_seq".to_string(), json!(rep.head_seq));
+                extra.insert("head_hash".to_string(), json!(rep.head_hash));
+                extra.insert("first_broken_seq".to_string(), json!(rep.first_broken_seq));
+                extra.insert("failure_reason".to_string(), json!(rep.failure_reason));
+                crate::fmt::emit_cli_json_error_with_fields(
+                    CanonicalExitCode::PolicyTamperDetected,
+                    Some("POLICY_TAMPER_DETECTED"),
+                    &msg,
+                    Some(extra),
                 );
             } else {
                 eprintln!(
-                    "cortex audit verify: POLICY_TAMPER_DETECTED at seq={:?} ({:?})",
-                    rep.first_broken_seq, rep.failure_reason
+                    "cortex audit verify: POLICY_TAMPER_DETECTED at seq={seq_label} ({reason})"
                 );
             }
             ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
@@ -174,16 +197,13 @@ pub fn run_audit_export_cli_impl(
     match store.export_jsonl_nofollow(&out_path, limit) {
         Ok(rep) => {
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": true,
-                        "out_path": out_path,
-                        "total_entries": rep.total_entries,
-                        "head_seq": rep.head_seq,
-                        "head_hash": rep.head_hash,
-                    })
-                );
+                crate::fmt::print_json(&json!({
+                    "ok": true,
+                    "out_path": out_path,
+                    "total_entries": rep.total_entries,
+                    "head_seq": rep.head_seq,
+                    "head_hash": rep.head_hash,
+                }));
             } else {
                 println!(
                     "cortex audit export: wrote {} entries -> {}",
@@ -240,7 +260,7 @@ pub fn run_audit_revisions_cli_impl(
         Err(e) => return emit_usage("cortex audit revisions", &e.to_string(), emit_json),
     };
     if emit_json {
-        println!("{}", json!({ "namespace": ns, "revisions": revisions }));
+        crate::fmt::print_json(&json!({ "namespace": ns, "revisions": revisions }));
     } else if revisions.is_empty() {
         println!("cortex audit revisions: 0 revision(s) in namespace `{ns}`");
     } else {

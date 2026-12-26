@@ -32,9 +32,9 @@ pub use workspace_files::{is_os_sandbox_eperm_io, is_os_sandbox_eperm_msg};
 
 use crate::adr_id::derive_canonical_adr_fallback_uid;
 use crate::adr_registry::{AdrLintSeverity, MAX_ADR_FILE_BYTES};
-use crate::adr_registry_local::{LocalAdrLintContext, lint_local_adr_markdown};
+use crate::adr_registry_local::{LocalAdrLintContext, lint_local_adr_markdown_with_parsed};
 use crate::critic::glob_matches_path;
-use crate::md_sync::{MarkdownFrontmatter, parse_markdown_adr};
+use crate::md_sync::MarkdownFrontmatter;
 use crate::path_globs::extract_path_globs_from_text;
 use crate::retrieval::normalize_retrieval_egress;
 use crate::schema::{EpistemicStatus, Sensitivity};
@@ -215,6 +215,7 @@ impl fmt::Display for AdrHealthError {
 impl std::error::Error for AdrHealthError {}
 
 pub(crate) struct ParsedLocalAdr {
+    pub(crate) raw_file_idx: Option<usize>,
     pub(crate) rel_path: String,
     pub(crate) uid: String,
     pub(crate) title: String,
@@ -348,6 +349,48 @@ pub(crate) fn is_literal_non_wildcard_glob(pat: &str) -> bool {
     !pat.contains('*') && !pat.contains('?') && !pat.contains('[') && !pat.contains('{')
 }
 
+fn emit_duplicate_uid_findings(
+    uid_occurrences: &BTreeMap<String, Vec<(String, bool)>>,
+    strictly_local: bool,
+    findings: &mut Vec<AdrHealthFinding>,
+) {
+    for (upper_uid, entries) in uid_occurrences {
+        if entries.len() <= 1 {
+            continue;
+        }
+        let involves_local_only = entries.iter().any(|(_, is_lo)| *is_lo);
+        if !strictly_local && involves_local_only {
+            let safe_path = entries
+                .iter()
+                .find(|(_, is_lo)| !*is_lo)
+                .map(|(p, _)| p.clone())
+                .unwrap_or_else(|| "docs/adr".to_string());
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_DUPLICATE_UID.to_string(),
+                severity: AdrHealthSeverity::Error,
+                uid: None,
+                related_uid: None,
+                path: Some(safe_path),
+                message: "duplicate ADR UID detected in docs/adr (details redacted under cloud_llm)"
+                    .to_string(),
+            });
+        } else {
+            let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
+            findings.push(AdrHealthFinding {
+                code: CODE_ADR_DUPLICATE_UID.to_string(),
+                severity: AdrHealthSeverity::Error,
+                uid: Some(upper_uid.clone()),
+                related_uid: None,
+                path: Some(paths[0].to_string()),
+                message: format!(
+                    "duplicate ADR UID `{upper_uid}` declared in multiple files: {}",
+                    paths.join(", ")
+                ),
+            });
+        }
+    }
+}
+
 /// Evaluate local ADR health and codebase-reality drift strictly read-only (`StatelessZeroDb`).
 pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, AdrHealthError> {
     let egress = normalize_retrieval_egress(&config.effective_egress);
@@ -367,7 +410,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     };
 
     // 1. Parse and cryptographically lint every ADR file in `docs/adr/`.
-    for file in &ws_ctx.adr_files {
+    for (file_idx, file) in ws_ctx.adr_files.iter().enumerate() {
         let raw = match &file.content {
             Ok(s) => s,
             Err(AdrReadFailure::SizeLimitExceeded(sz)) => {
@@ -406,7 +449,8 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
             }
         };
 
-        let lint_rep = lint_local_adr_markdown(raw, &file.rel_path, &lint_ctx);
+        let (lint_rep, parsed_res) =
+            lint_local_adr_markdown_with_parsed(raw, &file.rel_path, &lint_ctx);
         let lint_err_codes: Vec<String> = lint_rep
             .findings
             .iter()
@@ -417,7 +461,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
             .collect();
         let has_broken_stamp = !lint_rep.ok;
 
-        match parse_markdown_adr(raw) {
+        match parsed_res {
             Ok(parsed) => {
                 let fm = parsed.frontmatter;
                 let effective_sensitivity = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
@@ -494,6 +538,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
                     .push((file.rel_path.clone(), is_local_only));
 
                 parsed_adrs.push(ParsedLocalAdr {
+                    raw_file_idx: Some(file_idx),
                     rel_path: file.rel_path.clone(),
                     uid,
                     title,
@@ -533,41 +578,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     }
 
     // 2. `ADR_DUPLICATE_UID` across `docs/adr/`.
-    for (upper_uid, entries) in &uid_occurrences {
-        if entries.len() <= 1 {
-            continue;
-        }
-        let involves_local_only = entries.iter().any(|(_, is_lo)| *is_lo);
-        if !strictly_local && involves_local_only {
-            let safe_path = entries
-                .iter()
-                .find(|(_, is_lo)| !*is_lo)
-                .map(|(p, _)| p.clone())
-                .unwrap_or_else(|| "docs/adr".to_string());
-            findings.push(AdrHealthFinding {
-                code: CODE_ADR_DUPLICATE_UID.to_string(),
-                severity: AdrHealthSeverity::Error,
-                uid: None,
-                related_uid: None,
-                path: Some(safe_path),
-                message: "duplicate ADR UID detected in docs/adr (details redacted under cloud_llm)"
-                    .to_string(),
-            });
-        } else {
-            let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
-            findings.push(AdrHealthFinding {
-                code: CODE_ADR_DUPLICATE_UID.to_string(),
-                severity: AdrHealthSeverity::Error,
-                uid: Some(upper_uid.clone()),
-                related_uid: None,
-                path: Some(paths[0].to_string()),
-                message: format!(
-                    "duplicate ADR UID `{upper_uid}` declared in multiple files: {}",
-                    paths.join(", ")
-                ),
-            });
-        }
-    }
+    emit_duplicate_uid_findings(&uid_occurrences, strictly_local, &mut findings);
 
     // 3. Collect superseded UIDs declared by valid sealed on-disk ADRs.
     let mut superseded_on_disk: HashSet<String> = HashSet::new();
@@ -657,9 +668,16 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     merged_contested.extend(lc_outcome.ledger_contested_uids);
     lifecycle::emit_contested_findings(&parsed_adrs, &merged_contested, &mut findings);
 
-    // 7. Reality-drift checks on active sealed ADRs.
-    glob_hygiene::check_dead_path_globs(&parsed_adrs, &ws_ctx, config.expected_euid, &mut findings);
-    glob_hygiene::check_broad_path_globs(&parsed_adrs, &ws_ctx, &mut findings);
+    // 7. Reality-drift checks on active sealed ADRs (sharing one pre-indexed tracked-files table).
+    let tracked_index = glob_hygiene::TrackedFilesIndex::build(&ws_ctx.tracked_files);
+    glob_hygiene::check_dead_path_globs_indexed(
+        &parsed_adrs,
+        &ws_ctx,
+        &tracked_index,
+        config.expected_euid,
+        &mut findings,
+    );
+    glob_hygiene::check_broad_path_globs_indexed(&parsed_adrs, &tracked_index, &mut findings);
     citations::check_broken_file_citations(
         &parsed_adrs,
         &ws_ctx,
@@ -673,7 +691,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
         churn::check_review_and_churn(&parsed_adrs, &ws_ctx, &merged_last_reviewed, config);
     findings.extend(churn_outcome.findings);
 
-    conflicts::check_unit_param_conflicts(&parsed_adrs, &ws_ctx, &mut findings);
+    conflicts::check_unit_param_conflicts_indexed(&parsed_adrs, &tracked_index, &mut findings);
     axiom_coherence::check_constitution_axiom_coherence(&ws_ctx, &mut findings);
 
     // Deterministic sort across all findings.

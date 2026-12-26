@@ -415,8 +415,11 @@ impl CortexCoreBackend {
             let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
             let ci_env_is_true =
                 std::env::var("CI").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
+            let code_pool = self.engine.code_pool().ok_or_else(|| {
+                "cortex_code.sqlite pool is not configured on CortexEngine".to_string()
+            })?;
             let ctx = ScipPipelineContext {
-                engine: &self.engine,
+                code_pool,
                 namespace: authorized_namespace,
                 sensitivity: effective_sensitivity,
                 workspace_root,

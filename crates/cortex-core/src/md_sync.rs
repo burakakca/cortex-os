@@ -921,13 +921,13 @@ fn sync_markdown_file_readonly_inner(
                 .map(|v| (v.clone(), find_veto_signature_for_signer(&fm, v).map(ToOwned::to_owned)))
                 .collect();
             crate::md_sync_lifecycle::apply_verified_lifecycle_veto_h8(
-                &mut conn, rcu, namespace, &uid, &title, &body, node_type, reversibility,
+                &mut conn, Some(rcu), namespace, &uid, &title, &body, node_type, reversibility,
                 fm.sensitivity, &valid_from, review_horizon_days, embedder.model_id(),
                 matched, &veto_pairs, now_iso, audit_ledger_path,
             )?
         } else {
             crate::md_sync_lifecycle::apply_verified_lifecycle_deprecation(
-                &mut conn, rcu, namespace, &uid, &title, &body, node_type, reversibility,
+                &mut conn, Some(rcu), namespace, &uid, &title, &body, node_type, reversibility,
                 fm.sensitivity, &valid_from, review_horizon_days, embedder.model_id(),
                 matched, now_iso, audit_ledger_path,
             )?
@@ -1526,7 +1526,7 @@ pub fn sync_markdown_dir_readonly_with_audit_and_home(
         if !deferred_lc_supersedes.is_empty() {
             crate::md_sync_lifecycle::reconcile_deferred_lifecycle_supersedes(
                 &conn,
-                rcu,
+                Some(rcu),
                 &deferred_lc_supersedes,
             )?;
         }

@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::adr_cmd::{notify_running_daemon_wal_sync, resolve_audit_events_db_if_available};
+use super::adr_cmd::resolve_audit_events_db_if_available;
 use super::adr_review_card::{GovernanceDigestBinding, verify_governance_and_db_unchanged_post_pin};
 use super::adr_review_cmd::{ReviewMode, tamper_err, usage_err};
 use super::adr_review_helpers::{
@@ -10,7 +10,7 @@ use super::adr_review_helpers::{
 };
 use super::adr_review_lifecycle_card::build_import_ledger_review_card_lines;
 use super::common::{
-    compute_workspace_namespace_readonly, open_local_cli_engine, resolve_cortex_db_path_no_create,
+    compute_workspace_namespace_readonly, resolve_cortex_db_path_no_create,
     resolve_workspace_namespace,
 };
 use super::governance::append_governance_audit_entry;
@@ -260,9 +260,8 @@ where
         .map_err(tamper_err)?;
     verify_ledger_unchanged_post_pin(ws, Some(raw_digest))?;
 
-    let uses_explicit_db = explicit_db.is_some();
     let audit_events_db = resolve_audit_events_db_if_available(explicit_db.as_deref());
-    let engine = open_local_cli_engine(explicit_db).map_err(|e| {
+    let db_handle = super::common::open_local_cli_sqlite_only(explicit_db).map_err(|e| {
         if e.contains("POLICY_TAMPER_DETECTED") {
             tamper_err(e)
         } else {
@@ -270,13 +269,13 @@ where
         }
     })?;
     let ws_ns = resolve_workspace_namespace(ws, None);
-    let model_id = engine.embedder().model_id().to_string();
-    let mut conn = engine.cortex_pool().acquire().map_err(|e| {
+    let mut conn = db_handle.pool.acquire().map_err(|e| {
         (
             CanonicalExitCode::SandboxUnavailable,
             format!("DB acquire failed: {e}"),
         )
     })?;
+    let model_id = super::common::read_sqlite_meta_model_id(&conn);
 
     let mut active_updated = 0usize;
     let mut unsynced_active_skipped = 0usize;
@@ -300,7 +299,7 @@ where
             {
                 apply_verified_lifecycle_veto_h8(
                     &mut conn,
-                    engine.rcu(),
+                    None,
                     &ws_ns,
                     uid,
                     &backing.title,
@@ -319,7 +318,7 @@ where
             } else {
                 apply_verified_lifecycle_deprecation(
                     &mut conn,
-                    engine.rcu(),
+                    None,
                     &ws_ns,
                     uid,
                     &backing.title,
@@ -351,7 +350,7 @@ where
                 && node.stage_status == StageStatus::Active
                 && node.epistemic_status == EpistemicStatus::HumanVerified
             {
-                if let Some(meta) = upsert_adr_epistemic_lifecycle(
+                let _ = upsert_adr_epistemic_lifecycle(
                     &conn,
                     &ws_ns,
                     &node.uid,
@@ -363,9 +362,7 @@ where
                 )
                 .map_err(|e| {
                     usage_err(format!("epistemic meta upsert failed for `{uid}`: {e}"))
-                })? {
-                    engine.rcu().apply_epistemic_meta_mutation(&meta);
-                }
+                })?;
                 active_updated += 1;
             } else {
                 unsynced_active_skipped += 1;
@@ -374,14 +371,11 @@ where
     }
 
     if !deferred_supersedes.is_empty() {
-        reconcile_deferred_lifecycle_supersedes(&conn, engine.rcu(), &deferred_supersedes)
+        reconcile_deferred_lifecycle_supersedes(&conn, None, &deferred_supersedes)
             .map_err(|e| usage_err(format!("Pass-2 supersedes reconciliation failed: {e}")))?;
     }
     drop(conn);
-    let _ = engine.persist_snapshot();
-    if !uses_explicit_db {
-        notify_running_daemon_wal_sync(ws);
-    }
+    db_handle.checkpoint_and_notify_daemon(ws);
 
     let mut solo_pin_written = false;
     if reg_opt.is_none()
@@ -418,19 +412,16 @@ where
     .map_err(tamper_err)?;
 
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "ok": true,
-                "mode": "import_ledger",
-                "ledger_id": ledger.ledger_id,
-                "revision": ledger.revision,
-                "active_updated": active_updated,
-                "unsynced_active_skipped": unsynced_active_skipped,
-                "deprecated_applied": deprecated_applied,
-                "solo_pin_written": solo_pin_written,
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "ok": true,
+            "mode": "import_ledger",
+            "ledger_id": ledger.ledger_id,
+            "revision": ledger.revision,
+            "active_updated": active_updated,
+            "unsynced_active_skipped": unsynced_active_skipped,
+            "deprecated_applied": deprecated_applied,
+            "solo_pin_written": solo_pin_written,
+        }));
     } else {
         println!(
             "cortex adr review --import-ledger: reconciled rev {} (deprecated={}, active_updated={}, unsynced_active_skipped={}, solo_pin={})",

@@ -32,9 +32,7 @@ pub(super) fn run_upgrade_dry_run_cli(
         return match adopt_workspace_plan(opts) {
             Ok((_manifest, report)) => {
                 if json_out {
-                    if let Ok(s) = serde_json::to_string_pretty(&report) {
-                        println!("{s}");
-                    }
+                    crate::fmt::print_json(&report);
                 } else {
                     println!(
                         "cortex upgrade --adopt --dry-run (version={}, entries={}, preserved_user_data={})",

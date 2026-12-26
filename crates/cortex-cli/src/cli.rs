@@ -157,10 +157,12 @@ impl Commands {
     ///   `adr lint`/`audit`/`add`/`stamp --no-db`, and all tool/prompt/`--self-test` hooks).
     /// - `SqliteOnlyZeroModel`: SQLite read/write allowed, strictly 0 ML model loads (`upgrade`,
     ///   `grant`, `audit`, `stats`, `tui --snapshot|--json`,
-    ///   `consolidate --show-shadow|--dismiss-shadow`, `adr site`, `adr conflict`, `mcp-stdio`).
+    ///   `consolidate --show-shadow|--dismiss-shadow`, `adr site`, `adr conflict`, `adr veto`,
+    ///   `adr review`, `adr supersede`, `adr amend`, `reject`, `gc`, `feedback`, `scip`, `critic`,
+    ///   `sync push`, `mcp-stdio`).
     /// - `LazyStatefulAllowed`: full SQLite + lazy single-load neural embedding runtime (`serve`,
-    ///   `eval`, `consolidate` other modes, `recall`, `status`, `export-rule`, `adr veto`,
-    ///   governance mutations, etc.).
+    ///   `eval`, `consolidate` other modes, `recall`, `status`, `export-rule`, `approve`,
+    ///   `adr stamp|adopt|revoke`, `sync pull|shred`, `decide`, etc.).
     pub fn init_policy(&self) -> CommandInitPolicy {
         match self {
             Self::CiCheck(_)
@@ -181,7 +183,18 @@ impl Commands {
             | Self::Grant(_)
             | Self::Audit(_)
             | Self::Stats(_)
-            | Self::McpStdio(_) => CommandInitPolicy::SqliteOnlyZeroModel,
+            | Self::McpStdio(_)
+            | Self::Reject(_)
+            | Self::Gc(_)
+            | Self::Feedback(_)
+            | Self::Scip(_)
+            | Self::Critic(_) => CommandInitPolicy::SqliteOnlyZeroModel,
+            Self::Sync(sync) => match &sync.action {
+                SyncSubcommand::Push { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
+                SyncSubcommand::Pull { .. } | SyncSubcommand::Shred { .. } => {
+                    CommandInitPolicy::LazyStatefulAllowed
+                }
+            },
             Self::Service(svc) => match &svc.action {
                 ServiceSubcommand::Install { .. }
                 | ServiceSubcommand::Uninstall { .. }
@@ -229,24 +242,13 @@ impl Commands {
                 | AdrSubcommand::Health { .. }
                 | AdrSubcommand::Lint { .. }
                 | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
-                AdrSubcommand::Site { .. } | AdrSubcommand::Conflict(_) => {
-                    CommandInitPolicy::SqliteOnlyZeroModel
-                }
-                AdrSubcommand::Stamp { no_db: false, .. }
+                AdrSubcommand::Site { .. }
+                | AdrSubcommand::Conflict(_)
                 | AdrSubcommand::Review { .. }
                 | AdrSubcommand::Veto { .. }
-                | AdrSubcommand::Supersede { file: None, .. }
-                | AdrSubcommand::Supersede {
-                    file: Some(_),
-                    db: Some(_),
-                    ..
-                }
-                | AdrSubcommand::Amend { file: None, .. }
-                | AdrSubcommand::Amend {
-                    file: Some(_),
-                    db: Some(_),
-                    ..
-                }
+                | AdrSubcommand::Supersede { .. }
+                | AdrSubcommand::Amend { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
+                AdrSubcommand::Stamp { no_db: false, .. }
                 | AdrSubcommand::Adopt { .. }
                 | AdrSubcommand::Revoke { .. }
                 | AdrSubcommand::Update { .. } => CommandInitPolicy::LazyStatefulAllowed,
@@ -342,20 +344,14 @@ impl Commands {
             | Self::Bootstrap(_)
             | Self::Decide(_)
             | Self::Approve(_)
-            | Self::Reject(_)
             | Self::Tui(_)
             | Self::Ui(_)
-            | Self::Gc(_)
             | Self::Relay(_)
-            | Self::Sync(_)
             | Self::Consolidate(_)
             | Self::ExportRule(_)
             | Self::Outbox(_)
-            | Self::Feedback(_)
             | Self::IngestHook(_)
             | Self::Eval(_)
-            | Self::Scip(_)
-            | Self::Critic(_)
             | Self::Orchestrate(_) => CommandInitPolicy::LazyStatefulAllowed,
         }
     }
@@ -624,8 +620,13 @@ mod tests {
         for sqlite_only_cmd in [
             &["cortex", "tui", "--snapshot"][..],
             &["cortex", "stats", "tokens"][..],
+            &["cortex", "reject", "mut-1", "--reason", "speculative"][..],
+            &["cortex", "gc"][..],
+            &["cortex", "feedback", "ADR-0001", "--useful"][..],
+            &["cortex", "scip", "--direct"][..],
+            &["cortex", "critic", "--diff", "HEAD"][..],
         ] {
-            let parsed = Cli::try_parse_from(sqlite_only_cmd).expect("parse P1 sqlite-only cmd");
+            let parsed = Cli::try_parse_from(sqlite_only_cmd).expect("parse sqlite-only cmd");
             assert_eq!(
                 parsed.command.unwrap().init_policy(),
                 CommandInitPolicy::SqliteOnlyZeroModel,
@@ -636,8 +637,6 @@ mod tests {
         for lazy_cmd in [
             &["cortex", "adr", "stamp", "--staged"][..],
             &["cortex", "adr", "stamp", "--staged", "--db", "/tmp/cortex.sqlite"][..],
-            &["cortex", "reject", "mut-1", "--reason", "speculative"][..],
-            &["cortex", "gc"][..],
             &["cortex", "ui", "--port", "0"][..],
         ] {
             let parsed = Cli::try_parse_from(lazy_cmd).expect("parse P1 lazy cmd");
@@ -906,7 +905,7 @@ mod tests {
             );
         }
 
-        for lazy_cmd in [
+        for sqlite_only_cmd in [
             &[
                 "cortex",
                 "adr",
@@ -918,18 +917,6 @@ mod tests {
                 "/tmp/sec_ed25519",
                 "--reason",
                 "missing threat model",
-            ][..],
-            &[
-                "cortex",
-                "decide",
-                "--title",
-                "ADR-0010",
-                "--body",
-                "Use Argon2id",
-                "--signer",
-                "alice",
-                "--sign-key",
-                "/tmp/alice_ed25519",
             ][..],
             &[
                 "cortex",
@@ -968,6 +955,28 @@ mod tests {
                 "--sign-key",
                 "/tmp/sec_ed25519",
                 "--veto",
+            ][..],
+        ] {
+            let parsed = Cli::try_parse_from(sqlite_only_cmd).expect("parse sqlite-only cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::SqliteOnlyZeroModel,
+                "expected SqliteOnlyZeroModel for {sqlite_only_cmd:?}"
+            );
+        }
+
+        for lazy_cmd in [
+            &[
+                "cortex",
+                "decide",
+                "--title",
+                "ADR-0010",
+                "--body",
+                "Use Argon2id",
+                "--signer",
+                "alice",
+                "--sign-key",
+                "/tmp/alice_ed25519",
             ][..],
             &[
                 "cortex",
@@ -1258,14 +1267,14 @@ mod tests {
         .expect("parse adr amend --file --db");
         assert_eq!(
             file_and_db.command.unwrap().init_policy(),
-            CommandInitPolicy::LazyStatefulAllowed
+            CommandInitPolicy::SqliteOnlyZeroModel
         );
 
         let db_only = Cli::try_parse_from(["cortex", "adr", "amend", "ADR-0001", "--by", "ADR-0002"])
             .expect("parse adr amend db-only");
         assert_eq!(
             db_only.command.unwrap().init_policy(),
-            CommandInitPolicy::LazyStatefulAllowed
+            CommandInitPolicy::SqliteOnlyZeroModel
         );
 
         // Zero aliases permitted under `ADR-0022`.
@@ -1707,7 +1716,7 @@ mod tests {
             CommandInitPolicy::StatelessZeroDb
         );
 
-        // `--co-sign` WITH `--db` upgrades to `LazyStatefulAllowed`.
+        // `--co-sign` WITH `--db` upgrades to `SqliteOnlyZeroModel`.
         let cosign_with_db = Cli::try_parse_from([
             "cortex",
             "adr",
@@ -1724,10 +1733,10 @@ mod tests {
         .expect("parse stateful --co-sign --db");
         assert_eq!(
             cosign_with_db.command.unwrap().init_policy(),
-            CommandInitPolicy::LazyStatefulAllowed
+            CommandInitPolicy::SqliteOnlyZeroModel
         );
 
-        // All other modes use `LazyStatefulAllowed`.
+        // All other modes use `SqliteOnlyZeroModel` (zero ML model load).
         for argv in [
             &["cortex", "adr", "review", "ADR-0005", "--reaffirm"][..],
             &[
@@ -1759,8 +1768,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("parse {argv:?}: {e}"));
             assert_eq!(
                 parsed.command.unwrap().init_policy(),
-                CommandInitPolicy::LazyStatefulAllowed,
-                "expected LazyStatefulAllowed for {argv:?}"
+                CommandInitPolicy::SqliteOnlyZeroModel,
+                "expected SqliteOnlyZeroModel for {argv:?}"
             );
         }
 
@@ -1806,6 +1815,66 @@ mod tests {
             assert!(
                 Cli::try_parse_from(bad_stamp).is_err(),
                 "expected Clap parse failure for conflicting flags {bad_stamp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_flag_parses_without_aliases_on_adr_stamp_calibrate_and_bootstrap() {
+        use clap::CommandFactory;
+
+        let stamp = Cli::try_parse_from(["cortex", "adr", "stamp", "--staged", "--no-db", "--json"])
+            .expect("parse adr stamp --json");
+        let stamp_cmd = stamp.command.expect("stamp cmd");
+        assert_eq!(stamp_cmd.init_policy(), CommandInitPolicy::StatelessZeroDb);
+        match stamp_cmd {
+            Commands::Adr(AdrArgs {
+                action: AdrSubcommand::Stamp { json, no_db, staged, .. },
+            }) => {
+                assert!(json && no_db && staged);
+            }
+            other => panic!("expected Adr Stamp, got {other:?}"),
+        }
+
+        let cal = Cli::try_parse_from(["cortex", "calibrate", "--personal", "--defaults", "--json"])
+            .expect("parse calibrate --json");
+        let cal_cmd = cal.command.expect("calibrate cmd");
+        assert_eq!(cal_cmd.init_policy(), CommandInitPolicy::StatelessZeroDb);
+        match cal_cmd {
+            Commands::Calibrate(a) => {
+                assert!(a.json && a.personal && a.defaults);
+            }
+            other => panic!("expected Calibrate, got {other:?}"),
+        }
+
+        let boot = Cli::try_parse_from(["cortex", "bootstrap", "--target", "claude", "--json"])
+            .expect("parse bootstrap --json");
+        let boot_cmd = boot.command.expect("bootstrap cmd");
+        assert_eq!(boot_cmd.init_policy(), CommandInitPolicy::LazyStatefulAllowed);
+        match boot_cmd {
+            Commands::Bootstrap(a) => assert!(a.json),
+            other => panic!("expected Bootstrap, got {other:?}"),
+        }
+
+        // Verify `--json` exposes zero short flags and zero Clap aliases (`ADR-0022`).
+        let root = Cli::command();
+        let adr_stamp = root
+            .find_subcommand("adr")
+            .expect("adr")
+            .find_subcommand("stamp")
+            .expect("stamp");
+        let calibrate = root.find_subcommand("calibrate").expect("calibrate");
+        let bootstrap = root.find_subcommand("bootstrap").expect("bootstrap");
+        for cmd in [adr_stamp, calibrate, bootstrap] {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_long() == Some("json"))
+                .unwrap_or_else(|| panic!("missing --json on {}", cmd.get_name()));
+            assert_eq!(arg.get_short(), None, "--json must not define a short flag");
+            assert!(
+                arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+                "--json must not define aliases on {}",
+                cmd.get_name()
             );
         }
     }

@@ -16,7 +16,7 @@
 
 use super::adr_cmd::{
     SupersedeConjunctionCtx, build_single_node_supersede_scope,
-    evaluate_supersede_pair_conjunction, lookup_ws_node_or_bola, notify_running_daemon_wal_sync,
+    evaluate_supersede_pair_conjunction, lookup_ws_node_or_bola,
     query_verified_vetoers_for_nodes, resolve_audit_events_db_if_available,
     verify_file_authorizes_supersede, verify_markdown_adr_stamp_and_vetoers,
 };
@@ -25,8 +25,7 @@ use super::adr_review_card::{
     verify_governance_and_db_unchanged_post_pin,
 };
 use super::common::{
-    compute_workspace_namespace_readonly, open_local_cli_engine, resolve_workspace_namespace,
-    resolve_workspace_or_cwd,
+    compute_workspace_namespace_readonly, resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
 use super::governance::{append_governance_audit_entry, ensure_registry_has_active_maintainers};
 use crate::adr::{
@@ -557,8 +556,8 @@ where
 
     // Commit SQLite BEFORE writing `--file` so DB authorization/validation failures never leave disk mutated.
     if should_sync_db {
-        let engine = match open_local_cli_engine(explicit_db) {
-            Ok(eng) => eng,
+        let db_handle = match super::common::open_local_cli_sqlite_only(explicit_db) {
+            Ok(h) => h,
             Err(e) => {
                 eprintln!("{e}");
                 return if e.contains("POLICY_TAMPER_DETECTED") {
@@ -568,7 +567,7 @@ where
                 };
             }
         };
-        let mut conn = match engine.cortex_pool().acquire() {
+        let mut conn = match db_handle.pool.acquire() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("cortex adr amend db error: {e}");
@@ -814,11 +813,8 @@ where
             rec
         };
         amendment_origin = saved_rec.origin.as_str();
-        engine.rcu().apply_amendment_mutation(&saved_rec);
-        let _ = engine.persist_snapshot();
-        if !uses_explicit_db {
-            notify_running_daemon_wal_sync(&ws);
-        }
+        drop(conn);
+        db_handle.checkpoint_and_notify_daemon(&ws);
         db_synced = true;
     }
 
@@ -852,18 +848,15 @@ where
     }
 
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "ok": true,
-                "old_uid": old_trimmed,
-                "by_uid": by_trimmed,
-                "file": updated_file_rel,
-                "file_updated": file_updated,
-                "db_synced": db_synced,
-                "origin": amendment_origin,
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "ok": true,
+            "old_uid": old_trimmed,
+            "by_uid": by_trimmed,
+            "file": updated_file_rel,
+            "file_updated": file_updated,
+            "db_synced": db_synced,
+            "origin": amendment_origin,
+        }));
     } else {
         println!(
             "cortex adr amend: {} amends {} (file_updated={}, db_synced={}, origin={})",

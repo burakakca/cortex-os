@@ -9,7 +9,7 @@ use crate::ipc::{
     read_ws_cap_token_file, resolve_client_egress_mode,
 };
 use crate::neural_embed::{artifacts::detect_expected_local_model_id, is_neural_e5_model_id};
-use crate::runtime_init::build_tokio_runtime;
+use crate::runtime_init::{THREAD_STACK_BYTES, build_current_thread_tokio_runtime};
 use cortex_core::MODEL_ID_DETERMINISTIC;
 use std::{
     fs, io,
@@ -116,13 +116,17 @@ pub(crate) fn probe_daemon_readonly(
         origin_trace_id: None,
     };
     let sock = socket_path.to_path_buf();
-    let run = move || match build_tokio_runtime(1) {
+    let run = move || match build_current_thread_tokio_runtime() {
         Ok(rt) => rt.block_on(probe_daemon_hello_async(sock, hello, unauth_fallback)),
         Err(_) => DaemonProbeOutcome::HandshakeNote(false, "tokio_runtime_unavailable".into()),
     };
     if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(run)
-            .join()
+        std::thread::Builder::new()
+            .name("cortex-doc04-probe".into())
+            .stack_size(THREAD_STACK_BYTES)
+            .spawn(run)
+            .ok()
+            .and_then(|h| h.join().ok())
             .unwrap_or(DaemonProbeOutcome::StaleSocket)
     } else {
         run()
@@ -309,7 +313,7 @@ mod tests {
         // 1. Stale unbound socket inode -> StaleSocket, zero ws writes, socket preserved.
         let stale_sock = run_dir.join("stale.sock");
         {
-            let rt = build_tokio_runtime(1).expect("rt");
+            let rt = crate::runtime_init::build_current_thread_tokio_runtime().expect("rt");
             rt.block_on(async {
                 let listener = bind_unix_socket_0600(&stale_sock).expect("bind stale");
                 drop(listener);
@@ -327,7 +331,7 @@ mod tests {
 
         // 2. Live mock daemon returning BUILD_HASH_MISMATCH on unauthenticated workspace (still 0 ws writes!).
         let mismatch_sock = run_dir.join("mm.sock");
-        let rt = build_tokio_runtime(1).expect("rt");
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("rt");
         let server_sock = mismatch_sock.clone();
         let mm_handle = rt.spawn(async move {
             let listener = bind_unix_socket_0600(&server_sock).expect("bind mm");

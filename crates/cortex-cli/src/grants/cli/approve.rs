@@ -332,10 +332,7 @@ fn finalize_and_mint_grant(p: FinalizeMintParams<'_>) -> ExitCode {
     ) {
         Ok(grant) => {
             if p.json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&grant).unwrap_or_default()
-                );
+                crate::fmt::print_json(&grant);
             } else {
                 let subagent_suffix = if grant.allow_subagents {
                     ", allow_subagents=true"

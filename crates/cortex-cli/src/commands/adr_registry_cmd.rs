@@ -184,7 +184,14 @@ fn map_registry_err_to_exit(label: &str, err: AdrRegistryError, emit_json: bool)
     match err {
         AdrRegistryError::Tamper(msg) => {
             if emit_json {
-                println!("{}", json!({ "ok": false, "error": "POLICY_TAMPER_DETECTED", "message": msg }));
+                let mut extra = serde_json::Map::new();
+                extra.insert("error".to_string(), json!("POLICY_TAMPER_DETECTED"));
+                crate::fmt::emit_cli_json_error_with_fields(
+                    CanonicalExitCode::PolicyTamperDetected,
+                    Some("POLICY_TAMPER_DETECTED"),
+                    &msg,
+                    Some(extra),
+                );
             } else {
                 eprintln!("{label}: POLICY_TAMPER_DETECTED: {msg}");
             }
@@ -192,7 +199,15 @@ fn map_registry_err_to_exit(label: &str, err: AdrRegistryError, emit_json: bool)
         }
         AdrRegistryError::LintViolation(reports) => {
             if emit_json {
-                println!("{}", json!({ "ok": false, "error": "ADR_LINT_VIOLATION", "reports": reports }));
+                let mut extra = serde_json::Map::new();
+                extra.insert("error".to_string(), json!("ADR_LINT_VIOLATION"));
+                extra.insert("reports".to_string(), json!(reports));
+                crate::fmt::emit_cli_json_error_with_fields(
+                    CanonicalExitCode::CiViolation,
+                    Some("ADR_LINT_VIOLATION"),
+                    &format!("{label}: blocked by ADR security/schema lint"),
+                    Some(extra),
+                );
             } else {
                 eprintln!("{label}: blocked by ADR security/schema lint:");
                 let (_, _, lines) = format_adr_lint_findings(&reports);
@@ -204,7 +219,14 @@ fn map_registry_err_to_exit(label: &str, err: AdrRegistryError, emit_json: bool)
         }
         AdrRegistryError::NotFound(msg) | AdrRegistryError::Usage(msg) => {
             if emit_json {
-                println!("{}", json!({ "ok": false, "error": "USAGE_ERROR", "message": msg }));
+                let mut extra = serde_json::Map::new();
+                extra.insert("error".to_string(), json!("USAGE_ERROR"));
+                crate::fmt::emit_cli_json_error_with_fields(
+                    CanonicalExitCode::ShallowRepoOrUsage,
+                    Some("USAGE_ERROR"),
+                    &msg,
+                    Some(extra),
+                );
             } else {
                 eprintln!("{label}: {msg}");
             }
@@ -310,17 +332,14 @@ pub fn run_adr_add_impl(
     match res {
         Ok((uids, commit)) => {
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": true,
-                        "epistemic_status": "PROVISIONAL",
-                        "imported_uids": uids,
-                        "source_commit": commit,
-                        "dest_dir": eff_dest,
-                        "lockfile": eff_lock,
-                    })
-                );
+                crate::fmt::print_json(&json!({
+                    "ok": true,
+                    "epistemic_status": "PROVISIONAL",
+                    "imported_uids": uids,
+                    "source_commit": commit,
+                    "dest_dir": eff_dest,
+                    "lockfile": eff_lock,
+                }));
             } else {
                 println!(
                     "cortex adr add: imported {} ADR(s) as PROVISIONAL -> {}",
@@ -541,16 +560,13 @@ pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
             let (error_count, warning_count, formatted_lines) = format_adr_lint_findings(&reports);
             let all_ok = error_count == 0 && reports.iter().all(|r| r.ok);
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": all_ok,
-                        "files_checked": reports.len(),
-                        "error_count": error_count,
-                        "warning_count": warning_count,
-                        "reports": reports,
-                    })
-                );
+                crate::fmt::print_json(&json!({
+                    "ok": all_ok,
+                    "files_checked": reports.len(),
+                    "error_count": error_count,
+                    "warning_count": warning_count,
+                    "reports": reports,
+                }));
             } else if all_ok {
                 if warning_count == 0 {
                     println!("cortex adr lint: OK ({} ADR file(s) verified)", reports.len());
@@ -693,15 +709,12 @@ pub fn run_adr_update_impl(
     match res {
         Ok((updated, skipped_pack_uids)) => {
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": true,
-                        "updated_uids": updated,
-                        "skipped_pack_uids": skipped_pack_uids,
-                        "lockfile": eff_lock,
-                    })
-                );
+                crate::fmt::print_json(&json!({
+                    "ok": true,
+                    "updated_uids": updated,
+                    "skipped_pack_uids": skipped_pack_uids,
+                    "lockfile": eff_lock,
+                }));
             } else if skipped_pack_uids.is_empty() {
                 println!("cortex adr update: refreshed {} ADR(s)", updated.len());
             } else {
@@ -742,7 +755,7 @@ pub fn run_adr_audit_impl(
     match audit_adr_lockfile_nofollow(&eff_dest, &eff_lock) {
         Ok(report) if report.ok => {
             if emit_json {
-                println!("{}", json!({ "ok": true, "verified_count": report.verified_count, "mismatches": [] }));
+                crate::fmt::print_json(&json!({ "ok": true, "verified_count": report.verified_count, "mismatches": [] }));
             } else {
                 println!("cortex adr audit: OK ({} locked ADR(s) verified)", report.verified_count);
             }
@@ -750,14 +763,18 @@ pub fn run_adr_audit_impl(
         }
         Ok(report) => {
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "error": "POLICY_TAMPER_DETECTED",
-                        "verified_count": report.verified_count,
-                        "mismatches": report.mismatches,
-                    })
+                let mut extra = serde_json::Map::new();
+                extra.insert("error".to_string(), json!("POLICY_TAMPER_DETECTED"));
+                extra.insert("verified_count".to_string(), json!(report.verified_count));
+                extra.insert("mismatches".to_string(), json!(report.mismatches));
+                crate::fmt::emit_cli_json_error_with_fields(
+                    CanonicalExitCode::PolicyTamperDetected,
+                    Some("POLICY_TAMPER_DETECTED"),
+                    &format!(
+                        "cortex adr audit: POLICY_TAMPER_DETECTED ({} mismatch(es))",
+                        report.mismatches.len()
+                    ),
+                    Some(extra),
                 );
             } else {
                 eprintln!("cortex adr audit: POLICY_TAMPER_DETECTED ({} mismatch(es)):", report.mismatches.len());

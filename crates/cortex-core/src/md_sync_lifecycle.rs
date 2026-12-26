@@ -483,7 +483,7 @@ pub(crate) fn apply_deprecated_rcu_updates(
 #[allow(clippy::too_many_arguments)]
 pub fn apply_verified_lifecycle_deprecation(
     conn: &mut Connection,
-    rcu: &RcuIndex,
+    rcu: Option<&RcuIndex>,
     namespace: &str,
     uid: &str,
     title: &str,
@@ -589,9 +589,10 @@ pub fn apply_verified_lifecycle_deprecation(
     let meta_opt = upsert_adr_epistemic_lifecycle(&tx, namespace, uid, matched.entry.last_reviewed_at.as_deref(), matched.entry.contest_status.as_str(), matched.entry.contest_reason.as_deref(), matched.entry.revocation_kind.map(|k| k.as_str()), &meta_ts)?;
     tx.commit()?;
 
-    let needs_pass2 = link_res.needs_pass2;
-    let new_edge = link_res.new_edge.take();
-    apply_deprecated_rcu_updates(conn, rcu, &current, new_edge, retired_extra_ams, &retired_extra_conflicts, meta_opt.as_ref())?;
+    let (needs_pass2, new_edge) = (link_res.needs_pass2, link_res.new_edge.take());
+    if let Some(rcu_idx) = rcu {
+        apply_deprecated_rcu_updates(conn, rcu_idx, &current, new_edge, retired_extra_ams, &retired_extra_conflicts, meta_opt.as_ref())?;
+    }
 
     if did_deprecate && let Some(audit_path) = audit_ledger_path {
         let ledger = AuditLedgerStore::open(audit_path)?;
@@ -699,7 +700,7 @@ pub(crate) fn apply_verified_lifecycle_post_sync(
 /// later in directory order.
 pub fn reconcile_deferred_lifecycle_supersedes(
     conn: &Connection,
-    rcu: &RcuIndex,
+    rcu: Option<&RcuIndex>,
     deferred: &[DeferredLifecycleSupersedes],
 ) -> rusqlite::Result<()> {
     for item in deferred {
@@ -710,12 +711,14 @@ pub fn reconcile_deferred_lifecycle_supersedes(
             Some(&item.superseded_by),
             &item.now_iso,
         )?;
-        if let Some(edge) = link_res.new_edge {
-            rcu.apply_edge_mutation(&edge);
-        }
-        let _ = rcu.apply_edge_mutations(&link_res.dep_conflicts);
-        for am in link_res.dep_ams {
-            rcu.apply_amendment_mutation(&am);
+        if let Some(rcu_idx) = rcu {
+            if let Some(edge) = link_res.new_edge {
+                rcu_idx.apply_edge_mutation(&edge);
+            }
+            let _ = rcu_idx.apply_edge_mutations(&link_res.dep_conflicts);
+            for am in link_res.dep_ams {
+                rcu_idx.apply_amendment_mutation(&am);
+            }
         }
     }
     Ok(())

@@ -12,10 +12,156 @@ use super::{
     AdrHealthFinding, AdrHealthSeverity, CODE_ADR_DEAD_PATH_GLOBS, GlobExpansion, ParsedLocalAdr,
     expand_normalized_glob, is_literal_non_wildcard_glob,
 };
-use crate::critic::glob_matches_path;
+use crate::critic::{
+    CompiledGlob, glob_matches_path, normalized_literal_glob_key, normalized_segments_literal_key,
+    split_normalized_path_segments,
+};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+
+/// Pre-indexed tracked workspace file paths shared across `adr health` glob hygiene and conflict
+/// checks. Supports O(1) case-insensitive multi-match literal lookup (preserving exact
+/// [`glob_matches_path`] ASCII/Unicode semantics) and pre-split zero-allocation wildcard scans.
+pub(crate) struct TrackedFilesIndex<'a> {
+    raw_paths: &'a [String],
+    segments: Vec<Vec<&'a str>>,
+    literal_indices: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> TrackedFilesIndex<'a> {
+    pub(crate) fn build(tracked_files: &'a [String]) -> Self {
+        let mut segments = Vec::with_capacity(tracked_files.len());
+        let mut literal_indices: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(tracked_files.len());
+        for (idx, path) in tracked_files.iter().enumerate() {
+            let segs = split_normalized_path_segments(path);
+            if !segs.is_empty() {
+                let key = normalized_segments_literal_key(&segs);
+                literal_indices.entry(key).or_default().push(idx);
+            }
+            segments.push(segs);
+        }
+        Self {
+            raw_paths: tracked_files,
+            segments,
+            literal_indices,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.raw_paths.len()
+    }
+
+    fn visit_pattern_matches(
+        &self,
+        pat: &str,
+        excluded: Option<&[bool]>,
+        mut on_match: impl FnMut(usize),
+    ) {
+        if is_literal_non_wildcard_glob(pat) {
+            let Some(key) = normalized_literal_glob_key(pat) else {
+                return;
+            };
+            let Some(indices) = self.literal_indices.get(&key) else {
+                return;
+            };
+            let pat_ascii = pat.is_ascii();
+            for &idx in indices {
+                if excluded.is_some_and(|mask| mask[idx]) {
+                    continue;
+                }
+                if (!pat_ascii || !self.raw_paths[idx].is_ascii())
+                    && !glob_matches_path(pat, &self.raw_paths[idx])
+                {
+                    continue;
+                }
+                on_match(idx);
+            }
+            return;
+        }
+        let Some(compiled) = CompiledGlob::compile(pat) else {
+            return;
+        };
+        for (idx, segs) in self.segments.iter().enumerate() {
+            if excluded.is_some_and(|mask| mask[idx]) {
+                continue;
+            }
+            if compiled.matches_segments(segs) {
+                on_match(idx);
+            }
+        }
+    }
+
+    pub(crate) fn any_matches_excluding(&self, pat: &str, excluded: &[bool]) -> bool {
+        if is_literal_non_wildcard_glob(pat) {
+            let Some(key) = normalized_literal_glob_key(pat) else {
+                return false;
+            };
+            let Some(indices) = self.literal_indices.get(&key) else {
+                return false;
+            };
+            let pat_ascii = pat.is_ascii();
+            return indices.iter().copied().any(|idx| {
+                !excluded[idx]
+                    && ((pat_ascii && self.raw_paths[idx].is_ascii())
+                        || glob_matches_path(pat, &self.raw_paths[idx]))
+            });
+        }
+        let Some(compiled) = CompiledGlob::compile(pat) else {
+            return false;
+        };
+        self.segments
+            .iter()
+            .enumerate()
+            .any(|(idx, segs)| !excluded[idx] && compiled.matches_segments(segs))
+    }
+
+    pub(crate) fn build_exclude_mask(&self, expanded_excludes: &[String]) -> Vec<bool> {
+        let mut mask = vec![false; self.raw_paths.len()];
+        for ex in expanded_excludes {
+            self.visit_pattern_matches(ex, None, |idx| {
+                mask[idx] = true;
+            });
+        }
+        mask
+    }
+
+    /// Collect all tracked-file indices matching `path_globs` minus `exclude_path_globs` using
+    /// exact [`super::adr_effective_globs_match_path`] semantics (unverifiable excludes ignored).
+    pub(crate) fn matched_indices_for_adr(
+        &self,
+        path_globs: &[String],
+        exclude_path_globs: &[String],
+    ) -> HashSet<usize> {
+        if path_globs.is_empty() || self.raw_paths.is_empty() {
+            return HashSet::new();
+        }
+        let mut expanded_excludes = Vec::new();
+        for g in exclude_path_globs {
+            if let GlobExpansion::Patterns(ps) = expand_normalized_glob(g) {
+                expanded_excludes.extend(ps);
+            }
+        }
+        let excluded = if expanded_excludes.is_empty() {
+            None
+        } else {
+            Some(self.build_exclude_mask(&expanded_excludes))
+        };
+        let mut matched = HashSet::new();
+        for g in path_globs {
+            let GlobExpansion::Patterns(ps) = expand_normalized_glob(g) else {
+                continue;
+            };
+            for pat in &ps {
+                self.visit_pattern_matches(pat, excluded.as_deref(), |idx| {
+                    matched.insert(idx);
+                });
+            }
+        }
+        matched
+    }
+}
 
 /// Non-blocking `adr health` code emitted when an ADR's `path_globs` fan out over an excessively
 /// large share of tracked workspace files (after subtracting `exclude_path_globs`).
@@ -66,7 +212,19 @@ pub fn evaluate_glob_fanout(
     exclude_path_globs: &[String],
     tracked_files: &[String],
 ) -> Option<BroadGlobReport> {
-    let total = tracked_files.len();
+    if path_globs.is_empty() || tracked_files.len() < MIN_BROAD_GLOB_MATCHED_FILES {
+        return None;
+    }
+    let index = TrackedFilesIndex::build(tracked_files);
+    evaluate_glob_fanout_indexed(path_globs, exclude_path_globs, &index)
+}
+
+pub(crate) fn evaluate_glob_fanout_indexed(
+    path_globs: &[String],
+    exclude_path_globs: &[String],
+    tracked_index: &TrackedFilesIndex<'_>,
+) -> Option<BroadGlobReport> {
+    let total = tracked_index.len();
     if path_globs.is_empty() || total < MIN_BROAD_GLOB_MATCHED_FILES {
         return None;
     }
@@ -85,16 +243,15 @@ pub fn evaluate_glob_fanout(
         }
     }
 
-    let eligible_files: Vec<&str> = tracked_files
-        .iter()
-        .map(String::as_str)
-        .filter(|fp| !expanded_excludes.iter().any(|ex| glob_matches_path(ex, fp)))
-        .collect();
-    if eligible_files.len() < MIN_BROAD_GLOB_MATCHED_FILES {
+    let excluded_mask = tracked_index.build_exclude_mask(&expanded_excludes);
+    let eligible_count = excluded_mask.iter().filter(|&&ex| !ex).count();
+    if eligible_count < MIN_BROAD_GLOB_MATCHED_FILES {
         return None;
     }
 
-    let mut union_hit = vec![false; eligible_files.len()];
+    let mut union_hit = vec![false; total];
+    let mut glob_hit_epoch = vec![0u32; total];
+    let mut epoch = 0u32;
     let mut seen_expanded: HashSet<Vec<String>> = HashSet::new();
     let mut broad_single_globs: Vec<(String, usize)> = Vec::new();
 
@@ -111,12 +268,20 @@ pub fn evaluate_glob_fanout(
         if !seen_expanded.insert(patterns.clone()) {
             continue;
         }
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            glob_hit_epoch.fill(0);
+            epoch = 1;
+        }
         let mut glob_matched = 0usize;
-        for (idx, fp) in eligible_files.iter().enumerate() {
-            if patterns.iter().any(|pat| glob_matches_path(pat, fp)) {
-                glob_matched += 1;
-                union_hit[idx] = true;
-            }
+        for pat in &patterns {
+            tracked_index.visit_pattern_matches(pat, Some(&excluded_mask), |idx| {
+                if glob_hit_epoch[idx] != epoch {
+                    glob_hit_epoch[idx] = epoch;
+                    glob_matched += 1;
+                    union_hit[idx] = true;
+                }
+            });
         }
         if exceeds_fanout_floor(glob_matched, total, PER_GLOB_FANOUT_PCT) {
             broad_single_globs.push((trimmed.to_string(), glob_matched));
@@ -156,6 +321,23 @@ pub(crate) fn find_dead_path_globs(
     canon_ws_root: &Path,
     expected_euid: u32,
 ) -> BTreeSet<String> {
+    let index = TrackedFilesIndex::build(tracked_files);
+    find_dead_path_globs_indexed(
+        path_globs,
+        exclude_path_globs,
+        &index,
+        canon_ws_root,
+        expected_euid,
+    )
+}
+
+pub(crate) fn find_dead_path_globs_indexed(
+    path_globs: &[String],
+    exclude_path_globs: &[String],
+    tracked_index: &TrackedFilesIndex<'_>,
+    canon_ws_root: &Path,
+    expected_euid: u32,
+) -> BTreeSet<String> {
     let mut expanded_excludes: Vec<String> = Vec::new();
     let mut has_unverifiable_exclude = false;
     for g in exclude_path_globs {
@@ -177,6 +359,7 @@ pub(crate) fn find_dead_path_globs(
         })
         .collect();
 
+    let mut excluded_mask_opt: Option<Vec<bool>> = None;
     let mut dead: BTreeSet<String> = BTreeSet::new();
     for (idx, raw_glob) in path_globs.iter().enumerate() {
         let Some(patterns) = expanded_entries[idx].as_deref() else {
@@ -216,10 +399,9 @@ pub(crate) fn find_dead_path_globs(
                         )
                 });
             }
-            tracked_files.iter().any(|fp| {
-                glob_matches_path(pat, fp)
-                    && !expanded_excludes.iter().any(|ex| glob_matches_path(ex, fp))
-            })
+            let mask = excluded_mask_opt
+                .get_or_insert_with(|| tracked_index.build_exclude_mask(&expanded_excludes));
+            tracked_index.any_matches_excluding(pat, mask)
         });
         if !matches_any {
             dead.insert(raw_glob.clone());
@@ -229,9 +411,10 @@ pub(crate) fn find_dead_path_globs(
 }
 
 /// Inspect active sealed ADRs for `path_globs` matching zero workspace files.
-pub(crate) fn check_dead_path_globs(
+pub(crate) fn check_dead_path_globs_indexed(
     adrs: &[ParsedLocalAdr],
     ws_ctx: &WorkspaceContext,
+    tracked_index: &TrackedFilesIndex<'_>,
     expected_euid: u32,
     findings: &mut Vec<AdrHealthFinding>,
 ) {
@@ -239,10 +422,10 @@ pub(crate) fn check_dead_path_globs(
         if !adr.is_active_sealed || adr.path_globs.is_empty() {
             continue;
         }
-        let dead = find_dead_path_globs(
+        let dead = find_dead_path_globs_indexed(
             &adr.path_globs,
             &adr.frontmatter.exclude_path_globs,
-            &ws_ctx.tracked_files,
+            tracked_index,
             &ws_ctx.canon_ws_root,
             expected_euid,
         );
@@ -297,19 +480,19 @@ pub(crate) fn format_draft_scope_blind_spot(
 }
 
 /// Inspect active sealed ADRs for broad `path_globs` fanout (`ADR_BROAD_PATH_GLOBS`).
-pub(crate) fn check_broad_path_globs(
+pub(crate) fn check_broad_path_globs_indexed(
     adrs: &[ParsedLocalAdr],
-    ws_ctx: &WorkspaceContext,
+    tracked_index: &TrackedFilesIndex<'_>,
     findings: &mut Vec<AdrHealthFinding>,
 ) {
     for adr in adrs {
         if !adr.is_active_sealed || adr.path_globs.is_empty() {
             continue;
         }
-        let Some(rep) = evaluate_glob_fanout(
+        let Some(rep) = evaluate_glob_fanout_indexed(
             &adr.path_globs,
             &adr.frontmatter.exclude_path_globs,
-            &ws_ctx.tracked_files,
+            tracked_index,
         ) else {
             continue;
         };

@@ -249,7 +249,7 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
 }
 
 pub fn render_snapshot_json(payload: &TuiSnapshotPayload) -> anyhow::Result<String> {
-    Ok(serde_json::to_string_pretty(payload)?)
+    Ok(crate::fmt::format_json_stdout(payload)?)
 }
 
 pub struct TuiAppState {

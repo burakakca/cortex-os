@@ -346,15 +346,11 @@ pub(super) fn run_grant_list(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "workspace_ns": ctx.ws_ns,
-                "grants": grants,
-                "pending": pending,
-            }))
-            .unwrap_or_default()
-        );
+        crate::fmt::print_json(&json!({
+            "workspace_ns": ctx.ws_ns,
+            "grants": grants,
+            "pending": pending,
+        }));
     } else {
         if !pending_only {
             println!(
@@ -451,23 +447,29 @@ pub(super) fn run_grant_revoke(
         ),
         |(ids, reauth_ids)| {
             if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "workspace_ns": ctx.ws_ns,
-                        "revoked": ids,
-                        "revoked_reauth_sessions": reauth_ids,
-                    }))
-                    .unwrap_or_default()
-                );
+                crate::fmt::print_json(&json!({
+                    "workspace_ns": ctx.ws_ns,
+                    "revoked": ids,
+                    "revoked_reauth_sessions": reauth_ids,
+                }));
             } else if all || !reauth_ids.is_empty() {
-                println!(
-                    "Revoked {} grant(s) ({}) and {} reauth session(s) ({})",
-                    ids.len(),
-                    ids.join(", "),
-                    reauth_ids.len(),
-                    reauth_ids.join(", ")
-                );
+                let grants_part = if ids.is_empty() {
+                    format!("{} grant(s)", ids.len())
+                } else {
+                    format!("{} grant(s) ({})", ids.len(), ids.join(", "))
+                };
+                let reauth_part = if reauth_ids.is_empty() {
+                    format!("{} reauth session(s)", reauth_ids.len())
+                } else {
+                    format!(
+                        "{} reauth session(s) ({})",
+                        reauth_ids.len(),
+                        reauth_ids.join(", ")
+                    )
+                };
+                println!("Revoked {grants_part} and {reauth_part}.");
+            } else if ids.is_empty() {
+                println!("Revoked 0 grant(s).");
             } else {
                 println!("Revoked {} grant(s): {}", ids.len(), ids.join(", "));
             }
@@ -490,15 +492,11 @@ pub(super) fn run_grant_prune(workspace_opt: Option<PathBuf>, json_out: bool) ->
         ),
         |(pruned_grants, pruned_pending)| {
             if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "workspace_ns": ctx.ws_ns,
-                        "pruned_grants": pruned_grants,
-                        "pruned_pending": pruned_pending,
-                    }))
-                    .unwrap_or_default()
-                );
+                crate::fmt::print_json(&json!({
+                    "workspace_ns": ctx.ws_ns,
+                    "pruned_grants": pruned_grants,
+                    "pruned_pending": pruned_pending,
+                }));
             } else {
                 println!(
                     "Pruned {pruned_grants} inactive grant(s) and {pruned_pending} expired pending request(s)."

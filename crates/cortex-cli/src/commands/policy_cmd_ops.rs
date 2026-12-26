@@ -389,13 +389,28 @@ pub(crate) fn has_maintainers_toml_on_disk(ws: &Path) -> bool {
 
 pub(crate) fn emit_policy_err(json: bool, code: ExitCode, msg: &str) -> ExitCode {
     if json {
-        println!(
-            "{}",
-            json!({
-                "status": "error",
-                "error_message": msg,
-            })
-        );
+        let canon = if code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            || msg.contains("POLICY_TAMPER_DETECTED")
+            || msg.contains("POLICY_RATCHET_VIOLATION")
+        {
+            CanonicalExitCode::PolicyTamperDetected
+        } else if code == ExitCode::from(CanonicalExitCode::CiViolation) {
+            CanonicalExitCode::CiViolation
+        } else if code == ExitCode::from(CanonicalExitCode::SandboxUnavailable) {
+            CanonicalExitCode::SandboxUnavailable
+        } else if code == ExitCode::from(CanonicalExitCode::IpcProtocolError) {
+            CanonicalExitCode::IpcProtocolError
+        } else {
+            CanonicalExitCode::ShallowRepoOrUsage
+        };
+        let explicit_code = if msg.contains("POLICY_RATCHET_VIOLATION") {
+            Some("POLICY_RATCHET_VIOLATION")
+        } else {
+            None
+        };
+        let mut extra = serde_json::Map::new();
+        extra.insert("error_message".to_string(), json!(msg));
+        crate::fmt::emit_cli_json_error_with_fields(canon, explicit_code, msg, Some(extra));
     }
     eprintln!("{msg}");
     code
@@ -500,23 +515,20 @@ pub(crate) fn finish_policy_mutation(ctx: MutationFinishCtx<'_>) -> ExitCode {
     }
 
     if ctx.json {
-        println!(
-            "{}",
-            json!({
-                "status": "ok",
-                "action": ctx.action_desc,
-                "created_new": ctx.created_new,
-                "changed": ctx.changed,
-                "schema_version": lock.schema_version,
-                "lock_blake3": lock.lock_blake3,
-                "effective_controls": lock.effective_controls,
-                "parent_controls_floor": lock.parent_controls_floor,
-                "sigs_file": sigs_written.as_ref().map(|(p, _, _)| p.as_str()),
+        crate::fmt::print_json(&json!({
+            "status": "ok",
+            "action": ctx.action_desc,
+            "created_new": ctx.created_new,
+            "changed": ctx.changed,
+            "schema_version": lock.schema_version,
+            "lock_blake3": lock.lock_blake3,
+            "effective_controls": lock.effective_controls,
+            "parent_controls_floor": lock.parent_controls_floor,
+            "sigs_file": sigs_written.as_ref().map(|(p, _, _)| p.as_str()),
                 "sigs_count": sigs_written.as_ref().map(|(_, n, _)| *n),
                 "signed_against": sigs_written.as_ref().map(|(_, _, b)| b.as_str()),
                 "team_signing_required": team_signing_hint,
-            })
-        );
+            }));
     } else {
         println!(
             "cortex policy {}: OK (schema={}, changed={}, lock_blake3={})",

@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::common::{
-    check_not_shallow_repo, emit_cli_json_error, open_local_cli_engine_in_cortex_home,
-    open_local_cli_engine_with_code_db, read_nofollow_utf8_bounded, resolve_cortex_home_dir,
-    resolve_home_dir_opt, resolve_workspace_namespace, resolve_workspace_or_cwd,
+    check_not_shallow_repo, emit_cli_json_error, read_nofollow_utf8_bounded,
+    resolve_cortex_home_dir, resolve_home_dir_opt, resolve_workspace_namespace,
+    resolve_workspace_or_cwd,
 };
 use crate::cli::{parse_scip_sensitivity_arg, CriticArgs, ScipArgs, ScipSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
@@ -14,7 +14,6 @@ use crate::rule_synth_gate::{
     check_draft_yaml_locked_rule_severities, validate_and_stage_rule_bundle_with_guard,
     DualAgentRuleBundle,
 };
-use crate::runtime_init::build_tokio_runtime;
 use crate::scip_runner::{
     materialize_trusted_sandbox_assets, resolve_git_head_sha, run_full_scip_pipeline,
     verify_scip_regular_file_within_root, ScipPipelineContext, WorkspaceScipCoordinator,
@@ -183,51 +182,14 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
                 );
             }
         };
-        let effective_sensitivity =
-            match resolve_local_scip_sensitivity(&canon_ws, requested_sensitivity) {
-                Ok(s) => s,
-                Err((code, msg)) => return emit_scip_err(opts.json, code, None, &msg),
-            };
-        let engine = match open_local_cli_engine_in_cortex_home(
-            opts.cortex_home.as_deref(),
-            None,
-            opts.code_db,
-        ) {
-            Ok(eng) => eng,
-            Err(e) => {
-                return emit_scip_err(opts.json, CanonicalExitCode::SandboxUnavailable, None, &e);
-            }
-        };
-        let ns = resolve_workspace_namespace(&canon_ws, None);
-        let commit_sha = resolve_git_head_sha(&canon_ws);
-        let now_iso = monotonic_iso8601_utc();
-        return match engine.ingest_scip_file_for_namespace(
-            &ns,
-            effective_sensitivity,
+        return run_scip_ingest_local(
+            &canon_ws,
             &target_scip,
-            &commit_sha,
-            &now_iso,
-        ) {
-            Ok(summary) => {
-                if opts.json {
-                    if let Ok(s) = serde_json::to_string_pretty(&summary) {
-                        println!("{s}");
-                    }
-                } else {
-                    println!(
-                        "cortex scip ingest: OK (docs={}, symbols={}, occurrences={}, relations={})",
-                        summary.documents_ingested, summary.symbols_upserted, summary.occurrences_upserted, summary.relationships_upserted
-                    );
-                }
-                ExitCode::from(EXIT_OK)
-            }
-            Err(e) => emit_scip_err(
-                opts.json,
-                CanonicalExitCode::ShallowRepoOrUsage,
-                None,
-                &format!("cortex scip ingest failed: {e}"),
-            ),
-        };
+            requested_sensitivity,
+            opts.cortex_home.as_deref(),
+            opts.code_db,
+            opts.json,
+        );
     }
 
     let scip_relative_path = if let Some(sf) = opts.scip_file.as_deref() {
@@ -307,7 +269,7 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
                 ),
             );
         }
-        let Ok(rt) = build_tokio_runtime(2) else {
+        let Ok(rt) = crate::runtime_init::build_current_thread_tokio_runtime() else {
             return emit_scip_err(
                 opts.json,
                 CanonicalExitCode::SandboxUnavailable,
@@ -330,9 +292,7 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
         return match ipc_res {
             Ok(resp) => {
                 if opts.json {
-                    if let Ok(s) = serde_json::to_string_pretty(&resp) {
-                        println!("{s}");
-                    }
+                    crate::fmt::print_json(&resp);
                 } else if resp.exit_code == EXIT_OK {
                     println!(
                         "cortex scip: OK (symbols={}, relations={}, singleflight={}, debounced={})",
@@ -371,14 +331,19 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
         };
     let explicit_cortex_home = opts.cortex_home.clone();
     let cortex_home = opts.cortex_home.unwrap_or_else(resolve_cortex_home_dir);
-    let engine = match open_local_cli_engine_in_cortex_home(
+    let code_pool = match super::common::open_local_cli_code_db_only(
         explicit_cortex_home.as_deref(),
         None,
         opts.code_db,
     ) {
-        Ok(eng) => eng,
+        Ok(pool) => pool,
         Err(e) => {
-            return emit_scip_err(opts.json, CanonicalExitCode::SandboxUnavailable, None, &e);
+            let code = if e.contains("POLICY_TAMPER_DETECTED") {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::SandboxUnavailable
+            };
+            return emit_scip_err(opts.json, code, None, &e);
         }
     };
     let (seatbelt_profile, linux_script) = match (opts.profile, opts.linux_sandbox_script) {
@@ -404,7 +369,7 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
     let ci_env_is_true = std::env::var("CI").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
     let ns = resolve_workspace_namespace(&canon_ws, None);
     let ctx = ScipPipelineContext {
-        engine: &engine,
+        code_pool: &code_pool,
         namespace: &ns,
         sensitivity: effective_sensitivity,
         workspace_root: &canon_ws,
@@ -422,9 +387,7 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
     match run_full_scip_pipeline(&ctx, &rpc_req) {
         Ok(resp) => {
             if opts.json {
-                if let Ok(s) = serde_json::to_string_pretty(&resp) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&resp);
             } else if resp.exit_code == EXIT_OK {
                 println!("cortex scip --direct: OK (symbols={}, relations={})", resp.ingested_symbols, resp.ingested_relations);
             } else {
@@ -484,9 +447,7 @@ where
     match validate_and_stage_rule_bundle_with_guard(ws, &bundle, subagent_guard) {
         Ok(report) => {
             if json {
-                if let Ok(s) = serde_json::to_string_pretty(&report) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&report);
             } else if !report.accepted {
                 eprintln!(
                     "cortex critic --synthesize-rule: REJECTED rule='{}': {}",
@@ -504,6 +465,75 @@ where
             eprintln!("cortex critic rule staging failed: {e}");
             ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
         }
+    }
+}
+
+fn run_scip_ingest_local(
+    canon_ws: &Path,
+    target_scip: &Path,
+    requested_sensitivity: Option<Sensitivity>,
+    cortex_home: Option<&Path>,
+    code_db: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    let effective_sensitivity = match resolve_local_scip_sensitivity(canon_ws, requested_sensitivity) {
+        Ok(s) => s,
+        Err((code, msg)) => return emit_scip_err(emit_json, code, None, &msg),
+    };
+    let code_pool = match super::common::open_local_cli_code_db_only(cortex_home, None, code_db) {
+        Ok(pool) => pool,
+        Err(e) => {
+            let code = if e.contains("POLICY_TAMPER_DETECTED") {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::SandboxUnavailable
+            };
+            return emit_scip_err(emit_json, code, None, &e);
+        }
+    };
+    let conn = match code_pool.acquire() {
+        Ok(c) => c,
+        Err(e) => {
+            return emit_scip_err(
+                emit_json,
+                CanonicalExitCode::SandboxUnavailable,
+                None,
+                &format!("cortex scip ingest DB acquire failed: {e}"),
+            );
+        }
+    };
+    let ns = resolve_workspace_namespace(canon_ws, None);
+    let commit_sha = resolve_git_head_sha(canon_ws);
+    let now_iso = monotonic_iso8601_utc();
+    match cortex_core::scip_prune::ingest_scip_file_nofollow_for_namespace_with_prune(
+        &conn,
+        &ns,
+        effective_sensitivity,
+        target_scip,
+        &commit_sha,
+        &now_iso,
+        false,
+    ) {
+        Ok(summary) => {
+            if emit_json {
+                crate::fmt::print_json(&summary);
+            } else {
+                println!(
+                    "cortex scip ingest: OK (docs={}, symbols={}, occurrences={}, relations={})",
+                    summary.documents_ingested,
+                    summary.symbols_upserted,
+                    summary.occurrences_upserted,
+                    summary.relationships_upserted
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => emit_scip_err(
+            emit_json,
+            CanonicalExitCode::ShallowRepoOrUsage,
+            None,
+            &format!("cortex scip ingest failed: {e}"),
+        ),
     }
 }
 
@@ -662,22 +692,21 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
         Vec::new()
     };
 
-    let Ok(engine) = open_local_cli_engine_with_code_db(args.db, args.code_db) else {
-        return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+    let code_pool = match super::common::open_local_cli_code_db_only(None, args.db.as_deref(), args.code_db) {
+        Ok(p) => p,
+        Err(e) => return crate::fmt::emit_cli_error(args.json, if e.contains("POLICY_TAMPER_DETECTED") { CanonicalExitCode::PolicyTamperDetected } else { CanonicalExitCode::SandboxUnavailable }, None, &e, true),
     };
-    if let Err(e) = engine.reload_constitution_from_workspace(&ws) {
-        eprintln!(
-            "{}: failed loading workspace constitution in {}: {e}",
-            CanonicalExitCode::PolicyTamperDetected.symbol(),
-            ws.display()
-        );
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
+    let (constitution, _) = match cortex_core::Constitution::load_from_workspace(&ws) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!("{}: failed loading workspace constitution in {}: {e}", CanonicalExitCode::PolicyTamperDetected.symbol(), ws.display());
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
     let ns = resolve_workspace_namespace(&ws, None);
-    let local_verified = crate::ipc::verify_local_endpoint_from_config(&ws);
     let egress_mode = crate::ipc::resolve_client_egress_mode(
         std::env::var("CORTEX_EGRESS_MODE").ok().as_deref(),
-        local_verified,
+        crate::ipc::verify_local_endpoint_from_config(&ws),
     );
     if let Some(ref lock) = policy_lock_opt
         && let Err(msg) = cortex_core::check_egress_allowed(&lock.effective_controls, egress_mode)
@@ -685,19 +714,19 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
         eprintln!("POLICY_EGRESS_DENIED: {msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
-    match engine.run_chess_critic_for_namespace_with_egress(
-        &ns,
+    match cortex_core::evaluate_chess_critic_scoped(cortex_core::ChessCriticContext {
+        namespace: &ns,
         egress_mode,
-        &packs,
-        &changed_files,
-        diff_text.as_deref(),
+        packs: &packs,
+        code_pool: Some(&code_pool),
+        constitution: &constitution,
+        changed_files: &changed_files,
+        diff_text: diff_text.as_deref(),
         external_candidates,
-    ) {
+    }) {
         Ok(report) => {
             if args.json {
-                if let Ok(s) = serde_json::to_string_pretty(&report) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&report);
             } else {
                 let pack_ids: Vec<&str> = report.selected_packs.iter().map(|p| p.pack_id.as_str()).collect();
                 let dropped_pack_ids: Vec<&str> =

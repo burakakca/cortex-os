@@ -229,4 +229,7 @@ pub struct BootstrapArgs {
     pub cortex_home: Option<PathBuf>,
     #[arg(long)]
     pub db: Option<PathBuf>,
+    /// Emit machine-readable JSON output to `stdout`.
+    #[arg(long)]
+    pub json: bool,
 }

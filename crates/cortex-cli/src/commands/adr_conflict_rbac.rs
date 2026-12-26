@@ -15,7 +15,7 @@ use cortex_core::{
 };
 use rusqlite::Connection;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn hash_length_prefixed_conflict_preimage(
     mode: &str,
@@ -34,29 +34,7 @@ fn hash_length_prefixed_conflict_preimage(
 }
 
 pub(super) fn check_sqlite_sidecars_not_symlinks(db_path: &Path) -> Result<(), String> {
-    let base = db_path.as_os_str().to_os_string();
-    for suffix in ["-wal", "-shm"] {
-        let mut s = base.clone();
-        s.push(suffix);
-        let sidecar = PathBuf::from(s);
-        match std::fs::symlink_metadata(&sidecar) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: SQLite sidecar `{}` is a symlink",
-                    sidecar.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: failed inspecting SQLite sidecar `{}`: {e}",
-                    sidecar.display()
-                ));
-            }
-        }
-    }
-    Ok(())
+    super::common_io::check_sqlite_sidecars_not_symlinks(db_path)
 }
 
 pub(super) fn lookup_endpoint_checked(

@@ -173,6 +173,10 @@ fn dispatch_audit_subcommand(action: AuditSubcommand) -> ExitCode {
     }
 }
 
+fn assert_gate_policy(heavy_gate: &SubcommandLazyResource<()>, expected: CommandInitPolicy) {
+    debug_assert_eq!(heavy_gate.policy(), expected);
+}
+
 fn ensure_lazy_gate(heavy_gate: &SubcommandLazyResource<()>, fallback_policy: Option<CommandInitPolicy>) {
     if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {
         let _ = heavy_gate.get_or_try_init(|| Ok(()));
@@ -225,23 +229,23 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
     match command {
         Commands::Doctor(args) => daemon::run_doctor_cli(args, heavy_gate),
         Commands::Upgrade(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             upgrade_cmd::run_upgrade_cli(args)
         }
         Commands::Service(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             service_cmd::run_service_cli(args)
         }
         Commands::CiCheck(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             scip_eval::run_ci_check_cli(args, heavy_gate)
         }
         Commands::SynthesizeRule(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             rules_cmd::run_synthesize_rule_cli(args, heavy_gate)
         }
         Commands::Rules(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             rules_cmd::run_rules_cli(args)
         }
         Commands::ExportRule(args) => {
@@ -255,7 +259,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         Commands::HookOpenCode(args) => hooks::run_hook_opencode_cli(args, heavy_gate),
         Commands::HookPi(args) => hooks::run_hook_pi_cli(args, heavy_gate),
         Commands::McpStdio(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             daemon::run_mcp_stdio_cli(args, heavy_gate)
         }
         Commands::Init(args) => {
@@ -303,7 +307,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             governance::run_approve_cli_with_quorum(args, q)
         }
         Commands::Reject(args) => {
-            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             let signing = governance::RejectSigningOptions {
                 signer: args.signer,
                 sign_key: args.sign_key,
@@ -321,11 +325,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             )
         }
         Commands::Grant(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             crate::grants::run_grant_cli(args)
         }
         Commands::Policy(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             policy_cmd::run_policy_cli(args)
         }
         Commands::Adr(args) => {
@@ -333,7 +337,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             adr_cmd::run_adr_cli(args)
         }
         Commands::Spec(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             let SpecSubcommand::ToAdr {
                 spec,
                 uid,
@@ -344,7 +348,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             spec_cmd::run_spec_to_adr_cli_impl(spec, uid, out_dir, path_globs, json)
         }
         Commands::Devcontainer(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             let DevcontainerSubcommand::Init {
                 out_dir,
                 dry_run,
@@ -375,11 +379,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             )
         }
         Commands::Stats(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             dispatch_stats_subcommand(args.action)
         }
         Commands::Gc(args) => {
-            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             admin_cmd::run_gc_cli_impl(args.db, args.events_db, args.days, args.json)
         }
         Commands::Relay(args) => {
@@ -387,11 +391,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             dispatch_relay_subcommand(args.action)
         }
         Commands::Sync(args) => {
-            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            ensure_lazy_gate(heavy_gate, Some(CommandInitPolicy::SqliteOnlyZeroModel));
             dispatch_sync_subcommand(args.action)
         }
         Commands::Audit(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             dispatch_audit_subcommand(args.action)
         }
         Commands::Consolidate(args) => {
@@ -403,7 +407,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             outbox_cmd::run_outbox_cli(args)
         }
         Commands::Feedback(args) => {
-            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             outbox_cmd::run_feedback_cli(args)
         }
         Commands::IngestHook(args) => {
@@ -416,7 +420,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         }
         Commands::Serve(args) => {
             if args.detach || args.stop || args.replace || args.json {
-                debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+                assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
                 return daemon_detach::run_serve_detach_or_stop_cli(args);
             }
             let compute_threads =
@@ -436,11 +440,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             daemon::run_status_cli(args)
         }
         Commands::Scip(args) => {
-            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             scip_eval::run_scip_cli(args)
         }
         Commands::Critic(args) => {
-            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             scip_eval::run_critic_cli(args)
         }
         Commands::Orchestrate(args) => {
@@ -448,7 +452,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             scip_eval::run_orchestrate_cli(args)
         }
         Commands::Toolchain(tc) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             daemon::run_toolchain_cli(tc)
         }
     }

@@ -24,6 +24,10 @@ pub use enrich::{
     enrich_steelman_with_packs_scoped_bounded,
 };
 pub use guards::glob_matches_path;
+pub(crate) use guards::{
+    CompiledGlob, normalized_literal_glob_key, normalized_segments_literal_key,
+    split_normalized_path_segments,
+};
 pub use pack_loader::{
     collect_pack_files_recursive_nofollow, compute_cortex_pack_canonical_json_and_digest,
     compute_pack_blake3_digest, load_pack_from_file_nofollow, load_packs_from_dir_nofollow,

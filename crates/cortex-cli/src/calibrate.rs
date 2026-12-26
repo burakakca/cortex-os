@@ -285,7 +285,12 @@ pub fn prompt_interactive_dilemmas<R: BufRead, W: Write>(
 
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
-        if n == 0 || line.trim().is_empty() {
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "calibration aborted (EOF)",
+            ));
+        } else if line.trim().is_empty() {
             choices[idx] = DilemmaChoice::A;
         } else {
             choices[idx] = parse_single_choice(&line)
@@ -471,20 +476,7 @@ pub fn run_calibrate_with_options(
         });
     }
 
-    let team_markers = detect_team_governance_markers(workspace_root)?;
-    if !team_markers.is_empty() && !(opts.project && opts.force) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to overwrite team `_genesis/constitution.yaml` because {} exist(s) in this workspace; run `cortex calibrate --personal` to write your personal `$CORTEX_HOME/profile.yaml` overlay, or (for team maintainers) run `cortex calibrate --project --force` to update the shared repository constitution",
-                team_markers.join(" and ")
-            ),
-        ));
-    }
-
-    // Fail closed BEFORE writing `_genesis/constitution.yaml` if `.cortex/managed.lock.json`
-    // is tampered or targets a newer Cortex version (`ADR-0018` §1).
-    crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(workspace_root)?;
+    preflight_project_calibrate(workspace_root, opts)?;
     let doc = build_constitution_from_choices(choices);
     let (written_path, preserved_existing_axioms, preserved_existing_guardians) =
         write_constitution_yaml_with_options(workspace_root, &doc, opts.reset_axioms)?;
@@ -501,6 +493,27 @@ pub fn run_calibrate_with_options(
         preserved_existing_axioms,
         preserved_existing_guardians,
     })
+}
+
+/// Run read-only preflight checks for repository calibration strictly before `/dev/tty` PIN
+/// or interactive prompts: enforces the team governance guard (`_genesis/maintainers.toml` /
+/// `policy.lock.json`) and managed-manifest compatibility fail-closed.
+pub(crate) fn preflight_project_calibrate(
+    workspace_root: &Path,
+    opts: &CalibrateOptions,
+) -> io::Result<()> {
+    let team_markers = detect_team_governance_markers(workspace_root)?;
+    if !team_markers.is_empty() && !(opts.project && opts.force) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to overwrite team `_genesis/constitution.yaml` because {} exist(s) in this workspace; run `cortex calibrate --personal` to write your personal `$CORTEX_HOME/profile.yaml` overlay, or (for team maintainers) run `cortex calibrate --project --force` to update the shared repository constitution",
+                team_markers.join(" and ")
+            ),
+        ));
+    }
+    crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(workspace_root)?;
+    Ok(())
 }
 
 /// Backward-compatible calibration entry point delegating to [`run_calibrate_with_options`] with
@@ -1048,5 +1061,13 @@ axioms:
         assert_eq!(after_reset.axioms.len(), 3);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interactive_dilemmas_abort_on_eof_instead_of_writing_defaults() {
+        let mut out = Vec::new();
+        let err = prompt_interactive_dilemmas(std::io::Cursor::new(b""), &mut out)
+            .expect_err("EOF must abort calibration instead of defaulting to A");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

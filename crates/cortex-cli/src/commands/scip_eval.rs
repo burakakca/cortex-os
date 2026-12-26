@@ -33,13 +33,14 @@ pub fn run_orchestrate_cli(args: OrchestrateArgs) -> ExitCode {
     if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex orchestrate")
     {
         if args.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "state": "POLICY_TAMPER_DETECTED",
-                    "exit_code": CanonicalExitCode::PolicyTamperDetected as u8,
-                    "error_message": msg,
-                })
+            let mut extra = serde_json::Map::new();
+            extra.insert("state".to_string(), serde_json::json!("POLICY_TAMPER_DETECTED"));
+            extra.insert("error_message".to_string(), serde_json::json!(msg));
+            crate::fmt::emit_cli_json_error_with_fields(
+                CanonicalExitCode::PolicyTamperDetected,
+                Some("POLICY_TAMPER_DETECTED"),
+                &msg,
+                Some(extra),
             );
         }
         eprintln!("{msg}");
@@ -85,9 +86,7 @@ pub fn run_orchestrate_cli(args: OrchestrateArgs) -> ExitCode {
         json: args.json,
     });
     if args.json {
-        if let Ok(s) = serde_json::to_string_pretty(&report) {
-            println!("{s}");
-        }
+        crate::fmt::print_json(&report);
         if report.exit_code != EXIT_OK
             && let Some(ref msg) = report.error_message
         {
@@ -162,9 +161,7 @@ pub fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<(
         );
     }
     if args.json {
-        if let Ok(s) = serde_json::to_string_pretty(&report) {
-            println!("{s}");
-        }
+        crate::fmt::print_json(&report);
     } else if report.exit_code == EXIT_OK {
         println!(
             "cortex ci-check: OK (tier={}, rules={}, changed_files={}, exempted_renames={}, moved_candidates={}, heavy_inits={})",
@@ -345,9 +342,7 @@ pub fn run_eval_cli(args: EvalArgs) -> ExitCode {
                         "all_gates_passed": q_rep.all_passed,
                         "failures": failures,
                     });
-                    if let Ok(s) = serde_json::to_string_pretty(&payload) {
-                        println!("{s}");
-                    }
+                    crate::fmt::print_json(&payload);
                 } else {
                     println!(
                         "cortex eval ({:?}): embedder={} (model_id={}) -> {}",
@@ -388,9 +383,7 @@ pub fn run_eval_cli(args: EvalArgs) -> ExitCode {
     ) {
         Ok(report) => {
             if args.json {
-                if let Ok(s) = serde_json::to_string_pretty(&report) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&report);
             } else {
                 println!(
                     "cortex eval: embedder={} (model_id={}, p50={:.3}ms, p95={:.3}ms) | U-Gate(n={}, FP={:.2}%, FN={:.2}%) | Recall(n={}, MRR@5={:.4}, Recall@5={:.4}) -> {}",

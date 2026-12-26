@@ -53,9 +53,7 @@ pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>)
         heavy_inits: heavy_gate.init_call_count(),
     });
     if args.json {
-        if let Ok(compact) = serde_json::to_string(&report) {
-            println!("{compact}");
-        }
+        crate::fmt::print_json(&report);
         if report.exit_code != EXIT_OK
             && let Some(ref msg) = report.error_message
         {
@@ -86,7 +84,7 @@ pub fn run_mcp_stdio_cli(args: McpStdioArgs, heavy_gate: &SubcommandLazyResource
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
-    let rt = match build_tokio_runtime(1) {
+    let rt = match crate::runtime_init::build_current_thread_tokio_runtime() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("failed to build mcp-stdio tokio runtime: {e}");
@@ -252,7 +250,7 @@ pub fn run_recall_cli(args: RecallArgs) -> ExitCode {
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
-    let rt = match build_tokio_runtime(2) {
+    let rt = match crate::runtime_init::build_current_thread_tokio_runtime() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("failed to build tokio runtime: {e}");
@@ -286,7 +284,7 @@ pub fn run_recall_cli(args: RecallArgs) -> ExitCode {
     match res {
         Ok(out) => {
             if args.json {
-                match serde_json::to_string_pretty(&out) {
+                match crate::fmt::format_json_stdout(&out) {
                     Ok(s) => println!("{s}"),
                     Err(e) => {
                         eprintln!("json serialization error: {e}");
@@ -572,7 +570,7 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
-    let rt = match build_tokio_runtime(2) {
+    let rt = match crate::runtime_init::build_current_thread_tokio_runtime() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("failed to build tokio runtime: {e}");
@@ -613,9 +611,7 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
                     &pending_provisional_adrs,
                     &active_grants,
                 );
-                if let Ok(s) = serde_json::to_string_pretty(&val) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&val);
             } else {
                 let effective_mode = st
                     .embedder_mode
@@ -786,13 +782,10 @@ pub fn run_toolchain_cli(tc: ToolchainArgs) -> ExitCode {
         }
     }
     if json {
-        let rendered = if receipts.len() == 1 {
-            serde_json::to_string_pretty(&receipts[0])
+        if receipts.len() == 1 {
+            crate::fmt::print_json(&receipts[0]);
         } else {
-            serde_json::to_string_pretty(&receipts)
-        };
-        if let Ok(s) = rendered {
-            println!("{s}");
+            crate::fmt::print_json(&receipts);
         }
     }
     ExitCode::from(EXIT_OK)

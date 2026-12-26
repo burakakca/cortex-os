@@ -34,6 +34,7 @@ pub(crate) struct AdrReviewCardInput<'a> {
     pub signer: Option<&'a str>,
     pub is_team_mode: bool,
     pub will_sync_db: bool,
+    pub projected_required_quorum: Option<usize>,
 }
 
 /// Build lossless `<U+XXXX>`-escaped `/dev/tty` review card lines for `cortex adr review`.
@@ -76,6 +77,11 @@ pub(crate) fn build_adr_review_card_lines(input: &AdrReviewCardInput<'_>) -> (St
             }
         ),
     ];
+    if let Some(req_q) = input.projected_required_quorum {
+        lines.push(format!(
+            "  quorum: awaiting co-signers (requires {req_q}; SQLite sync deferred until quorum)"
+        ));
+    }
     if let Some(title) = input.title.map(str::trim).filter(|s| !s.is_empty()) {
         let (t_esc, c) = escape_trunc(title, MAX_META_FIELD_CHARS);
         hidden += c;

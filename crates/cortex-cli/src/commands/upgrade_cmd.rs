@@ -222,9 +222,7 @@ fn run_upgrade_adopt_cli(
     match adopt_workspace_verified(opts, approval) {
         Ok(report) => {
             if json {
-                if let Ok(s) = serde_json::to_string_pretty(&report) {
-                    println!("{s}");
-                }
+                crate::fmt::print_json(&report);
             } else {
                 println!(
                     "cortex upgrade --adopt: wrote {} ({} managed entries, {} user data paths preserved)",

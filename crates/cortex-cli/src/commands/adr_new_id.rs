@@ -16,14 +16,9 @@ use std::process::ExitCode;
 
 fn emit_new_id_error(code: &str, message: &str, emit_json: bool, exit_code: CanonicalExitCode) -> ExitCode {
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "ok": false,
-                "error": code,
-                "message": message,
-            })
-        );
+        let mut extra = serde_json::Map::new();
+        extra.insert("error".to_string(), json!(code));
+        crate::fmt::emit_cli_json_error_with_fields(exit_code, Some(code), message, Some(extra));
     } else {
         eprintln!("cortex adr new-id: {code}: {message}");
     }
@@ -80,14 +75,11 @@ pub fn run_adr_new_id_cli(workspace: Option<PathBuf>, emit_json: bool) -> ExitCo
     };
 
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "uid": uid,
-                "date_utc": date_utc,
-                "filename_prefix": uid,
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "uid": uid,
+            "date_utc": date_utc,
+            "filename_prefix": uid,
+        }));
     } else {
         println!("{uid}");
     }

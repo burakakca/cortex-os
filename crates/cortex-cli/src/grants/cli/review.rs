@@ -641,10 +641,7 @@ pub(super) fn run_grant_review(opts: ReviewGrantOptions<'_>) -> ExitCode {
     ) {
         Ok(grant) => {
             if opts.json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&grant).unwrap_or_default()
-                );
+                crate::fmt::print_json(&grant);
             } else {
                 let next_review = match &grant.duration {
                     GrantDuration::Standing { next_review_at, .. } => next_review_at.as_str(),

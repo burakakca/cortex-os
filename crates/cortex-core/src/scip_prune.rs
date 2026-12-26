@@ -619,7 +619,7 @@ where
 /// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, auto-detect binary protobuf vs JSON fixture, validate
 /// all paths, and ingest scoped to `namespace` + `sensitivity` with optional full-snapshot
 /// stale-file pruning (`prune_absent_files`).
-pub(crate) fn ingest_scip_file_nofollow_for_namespace_with_prune(
+pub fn ingest_scip_file_nofollow_for_namespace_with_prune(
     conn: &Connection,
     namespace: &str,
     sensitivity: Sensitivity,

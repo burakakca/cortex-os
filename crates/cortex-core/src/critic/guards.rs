@@ -70,21 +70,35 @@ fn segment_wildcard_match(pattern_str: &str, text_str: &str) -> bool {
     pi == pattern.len()
 }
 
-fn match_segments(raw_pat_segs: &[&str], path_segs: &[&str]) -> bool {
-    let mut pat_segs: Vec<&str> = Vec::with_capacity(raw_pat_segs.len());
-    for &seg in raw_pat_segs {
-        if seg == "**" && pat_segs.last() == Some(&"**") {
-            continue;
+const STACK_DP_CAP: usize = 64;
+
+fn match_segments_deduped(pat_segs: &[&str], path_segs: &[&str]) -> bool {
+    let m = path_segs.len();
+    if m < STACK_DP_CAP {
+        let mut dp = [false; STACK_DP_CAP];
+        let mut next = [false; STACK_DP_CAP];
+        dp[0] = true;
+        for &pat in pat_segs {
+            if pat == "**" {
+                next[0] = dp[0];
+                for j in 1..=m {
+                    next[j] = dp[j] || next[j - 1];
+                }
+            } else {
+                next[0] = false;
+                for j in 1..=m {
+                    next[j] = dp[j - 1] && segment_wildcard_match(pat, path_segs[j - 1]);
+                }
+            }
+            std::mem::swap(&mut dp, &mut next);
         }
-        pat_segs.push(seg);
+        return dp[m];
     }
 
-    let m = path_segs.len();
     let mut dp = vec![false; m + 1];
     let mut next = vec![false; m + 1];
     dp[0] = true;
-
-    for pat in pat_segs {
+    for &pat in pat_segs {
         if pat == "**" {
             next[0] = dp[0];
             for j in 1..=m {
@@ -98,23 +112,92 @@ fn match_segments(raw_pat_segs: &[&str], path_segs: &[&str]) -> bool {
         }
         std::mem::swap(&mut dp, &mut next);
     }
-
     dp[m]
+}
+
+/// Split a raw path into slash-normalized non-empty segments matching [`glob_matches_path`].
+pub(crate) fn split_normalized_path_segments(raw_path: &str) -> Vec<&str> {
+    let norm = raw_path.trim().trim_start_matches("./").trim_matches('/');
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    norm.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// Compute a context-free per-char lowercase lookup key matching [`segment_wildcard_match`].
+///
+/// Uses `char::to_lowercase` rather than `str::to_lowercase` so context-sensitive Unicode mappings
+/// (such as Greek final sigma `Σ` -> `ς` vs `σ`) stay identical to [`glob_matches_path`].
+pub(crate) fn normalized_segments_literal_key(segs: &[&str]) -> String {
+    let mut out = String::new();
+    for (idx, seg) in segs.iter().enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        if seg.is_ascii() {
+            out.push_str(&seg.to_ascii_lowercase());
+        } else {
+            for ch in seg.chars() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compute a normalized lowercase lookup key for literal path matching (`None` when empty).
+pub(crate) fn normalized_literal_glob_key(raw: &str) -> Option<String> {
+    let segs = split_normalized_path_segments(raw);
+    if segs.is_empty() {
+        return None;
+    }
+    Some(normalized_segments_literal_key(&segs))
+}
+
+/// Pre-compiled slash-normalized glob pattern with consecutive `**` collapsed and zero-alloc DP.
+pub(crate) struct CompiledGlob<'a> {
+    pat_segs: Vec<&'a str>,
+}
+
+impl<'a> CompiledGlob<'a> {
+    pub(crate) fn compile(glob_pattern: &'a str) -> Option<Self> {
+        let norm_pat = glob_pattern
+            .trim()
+            .trim_start_matches("./")
+            .trim_matches('/');
+        if norm_pat.is_empty() {
+            return None;
+        }
+        let mut pat_segs = Vec::new();
+        for seg in norm_pat.split('/').filter(|s| !s.is_empty()) {
+            if seg == "**" && pat_segs.last() == Some(&"**") {
+                continue;
+            }
+            pat_segs.push(seg);
+        }
+        if pat_segs.is_empty() {
+            return None;
+        }
+        Some(Self { pat_segs })
+    }
+
+    pub(crate) fn matches_segments(&self, path_segs: &[&str]) -> bool {
+        if path_segs.is_empty() {
+            return false;
+        }
+        match_segments_deduped(&self.pat_segs, path_segs)
+    }
 }
 
 /// Deterministic slash-normalized path glob matcher supporting `**`, `*`, and `?`.
 pub fn glob_matches_path(glob_pattern: &str, raw_path: &str) -> bool {
-    let norm_pat = glob_pattern
-        .trim()
-        .trim_start_matches("./")
-        .trim_matches('/');
-    let norm_path = raw_path.trim().trim_start_matches("./").trim_matches('/');
-    if norm_pat.is_empty() || norm_path.is_empty() {
+    let Some(compiled) = CompiledGlob::compile(glob_pattern) else {
         return false;
-    }
-    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
-    match_segments(&pat_segs, &path_segs)
+    };
+    let path_segs = split_normalized_path_segments(raw_path);
+    compiled.matches_segments(&path_segs)
 }
 
 pub(super) fn normalize_tag_token(s: &str) -> String {

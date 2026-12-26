@@ -287,7 +287,7 @@ fn execute_stamp_no_db_and_db_sync_verify_purity_ordering_and_zero_phantom_audit
     let raw_items = crate::adr::collect_staged_adrs_raw_verified(&ws).unwrap();
 
     // 1. `execute_stamp_no_db` writes 0 `.git/cortex/` files and stamps cleanly.
-    let rc_nodb = execute_stamp_no_db(&ws, &raw_items, "2026-12-25T10:00:00Z", None, None, false);
+    let rc_nodb = execute_stamp_no_db(&ws, &raw_items, "2026-12-25T10:00:00Z", None, None, false, false);
     assert_eq!(rc_nodb, ExitCode::from(EXIT_OK));
     assert!(!ws.join(".git/cortex").exists(), "--no-db must not create .git/cortex");
     assert!(std::fs::read_to_string(&abs).unwrap().contains("HUMAN_VERIFIED"));
@@ -303,16 +303,19 @@ fn execute_stamp_no_db_and_db_sync_verify_purity_ordering_and_zero_phantom_audit
     symlink(tmp.join("evil-events.sqlite"), fresh_home.join("events.sqlite")).unwrap();
     let rc_sym = execute_stamp_db_sync(
         &ws,
+        StampDbSyncRequest {
+            explicit_db: None,
+            target_db: target_db.clone(),
+            items: raw_items.clone(),
+            verified_channel: "tty_pin_verified".to_string(),
+            now_iso: "2026-12-25T10:01:00Z".to_string(),
+            signer: None,
+            sign_key: None,
+            allow_restamp: false,
+            emit_json: false,
+        },
         None,
-        &target_db,
-        &raw_items,
-        "tty_pin_verified",
-        "2026-12-25T10:01:00Z",
         None,
-        None,
-        None,
-        None,
-        false,
     );
     assert_eq!(rc_sym, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
     assert!(!target_db.exists(), "cortex.sqlite must not be created when events.sqlite is symlinked");
@@ -323,16 +326,19 @@ fn execute_stamp_no_db_and_db_sync_verify_purity_ordering_and_zero_phantom_audit
     std::fs::write(ws.join(".git/index.lock"), b"lock").unwrap();
     let rc_lock = execute_stamp_db_sync(
         &ws,
+        StampDbSyncRequest {
+            explicit_db: None,
+            target_db: target_db.clone(),
+            items: raw_items.clone(),
+            verified_channel: "tty_pin_verified".to_string(),
+            now_iso: "2026-12-25T10:02:00Z".to_string(),
+            signer: None,
+            sign_key: None,
+            allow_restamp: false,
+            emit_json: false,
+        },
         None,
-        &target_db,
-        &raw_items,
-        "tty_pin_verified",
-        "2026-12-25T10:02:00Z",
         None,
-        None,
-        None,
-        None,
-        false,
     );
     assert_eq!(rc_lock, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
     {
@@ -351,16 +357,19 @@ fn execute_stamp_no_db_and_db_sync_verify_purity_ordering_and_zero_phantom_audit
     let raw_items = crate::adr::collect_staged_adrs_raw_verified(&ws).unwrap();
     let rc_ok = execute_stamp_db_sync(
         &ws,
+        StampDbSyncRequest {
+            explicit_db: None,
+            target_db: clean_db.clone(),
+            items: raw_items.clone(),
+            verified_channel: "tty_pin_verified".to_string(),
+            now_iso: "2026-12-25T10:03:00Z".to_string(),
+            signer: None,
+            sign_key: None,
+            allow_restamp: false,
+            emit_json: false,
+        },
         None,
-        &clean_db,
-        &raw_items,
-        "tty_pin_verified",
-        "2026-12-25T10:03:00Z",
         None,
-        None,
-        None,
-        None,
-        false,
     );
     assert_eq!(rc_ok, ExitCode::from(EXIT_OK));
     assert!(clean_db.is_file());
@@ -435,16 +444,19 @@ fn null_reversibility_sensitivity_constitutional_trim_and_pre_tty_preflight_inva
     let db = home.join("cortex.sqlite");
     let rc = execute_stamp_db_sync(
         &ws,
+        StampDbSyncRequest {
+            explicit_db: None,
+            target_db: db.clone(),
+            items: raw_items.clone(),
+            verified_channel: "tty_pin_verified".to_string(),
+            now_iso: "2026-12-25T10:05:00Z".to_string(),
+            signer: None,
+            sign_key: None,
+            allow_restamp: false,
+            emit_json: false,
+        },
         None,
-        &db,
-        &raw_items,
-        "tty_pin_verified",
-        "2026-12-25T10:05:00Z",
         None,
-        None,
-        None,
-        None,
-        false,
     );
     assert_eq!(rc, ExitCode::from(EXIT_OK));
 
@@ -1043,16 +1055,19 @@ fn adr_4142c7_team_unsigned_draft_and_preserved_sig_guard() {
     std::fs::write(ws.join(omit_rel), &omit_sens_doc).unwrap();
     let guard_rc = execute_stamp_db_sync(
         &ws,
-        None,
-        &guard_db,
-        std::slice::from_ref(&entries_omit[0].raw_item),
-        "tty_pin_verified",
-        "2026-12-25T10:05:01Z",
-        None,
-        None,
+        StampDbSyncRequest {
+            explicit_db: None,
+            target_db: guard_db.clone(),
+            items: vec![entries_omit[0].raw_item.clone()],
+            verified_channel: "tty_pin_verified".to_string(),
+            now_iso: "2026-12-25T10:05:01Z".to_string(),
+            signer: None,
+            sign_key: None,
+            allow_restamp: false,
+            emit_json: false,
+        },
         Some(&reg),
         None,
-        false,
     );
     assert_eq!(guard_rc, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
     assert!(!guard_db.exists(), "defense-in-depth guard must abort before creating SQLite");

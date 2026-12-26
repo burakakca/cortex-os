@@ -295,7 +295,7 @@ pub fn probe_daemon_hello_mismatch(socket_path: &Path, workspace_dir: &Path) -> 
     if !is_socket_listening(socket_path) {
         return offline(false, None);
     }
-    let Ok(rt) = crate::runtime_init::build_tokio_runtime(1) else {
+    let Ok(rt) = crate::runtime_init::build_current_thread_tokio_runtime() else {
         return offline(true, Some("failed creating tokio runtime for HELLO probe".to_string()));
     };
     let opts = ClientConnectOptions {
@@ -358,7 +358,7 @@ pub fn try_graceful_uds_shutdown(
         None => std::env::current_dir()
             .map_err(|e| format!("failed resolving current workspace for UDS shutdown: {e}"))?,
     };
-    let rt = crate::runtime_init::build_tokio_runtime(1)
+    let rt = crate::runtime_init::build_current_thread_tokio_runtime()
         .map_err(|e| format!("failed creating tokio runtime for UDS shutdown: {e}"))?;
     let opts = ClientConnectOptions {
         socket_path: socket_path.to_path_buf(),

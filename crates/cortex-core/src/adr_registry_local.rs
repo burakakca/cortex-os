@@ -193,21 +193,12 @@ fn verify_local_human_verified_adr(
     Ok(())
 }
 
-/// Lint a local workspace ADR inside a verified `docs/adr/` directory.
-///
-/// Enforces all size, Trojan-Source bidi/zero-width, prompt-injection, frontmatter, UID, and
-/// hygiene checks from [`crate::adr_registry::lint_adr_markdown`], while allowing `HUMAN_VERIFIED`
-/// ADRs only when their cryptographic body/frontmatter stamp (and maintainer quorum when
-/// `_genesis/maintainers.toml` is active) verifies cleanly. `CONSTITUTIONAL` Markdown ADRs are
-/// always rejected.
-pub fn lint_local_adr_markdown(
+fn collect_pre_parse_lint_findings(
     raw: &str,
     source_hint: &str,
-    ctx: &LocalAdrLintContext<'_>,
-) -> AdrLintReport {
-    let mut findings = Vec::new();
+    findings: &mut Vec<AdrLintFinding>,
+) {
     let byte_len = raw.len();
-
     if byte_len > MAX_ADR_FILE_BYTES {
         findings.push(AdrLintFinding {
             code: "ADR_SIZE_LIMIT_EXCEEDED".to_string(),
@@ -253,14 +244,27 @@ pub fn lint_local_adr_markdown(
             }
         }
     }
+}
+
+/// Lint a local workspace ADR inside a verified `docs/adr/` directory and return the parsed
+/// document alongside the lint report so callers avoid re-parsing YAML frontmatter.
+pub(crate) fn lint_local_adr_markdown_with_parsed(
+    raw: &str,
+    source_hint: &str,
+    ctx: &LocalAdrLintContext<'_>,
+) -> (AdrLintReport, Result<crate::md_sync::ParsedAdrDocument, String>) {
+    let mut findings = Vec::new();
+    let byte_len = raw.len();
+    collect_pre_parse_lint_findings(raw, source_hint, &mut findings);
 
     let mut uid_out = None;
     let mut claimed_status = None;
     let mut unapproved_status_flagged = false;
 
-    match parse_markdown_adr(raw) {
+    let parsed_res = parse_markdown_adr(raw);
+    match &parsed_res {
         Ok(parsed) => {
-            let fm = parsed.frontmatter;
+            let fm = &parsed.frontmatter;
             claimed_status = fm.epistemic_status;
             let valid_uid = match fm.uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(u) if is_valid_adr_uid(u) => {
@@ -308,7 +312,7 @@ pub fn lint_local_adr_markdown(
                             raw,
                             &parsed.body,
                             parsed.raw_frontmatter_yaml.as_deref(),
-                            &fm,
+                            fm,
                             uid,
                             ctx,
                         ),
@@ -328,7 +332,7 @@ pub fn lint_local_adr_markdown(
             }
 
             validate_epistemic_frontmatter_invariants(
-                &fm,
+                fm,
                 valid_uid.as_deref(),
                 source_hint,
                 &mut findings,
@@ -336,7 +340,7 @@ pub fn lint_local_adr_markdown(
             collect_adr_hygiene_warnings(
                 raw,
                 source_hint,
-                &fm,
+                fm,
                 valid_uid.as_deref(),
                 &mut findings,
             );
@@ -350,7 +354,7 @@ pub fn lint_local_adr_markdown(
     }
 
     let ok = findings.iter().all(|f| f.severity != AdrLintSeverity::Error);
-    AdrLintReport {
+    let report = AdrLintReport {
         source_hint: source_hint.to_string(),
         ok,
         uid: uid_out,
@@ -358,7 +362,23 @@ pub fn lint_local_adr_markdown(
         unapproved_status_flagged,
         byte_len,
         findings,
-    }
+    };
+    (report, parsed_res)
+}
+
+/// Lint a local workspace ADR inside a verified `docs/adr/` directory.
+///
+/// Enforces all size, Trojan-Source bidi/zero-width, prompt-injection, frontmatter, UID, and
+/// hygiene checks from [`crate::adr_registry::lint_adr_markdown`], while allowing `HUMAN_VERIFIED`
+/// ADRs only when their cryptographic body/frontmatter stamp (and maintainer quorum when
+/// `_genesis/maintainers.toml` is active) verifies cleanly. `CONSTITUTIONAL` Markdown ADRs are
+/// always rejected.
+pub fn lint_local_adr_markdown(
+    raw: &str,
+    source_hint: &str,
+    ctx: &LocalAdrLintContext<'_>,
+) -> AdrLintReport {
+    lint_local_adr_markdown_with_parsed(raw, source_hint, ctx).0
 }
 
 #[cfg(test)]

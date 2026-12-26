@@ -27,14 +27,9 @@ fn emit_health_error(
     exit_code: CanonicalExitCode,
 ) -> ExitCode {
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "ok": false,
-                "error": code,
-                "message": message,
-            })
-        );
+        let mut extra = serde_json::Map::new();
+        extra.insert("error".to_string(), json!(code));
+        crate::fmt::emit_cli_json_error_with_fields(exit_code, Some(code), message, Some(extra));
     } else {
         eprintln!("cortex adr health: {code}: {message}");
     }
@@ -153,10 +148,7 @@ pub fn run_adr_health_cli(
     match evaluate_adr_health(&cfg) {
         Ok(report) => {
             if emit_json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())
-                );
+                crate::fmt::print_json(&report);
             } else {
                 print_health_text(&report);
             }

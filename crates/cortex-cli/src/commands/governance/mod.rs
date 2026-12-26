@@ -17,7 +17,7 @@ pub(crate) use approve_tx::compute_review_binding_hash;
 pub use calibrate_cmd::run_calibrate_cli_with_options;
 pub use decide::{run_decide_cli_with_options, DecideSigningOptions};
 
-use super::common::{open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd};
+use super::common::{resolve_workspace_namespace, resolve_workspace_or_cwd};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::is_namespace_within_boundary;
 use crate::serve::monotonic_iso8601_utc;
@@ -538,14 +538,18 @@ pub fn run_reject_cli_with_options(
         }
     };
 
-    let engine = match open_local_cli_engine(db) {
-        Ok(eng) => eng,
+    let db_handle = match crate::commands::common::open_local_cli_sqlite_only(db) {
+        Ok(h) => h,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            return if e.contains("POLICY_TAMPER_DETECTED") {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(CanonicalExitCode::SandboxUnavailable)
+            };
         }
     };
-    let mut conn = match engine.cortex_pool().acquire() {
+    let mut conn = match db_handle.pool.acquire() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("failed acquiring DB connection: {e}");
@@ -567,12 +571,18 @@ pub fn run_reject_cli_with_options(
         &trust_utc,
     ) {
         Ok(res) => {
-            if !res.idempotent_replay {
-                let events_db = resolve_events_db_path_for_conn(&conn);
-                let target_uid = get_hitl_mutation_row(&conn, mut_trimmed)
+            let events_db = resolve_events_db_path_for_conn(&conn);
+            let target_uid = if !res.idempotent_replay {
+                get_hitl_mutation_row(&conn, mut_trimmed)
                     .ok()
                     .flatten()
-                    .map(|r| r.target_uid);
+                    .map(|r| r.target_uid)
+            } else {
+                None
+            };
+            drop(conn);
+            db_handle.checkpoint_and_notify_daemon(&ws);
+            if !res.idempotent_replay {
                 let ns = resolve_workspace_namespace(&ws, None);
                 if let Err(msg) = append_governance_audit_entry(
                     events_db.as_deref(),
@@ -592,18 +602,15 @@ pub fn run_reject_cli_with_options(
                 }
             }
             if emit_json {
-                println!(
-                    "{}",
-                    json!({
-                        "status": "rejected",
-                        "mutation_id": mut_trimmed,
-                        "reviewer": res.effective_reviewer,
-                        "reason": reason_trimmed,
-                        "resolved_at": res.resolved_at,
-                        "verification_channel": res.verification_channel,
-                        "idempotent": res.idempotent_replay,
-                    })
-                );
+                crate::fmt::print_json(&json!({
+                    "status": "rejected",
+                    "mutation_id": mut_trimmed,
+                    "reviewer": res.effective_reviewer,
+                    "reason": reason_trimmed,
+                    "resolved_at": res.resolved_at,
+                    "verification_channel": res.verification_channel,
+                    "idempotent": res.idempotent_replay,
+                }));
             } else {
                 println!(
                     "cortex reject: rejected {} by {} ({})",

@@ -377,10 +377,10 @@ mod tests {
         assert!(
             doc13.remediation.as_deref().is_some_and(|r| {
                 r.starts_with("Optional:")
-                    && r.contains("cortex policy reseal")
-                    && r.contains("--write-policy-lock")
+                    && !r.contains("cortex policy reseal")
+                    && r.contains("cortex init --write-policy-lock")
             }),
-            "DOC-13 absent lockfile must provide optional reseal advisory: {:?}",
+            "DOC-13 absent lockfile must provide optional init/protect advisory without invalid reseal hint: {:?}",
             doc13.remediation
         );
         assert!(

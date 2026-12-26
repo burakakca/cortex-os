@@ -41,23 +41,77 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-fn exit_for_tamper_str(msg: &str) -> ExitCode {
+fn canonical_for_tamper_str(msg: &str) -> CanonicalExitCode {
     if msg.contains("POLICY_TAMPER_DETECTED") {
-        ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        CanonicalExitCode::PolicyTamperDetected
     } else {
-        ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        CanonicalExitCode::ShallowRepoOrUsage
     }
 }
 
-fn exit_for_io(err: &io::Error) -> ExitCode {
+fn exit_for_tamper_str(msg: &str) -> ExitCode {
+    ExitCode::from(canonical_for_tamper_str(msg))
+}
+
+fn canonical_for_io(err: &io::Error) -> CanonicalExitCode {
     if err.kind() == io::ErrorKind::PermissionDenied
         || err.raw_os_error() == Some(libc::ELOOP)
         || err.to_string().contains("POLICY_TAMPER_DETECTED")
     {
-        ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        CanonicalExitCode::PolicyTamperDetected
     } else {
-        ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        CanonicalExitCode::ShallowRepoOrUsage
     }
+}
+
+fn exit_for_io(err: &io::Error) -> ExitCode {
+    ExitCode::from(canonical_for_io(err))
+}
+
+fn canonical_from_exit(code: ExitCode, msg: &str) -> CanonicalExitCode {
+    if code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected) {
+        CanonicalExitCode::PolicyTamperDetected
+    } else if code == ExitCode::from(CanonicalExitCode::CiViolation) {
+        CanonicalExitCode::CiViolation
+    } else if code == ExitCode::from(CanonicalExitCode::SandboxUnavailable) {
+        CanonicalExitCode::SandboxUnavailable
+    } else {
+        canonical_for_tamper_str(msg)
+    }
+}
+
+fn emit_stamp_error(
+    emit_json: bool,
+    code: CanonicalExitCode,
+    msg: &str,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+) -> ExitCode {
+    if emit_json {
+        crate::fmt::emit_cli_json_error_with_fields(code, None, msg, extra);
+    }
+    eprintln!("{msg}");
+    ExitCode::from(code)
+}
+
+fn sync_outcome_str(outcome: AdrSyncOutcome) -> &'static str {
+    match outcome {
+        AdrSyncOutcome::Promoted => "promoted",
+        AdrSyncOutcome::Refreshed => "refreshed",
+        AdrSyncOutcome::Unchanged => "unchanged",
+        AdrSyncOutcome::PendingQuorum => "pending_quorum",
+        AdrSyncOutcome::DowngradedPendingQuorum => "downgraded_pending_quorum",
+    }
+}
+
+pub(super) struct AdrStampCliArgs {
+    pub(super) staged: bool,
+    pub(super) signer: Option<String>,
+    pub(super) sign_key: Option<PathBuf>,
+    pub(super) allow_restamp: bool,
+    pub(super) no_db: bool,
+    pub(super) workspace: Option<PathBuf>,
+    pub(super) explicit_db: Option<PathBuf>,
+    pub(super) json: bool,
 }
 
 fn validate_regular_db_target_nofollow(path: &Path, label: &str) -> Result<(), String> {
@@ -239,40 +293,38 @@ fn validate_stamp_policy_prerequisites(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_adr_stamp_cli(
-    staged: bool,
-    signer: Option<String>,
-    sign_key: Option<PathBuf>,
-    allow_restamp: bool,
-    no_db: bool,
-    workspace: Option<PathBuf>,
-    explicit_db: Option<PathBuf>,
-) -> ExitCode {
+pub(super) fn run_adr_stamp_cli(args: AdrStampCliArgs) -> ExitCode {
+    let emit_json = args.json;
     if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex adr stamp")
     {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        return emit_stamp_error(emit_json, CanonicalExitCode::PolicyTamperDetected, &msg, None);
     }
-    if !staged {
-        eprintln!("cortex adr stamp requires `--staged` (`cortex adr stamp --staged`)");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    if !args.staged {
+        return emit_stamp_error(
+            emit_json,
+            CanonicalExitCode::ShallowRepoOrUsage,
+            "cortex adr stamp requires `--staged` (`cortex adr stamp --staged`)",
+            None,
+        );
     }
-    let ws = match resolve_workspace_or_cwd(workspace) {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            return emit_stamp_error(emit_json, CanonicalExitCode::ShallowRepoOrUsage, &e, None);
         }
     };
 
-    // 1. Fail closed (`EXIT 78`) on ANY `policy.lock.json` or `_genesis/maintainers.toml`
+    // Fail closed (`EXIT 78`) on ANY `policy.lock.json` or `_genesis/maintainers.toml`
     // tamper/parse error BEFORE mutating staged Markdown files or opening SQLite.
     let policy_lock_opt: Option<PolicyLockfile> = match verify_policy_lock_nofollow(&ws) {
         Ok(l) => l,
         Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            return emit_stamp_error(
+                emit_json,
+                CanonicalExitCode::PolicyTamperDetected,
+                &msg,
+                None,
+            );
         }
     };
     let (reg_opt, maint_blake3): (Option<MaintainersRegistry>, Option<[u8; 32]>) =
@@ -280,17 +332,22 @@ pub(super) fn run_adr_stamp_cli(
             Ok(Some((r, d))) => (Some(r), Some(d)),
             Ok(None) => (None, None),
             Err(e) => {
-                eprintln!(
+                let msg = format!(
                     "POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}"
                 );
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                return emit_stamp_error(
+                    emit_json,
+                    CanonicalExitCode::PolicyTamperDetected,
+                    &msg,
+                    None,
+                );
             }
         };
     let gov_binding =
         GovernanceDigestBinding::from_loaded(policy_lock_opt.as_ref(), maint_blake3);
     let now_iso = monotonic_iso8601_utc();
 
-    // 2. Preflight & lint staged ADR files with ZERO DB opens or disk writes.
+    // Preflight & lint staged ADR files with ZERO DB opens or disk writes.
     let preflight_entries = match preflight_and_lint_staged_adrs(
         &ws,
         reg_opt.as_ref(),
@@ -299,8 +356,7 @@ pub(super) fn run_adr_stamp_cli(
     ) {
         Ok(items) => items,
         Err((code, msg)) => {
-            eprintln!("{msg}");
-            return code;
+            return emit_stamp_error(emit_json, canonical_from_exit(code, &msg), &msg, None);
         }
     };
 
@@ -308,31 +364,29 @@ pub(super) fn run_adr_stamp_cli(
         &preflight_entries,
         reg_opt.as_ref(),
         policy_lock_opt.as_ref(),
-        signer.as_deref(),
-        sign_key.as_deref(),
-        no_db,
+        args.signer.as_deref(),
+        args.sign_key.as_deref(),
+        args.no_db,
         &now_iso,
     ) {
-        eprintln!("{msg}");
-        return code;
+        return emit_stamp_error(emit_json, canonical_from_exit(code, &msg), &msg, None);
     }
 
     let preseal = match run_stamp_preseal_gate(
         &ws,
-        no_db,
-        explicit_db.as_deref(),
+        args.no_db,
+        args.explicit_db.as_deref(),
         preflight_entries,
         reg_opt.as_ref(),
         policy_lock_opt.as_ref(),
         &gov_binding,
-        signer.as_deref(),
-        allow_restamp,
+        args.signer.as_deref(),
+        args.allow_restamp,
         &now_iso,
     ) {
         Ok(res) => res,
         Err((code, msg)) => {
-            eprintln!("{msg}");
-            return code;
+            return emit_stamp_error(emit_json, canonical_from_exit(code, &msg), &msg, None);
         }
     };
 
@@ -341,9 +395,10 @@ pub(super) fn run_adr_stamp_cli(
             &ws,
             &raw_items,
             &now_iso,
-            signer.as_deref(),
-            sign_key.as_deref(),
-            allow_restamp,
+            args.signer.as_deref(),
+            args.sign_key.as_deref(),
+            args.allow_restamp,
+            emit_json,
         ),
         StampPresealOutcome::DbSync {
             verified_channel,
@@ -351,18 +406,33 @@ pub(super) fn run_adr_stamp_cli(
             items,
         } => execute_stamp_db_sync(
             &ws,
-            explicit_db,
-            &target_db,
-            &items,
-            &verified_channel,
-            &now_iso,
-            signer.as_deref(),
-            sign_key.as_deref(),
+            StampDbSyncRequest {
+                explicit_db: args.explicit_db,
+                target_db,
+                items,
+                verified_channel,
+                now_iso,
+                signer: args.signer,
+                sign_key: args.sign_key,
+                allow_restamp: args.allow_restamp,
+                emit_json,
+            },
             reg_opt.as_ref(),
             policy_lock_opt.as_ref(),
-            allow_restamp,
         ),
     }
+}
+
+struct StampDbSyncRequest {
+    explicit_db: Option<PathBuf>,
+    target_db: PathBuf,
+    items: Vec<crate::adr::StagedAdrRawItem>,
+    verified_channel: String,
+    now_iso: String,
+    signer: Option<String>,
+    sign_key: Option<PathBuf>,
+    allow_restamp: bool,
+    emit_json: bool,
 }
 
 fn execute_stamp_no_db(
@@ -372,98 +442,237 @@ fn execute_stamp_no_db(
     signer: Option<&str>,
     sign_key: Option<&Path>,
     allow_restamp: bool,
+    emit_json: bool,
 ) -> ExitCode {
-    let stamped_docs = match stamp_verified_adr_batch_with_sig(ws, raw_items, now_iso, signer, sign_key) {
-        Ok(docs) => docs,
-        Err(e) => {
-            eprintln!("cortex adr stamp --staged --no-db aborted: {e}");
-            return exit_for_io(&e);
-        }
-    };
+    let stamped_docs =
+        match stamp_verified_adr_batch_with_sig(ws, raw_items, now_iso, signer, sign_key) {
+            Ok(docs) => docs,
+            Err(e) => {
+                let msg = format!("cortex adr stamp --staged --no-db aborted: {e}");
+                return emit_stamp_error(emit_json, canonical_for_io(&e), &msg, None);
+            }
+        };
     if allow_restamp {
         let uids: Vec<String> = stamped_docs.iter().map(|d| d.item.uid.clone()).collect();
         warn_if_restamped_uids_in_ledger(ws, &uids);
     }
-    println!(
-        "cortex adr stamp --staged --no-db: stamped {} ADR file(s) (SQLite not synced)",
-        stamped_docs.len()
-    );
-    eprintln!(
-        "note: --no-db skipped SQLite sync; online cortex serve recall will not see these ADR(s) until synced via `cortex adr stamp --staged` (without --no-db)."
-    );
+    let no_db_note = "note: --no-db skipped SQLite sync; online cortex serve recall will not see these ADR(s) until synced via `cortex adr stamp --staged` (without --no-db).";
+    eprintln!("{no_db_note}");
+    if emit_json {
+        let stamped: Vec<serde_json::Value> = stamped_docs
+            .iter()
+            .map(|d| {
+                json!({
+                    "uid": d.item.uid,
+                    "relative_path": d.item.relative_path,
+                    "body_blake3": d.item.body_blake3,
+                    "sync_outcome": serde_json::Value::Null,
+                })
+            })
+            .collect();
+        crate::fmt::print_json(&json!({
+            "ok": true,
+            "status": "ok",
+            "mode": "no_db",
+            "stamped_count": stamped_docs.len(),
+            "signed": sign_key.is_some(),
+            "signer": signer.map(str::trim).filter(|s| !s.is_empty()),
+            "db_synced": false,
+            "stamped": stamped,
+            "pending_quorum_uids": Vec::<String>::new(),
+            "downgraded_pending_quorum_uids": Vec::<String>::new(),
+            "warnings": [no_db_note],
+        }));
+    } else {
+        println!(
+            "cortex adr stamp --staged --no-db: stamped {} ADR file(s) (SQLite not synced)",
+            stamped_docs.len()
+        );
+    }
     ExitCode::from(EXIT_OK)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn verify_preserved_team_approve_sigs(
+    prepared: &[crate::adr::StampedAdrWithDoc],
+    reg_opt: Option<&MaintainersRegistry>,
+    sign_key: Option<&Path>,
+) -> Result<(), String> {
+    if reg_opt.is_none() || sign_key.is_some() {
+        return Ok(());
+    }
+    for entry in prepared {
+        let has_preserved_approve = cortex_core::parse_markdown_adr(&entry.rendered_doc)
+            .ok()
+            .is_some_and(|p| {
+                p.frontmatter
+                    .cortex_sigs
+                    .iter()
+                    .any(|s| s.decision == cortex_core::SignatureDecision::Approve)
+                    || p.frontmatter
+                        .cortex_sig
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+            });
+        if !has_preserved_approve {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` is active; stamping `{}` (`{}`) without `--signer`/`--sign-key` did not preserve any maintainer approval signature — re-run with `--signer <ID> --sign-key <PATH>`",
+                entry.item.uid, entry.item.relative_path
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn handle_stamp_write_error(err: StampBatchWriteError, emit_json: bool) -> ExitCode {
+    let msg = format!("cortex adr stamp --staged aborted: {err}");
+    let code = canonical_for_io(err.io_error());
+    let mut extra = serde_json::Map::new();
+    match &err {
+        StampBatchWriteError::WriteFailed {
+            written_paths,
+            failed_path,
+            ..
+        } => {
+            extra.insert("written_paths".to_string(), json!(written_paths));
+            extra.insert("failed_path".to_string(), json!(failed_path));
+            let hint = if !written_paths.is_empty() {
+                format!(
+                    "SQLite was updated and earlier file(s) were stamped on disk but not yet staged; run `git add {}`, resolve `{failed_path}`, and re-run with the exact original flags.",
+                    format_shell_paths(written_paths)
+                )
+            } else {
+                format!(
+                    "SQLite was updated before `{failed_path}` could be written; resolve the disk error and re-run with the exact original flags."
+                )
+            };
+            extra.insert("hint".to_string(), json!(hint));
+            eprintln!("note: {hint}");
+        }
+        StampBatchWriteError::GitAddFailed { written_paths, .. } => {
+            extra.insert("written_paths".to_string(), json!(written_paths));
+            let hint = format!(
+                "SQLite is synced and the ADR file(s) are already stamped on disk; run `git add {}` directly (no re-stamp needed).",
+                format_shell_paths(written_paths)
+            );
+            extra.insert("hint".to_string(), json!(hint));
+            eprintln!("note: {hint}");
+        }
+    }
+    emit_stamp_error(emit_json, code, &msg, Some(extra))
+}
+
+fn emit_stamp_db_sync_output(
+    prepared: &[crate::adr::StampedAdrWithDoc],
+    outcomes: &[(String, AdrSyncOutcome)],
+    signer: Option<&str>,
+    signed: bool,
+    emit_json: bool,
+) {
+    let pending: Vec<&str> = outcomes
+        .iter()
+        .filter(|(_, o)| *o == AdrSyncOutcome::PendingQuorum)
+        .map(|(u, _)| u.as_str())
+        .collect();
+    let downgraded: Vec<&str> = outcomes
+        .iter()
+        .filter(|(_, o)| *o == AdrSyncOutcome::DowngradedPendingQuorum)
+        .map(|(u, _)| u.as_str())
+        .collect();
+    let mut warnings = Vec::new();
+    if !pending.is_empty() {
+        let msg = format!(
+            "note: staged PROVISIONAL in SQLite awaiting maintainer SSHSIG quorum: {}",
+            pending.join(", ")
+        );
+        eprintln!("{msg}");
+        warnings.push(msg);
+    }
+    if !downgraded.is_empty() {
+        let msg = format!(
+            "note: H8 downgraded to PROVISIONAL in SQLite awaiting maintainer SSHSIG quorum: {}",
+            downgraded.join(", ")
+        );
+        eprintln!("{msg}");
+        warnings.push(msg);
+    }
+    if emit_json {
+        let stamped: Vec<serde_json::Value> = prepared
+            .iter()
+            .zip(outcomes.iter())
+            .map(|(entry, (_, outcome))| {
+                json!({
+                    "uid": entry.item.uid,
+                    "relative_path": entry.item.relative_path,
+                    "body_blake3": entry.item.body_blake3,
+                    "sync_outcome": sync_outcome_str(*outcome),
+                })
+            })
+            .collect();
+        crate::fmt::print_json(&json!({
+            "ok": true,
+            "status": "ok",
+            "mode": "db_sync",
+            "stamped_count": prepared.len(),
+            "signed": signed,
+            "signer": signer.map(str::trim).filter(|s| !s.is_empty()),
+            "db_synced": true,
+            "stamped": stamped,
+            "pending_quorum_uids": pending,
+            "downgraded_pending_quorum_uids": downgraded,
+            "warnings": warnings,
+        }));
+    } else {
+        println!(
+            "cortex adr stamp --staged: stamped {} ADR file(s)",
+            prepared.len()
+        );
+    }
+}
+
 fn execute_stamp_db_sync(
     ws: &Path,
-    explicit_db: Option<PathBuf>,
-    target_db: &Path,
-    items: &[crate::adr::StagedAdrRawItem],
-    verified_channel: &str,
-    now_iso: &str,
-    signer: Option<&str>,
-    sign_key: Option<&Path>,
+    req: StampDbSyncRequest,
     reg_opt: Option<&MaintainersRegistry>,
     policy_lock_opt: Option<&PolicyLockfile>,
-    allow_restamp: bool,
 ) -> ExitCode {
-    // 3. Prepare stamped documents purely in memory (`0` workspace disk writes).
-    let prepared = match prepare_stamped_adr_batch_with_sig(items, now_iso, signer, sign_key) {
+    let emit_json = req.emit_json;
+    let prepared = match prepare_stamped_adr_batch_with_sig(
+        &req.items,
+        &req.now_iso,
+        req.signer.as_deref(),
+        req.sign_key.as_deref(),
+    ) {
         Ok(docs) => docs,
         Err(e) => {
-            eprintln!("cortex adr stamp --staged aborted: {e}");
-            return exit_for_io(&e);
+            let msg = format!("cortex adr stamp --staged aborted: {e}");
+            return emit_stamp_error(emit_json, canonical_for_io(&e), &msg, None);
         }
     };
 
-    // Defense-in-depth (`ADR-20261225-4142C7`): in team repos without `--sign-key`, abort before
-    // opening SQLite or mutating disk if stamping could not preserve any `Approve` signature.
-    if reg_opt.is_some() && sign_key.is_none() {
-        for entry in &prepared {
-            let has_preserved_approve = cortex_core::parse_markdown_adr(&entry.rendered_doc)
-                .ok()
-                .is_some_and(|p| {
-                    p.frontmatter
-                        .cortex_sigs
-                        .iter()
-                        .any(|s| s.decision == cortex_core::SignatureDecision::Approve)
-                        || p.frontmatter
-                            .cortex_sig
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty())
-                });
-            if !has_preserved_approve {
-                eprintln!(
-                    "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` is active; stamping `{}` (`{}`) without `--signer`/`--sign-key` did not preserve any maintainer approval signature — re-run with `--signer <ID> --sign-key <PATH>`",
-                    entry.item.uid, entry.item.relative_path
-                );
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        }
+    if let Err(msg) = verify_preserved_team_approve_sigs(&prepared, reg_opt, req.sign_key.as_deref())
+    {
+        return emit_stamp_error(emit_json, CanonicalExitCode::PolicyTamperDetected, &msg, None);
     }
 
-    // Re-verify target DB and `events.sqlite` post-PIN before opening SQLite or touching disk.
-    let preflight_events_db = match preflight_stamp_db_and_events_nofollow(target_db) {
+    let preflight_events_db = match preflight_stamp_db_and_events_nofollow(&req.target_db) {
         Ok(ev) => ev,
         Err((code, msg)) => {
-            eprintln!("{msg}");
-            return code;
+            return emit_stamp_error(emit_json, canonical_from_exit(code, &msg), &msg, None);
         }
     };
 
     let ws_ns = resolve_workspace_namespace(ws, None);
-    let notify_default_daemon = is_canonical_default_cortex_db(target_db);
-    let engine = match explicit_db {
+    let notify_default_daemon = is_canonical_default_cortex_db(&req.target_db);
+    let engine = match req.explicit_db {
         Some(p) => open_local_cli_engine(Some(p)),
-        None => open_local_cli_engine_in_cortex_home(target_db.parent(), None, None),
+        None => open_local_cli_engine_in_cortex_home(req.target_db.parent(), None, None),
     };
     let engine = match engine {
         Ok(eng) => eng,
         Err(e) => {
-            eprintln!("cortex adr stamp --staged aborted: {e}");
-            return exit_for_tamper_str(&e);
+            let msg = format!("cortex adr stamp --staged aborted: {e}");
+            return emit_stamp_error(emit_json, canonical_for_tamper_str(&e), &msg, None);
         }
     };
 
@@ -476,11 +685,10 @@ fn execute_stamp_db_sync(
     if let Some(ref ev) = audit_events_db
         && let Err(msg) = validate_regular_db_target_nofollow(ev, "audit ledger")
     {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        return emit_stamp_error(emit_json, CanonicalExitCode::PolicyTamperDetected, &msg, None);
     }
 
-    // 5. Commit SQLite sync per file BEFORE mutating staged Markdown on disk.
+    // Commit SQLite sync per file BEFORE mutating staged Markdown on disk.
     let mut outcomes: Vec<(String, AdrSyncOutcome)> = Vec::with_capacity(prepared.len());
     for entry in &prepared {
         let md_full_path = ws.join(&entry.item.relative_path);
@@ -490,15 +698,16 @@ fn execute_stamp_db_sync(
             &entry.rendered_doc,
             &entry.item.uid,
             &ws_ns,
-            now_iso,
-            verified_channel,
+            &req.now_iso,
+            &req.verified_channel,
             reg_opt,
             policy_lock_opt,
-            allow_restamp,
+            req.allow_restamp,
         ) {
             Ok(outcome) => outcomes.push((entry.item.uid.clone(), outcome)),
             Err(e) => {
-                eprintln!("cortex adr stamp --staged sync failed for {}: {e}", entry.item.uid);
+                let msg = format!("cortex adr stamp --staged sync failed for {}: {e}", entry.item.uid);
+                let mut extra = serde_json::Map::new();
                 if !outcomes.is_empty() {
                     if let Err(se) = engine.persist_snapshot() {
                         eprintln!("WARN: failed persisting snapshot.bin after partial sync: {se}");
@@ -508,18 +717,26 @@ fn execute_stamp_db_sync(
                         notify_running_daemon_wal_sync(ws);
                     }
                     let committed: Vec<&str> = outcomes.iter().map(|(u, _)| u.as_str()).collect();
-                    eprintln!(
-                        "note: earlier ADR(s) already committed to SQLite ({}) with zero Markdown files written; fix or unstage `{}` and re-run with the original flags to complete disk stamping.",
+                    let hint = format!(
+                        "earlier ADR(s) already committed to SQLite ({}) with zero Markdown files written; fix or unstage `{}` and re-run with the original flags to complete disk stamping.",
                         committed.join(", "),
                         entry.item.relative_path
                     );
+                    extra.insert("committed_uids".to_string(), json!(committed));
+                    extra.insert("hint".to_string(), json!(hint));
+                    eprintln!("note: {hint}");
                 }
-                return exit_for_tamper_str(&e);
+                return emit_stamp_error(
+                    emit_json,
+                    canonical_for_tamper_str(&e),
+                    &msg,
+                    (!extra.is_empty()).then_some(extra),
+                );
             }
         }
     }
 
-    // 6. Persist snapshot, release SQLite handles, and notify live daemon WAL.
+    // Persist snapshot, release SQLite handles, and notify live daemon WAL.
     if let Err(e) = engine.persist_snapshot() {
         eprintln!("WARN: failed persisting snapshot.bin: {e}");
     }
@@ -528,40 +745,15 @@ fn execute_stamp_db_sync(
         notify_running_daemon_wal_sync(ws);
     }
 
-    // 7. Atomically write all stamped Markdown files, then `git add` all written paths.
+    // Atomically write all stamped Markdown files, then `git add` all written paths.
     if let Err(err) = write_and_stage_stamped_adr_batch(ws, &prepared) {
-        eprintln!("cortex adr stamp --staged aborted: {err}");
-        let code = exit_for_io(err.io_error());
-        match err {
-            StampBatchWriteError::WriteFailed {
-                written_paths,
-                failed_path,
-                ..
-            } => {
-                if !written_paths.is_empty() {
-                    eprintln!(
-                        "note: SQLite was updated and earlier file(s) were stamped on disk but not yet staged; run `git add {}`, resolve `{failed_path}`, and re-run with the exact original flags.",
-                        format_shell_paths(&written_paths)
-                    );
-                } else {
-                    eprintln!(
-                        "note: SQLite was updated before `{failed_path}` could be written; resolve the disk error and re-run with the exact original flags."
-                    );
-                }
-            }
-            StampBatchWriteError::GitAddFailed { written_paths, .. } => {
-                eprintln!(
-                    "note: SQLite is synced and the ADR file(s) are already stamped on disk; run `git add {}` directly (no re-stamp needed).",
-                    format_shell_paths(&written_paths)
-                );
-            }
-        }
-        return code;
+        return handle_stamp_write_error(err, emit_json);
     }
 
-    // 8. Record `ADR_STAMP` audit entries only after disk stamping + staging succeed.
-    let actor = if sign_key.is_some() {
-        signer
+    // Record `ADR_STAMP` audit entries only after disk stamping + staging succeed.
+    let actor = if req.sign_key.is_some() {
+        req.signer
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("local_human_cli")
@@ -578,43 +770,26 @@ fn execute_stamp_db_sync(
             json!({
                 "relative_path": entry.item.relative_path,
                 "body_blake3": entry.item.body_blake3,
-                "signed": sign_key.is_some(),
+                "signed": req.sign_key.is_some(),
             }),
-            now_iso,
+            &req.now_iso,
         ) {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            return emit_stamp_error(emit_json, CanonicalExitCode::PolicyTamperDetected, &e, None);
         }
     }
 
-    if allow_restamp {
+    if req.allow_restamp {
         let uids: Vec<String> = prepared.iter().map(|d| d.item.uid.clone()).collect();
         warn_if_restamped_uids_in_ledger(ws, &uids);
     }
 
-    let pending: Vec<&str> = outcomes
-        .iter()
-        .filter(|(_, o)| *o == AdrSyncOutcome::PendingQuorum)
-        .map(|(u, _)| u.as_str())
-        .collect();
-    let downgraded: Vec<&str> = outcomes
-        .iter()
-        .filter(|(_, o)| *o == AdrSyncOutcome::DowngradedPendingQuorum)
-        .map(|(u, _)| u.as_str())
-        .collect();
-    println!("cortex adr stamp --staged: stamped {} ADR file(s)", prepared.len());
-    if !pending.is_empty() {
-        eprintln!(
-            "note: staged PROVISIONAL in SQLite awaiting maintainer SSHSIG quorum: {}",
-            pending.join(", ")
-        );
-    }
-    if !downgraded.is_empty() {
-        eprintln!(
-            "note: H8 downgraded to PROVISIONAL in SQLite awaiting maintainer SSHSIG quorum: {}",
-            downgraded.join(", ")
-        );
-    }
+    emit_stamp_db_sync_output(
+        &prepared,
+        &outcomes,
+        req.signer.as_deref(),
+        req.sign_key.is_some(),
+        emit_json,
+    );
     ExitCode::from(EXIT_OK)
 }
 

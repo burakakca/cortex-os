@@ -182,8 +182,9 @@ pub(super) fn send_sigterm_to_verified_cortex_pid(
             return Ok(SignalAttempt::AlreadyExited);
         }
         return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing to signal PID {pid} (exe={:?}, uid={})",
-            info.exe_path, info.uid
+            "POLICY_TAMPER_DETECTED: refusing to signal PID {pid} (exe={}, uid={})",
+            info.exe_path.as_deref().unwrap_or("unknown"),
+            info.uid
         ));
     }
     let kill_bin = resolve_system_kill_bin()?;

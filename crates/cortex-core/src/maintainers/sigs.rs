@@ -5,8 +5,8 @@
 use super::types::{
     CORTEX_ADR_VETO_SSHSIG_NAMESPACE, CORTEX_HITL_REJECT_SSHSIG_NAMESPACE, CORTEX_SSHSIG_NAMESPACE,
     MaintainerEntry, MaintainersRegistry, RULE_PACK_V1_1_SSHSIG_NAMESPACE,
-    SSH_KEYGEN_VERIFY_TIMEOUT, create_private_sshsig_tmp_dir, is_valid_maintainer_id,
-    parse_canonical_ssh_pubkey, trusted_ssh_keygen_command,
+    SSH_KEYGEN_SIGN_TIMEOUT, SSH_KEYGEN_VERIFY_TIMEOUT, create_private_sshsig_tmp_dir,
+    is_valid_maintainer_id, parse_canonical_ssh_pubkey, trusted_ssh_keygen_command,
 };
 #[cfg(test)]
 use super::types::{
@@ -293,7 +293,7 @@ pub(crate) fn sign_payload_ssh_keygen(
         }
         Ok(buf)
     });
-    let status = wait_child_with_timeout(&mut child, SSH_KEYGEN_VERIFY_TIMEOUT)?;
+    let status = wait_child_with_timeout_labeled(&mut child, SSH_KEYGEN_SIGN_TIMEOUT, "signing")?;
     let stdout = stdout_reader
         .join()
         .map_err(|_| io::Error::other("ssh-keygen stdout reader panicked"))??;
@@ -301,9 +301,13 @@ pub(crate) fn sign_payload_ssh_keygen(
         .join()
         .map_err(|_| io::Error::other("ssh-keygen stderr reader panicked"))??;
     if !status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&stderr).trim().to_string(),
-        ));
+        let err_msg = String::from_utf8_lossy(&stderr).trim().to_string();
+        let detail = if err_msg.is_empty() {
+            format!("ssh-keygen -Y sign exited with status {status}")
+        } else {
+            err_msg
+        };
+        return Err(io::Error::other(detail));
     }
     String::from_utf8(stdout)
         .map(|s| s.trim().to_string())
@@ -364,6 +368,14 @@ pub fn sign_rule_pack_v1_1_ssh_keygen(
 }
 
 fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    wait_child_with_timeout_labeled(child, timeout, "verification")
+}
+
+fn wait_child_with_timeout_labeled(
+    child: &mut Child,
+    timeout: Duration,
+    op: &str,
+) -> io::Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -374,7 +386,7 @@ fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<E
             let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "ssh-keygen verification timed out",
+                format!("ssh-keygen {op} timed out"),
             ));
         }
         std::thread::sleep(Duration::from_millis(5));

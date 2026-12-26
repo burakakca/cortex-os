@@ -214,21 +214,14 @@ pub fn run_rules_pack_sign_cli(
     pack.signature = None;
     let pre_report = verify_rule_pack_with_policy(&pack, None, false, &now_iso);
     if !pre_report.ok {
+        let msg = format!("refusing to sign invalid rule pack `{}`: {}", pack.pack_id, pre_report.errors.join("; "));
         if emit_json {
-            println!(
-                "{}",
-                json!({
-                    "ok": false,
-                    "error": "RULE_PACK_VERIFY_FAILED",
-                    "errors": pre_report.errors,
-                })
-            );
+            let mut extra = serde_json::Map::new();
+            extra.insert("error".to_string(), json!("RULE_PACK_VERIFY_FAILED"));
+            extra.insert("errors".to_string(), json!(pre_report.errors));
+            crate::fmt::emit_cli_json_error_with_fields(CanonicalExitCode::CiViolation, Some("RULE_PACK_VERIFY_FAILED"), &msg, Some(extra));
         } else {
-            eprintln!(
-                "{LABEL}: refusing to sign invalid rule pack `{}`: {}",
-                pack.pack_id,
-                pre_report.errors.join("; ")
-            );
+            eprintln!("{LABEL}: {msg}");
         }
         return ExitCode::from(EXIT_CI_VIOLATION);
     }

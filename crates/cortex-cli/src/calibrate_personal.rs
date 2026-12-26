@@ -266,7 +266,13 @@ fn prompt_line<R: BufRead, W: Write>(
     write!(writer, "{prompt}")?;
     writer.flush()?;
     let mut line = String::new();
-    let _ = reader.read_line(&mut line)?;
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "personal calibration aborted (EOF)",
+        ));
+    }
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
@@ -308,7 +314,10 @@ pub fn prompt_interactive_personal_zpd<R: BufRead, W: Write>(
         "CORTEX-OS Personal ZPD Calibration (5 Questions -> $CORTEX_HOME/profile.yaml)"
     )?;
 
-    let q1 = format!("\n[1/5] Role / profile title [{}]: ", identity.profile);
+    let q1 = format!(
+        "\n[1/5] Role / profile title [{}]: ",
+        crate::tui::sanitize_terminal_text(&identity.profile)
+    );
     let line1 = prompt_line(&mut reader, &mut writer, &q1)?;
     if !line1.trim().is_empty() {
         identity.profile = validate_profile_title(&line1).map_err(invalid_input)?;
@@ -316,7 +325,7 @@ pub fn prompt_interactive_personal_zpd<R: BufRead, W: Write>(
 
     let q2 = format!(
         "\n[2/5] Primary language tag (BCP-47, e.g. en, tr, en-US) [{}]: ",
-        identity.primary_language
+        crate::tui::sanitize_terminal_text(&identity.primary_language)
     );
     let line2 = prompt_line(&mut reader, &mut writer, &q2)?;
     if !line2.trim().is_empty() {
@@ -333,8 +342,24 @@ pub fn prompt_interactive_personal_zpd<R: BufRead, W: Write>(
     identity.preserve_english_terms =
         parse_yes_no_input(&line3, identity.preserve_english_terms).map_err(invalid_input)?;
 
+    let current_mastery = if expertise.mastery.is_empty() {
+        "none".to_string()
+    } else {
+        expertise
+            .mastery
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}:{}",
+                    crate::tui::sanitize_terminal_text(&m.domain),
+                    crate::tui::sanitize_terminal_text(&m.level)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let q4 = format!(
-        "\n[4/5] Mastery domains (comma-separated domain[:LEVEL], default {DEFAULT_MASTERY_LEVEL}; blank keeps current, `clear` empties): "
+        "\n[4/5] Mastery domains (comma-separated domain[:LEVEL], default {DEFAULT_MASTERY_LEVEL}; blank keeps current, `clear` empties) [current: {current_mastery}]: "
     );
     if let Some(entries) = prompt_zpd_domain_list(
         &mut reader,
@@ -346,8 +371,24 @@ pub fn prompt_interactive_personal_zpd<R: BufRead, W: Write>(
         expertise.mastery = entries;
     }
 
+    let current_growth = if expertise.active_growth.is_empty() {
+        "none".to_string()
+    } else {
+        expertise
+            .active_growth
+            .iter()
+            .map(|g| {
+                format!(
+                    "{}:{}",
+                    crate::tui::sanitize_terminal_text(&g.domain),
+                    crate::tui::sanitize_terminal_text(&g.target_level)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let q5 = format!(
-        "\n[5/5] Active growth domains (comma-separated domain[:TARGET_LEVEL], default {DEFAULT_GROWTH_LEVEL}; blank keeps current, `clear` empties): "
+        "\n[5/5] Active growth domains (comma-separated domain[:TARGET_LEVEL], default {DEFAULT_GROWTH_LEVEL}; blank keeps current, `clear` empties) [current: {current_growth}]: "
     );
     if let Some(entries) =
         prompt_zpd_domain_list(&mut reader, &mut writer, &q5, "--growth", parse_growth_spec)?
@@ -380,6 +421,16 @@ fn finish_personal_write(
         preserved_existing_axioms: false,
         preserved_existing_guardians: false,
     })
+}
+
+/// Validate supplied non-interactive personal ZPD flags strictly before `/dev/tty` PIN.
+pub(crate) fn validate_personal_calibrate_input(
+    input: &PersonalCalibrateInput,
+) -> Result<(), String> {
+    if !input.has_any_flag() {
+        return Ok(());
+    }
+    build_personal_profile_from_input(None, input).map(|_| ())
 }
 
 /// Non-interactive personal calibration loading any verified existing `$CORTEX_HOME/profile.yaml`,
@@ -553,5 +604,39 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interactive_personal_zpd_shows_current_domains_and_aborts_on_eof() {
+        let mut out = Vec::new();
+        let err = prompt_interactive_personal_zpd(None, Cursor::new(b""), &mut out)
+            .expect_err("EOF must abort personal calibration instead of writing defaults");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let existing = build_personal_profile_from_input(
+            None,
+            &PersonalCalibrateInput {
+                mastery: vec!["Rust:STAFF".to_string()],
+                growth: vec!["eBPF:ARCHITECT".to_string()],
+                ..PersonalCalibrateInput::default()
+            },
+        )
+        .expect("seed existing profile");
+        let mut out2 = Vec::new();
+        let _ = prompt_interactive_personal_zpd(
+            Some(&existing),
+            Cursor::new(b"\n\n\n\n\n"),
+            &mut out2,
+        )
+        .expect("blank Enter keeps current values");
+        let rendered = String::from_utf8(out2).unwrap();
+        assert!(
+            rendered.contains("[current: Rust:STAFF]"),
+            "q4 must show current mastery: {rendered}"
+        );
+        assert!(
+            rendered.contains("[current: eBPF:ARCHITECT]"),
+            "q5 must show current active_growth: {rendered}"
+        );
     }
 }

@@ -60,6 +60,8 @@ pub enum AdrSubcommand {
         workspace: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Generate a collision-safe `ADR-YYYYMMDD-<6HEX>` identifier strictly read-only (`StatelessZeroDb`).
     NewId {

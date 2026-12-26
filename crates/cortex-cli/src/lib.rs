@@ -21,6 +21,7 @@ pub mod eval_cmd;
 pub mod eval_quality;
 pub mod eval_ugate_v2;
 pub mod exit_codes;
+pub mod fmt;
 pub mod grants;
 pub mod harnesses;
 pub mod hook_agy;

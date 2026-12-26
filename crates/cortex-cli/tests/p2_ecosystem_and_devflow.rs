@@ -625,8 +625,9 @@ fn git_hooks_installs_managed_hooks_refuses_foreign_and_renders_templates() {
     assert!(mdc.contains("**/route.*"));
 
     let skill = render_rule_authoring_skill_md();
-    assert!(skill.contains("cortex synthesize-rule --no-stage"));
+    assert!(skill.contains("cortex_teach_rule"));
     assert!(skill.contains("cortex rules lint"));
+    assert!(!skill.contains("--lang") && !skill.contains("--title"));
 }
 
 #[test]

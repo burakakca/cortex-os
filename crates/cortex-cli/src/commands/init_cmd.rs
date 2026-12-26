@@ -881,7 +881,7 @@ pub(crate) fn run_init_with_template_and_host(
         if let (Some(prepared), Some(obj)) = (full_power.as_ref(), payload.as_object_mut()) {
             obj.insert("full_power".to_string(), prepared.outcome.to_json());
         }
-        println!("{payload}");
+        crate::fmt::print_json(&payload);
     } else {
         println!(
             "cortex init: OK (mode={mode_str}, namespace={ns}, constitution_loaded={constitution_on_disk}, maintainers={maintainers_count}, synced_axioms={synced_axioms}, synced_adrs={synced_adrs}, external_host_policy={}, git_local_write_policy={})",

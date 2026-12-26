@@ -200,7 +200,7 @@ pub fn run_stats_tokens_cli_impl(
     };
 
     if emit_json {
-        match serde_json::to_string(&report) {
+        match crate::fmt::format_json_stdout(&report) {
             Ok(j) => println!("{j}"),
             Err(e) => {
                 eprintln!("cortex stats tokens JSON encode failed: {e}");
@@ -598,7 +598,7 @@ pub fn run_stats_quality_cli_impl(
     };
 
     if emit_json {
-        match serde_json::to_string_pretty(&report) {
+        match crate::fmt::format_json_stdout(&report) {
             Ok(j) => println!("{j}"),
             Err(e) => {
                 eprintln!("cortex stats quality JSON encode failed: {e}");
@@ -638,7 +638,7 @@ pub fn run_gc_cli_impl(
     {
         Ok(report) => {
             if emit_json {
-                match serde_json::to_string(&report) {
+                match crate::fmt::format_json_stdout(&report) {
                     Ok(j) => println!("{j}"),
                     Err(e) => {
                         eprintln!("cortex gc JSON encode failed: {e}");
@@ -646,7 +646,16 @@ pub fn run_gc_cli_impl(
                     }
                 }
             } else {
-                println!("cortex gc complete (retention_days={retention_days}): {report:?}");
+                println!(
+                    "cortex gc complete (retention_days={}, events_pruned={}, events_wal_checkpointed={}, events_vacuumed={}, cortex_fts_optimized={}, cortex_wal_checkpointed={}, cortex_vacuumed={})",
+                    report.retention_days,
+                    report.events_pruned,
+                    report.events_wal_checkpointed,
+                    report.events_vacuumed,
+                    report.cortex_fts_optimized,
+                    report.cortex_wal_checkpointed,
+                    report.cortex_vacuumed,
+                );
             }
             ExitCode::from(EXIT_OK)
         }

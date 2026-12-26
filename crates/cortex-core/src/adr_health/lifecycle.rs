@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::workspace_files::{RawAdrFile, WorkspaceContext, is_os_sandbox_eperm_io};
+use super::workspace_files::{WorkspaceContext, is_os_sandbox_eperm_io};
 use super::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthSeverity, CODE_ADR_CONTESTED,
     CODE_ADR_LIFECYCLE_INVALID, CODE_ADR_LIFECYCLE_UNPINNED, ParsedLocalAdr,
@@ -108,18 +108,112 @@ fn verify_body_stamp_and_bound(raw_md: &str, fm: &MarkdownFrontmatter, parsed_bo
     (Some(stamp_lower), Some(expected_bound))
 }
 
+struct TargetAdrInput<'a> {
+    rel_path: String,
+    raw: &'a str,
+    parsed_body: &'a str,
+    uid: &'a str,
+    up: &'a str,
+    fm: MarkdownFrontmatter,
+    path_globs: Vec<String>,
+}
+
+fn build_target_adr_info(
+    input: TargetAdrInput<'_>,
+    ws_ctx: &WorkspaceContext,
+    config: &AdrHealthConfig,
+) -> TargetAdrInfo {
+    let TargetAdrInput {
+        rel_path,
+        raw,
+        parsed_body,
+        uid,
+        up,
+        fm,
+        path_globs,
+    } = input;
+    let (body_stamp, bound_digest) = verify_body_stamp_and_bound(raw, &fm, parsed_body);
+    let is_constitutional = fm.epistemic_status == Some(EpistemicStatus::Constitutional)
+        || fm.node_type == Some(NodeType::Axiom)
+        || ws_ctx.constitution_axiom_ids.contains(up);
+    let is_high_risk = fm.reversibility == Some(Reversibility::OneWayDoor) || is_constitutional;
+    let mut git_vetoers = BTreeSet::new();
+    if let (Some(reg), Some(bound)) = (ws_ctx.maintainers.as_ref(), bound_digest.as_ref()) {
+        for sig in &fm.cortex_sigs {
+            if sig.decision == SignatureDecision::Veto
+                && !sig.sig.trim().is_empty()
+                && let Some(vid) = verify_adr_veto_sshsig(
+                    reg,
+                    uid,
+                    bound,
+                    &sig.sig,
+                    Some(sig.signer.as_str()).filter(|s| !s.trim().is_empty()),
+                    &config.now_iso,
+                )
+            {
+                git_vetoers.insert(vid);
+            }
+        }
+    }
+    let effective_sensitivity = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
+    TargetAdrInfo {
+        rel_path,
+        fm,
+        path_globs,
+        effective_sensitivity,
+        body_stamp_verified_lower: body_stamp,
+        bound_digest,
+        is_constitutional,
+        is_high_risk,
+        git_vetoers,
+    }
+}
+
 fn collect_target_adr_infos(
+    parsed_adrs: &[ParsedLocalAdr],
     ws_ctx: &WorkspaceContext,
     config: &AdrHealthConfig,
     ledger_upper_uids: &HashSet<String>,
 ) -> HashMap<String, Vec<TargetAdrInfo>> {
     let mut map: HashMap<String, Vec<TargetAdrInfo>> = HashMap::new();
-    let all_files: Vec<&RawAdrFile> = ws_ctx
-        .adr_files
-        .iter()
-        .chain(ws_ctx.external_decision_files.iter())
-        .collect();
-    for file in all_files {
+    if ledger_upper_uids.is_empty() {
+        return map;
+    }
+
+    // Reuse already-parsed `docs/adr/` entries without re-running YAML deserialization.
+    for adr in parsed_adrs {
+        let up = adr.uid.to_ascii_uppercase();
+        if !ledger_upper_uids.contains(&up) {
+            continue;
+        }
+        let Some(raw) = adr
+            .raw_file_idx
+            .and_then(|idx| ws_ctx.adr_files.get(idx))
+            .and_then(|f| f.content.as_deref().ok())
+        else {
+            continue;
+        };
+        // Use the un-substituted raw body after frontmatter so empty-body ADRs hash `""` rather
+        // than the title/UID fallback stored on `ParsedLocalAdr.parsed_body`.
+        let raw_body = raw_body_after_frontmatter(raw).trim();
+        let info = build_target_adr_info(
+            TargetAdrInput {
+                rel_path: adr.rel_path.clone(),
+                raw,
+                parsed_body: raw_body,
+                uid: &adr.uid,
+                up: &up,
+                fm: adr.frontmatter.clone(),
+                path_globs: adr.path_globs.clone(),
+            },
+            ws_ctx,
+            config,
+        );
+        map.entry(up).or_default().push(info);
+    }
+
+    // Parse `_cortex/decisions/` external ADRs only when the lifecycle ledger is non-empty.
+    for file in &ws_ctx.external_decision_files {
         let Ok(raw) = file.content.as_deref() else {
             continue;
         };
@@ -147,42 +241,20 @@ fn collect_target_adr_infos(
                 .map(extract_path_globs_from_text)
                 .unwrap_or_default()
         };
-        let (body_stamp, bound_digest) = verify_body_stamp_and_bound(raw, &fm, &parsed.body);
-        let is_constitutional = fm.epistemic_status == Some(EpistemicStatus::Constitutional)
-            || fm.node_type == Some(NodeType::Axiom)
-            || ws_ctx.constitution_axiom_ids.contains(&up);
-        let is_high_risk =
-            fm.reversibility == Some(Reversibility::OneWayDoor) || is_constitutional;
-        let mut git_vetoers = BTreeSet::new();
-        if let (Some(reg), Some(bound)) = (ws_ctx.maintainers.as_ref(), bound_digest.as_ref()) {
-            for sig in &fm.cortex_sigs {
-                if sig.decision == SignatureDecision::Veto
-                    && !sig.sig.trim().is_empty()
-                    && let Some(vid) = verify_adr_veto_sshsig(
-                        reg,
-                        &uid,
-                        bound,
-                        &sig.sig,
-                        Some(sig.signer.as_str()).filter(|s| !s.trim().is_empty()),
-                        &config.now_iso,
-                    )
-                {
-                    git_vetoers.insert(vid);
-                }
-            }
-        }
-        let effective_sensitivity = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
-        map.entry(up).or_default().push(TargetAdrInfo {
-            rel_path: file.rel_path.clone(),
-            fm,
-            path_globs,
-            effective_sensitivity,
-            body_stamp_verified_lower: body_stamp,
-            bound_digest,
-            is_constitutional,
-            is_high_risk,
-            git_vetoers,
-        });
+        let info = build_target_adr_info(
+            TargetAdrInput {
+                rel_path: file.rel_path.clone(),
+                raw,
+                parsed_body: &parsed.body,
+                uid: &uid,
+                up: &up,
+                fm,
+                path_globs,
+            },
+            ws_ctx,
+            config,
+        );
+        map.entry(up).or_default().push(info);
     }
     map
 }
@@ -199,7 +271,7 @@ fn invalid_finding(uid: Option<String>, path: Option<String>, message: String) -
 }
 
 pub(crate) fn evaluate_lifecycle_ledger_health(
-    _parsed_adrs: &[ParsedLocalAdr],
+    parsed_adrs: &[ParsedLocalAdr],
     ws_ctx: &WorkspaceContext,
     config: &AdrHealthConfig,
     strictly_local: bool,
@@ -298,7 +370,7 @@ pub(crate) fn evaluate_lifecycle_ledger_health(
         .keys()
         .map(|k| k.to_ascii_uppercase())
         .collect();
-    let targets = collect_target_adr_infos(ws_ctx, config, &ledger_upper_uids);
+    let targets = collect_target_adr_infos(parsed_adrs, ws_ctx, config, &ledger_upper_uids);
     let today_days = parse_iso_epoch_days(&config.now_iso);
 
     for (uid, entry) in &ledger.entries {

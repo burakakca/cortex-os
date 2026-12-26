@@ -161,6 +161,9 @@ pub struct CalibrateArgs {
     /// Repeatable active-growth domain (`<DOMAIN[:TARGET_LEVEL]>`, default `ARCHITECT`) for non-interactive `--personal` calibration.
     #[arg(long)]
     pub growth: Vec<String>,
+    /// Emit machine-readable JSON output to `stdout`.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]

@@ -45,24 +45,38 @@ pub(super) fn validate_explicit_sqlite_path(path: &Path, label: &str) -> Result<
     Ok(())
 }
 
+pub(crate) fn check_sqlite_sidecars_not_symlinks(db_path: &Path) -> Result<(), String> {
+    let base = db_path.as_os_str().to_os_string();
+    for suffix in ["-wal", "-shm"] {
+        let mut s = base.clone();
+        s.push(suffix);
+        let sidecar = std::path::PathBuf::from(s);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: SQLite sidecar `{}` is a symlink",
+                    sidecar.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: failed inspecting SQLite sidecar `{}`: {e}",
+                    sidecar.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn emit_cli_json_error(
     exit_code: CanonicalExitCode,
     error_code: Option<&str>,
     message: &str,
 ) {
-    let code_str = error_code
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| exit_code.symbol());
-    let payload = json!({
-        "status": "error",
-        "exit_code": exit_code.code(),
-        "error_code": code_str,
-        "message": message,
-    });
-    if let Ok(rendered) = serde_json::to_string_pretty(&payload) {
-        println!("{rendered}");
-    }
+    crate::fmt::emit_cli_json_error(exit_code, error_code, message);
 }
 
 pub fn read_nofollow_utf8_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
