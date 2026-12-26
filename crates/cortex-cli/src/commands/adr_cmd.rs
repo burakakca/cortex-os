@@ -89,38 +89,19 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
                 staged, signer, sign_key, allow_restamp, no_db, workspace, explicit_db: db, json,
             })
         }
-        AdrSubcommand::NewId { workspace, json } => {
-            super::adr_new_id::run_adr_new_id_cli(workspace, json)
+        AdrSubcommand::New(args) => super::adr_new::run_adr_new_cli(args),
+        AdrSubcommand::NewId { workspace, template, json } => {
+            super::adr_new_id::run_adr_new_id_cli_with_template(workspace, template, json)
         }
-        AdrSubcommand::Adopt {
-            uid,
-            sensitivity,
-            workspace,
-            db,
-            json,
-        } => run_adr_adopt_cli(uid, sensitivity, workspace, db, json),
-        AdrSubcommand::Revoke {
-            uid,
-            reason,
-            superseded_by,
-            workspace,
-            db,
-            json,
-        } => super::adr_supersede_link::run_adr_revoke_cli(
-            uid,
-            reason,
-            superseded_by,
-            workspace,
-            db,
-            json,
-        ),
-        AdrSubcommand::Add {
-            source,
-            dest_dir,
-            lockfile,
-            workspace,
-            json,
-        } => super::adr_registry_cmd::run_adr_add_impl(source, dest_dir, lockfile, workspace, json),
+        AdrSubcommand::Adopt { uid, sensitivity, workspace, db, json } => {
+            run_adr_adopt_cli(uid, sensitivity, workspace, db, json)
+        }
+        AdrSubcommand::Revoke { uid, reason, superseded_by, workspace, db, json } => {
+            super::adr_supersede_link::run_adr_revoke_cli(uid, reason, superseded_by, workspace, db, json)
+        }
+        AdrSubcommand::Add { source, dest_dir, lockfile, workspace, json } => {
+            super::adr_registry_cmd::run_adr_add_impl(source, dest_dir, lockfile, workspace, json)
+        }
         AdrSubcommand::Lint { path, json } => super::adr_registry_cmd::run_adr_lint_impl(path, json),
         AdrSubcommand::Update {
             uid,

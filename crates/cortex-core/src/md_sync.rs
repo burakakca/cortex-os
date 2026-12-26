@@ -118,6 +118,8 @@ pub struct MarkdownFrontmatter {
     pub exclude_path_globs: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec", skip_serializing_if = "Vec::is_empty")]
     pub verified_by: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec", skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +207,7 @@ pub fn parse_markdown_adr(raw_md: &str) -> Result<ParsedAdrDocument, String> {
         ("amends", &frontmatter.amends),
         ("exclude_path_globs", &frontmatter.exclude_path_globs),
         ("verified_by", &frontmatter.verified_by),
+        ("depends_on", &frontmatter.depends_on),
     ])?;
     for val in &frontmatter.assumptions {
         reject_disallowed_yaml_controls(val, "frontmatter `assumptions`")?;
@@ -299,6 +302,7 @@ pub fn adr_frontmatter_signing_digest(fm: &MarkdownFrontmatter, stamped_blake3: 
         revisit_if: &fm.revisit_if,
         exclude_path_globs: &fm.exclude_path_globs,
         verified_by: &fm.verified_by,
+        depends_on: &fm.depends_on,
     };
     adr_frontmatter_bound_digest(stamped_blake3, &meta)
 }
@@ -491,6 +495,7 @@ struct DeferredEdgeSync {
     node: NodeRecord,
     supersedes: Vec<String>,
     amends: Vec<String>,
+    depends_on: Vec<String>,
     maintainers: Option<MaintainersRegistry>,
     policy_lock: Option<PolicyLockfile>,
     verified_approvers: Vec<String>,
@@ -600,16 +605,10 @@ fn evaluate_md_sync_authority(input: &MdSyncAuthorityInput<'_>) -> anyhow::Resul
     }
 
     if input.maintainers_opt.is_none() && input.claimed == EpistemicStatus::HumanVerified && !file_sig_failed {
-        let existing_meta_differs =
-            crate::db::adr_epistemic_ops::get_adr_epistemic_meta(input.conn, input.namespace, input.uid)?
-                .is_some_and(|m| !epistemic_meta_matches_frontmatter(&m, fm));
-        let existing_frontmatter_amends =
-            crate::db::adr_epistemic_ops::list_active_frontmatter_amendments_by_src(
-                input.conn, input.namespace, input.uid,
-            )?;
-        let existing_amends_differ = !existing_frontmatter_amends.is_empty()
-            && !crate::md_sync_edges::frontmatter_amends_match_records(&fm.amends, &existing_frontmatter_amends);
-        if (has_any_epistemic_frontmatter_field(fm) || existing_meta_differs || existing_amends_differ)
+        let existing_epistemic_differs = crate::md_sync_edges::existing_frontmatter_epistemic_differs(
+            input.conn, input.namespace, input.uid, fm,
+        )?;
+        if (has_any_epistemic_frontmatter_field(fm) || existing_epistemic_differs)
             && (body_stamp_verified_lower.is_none() || !bound_verified)
         {
             out.signature_invalid = true;
@@ -819,6 +818,7 @@ fn sync_markdown_file_readonly_inner(
     if claimed == EpistemicStatus::HumanVerified
         || !fm.supersedes.is_empty()
         || !fm.amends.is_empty()
+        || !fm.depends_on.is_empty()
         || existing_is_hv
         || has_veto_sig_entry
     {
@@ -1300,24 +1300,9 @@ fn sync_markdown_file_readonly_inner(
             src_risk_tags: &fm.risk_tags,
             now_iso,
         };
-        if !fm.supersedes.is_empty() {
-            let _ = sync_supersedes_edges_authorized(
-                &conn,
-                rcu,
-                &node_rec,
-                &fm.supersedes,
-                &auth_ctx,
-            )?;
-        }
-        let _ = sync_adr_amendments_authorized(
-            &conn,
-            rcu,
-            &node_rec,
-            &fm.amends,
-            &fm.supersedes,
-            &auth_ctx,
+        crate::md_sync_edges::sync_all_adr_frontmatter_links_and_meta(
+            &conn, rcu, &node_rec, &fm, &auth_ctx,
         )?;
-        let _ = sync_adr_epistemic_meta_for_node(&conn, rcu, &node_rec, &fm, now_iso)?;
     }
 
     let deferred_lifecycle_sup = if let Some(ref matched) = verified_lifecycle_opt {
@@ -1328,11 +1313,14 @@ fn sync_markdown_file_readonly_inner(
         None
     };
 
-    let deferred = if edges_and_meta_authorized && (!fm.supersedes.is_empty() || !fm.amends.is_empty()) {
+    let deferred = if edges_and_meta_authorized
+        && (!fm.supersedes.is_empty() || !fm.amends.is_empty() || !fm.depends_on.is_empty())
+    {
         Some(DeferredEdgeSync {
             node: node_rec.clone(),
             supersedes: fm.supersedes,
             amends: fm.amends,
+            depends_on: fm.depends_on,
             maintainers: maintainers_for_file,
             policy_lock: policy_lock_for_file,
             verified_approvers: verified_approvers_vec,
@@ -1513,14 +1501,10 @@ pub fn sync_markdown_dir_readonly_with_audit_and_home(
                 )?;
             }
             if !item.amends.is_empty() {
-                let _ = sync_adr_amendments_authorized(
-                    &conn,
-                    rcu,
-                    &item.node,
-                    &item.amends,
-                    &item.supersedes,
-                    &auth_ctx,
-                )?;
+                let _ = sync_adr_amendments_authorized(&conn, rcu, &item.node, &item.amends, &item.supersedes, &auth_ctx)?;
+            }
+            if !item.depends_on.is_empty() {
+                let _ = crate::md_sync_edges::sync_adr_depends_on_authorized(&conn, rcu, &item.node, &item.depends_on, &item.supersedes, &auth_ctx)?;
             }
         }
         if !deferred_lc_supersedes.is_empty() {

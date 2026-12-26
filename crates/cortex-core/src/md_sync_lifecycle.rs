@@ -325,7 +325,8 @@ pub(crate) fn try_link_lifecycle_superseded_by_in_tx(
     })?;
     let reason = format!("superseded by {} ({})", by_node.uid, edge_rec.edge_id);
     let dep_ams = soft_deprecate_conflicting_amendment_in_tx(conn, namespace, &by_node.uid, deprecated_uid, edge_ts, &reason)?;
-    let dep_conflicts = crate::db::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(conn, namespace, &by_node.uid, deprecated_uid, edge_ts, &reason)?;
+    let mut dep_conflicts = crate::db::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(conn, namespace, &by_node.uid, deprecated_uid, edge_ts, &reason)?;
+    dep_conflicts.extend(crate::db::conflicts_ops::soft_deprecate_depends_on_between_in_tx(conn, namespace, &by_node.uid, deprecated_uid, edge_ts, &reason)?);
     Ok(LifecycleSupersedesLinkResult { new_edge: Some(edge_rec), dep_ams, dep_conflicts, needs_pass2: false })
 }
 

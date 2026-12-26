@@ -335,7 +335,168 @@ pub(crate) fn check_dangling_links(
         }
     }
 
-    // 4. Ledger `superseded_by` targets in `_cortex/adr_lifecycle.json`.
+    check_depends_on_links_and_cycles(
+        parsed_adrs,
+        visible_docs_adr_uids,
+        &unsealed_or_broken_docs_uids,
+        ledger_deprecated_visible_meta,
+        ws_ctx,
+        db_outcome,
+        strictly_local,
+        findings,
+    );
+    check_ledger_superseded_by_links(
+        ledger_superseded_by,
+        visible_docs_adr_uids,
+        ws_ctx,
+        db_outcome,
+        findings,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_depends_on_links_and_cycles(
+    parsed_adrs: &[ParsedLocalAdr],
+    visible_docs_adr_uids: &HashSet<String>,
+    unsealed_or_broken_docs_uids: &HashSet<String>,
+    ledger_deprecated_visible_meta: &HashMap<String, LedgerDeprecatedMeta>,
+    ws_ctx: &WorkspaceContext,
+    db_outcome: &DbSyncOutcome,
+    strictly_local: bool,
+    findings: &mut Vec<AdrHealthFinding>,
+) {
+    let db_checked = db_outcome.status == DbSyncStatus::Checked;
+    let mut cycle_entries: Vec<(String, String, Vec<String>)> = Vec::new();
+    for adr in parsed_adrs {
+        if !strictly_local && adr.effective_sensitivity == Sensitivity::LocalOnly {
+            continue;
+        }
+        let own_up = adr.uid.to_ascii_uppercase();
+        if !adr.is_retired && !adr.frontmatter.depends_on.is_empty() {
+            cycle_entries.push((
+                adr.uid.clone(),
+                adr.rel_path.clone(),
+                adr.frontmatter.depends_on.clone(),
+            ));
+        }
+        let sup_upper: HashSet<String> = adr
+            .frontmatter
+            .supersedes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+            .collect();
+        for raw_target in &adr.frontmatter.depends_on {
+            let target = raw_target.trim();
+            if target.is_empty() {
+                continue;
+            }
+            let target_up = target.to_ascii_uppercase();
+            if target_up == own_up {
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_DANGLING_LINK.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(adr.uid.clone()),
+                    related_uid: Some(target.to_string()),
+                    path: Some(adr.rel_path.clone()),
+                    message: format!("ADR `{}` cannot depend on itself", adr.uid),
+                });
+                continue;
+            }
+            if sup_upper.contains(&target_up) {
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_DANGLING_LINK.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(adr.uid.clone()),
+                    related_uid: Some(target.to_string()),
+                    path: Some(adr.rel_path.clone()),
+                    message: format!(
+                        "depends_on target `{target}` also appears in `supersedes` (`depends_on` and `supersedes` must be disjoint)"
+                    ),
+                });
+                continue;
+            }
+            if !adr.is_retired
+                && (ledger_deprecated_visible_meta.contains_key(&target_up)
+                    || db_outcome.deprecated_or_archived_uids.contains(&target_up))
+            {
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_DANGLING_LINK.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(adr.uid.clone()),
+                    related_uid: Some(target.to_string()),
+                    path: Some(adr.rel_path.clone()),
+                    message: format!("depends_on target `{target}` is deprecated or archived"),
+                });
+                continue;
+            }
+            if !adr.is_retired && unsealed_or_broken_docs_uids.contains(&target_up) {
+                findings.push(AdrHealthFinding {
+                    code: CODE_ADR_DANGLING_LINK.to_string(),
+                    severity: AdrHealthSeverity::Warning,
+                    uid: Some(adr.uid.clone()),
+                    related_uid: Some(target.to_string()),
+                    path: Some(adr.rel_path.clone()),
+                    message: format!(
+                        "depends_on target `{target}` is unsealed PROVISIONAL or has a broken stamp"
+                    ),
+                });
+                continue;
+            }
+            let exists = visible_docs_adr_uids.contains(&target_up)
+                || ws_ctx.external_decision_uids.contains(&target_up)
+                || ws_ctx.constitution_axiom_ids.contains(&target_up)
+                || db_outcome.eligible_depends_on_db_uids.contains(&target_up);
+            if !exists {
+                if db_outcome.known_db_uids.contains(&target_up) {
+                    findings.push(AdrHealthFinding {
+                        code: CODE_ADR_DANGLING_LINK.to_string(),
+                        severity: AdrHealthSeverity::Warning,
+                        uid: Some(adr.uid.clone()),
+                        related_uid: Some(target.to_string()),
+                        path: Some(adr.rel_path.clone()),
+                        message: format!(
+                            "depends_on target `{target}` is not an active sealed Decision or Axiom in cortex.sqlite"
+                        ),
+                    });
+                } else if db_checked || target_up.starts_with("ADR-") || target_up.starts_with("AX-") {
+                    findings.push(AdrHealthFinding {
+                        code: CODE_ADR_DANGLING_LINK.to_string(),
+                        severity: AdrHealthSeverity::Warning,
+                        uid: Some(adr.uid.clone()),
+                        related_uid: Some(target.to_string()),
+                        path: Some(adr.rel_path.clone()),
+                        message: format!(
+                            "depends_on target `{target}` does not resolve to any visible ADR or axiom"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    for (uid, rel_path, chain) in crate::adr_frontmatter_lint::detect_depends_on_cycles(&cycle_entries)
+    {
+        findings.push(AdrHealthFinding {
+            code: super::CODE_ADR_DEPENDS_ON_CYCLE.to_string(),
+            severity: AdrHealthSeverity::Warning,
+            uid: Some(uid),
+            related_uid: chain.get(1).cloned(),
+            path: Some(rel_path),
+            message: format!("cyclic `depends_on:` chain detected: {}", chain.join(" -> ")),
+        });
+    }
+}
+
+fn check_ledger_superseded_by_links(
+    ledger_superseded_by: &[(String, String, String)],
+    visible_docs_adr_uids: &HashSet<String>,
+    ws_ctx: &WorkspaceContext,
+    db_outcome: &DbSyncOutcome,
+    findings: &mut Vec<AdrHealthFinding>,
+) {
+    let db_checked = db_outcome.status == DbSyncStatus::Checked;
     for (uid, rel_path, sup_target) in ledger_superseded_by {
         let target_up = sup_target.trim().to_ascii_uppercase();
         if target_up.is_empty() {

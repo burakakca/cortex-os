@@ -97,6 +97,20 @@ fn update_adr_uid_list_frontmatter(
             ),
         ));
     }
+    if list_key_name == "supersedes" {
+        let depends_list = read_uid_list_from_map(&map, "depends_on")?;
+        if depends_list
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(target_uid))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "DEPENDS_ON_SUPERSEDES_CONFLICT: UID `{target_uid}` already appears in `depends_on:`; an ADR cannot simultaneously depend on and supersede the same target"
+                ),
+            ));
+        }
+    }
 
     let mut list = read_uid_list_from_map(&map, list_key_name)?;
     if list.iter().any(|u| u.eq_ignore_ascii_case(target_uid)) {

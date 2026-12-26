@@ -492,32 +492,14 @@ pub(super) fn sync_and_approve_locally_stamped_adr_from_raw(
                     }
                     _ => unreachable!(),
                 };
-                let existing_meta_differs =
-                    cortex_core::db::adr_epistemic_ops::get_adr_epistemic_meta(
+                let existing_epistemic_differs =
+                    cortex_core::md_sync_edges::existing_frontmatter_epistemic_differs(
                         &tx,
                         ns,
                         &existing.uid,
-                    )
-                    .map_err(|e| e.to_string())?
-                    .is_some_and(|m| {
-                        !cortex_core::md_sync_edges::epistemic_meta_matches_frontmatter(
-                            &m,
-                            &parsed.frontmatter,
-                        )
-                    });
-                let existing_amends =
-                    cortex_core::db::adr_epistemic_ops::list_active_frontmatter_amendments_by_src(
-                        &tx,
-                        ns,
-                        &existing.uid,
+                        &parsed.frontmatter,
                     )
                     .map_err(|e| e.to_string())?;
-                let existing_epistemic_differs = existing_meta_differs
-                    || (!existing_amends.is_empty()
-                        && !cortex_core::md_sync_edges::frontmatter_amends_match_records(
-                            &parsed.frontmatter.amends,
-                            &existing_amends,
-                        ));
                 let (is_high_risk, is_constitutional) = classify_existing_verified_risk_flags(
                     is_restamp,
                     &incoming,

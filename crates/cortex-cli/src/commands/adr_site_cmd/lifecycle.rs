@@ -27,6 +27,7 @@ pub(super) struct ApprovedPortalAdrMeta {
     pub verified_approvers: Vec<String>,
     pub verified_vetoers: Vec<String>,
     pub amends: Vec<String>,
+    pub depends_on: Vec<String>,
     pub supersedes: Vec<String>,
     pub target_bound_digest: Option<String>,
 }

@@ -395,7 +395,15 @@ fn static_lint_warning_hint(code: &str) -> &'static str {
         "ADR_STALE_PROVISIONAL_STATUS_PROSE" => {
             "remove prose Status line; track lifecycle in YAML frontmatter"
         }
-        "ADR_BODY_SIZE_BLOAT" => "ADR exceeds recommended 32 KiB budget; consider splitting scope",
+        "ADR_BODY_SIZE_BLOAT" => {
+            "PROVISIONAL ADR core body exceeds 8 KiB budget; tighten to architectural contract"
+        }
+        "ADR_DRAFT_CODE_BLOCK_BLOAT" => {
+            "PROVISIONAL ADR contains heavy fenced code blocks; move code into plan/PR"
+        }
+        "ADR_DRAFT_FILE_INVENTORY_BLOAT" => {
+            "PROVISIONAL ADR enumerates many source files; focus on boundary contracts"
+        }
         "ADR_UMBRELLA_AMENDS_BLOAT" => {
             "ADR declares >= 5 amends targets; consider splitting unrelated axes"
         }
@@ -947,7 +955,7 @@ mod tests {
             distilled_decision_text: String::new(),
             raw_body_for_unit_check: "## Decision\n\nTimeout is 500ms.\n".to_string(),
             lint_warning_hints: vec![
-                "[ADR_BODY_SIZE_BLOAT] ADR exceeds recommended 32 KiB budget; consider splitting scope"
+                "[ADR_BODY_SIZE_BLOAT] PROVISIONAL ADR core body exceeds 8 KiB budget; tighten to architectural contract"
                     .to_string(),
             ],
         };

@@ -73,25 +73,36 @@ fn validate_only_csv(val: &str, allowed: &[&str], running_total: &mut usize) -> 
     true
 }
 
+#[derive(Default)]
+struct ReadonlyValueFlagState {
+    saw_builtin: bool,
+    saw_template: bool,
+    only_item_count: usize,
+}
+
 fn validate_readonly_value_flag(
     spec_path: &[&str],
     flag: &str,
     val: &str,
-    saw_builtin: &mut bool,
-    only_item_count: &mut usize,
+    state: &mut ReadonlyValueFlagState,
 ) -> bool {
     if val.is_empty() || val.starts_with('-') {
         return false;
     }
     if spec_path == ["rules", "pack", "verify"] && flag == "--builtin" {
-        if *saw_builtin || !cortex_core::is_valid_builtin_pack_slug(val) {
+        if state.saw_builtin || !cortex_core::is_valid_builtin_pack_slug(val) {
             return false;
         }
-        *saw_builtin = true;
+        state.saw_builtin = true;
+    } else if spec_path == ["adr", "new-id"] && flag == "--template" {
+        if state.saw_template || !matches!(val, "standard" | "lightweight") {
+            return false;
+        }
+        state.saw_template = true;
     } else if spec_path == ["lint"] && flag == "--only" {
-        return validate_only_csv(val, LINT_ONLY_DOMAINS, only_item_count);
+        return validate_only_csv(val, LINT_ONLY_DOMAINS, &mut state.only_item_count);
     } else if spec_path == ["doctor"] && flag == "--only" {
-        return validate_only_csv(val, DOCTOR_ONLY_GROUPS, only_item_count);
+        return validate_only_csv(val, DOCTOR_ONLY_GROUPS, &mut state.only_item_count);
     }
     true
 }
@@ -112,17 +123,16 @@ fn validate_readonly_leaf_args(
         spec.positional,
         PositionalPolicy::MaxOne | PositionalPolicy::MaxOneWorkspaceConfined
     );
+    let mut val_state = ReadonlyValueFlagState::default();
     let (
         mut after_dd,
         mut pos_count,
         mut pos_token_idx,
-        mut saw_builtin,
         mut saw_req_sig,
         mut saw_allow_unsigned,
-        mut only_item_count,
         mut saw_lint_scope_flag,
         mut j,
-    ) = (false, 0usize, None, false, false, false, 0usize, false, start_idx);
+    ) = (false, 0usize, None, false, false, false, start_idx);
     while j < tokens.len() {
         let tok = tokens[j];
         if !after_dd {
@@ -141,13 +151,7 @@ fn validate_readonly_leaf_args(
             if is_cli_flag(tok) {
                 if let Some((flag, val)) = tok.split_once('=') {
                     if spec.allowed_value_flags.contains(&flag)
-                        && validate_readonly_value_flag(
-                            spec.path,
-                            flag,
-                            val,
-                            &mut saw_builtin,
-                            &mut only_item_count,
-                        )
+                        && validate_readonly_value_flag(spec.path, flag, val, &mut val_state)
                     {
                         j += 1;
                         continue;
@@ -171,13 +175,7 @@ fn validate_readonly_leaf_args(
                     let Some(&val) = tokens.get(j + 1) else {
                         return CortexCliClass::UnknownOrAmbiguous(format!("{} ({tok})", label()));
                     };
-                    if !validate_readonly_value_flag(
-                        spec.path,
-                        tok,
-                        val,
-                        &mut saw_builtin,
-                        &mut only_item_count,
-                    ) {
+                    if !validate_readonly_value_flag(spec.path, tok, val, &mut val_state) {
                         return CortexCliClass::UnknownOrAmbiguous(format!(
                             "{} ({tok} {val})",
                             label()
@@ -214,11 +212,11 @@ fn validate_readonly_leaf_args(
     }
     if is_pack_verify
         && ((saw_req_sig && saw_allow_unsigned)
-            || (saw_builtin && (pos_count > 0 || saw_req_sig || saw_allow_unsigned)))
+            || (val_state.saw_builtin && (pos_count > 0 || saw_req_sig || saw_allow_unsigned)))
     {
         return CortexCliClass::UnknownOrAmbiguous(label());
     }
-    if is_lint && only_item_count > 0 && saw_lint_scope_flag {
+    if is_lint && val_state.only_item_count > 0 && saw_lint_scope_flag {
         return CortexCliClass::UnknownOrAmbiguous(label());
     }
     CortexCliClass::ReadOnlySafe {

@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 pub use crate::adr_frontmatter_lint::{
-    ADR_WARN_AMENDS_TABLE_MISMATCH, ADR_WARN_BODY_SIZE_BLOAT, ADR_WARN_UMBRELLA_AMENDS,
+    ADR_WARN_AMENDS_TABLE_MISMATCH, ADR_WARN_BODY_SIZE_BLOAT, ADR_WARN_DRAFT_CODE_BLOCK_BLOAT,
+    ADR_WARN_DRAFT_FILE_INVENTORY_BLOAT, ADR_WARN_UMBRELLA_AMENDS,
 };
 use crate::adr_frontmatter_lint::{
     collect_adr_hygiene_warnings as collect_hygiene_warnings,

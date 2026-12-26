@@ -5,22 +5,32 @@
 #![forbid(unsafe_code)]
 
 use super::common::validate_safe_cli_output_path;
+use crate::cli::SpecToAdrArgs;
+use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
+use crate::serve::monotonic_iso8601_utc;
 use cortex_core::ears_spec::{
     EarsRequirement, infer_ears_reversibility_from_constitution, parse_ears_spec_markdown,
-    render_provisional_adr_from_ears_with_reversibility,
+    render_provisional_adr_from_ears_with_options,
 };
+#[cfg(test)]
+use cortex_core::ears_spec::render_provisional_adr_from_ears_with_reversibility;
 use cortex_core::exocortex::Constitution;
-use cortex_core::fs_safe::{read_to_string_nofollow, write_atomic_nofollow_mode};
+use cortex_core::fs_safe::{
+    create_dir_mode_nofollow, read_to_string_nofollow, write_atomic_nofollow_mode,
+    write_new_nofollow_mode,
+};
 use cortex_core::path_globs::extract_path_globs_from_text;
 use cortex_core::policy_ratchet::{
     POLICY_LOCK_FILENAME, check_required_axioms, verify_policy_lock_nofollow,
 };
-use cortex_core::schema::Reversibility;
-use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
-use crate::ipc::peer_process::ensure_human_non_subagent_process;
-use crate::serve::monotonic_iso8601_utc;
+use cortex_core::schema::{Reversibility, Sensitivity};
+use cortex_core::{
+    AdrScanError, current_utc_yyyymmdd_and_iso_date, generate_collision_safe_adr_uid_with,
+    is_valid_adr_uid, scan_workspace_adr_uids_nofollow,
+};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,6 +45,10 @@ fn read_regular_nofollow_capped(path: &Path, max_bytes: usize) -> io::Result<Str
 
 fn write_regular_nofollow(path: &Path, content: &str) -> io::Result<()> {
     write_atomic_nofollow_mode(path, content.as_bytes(), 0o644, 0o755)
+}
+
+fn write_new_adr_nofollow(path: &Path, content: &str) -> io::Result<()> {
+    write_new_nofollow_mode(path, content.as_bytes(), 0o644, 0o755)
 }
 
 fn is_protected_target_path(target: &Path) -> bool {
@@ -62,9 +76,16 @@ fn ensure_safe_output_dir(dir: &Path) -> Result<(), (CanonicalExitCode, String)>
             ));
         }
     } else {
-        fs::create_dir_all(dir).map_err(|e| {
+        create_dir_mode_nofollow(dir, 0o755).map_err(|e| {
+            let code = if e.kind() == io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(libc::ELOOP)
+            {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::ShallowRepoOrUsage
+            };
             (
-                CanonicalExitCode::ShallowRepoOrUsage,
+                code,
                 format!("failed creating output directory `{}`: {e}", dir.display()),
             )
         })?;
@@ -72,39 +93,42 @@ fn ensure_safe_output_dir(dir: &Path) -> Result<(), (CanonicalExitCode, String)>
     Ok(())
 }
 
-fn derive_adr_uid(spec_path: &Path, explicit_uid: Option<String>) -> Result<String, String> {
+fn resolve_spec_adr_uid(
+    out_dir: &Path,
+    spec_path: &Path,
+    explicit_uid: Option<String>,
+) -> Result<String, (CanonicalExitCode, String)> {
     if let Some(raw) = explicit_uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if raw.contains('/')
-            || raw.contains('\\')
-            || raw.contains("..")
-            || raw.bytes().any(|b| b == 0)
-        {
-            return Err(format!("invalid ADR UID `{raw}`"));
+        if !is_valid_adr_uid(raw) {
+            return Err((
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!(
+                    "invalid ADR UID `{raw}` (expected `^[A-Z][A-Z0-9_-]{{1,63}}$`)"
+                ),
+            ));
         }
         return Ok(raw.to_string());
     }
-    let stem = spec_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("SPEC");
-    let cleaned: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '-'
+
+    let mut occupied: HashSet<String> = HashSet::new();
+    if let Some(ws_root) = find_workspace_root_for_spec(out_dir, spec_path) {
+        match scan_workspace_adr_uids_nofollow(&ws_root) {
+            Ok(set) => occupied.extend(set),
+            Err(AdrScanError::Tamper(msg)) => {
+                return Err((CanonicalExitCode::PolicyTamperDetected, msg));
             }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        Ok("ADR-SPEC-001".to_string())
-    } else if trimmed.starts_with("ADR-") || trimmed.starts_with("DEC-") {
-        Ok(trimmed.to_string())
-    } else {
-        Ok(format!("ADR-{trimmed}"))
+            Err(AdrScanError::LimitOrIo(msg)) => {
+                return Err((CanonicalExitCode::ShallowRepoOrUsage, msg));
+            }
+        }
     }
+    let (yyyymmdd, _) = current_utc_yyyymmdd_and_iso_date();
+    generate_collision_safe_adr_uid_with(&yyyymmdd, |cand| {
+        let up = cand.to_ascii_uppercase();
+        let target = out_dir.join(format!("{cand}.md"));
+        Ok(occupied.contains(&up) || fs::symlink_metadata(&target).is_ok())
+    })
+    .map_err(|msg| (CanonicalExitCode::ShallowRepoOrUsage, msg))
 }
 
 fn derive_spec_title(raw_spec: &str, uid: &str) -> String {
@@ -206,8 +230,20 @@ fn resolve_workspace_spec_reversibility(
     ))
 }
 
+/// Dispatch `cortex spec to-adr` from parsed Clap arguments.
+pub fn run_spec_to_adr_cli(args: SpecToAdrArgs) -> ExitCode {
+    run_spec_to_adr_cli_with_sensitivity(
+        args.spec,
+        args.uid,
+        args.out_dir,
+        args.path_globs,
+        args.sensitivity.into(),
+        args.json,
+    )
+}
+
 /// Parse an EARS Markdown specification via `O_NOFOLLOW` (`<= 1 MiB`) and emit a `PROVISIONAL`
-/// ADR Markdown file at `out_dir/<uid>.md`.
+/// ADR Markdown file at `out_dir/<uid>.md` with fail-closed `sensitivity: local_only`.
 pub fn run_spec_to_adr_cli_impl(
     spec_path: PathBuf,
     uid: Option<String>,
@@ -215,77 +251,89 @@ pub fn run_spec_to_adr_cli_impl(
     path_globs: Vec<String>,
     emit_json: bool,
 ) -> ExitCode {
+    run_spec_to_adr_cli_with_sensitivity(
+        spec_path,
+        uid,
+        out_dir,
+        path_globs,
+        Sensitivity::LocalOnly,
+        emit_json,
+    )
+}
+
+fn emit_spec_err(emit_json: bool, code: CanonicalExitCode, err_id: &str, msg: &str, handoff: bool) -> ExitCode {
+    crate::fmt::emit_cli_error(emit_json, code, Some(err_id), msg, handoff)
+}
+
+/// Parse an EARS Markdown specification via `O_NOFOLLOW` (`<= 1 MiB`) and create a brand-new
+/// `PROVISIONAL` ADR file exclusively (`create_new | O_NOFOLLOW`) at `out_dir/<uid>.md`.
+pub fn run_spec_to_adr_cli_with_sensitivity(
+    spec_path: PathBuf,
+    uid: Option<String>,
+    out_dir: PathBuf,
+    path_globs: Vec<String>,
+    sensitivity: Sensitivity,
+    emit_json: bool,
+) -> ExitCode {
     if let Err(msg) = ensure_human_non_subagent_process("cortex spec to-adr") {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        return emit_spec_err(emit_json, CanonicalExitCode::PolicyTamperDetected, "POLICY_TAMPER_DETECTED", &msg, true);
     }
-    let resolved_uid = match derive_adr_uid(&spec_path, uid) {
+    run_spec_to_adr_verified(spec_path, uid, out_dir, path_globs, sensitivity, emit_json)
+}
+
+fn run_spec_to_adr_verified(
+    spec_path: PathBuf,
+    uid: Option<String>,
+    out_dir: PathBuf,
+    path_globs: Vec<String>,
+    sensitivity: Sensitivity,
+    emit_json: bool,
+) -> ExitCode {
+    if is_protected_target_path(&out_dir) {
+        let msg = format!("POLICY_TAMPER_DETECTED: refusing protected output directory `{}`", out_dir.display());
+        return emit_spec_err(emit_json, CanonicalExitCode::PolicyTamperDetected, "POLICY_TAMPER_DETECTED", &msg, false);
+    }
+    let resolved_uid = match resolve_spec_adr_uid(&out_dir, &spec_path, uid) {
         Ok(u) => u,
-        Err(msg) => {
-            eprintln!("cortex spec-to-adr: {msg}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        Err((code, msg)) => {
+            let err_id = if code == CanonicalExitCode::PolicyTamperDetected { "POLICY_TAMPER_DETECTED" } else { "CLI_USAGE_ERROR" };
+            return emit_spec_err(emit_json, code, err_id, &format!("cortex spec-to-adr: {msg}"), false);
         }
     };
-
-    if is_protected_target_path(&out_dir) {
-        eprintln!(
-            "POLICY_TAMPER_DETECTED: refusing protected output directory `{}`",
-            out_dir.display()
-        );
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-
     let out_file = out_dir.join(format!("{resolved_uid}.md"));
     if is_protected_target_path(&out_file) {
-        eprintln!(
-            "POLICY_TAMPER_DETECTED: refusing protected output file `{}`",
-            out_file.display()
-        );
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        let msg = format!("POLICY_TAMPER_DETECTED: refusing protected output file `{}`", out_file.display());
+        return emit_spec_err(emit_json, CanonicalExitCode::PolicyTamperDetected, "POLICY_TAMPER_DETECTED", &msg, false);
     }
-
     let raw_spec = match read_regular_nofollow_capped(&spec_path, MAX_SPEC_MARKDOWN_BYTES) {
         Ok(s) => s,
         Err(e) => {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                eprintln!(
-                    "POLICY_TAMPER_DETECTED: symlink rejected on spec path `{}`: {e}",
-                    spec_path.display()
-                );
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            eprintln!(
-                "cortex spec-to-adr failed reading `{}`: {e}",
-                spec_path.display()
-            );
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            let is_symlink = e.raw_os_error() == Some(libc::ELOOP);
+            let (code, err_id, msg) = if is_symlink {
+                (CanonicalExitCode::PolicyTamperDetected, "POLICY_TAMPER_DETECTED", format!("POLICY_TAMPER_DETECTED: symlink rejected on spec path `{}`: {e}", spec_path.display()))
+            } else {
+                (CanonicalExitCode::ShallowRepoOrUsage, "CLI_USAGE_ERROR", format!("cortex spec-to-adr failed reading `{}`: {e}", spec_path.display()))
+            };
+            return emit_spec_err(emit_json, code, err_id, &msg, false);
         }
     };
-
     let reqs = parse_ears_spec_markdown(&raw_spec);
     if reqs.is_empty() {
-        eprintln!(
-            "cortex spec-to-adr: 0 EARS requirements found in `{}`",
-            spec_path.display()
-        );
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        let msg = format!("cortex spec-to-adr: 0 EARS requirements found in `{}`", spec_path.display());
+        return emit_spec_err(emit_json, CanonicalExitCode::ShallowRepoOrUsage, "CLI_USAGE_ERROR", &msg, false);
     }
-
     let spec_title = derive_spec_title(&raw_spec, &resolved_uid);
-    let reversibility =
-        match resolve_workspace_spec_reversibility(&out_dir, &spec_path, &spec_title, &reqs) {
-            Ok(rev) => rev,
-            Err((code, msg)) => {
-                eprintln!("cortex spec-to-adr: {msg}");
-                return ExitCode::from(code);
-            }
-        };
-
+    let reversibility = match resolve_workspace_spec_reversibility(&out_dir, &spec_path, &spec_title, &reqs) {
+        Ok(rev) => rev,
+        Err((code, msg)) => {
+            let err_id = if code == CanonicalExitCode::PolicyTamperDetected { "POLICY_TAMPER_DETECTED" } else { "CLI_USAGE_ERROR" };
+            return emit_spec_err(emit_json, code, err_id, &format!("cortex spec-to-adr: {msg}"), false);
+        }
+    };
     if let Err((code, msg)) = ensure_safe_output_dir(&out_dir) {
-        eprintln!("cortex spec-to-adr: {msg}");
-        return ExitCode::from(code);
+        let err_id = if code == CanonicalExitCode::PolicyTamperDetected { "POLICY_TAMPER_DETECTED" } else { "CLI_USAGE_ERROR" };
+        return emit_spec_err(emit_json, code, err_id, &format!("cortex spec-to-adr: {msg}"), false);
     }
-
     let mut merged_globs = extract_path_globs_from_text(&raw_spec);
     for g in path_globs {
         let clean = g.trim().to_string();
@@ -293,54 +341,33 @@ pub fn run_spec_to_adr_cli_impl(
             merged_globs.push(clean);
         }
     }
-
     let now_iso = monotonic_iso8601_utc();
-    let adr_markdown = render_provisional_adr_from_ears_with_reversibility(
-        &spec_title,
-        &reqs,
-        &resolved_uid,
-        &merged_globs,
-        &now_iso,
-        reversibility,
+    let adr_markdown = render_provisional_adr_from_ears_with_options(
+        &spec_title, &reqs, &resolved_uid, &merged_globs, &now_iso, reversibility, sensitivity,
     );
-
-    if let Err(e) = write_regular_nofollow(&out_file, &adr_markdown) {
-        let code = if e.raw_os_error() == Some(libc::ELOOP)
-            || e.kind() == io::ErrorKind::PermissionDenied
-        {
-            CanonicalExitCode::PolicyTamperDetected
-        } else {
-            CanonicalExitCode::ShallowRepoOrUsage
-        };
-        eprintln!(
-            "cortex spec-to-adr failed writing `{}`: {e}",
-            out_file.display()
-        );
-        return ExitCode::from(code);
+    if let Err(e) = write_new_adr_nofollow(&out_file, &adr_markdown) {
+        let tamper = e.raw_os_error() == Some(libc::ELOOP) || e.kind() == io::ErrorKind::PermissionDenied;
+        let code = if tamper { CanonicalExitCode::PolicyTamperDetected } else { CanonicalExitCode::ShallowRepoOrUsage };
+        let err_id = if tamper { "POLICY_TAMPER_DETECTED" } else if e.kind() == io::ErrorKind::AlreadyExists { "ADR_FILE_EXISTS" } else { "CLI_USAGE_ERROR" };
+        return emit_spec_err(emit_json, code, err_id, &format!("cortex spec-to-adr failed writing `{}`: {e}", out_file.display()), false);
     }
-
     if emit_json {
-        println!(
-            "{}",
-            json!({
-                "uid": resolved_uid,
-                "title": spec_title,
-                "epistemic_status": "PROVISIONAL",
-                "reversibility": reversibility.as_str(),
-                "requirements_count": reqs.len(),
-                "path_globs": merged_globs,
-                "output_path": out_file.display().to_string(),
-            })
-        );
+        crate::fmt::print_json(&json!({
+            "uid": resolved_uid,
+            "title": spec_title,
+            "epistemic_status": "PROVISIONAL",
+            "reversibility": reversibility.as_str(),
+            "sensitivity": sensitivity.as_str(),
+            "requirements_count": reqs.len(),
+            "path_globs": merged_globs,
+            "output_path": out_file.display().to_string(),
+        }));
     } else {
         println!(
             "cortex spec-to-adr: wrote PROVISIONAL ADR `{}` ({} EARS requirement(s)) to {}",
-            resolved_uid,
-            reqs.len(),
-            out_file.display()
+            resolved_uid, reqs.len(), out_file.display()
         );
     }
-
     ExitCode::from(EXIT_OK)
 }
 
@@ -575,6 +602,77 @@ mod tests {
         .expect_err("tampered policy.lock.json must fail closed");
         assert_eq!(err.0, CanonicalExitCode::PolicyTamperDetected);
         assert!(err.1.contains("POLICY_TAMPER_DETECTED"), "{}", err.1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spec_to_adr_verified_enforces_collision_safe_uid_local_only_default_and_non_overwrite() {
+        let base = std::env::temp_dir().join(format!("cx-spec-safe-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let out_dir = ws.join("docs/adr");
+        fs::create_dir_all(&out_dir).unwrap();
+        let spec = ws.join("billing.md");
+        fs::write(&spec, "# Billing Spec\n\n- THE billing-svc SHALL reject unsigned webhooks.\n")
+            .unwrap();
+
+        // 1. Omitted `--uid` -> `ADR-YYYYMMDD-<6HEX>`, default `local_only`, single YAML-quoted `path_globs`.
+        assert_eq!(
+            run_spec_to_adr_verified(
+                spec.clone(),
+                None,
+                out_dir.clone(),
+                vec!["crates/billing/**".to_string()],
+                Sensitivity::LocalOnly,
+                true,
+            ),
+            ExitCode::from(EXIT_OK)
+        );
+        let generated = fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .expect("generated ADR file");
+        let stem = generated.file_stem().unwrap().to_str().unwrap();
+        assert!(stem.starts_with("ADR-20") && stem.len() == 19 && is_valid_adr_uid(stem), "stem={stem}");
+        let raw = fs::read_to_string(&generated).unwrap();
+        assert!(raw.contains("sensitivity: local_only"));
+        assert_eq!(raw.matches("path_globs:").count(), 1);
+        assert!(raw.contains("path_globs: [\"crates/billing/**\"]"));
+        let lint = lint_adr_markdown(&raw, "docs/adr/gen.md");
+        assert!(lint.ok && lint.findings.is_empty(), "{:?}", lint.findings);
+
+        // 2. Existing sealed ADR MUST NOT be overwritten (`EXIT 64`, bytes stay identical).
+        let sealed_path = out_dir.join("ADR-SEALED-001.md");
+        let sealed_orig = "---\nuid: ADR-SEALED-001\nepistemic_status: HUMAN_VERIFIED\n---\n\nSEALED CONTENT\n";
+        fs::write(&sealed_path, sealed_orig).unwrap();
+        assert_eq!(
+            run_spec_to_adr_verified(
+                spec.clone(),
+                Some("ADR-SEALED-001".to_string()),
+                out_dir.clone(),
+                Vec::new(),
+                Sensitivity::Shareable,
+                false,
+            ),
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        );
+        assert_eq!(fs::read_to_string(&sealed_path).unwrap(), sealed_orig);
+
+        // 3. Invalid explicit `--uid` rejected with `EXIT 64`.
+        assert_eq!(
+            run_spec_to_adr_verified(
+                spec,
+                Some("bad_lower\nuid: HACK".to_string()),
+                out_dir,
+                Vec::new(),
+                Sensitivity::LocalOnly,
+                false,
+            ),
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

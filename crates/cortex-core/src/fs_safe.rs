@@ -371,6 +371,80 @@ pub fn write_atomic_nofollow_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_nofollow_mode(path, bytes, 0o600, 0o700)
 }
 
+/// Create a brand-new regular file exclusively at `path` via `O_CREAT | O_EXCL | O_NOFOLLOW |
+/// O_NONBLOCK` (`file_mode`), verifying ancestor symlink chains, creating missing parent
+/// directories via `create_dir_mode_nofollow`, checking post-open `fstat` (`is_file && uid ==
+/// euid && nlink == 1`), calling `sync_all`, and refusing to overwrite any existing file
+/// (`ErrorKind::AlreadyExists`) or follow any symlink (`ErrorKind::PermissionDenied`).
+pub fn write_new_nofollow_mode(
+    path: &Path,
+    bytes: &[u8],
+    file_mode: u32,
+    dir_mode: u32,
+) -> io::Result<()> {
+    verify_no_symlink_chain_full(path)
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
+        create_dir_mode_nofollow(parent, dir_mode)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "POLICY_TAMPER_DETECTED: refusing to write non-regular file: {}",
+                    path.display()
+                ),
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("refusing to overwrite existing file: {}", path.display()),
+        ));
+    }
+
+    let expected_uid = crate::ipc_auth::current_euid();
+    let mut opts = OpenOptions::new();
+    opts.write(true)
+        .create_new(true)
+        .mode(file_mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = opts.open(path)?;
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+    };
+    if !meta.file_type().is_file() || meta.uid() != expected_uid || meta.nlink() != 1 {
+        let _ = fs::remove_file(path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "POLICY_TAMPER_DETECTED: post-open fstat invariant failed on `{}`",
+                path.display()
+            ),
+        ));
+    }
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    if let Ok(dir_fd) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(parent)
+    {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +478,18 @@ mod tests {
         assert!(verify_no_symlink_chain_full(&through_link).is_err());
         assert!(write_atomic_nofollow_0600(&through_link, b"nope").is_err());
         assert!(create_dir_0700_nofollow(&link_dir.join("nested")).is_err());
+
+        // Exclusive create_new writer refuses overwriting existing files and symlinks.
+        let exclusive = dir.join("exclusive.md");
+        write_new_nofollow_mode(&exclusive, b"original", 0o644, 0o755).expect("exclusive create");
+        assert_eq!(fs::metadata(&exclusive).unwrap().permissions().mode() & 0o777, 0o644);
+        let err_exists = write_new_nofollow_mode(&exclusive, b"overwrite", 0o644, 0o755).unwrap_err();
+        assert_eq!(err_exists.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&exclusive).unwrap(), b"original");
+        let err_sym = write_new_nofollow_mode(&link_file, b"nope", 0o644, 0o755).unwrap_err();
+        assert_eq!(err_sym.kind(), io::ErrorKind::PermissionDenied);
+        let err_anc = write_new_nofollow_mode(&through_link, b"nope", 0o644, 0o755).unwrap_err();
+        assert_eq!(err_anc.kind(), io::ErrorKind::PermissionDenied);
 
         let _ = fs::remove_dir_all(&base);
     }

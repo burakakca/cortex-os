@@ -18,7 +18,8 @@
 use crate::exocortex::Constitution;
 use crate::exocortex_cognitive::{match_guardian_watch_domains, rank_axioms_with_overlap};
 use crate::retrieval::fts_filter::query_explicitly_mentions_uid;
-use crate::schema::Reversibility;
+use crate::schema::{Reversibility, Sensitivity};
+use crate::yaml_lite::format_canonical_inline_yaml_list_header;
 use serde::{Deserialize, Serialize};
 
 /// Canonical EARS requirement clause pattern.
@@ -382,20 +383,22 @@ pub fn infer_ears_reversibility_from_constitution(
 /// - `title`
 /// - `epistemic_status: PROVISIONAL`
 /// - `reversibility: two_way_door` or `one_way_door`
+/// - `sensitivity: local_only`, `shareable`, or `public`
 /// - `valid_from`
-/// - optional `path_globs` (when non-empty)
+/// - optional YAML-quoted `path_globs` (when non-empty; not duplicated in body prose)
 ///
 /// Emits all recommended sections (`## Context`, `## Decision`, `## Alternatives Considered`,
 /// `## Consequences`, plus `## Steelman Coverage` for `Reversibility::OneWayDoor`) and renders
 /// EARS requirements as plain bullets (`- **REQ-01** ...`, zero `- [ ]` checkboxes) so output
 /// passes `adr_registry::lint_adr_markdown` with `0` errors and `0` warnings even at `>= 8` reqs.
-pub fn render_provisional_adr_from_ears_with_reversibility(
+pub fn render_provisional_adr_from_ears_with_options(
     spec_title: &str,
     reqs: &[EarsRequirement],
     uid: &str,
     path_globs: &[String],
     now_iso: &str,
     reversibility: Reversibility,
+    sensitivity: Sensitivity,
 ) -> String {
     let clean_uid = uid.trim();
     let clean_title = if spec_title.trim().is_empty() {
@@ -410,7 +413,13 @@ pub fn render_provisional_adr_from_ears_with_reversibility(
     };
     let clean_globs: Vec<String> = path_globs
         .iter()
-        .map(|g| g.trim().to_string())
+        .map(|g| {
+            g.chars()
+                .filter(|c| !c.is_ascii_control())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|g| !g.is_empty())
         .collect();
 
@@ -423,19 +432,20 @@ pub fn render_provisional_adr_from_ears_with_reversibility(
     ));
     out.push_str("epistemic_status: PROVISIONAL\n");
     out.push_str(&format!("reversibility: {}\n", reversibility.as_str()));
+    out.push_str(&format!("sensitivity: {}\n", sensitivity.as_str()));
     out.push_str(&format!(
         "valid_from: {}\n",
         yaml_escape_double_quoted(clean_now)
     ));
-    if !clean_globs.is_empty() {
-        out.push_str(&format!("path_globs: [{}]\n", clean_globs.join(", ")));
+    if let Some(globs_line) =
+        format_canonical_inline_yaml_list_header("path_globs", &clean_globs, false)
+    {
+        out.push_str(&globs_line);
+        out.push('\n');
     }
     out.push_str("---\n\n");
 
     out.push_str(&format!("# {clean_title}\n\n"));
-    if !clean_globs.is_empty() {
-        out.push_str(&format!("path_globs: [{}]\n\n", clean_globs.join(", ")));
-    }
 
     out.push_str("## Context\n\n");
     out.push_str(&format!(
@@ -492,6 +502,27 @@ pub fn render_provisional_adr_from_ears_with_reversibility(
     }
 
     out
+}
+
+/// Render a `PROVISIONAL` ADR Markdown document from parsed EARS requirements with explicit
+/// `reversibility` and fail-closed `sensitivity: local_only`.
+pub fn render_provisional_adr_from_ears_with_reversibility(
+    spec_title: &str,
+    reqs: &[EarsRequirement],
+    uid: &str,
+    path_globs: &[String],
+    now_iso: &str,
+    reversibility: Reversibility,
+) -> String {
+    render_provisional_adr_from_ears_with_options(
+        spec_title,
+        reqs,
+        uid,
+        path_globs,
+        now_iso,
+        reversibility,
+        Sensitivity::LocalOnly,
+    )
 }
 
 /// Render a clean `PROVISIONAL` ADR Markdown document from parsed EARS requirements with default
@@ -561,7 +592,9 @@ THE fenced-ubiquitous SHALL also be ignored.
         );
         assert!(adr.contains("epistemic_status: PROVISIONAL"));
         assert!(adr.contains("reversibility: two_way_door"));
-        assert!(adr.contains("path_globs: [src/auth/**]"));
+        assert!(adr.contains("sensitivity: local_only"));
+        assert!(adr.contains("path_globs: [\"src/auth/**\"]"));
+        assert_eq!(adr.matches("path_globs:").count(), 1);
         assert!(!adr.contains("HUMAN_VERIFIED"));
     }
 

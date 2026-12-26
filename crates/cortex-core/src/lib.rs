@@ -39,17 +39,21 @@
 
 pub mod adr_frontmatter_lint;
 pub use adr_frontmatter_lint::{
-    ADR_ERR_AMENDS_SUPERSEDES_CONFLICT, ADR_ERR_INVALID_AMENDS_UID,
-    ADR_ERR_SELF_AMENDMENT_FORBIDDEN, has_any_epistemic_frontmatter_field,
+    ADR_ERR_AMENDS_SUPERSEDES_CONFLICT, ADR_ERR_DEPENDS_ON_CYCLE,
+    ADR_ERR_DEPENDS_ON_SUPERSEDES_CONFLICT, ADR_ERR_INVALID_AMENDS_UID,
+    ADR_ERR_INVALID_DEPENDS_ON_UID, ADR_ERR_SELF_AMENDMENT_FORBIDDEN,
+    ADR_ERR_SELF_DEPENDENCY_FORBIDDEN, ADR_WARN_DRAFT_CODE_BLOCK_BLOAT,
+    ADR_WARN_DRAFT_FILE_INVENTORY_BLOAT, RECOMMENDED_MAX_PROVISIONAL_ADR_BODY_BYTES,
+    detect_depends_on_cycles, find_depends_on_cycle_from, has_any_epistemic_frontmatter_field, measure_adr_core_body_bytes,
     validate_epistemic_frontmatter_invariants,
 };
 pub mod adr_health;
 pub use adr_health::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthReport, AdrHealthSeverity,
-    AdrHealthSummary, CODE_ADR_BROAD_PATH_GLOBS, CODE_ADR_CONTESTED, CODE_ADR_LIFECYCLE_INVALID,
-    CODE_ADR_LIFECYCLE_UNPINNED, CODE_AXIOM_DUPLICATE_ID, CODE_AXIOM_NEAR_DUPLICATE,
-    CODE_AXIOM_UNIT_CONFLICT, DbSyncStatus, OpenRoOutcome, ScipHealthStatus, evaluate_adr_health,
-    open_sqlite_readonly_wal_safe,
+    AdrHealthSummary, CODE_ADR_BROAD_PATH_GLOBS, CODE_ADR_CONTESTED, CODE_ADR_DEPENDS_ON_CYCLE,
+    CODE_ADR_LIFECYCLE_INVALID, CODE_ADR_LIFECYCLE_UNPINNED, CODE_AXIOM_DUPLICATE_ID,
+    CODE_AXIOM_NEAR_DUPLICATE, CODE_AXIOM_UNIT_CONFLICT, DbSyncStatus, OpenRoOutcome,
+    ScipHealthStatus, evaluate_adr_health, open_sqlite_readonly_wal_safe,
 };
 pub mod adr_id;
 pub mod adr_lifecycle;
@@ -82,6 +86,7 @@ pub mod ipc_auth;
 pub mod jsonl_delta;
 pub mod maintainers;
 pub mod md_sync;
+pub mod md_sync_depends;
 pub mod md_sync_edges;
 pub mod md_sync_lifecycle;
 mod md_sync_lifecycle_h8;
@@ -126,13 +131,7 @@ pub use adr_id::{
     validate_utc_yyyymmdd,
 };
 pub use adr_registry::{
-    ADR_LOCKFILE_SCHEMA_VERSION, ADR_WARN_AMENDS_TABLE_MISMATCH, ADR_WARN_BODY_SIZE_BLOAT,
-    ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT, ADR_WARN_STALE_STATUS_PROSE,
-    ADR_WARN_UMBRELLA_AMENDS, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,
-    AdrLintSeverity, AdrLockEntry, AdrLockfile, AdrRegistryError, MAX_ADR_FILE_BYTES,
-    MAX_ADR_LOCKFILE_BYTES, audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, is_valid_adr_uid,
-    lint_adr_markdown, normalize_external_adr_to_provisional, read_adr_bytes_nofollow,
-    write_adr_bytes_atomic_nofollow,
+    ADR_LOCKFILE_SCHEMA_VERSION, ADR_WARN_AMENDS_TABLE_MISMATCH, ADR_WARN_BODY_SIZE_BLOAT, ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT, ADR_WARN_STALE_STATUS_PROSE, ADR_WARN_UMBRELLA_AMENDS, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport, AdrLintSeverity, AdrLockEntry, AdrLockfile, AdrRegistryError, MAX_ADR_FILE_BYTES, MAX_ADR_LOCKFILE_BYTES, audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, is_valid_adr_uid, lint_adr_markdown, normalize_external_adr_to_provisional, read_adr_bytes_nofollow, write_adr_bytes_atomic_nofollow,
 };
 pub use ast_synthesis::{
     AstRuleViolation, BlindAdversarialTestSuite, BlindSynthesisGateReport, CompiledAstPolicyRule,

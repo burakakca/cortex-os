@@ -381,6 +381,7 @@ pub(super) fn collect_markdown_adrs_nofollow(
                             verified_approvers,
                             verified_vetoers,
                             amends: fm.amends.clone(),
+                            depends_on: fm.depends_on.clone(),
                             supersedes: fm.supersedes.clone(),
                             target_bound_digest: bound_opt,
                         },
@@ -532,8 +533,37 @@ pub(super) fn collect_markdown_adrs_nofollow(
         .collect();
     blocked_uids = blocked_upper;
 
-    let mut amendment_edges = Vec::new();
-    for (src_upper, src_meta) in &approved_meta {
+    let amendment_edges = collect_markdown_epistemic_edges(
+        &approved_meta,
+        &blocked_uids,
+        constitution,
+        maintainers_opt.as_ref(),
+        policy_lock_opt.as_ref(),
+        &now_iso,
+    );
+
+    Ok(CollectedMarkdownAdrs {
+        items: out,
+        blocked_uids,
+        amendment_edges,
+    })
+}
+
+fn collect_markdown_epistemic_edges(
+    approved_meta: &std::collections::BTreeMap<String, ApprovedPortalAdrMeta>,
+    blocked_uids: &std::collections::BTreeSet<String>,
+    constitution: &Constitution,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    policy_lock_opt: Option<&PolicyLockfile>,
+    now_iso: &str,
+) -> Vec<PortalEdgeItem> {
+    let axiom_id_by_upper: std::collections::BTreeMap<String, String> = constitution
+        .axioms
+        .iter()
+        .map(|ax| (ax.id.trim().to_ascii_uppercase(), ax.id.trim().to_string()))
+        .collect();
+    let mut edges = Vec::new();
+    for (src_upper, src_meta) in approved_meta {
         if blocked_uids.contains(src_upper) {
             continue;
         }
@@ -544,10 +574,7 @@ pub(super) fn collect_markdown_adrs_nofollow(
             if dst_uid.is_empty()
                 || src_uid.eq_ignore_ascii_case(dst_uid)
                 || blocked_uids.contains(&dst_upper)
-                || src_meta
-                    .supersedes
-                    .iter()
-                    .any(|s| s.trim().eq_ignore_ascii_case(dst_uid))
+                || src_meta.supersedes.iter().any(|s| s.trim().eq_ignore_ascii_case(dst_uid))
             {
                 continue;
             }
@@ -555,16 +582,12 @@ pub(super) fn collect_markdown_adrs_nofollow(
                 continue;
             };
             if dst_meta.is_constitutional
-                || dst_meta
-                    .supersedes
-                    .iter()
-                    .any(|s| s.trim().eq_ignore_ascii_case(src_uid))
+                || dst_meta.supersedes.iter().any(|s| s.trim().eq_ignore_ascii_case(src_uid))
             {
                 continue;
             }
-            if let Some(reg) = maintainers_opt.as_ref() {
+            if let Some(reg) = maintainers_opt {
                 let dst_floor = policy_lock_opt
-                    .as_ref()
                     .map(|l| effective_quorum_floor(&l.effective_controls, dst_meta.is_high_risk))
                     .unwrap_or(1);
                 let dst_target = DecisionScopeTarget {
@@ -581,18 +604,14 @@ pub(super) fn collect_markdown_adrs_nofollow(
                 }
                 if !reg
                     .evaluate_decision_signatures(
-                        &dst_target,
-                        dst_floor,
-                        &now_iso,
-                        &src_meta.verified_approvers,
-                        &vetoers,
+                        &dst_target, dst_floor, now_iso, &src_meta.verified_approvers, &vetoers,
                     )
                     .is_approved()
                 {
                     continue;
                 }
             }
-            amendment_edges.push(PortalEdgeItem {
+            edges.push(PortalEdgeItem {
                 edge_id: format!("AMENDS:{src_uid}->{}", dst_meta.uid),
                 src_uid: src_uid.to_string(),
                 dst_uid: dst_meta.uid.clone(),
@@ -600,13 +619,38 @@ pub(super) fn collect_markdown_adrs_nofollow(
                 stage_status: "ACTIVE".to_string(),
             });
         }
+        // `depends_on:` uses `src`-only RBAC (`src` is already verified in `approved_meta`) and
+        // accepts active verified ADRs or `CONSTITUTIONAL` axioms from `constitution.axioms`.
+        for raw_dst in &src_meta.depends_on {
+            let dst_uid = raw_dst.trim();
+            let dst_upper = dst_uid.to_ascii_uppercase();
+            if dst_uid.is_empty()
+                || src_uid.eq_ignore_ascii_case(dst_uid)
+                || blocked_uids.contains(&dst_upper)
+                || src_meta.supersedes.iter().any(|s| s.trim().eq_ignore_ascii_case(dst_uid))
+            {
+                continue;
+            }
+            let resolved_dst = if let Some(dst_meta) = approved_meta.get(&dst_upper) {
+                if dst_meta.supersedes.iter().any(|s| s.trim().eq_ignore_ascii_case(src_uid)) {
+                    continue;
+                }
+                dst_meta.uid.clone()
+            } else if let Some(ax_id) = axiom_id_by_upper.get(&dst_upper) {
+                ax_id.clone()
+            } else {
+                continue;
+            };
+            edges.push(PortalEdgeItem {
+                edge_id: format!("DEPENDS_ON:{src_uid}->{resolved_dst}"),
+                src_uid: src_uid.to_string(),
+                dst_uid: resolved_dst,
+                relation: "DEPENDS_ON".to_string(),
+                stage_status: "ACTIVE".to_string(),
+            });
+        }
     }
-
-    Ok(CollectedMarkdownAdrs {
-        items: out,
-        blocked_uids,
-        amendment_edges,
-    })
+    edges
 }
 
 pub(super) fn render_portal_html(data: &PortalData, safe_json: &str) -> String {
@@ -622,6 +666,18 @@ pub(super) fn render_portal_html(data: &PortalData, safe_json: &str) -> String {
             .edges
             .iter()
             .filter(|e| e.relation == "AMENDS" && e.dst_uid == adr.uid)
+            .map(|e| e.src_uid.as_str())
+            .collect();
+        let depends_on_set: std::collections::BTreeSet<&str> = data
+            .edges
+            .iter()
+            .filter(|e| e.relation == "DEPENDS_ON" && e.src_uid == adr.uid)
+            .map(|e| e.dst_uid.as_str())
+            .collect();
+        let depended_on_by_set: std::collections::BTreeSet<&str> = data
+            .edges
+            .iter()
+            .filter(|e| e.relation == "DEPENDS_ON" && e.dst_uid == adr.uid)
             .map(|e| e.src_uid.as_str())
             .collect();
         let conflicts_with_set: std::collections::BTreeSet<&str> = data
@@ -668,6 +724,20 @@ pub(super) fn render_portal_html(data: &PortalData, safe_json: &str) -> String {
                 escape_html(&amended_by_str.join(", "))
             ));
         }
+        if !depends_on_set.is_empty() {
+            let dep_vec: Vec<&str> = depends_on_set.into_iter().collect();
+            amend_badges.push_str(&format!(
+                "<span class=\"badge\">Depends on: {}</span>",
+                escape_html(&dep_vec.join(", "))
+            ));
+        }
+        if !depended_on_by_set.is_empty() {
+            let depb_vec: Vec<&str> = depended_on_by_set.into_iter().collect();
+            amend_badges.push_str(&format!(
+                "<span class=\"badge\">Depended on by: {}</span>",
+                escape_html(&depb_vec.join(", "))
+            ));
+        }
         if !conflicts_with_set.is_empty() {
             let cf_vec: Vec<&str> = conflicts_with_set.into_iter().collect();
             amend_badges.push_str(&format!(
@@ -694,7 +764,7 @@ r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewpo
 <div class="controls"><input id="q" type="search" size="34" placeholder="Filter ADRs, axioms, rules..."><select id="st"><option value="">All Epistemic</option><option value="CONSTITUTIONAL">CONSTITUTIONAL</option><option value="HUMAN_VERIFIED">HUMAN_VERIFIED</option><option value="VETOED">VETOED</option></select></div>
 <main id="app"><section id="static-summary"><h2>Decisions &amp; ADRs</h2>{fallback}</section></main>
 <script id="portal-data" type="application/json">{safe_json}</script>
-<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,a.epistemic_status==="VETOED"?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,a.stage_status==="VETOED"?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));if(a.last_reviewed_at)m.appendChild(el("span","Reviewed: "+String(a.last_reviewed_at).slice(0,10),"badge ok"));if(a.contest_status==="contested")m.appendChild(el("span","CONTESTED","badge warn"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));const cf=[...new Set((d.edges||[]).filter(e=>e.relation==="CONFLICTS_WITH"&&(e.src_uid===a.uid||e.dst_uid===a.uid)).map(e=>e.src_uid===a.uid?e.dst_uid:e.src_uid))].sort();if(cf.length)m.appendChild(el("span","Conflicts with: "+cf.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path,"k"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
+<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,a.epistemic_status==="VETOED"?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,a.stage_status==="VETOED"?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));if(a.last_reviewed_at)m.appendChild(el("span","Reviewed: "+String(a.last_reviewed_at).slice(0,10),"badge ok"));if(a.contest_status==="contested")m.appendChild(el("span","CONTESTED","badge warn"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));const dep=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.src_uid===a.uid).map(e=>e.dst_uid))].sort();if(dep.length)m.appendChild(el("span","Depends on: "+dep.join(", "),"badge"));const depb=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.dst_uid===a.uid).map(e=>e.src_uid))].sort();if(depb.length)m.appendChild(el("span","Depended on by: "+depb.join(", "),"badge"));const cf=[...new Set((d.edges||[]).filter(e=>e.relation==="CONFLICTS_WITH"&&(e.src_uid===a.uid||e.dst_uid===a.uid)).map(e=>e.src_uid===a.uid?e.dst_uid:e.src_uid))].sort();if(cf.length)m.appendChild(el("span","Conflicts with: "+cf.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path,"k"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
 </body></html>
 "#
     )

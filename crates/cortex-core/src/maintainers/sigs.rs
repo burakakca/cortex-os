@@ -86,6 +86,7 @@ pub struct AdrSignedMetadata<'a> {
     pub revisit_if: &'a [String],
     pub exclude_path_globs: &'a [String],
     pub verified_by: &'a [String],
+    pub depends_on: &'a [String],
 }
 
 fn bind_conditional_list_field(
@@ -117,7 +118,7 @@ fn bind_conditional_list_field(
 /// Domain-separated BLAKE3 digest binding the ADR body digest (`stamped_blake3`) to its
 /// `title`, `node_type`, `reversibility`, `sensitivity`, and (conditionally when non-empty)
 /// `path_globs`, `risk_tags`, `supersedes`, `amends`, `assumptions`, `revisit_if`,
-/// `exclude_path_globs`, and `verified_by`.
+/// `exclude_path_globs`, `verified_by`, and `depends_on`.
 pub fn adr_frontmatter_bound_digest(stamped_blake3: &str, meta: &AdrSignedMetadata<'_>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"cortex-adr-frontmatter-v2\n");
@@ -143,6 +144,7 @@ pub fn adr_frontmatter_bound_digest(stamped_blake3: &str, meta: &AdrSignedMetada
     bind_conditional_list_field(&mut h, "revisit_if", meta.revisit_if, false);
     bind_conditional_list_field(&mut h, "exclude_path_globs", meta.exclude_path_globs, false);
     bind_conditional_list_field(&mut h, "verified_by", meta.verified_by, false);
+    bind_conditional_list_field(&mut h, "depends_on", meta.depends_on, true);
     h.finalize().to_hex().to_string()
 }
 

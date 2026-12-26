@@ -8,6 +8,7 @@ pub mod adr_cmd;
 pub mod adr_conflict_cmd;
 mod adr_conflict_rbac;
 pub mod adr_health_cmd;
+pub mod adr_new;
 pub mod adr_new_id;
 pub mod adr_registry_cmd;
 pub(crate) mod adr_review_card;
@@ -22,6 +23,7 @@ pub(crate) mod adr_stamp_preflight;
 pub mod adr_supersede_link;
 pub mod adr_sync;
 pub(crate) mod adr_sync_guard;
+pub mod adr_template;
 pub mod audit_pack_cmd;
 pub mod common;
 mod common_io;
@@ -341,14 +343,8 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         }
         Commands::Spec(args) => {
             assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
-            let SpecSubcommand::ToAdr {
-                spec,
-                uid,
-                out_dir,
-                path_globs,
-                json,
-            } = args.action;
-            spec_cmd::run_spec_to_adr_cli_impl(spec, uid, out_dir, path_globs, json)
+            let SpecSubcommand::ToAdr(spec_args) = args.action;
+            spec_cmd::run_spec_to_adr_cli(spec_args)
         }
         Commands::Devcontainer(args) => {
             assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);

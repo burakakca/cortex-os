@@ -94,7 +94,7 @@ pub(crate) fn extract_risk_tags_from_node_body(body: &str) -> Vec<String> {
     tags
 }
 
-fn eval_single_node_edge_authority(
+pub(crate) fn eval_single_node_edge_authority(
     node: &NodeRecord,
     extra_path_globs: &[String],
     extra_risk_tags: &[String],
@@ -245,6 +245,15 @@ fn insert_supersedes_edge_scoped(
         &conflict_reason,
     )?;
     let _ = rcu.apply_edge_mutations(&dep_conflicts);
+    let dep_depends = crate::db::conflicts_ops::soft_deprecate_depends_on_between_in_tx(
+        conn,
+        &src_node.namespace,
+        &src_node.uid,
+        dst_uid,
+        edge_ts,
+        &conflict_reason,
+    )?;
+    let _ = rcu.apply_edge_mutations(&dep_depends);
     Ok(true)
 }
 
@@ -540,6 +549,14 @@ pub fn frontmatter_amends_match_records(
         .collect();
     incoming_set == existing_set
 }
+
+pub use crate::md_sync_depends::{
+    EDGE_FM_DEPENDS_ON_PREFIX, canonical_fm_depends_on_edge_id,
+    existing_frontmatter_epistemic_differs, frontmatter_depends_on_differs_for_stamp_guard,
+    frontmatter_depends_on_match_edges, has_active_depends_on_path,
+    list_active_frontmatter_depends_on_by_src, sync_adr_depends_on_authorized,
+    sync_all_adr_frontmatter_links_and_meta,
+};
 
 #[cfg(test)]
 mod tests {

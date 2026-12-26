@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::args_adr::AdrDraftSensitivityArg;
 use super::args_hooks::{BootstrapProfile, BootstrapTarget};
 use super::args_policy::{ExternalHostPolicyArg, GitLocalWritePolicyArg};
 use clap::{Args, Subcommand, ValueEnum};
@@ -268,21 +269,27 @@ pub struct SpecArgs {
     pub action: SpecSubcommand,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct SpecToAdrArgs {
+    pub spec: PathBuf,
+    #[arg(long)]
+    pub uid: Option<String>,
+    #[arg(long = "out-dir", default_value = "docs/adr")]
+    pub out_dir: PathBuf,
+    #[arg(long = "path-glob")]
+    pub path_globs: Vec<String>,
+    /// Explicit sensitivity tier emitted in frontmatter (defaults fail-closed to `local_only`).
+    #[arg(long, value_enum, default_value_t = AdrDraftSensitivityArg::LocalOnly)]
+    pub sensitivity: AdrDraftSensitivityArg,
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Debug, Clone, Subcommand)]
 pub enum SpecSubcommand {
     /// Convert an EARS Markdown specification into a `PROVISIONAL` ADR.
     #[command(name = "to-adr")]
-    ToAdr {
-        spec: PathBuf,
-        #[arg(long)]
-        uid: Option<String>,
-        #[arg(long = "out-dir", default_value = "docs/adr")]
-        out_dir: PathBuf,
-        #[arg(long = "path-glob")]
-        path_globs: Vec<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    ToAdr(SpecToAdrArgs),
 }
 
 #[derive(Debug, Clone, Args)]

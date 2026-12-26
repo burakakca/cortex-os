@@ -283,6 +283,7 @@ impl Commands {
                 ..
             }
             | AdrSubcommand::Add { .. }
+            | AdrSubcommand::New(_)
             | AdrSubcommand::NewId { .. }
             | AdrSubcommand::Health { .. }
             | AdrSubcommand::Lint { .. }

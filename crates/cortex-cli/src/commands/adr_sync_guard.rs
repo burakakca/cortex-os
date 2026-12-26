@@ -37,6 +37,7 @@ pub(crate) struct IncomingAdrSnapshot {
     pub revisit_if: Vec<String>,
     pub exclude_path_globs: Vec<String>,
     pub verified_by: Vec<String>,
+    pub depends_on: Vec<String>,
     pub reversibility: Option<Reversibility>,
     pub sensitivity: Option<Sensitivity>,
 }
@@ -178,6 +179,7 @@ pub(crate) fn build_incoming_adr_snapshot(
         revisit_if: clean_list(&fm.revisit_if),
         exclude_path_globs: clean_list(&fm.exclude_path_globs),
         verified_by: clean_list(&fm.verified_by),
+        depends_on: clean_list(&fm.depends_on),
         reversibility,
         sensitivity,
     })
@@ -300,6 +302,17 @@ pub(crate) fn evaluate_adr_stamp_collision_on_conn(
         {
             epistemic_meta_changed = true;
         }
+    }
+    if !epistemic_meta_changed
+        && cortex_core::md_sync_edges::frontmatter_depends_on_differs_for_stamp_guard(
+            conn,
+            namespace,
+            &existing.uid,
+            &incoming.depends_on,
+        )
+        .map_err(|e| CollisionError::Storage(format!("SQLite depends_on lookup failed: {e}")))?
+    {
+        epistemic_meta_changed = true;
     }
 
     if !core_changed && !epistemic_meta_changed {
@@ -770,27 +783,14 @@ pub(crate) fn sync_adr_links_and_meta_post_commit(
         src_risk_tags: &incoming.risk_tags,
         now_iso,
     };
-    if !fm.supersedes.is_empty() {
-        let _ = cortex_core::sync_supersedes_edges_authorized(
-            conn,
-            engine.rcu(),
-            node,
-            &fm.supersedes,
-            &auth_ctx,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let _ = cortex_core::sync_adr_amendments_authorized(
+    cortex_core::md_sync_edges::sync_all_adr_frontmatter_links_and_meta(
         conn,
         engine.rcu(),
         node,
-        &fm.amends,
-        &fm.supersedes,
+        fm,
         &auth_ctx,
     )
     .map_err(|e| e.to_string())?;
-    cortex_core::sync_adr_epistemic_meta_for_node(conn, engine.rcu(), node, fm, now_iso)
-        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -887,6 +887,60 @@ mod tests {
         assert!(matches!(v_live[2], CollisionVerdict::ExistingHumanVerifiedUnchanged(_)));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn depends_on_addition_requires_allow_restamp_while_retired_target_allows_unchanged_cosign() {
+        let engine = CortexEngine::open_in_memory().expect("engine");
+        let conn = engine.cortex_pool().acquire().expect("conn");
+        let ns = "ws:dep-guard";
+        let base_raw = "---\nuid: ADR-SRC-1\ntitle: Source\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\n---\n\nBody\n";
+        let snap_empty = build_incoming_adr_snapshot(base_raw, Path::new("docs/adr/ADR-SRC-1.md"), Some("ADR-SRC-1"), true).unwrap();
+        let insert_hv = |uid: &str, title: &str, body: &str, status: StageStatus| {
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: uid.into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Decision,
+                    title: title.into(),
+                    body: body.into(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: status,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: Some(engine.embedder().model_id().to_string()),
+                    valid_from: "2026-12-25T10:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-25T10:00:00Z".into(),
+                },
+                &ApprovalAttestation::TtyPin {
+                    reviewer_id: "local_human_tty".into(),
+                    pin_nonce_hash: "h".into(),
+                },
+            )
+            .unwrap()
+        };
+        insert_hv("ADR-SRC-1", "Source", &snap_empty.canonical_body, StageStatus::Active);
+        insert_hv("ADR-LIVE-2", "Live Target", "Live", StageStatus::Active);
+        insert_hv("ADR-DEAD-3", "Dead Target", "Dead", StageStatus::Deprecated);
+
+        // Adding `depends_on: [ADR-LIVE-2]` (`[] -> [UID]`) MUST block without `--allow-restamp`
+        // and classify as `RestampHumanVerified` with `--allow-restamp`.
+        let with_live_dep = "---\nuid: ADR-SRC-1\ntitle: Source\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\ndepends_on:\n  - ADR-LIVE-2\n---\n\nBody\n";
+        let snap_live = build_incoming_adr_snapshot(with_live_dep, Path::new("docs/adr/ADR-SRC-1.md"), Some("ADR-SRC-1"), true).unwrap();
+        let err = evaluate_adr_stamp_collision_on_conn(&conn, ns, &snap_live, false).unwrap_err();
+        assert!(matches!(err, CollisionError::Collision(_)), "{err}");
+        let verdict = evaluate_adr_stamp_collision_on_conn(&conn, ns, &snap_live, true).unwrap();
+        assert!(matches!(verdict, CollisionVerdict::RestampHumanVerified { core_changed: false, .. }));
+
+        // If an unmodified ADR references a now-deprecated target (`ADR-DEAD-3`) whose edge was
+        // retired, co-signing without `--allow-restamp` MUST NOT false-collide!
+        let with_dead_dep = "---\nuid: ADR-SRC-1\ntitle: Source\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\ndepends_on:\n  - ADR-DEAD-3\n---\n\nBody\n";
+        let snap_dead = build_incoming_adr_snapshot(with_dead_dep, Path::new("docs/adr/ADR-SRC-1.md"), Some("ADR-SRC-1"), true).unwrap();
+        let v_dead = evaluate_adr_stamp_collision_on_conn(&conn, ns, &snap_dead, false).unwrap();
+        assert!(matches!(v_dead, CollisionVerdict::ExistingHumanVerifiedUnchanged(_)));
     }
 }
 

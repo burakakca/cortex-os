@@ -83,6 +83,7 @@ pub(crate) struct PreStampStagedEntry {
     pub sensitivity_was_omitted: bool,
     pub has_steelman_section: bool,
     pub missing_one_way_sections: Vec<&'static str>,
+    pub hygiene_warnings: Vec<(String, String)>,
     pub is_unchanged_team_denied: bool,
     pub has_modified_sealed_error: bool,
     pub has_verified_team_approver: bool,
@@ -94,6 +95,19 @@ pub(crate) enum SteelmanProvenanceStatus {
     VerifiedWorkspace { timestamp: String },
     NotRecorded,
     EventsUnavailable(String),
+}
+
+fn append_hygiene_warning_lines(
+    warnings: &[(String, String)],
+    lines: &mut Vec<String>,
+    meta_hidden: &mut usize,
+) {
+    for (code, msg) in warnings {
+        let (c_esc, c_h) = escape_trunc(code, 48);
+        let (m_esc, m_h) = escape_trunc(msg, MAX_META_FIELD_CHARS);
+        *meta_hidden += c_h + m_h;
+        lines.push(format!("  WARN [{c_esc}]: {m_esc}"));
+    }
 }
 
 fn escape_trunc(raw: &str, max_chars: usize) -> (String, usize) {
@@ -409,9 +423,11 @@ pub(crate) fn build_stamp_review_card_with_width(
                 entry.missing_one_way_sections.join(", ")
             ));
         }
+        append_hygiene_warning_lines(&entry.hygiene_warnings, &mut lines, &mut meta_hidden);
 
         for (label, vals) in [
             ("amends", &snap.amends),
+            ("depends_on", &snap.depends_on),
             ("exclude_path_globs", &snap.exclude_path_globs),
             ("assumptions", &snap.assumptions),
             ("revisit_if", &snap.revisit_if),
@@ -1192,5 +1208,48 @@ mod tests {
         assert!(card.contains(REVIEW_CLOSING_FENCE), "{card}");
         assert!(card.contains(crate::fmt::REVIEW_GUTTER), "{card}");
         assert!(!card.contains('\x1b'));
+    }
+
+    #[test]
+    fn review_card_renders_depends_on_and_escapes_hygiene_warnings_losslessly() {
+        let tmp = TempDir::new("rcard-hygiene");
+        let ws = tmp.path().join("ws");
+        let db_dir = tmp.path().join("db");
+        fs::create_dir_all(ws.join("docs/adr")).unwrap();
+        fs::create_dir_all(&db_dir).unwrap();
+        git(&ws, &["init", "-q", "-b", "main"]);
+        git(&ws, &["config", "commit.gpgsign", "false"]);
+        fs::write(ws.join("README.md"), "seed\n").unwrap();
+        git(&ws, &["add", "."]);
+        git(&ws, &["commit", "-q", "-m", "seed"]);
+
+        let rel = "docs/adr/ADR-20261226-HYG001.md";
+        let big = format!(
+            "---\nuid: ADR-20261226-HYG001\ntitle: Hygiene Card\nepistemic_status: PROVISIONAL\nreversibility: one_way_door\nsensitivity: shareable\ndepends_on:\n  - ADR-0001\n---\n\n## Context\nCtx.\n\n## Decision\n{}\n\n## Alternatives Considered\nNone.\n\n## Consequences\nOk.\n\n## Steelman Coverage\nOk.\n",
+            "x".repeat(9000)
+        );
+        fs::write(ws.join(rel), big).unwrap();
+        git(&ws, &["add", rel]);
+        let mut entries =
+            preflight_and_lint_staged_adrs(&ws, None, None, "2026-12-26T12:00:00Z").unwrap();
+        entries[0]
+            .hygiene_warnings
+            .push(("TEST_ESC".into(), "unsafe \x1b[31mred\x1b[0m text".into()));
+
+        let (_summary, lines) = build_stamp_review_card_lines(
+            &ws,
+            &db_dir.join("cortex.sqlite"),
+            "ws:rcard-hyg",
+            &entries,
+            None,
+            false,
+            "2026-12-26T12:00:00Z",
+        );
+        let card = lines.join("\n");
+        assert!(card.contains("depends_on: ADR-0001"), "{card}");
+        assert!(card.contains("WARN [ADR_BODY_SIZE_BLOAT]"), "{card}");
+        assert!(card.contains("WARN [TEST_ESC]"), "{card}");
+        assert!(card.contains("<U+001B>"), "ESC must be losslessly escaped: {card}");
+        assert!(!card.contains('\x1b'), "raw ESC leaked into /dev/tty card: {card}");
     }
 }

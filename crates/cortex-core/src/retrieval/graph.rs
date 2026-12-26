@@ -193,9 +193,10 @@ pub(super) fn append_conflicting_peer_nodes(
 
 /// Bounded `2-hop` graph expansion (`max_degree = 32`) over `ActiveSnapshot` adjacency lists,
 /// excluding outgoing `SUPERSEDES` and bidirectional `CONFLICTS_WITH` (handled strictly as
-/// bounded 1-hop co-recall), pre-filtering liveness and `H12` egress visibility BEFORE consuming
-/// neighbor degree budgets, and sorting deterministically by
-/// `(weight DESC, canonical valid_from DESC, wal_seq DESC, uid ASC)`.
+/// bounded 1-hop co-recall), restricting `DEPENDS_ON` strictly to outbound 1-hop (`adj_out` at
+/// `hop == 0`, without re-enqueueing neighbors reached exclusively via `DEPENDS_ON`),
+/// pre-filtering liveness and `H12` egress visibility BEFORE consuming neighbor degree budgets,
+/// and sorting deterministically by `(weight DESC, canonical valid_from DESC, wal_seq DESC, uid ASC)`.
 pub fn expand_2hop_neighbors(
     snap: &ActiveSnapshot,
     seed_uids: &[String],
@@ -204,6 +205,7 @@ pub fn expand_2hop_neighbors(
     max_degree: usize,
 ) -> Vec<IndexedNode> {
     let mut visited: HashSet<String> = seed_uids.iter().cloned().collect();
+    let mut enqueued_for_hop2: HashSet<String> = seed_uids.iter().cloned().collect();
     let mut queue: VecDeque<(String, u8)> = seed_uids.iter().cloned().map(|u| (u, 0u8)).collect();
     let mut expanded = Vec::new();
 
@@ -222,6 +224,7 @@ pub fn expand_2hop_neighbors(
         if hop >= 2 {
             continue;
         }
+        let mut non_depends_out_targets: HashSet<&str> = HashSet::new();
         let mut out_ranked: Vec<RankedNeighbor<'_>> = snap
             .adj_out
             .get(&curr_uid)
@@ -232,8 +235,12 @@ pub fn expand_2hop_neighbors(
                         e.namespace == namespace
                             && e.relation != EdgeRelation::Supersedes
                             && e.relation != EdgeRelation::ConflictsWith
+                            && (e.relation != EdgeRelation::DependsOn || hop == 0)
                     })
                     .map(|e| {
+                        if e.relation != EdgeRelation::DependsOn {
+                            non_depends_out_targets.insert(e.dst_uid.as_str());
+                        }
                         let (vf, ws) = recency_key(e.dst_uid.as_str());
                         (sanitize_weight(e.weight), vf, ws, e.dst_uid.as_str())
                     })
@@ -254,7 +261,9 @@ pub fn expand_2hop_neighbors(
                 edges
                     .iter()
                     .filter(|e| {
-                        e.namespace == namespace && e.relation != EdgeRelation::ConflictsWith
+                        e.namespace == namespace
+                            && e.relation != EdgeRelation::ConflictsWith
+                            && e.relation != EdgeRelation::DependsOn
                     })
                     .map(|e| {
                         let (vf, ws) = recency_key(e.src_uid.as_str());
@@ -270,15 +279,20 @@ pub fn expand_2hop_neighbors(
                 .then_with(|| a.3.cmp(b.3))
         });
 
-        let mut selected: Vec<IndexedNode> = Vec::with_capacity(out_budget + in_budget);
+        let mut selected: Vec<(IndexedNode, bool)> = Vec::with_capacity(out_budget + in_budget);
         let mut picked_local: HashSet<&str> = HashSet::with_capacity(out_budget + in_budget);
+        let mut picked_hop2_local: HashSet<&str> = HashSet::with_capacity(out_budget + in_budget);
 
         let mut out_taken = 0usize;
         for (_, _, _, nb_uid) in out_ranked {
             if out_taken >= out_budget {
                 break;
             }
-            if visited.contains(nb_uid) || picked_local.contains(nb_uid) {
+            let allow_hop2 = non_depends_out_targets.contains(nb_uid);
+            let can_emit = !visited.contains(nb_uid) && !picked_local.contains(nb_uid);
+            let can_upgrade_hop2 =
+                allow_hop2 && hop == 0 && !enqueued_for_hop2.contains(nb_uid) && !picked_hop2_local.contains(nb_uid);
+            if !can_emit && !can_upgrade_hop2 {
                 continue;
             }
             if let Some(node) = snap.find_live_node_in_namespace(namespace, nb_uid)
@@ -286,7 +300,10 @@ pub fn expand_2hop_neighbors(
                 && node.sensitivity.is_allowed_for_egress(effective_egress)
             {
                 picked_local.insert(nb_uid);
-                selected.push(node.clone());
+                if allow_hop2 {
+                    picked_hop2_local.insert(nb_uid);
+                }
+                selected.push((node.clone(), allow_hop2));
                 out_taken += 1;
             }
         }
@@ -296,7 +313,10 @@ pub fn expand_2hop_neighbors(
             if in_taken >= in_budget {
                 break;
             }
-            if visited.contains(nb_uid) || picked_local.contains(nb_uid) {
+            let can_emit = !visited.contains(nb_uid) && !picked_local.contains(nb_uid);
+            let can_upgrade_hop2 =
+                hop == 0 && !enqueued_for_hop2.contains(nb_uid) && !picked_hop2_local.contains(nb_uid);
+            if !can_emit && !can_upgrade_hop2 {
                 continue;
             }
             if let Some(node) = snap.find_live_node_in_namespace(namespace, nb_uid)
@@ -304,15 +324,19 @@ pub fn expand_2hop_neighbors(
                 && node.sensitivity.is_allowed_for_egress(effective_egress)
             {
                 picked_local.insert(nb_uid);
-                selected.push(node.clone());
+                picked_hop2_local.insert(nb_uid);
+                selected.push((node.clone(), true));
                 in_taken += 1;
             }
         }
 
-        for node in selected {
-            if visited.insert(node.uid.clone()) {
-                queue.push_back((node.uid.clone(), hop + 1));
+        for (node, allow_hop2) in selected {
+            let uid = node.uid.clone();
+            if visited.insert(uid.clone()) {
                 expanded.push(node);
+            }
+            if allow_hop2 && enqueued_for_hop2.insert(uid.clone()) {
+                queue.push_back((uid, hop + 1));
             }
         }
     }
@@ -451,6 +475,125 @@ mod tests {
         );
         let uids: Vec<&str> = out.iter().map(|n| n.uid.as_str()).collect();
         assert_eq!(uids, vec!["ADR-VISIBLE"]);
+    }
+
+    #[test]
+    fn expand_2hop_depends_on_is_outbound_1hop_only_and_preserves_multi_edge_hop2() {
+        let rcu = RcuIndex::new("det");
+        let ns = "ws:graph-dep-1hop";
+        let vec = vec![0.0f32; 384];
+        for (i, uid) in ["SEED", "HUB", "ROOT", "SISTER", "DUAL", "HOP2"]
+            .iter()
+            .enumerate()
+        {
+            rcu.upsert_node(
+                None,
+                make_node(ns, (i + 1) as i64, uid, Sensitivity::Shareable),
+                vec.clone(),
+                "2026-06-01T00:00:00Z",
+            )
+            .unwrap();
+        }
+        let mk_edge = |id: &str, src: &str, dst: &str, rel: EdgeRelation, w: f64, seq: i64| EdgeRecord {
+            edge_id: id.into(),
+            namespace: ns.into(),
+            src_uid: src.into(),
+            dst_uid: dst.into(),
+            relation: rel,
+            weight: w,
+            stage_status: StageStatus::Active,
+            rev_seq: 1,
+            wal_seq: seq,
+            valid_from: "2026-06-01T00:00:00Z".into(),
+            valid_until: None,
+            change_reason: None,
+            updated_at: "2026-06-01T00:00:00Z".into(),
+        };
+        let edges = vec![
+            mk_edge("E1", "SEED", "HUB", EdgeRelation::DependsOn, 5.0, 10),
+            mk_edge("E2", "HUB", "ROOT", EdgeRelation::DependsOn, 5.0, 11),
+            mk_edge("E3", "HUB", "SISTER", EdgeRelation::GovernedBy, 5.0, 12),
+            // Dual-edge target: higher-weight DependsOn + lower-weight GovernedBy must keep hop-2!
+            mk_edge("E4", "SEED", "DUAL", EdgeRelation::DependsOn, 10.0, 13),
+            mk_edge("E5", "SEED", "DUAL", EdgeRelation::GovernedBy, 1.0, 14),
+            mk_edge("E6", "DUAL", "HOP2", EdgeRelation::GovernedBy, 2.0, 15),
+        ];
+        let _ = rcu.apply_edge_mutations(&edges);
+        let snap = rcu.load_snapshot();
+
+        // Seeding SEED reaches HUB (1-hop DependsOn) and DUAL + HOP2 (GovernedBy hop-2),
+        // but MUST NOT reach ROOT (2-hop DependsOn) or SISTER (hop-2 through DependsOn-only HUB).
+        let out_seed: Vec<String> = expand_2hop_neighbors(
+            &snap,
+            &["SEED".to_string()],
+            ns,
+            "cloud_llm",
+            MAX_GRAPH_DEGREE,
+        )
+        .into_iter()
+        .map(|n| n.uid)
+        .collect();
+        assert!(out_seed.contains(&"HUB".to_string()), "{out_seed:?}");
+        assert!(out_seed.contains(&"DUAL".to_string()), "{out_seed:?}");
+        assert!(out_seed.contains(&"HOP2".to_string()), "{out_seed:?}");
+        assert!(!out_seed.contains(&"ROOT".to_string()), "2-hop DependsOn leaked: {out_seed:?}");
+        assert!(!out_seed.contains(&"SISTER".to_string()), "DependsOn-only node re-enqueued: {out_seed:?}");
+
+        // Seeding HUB MUST NOT traverse inbound DependsOn (`SEED -> HUB`).
+        let out_hub: Vec<String> = expand_2hop_neighbors(
+            &snap,
+            &["HUB".to_string()],
+            ns,
+            "cloud_llm",
+            MAX_GRAPH_DEGREE,
+        )
+        .into_iter()
+        .map(|n| n.uid)
+        .collect();
+        assert!(!out_hub.contains(&"SEED".to_string()), "inbound DependsOn leaked: {out_hub:?}");
+        assert!(out_hub.contains(&"ROOT".to_string()), "direct 1-hop outbound DependsOn from HUB");
+
+        // Multi-edge upgrade parity: if X is reached via DependsOn AND also via inbound GovernedBy
+        // (or a second seed's GovernedBy), X must appear once AND still expand hop-2 `H2`.
+        let rcu2 = RcuIndex::new("det");
+        for (id, uid) in [(1, "S1"), (2, "S2"), (3, "X"), (4, "H2")] {
+            rcu2.upsert_node(None, make_node(ns, id, uid, Sensitivity::Public), vec.clone(), "2026-12-26T00:00:00Z")
+                .unwrap();
+        }
+        // Case A: S1 --[DependsOn]--> X AND X --[GovernedBy]--> S1 (inbound on S1) AND X --[GovernedBy]--> H2.
+        rcu2.apply_edge_mutation(&mk_edge("E-DEP", "S1", "X", EdgeRelation::DependsOn, 5.0, 1));
+        rcu2.apply_edge_mutation(&mk_edge("E-IN", "X", "S1", EdgeRelation::GovernedBy, 2.0, 2));
+        rcu2.apply_edge_mutation(&mk_edge("E-H2", "X", "H2", EdgeRelation::GovernedBy, 2.0, 3));
+        let snap_a = rcu2.load_snapshot();
+        let out_a: Vec<String> = expand_2hop_neighbors(&snap_a, &["S1".into()], ns, "cloud_llm", MAX_GRAPH_DEGREE)
+            .into_iter()
+            .map(|n| n.uid)
+            .collect();
+        assert_eq!(out_a.iter().filter(|u| u.as_str() == "X").count(), 1, "no duplicate X: {out_a:?}");
+        assert!(out_a.contains(&"H2".to_string()), "inbound GovernedBy must upgrade X to hop-2: {out_a:?}");
+
+        // Case B: S1 --[DependsOn]--> X, S2 --[GovernedBy]--> X, X --[GovernedBy]--> H2.
+        let rcu3 = RcuIndex::new("det");
+        for (id, uid) in [(1, "S1"), (2, "S2"), (3, "X"), (4, "H2")] {
+            rcu3.upsert_node(None, make_node(ns, id, uid, Sensitivity::Public), vec.clone(), "2026-12-26T00:00:00Z")
+                .unwrap();
+        }
+        rcu3.apply_edge_mutation(&mk_edge("E-DEP", "S1", "X", EdgeRelation::DependsOn, 5.0, 1));
+        rcu3.apply_edge_mutation(&mk_edge("E-GOV", "S2", "X", EdgeRelation::GovernedBy, 2.0, 2));
+        rcu3.apply_edge_mutation(&mk_edge("E-H2", "X", "H2", EdgeRelation::GovernedBy, 2.0, 3));
+        let snap_b = rcu3.load_snapshot();
+        let out_b: Vec<String> = expand_2hop_neighbors(
+            &snap_b,
+            &["S1".into(), "S2".into()],
+            ns,
+            "cloud_llm",
+            MAX_GRAPH_DEGREE,
+        )
+        .into_iter()
+        .map(|n| n.uid)
+        .collect();
+        assert_eq!(out_b.iter().filter(|u| u.as_str() == "X").count(), 1, "no duplicate X: {out_b:?}");
+        assert!(out_b.contains(&"H2".to_string()), "second seed GovernedBy must upgrade X to hop-2: {out_b:?}");
     }
 
     #[test]

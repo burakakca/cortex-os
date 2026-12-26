@@ -27,6 +27,7 @@ fn dummy_entry(uid: &str, high_risk: bool) -> PreStampStagedEntry {
             revisit_if: Vec::new(),
             exclude_path_globs: Vec::new(),
             verified_by: Vec::new(),
+            depends_on: Vec::new(),
             reversibility: Some(if high_risk {
                 Reversibility::OneWayDoor
             } else {
@@ -38,6 +39,7 @@ fn dummy_entry(uid: &str, high_risk: bool) -> PreStampStagedEntry {
         sensitivity_was_omitted: false,
         has_steelman_section: true,
         missing_one_way_sections: Vec::new(),
+        hygiene_warnings: Vec::new(),
         is_unchanged_team_denied: false,
         has_modified_sealed_error: false,
         has_verified_team_approver: false,

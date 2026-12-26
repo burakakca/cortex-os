@@ -4,7 +4,77 @@
 
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use cortex_core::adr_lifecycle::AdrRevocationKind;
+use cortex_core::schema::Sensitivity;
 use std::path::PathBuf;
+
+/// Starter template preset for ADR scaffolding (`standard` vs. `lightweight`; zero aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AdrPresetArg {
+    #[value(name = "standard")]
+    Standard,
+    #[value(name = "lightweight")]
+    Lightweight,
+}
+
+impl AdrPresetArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Lightweight => "lightweight",
+        }
+    }
+}
+
+/// Explicit draft sensitivity tier for newly scaffolded `PROVISIONAL` ADRs (zero aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AdrDraftSensitivityArg {
+    #[value(name = "local_only")]
+    LocalOnly,
+    #[value(name = "shareable")]
+    Shareable,
+    #[value(name = "public")]
+    Public,
+}
+
+impl AdrDraftSensitivityArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::Shareable => "shareable",
+            Self::Public => "public",
+        }
+    }
+}
+
+impl From<AdrDraftSensitivityArg> for Sensitivity {
+    fn from(arg: AdrDraftSensitivityArg) -> Self {
+        match arg {
+            AdrDraftSensitivityArg::LocalOnly => Self::LocalOnly,
+            AdrDraftSensitivityArg::Shareable => Self::Shareable,
+            AdrDraftSensitivityArg::Public => Self::Public,
+        }
+    }
+}
+
+/// Arguments for human-only `cortex adr new` scaffolding (zero aliases).
+#[derive(Debug, Clone, Args)]
+pub struct AdrNewArgs {
+    /// Lowercase ASCII kebab-case filename slug (e.g. `storage-encryption`).
+    pub slug: String,
+    /// Starter MADR preset (`standard` for one-way-door decisions, `lightweight` for two-way-door).
+    #[arg(long, value_enum, default_value_t = AdrPresetArg::Standard)]
+    pub preset: AdrPresetArg,
+    /// Optional human-readable ADR title (derived from `<slug>` when omitted).
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Explicit YAML frontmatter sensitivity classification (`shareable`, `public`, or `local_only`).
+    #[arg(long, value_enum, default_value_t = AdrDraftSensitivityArg::Shareable)]
+    pub sensitivity: AdrDraftSensitivityArg,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
 
 /// Canonical ADR deprecation/revocation reason taxonomy (`ADR-20261222-9807F7`, zero aliases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -64,8 +134,13 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Scaffold a brand-new `PROVISIONAL` ADR file under `docs/adr/` exclusively (`StatelessZeroDb`).
+    New(AdrNewArgs),
     /// Generate a collision-safe `ADR-YYYYMMDD-<6HEX>` identifier strictly read-only (`StatelessZeroDb`).
     NewId {
+        /// Optional starter MADR template printed to stdout with zero disk writes.
+        #[arg(long = "template", value_enum)]
+        template: Option<AdrPresetArg>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]

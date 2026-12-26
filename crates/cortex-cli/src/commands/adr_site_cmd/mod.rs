@@ -226,6 +226,97 @@ fn convert_sqlite_portal_row(row: SqlitePortalRow) -> Option<PortalAdrItem> {
     })
 }
 
+fn edge_endpoints_visible(
+    edge: &PortalEdgeItem,
+    by_uid: &BTreeMap<String, PortalAdrItem>,
+    axiom_ids_upper: &BTreeSet<String>,
+    excluded_upper_uids: &BTreeSet<String>,
+) -> bool {
+    if excluded_upper_uids.contains(&edge.src_uid.to_ascii_uppercase())
+        || excluded_upper_uids.contains(&edge.dst_uid.to_ascii_uppercase())
+        || !by_uid.contains_key(&edge.src_uid)
+    {
+        return false;
+    }
+    by_uid.contains_key(&edge.dst_uid)
+        || (edge.relation == "DEPENDS_ON"
+            && axiom_ids_upper.contains(&edge.dst_uid.to_ascii_uppercase()))
+}
+
+fn collect_portal_edges(
+    conn_opt: Option<&rusqlite::Connection>,
+    ns: &str,
+    by_uid: &BTreeMap<String, PortalAdrItem>,
+    axiom_ids_upper: &BTreeSet<String>,
+    excluded_upper_uids: &BTreeSet<String>,
+    md_epistemic_edges: Vec<PortalEdgeItem>,
+) -> Vec<PortalEdgeItem> {
+    let mut edges = Vec::new();
+    let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut push_if_visible = |edge: PortalEdgeItem| {
+        if edge_endpoints_visible(&edge, by_uid, axiom_ids_upper, excluded_upper_uids)
+            && seen_edges.insert((edge.src_uid.clone(), edge.dst_uid.clone(), edge.relation.clone()))
+        {
+            edges.push(edge);
+        }
+    };
+    if let Some(conn) = conn_opt {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT edge_id, src_uid, dst_uid, relation, stage_status
+             FROM edges
+             WHERE namespace = ?1 AND stage_status = 'ACTIVE'
+             ORDER BY wal_seq ASC",
+        ) && let Ok(rows) = stmt.query_map(rusqlite::params![ns], |r| {
+            Ok(PortalEdgeItem {
+                edge_id: r.get(0)?,
+                src_uid: r.get(1)?,
+                dst_uid: r.get(2)?,
+                relation: r.get(3)?,
+                stage_status: r.get(4)?,
+            })
+        }) {
+            for edge in rows.flatten() {
+                push_if_visible(edge);
+            }
+        }
+        let has_amendments_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'adr_amendments')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_amendments_table
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT src_uid, dst_uid, stage_status
+                 FROM adr_amendments
+                 WHERE namespace = ?1 AND stage_status = 'ACTIVE'
+                 ORDER BY wal_seq ASC",
+            )
+            && let Ok(rows) = stmt.query_map(rusqlite::params![ns], |r| {
+                let src_uid: String = r.get(0)?;
+                let dst_uid: String = r.get(1)?;
+                let stage_status: String = r.get(2)?;
+                Ok(PortalEdgeItem {
+                    edge_id: format!("AMENDS:{src_uid}->{dst_uid}"),
+                    src_uid,
+                    dst_uid,
+                    relation: "AMENDS".to_string(),
+                    stage_status,
+                })
+            })
+        {
+            for edge in rows.flatten() {
+                push_if_visible(edge);
+            }
+        }
+    }
+    for edge in md_epistemic_edges {
+        push_if_visible(edge);
+    }
+    edges
+}
+
 pub fn run_adr_site_cli_impl(
     out_dir: PathBuf,
     workspace_opt: Option<PathBuf>,
@@ -304,130 +395,55 @@ pub fn run_adr_site_cli_impl(
     };
 
     let ns = resolve_workspace_namespace(&ws, None);
-    let mut edges = Vec::new();
-    let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let axiom_ids_upper: BTreeSet<String> = constitution
+        .axioms
+        .iter()
+        .map(|ax| ax.id.trim().to_ascii_uppercase())
+        .collect();
 
-    if let Some(ref conn) = conn_opt {
-        if let Ok(rows) = load_sqlite_portal_rows(conn, &ns) {
-            for row in rows {
-                let upper = row.uid.to_ascii_uppercase();
-                if excluded_upper_uids.contains(&upper) {
-                    continue;
-                }
-                let row_uid = row.uid.clone();
-                let row_lr = row.last_reviewed_at.clone();
-                let row_cs = row.contest_status.clone();
-                let row_horizon = row.review_horizon_days;
-                if let Some(c) = convert_sqlite_portal_row(row) {
-                    match by_uid.get_mut(&row_uid) {
-                        Some(existing) => {
-                            if existing.last_reviewed_at.is_none() {
-                                existing.last_reviewed_at = row_lr;
-                            }
-                            if existing.contest_status.is_none() {
-                                existing.contest_status = row_cs;
-                            }
-                            if existing.review_horizon_days == 180 && row_horizon != 180 {
-                                existing.review_horizon_days = row_horizon;
-                            }
+    if let Some(ref conn) = conn_opt
+        && let Ok(rows) = load_sqlite_portal_rows(conn, &ns)
+    {
+        for row in rows {
+            let upper = row.uid.to_ascii_uppercase();
+            if excluded_upper_uids.contains(&upper) {
+                continue;
+            }
+            let row_uid = row.uid.clone();
+            let row_lr = row.last_reviewed_at.clone();
+            let row_cs = row.contest_status.clone();
+            let row_horizon = row.review_horizon_days;
+            if let Some(c) = convert_sqlite_portal_row(row) {
+                match by_uid.get_mut(&row_uid) {
+                    Some(existing) => {
+                        if existing.last_reviewed_at.is_none() {
+                            existing.last_reviewed_at = row_lr;
                         }
-                        None => {
-                            by_uid.insert(c.uid.clone(), c);
+                        if existing.contest_status.is_none() {
+                            existing.contest_status = row_cs;
+                        }
+                        if existing.review_horizon_days == 180 && row_horizon != 180 {
+                            existing.review_horizon_days = row_horizon;
                         }
                     }
-                } else {
-                    excluded_upper_uids.insert(upper);
-                    by_uid.retain(|k, _| !k.eq_ignore_ascii_case(&row_uid));
+                    None => {
+                        by_uid.insert(c.uid.clone(), c);
+                    }
                 }
-            }
-        }
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT edge_id, src_uid, dst_uid, relation, stage_status
-             FROM edges
-             WHERE namespace = ?1 AND stage_status = 'ACTIVE'
-             ORDER BY wal_seq ASC",
-        ) && let Ok(rows) = stmt.query_map(rusqlite::params![&ns], |r| {
-            Ok(PortalEdgeItem {
-                edge_id: r.get(0)?,
-                src_uid: r.get(1)?,
-                dst_uid: r.get(2)?,
-                relation: r.get(3)?,
-                stage_status: r.get(4)?,
-            })
-        }) {
-            for edge in rows.flatten() {
-                if !excluded_upper_uids.contains(&edge.src_uid.to_ascii_uppercase())
-                    && !excluded_upper_uids.contains(&edge.dst_uid.to_ascii_uppercase())
-                    && by_uid.contains_key(&edge.src_uid)
-                    && by_uid.contains_key(&edge.dst_uid)
-                    && seen_edges.insert((
-                        edge.src_uid.clone(),
-                        edge.dst_uid.clone(),
-                        edge.relation.clone(),
-                    ))
-                {
-                    edges.push(edge);
-                }
-            }
-        }
-        // Union v5-safe SQLite `adr_amendments`, strictly enforcing `by_uid` & `!excluded_upper_uids` (`H12`).
-        let has_amendments_table: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'adr_amendments')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if has_amendments_table
-            && let Ok(mut stmt) = conn.prepare(
-                "SELECT src_uid, dst_uid, stage_status
-                 FROM adr_amendments
-                 WHERE namespace = ?1 AND stage_status = 'ACTIVE'
-                 ORDER BY wal_seq ASC",
-            )
-            && let Ok(rows) = stmt.query_map(rusqlite::params![&ns], |r| {
-                let src_uid: String = r.get(0)?;
-                let dst_uid: String = r.get(1)?;
-                let stage_status: String = r.get(2)?;
-                Ok(PortalEdgeItem {
-                    edge_id: format!("AMENDS:{src_uid}->{dst_uid}"),
-                    src_uid,
-                    dst_uid,
-                    relation: "AMENDS".to_string(),
-                    stage_status,
-                })
-            })
-        {
-            for edge in rows.flatten() {
-                if !excluded_upper_uids.contains(&edge.src_uid.to_ascii_uppercase())
-                    && !excluded_upper_uids.contains(&edge.dst_uid.to_ascii_uppercase())
-                    && by_uid.contains_key(&edge.src_uid)
-                    && by_uid.contains_key(&edge.dst_uid)
-                    && seen_edges.insert((
-                        edge.src_uid.clone(),
-                        edge.dst_uid.clone(),
-                        edge.relation.clone(),
-                    ))
-                {
-                    edges.push(edge);
-                }
+            } else {
+                excluded_upper_uids.insert(upper);
+                by_uid.retain(|k, _| !k.eq_ignore_ascii_case(&row_uid));
             }
         }
     }
-    for edge in md_amendment_edges {
-        if !excluded_upper_uids.contains(&edge.src_uid.to_ascii_uppercase())
-            && !excluded_upper_uids.contains(&edge.dst_uid.to_ascii_uppercase())
-            && by_uid.contains_key(&edge.src_uid)
-            && by_uid.contains_key(&edge.dst_uid)
-            && seen_edges.insert((
-                edge.src_uid.clone(),
-                edge.dst_uid.clone(),
-                edge.relation.clone(),
-            ))
-        {
-            edges.push(edge);
-        }
-    }
+    let edges = collect_portal_edges(
+        conn_opt.as_ref(),
+        &ns,
+        &by_uid,
+        &axiom_ids_upper,
+        &excluded_upper_uids,
+        md_amendment_edges,
+    );
 
     let portal = PortalData {
         generated_at: monotonic_iso8601_utc(),

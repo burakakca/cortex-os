@@ -27,8 +27,9 @@ use super::governance::{
     resolve_events_db_path_for_conn,
 };
 use crate::adr::{
-    StampBatchWriteError, prepare_stamped_adr_batch_with_sig, stamp_verified_adr_batch_with_sig,
-    validate_signing_key_nofollow, write_and_stage_stamped_adr_batch,
+    StampBatchWriteError, StampedAdrWithDoc, prepare_stamped_adr_batch_with_sig,
+    stamp_verified_adr_batch_with_sig, validate_signing_key_nofollow,
+    write_and_stage_stamped_adr_batch,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
@@ -630,6 +631,106 @@ fn emit_stamp_db_sync_output(
     }
 }
 
+struct BatchPass2Context<'a> {
+    ws: &'a Path,
+    ws_ns: &'a str,
+    reg_opt: Option<&'a MaintainersRegistry>,
+    policy_lock_opt: Option<&'a PolicyLockfile>,
+    now_iso: &'a str,
+}
+
+fn sync_batch_pass2_links(
+    engine: &cortex_core::CortexEngine,
+    ctx: &BatchPass2Context<'_>,
+    prepared: &[StampedAdrWithDoc],
+    outcomes: &[(String, AdrSyncOutcome)],
+) {
+    if prepared.len() <= 1 {
+        return;
+    }
+    let Ok(conn) = engine.cortex_pool().acquire() else {
+        return;
+    };
+    for (entry, (_, outcome)) in prepared.iter().zip(outcomes.iter()) {
+        if !matches!(
+            outcome,
+            AdrSyncOutcome::Promoted | AdrSyncOutcome::Refreshed | AdrSyncOutcome::Unchanged
+        ) {
+            continue;
+        }
+        let Ok(parsed) = cortex_core::parse_markdown_adr(&entry.rendered_doc) else {
+            continue;
+        };
+        let fm = &parsed.frontmatter;
+        if fm.supersedes.is_empty() && fm.amends.is_empty() && fm.depends_on.is_empty() {
+            continue;
+        }
+        let Ok(Some(node)) =
+            cortex_core::db::get_node_by_namespace_and_uid(&conn, ctx.ws_ns, &entry.item.uid)
+        else {
+            continue;
+        };
+        let md_full_path = ctx.ws.join(&entry.item.relative_path);
+        let Ok(incoming) = crate::commands::adr_sync_guard::build_incoming_adr_snapshot(
+            &entry.rendered_doc,
+            &md_full_path,
+            Some(&entry.item.uid),
+            true,
+        ) else {
+            continue;
+        };
+        let (approvers, vetoers) = if let Some(reg) = ctx.reg_opt {
+            let bound = cortex_core::adr_frontmatter_signing_digest(fm, &entry.item.body_blake3);
+            let (is_high_risk, is_constitutional) =
+                crate::commands::adr_sync_guard::classify_adr_risk_flags(
+                    fm.node_type.unwrap_or(cortex_core::NodeType::Decision),
+                    incoming.reversibility.unwrap_or(cortex_core::Reversibility::OneWayDoor),
+                    &incoming.risk_tags,
+                    Some((node.node_type, node.reversibility)),
+                );
+            let target = cortex_core::DecisionScopeTarget {
+                path_globs: &incoming.path_globs,
+                risk_tags: &incoming.risk_tags,
+                is_high_risk,
+                is_constitutional,
+            };
+            let lock_quorum = ctx
+                .policy_lock_opt
+                .map(|l| cortex_core::effective_quorum_floor(&l.effective_controls, is_high_risk))
+                .unwrap_or(1);
+            let audit = cortex_core::verify_adr_signatures_against_policy(
+                reg,
+                &entry.item.uid,
+                &bound,
+                fm.cortex_sig.as_deref(),
+                fm.cortex_signer.as_deref(),
+                &fm.cortex_sigs,
+                &target,
+                lock_quorum,
+                ctx.now_iso,
+            );
+            (
+                audit.verified_approvers.into_iter().collect::<Vec<_>>(),
+                audit.verified_vetoers.into_iter().collect::<Vec<_>>(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let _ = crate::commands::adr_sync_guard::sync_adr_links_and_meta_post_commit(
+            &conn,
+            engine,
+            &node,
+            fm,
+            &incoming,
+            ctx.reg_opt,
+            ctx.policy_lock_opt,
+            &approvers,
+            &vetoers,
+            ctx.now_iso,
+        );
+    }
+}
+
 fn execute_stamp_db_sync(
     ws: &Path,
     req: StampDbSyncRequest,
@@ -735,6 +836,15 @@ fn execute_stamp_db_sync(
             }
         }
     }
+
+    let pass2_ctx = BatchPass2Context {
+        ws,
+        ws_ns: &ws_ns,
+        reg_opt,
+        policy_lock_opt,
+        now_iso: &req.now_iso,
+    };
+    sync_batch_pass2_links(&engine, &pass2_ctx, &prepared, &outcomes);
 
     // Persist snapshot, release SQLite handles, and notify live daemon WAL.
     if let Err(e) = engine.persist_snapshot() {

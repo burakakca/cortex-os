@@ -293,8 +293,9 @@ impl RcuIndex {
         barrier_clamped
     }
 
-    /// Atomically evict amendments, cached `epistemic_meta`, AND incident `CONFLICTS_WITH` edges
-    /// touching `uid` in a single `self.snapshot.store(...)` publish under `coord` lock.
+    /// Atomically evict amendments, cached `epistemic_meta`, AND incident `CONFLICTS_WITH` /
+    /// `DEPENDS_ON` edges touching `uid` in a single `self.snapshot.store(...)` publish under
+    /// `coord` lock.
     pub(super) fn evict_epistemic_and_conflicts_for_node_locked(
         &self,
         coord: &mut CompactionCoordinator,
@@ -308,18 +309,18 @@ impl RcuIndex {
         let removed_am = next_ep.evict_node_amendments(namespace, uid);
         let removed_meta = next_ep.evict_node_meta(namespace, uid);
 
-        let has_incident_conflict = snap.edges_by_id.values().any(|e| {
-            e.relation == EdgeRelation::ConflictsWith
+        let has_incident_edge = snap.edges_by_id.values().any(|e| {
+            matches!(e.relation, EdgeRelation::ConflictsWith | EdgeRelation::DependsOn)
                 && namespace.is_none_or(|ns| e.namespace == ns)
                 && (e.src_uid.eq_ignore_ascii_case(uid) || e.dst_uid.eq_ignore_ascii_case(uid))
         });
 
-        if removed_am || removed_meta || has_incident_conflict {
+        if removed_am || removed_meta || has_incident_edge {
             let target_wal = pub_wal.unwrap_or(snap.last_wal_seq);
-            let (edges_map, adj_out, adj_in) = if has_incident_conflict {
+            let (edges_map, adj_out, adj_in) = if has_incident_edge {
                 let mut filtered = snap.edges_by_id.clone();
                 filtered.retain(|_, e| {
-                    !(e.relation == EdgeRelation::ConflictsWith
+                    !(matches!(e.relation, EdgeRelation::ConflictsWith | EdgeRelation::DependsOn)
                         && namespace.is_none_or(|ns| e.namespace == ns)
                         && (e.src_uid.eq_ignore_ascii_case(uid)
                             || e.dst_uid.eq_ignore_ascii_case(uid)))

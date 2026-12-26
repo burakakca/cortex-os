@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 const SQL_HAS_TABLE: &str =
     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)";
 
-const SQL_SELECT_VISIBLE_NODES: &str = "SELECT uid, title, body, reversibility, epistemic_status, stage_status, sensitivity
+const SQL_SELECT_VISIBLE_NODES: &str = "SELECT uid, title, body, reversibility, epistemic_status, stage_status, sensitivity, node_type
      FROM nodes
      WHERE namespace = ?1
        AND (?2 = 'strictly_local' OR sensitivity IN ('public', 'shareable'))";
@@ -54,6 +54,7 @@ pub(crate) struct DbSyncOutcome {
     pub(crate) status: DbSyncStatus,
     pub(crate) detail: Option<String>,
     pub(crate) known_db_uids: HashSet<String>,
+    pub(crate) eligible_depends_on_db_uids: HashSet<String>,
     pub(crate) deprecated_or_archived_uids: HashSet<String>,
     pub(crate) db_last_reviewed_by_upper: HashMap<String, String>,
     pub(crate) db_contested_uids: HashSet<String>,
@@ -261,6 +262,87 @@ fn collect_active_supersedes_findings(
     }
 }
 
+struct LoadedVisibleDbNodes {
+    nodes_by_upper: HashMap<String, VisibleDbNode>,
+    known_db_uids: HashSet<String>,
+    eligible_depends_on_db_uids: HashSet<String>,
+    deprecated_or_archived_uids: HashSet<String>,
+}
+
+fn load_visible_db_nodes(
+    conn: &Connection,
+    namespace: &str,
+    egress: &str,
+) -> Result<LoadedVisibleDbNodes, String> {
+    let mut nodes_by_upper: HashMap<String, VisibleDbNode> = HashMap::new();
+    let mut known_db_uids = HashSet::new();
+    let mut eligible_depends_on_db_uids = HashSet::new();
+    let mut deprecated_or_archived_uids = HashSet::new();
+
+    let mut stmt = conn
+        .prepare(SQL_SELECT_VISIBLE_NODES)
+        .map_err(|e| format!("SQLite nodes query prepare failed: {e}"))?;
+    let rows = stmt
+        .query_map(params![namespace, egress], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })
+        .map_err(|e| format!("SQLite nodes query failed: {e}"))?;
+    for row_res in rows {
+        let Ok((uid, title, body, rev, epi, stage, sens, node_type)) = row_res else {
+            continue;
+        };
+        let upper = uid.trim().to_ascii_uppercase();
+        let parsed_stage = parse_stage(&stage);
+        let parsed_epi = parse_epistemic(&epi);
+        if matches!(
+            parsed_stage,
+            Some(StageStatus::Deprecated | StageStatus::Archived)
+        ) {
+            deprecated_or_archived_uids.insert(upper.clone());
+        }
+        if parsed_stage == Some(StageStatus::Active)
+            && matches!(
+                parsed_epi,
+                Some(EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional)
+            )
+            && matches!(
+                node_type.trim().to_ascii_uppercase().as_str(),
+                "DECISION" | "AXIOM"
+            )
+        {
+            eligible_depends_on_db_uids.insert(upper.clone());
+        }
+        known_db_uids.insert(upper.clone());
+        nodes_by_upper.insert(
+            upper,
+            VisibleDbNode {
+                uid,
+                title,
+                body,
+                reversibility: parse_reversibility(&rev),
+                epistemic_status: parsed_epi,
+                stage_status: parsed_stage,
+                sensitivity: parse_sensitivity(&sens),
+            },
+        );
+    }
+    Ok(LoadedVisibleDbNodes {
+        nodes_by_upper,
+        known_db_uids,
+        eligible_depends_on_db_uids,
+        deprecated_or_archived_uids,
+    })
+}
+
 pub(crate) fn inspect_db_sync_and_superseded(
     adrs: &[ParsedLocalAdr],
     superseded_on_disk: &HashSet<String>,
@@ -271,6 +353,7 @@ pub(crate) fn inspect_db_sync_and_superseded(
         status,
         detail,
         known_db_uids: HashSet::new(),
+        eligible_depends_on_db_uids: HashSet::new(),
         deprecated_or_archived_uids: HashSet::new(),
         db_last_reviewed_by_upper: HashMap::new(),
         db_contested_uids: HashSet::new(),
@@ -315,69 +398,17 @@ pub(crate) fn inspect_db_sync_and_superseded(
     let egress = normalize_retrieval_egress(&config.effective_egress);
     let strictly_local = egress == "strictly_local";
 
-    let mut nodes_by_upper: HashMap<String, VisibleDbNode> = HashMap::new();
-    let mut known_db_uids = HashSet::new();
-    let mut deprecated_or_archived_uids = HashSet::new();
+    let LoadedVisibleDbNodes {
+        nodes_by_upper,
+        known_db_uids,
+        eligible_depends_on_db_uids,
+        deprecated_or_archived_uids,
+    } = match load_visible_db_nodes(&conn, &config.namespace, egress) {
+        Ok(loaded) => loaded,
+        Err(msg) => return Ok(empty_outcome(DbSyncStatus::Unreadable, Some(msg))),
+    };
     let mut db_last_reviewed_by_upper: HashMap<String, String> = HashMap::new();
     let mut db_contested_uids: HashSet<String> = HashSet::new();
-
-    {
-        let mut stmt = match conn.prepare(SQL_SELECT_VISIBLE_NODES) {
-            Ok(s) => s,
-            Err(e) => {
-                return Ok(empty_outcome(
-                    DbSyncStatus::Unreadable,
-                    Some(format!("SQLite nodes query prepare failed: {e}")),
-                ));
-            }
-        };
-        let rows_res = stmt.query_map(params![&config.namespace, egress], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-            ))
-        });
-        let rows = match rows_res {
-            Ok(iter) => iter,
-            Err(e) => {
-                return Ok(empty_outcome(
-                    DbSyncStatus::Unreadable,
-                    Some(format!("SQLite nodes query failed: {e}")),
-                ));
-            }
-        };
-        for row_res in rows {
-            let Ok((uid, title, body, rev, epi, stage, sens)) = row_res else {
-                continue;
-            };
-            let upper = uid.trim().to_ascii_uppercase();
-            let parsed_stage = parse_stage(&stage);
-            if matches!(
-                parsed_stage,
-                Some(StageStatus::Deprecated | StageStatus::Archived)
-            ) {
-                deprecated_or_archived_uids.insert(upper.clone());
-            }
-            known_db_uids.insert(upper.clone());
-            nodes_by_upper.insert(
-                upper,
-                VisibleDbNode {
-                    uid,
-                    title,
-                    body,
-                    reversibility: parse_reversibility(&rev),
-                    epistemic_status: parse_epistemic(&epi),
-                    stage_status: parsed_stage,
-                    sensitivity: parse_sensitivity(&sens),
-                },
-            );
-        }
-    }
 
     // Read-only `adr_epistemic_meta` lifecycle fields (`H12`-filtered via `nodes_by_upper`, v5-safe).
     if matches!(has_table(&conn, "adr_epistemic_meta"), Ok(true))
@@ -530,6 +561,7 @@ pub(crate) fn inspect_db_sync_and_superseded(
         status: DbSyncStatus::Checked,
         detail: edges_note,
         known_db_uids,
+        eligible_depends_on_db_uids,
         deprecated_or_archived_uids,
         db_last_reviewed_by_upper,
         db_contested_uids,

@@ -4,8 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+use super::adr_template::render_adr_template;
 use super::common::resolve_workspace_or_cwd;
+use crate::cli::AdrPresetArg;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use cortex_core::schema::Sensitivity;
 use cortex_core::{
     AdrScanError, current_utc_yyyymmdd_and_iso_date, generate_collision_safe_adr_uid_with,
     scan_workspace_adr_uids_nofollow,
@@ -25,8 +28,18 @@ fn emit_new_id_error(code: &str, message: &str, emit_json: bool, exit_code: Cano
     ExitCode::from(exit_code)
 }
 
-/// Execute `cortex adr new-id [--json] [--workspace <DIR>]` strictly read-only.
+/// Execute `cortex adr new-id [--json] [--workspace <DIR>]` strictly read-only (`0` writes).
 pub fn run_adr_new_id_cli(workspace: Option<PathBuf>, emit_json: bool) -> ExitCode {
+    run_adr_new_id_cli_with_template(workspace, None, emit_json)
+}
+
+/// Execute `cortex adr new-id [--template standard|lightweight] [--json] [--workspace <DIR>]`
+/// strictly read-only (`0` SQLite opens, `0` disk writes).
+pub fn run_adr_new_id_cli_with_template(
+    workspace: Option<PathBuf>,
+    template: Option<AdrPresetArg>,
+    emit_json: bool,
+) -> ExitCode {
     let ws = match resolve_workspace_or_cwd(workspace) {
         Ok(w) => w,
         Err(e) => {
@@ -74,7 +87,26 @@ pub fn run_adr_new_id_cli(workspace: Option<PathBuf>, emit_json: bool) -> ExitCo
         }
     };
 
-    if emit_json {
+    if let Some(preset) = template {
+        let rendered = render_adr_template(
+            &uid,
+            "Decision Title",
+            &date_utc,
+            preset,
+            Sensitivity::Shareable,
+        );
+        if emit_json {
+            crate::fmt::print_json(&json!({
+                "uid": uid,
+                "date_utc": date_utc,
+                "filename_prefix": uid,
+                "preset": preset.as_str(),
+                "template": rendered,
+            }));
+        } else {
+            print!("{rendered}");
+        }
+    } else if emit_json {
         crate::fmt::print_json(&json!({
             "uid": uid,
             "date_utc": date_utc,

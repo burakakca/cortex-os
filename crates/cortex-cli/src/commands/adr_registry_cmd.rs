@@ -503,6 +503,106 @@ fn load_local_workspace_lint_governance(
     })
 }
 
+fn overlay_workspace_depends_on_siblings(
+    ws_root: &Path,
+    graph: &mut std::collections::BTreeMap<String, (String, String, Vec<String>)>,
+) -> Result<(), AdrRegistryError> {
+    let adr_dir = ws_root.join("docs").join("adr");
+    let mut siblings = Vec::new();
+    match collect_md_recursive_nofollow(&adr_dir, &adr_dir, false, &mut siblings) {
+        Ok(()) => {}
+        Err(AdrRegistryError::NotFound(_)) => return Ok(()),
+        Err(e @ AdrRegistryError::Tamper(_)) => return Err(e),
+        Err(_) => return Ok(()),
+    }
+    for (hint, p) in siblings {
+        let bytes = match read_adr_bytes_nofollow(&p, MAX_ADR_FILE_BYTES) {
+            Ok(b) => b,
+            Err(e @ AdrRegistryError::Tamper(_)) => return Err(e),
+            Err(_) => continue,
+        };
+        let Ok(raw) = decode_adr_utf8_bounded(bytes, &hint) else {
+            continue;
+        };
+        let Ok(parsed) = cortex_core::parse_markdown_adr(&raw) else {
+            continue;
+        };
+        if parsed.frontmatter.depends_on.is_empty() {
+            continue;
+        }
+        let uid = parsed
+            .frontmatter
+            .uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| cortex_core::derive_canonical_adr_fallback_uid(&p));
+        graph
+            .entry(uid.to_ascii_uppercase())
+            .or_insert_with(|| (uid, format!("docs/adr/{hint}"), parsed.frontmatter.depends_on));
+    }
+    Ok(())
+}
+
+fn attach_depends_on_cycle_findings(
+    graph: &std::collections::BTreeMap<String, (String, String, Vec<String>)>,
+    report_uids: &[Option<String>],
+    single_file_uid: Option<&str>,
+    reports: &mut [AdrLintReport],
+) {
+    let entries: Vec<(String, String, Vec<String>)> = graph.values().cloned().collect();
+    if let Some(start_uid) = single_file_uid {
+        if let Some((_hint, chain)) = cortex_core::find_depends_on_cycle_from(&entries, start_uid)
+            && let Some(rep) = reports.first_mut()
+        {
+            rep.ok = false;
+            rep.findings.push(cortex_core::AdrLintFinding {
+                code: cortex_core::ADR_ERR_DEPENDS_ON_CYCLE.to_string(),
+                severity: cortex_core::AdrLintSeverity::Error,
+                message: format!(
+                    "{}: cyclic `depends_on:` chain detected ({})",
+                    rep.source_hint,
+                    chain.join(" -> ")
+                ),
+                line: Some(1),
+            });
+        }
+        return;
+    }
+
+    let mut idx_by_uid: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, uid_opt) in report_uids.iter().enumerate() {
+        if let Some(u) = uid_opt {
+            idx_by_uid.entry(u.to_ascii_uppercase()).or_insert(idx);
+        }
+    }
+    for (primary_uid, primary_hint, chain) in cortex_core::detect_depends_on_cycles(&entries) {
+        let target_idx = idx_by_uid
+            .get(&primary_uid.to_ascii_uppercase())
+            .copied()
+            .or_else(|| {
+                chain
+                    .iter()
+                    .find_map(|u| idx_by_uid.get(&u.to_ascii_uppercase()).copied())
+            })
+            .or_else(|| reports.iter().position(|r| r.source_hint == primary_hint));
+        if let Some(rep) = target_idx.and_then(|idx| reports.get_mut(idx)) {
+            rep.ok = false;
+            rep.findings.push(cortex_core::AdrLintFinding {
+                code: cortex_core::ADR_ERR_DEPENDS_ON_CYCLE.to_string(),
+                severity: cortex_core::AdrLintSeverity::Error,
+                message: format!(
+                    "{}: cyclic `depends_on:` chain detected ({})",
+                    rep.source_hint,
+                    chain.join(" -> ")
+                ),
+                line: Some(1),
+            });
+        }
+    }
+}
+
 pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
     let res = (|| -> Result<Vec<AdrLintReport>, AdrRegistryError> {
         let sym = match fs::symlink_metadata(&target) {
@@ -533,10 +633,35 @@ pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
         let mut ws_gov_cache: std::collections::HashMap<PathBuf, LocalWorkspaceLintGovernance> =
             std::collections::HashMap::new();
         let mut reports = Vec::with_capacity(files.len());
+        let mut report_uids: Vec<Option<String>> = Vec::with_capacity(files.len());
+        let mut parsed_graph: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
+            std::collections::BTreeMap::new();
+        let mut single_local_ws: Option<PathBuf> = None;
+        let single_file_mode = files.len() == 1 && !sym.is_dir();
         for (hint, p) in files {
             let bytes = read_adr_bytes_nofollow(&p, MAX_ADR_FILE_BYTES)?;
             let raw = decode_adr_utf8_bounded(bytes, &hint)?;
+            let mut file_uid: Option<String> = None;
+            if let Ok(parsed) = cortex_core::parse_markdown_adr(&raw) {
+                let uid = parsed
+                    .frontmatter
+                    .uid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| cortex_core::derive_canonical_adr_fallback_uid(&p));
+                file_uid = Some(uid.clone());
+                parsed_graph.insert(
+                    uid.to_ascii_uppercase(),
+                    (uid, hint.clone(), parsed.frontmatter.depends_on),
+                );
+            }
+            report_uids.push(file_uid);
             if let Some(ws_root) = resolve_local_docs_adr_workspace_root(&p)? {
+                if single_file_mode {
+                    single_local_ws = Some(ws_root.clone());
+                }
                 if !ws_gov_cache.contains_key(&ws_root) {
                     let gov = load_local_workspace_lint_governance(&ws_root)?;
                     ws_gov_cache.insert(ws_root.clone(), gov);
@@ -552,6 +677,15 @@ pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
                 reports.push(lint_adr_markdown(&raw, &hint));
             }
         }
+        if let Some(ws_root) = single_local_ws {
+            overlay_workspace_depends_on_siblings(&ws_root, &mut parsed_graph)?;
+        }
+        let single_uid = if single_file_mode {
+            report_uids.first().and_then(|u| u.as_deref())
+        } else {
+            None
+        };
+        attach_depends_on_cycle_findings(&parsed_graph, &report_uids, single_uid, &mut reports);
         Ok(reports)
     })();
 

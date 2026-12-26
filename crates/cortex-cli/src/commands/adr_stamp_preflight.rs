@@ -228,6 +228,133 @@ fn extract_missing_one_way_sections(
     (missing, has_steel)
 }
 
+fn is_blocking_adr_lint_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ADR_SIZE_LIMIT_EXCEEDED"
+            | "INVALID_FRONTMATTER"
+            | cortex_core::ADR_ERR_INVALID_AMENDS_UID
+            | cortex_core::ADR_ERR_SELF_AMENDMENT_FORBIDDEN
+            | cortex_core::ADR_ERR_AMENDS_SUPERSEDES_CONFLICT
+            | cortex_core::ADR_ERR_INVALID_DEPENDS_ON_UID
+            | cortex_core::ADR_ERR_SELF_DEPENDENCY_FORBIDDEN
+            | cortex_core::ADR_ERR_DEPENDS_ON_SUPERSEDES_CONFLICT
+    )
+}
+
+fn collect_staged_hygiene_warnings(
+    findings: &[cortex_core::AdrLintFinding],
+    has_missing_one_way_sections: bool,
+) -> Vec<(String, String)> {
+    const MAX_CARD_HYGIENE_WARNINGS: usize = 6;
+    let mut out = Vec::new();
+    for f in findings {
+        if f.severity != AdrLintSeverity::Warning {
+            continue;
+        }
+        if has_missing_one_way_sections
+            && f.code == ADR_WARN_MISSING_SECTION
+            && (f.message.contains("Alternatives")
+                || f.message.contains("Consequences")
+                || f.message.contains("Steelman"))
+        {
+            continue;
+        }
+        out.push((f.code.clone(), f.message.clone()));
+        if out.len() >= MAX_CARD_HYGIENE_WARNINGS {
+            break;
+        }
+    }
+    out
+}
+
+fn check_staged_depends_on_cycles(
+    ws: &Path,
+    entries: &[PreStampStagedEntry],
+) -> Result<(), (ExitCode, String)> {
+    let mut graph_by_uid: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    let adr_dir = ws.join("docs").join("adr");
+    let mut workspace_files: Vec<(String, PathBuf)> = Vec::new();
+    match crate::commands::adr_registry_cmd::collect_md_recursive_nofollow(
+        &adr_dir,
+        &adr_dir,
+        false,
+        &mut workspace_files,
+    ) {
+        Ok(()) => {}
+        Err(cortex_core::AdrRegistryError::NotFound(_)) => {}
+        Err(cortex_core::AdrRegistryError::Tamper(msg)) => {
+            return Err((
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                format!("cortex adr stamp --staged blocked: POLICY_TAMPER_DETECTED: {msg}"),
+            ));
+        }
+        Err(_) => {}
+    }
+    for (rel_hint, path) in workspace_files {
+        let raw = match cortex_core::fs_safe::read_to_string_nofollow(
+            &path,
+            cortex_core::MAX_ADR_FILE_BYTES,
+        ) {
+            Ok(s) => s,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err((
+                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                    format!(
+                        "cortex adr stamp --staged blocked: POLICY_TAMPER_DETECTED: symlink rejected at `docs/adr/{rel_hint}`"
+                    ),
+                ));
+            }
+            Err(_) => continue,
+        };
+        let Ok(parsed) = parse_markdown_adr(&raw) else {
+            continue;
+        };
+        if parsed.frontmatter.depends_on.is_empty() {
+            continue;
+        }
+        let uid = parsed
+            .frontmatter
+            .uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| cortex_core::derive_canonical_adr_fallback_uid(&path));
+        graph_by_uid.insert(
+            uid.to_ascii_uppercase(),
+            (uid, format!("docs/adr/{rel_hint}"), parsed.frontmatter.depends_on),
+        );
+    }
+    for entry in entries {
+        graph_by_uid.insert(
+            entry.snapshot.uid.to_ascii_uppercase(),
+            (
+                entry.snapshot.uid.clone(),
+                entry.raw_item.relative_path.clone(),
+                entry.snapshot.depends_on.clone(),
+            ),
+        );
+    }
+    let nodes: Vec<(String, String, Vec<String>)> = graph_by_uid.into_values().collect();
+    for entry in entries {
+        if let Some((hint, chain)) =
+            cortex_core::find_depends_on_cycle_from(&nodes, &entry.snapshot.uid)
+        {
+            return Err((
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
+                format!(
+                    "cortex adr stamp --staged blocked by [{}]: {hint}: cyclic `depends_on:` chain detected ({})",
+                    cortex_core::ADR_ERR_DEPENDS_ON_CYCLE,
+                    chain.join(" -> ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Preflight all staged `.md` ADR files via `O_NOFOLLOW`, verifying Git index parity,
 /// `_cortex/adr.lock` quarantine, blocking `lint_local_adr_markdown` security/schema rules
 /// (run BEFORE snapshot parsing so bidi/injection tamper is never masked as usage error),
@@ -281,16 +408,7 @@ pub(crate) fn preflight_and_lint_staged_adrs(
             }
         }
         for f in &lint_report.findings {
-            if f.severity == AdrLintSeverity::Error
-                && matches!(
-                    f.code.as_str(),
-                    "ADR_SIZE_LIMIT_EXCEEDED"
-                        | "INVALID_FRONTMATTER"
-                        | cortex_core::ADR_ERR_INVALID_AMENDS_UID
-                        | cortex_core::ADR_ERR_SELF_AMENDMENT_FORBIDDEN
-                        | cortex_core::ADR_ERR_AMENDS_SUPERSEDES_CONFLICT
-                )
-            {
+            if f.severity == AdrLintSeverity::Error && is_blocking_adr_lint_code(&f.code) {
                 return Err((
                     ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
                     format!(
@@ -397,6 +515,10 @@ pub(crate) fn preflight_and_lint_staged_adrs(
         );
         let (missing_one_way_sections, has_steelman_section) =
             extract_missing_one_way_sections(&parsed.body, eff_rev);
+        let hygiene_warnings = collect_staged_hygiene_warnings(
+            &lint_report.findings,
+            !missing_one_way_sections.is_empty(),
+        );
 
         entries.push(PreStampStagedEntry {
             raw_item,
@@ -405,12 +527,14 @@ pub(crate) fn preflight_and_lint_staged_adrs(
             sensitivity_was_omitted: fm.sensitivity.is_none(),
             has_steelman_section,
             missing_one_way_sections,
+            hygiene_warnings,
             is_unchanged_team_denied: prior.is_unchanged_team_denied,
             has_modified_sealed_error,
             has_verified_team_approver: prior.has_verified_team_approver,
         });
     }
 
+    check_staged_depends_on_cycles(workspace_root, &entries)?;
     Ok(entries)
 }
 
@@ -458,6 +582,11 @@ fn emit_non_db_prestamp_warnings(entries: &[PreStampStagedEntry]) {
                 entry.raw_item.relative_path,
                 entry.missing_one_way_sections.join(", ")
             );
+        }
+        for (code, msg) in &entry.hygiene_warnings {
+            let (esc_code, _) = crate::tui::escape_for_terminal_review(code);
+            let (esc_msg, _) = crate::tui::escape_for_terminal_review(msg);
+            eprintln!("WARN [{esc_code}] {esc_msg}");
         }
     }
 }
@@ -842,5 +971,68 @@ mod tests {
         assert_eq!(code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
         assert!(msg.contains("VETOED_BY_MAINTAINER"), "{msg}");
         let _ = fs::remove_dir_all(&key_dir);
+    }
+
+    #[test]
+    fn preflight_populates_provisional_hygiene_warnings_and_blocks_unstaged_depends_on_cycle() {
+        let ws = TempWs::new("preflight-ba394f");
+        let now = "2026-12-26T12:00:00Z";
+
+        // 1. Oversized PROVISIONAL core body (> 8 KiB) populates `hygiene_warnings` non-blocking.
+        let big = format!(
+            "---\nuid: ADR-20261226-BIG001\ntitle: Big Draft\nepistemic_status: PROVISIONAL\nreversibility: one_way_door\nsensitivity: shareable\n---\n\n## Context\nCtx.\n\n## Decision\n{}\n\n## Alternatives Considered\nNone.\n\n## Consequences\nOk.\n\n## Steelman Coverage\nOk.\n",
+            "x".repeat(9000)
+        );
+        ws.stage("docs/adr/ADR-20261226-BIG001.md", &big);
+        let entries = preflight_and_lint_staged_adrs(ws.path(), None, None, now)
+            .expect("oversized draft warning must stay non-blocking");
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]
+                .hygiene_warnings
+                .iter()
+                .any(|(code, _)| code == cortex_core::ADR_WARN_BODY_SIZE_BLOAT),
+            "expected ADR_BODY_SIZE_BLOAT in PreStampStagedEntry.hygiene_warnings: {:?}",
+            entries[0].hygiene_warnings
+        );
+
+        // 2. Unstaged workspace ADR-B depends on ADR-A; staging only ADR-A depending on ADR-B
+        //    MUST fail closed pre-PIN with `ADR_DEPENDS_ON_CYCLE`!
+        let ws_cyc = TempWs::new("preflight-cyc");
+        fs::create_dir_all(ws_cyc.path().join("docs/adr")).unwrap();
+        fs::write(
+            ws_cyc.path().join("docs/adr/ADR-B.md"),
+            "---\nuid: ADR-B\ntitle: B\nepistemic_status: HUMAN_VERIFIED\nreversibility: one_way_door\nsensitivity: shareable\ndepends_on:\n  - ADR-A\n---\n\n## Context\nC\n## Decision\nD\n## Alternatives\nA\n## Consequences\nK\n## Steelman\nS\n",
+        )
+        .unwrap();
+        ws_cyc.stage(
+            "docs/adr/ADR-A.md",
+            "---\nuid: ADR-A\ntitle: A\nepistemic_status: PROVISIONAL\nreversibility: one_way_door\nsensitivity: shareable\ndepends_on:\n  - ADR-B\n---\n\n## Context\nC\n## Decision\nD\n## Alternatives\nA\n## Consequences\nK\n## Steelman\nS\n",
+        );
+        let (code, msg) = preflight_and_lint_staged_adrs(ws_cyc.path(), None, None, now)
+            .expect_err("cycle against unstaged workspace ADR must block pre-PIN");
+        assert_eq!(code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+        assert!(msg.contains(cortex_core::ADR_ERR_DEPENDS_ON_CYCLE), "{msg}");
+
+        // 3. Unrelated unstaged WIP cycle (`ADR-X <-> ADR-Y`) must NOT block a clean staged ADR.
+        let ws_unrel = TempWs::new("preflight-unrel-cyc");
+        fs::create_dir_all(ws_unrel.path().join("docs/adr/sub")).unwrap();
+        fs::write(
+            ws_unrel.path().join("docs/adr/sub/ADR-X.md"),
+            "---\nuid: ADR-X\ntitle: X\nepistemic_status: PROVISIONAL\ndepends_on:\n  - ADR-Y\n---\n\n## Context\nC\n## Decision\nD\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_unrel.path().join("docs/adr/sub/ADR-Y.md"),
+            "---\nuid: ADR-Y\ntitle: Y\nepistemic_status: PROVISIONAL\ndepends_on:\n  - ADR-X\n---\n\n## Context\nC\n## Decision\nD\n",
+        )
+        .unwrap();
+        ws_unrel.stage(
+            "docs/adr/ADR-CLEAN.md",
+            "---\nuid: ADR-CLEAN\ntitle: Clean\nepistemic_status: PROVISIONAL\nreversibility: two_way_door\nsensitivity: shareable\n---\n\n## Context\nC\n## Decision\nD\n## Alternatives Considered\nA\n## Consequences\nK\n",
+        );
+        let ok_clean = preflight_and_lint_staged_adrs(ws_unrel.path(), None, None, now)
+            .expect("unrelated unstaged cycle must not block a clean staged ADR");
+        assert_eq!(ok_clean.len(), 1);
     }
 }

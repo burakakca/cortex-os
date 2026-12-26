@@ -489,8 +489,62 @@ pub fn soft_deprecate_conflicts_with_between_in_tx(
     Ok(deprecated)
 }
 
-/// Soft-deprecate EVERY `ACTIVE` `CONFLICTS_WITH` edge incident to `node_uid` (as either
-/// `src_uid` or `dst_uid`, case-insensitively) inside `namespace`.
+/// Soft-deprecate EVERY `ACTIVE` `DEPENDS_ON` edge between `uid_a` and `uid_b` (either
+/// direction, case-insensitively) inside `namespace` to preserve `SUPERSEDES` precedence.
+pub fn soft_deprecate_depends_on_between_in_tx(
+    tx: &Connection,
+    namespace: &str,
+    uid_a: &str,
+    uid_b: &str,
+    now_iso: &str,
+    reason: &str,
+) -> rusqlite::Result<Vec<EdgeRecord>> {
+    if !sqlite_table_exists(tx, "edges")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT edge_id, valid_from
+         FROM edges
+         WHERE namespace = ?1
+           AND relation = 'DEPENDS_ON'
+           AND stage_status = 'ACTIVE'
+           AND (
+               (lower(src_uid) = lower(?2) AND lower(dst_uid) = lower(?3))
+               OR (lower(src_uid) = lower(?3) AND lower(dst_uid) = lower(?2))
+           )
+         ORDER BY wal_seq ASC, edge_id ASC",
+    )?;
+    let targets: Vec<(String, String)> = stmt
+        .query_map(params![namespace, uid_a, uid_b], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    let mut deprecated = Vec::with_capacity(targets.len());
+    for (edge_id, old_vf) in targets {
+        let next_vf = next_monotonic_iso(&old_vf, now_iso);
+        let updated = tx.execute(
+            "UPDATE edges
+             SET stage_status = 'DEPRECATED',
+                 valid_from = ?2,
+                 valid_until = ?2,
+                 change_reason = ?3,
+                 updated_at = ?4
+             WHERE edge_id = ?1 AND namespace = ?5 AND stage_status = 'ACTIVE'",
+            params![edge_id, next_vf, reason, now_iso, namespace],
+        )?;
+        if updated > 0
+            && let Some(rec) = get_edge_by_id(tx, &edge_id)?
+        {
+            deprecated.push(rec);
+        }
+    }
+    Ok(deprecated)
+}
+
+/// Soft-deprecate EVERY `ACTIVE` `CONFLICTS_WITH` or `DEPENDS_ON` edge incident to `node_uid`
+/// (as either `src_uid` or `dst_uid`, case-insensitively) inside `namespace`.
 pub fn soft_deprecate_conflicts_with_for_node_in_tx(
     tx: &Connection,
     namespace: &str,
@@ -505,7 +559,7 @@ pub fn soft_deprecate_conflicts_with_for_node_in_tx(
         "SELECT edge_id, valid_from
          FROM edges
          WHERE namespace = ?1
-           AND relation = 'CONFLICTS_WITH'
+           AND relation IN ('CONFLICTS_WITH', 'DEPENDS_ON')
            AND stage_status = 'ACTIVE'
            AND (lower(src_uid) = lower(?2) OR lower(dst_uid) = lower(?2))
          ORDER BY wal_seq ASC, edge_id ASC",
@@ -537,8 +591,8 @@ pub fn soft_deprecate_conflicts_with_for_node_in_tx(
     Ok(deprecated)
 }
 
-/// Unified retirement cascade helper: soft-deprecates BOTH incident `adr_amendments` AND
-/// incident `CONFLICTS_WITH` edges touching `node_uid` inside `namespace`.
+/// Unified retirement cascade helper: soft-deprecates incident `adr_amendments`,
+/// `CONFLICTS_WITH`, AND `DEPENDS_ON` edges touching `node_uid` inside `namespace`.
 pub fn soft_deprecate_incident_epistemic_links_for_node_in_tx(
     tx: &Connection,
     namespace: &str,

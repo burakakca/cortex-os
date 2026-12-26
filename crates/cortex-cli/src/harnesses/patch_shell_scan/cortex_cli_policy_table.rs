@@ -109,7 +109,7 @@ pub(crate) const READ_ONLY_SAFE_SPECS: &[ReadOnlyCliSpec] = &[
     ro(
         &["adr", "new-id"],
         JSON_HELP,
-        &[],
+        &["--template"],
         PositionalPolicy::None,
         false,
     ),
@@ -266,7 +266,8 @@ pub(crate) const MUTATING_FORBIDDEN_CLI_PATHS: &[&[&str]] = &[
     &["outbox", "list"],
     &["outbox", "resolve"],
     &["toolchain", "install"],
-    // Mutating leaves inside conditional parents (17)
+    // Mutating leaves inside conditional parents (18)
+    &["adr", "new"],
     &["adr", "stamp"],
     &["adr", "adopt"],
     &["adr", "revoke"],

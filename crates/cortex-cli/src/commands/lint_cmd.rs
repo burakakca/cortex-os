@@ -213,6 +213,7 @@ fn run_adr_domain(
     };
     let mut err_cnt = 0usize;
     let mut warn_cnt = 0usize;
+    let mut cycle_graph: Vec<(String, String, Vec<String>)> = Vec::new();
     for (hint, path) in &files {
         let rel_file = format!("docs/adr/{hint}");
         let bytes = read_adr_bytes_nofollow(path, MAX_ADR_FILE_BYTES).map_err(|e| {
@@ -224,6 +225,19 @@ fn run_adr_domain(
         })?;
         let raw = decode_adr_utf8_bounded(bytes, &rel_file)
             .map_err(|e| (CanonicalExitCode::ShallowRepoOrUsage, e.to_string()))?;
+        if let Ok(parsed) = cortex_core::parse_markdown_adr(&raw)
+            && !parsed.frontmatter.depends_on.is_empty()
+        {
+            let uid = parsed
+                .frontmatter
+                .uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| cortex_core::derive_canonical_adr_fallback_uid(path));
+            cycle_graph.push((uid, rel_file.clone(), parsed.frontmatter.depends_on));
+        }
         let rep = lint_local_adr_markdown(&raw, &rel_file, &ctx);
         for f in rep.findings {
             let sev = match f.severity {
@@ -246,6 +260,21 @@ fn run_adr_domain(
                 fix_hint: None,
             });
         }
+    }
+    for (_uid, file_hint, chain) in cortex_core::detect_depends_on_cycles(&cycle_graph) {
+        err_cnt += 1;
+        diagnostics.push(LintDiagnostic {
+            domain: "adr".to_string(),
+            severity: "error".to_string(),
+            code: cortex_core::ADR_ERR_DEPENDS_ON_CYCLE.to_string(),
+            file: file_hint.clone(),
+            line: Some(1),
+            message: format!(
+                "{file_hint}: cyclic `depends_on:` chain detected ({})",
+                chain.join(" -> ")
+            ),
+            fix_hint: None,
+        });
     }
 
     Ok((
