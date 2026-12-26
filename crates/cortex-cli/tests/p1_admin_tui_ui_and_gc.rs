@@ -20,7 +20,7 @@ use cortex_cli::serve::{AuthenticatedSession, CortexCoreBackend, DaemonConfig, D
 use cortex_cli::tui::run_tui_snapshot;
 use cortex_cli::tui::views::{render_interactive_frame, TuiAppState, TuiSnapshotPayload, TuiTab};
 use cortex_cli::ui::{
-    base64url_encode, save_webauthn_credentials_0600_nofollow, start_ui_server,
+    base64url_encode, format_ui_origin, save_webauthn_credentials_0600_nofollow, start_ui_server,
     validate_loopback_bind_addr, verify_webauthn_assertion, UiServerConfig, WEBAUTHN_FLAG_UP,
     WEBAUTHN_FLAG_UV, WebAuthnAssertionPayload, WebAuthnCredentialRecord,
 };
@@ -839,7 +839,10 @@ fn ui_http_security_guards_auth_scoping_redaction_and_real_p256_webauthn() {
     assert!(validate_loopback_bind_addr("0.0.0.0", 8080).is_err());
     assert!(validate_loopback_bind_addr("192.168.1.10", 8080).is_err());
     assert!(validate_loopback_bind_addr("example.com", 8080).is_err());
+    assert!(validate_loopback_bind_addr("127.0.0.2", 8080).is_err());
     assert!(validate_loopback_bind_addr("127.0.0.1", 0).is_ok());
+    let v6_addr = validate_loopback_bind_addr("::1", 7733).expect("ipv6 loopback");
+    assert_eq!(format_ui_origin(v6_addr), "http://[::1]:7733");
 
     let root = make_temp_dir("ui");
     let (ws, cortex_db, engine) = setup_workspace_and_engine(&root);
@@ -960,30 +963,111 @@ fn ui_http_security_guards_auth_scoping_redaction_and_real_p256_webauthn() {
         let addr = handle.bound_addr;
         let port = addr.port();
         let csrf = handle.csrf_token.clone();
+        let boot_nonce = handle.bootstrap_nonce.clone();
+        assert_ne!(csrf, boot_nonce);
 
         // 1. DNS rebinding Host rejection & duplicate header 400
         assert_eq!(send_raw_http(addr, b"GET / HTTP/1.1\r\nHost: evil.example:8080\r\n\r\n").await.0, 403);
         let dup_hdr = format!("GET /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         assert_eq!(send_raw_http(addr, dup_hdr.as_bytes()).await.0, 400);
 
-        // 2. Security headers, zero CSRF leak, and zero sessionStorage in /app.js
+        // 2. Security headers (incl. COOP), GET Sec-Fetch-Site isolation, zero CSRF/nonce leak, and zero Web Storage in /app.js
         let req_root = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         let (st_ok, head_ok, body_ok) = send_raw_http(addr, req_root.as_bytes()).await;
         assert_eq!(st_ok, 200);
         assert!(head_ok.contains("X-Frame-Options: DENY"));
         assert!(head_ok.contains("X-Content-Type-Options: nosniff"));
         assert!(head_ok.contains("Cross-Origin-Resource-Policy: same-origin"));
+        assert!(head_ok.contains("Cross-Origin-Opener-Policy: same-origin"));
         assert!(head_ok.contains("Referrer-Policy: no-referrer"));
         assert!(head_ok.contains("Content-Security-Policy: default-src 'self'"));
+        assert!(!head_ok.contains("Access-Control-Allow-"));
         assert!(!body_ok.contains(&csrf), "CSRF token must never appear in HTML");
+        assert!(!body_ok.contains(&boot_nonce), "bootstrap nonce must never appear in HTML");
 
-        let req_js = format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let cross_site_root = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n");
+        assert_eq!(send_raw_http(addr, cross_site_root.as_bytes()).await.0, 403);
+        let none_js = format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: none\r\n\r\n");
+        assert_eq!(send_raw_http(addr, none_js.as_bytes()).await.0, 403);
+
+        let req_js = format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n\r\n");
         let (st_js, _, body_js) = send_raw_http(addr, req_js.as_bytes()).await;
         assert_eq!(st_js, 200);
         assert!(!body_js.contains("sessionStorage"), "APP_JS must never store CSRF in sessionStorage");
+        assert!(!body_js.contains("localStorage"), "APP_JS must never store CSRF in localStorage");
+        assert!(!body_js.contains("window.prompt"), "APP_JS must not use window.prompt");
+        assert!(!body_js.contains(&csrf));
+        assert!(!body_js.contains(&boot_nonce));
 
-        // 3. `#9`: Unauthenticated GET /api/* MUST return 401/403!
-        for route in ["/api/nodes", "/api/overview", "/api/hitl", "/api/events", "/api/audit"] {
+        // 2b. Single-use POST /api/auth/bootstrap contract (`ADR-20261226-64B33E`):
+        //     non-POST / query-string / pre-store guards fail closed WITHOUT burning valid nonce.
+        let opt_boot = format!("OPTIONS /api/auth/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let (st_opt, head_opt, _) = send_raw_http(addr, opt_boot.as_bytes()).await;
+        assert_eq!(st_opt, 401);
+        assert!(!head_opt.contains("Access-Control-Allow-"));
+
+        let get_boot_noauth = format!("GET /api/auth/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        assert_eq!(send_raw_http(addr, get_boot_noauth.as_bytes()).await.0, 401);
+        let get_boot_bad = format!("GET /api/auth/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: wrong\r\n\r\n");
+        assert_eq!(send_raw_http(addr, get_boot_bad.as_bytes()).await.0, 403);
+        let get_boot_auth = format!("GET /api/auth/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n");
+        assert_eq!(send_raw_http(addr, get_boot_auth.as_bytes()).await.0, 405);
+
+        let boot_body = serde_json::json!({ "nonce": boot_nonce }).to_string();
+        let query_boot = format!(
+            "POST /api/auth/bootstrap?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{boot_body}",
+            boot_body.len()
+        );
+        assert_eq!(send_raw_http(addr, query_boot.as_bytes()).await.0, 401);
+
+        let cross_alias = format!(
+            "POST /api/auth/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{boot_body}",
+            boot_body.len()
+        );
+        assert_eq!(send_raw_http(addr, cross_alias.as_bytes()).await.0, 403);
+
+        let bad_ct = format!(
+            "POST /api/auth/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{boot_body}",
+            boot_body.len()
+        );
+        assert_eq!(send_raw_http(addr, bad_ct.as_bytes()).await.0, 415);
+
+        let upper_body = serde_json::json!({ "nonce": boot_nonce.to_ascii_uppercase() }).to_string();
+        let upper_req = format!(
+            "POST /api/auth/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{upper_body}",
+            upper_body.len()
+        );
+        assert_eq!(send_raw_http(addr, upper_req.as_bytes()).await.0, 400);
+
+        // Valid single-use exchange succeeds once and immediately burns the nonce!
+        let valid_boot = format!(
+            "POST /api/auth/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{boot_body}",
+            boot_body.len()
+        );
+        let (st_boot, head_boot, resp_boot) = send_raw_http(addr, valid_boot.as_bytes()).await;
+        assert_eq!(st_boot, 200, "valid bootstrap failed: {resp_boot}");
+        assert!(head_boot.contains("Cache-Control: no-store"));
+        let boot_val: serde_json::Value = serde_json::from_str(&resp_boot).unwrap();
+        assert_eq!(boot_val["csrf_token"], csrf);
+
+        // Immediate replay fails closed with 403 BOOTSTRAP_NONCE_INVALID.
+        let (st_replay, _, resp_replay) = send_raw_http(addr, valid_boot.as_bytes()).await;
+        assert_eq!(st_replay, 403);
+        assert!(resp_replay.contains("BOOTSTRAP_NONCE_INVALID"));
+
+        // 3. Unauthenticated GET /api/* MUST return 401/403!
+        for route in [
+            "/api/nodes",
+            "/api/overview",
+            "/api/hitl",
+            "/api/events",
+            "/api/audit",
+            "/api/grants",
+            "/api/shadow",
+            "/api/adr-health",
+            "/api/policy",
+            "/api/webauthn/credentials",
+        ] {
             let req = format!("GET {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
             let (st, _, _) = send_raw_http(addr, req.as_bytes()).await;
             assert_eq!(st, 401, "unauthenticated GET {route} must return 401");
@@ -991,6 +1075,37 @@ fn ui_http_security_guards_auth_scoping_redaction_and_real_p256_webauthn() {
             let bad_req = format!("GET {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: wrong\r\n\r\n");
             assert_eq!(send_raw_http(addr, bad_req.as_bytes()).await.0, 403);
         }
+
+        // 3b. Verify new authenticated tabs enforce H12 redaction & omit secrets/PEM keys.
+        let wa_creds_req = format!(
+            "GET /api/webauthn/credentials HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+        );
+        let (st_wa, _, body_wa) = send_raw_http(addr, wa_creds_req.as_bytes()).await;
+        assert_eq!(st_wa, 200, "webauthn creds failed: {body_wa}");
+        assert!(body_wa.contains("cred-p256-1"));
+        assert!(!body_wa.contains("BEGIN PUBLIC KEY"), "PEM pubkey must not leak");
+        assert!(!body_wa.contains("sign_count"), "sign_count must not leak");
+
+        let policy_req = format!(
+            "GET /api/policy HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+        );
+        let (st_pol, _, body_pol) = send_raw_http(addr, policy_req.as_bytes()).await;
+        assert_eq!(st_pol, 200, "policy route failed: {body_pol}");
+        assert!(body_pol.contains("\"local_endpoint_verified\":false"));
+
+        let adr_health_req = format!(
+            "GET /api/adr-health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+        );
+        let (st_ah, _, body_ah) = send_raw_http(addr, adr_health_req.as_bytes()).await;
+        assert_eq!(st_ah, 200, "adr-health route failed: {body_ah}");
+        assert!(body_ah.contains("\"summary\""));
+
+        let shadow_req = format!(
+            "GET /api/shadow HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+        );
+        let (st_sh, _, body_sh) = send_raw_http(addr, shadow_req.as_bytes()).await;
+        assert_eq!(st_sh, 200, "shadow route failed: {body_sh}");
+        assert!(body_sh.contains("\"redacted\":true"));
 
         // 4. `#9`: Authenticated GET /api/nodes scopes to proj:test AND redacts local_only bodies!
         let auth_nodes_req = format!(

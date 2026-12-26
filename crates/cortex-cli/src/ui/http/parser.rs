@@ -17,7 +17,7 @@ pub const HTTP_TOTAL_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 pub const STRICT_CSP_HEADER: &str =
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
 
-pub(crate) async fn tcp_write_all(stream: &TcpStream, mut buf: &[u8]) -> io::Result<()> {
+pub(super) async fn tcp_write_all(stream: &TcpStream, mut buf: &[u8]) -> io::Result<()> {
     while !buf.is_empty() {
         stream.writable().await?;
         match stream.try_write(buf) {
@@ -41,7 +41,7 @@ async fn tcp_read_some(stream: &TcpStream, buf: &mut [u8]) -> io::Result<usize> 
     }
 }
 
-pub(crate) async fn write_http_response(
+pub(super) async fn write_http_response(
     stream: &mut TcpStream,
     status_code: u16,
     reason: &str,
@@ -56,6 +56,7 @@ pub(crate) async fn write_http_response(
          X-Frame-Options: DENY\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\n\
          Referrer-Policy: no-referrer\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
@@ -65,12 +66,12 @@ pub(crate) async fn write_http_response(
     let _ = tcp_write_all(stream, body).await;
 }
 
-pub(crate) fn json_err(code: &str, message: &str) -> Vec<u8> {
+pub(super) fn json_err(code: &str, message: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "error": code, "message": message }))
         .unwrap_or_else(|_| b"{\"error\":\"INTERNAL\"}".to_vec())
 }
 
-pub(crate) async fn write_json_err(
+pub(super) async fn write_json_err(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -91,7 +92,7 @@ async fn async_write_all<W: AsyncWrite + Unpin>(stream: &mut W, mut buf: &[u8]) 
     poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await
 }
 
-pub(crate) async fn write_json_err_async<W: AsyncWrite + Unpin>(
+pub(super) async fn write_json_err_async<W: AsyncWrite + Unpin>(
     stream: &mut W,
     status: u16,
     reason: &str,
@@ -107,6 +108,7 @@ pub(crate) async fn write_json_err_async<W: AsyncWrite + Unpin>(
          X-Frame-Options: DENY\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\n\
          Referrer-Policy: no-referrer\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
@@ -128,7 +130,7 @@ fn has_bare_lf_or_cr(bytes: &[u8]) -> bool {
 type ParsedHeaderBlock = (String, String, HashMap<String, String>, usize);
 type HttpReject = (u16, &'static str, &'static str);
 
-pub(crate) fn parse_http_request_head(
+pub(super) fn parse_http_request_head(
     head_bytes: &[u8],
     header_end: usize,
 ) -> Result<ParsedHeaderBlock, HttpReject> {
@@ -194,7 +196,7 @@ pub(crate) fn parse_http_request_head(
     Ok((method.to_string(), target.to_string(), headers, content_len))
 }
 
-pub(crate) async fn read_bounded_http_request(
+pub(super) async fn read_bounded_http_request(
     stream: &mut TcpStream,
 ) -> Result<(String, String, HashMap<String, String>, Vec<u8>), (u16, &'static str, &'static str)> {
     let deadline = Instant::now() + HTTP_TOTAL_REQUEST_DEADLINE;
@@ -239,7 +241,7 @@ pub(crate) async fn read_bounded_http_request(
     Ok((method, target, headers, buf[header_end..header_end + content_len].to_vec()))
 }
 
-pub(crate) fn is_allowed_host(host_hdr: Option<&str>, port: u16) -> bool {
+pub(super) fn is_allowed_host(host_hdr: Option<&str>, port: u16) -> bool {
     host_hdr.map(str::trim).is_some_and(|h| {
         let low = h.to_ascii_lowercase();
         low == format!("127.0.0.1:{port}")
@@ -248,7 +250,7 @@ pub(crate) fn is_allowed_host(host_hdr: Option<&str>, port: u16) -> bool {
     })
 }
 
-pub(crate) fn is_allowed_origin(origin_hdr: Option<&str>, port: u16) -> bool {
+pub(super) fn is_allowed_origin(origin_hdr: Option<&str>, port: u16) -> bool {
     origin_hdr.map(str::trim).is_some_and(|o| {
         let low = o.to_ascii_lowercase();
         low == format!("http://127.0.0.1:{port}")
@@ -257,7 +259,66 @@ pub(crate) fn is_allowed_origin(origin_hdr: Option<&str>, port: u16) -> bool {
     })
 }
 
-pub(crate) fn extract_api_token(headers: &HashMap<String, String>) -> Option<&str> {
+/// Exact-authority loopback `Origin` check matching the request's verified `Host` header
+/// (rejecting cross-alias mismatches such as `Host: 127.0.0.1:<port>` + `Origin: http://localhost:<port>`).
+pub(super) fn is_exact_matching_origin(
+    host_hdr: Option<&str>,
+    origin_hdr: Option<&str>,
+    port: u16,
+) -> bool {
+    if !is_allowed_host(host_hdr, port) || !is_allowed_origin(origin_hdr, port) {
+        return false;
+    }
+    let Some(host_low) = host_hdr.map(|h| h.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    let Some(origin_low) = origin_hdr.map(|o| o.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    origin_low == format!("http://{host_low}")
+}
+
+/// Validate optional `Referer` against the request's verified loopback `Host`.
+/// Absent `Referer` is permitted because `GET /` emits `Referrer-Policy: no-referrer`;
+/// any present `Referer` (including empty) must equal `http://<host>` or start with `http://<host>/`.
+pub(super) fn is_allowed_optional_referer(
+    host_hdr: Option<&str>,
+    referer_hdr: Option<&str>,
+    port: u16,
+) -> bool {
+    let Some(raw_ref) = referer_hdr else {
+        return true;
+    };
+    if !is_allowed_host(host_hdr, port) {
+        return false;
+    }
+    let Some(host_low) = host_hdr.map(|h| h.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    let ref_low = raw_ref.trim().to_ascii_lowercase();
+    let expected = format!("http://{host_low}");
+    ref_low == expected || ref_low.starts_with(&format!("{expected}/"))
+}
+
+/// Validate optional `Sec-Fetch-Site` header. Absent is allowed (non-browser/legacy clients);
+/// when present, accepts strictly `"same-origin"` (and `"none"` only when `allow_none` is true).
+pub(super) fn is_allowed_sec_fetch_site(hdr: Option<&str>, allow_none: bool) -> bool {
+    let Some(raw) = hdr else {
+        return true;
+    };
+    let low = raw.trim().to_ascii_lowercase();
+    low == "same-origin" || (allow_none && low == "none")
+}
+
+/// Validate `Content-Type` media-type essence equals `application/json` (ignoring optional
+/// `; charset=...` parameters and rejecting prefix spoofs such as `application/json-patch`).
+pub(super) fn is_exact_json_content_type(hdr: Option<&str>) -> bool {
+    hdr.and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .is_some_and(|essence| essence.eq_ignore_ascii_case("application/json"))
+}
+
+pub(super) fn extract_api_token(headers: &HashMap<String, String>) -> Option<&str> {
     if let Some(tok) = headers.get("x-cortex-csrf").map(String::as_str).filter(|s| !s.is_empty()) {
         return Some(tok);
     }

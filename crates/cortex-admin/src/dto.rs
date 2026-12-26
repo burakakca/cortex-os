@@ -139,6 +139,19 @@ pub struct AdminEntityRevisionItem {
     pub archived_at: String,
 }
 
+/// Strictly sanitized read-only shadow buffer candidate record (omits `first_session_id`,
+/// `last_session_id`, and `embedding_q8`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminShadowCandidateItem {
+    pub candidate_id: String,
+    pub hit_count: i64,
+    pub verified: bool,
+    pub decision_score: f64,
+    pub expires_at: String,
+    pub updated_at: String,
+    pub excerpt: String,
+}
+
 pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> anyhow::Result<String> {
     read_to_string_nofollow(path, max_bytes).map_err(Into::into)
 }

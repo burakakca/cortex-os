@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 use super::{E5_MODEL_ID, Host};
+use crate::fmt::{Badge, OutputMode, render_aligned_table};
+use crate::tui::escape_for_terminal_review;
 use cortex_core::Sensitivity;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -108,13 +110,16 @@ impl Outcome {
         json!({ "scip": self.scip_label(), "e5": self.model_label() })
     }
 
-    /// Summary and next-step lines for human output.
+    /// Summary and next-step lines for plain / non-TTY human output (`ADR-20261224-1C58C2` §6).
     pub(crate) fn summary_lines(&self) -> Vec<String> {
-        let mut lines = vec![format!(
-            "  full-power: scip={} e5={}",
-            self.scip_label(),
-            self.model_label()
-        )];
+        let scip = escape_for_terminal_review(&self.scip_label()).0;
+        let model = escape_for_terminal_review(&self.model_label()).0;
+        let mut lines = vec![format!("  full-power: scip={scip} e5={model}")];
+        self.append_next_step_lines(&mut lines);
+        lines
+    }
+
+    fn append_next_step_lines(&self, lines: &mut Vec<String>) {
         if self.scip == ScipOutcome::Written {
             lines.push(
                 "  next: run `cortex scip index` so cloud agents can see code symbols.".into(),
@@ -136,7 +141,109 @@ impl Outcome {
                     .into(),
             );
         }
+    }
+
+    fn scip_table_row(&self, mode: &OutputMode) -> Vec<String> {
+        let (badge, state_styled, detail) = match &self.scip {
+            ScipOutcome::Written => (
+                mode.badge(Badge::Ok),
+                mode.green(&format!("{:<9}", "written")),
+                "scip_sensitivity: shareable written to _genesis/constitution.yaml".to_string(),
+            ),
+            ScipOutcome::Kept(v) => (
+                mode.badge(Badge::Ok),
+                mode.cyan(&format!("{:<9}", "kept")),
+                format!("existing explicit scip_sensitivity: {}", v.as_str()),
+            ),
+            ScipOutcome::Declined => (
+                mode.badge(Badge::Skipped),
+                mode.dim(&format!("{:<9}", "declined")),
+                "remained unset (default local_only)".to_string(),
+            ),
+            ScipOutcome::Approved => (
+                mode.badge(Badge::Skipped),
+                mode.dim(&format!("{:<9}", "skipped")),
+                "not applied".to_string(),
+            ),
+            ScipOutcome::Skipped(r) => (
+                mode.badge(Badge::Skipped),
+                mode.dim(&format!("{:<9}", "skipped")),
+                escape_for_terminal_review(r).0,
+            ),
+        };
+        vec!["SCIP ceiling".to_string(), format!("{badge} {state_styled}"), detail]
+    }
+
+    fn model_table_row(&self, mode: &OutputMode) -> Vec<String> {
+        let (badge, state_styled, detail) = match &self.model {
+            ModelOutcome::Installed => (
+                mode.badge(Badge::Ok),
+                mode.green(&format!("{:<9}", "installed")),
+                format!("pinned {E5_MODEL_ID} weights verified and installed"),
+            ),
+            ModelOutcome::Present => (
+                mode.badge(Badge::Ok),
+                mode.cyan(&format!("{:<9}", "present")),
+                format!("{E5_MODEL_ID} weights already present"),
+            ),
+            ModelOutcome::Declined => (
+                mode.badge(Badge::Skipped),
+                mode.dim(&format!("{:<9}", "declined")),
+                "skipped neural model download".to_string(),
+            ),
+            ModelOutcome::Pending => (
+                mode.badge(Badge::Skipped),
+                mode.dim(&format!("{:<9}", "skipped")),
+                "not run".to_string(),
+            ),
+            ModelOutcome::Failed(r) => (
+                mode.badge(Badge::Warn),
+                mode.yellow(&format!("{:<9}", "failed")),
+                escape_for_terminal_review(r).0,
+            ),
+            ModelOutcome::Skipped(r) => (
+                mode.badge(Badge::Skipped),
+                mode.dim(&format!("{:<9}", "skipped")),
+                escape_for_terminal_review(r).0,
+            ),
+        };
+        vec![
+            "Neural embedder".to_string(),
+            format!("{badge} {state_styled}"),
+            detail,
+        ]
+    }
+
+    /// Render the Full-Power Setup summary adapting cleanly to TTY vs. plain/piped output:
+    /// - Plain/non-TTY preserves exact `ADR-20261224-1C58C2` §6 single-line parity with 0 ANSI.
+    /// - Interactive TTY renders an aligned enabled/skipped summary table plus next steps.
+    pub(crate) fn render_summary(&self, mode: &OutputMode) -> Vec<String> {
+        if !mode.rich {
+            return self.summary_lines();
+        }
+        let scip = escape_for_terminal_review(&self.scip_label()).0;
+        let model = escape_for_terminal_review(&self.model_label()).0;
+        let mut lines = vec![
+            format!("  {}", mode.section_header("Full-Power Setup")),
+            format!(
+                "  {}",
+                mode.dim(&format!("full-power: scip={scip} e5={model}"))
+            ),
+        ];
+        let rows = vec![self.scip_table_row(mode), self.model_table_row(mode)];
+        let table = render_aligned_table(&["COMPONENT", "STATE", "DETAIL"], &rows, mode);
+        for row_line in table.lines() {
+            lines.push(format!("    {row_line}"));
+        }
+        self.append_next_step_lines(&mut lines);
         lines
+    }
+
+    pub(crate) fn print_summary(&self) {
+        let mode = OutputMode::detect_stdout();
+        for line in self.render_summary(&mode) {
+            println!("{line}");
+        }
     }
 }
 

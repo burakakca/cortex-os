@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 pub mod assets;
+mod assets_js;
 pub mod http;
 pub mod webauthn;
 
 pub use http::{
-    start_ui_server, validate_loopback_bind_addr, MAX_ACTIVE_UI_CONNECTIONS,
-    MAX_HTTP_REQUEST_BYTES, STRICT_CSP_HEADER, UiServerConfig, UiServerHandle,
+    BOOTSTRAP_NONCE_MAX_FAILURES, BOOTSTRAP_NONCE_TTL_SECS, MAX_ACTIVE_UI_CONNECTIONS,
+    MAX_HTTP_REQUEST_BYTES, STRICT_CSP_HEADER, UiServerConfig, UiServerHandle, format_ui_origin,
+    start_ui_server, validate_loopback_bind_addr,
 };
 #[cfg(test)]
 pub use webauthn::{sign_test_webauthn_assertion, TEST_WEBAUTHN_PUBKEY_PREFIX};

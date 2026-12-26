@@ -3,7 +3,12 @@
 #![forbid(unsafe_code)]
 
 use super::parser::{write_http_response, write_json_err};
+use super::routes_extra::{
+    handle_get_adr_health, handle_get_grants, handle_get_policy, handle_get_shadow,
+    handle_get_webauthn_credentials,
+};
 use super::{get_or_open_backend, UiSharedState};
+use crate::ipc::current_euid;
 use crate::serve::rpc_admin::{
     handle_promote_challenge_with_backend, handle_promote_commit_with_backend,
     handle_promote_reject_with_backend, PromoteCallerContext, PromoteChallengeRequest,
@@ -82,24 +87,63 @@ pub(crate) async fn handle_get_route(stream: &mut TcpStream, path: &str, shared:
         .await;
         return;
     }
-    let store = match AdminReadStore::open(
+    match path {
+        "/api/grants" => {
+            handle_get_grants(stream, shared).await;
+            return;
+        }
+        "/api/adr-health" => {
+            handle_get_adr_health(stream, shared).await;
+            return;
+        }
+        "/api/policy" => {
+            handle_get_policy(stream, shared).await;
+            return;
+        }
+        "/api/webauthn/credentials" => {
+            handle_get_webauthn_credentials(stream, shared).await;
+            return;
+        }
+        _ => {}
+    }
+    // Reject unknown routes (such as unauthenticated browser `GET /favicon.ico`) BEFORE touching
+    // SQLite so unknown paths never trigger DB opens or leak filesystem error strings.
+    if !matches!(
+        path,
+        "/api/shadow"
+            | "/api/overview"
+            | "/api/hitl"
+            | "/api/nodes"
+            | "/api/rules"
+            | "/api/events"
+            | "/api/finops"
+    ) {
+        write_json_err(stream, 404, "Not Found", "NOT_FOUND", "unknown route").await;
+        return;
+    }
+    let store = match AdminReadStore::open_wal_safe(
         &shared.config.cortex_db_path,
         shared.config.events_db_path.as_deref(),
         Some(&shared.config.workspace_root),
+        current_euid(),
+        false,
     ) {
         Ok(s) => s,
         Err(e) => {
-            write_json_err(
-                stream,
-                500,
-                "Internal Server Error",
-                "ADMIN_STORE_ERROR",
-                &e.to_string(),
-            )
-            .await;
+            let msg = e.to_string();
+            let (st, reason, code) = if msg.contains("POLICY_TAMPER_DETECTED") {
+                (403, "Forbidden", "POLICY_TAMPER_DETECTED")
+            } else {
+                (500, "Internal Server Error", "ADMIN_STORE_ERROR")
+            };
+            write_json_err(stream, st, reason, code, &msg).await;
             return;
         }
     };
+    if path == "/api/shadow" {
+        handle_get_shadow(stream, &store, shared).await;
+        return;
+    }
     let ns = Some(shared.authorized_namespace.as_str());
     let redact_local = !shared.config.local_endpoint_verified;
     let json_res: anyhow::Result<Vec<u8>> = match path {

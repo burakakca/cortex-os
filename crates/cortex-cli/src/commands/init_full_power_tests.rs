@@ -671,6 +671,39 @@ fn model_phase_and_summary_report_final_states_only() {
             .join("\n")
             .contains("--sensitivity shareable")
     );
+
+    // Non-TTY / plain mode keeps exact single-line parity with zero ANSI escapes.
+    let plain_mode = crate::fmt::OutputMode::plain();
+    let plain_rendered = done.render_summary(&plain_mode);
+    assert_eq!(plain_rendered, done.summary_lines());
+    assert!(!plain_rendered.join("\n").contains('\x1b'));
+
+    // Rich TTY mode renders aligned summary table, escapes untrusted ANSI in reasons,
+    // and respects NO_COLOR=1 with zero ANSI escapes.
+    let poisoned = Outcome::new(
+        ScipOutcome::Skipped("locked\x1b[31mred\x1b[0m".into()),
+        ModelOutcome::Failed("offline\x1b]0;osc\x07".into()),
+    );
+    let tty_color = crate::fmt::OutputMode::detect_from(
+        true,
+        100,
+        None,
+        Some("xterm-256color"),
+        None,
+        None,
+    );
+    let rich_out = poisoned.render_summary(&tty_color).join("\n");
+    assert!(rich_out.contains("COMPONENT") && rich_out.contains("SCIP ceiling"));
+    assert!(rich_out.contains("Neural embedder"));
+    assert!(rich_out.contains("locked<U+001B>[31mred<U+001B>[0m"), "{rich_out}");
+    assert!(rich_out.contains("offline<U+001B>]0;osc<U+0007>"), "{rich_out}");
+    assert!(!rich_out.contains("\x1b[31m"));
+    assert!(!rich_out.as_bytes().contains(&0x07));
+
+    let tty_no_color = crate::fmt::OutputMode::detect_from(true, 100, Some("1"), None, None, None);
+    let no_color_out = done.render_summary(&tty_no_color).join("\n");
+    assert!(no_color_out.contains("COMPONENT") && no_color_out.contains("SCIP ceiling"));
+    assert!(!no_color_out.contains('\x1b'), "NO_COLOR=1 must emit 0 ANSI bytes");
 }
 
 fn init_args(ws: &Path, ch: &Path) -> InitArgs {

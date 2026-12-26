@@ -110,7 +110,7 @@ pub enum Commands {
     Spec(SpecArgs),
     /// Generate non-root SCIP devcontainer templates (`cortex devcontainer init`).
     Devcontainer(DevcontainerArgs),
-    /// Interactive 4-tab terminal dashboard and HITL approval TUI (`cortex tui`).
+    /// Interactive 6-tab terminal governance console and HITL approval TUI (`cortex tui`).
     Tui(TuiArgs),
     /// Loopback-only embedded web admin console with WebAuthn / TTY PIN (`cortex ui`).
     Ui(UiArgs),

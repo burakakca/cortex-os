@@ -38,7 +38,7 @@ pub mod hooks_ext;
 pub(crate) mod hooks_payload;
 pub(crate) mod hooks_stop;
 pub mod inbox_cmd;
-mod inbox_scan;
+pub(crate) mod inbox_scan;
 pub mod init_bootstrap;
 pub mod init_cmd;
 mod init_full_power;

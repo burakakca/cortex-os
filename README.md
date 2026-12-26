@@ -90,7 +90,7 @@ Your codebase, SQLite memory, and SCIP symbol graphs stay on your workstation an
 ## Documentation
 
 - **[Product Introduction & Getting Started](docs/product-overview-and-getting-started.md):** Tool comparison matrix, Greenfield/Brownfield onboarding, OSS contributor mode, and FAQ.
-- **[Documentation Index & Sealed ADR Registry](docs/README.md):** Full reading order, single-source-of-truth ownership table, and canonical `ADR-0001..ADR-20261226-DEAFC9` index.
+- **[Documentation Index & Sealed ADR Registry](docs/README.md):** Full reading order, single-source-of-truth ownership table, and canonical `ADR-0001..ADR-20261226-64B33E` index.
 - **[Features & Full CLI Reference](docs/features-and-cli-guide.md):** Complete CLI subcommand and flag reference (all 46 commands, grouped 5-section `--help`), runtime capability tiers, exit codes, and MCP tools/prompts.
 - **[Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md):** Harness layouts, GitHub Actions CI setup, SCIP sandboxes, `orchestrate`, `cortex service`, `DOC-01..DOC-14`, and troubleshooting.
 - **[Team & Multi-Discipline Governance](docs/team-and-multi-discipline-governance.md):** Enforcement vs. personal cognitive planes, `policy.lock.json`, maintainer RBAC/vetoes, and multi-sig ADRs.

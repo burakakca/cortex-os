@@ -919,9 +919,7 @@ pub(crate) fn run_init_with_template_and_host(
             );
         }
         if let Some(ref prepared) = full_power {
-            for line in prepared.outcome.summary_lines() {
-                println!("{line}");
-            }
+            prepared.outcome.print_summary();
         }
     }
     ExitCode::from(EXIT_OK)

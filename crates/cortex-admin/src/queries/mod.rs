@@ -3,17 +3,24 @@
 #![forbid(unsafe_code)]
 
 mod events;
+mod shadow;
 
 use events::sqlite_table_exists;
 pub use crate::dto::{
     AdminEntityRevisionItem, AdminFinOpsReport, AdminGovernanceEventItem, AdminNodeItem,
-    AdminOverviewSnapshot, AdminPendingHitlItem, AdminRuleItem, AdminViolationHeatmapRow,
+    AdminOverviewSnapshot, AdminPendingHitlItem, AdminRuleItem, AdminShadowCandidateItem,
+    AdminViolationHeatmapRow,
 };
 use crate::dto::{count_workspace_adrs, list_rules_nofollow};
 use anyhow::Context;
+use cortex_core::adr_health::{
+    OpenRoOutcome, is_os_sandbox_eperm_io, open_sqlite_readonly_wal_safe,
+};
 use rusqlite::{params, Connection, OpenFlags};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -56,6 +63,35 @@ impl AdminReadStore {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e).context("failed inspecting events.sqlite path"),
             },
+            None => None,
+        };
+
+        Ok(Self {
+            cortex_conn: Mutex::new(cortex_conn),
+            events_conn,
+            workspace_root: workspace_root.map(Path::to_path_buf),
+        })
+    }
+
+    /// Open `cortex.sqlite` (mandatory) and optional `events.sqlite` using `open_sqlite_readonly_wal_safe`
+    /// with full parent/leaf/`-wal`/`-shm`/`-journal` symlink and EUID verification.
+    ///
+    /// When `allow_shm_create` is `false`, strictly zero `-shm` sidecar files are created on disk
+    /// and hot `-journal` rollback files fail closed instead of opening under `?mode=ro&immutable=1`.
+    pub fn open_wal_safe(
+        cortex_db: &Path,
+        events_db: Option<&Path>,
+        workspace_root: Option<&Path>,
+        expected_euid: u32,
+        allow_shm_create: bool,
+    ) -> anyhow::Result<Self> {
+        let cortex_conn =
+            open_readonly_wal_safe_checked(cortex_db, expected_euid, allow_shm_create, true)?
+                .ok_or_else(|| anyhow::anyhow!("cortex.sqlite not found at {}", cortex_db.display()))?;
+
+        let events_conn = match events_db {
+            Some(ep) => open_readonly_wal_safe_checked(ep, expected_euid, allow_shm_create, false)?
+                .map(Mutex::new),
             None => None,
         };
 
@@ -612,6 +648,174 @@ fn pending_hitl_has_v5_columns(conn: &Connection) -> rusqlite::Result<bool> {
         }
     }
     Ok(has_sup && has_rel)
+}
+
+fn inspect_sidecar_tamper(path: &Path, expected_euid: u32) -> anyhow::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if is_os_sandbox_eperm_io(&e) => {
+            anyhow::bail!("SANDBOX_EPERM inspecting `{}`: {e}", path.display())
+        }
+        Err(e) => anyhow::bail!(
+            "POLICY_TAMPER_DETECTED: failed inspecting `{}`: {e}",
+            path.display()
+        ),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                anyhow::bail!(
+                    "POLICY_TAMPER_DETECTED: `{}` must be a regular non-symlink file",
+                    path.display()
+                );
+            }
+            if meta.uid() != expected_euid {
+                anyhow::bail!(
+                    "POLICY_TAMPER_DETECTED: EUID mismatch on `{}` (expected {expected_euid}, got {})",
+                    path.display(),
+                    meta.uid()
+                );
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn validate_ancestors_nofollow(db_path: &Path, required: bool) -> anyhow::Result<Option<PathBuf>> {
+    let raw_bytes = db_path.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty()
+        || raw_bytes.contains(&0)
+        || db_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!(
+            "POLICY_TAMPER_DETECTED: unsafe SQLite path `{}`",
+            db_path.display()
+        );
+    }
+    let abs = if db_path.is_absolute() {
+        db_path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| {
+            if is_os_sandbox_eperm_io(&e) {
+                anyhow::anyhow!("SANDBOX_EPERM resolving cwd: {e}")
+            } else {
+                anyhow::anyhow!(
+                    "POLICY_TAMPER_DETECTED: failed resolving cwd for `{}`: {e}",
+                    db_path.display()
+                )
+            }
+        })?;
+        cwd.join(db_path)
+    };
+
+    let Some(parent_dir) = abs.parent() else {
+        return Ok(Some(abs));
+    };
+    let mut acc = PathBuf::new();
+    for comp in parent_dir.components() {
+        acc.push(comp.as_os_str());
+        if matches!(
+            comp,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&acc) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_os_sandbox_eperm_io(&e) => {
+                if !required {
+                    return Ok(None);
+                }
+                anyhow::bail!("SANDBOX_EPERM inspecting `{}`: {e}", acc.display());
+            }
+            Err(e) => {
+                anyhow::bail!(
+                    "POLICY_TAMPER_DETECTED: failed inspecting `{}`: {e}",
+                    acc.display()
+                );
+            }
+            Ok(pm) => {
+                let is_macos_root =
+                    pm.file_type().is_symlink() && cortex_core::fs_safe::is_macos_os_root_symlink(&acc);
+                if (!is_macos_root && pm.file_type().is_symlink())
+                    || (!is_macos_root && !pm.is_dir())
+                    || (is_macos_root && !acc.is_dir())
+                {
+                    anyhow::bail!(
+                        "POLICY_TAMPER_DETECTED: SQLite ancestor `{}` must be a real non-symlink directory",
+                        acc.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(Some(abs))
+}
+
+fn open_readonly_wal_safe_checked(
+    db_path: &Path,
+    expected_euid: u32,
+    allow_shm_create: bool,
+    required: bool,
+) -> anyhow::Result<Option<Connection>> {
+    // Reject empty/NUL/`..` paths and any symlinked ancestor directory before inspecting
+    // `-journal` so `POLICY_TAMPER_DETECTED` always preempts unreadable hot-journal verdicts.
+    let Some(abs_db) = validate_ancestors_nofollow(db_path, required)? else {
+        return Ok(None);
+    };
+
+    // Check `<db>`, `-wal`, and `-shm` tamper before `-journal` so tamper always preempts `64`/`77`.
+    let mut wal_os = OsString::from(abs_db.as_os_str());
+    wal_os.push("-wal");
+    let mut shm_os = OsString::from(abs_db.as_os_str());
+    shm_os.push("-shm");
+    let mut journal_os = OsString::from(abs_db.as_os_str());
+    journal_os.push("-journal");
+
+    for target in [abs_db.as_path(), Path::new(&wal_os), Path::new(&shm_os)] {
+        if let Err(err) = inspect_sidecar_tamper(target, expected_euid) {
+            if !required && err.to_string().contains("SANDBOX_EPERM") {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    }
+    match inspect_sidecar_tamper(Path::new(&journal_os), expected_euid) {
+        Ok(true) if !allow_shm_create => {
+            if !required {
+                return Ok(None);
+            }
+            anyhow::bail!(
+                "hot rollback journal `{}` present; refusing immutable read — recover via `cortex serve`",
+                Path::new(&journal_os).display()
+            );
+        }
+        Ok(_) => {}
+        Err(err) if !required && err.to_string().contains("SANDBOX_EPERM") => return Ok(None),
+        Err(err) => return Err(err),
+    }
+
+    match open_sqlite_readonly_wal_safe(&abs_db, expected_euid, allow_shm_create) {
+        OpenRoOutcome::Opened(conn) => Ok(Some(conn)),
+        OpenRoOutcome::Absent => Ok(None),
+        OpenRoOutcome::Tamper(msg) => anyhow::bail!("{msg}"),
+        OpenRoOutcome::SandboxRestricted(msg) => {
+            if !required {
+                Ok(None)
+            } else {
+                anyhow::bail!("SANDBOX_EPERM: {msg}")
+            }
+        }
+        OpenRoOutcome::Unreadable(msg) => {
+            if !required {
+                Ok(None)
+            } else {
+                anyhow::bail!("{msg}")
+            }
+        }
+    }
 }
 
 fn open_readonly_sqlite(path: &Path) -> rusqlite::Result<Connection> {

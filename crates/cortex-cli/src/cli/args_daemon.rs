@@ -302,7 +302,7 @@ pub struct TuiArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct UiArgs {
-    /// Loopback bind address (`127.0.0.1` or `::1`).
+    /// Loopback bind address (`127.0.0.1`, `localhost`, or `::1`).
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
     /// Local TCP port for the embedded web console.

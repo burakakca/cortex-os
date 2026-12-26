@@ -4,28 +4,33 @@
 
 #![forbid(unsafe_code)]
 
+mod bootstrap;
 mod parser;
 mod routes;
+mod routes_extra;
 
+pub use bootstrap::{BOOTSTRAP_NONCE_MAX_FAILURES, BOOTSTRAP_NONCE_TTL_SECS};
 pub use parser::{MAX_HTTP_REQUEST_BYTES, STRICT_CSP_HEADER};
 
+use crate::commands::common::{compute_workspace_namespace_readonly, try_resolve_cortex_home_dir};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
-use crate::ipc::{constant_time_eq, workspace_namespace_from_token_path};
+use crate::ipc::constant_time_eq;
 use crate::serve::rpc_admin::{has_controlling_tty, PromoteChallengeStore};
 use crate::serve::CortexCoreBackend;
+use bootstrap::{BootstrapNonceStore, handle_bootstrap_post};
 use parser::{
-    extract_api_token, is_allowed_host, is_allowed_origin, read_bounded_http_request,
-    write_json_err, write_json_err_async,
+    extract_api_token, is_allowed_host, is_allowed_origin, is_allowed_sec_fetch_site,
+    read_bounded_http_request, write_json_err, write_json_err_async,
 };
 use routes::{handle_get_route, handle_post_route};
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWrite;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -101,6 +106,7 @@ pub struct UiServerConfig {
 pub struct UiServerHandle {
     pub bound_addr: SocketAddr,
     pub csrf_token: String,
+    pub bootstrap_nonce: String,
     pub shutdown: Arc<AtomicBool>,
     join_handle: tokio::task::JoinHandle<()>,
 }
@@ -119,26 +125,37 @@ pub(crate) struct UiSharedState {
     pub(crate) config: UiServerConfig,
     pub(crate) bound_port: u16,
     pub(crate) csrf_token: String,
+    pub(crate) bootstrap: BootstrapNonceStore,
     pub(crate) authorized_namespace: String,
     pub(crate) has_controlling_tty: bool,
     pub(crate) challenges: PromoteChallengeStore,
     backend_slot: Mutex<Option<Arc<CortexCoreBackend>>>,
 }
 
-/// Validate that `host` is strictly loopback (`127.0.0.1`, `localhost`, or `::1`) and return `SocketAddr`.
+/// Format an HTTP origin for a bound loopback socket address, bracketing IPv6 addresses (`[::1]`).
+pub fn format_ui_origin(addr: SocketAddr) -> String {
+    match addr.ip() {
+        IpAddr::V4(ip) => format!("http://{ip}:{}", addr.port()),
+        IpAddr::V6(ip) => format!("http://[{ip}]:{}", addr.port()),
+    }
+}
+
+/// Validate that `host` is strictly `127.0.0.1`, `localhost`, or `::1` / `[::1]` and return `SocketAddr`.
+/// Rejects non-canonical `127.0.0.2..127.255.255.254` addresses so bound addresses stay aligned
+/// with `Host`/`Origin` allowlists and printed URLs (`ADR-20261226-64B33E`).
 pub fn validate_loopback_bind_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
     let trimmed = host.trim();
     if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" {
         return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
-    let bare = trimmed
+    let bare_v6 = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    if let Ok(ip) = bare.parse::<IpAddr>()
-        && ip.is_loopback()
+    if let Ok(ip) = bare_v6.parse::<Ipv6Addr>()
+        && ip == Ipv6Addr::LOCALHOST
     {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(SocketAddr::new(IpAddr::V6(ip), port));
     }
     Err(format!(
         "refusing non-loopback UI bind host '{host}'; only 127.0.0.1 / localhost / ::1 are permitted"
@@ -170,19 +187,7 @@ fn resolve_ui_authorized_namespace(config: &UiServerConfig) -> String {
     {
         return ns.to_string();
     }
-    if let Ok((_root, tok_path)) =
-        cortex_core::ipc_auth::resolve_cortex_git_token_path(&config.workspace_root)
-        && let Ok(ns) = workspace_namespace_from_token_path(&tok_path)
-    {
-        return ns;
-    }
-    let canon = fs::canonicalize(&config.workspace_root)
-        .unwrap_or_else(|_| config.workspace_root.clone());
-    let mut h = blake3::Hasher::new();
-    h.update(b"cortex-ws-fallback-v3.3:");
-    h.update(canon.to_string_lossy().as_bytes());
-    let hex = h.finalize().to_hex();
-    format!("ws:{}", &hex.as_str()[..32])
+    compute_workspace_namespace_readonly(&config.workspace_root)
 }
 
 pub async fn start_ui_server(
@@ -199,10 +204,22 @@ pub async fn start_ui_server(
         .map_err(|e| format!("failed reading UI local_addr: {e}"))?;
     let csrf_token =
         generate_csrf_token_256_hex().map_err(|e| format!("failed generating CSRF token: {e}"))?;
+    let mut bootstrap_nonce = generate_csrf_token_256_hex()
+        .map_err(|e| format!("failed generating bootstrap nonce: {e}"))?;
+    if constant_time_eq(bootstrap_nonce.as_bytes(), csrf_token.as_bytes()) {
+        bootstrap_nonce = generate_csrf_token_256_hex()
+            .map_err(|e| format!("failed regenerating distinct bootstrap nonce: {e}"))?;
+    }
     let authorized_namespace = resolve_ui_authorized_namespace(&config);
 
-    // Print the 256-bit CSRF bootstrap token ONLY to operator stdout (never in HTTP responses).
-    println!("Cortex UI listening on http://127.0.0.1:{}", bound_addr.port());
+    // Print listening origin, single-use 60s fragment bootstrap URL, and fallback CSRF token ONLY
+    // to operator stdout (never embedded in HTML/JS; never spawned in external browser argv).
+    let origin = format_ui_origin(bound_addr);
+    println!("Cortex UI listening on {origin}");
+    println!(
+        "Cortex UI One-Time Login URL (expires in {}s, burned on first use): {origin}/#bootstrap={bootstrap_nonce}",
+        BOOTSTRAP_NONCE_TTL_SECS
+    );
     println!("Cortex UI CSRF Token (X-Cortex-CSRF): {csrf_token}");
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -210,6 +227,7 @@ pub async fn start_ui_server(
         config,
         bound_port: bound_addr.port(),
         csrf_token: csrf_token.clone(),
+        bootstrap: BootstrapNonceStore::new(bootstrap_nonce.clone(), Instant::now()),
         authorized_namespace,
         has_controlling_tty: has_controlling_tty(),
         challenges: PromoteChallengeStore::new(),
@@ -255,6 +273,7 @@ pub async fn start_ui_server(
     Ok(UiServerHandle {
         bound_addr,
         csrf_token,
+        bootstrap_nonce,
         shutdown,
         join_handle,
     })
@@ -265,15 +284,21 @@ pub(crate) fn get_or_open_backend(shared: &UiSharedState) -> Result<Arc<CortexCo
     if let Some(ref b) = *guard {
         return Ok(Arc::clone(b));
     }
-    let parent = shared
-        .config
-        .cortex_db_path
+    let abs_db = if shared.config.cortex_db_path.is_absolute() {
+        shared.config.cortex_db_path.clone()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed resolving cwd for cortex.sqlite: {e}"))?
+            .join(&shared.config.cortex_db_path)
+    };
+    let parent = abs_db
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .ok_or("cortex.sqlite missing parent")?;
-    let cortex_home = crate::commands::common::resolve_cortex_home_dir();
+    let cortex_home = try_resolve_cortex_home_dir().unwrap_or_else(|_| parent.to_path_buf());
     let engine = CortexCoreBackend::open_daemon_engine(
         &cortex_home,
-        &shared.config.cortex_db_path,
+        &abs_db,
         Some(&parent.join("cortex_code.sqlite")),
         Some(&parent.join("snapshot.bin")),
         Some(&parent.join("snapshot.key")),
@@ -297,7 +322,9 @@ async fn handle_http_connection(mut stream: TcpStream, shared: Arc<UiSharedState
         return;
     }
     let path = target.split('?').next().unwrap_or("/");
-    if path.starts_with("/api/") {
+    let is_bootstrap_post = method == "POST" && target == "/api/auth/bootstrap";
+
+    if path.starts_with("/api/") && !is_bootstrap_post {
         match extract_api_token(&headers) {
             None => {
                 write_json_err(
@@ -319,6 +346,22 @@ async fn handle_http_connection(mut stream: TcpStream, shared: Arc<UiSharedState
         }
     }
 
+    if is_bootstrap_post {
+        handle_bootstrap_post(&mut stream, &headers, &body, &shared).await;
+        return;
+    }
+    if path == "/api/auth/bootstrap" {
+        write_json_err(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "METHOD_NOT_ALLOWED",
+            "POST only",
+        )
+        .await;
+        return;
+    }
+
     if method == "POST" {
         if !is_allowed_origin(headers.get("origin").map(String::as_str), shared.bound_port) {
             write_json_err(&mut stream, 403, "Forbidden", "FORBIDDEN_ORIGIN", "Origin header rejected")
@@ -331,6 +374,29 @@ async fn handle_http_connection(mut stream: TcpStream, shared: Arc<UiSharedState
         }
         handle_post_route(&mut stream, path, &body, &shared).await;
     } else if method == "GET" {
+        let fetch_site = headers.get("sec-fetch-site").map(String::as_str);
+        if path == "/" && !is_allowed_sec_fetch_site(fetch_site, true) {
+            write_json_err(
+                &mut stream,
+                403,
+                "Forbidden",
+                "FORBIDDEN_FETCH_SITE",
+                "Sec-Fetch-Site header rejected",
+            )
+            .await;
+            return;
+        }
+        if path == "/app.js" && !is_allowed_sec_fetch_site(fetch_site, false) {
+            write_json_err(
+                &mut stream,
+                403,
+                "Forbidden",
+                "FORBIDDEN_FETCH_SITE",
+                "Sec-Fetch-Site header rejected",
+            )
+            .await;
+            return;
+        }
         handle_get_route(&mut stream, path, &shared).await;
     } else {
         write_json_err(&mut stream, 405, "Method Not Allowed", "METHOD_NOT_ALLOWED", "GET/POST only")
@@ -342,6 +408,7 @@ async fn handle_http_connection(mut stream: TcpStream, shared: Arc<UiSharedState
 mod tests {
     use super::*;
     use parser::tcp_write_all;
+    use std::fs;
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -400,6 +467,33 @@ mod tests {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    #[test]
+    fn loopback_bind_ipv6_origin_and_spa_asset_invariants() {
+        assert!(validate_loopback_bind_addr("127.0.0.1", 7733).is_ok());
+        assert!(validate_loopback_bind_addr("localhost", 7733).is_ok());
+        assert!(validate_loopback_bind_addr("::1", 7733).is_ok());
+        assert!(validate_loopback_bind_addr("[::1]", 7733).is_ok());
+        assert!(validate_loopback_bind_addr("[127.0.0.1]", 7733).is_err());
+        assert!(
+            validate_loopback_bind_addr("127.0.0.2", 7733).is_err(),
+            "non-canonical 127.0.0.2 must be rejected"
+        );
+        assert!(validate_loopback_bind_addr("0.0.0.0", 7733).is_err());
+
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7733);
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 7733);
+        assert_eq!(format_ui_origin(v4), "http://127.0.0.1:7733");
+        assert_eq!(format_ui_origin(v6), "http://[::1]:7733");
+
+        let js = crate::ui::assets::APP_JS;
+        assert!(!js.contains("window.prompt"), "APP_JS must never use window.prompt");
+        assert!(!js.contains("innerHTML"), "APP_JS must render strictly via textContent");
+        assert!(!js.contains("sessionStorage"), "APP_JS must not reference sessionStorage");
+        assert!(!js.contains("localStorage"), "APP_JS must not reference localStorage");
+        assert!(js.contains("/api/auth/bootstrap"), "APP_JS must exchange #bootstrap= nonce");
+        assert!(js.contains("navigator.credentials.get"), "APP_JS must wire WebAuthn passkeys");
     }
 
     #[test]
