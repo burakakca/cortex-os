@@ -155,7 +155,7 @@ fn cli_governance_binds_workspace_namespace_and_enforces_maintainer_quorum() {
     let out = run_pty(&["adr", "adopt", &adopt.node.uid, "--workspace", &empty, "--db", &dbs], None);
     assert_eq!(exit_of(&out), tamper());
     let out = run_pty(
-        &["adr", "revoke", &owd.node.uid, "--reason", "x", "--workspace", &empty, "--db", &dbs],
+        &["adr", "review", &owd.node.uid, "--deprecate", "--reason", "x", "--workspace", &empty, "--db", &dbs],
         None,
     );
     assert_eq!(exit_of(&out), tamper());
@@ -214,18 +214,6 @@ fn cli_governance_binds_workspace_namespace_and_enforces_maintainer_quorum() {
     }
     assert_eq!(node_state(&db, &allrev.node.uid).0, EpistemicStatus::Provisional);
 
-    // Quorum (negative): `adr revoke` stages a PENDING DEPRECATE instead of deprecating.
-    let out = run_pty(
-        &["adr", "revoke", &owd.node.uid, "--reason", "unilateral", "--workspace", &secure, "--db", &dbs, "--json"],
-        None,
-    );
-    assert_eq!(exit_of(&out), ExitCode::from(EXIT_OK), "{}", String::from_utf8_lossy(&out.stderr));
-    let v: Value = serde_json::from_slice(&out.stdout).expect("revoke json");
-    assert_eq!(v["status"], "quorum_pending");
-    assert_eq!(v["required_quorum"], 2);
-    assert_eq!(mutation_status(&db, v["mutation_id"].as_str().expect("mid")), "PENDING");
-    assert_eq!(node_state(&db, &owd.node.uid).1, StageStatus::Active);
-
     // Quorum (negative): `decide --reversibility one_way_door` cannot bypass a 2-of-N registry.
     let out = run_pty(
         &["decide", "--uid", "DEC-V36-OWD", "--title", "OWD", "--body", "B", "--reversibility", "one_way_door",
@@ -252,6 +240,35 @@ fn cli_governance_binds_workspace_namespace_and_enforces_maintainer_quorum() {
         assert_eq!(v["status"], expect);
     }
     assert_eq!(node_state(&db, &owd.node.uid).0, EpistemicStatus::HumanVerified);
+
+    // Quorum (negative): `adr review --deprecate` on a SQLite-only `HUMAN_VERIFIED` node under
+    // 2-of-N quorum stages a `PENDING` `DEPRECATE` mutation instead of deprecating unilaterally.
+    let out = run_pty(
+        &[
+            "adr",
+            "review",
+            &owd.node.uid,
+            "--deprecate",
+            "--reason",
+            "unilateral",
+            "--signer",
+            "alice",
+            "--sign-key",
+            &alice_key,
+            "--workspace",
+            &secure,
+            "--db",
+            &dbs,
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(exit_of(&out), ExitCode::from(EXIT_OK), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).expect("review stage json");
+    assert_eq!(v["status"], "quorum_pending");
+    assert_eq!(v["required_quorum"], 2);
+    assert_eq!(mutation_status(&db, v["mutation_id"].as_str().expect("mid")), "PENDING");
+    assert_eq!(node_state(&db, &owd.node.uid).1, StageStatus::Active);
 
     // Decide (positive): a workspace without maintainers.toml still records decisions.
     let out = run_pty(

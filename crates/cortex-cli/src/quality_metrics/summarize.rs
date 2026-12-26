@@ -669,7 +669,7 @@ pub(crate) fn summarize_metrics_file_nofollow_with_limit(
         advisories.push(format!(
             "0 MCP tool calls recorded across {non_skipped} non-skipped PreInvocation recalls \
              (normal for routine two_way_door hook-only sessions; if MCP tools are expected, \
-             check IDE MCP connection or run `cortex doctor` / `cortex bootstrap --pin-bin`)"
+             check IDE MCP connection or run `cortex doctor` / `cortex init --target <harness> --pin-bin`)"
         ));
     }
 

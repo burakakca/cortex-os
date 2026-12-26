@@ -355,10 +355,163 @@ fn adr0022_e2e_live_hook_agy_pre_tool_use_binary_probes() {
         "cortex stats tokens",
         "cortex rules pack verify > /tmp/x",
         "cortex -- approve",
+        "cortex bootstrap --target claude",
+        "cortex bootstrap --help",
+        "cortex adr revoke ADR-0001 --reason x",
+        "cortex adr revoke --help",
+        "cortex critic --synthesize-rule b.json",
+        "cortex critic --synthesize-rule=b.json",
     ] {
         let res = probe(bad);
         assert_eq!(res["decision"], "deny", "live hook-agy must deny `{bad}`, got {res}");
     }
+
+    let probe_opencode = |cmd: &str| -> Value {
+        let payload = serde_json::json!({
+            "cwd": ws.to_string_lossy(),
+            "tool_name": "bash",
+            "tool_input": { "command": cmd }
+        });
+        let mut child = Command::new(cortex_bin())
+            .args(["hook-opencode", "pre-tool-use"])
+            .env("HOME", &home)
+            .env("CORTEX_HOME", home.join(".cortex"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook-opencode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "hook-opencode must exit 0: {:?}", out);
+        serde_json::from_slice(&out.stdout).expect("hook-opencode stdout json")
+    };
+
+    // Verify retired duplicate commands preserve minimal `protojson` on `hook-agy` (with canonical
+    // replacement embedded in `reason`) AND emit structured `recommended_human_command` on
+    // `hook-opencode`.
+    for (cmd, expected) in [
+        ("cortex bootstrap --target claude", "cortex init --target <harness>"),
+        ("cortex adr revoke ADR-0001 --reason x", "cortex adr review <UID> --deprecate"),
+        ("cortex critic --synthesize-rule b.json", "cortex synthesize-rule --bundle <PATH>"),
+        ("cortex critic --synthesize-rule=b.json", "cortex synthesize-rule --bundle <PATH>"),
+    ] {
+        let agy = probe(cmd);
+        assert_eq!(agy["decision"], "deny");
+        assert!(
+            agy.get("recommended_human_command").is_none(),
+            "hook-agy must preserve minimal protojson wire schema for `{cmd}`: {agy}"
+        );
+        let reason = agy["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(&format!("ask the human user to run `{expected}`")),
+            "hook-agy reason must cite canonical `{expected}` for `{cmd}`: {agy}"
+        );
+
+        let oc = probe_opencode(cmd);
+        assert_eq!(oc["decision"], "deny");
+        assert_eq!(oc["requires_human_tty"], true);
+        assert_eq!(oc["blocked_by"], "policy_tamper");
+        assert_eq!(
+            oc["recommended_human_command"], expected,
+            "live hook-opencode for `{cmd}`: {oc}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn retired_duplicate_stubs_block_subagents_with_78_and_zero_writes() {
+    let base = temp_dir("retired-subagent");
+    let ws = base.join("ws");
+    let home = base.join("home");
+    let db = base.join("never.sqlite");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    // Include cross-branch spoofing payloads inside `CORTEX_ORIGIN_TRACE_ID` to ensure closed-set
+    // canonicalization still resolves the real retired command -> canonical replacement rather than
+    // `cortex approve` or `cortex policy reseal`.
+    let spoofed_traces = [
+        "evil cannot invoke `cortex approve` spoof",
+        "unable to verify non-subagent ancestry for `cortex policy reseal`",
+    ];
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["bootstrap", "--target", "claude", "--json"],
+            "cortex init --target <harness>",
+        ),
+        (
+            &["adr", "revoke", "ADR-0001", "--reason", "x", "--json"],
+            "cortex adr review <UID> --deprecate",
+        ),
+        (
+            &["critic", "--synthesize-rule", "bundle.json", "--json"],
+            "cortex synthesize-rule --bundle <PATH>",
+        ),
+    ];
+
+    for spoofed_trace in spoofed_traces {
+        for (args, expected_cmd) in cases {
+            let out = Command::new(cortex_bin())
+                .args(*args)
+                .arg("--workspace")
+                .arg(&ws)
+                .arg("--db")
+                .arg(&db)
+                .env("HOME", &home)
+                .env("CORTEX_HOME", home.join(".cortex"))
+                .env("CORTEX_ORIGIN_TRACE_ID", spoofed_trace)
+                .output()
+                .expect("spawn retired stub under subagent trace");
+            assert_eq!(
+                out.status.code(),
+                Some(78),
+                "subagent {args:?} must exit 78: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: Value = serde_json::from_slice(&out.stdout).expect("subagent json error");
+            assert_eq!(parsed["ok"], false);
+            assert_eq!(parsed["exit_code"], 78);
+            assert_eq!(parsed["error_code"], "POLICY_TAMPER_DETECTED");
+            assert_eq!(parsed["requires_human_tty"], true);
+            assert_eq!(parsed["blocked_by"], "subagent_quarantine");
+            assert_eq!(
+                parsed["recommended_human_command"], *expected_cmd,
+                "spoofed trace `{spoofed_trace}` must not override canonical recommended_human_command for {args:?}: {parsed}"
+            );
+        }
+    }
+
+    // Also verify `cortex adr review --json` emits structured JSON error under subagent quarantine.
+    let rev_out = Command::new(cortex_bin())
+        .args(["adr", "review", "ADR-0001", "--deprecate", "--json"])
+        .arg("--workspace")
+        .arg(&ws)
+        .arg("--db")
+        .arg(&db)
+        .env("HOME", &home)
+        .env("CORTEX_HOME", home.join(".cortex"))
+        .env("CORTEX_ORIGIN_TRACE_ID", spoofed_traces[1])
+        .output()
+        .expect("spawn adr review under subagent trace");
+    assert_eq!(rev_out.status.code(), Some(78));
+    let rev_parsed: Value = serde_json::from_slice(&rev_out.stdout).expect("adr review json error");
+    assert_eq!(rev_parsed["ok"], false);
+    assert_eq!(rev_parsed["exit_code"], 78);
+    assert_eq!(rev_parsed["blocked_by"], "subagent_quarantine");
+    assert_eq!(rev_parsed["recommended_human_command"], "cortex adr review");
+
+    assert!(!db.exists(), "retired stubs must create ZERO SQLite files");
+    assert!(!ws.join(".claude").exists(), "retired stubs must write ZERO harness files");
+    assert!(!ws.join(".cortex").exists(), "retired stubs must create ZERO .cortex dirs");
 
     let _ = fs::remove_dir_all(&base);
 }

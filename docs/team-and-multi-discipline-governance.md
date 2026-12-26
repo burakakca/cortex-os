@@ -381,7 +381,7 @@ axioms:
 
 #### Key Operational Invariants
 
-- **Axiom Drift Sync (`sync_constitution_axioms_into_store`):** On `cortex init` / `cortex bootstrap --db` (and constitution reloads), CORTEX-OS idempotently seeds and synchronizes every entry in `constitution.axioms` into `cortex.sqlite` and `RcuIndex` as `NodeType::Axiom` / `EpistemicStatus::Constitutional`. If `title` (`Constitutional Axiom <id> (weight=<w>)`), `body`, `reversibility`, `review_horizon_days`, or `epistemic_status` changed in `_genesis/constitution.yaml`, it applies an atomic `SAVEPOINT` update backed by a `MODIFY_CONSTITUTIONAL` `constitution_sync` anchor; unchanged axioms are a zero-write no-op.
+- **Axiom Drift Sync (`sync_constitution_axioms_into_store`):** On `cortex init` / `cortex init --target <harness> --db` (and constitution reloads), CORTEX-OS idempotently seeds and synchronizes every entry in `constitution.axioms` into `cortex.sqlite` and `RcuIndex` as `NodeType::Axiom` / `EpistemicStatus::Constitutional`. If `title` (`Constitutional Axiom <id> (weight=<w>)`), `body`, `reversibility`, `review_horizon_days`, or `epistemic_status` changed in `_genesis/constitution.yaml`, it applies an atomic `SAVEPOINT` update backed by a `MODIFY_CONSTITUTIONAL` `constitution_sync` anchor; unchanged axioms are a zero-write no-op.
 - **Namespace Security (BOLA Defense):** `project_id` is informational only. The daemon's `authorized_namespace` (`ws:<32-hex>`) is derived strictly from `<common_git_dir>/cortex/ws_cap.token` (or canonical non-git root digest) during UDS `HELLO`.
 - **SCIP Egress Sensitivity Ceiling (`scip_sensitivity`, `ADR-0013`):** Optional top-level `scip_sensitivity` (`local_only` | `shareable` | `public`) defaults fail-closed to `local_only` when omitted (and omits `None` from `Constitution::canonical_blake3()`, preserving existing digests). Because `_genesis/constitution.yaml` is Tier-1 `NON_GRANTABLE_INVARIANT` and sealed by `policy.lock.json` `constitution_blake3`, agents cannot alter it; whenever `policy.lock.json` locks `egress_mode: "strictly_local"`, the effective SCIP ceiling is unconditionally overridden to `local_only`. CLI `--sensitivity` may only tighten (`requested >= repo_ceiling`), never relax, and reverting `scip_sensitivity` back to `local_only` (or removing the key) revokes `cloud_llm` SCIP reads immediately on the next daemon RPC.
 - **Optional `preset` Archetype Tag & Hardened Atomic Writer (`ADR-0024`):** Optional top-level `preset` (`"web-saas"` | `"systems-security"` | `"library-sdk"` | `"data-ml"` | `"minimal"`, canonical `kebab-case`) is omitted when `None` so `Constitution::default_profile().canonical_blake3()` stays 100% byte-identical and `cortex upgrade` (`KeyManagedConstitution`) never injects an unsolicited `preset:` key into existing workspaces. `Constitution::write_to_workspace_nofollow` enforces `O_NOFOLLOW | O_NONBLOCK`, `create_new` CSPRNG atomic rename, full ancestor symlink-chain checks, and EUID ownership verification.
@@ -841,7 +841,7 @@ cortex adr supersede ADR-0005 --by ADR-0010 \
   --signer alice-sec \
   --sign-key ~/.ssh/alice_ed25519
 
-# 6. Approve or cryptographically veto a pending SQLite HITL mutation (`cortex_teach_rule` / `adr adopt` / `adr revoke`)
+# 6. Approve or cryptographically veto a pending SQLite HITL mutation (`cortex_teach_rule` / `adr adopt` / `adr review --deprecate`)
 cortex approve HITL-TEACH-0123456789ab \
   --reviewer alice-sec \
   --sign-key ~/.ssh/alice_ed25519 \

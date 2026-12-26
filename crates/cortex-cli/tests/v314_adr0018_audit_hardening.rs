@@ -442,33 +442,40 @@ fn audit_h1_h2_h3_downgrade_guard_harness_json_allowlists_and_pin_bin_inheritanc
     )
     .expect("legitimate pinned third-party MCP server must pass Category B validation");
 
-    // H3: Partial-target `cortex bootstrap --target claude` inherits `pin_bin` from `local_prefs.json`,
+    // H3: Partial-target `cortex init --target claude` inherits `pin_bin` from `local_prefs.json`,
     //     and `--no-pin-bin` clears it back to PATH-resolved `"cortex"`!
     let pinned_bin = make_executable_dummy_bin(&root.join("host-bin"), "cortex");
     write_local_prefs_nofollow(&ws_canon, &ch_canon, Some(&pinned_bin)).expect("write local_prefs");
     let out_inherit = Command::new(cortex_bin())
-        .args(["bootstrap", "--target", "claude", "--workspace"])
+        .args(["init", "--target", "claude", "--no-full-power", "--workspace"])
         .arg(&ws_canon)
         .arg("--cortex-home")
         .arg(&ch_canon)
         .env("CORTEX_HOME", &ch_canon)
         .output()
-        .expect("bootstrap claude inheriting pin_bin");
+        .expect("init claude inheriting pin_bin");
     assert_eq!(out_inherit.status.code(), Some(EXIT_OK as i32));
     let claude_after_inherit = fs::read_to_string(ws_canon.join(".claude/settings.json")).unwrap();
     assert!(
         claude_after_inherit.contains(&pinned_bin.to_string_lossy().to_string()),
-        "partial-target bootstrap MUST inherit verified local_prefs.json pin_bin"
+        "partial-target init MUST inherit verified local_prefs.json pin_bin"
     );
 
     let out_clear = Command::new(cortex_bin())
-        .args(["bootstrap", "--target", "claude", "--no-pin-bin", "--workspace"])
+        .args([
+            "init",
+            "--target",
+            "claude",
+            "--no-full-power",
+            "--no-pin-bin",
+            "--workspace",
+        ])
         .arg(&ws_canon)
         .arg("--cortex-home")
         .arg(&ch_canon)
         .env("CORTEX_HOME", &ch_canon)
         .output()
-        .expect("bootstrap claude --no-pin-bin");
+        .expect("init claude --no-pin-bin");
     assert_eq!(out_clear.status.code(), Some(EXIT_OK as i32));
     let prefs_cleared = load_local_prefs_nofollow(&ws_canon, &ch_canon).unwrap().unwrap();
     assert_eq!(prefs_cleared.pin_bin, None, "--no-pin-bin must clear local_prefs.json pin_bin");

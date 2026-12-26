@@ -11,7 +11,7 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
-pub use policy::{globs_overlap, maintainer_scope_covers_target};
+pub use policy::{globs_overlap, is_malformed_scope_glob, maintainer_scope_covers_target};
 pub use sigs::{
     AdrSignedMetadata, adr_frontmatter_bound_digest, canonical_adr_signing_payload,
     canonical_adr_veto_signing_payload, canonical_hitl_reject_signing_payload,

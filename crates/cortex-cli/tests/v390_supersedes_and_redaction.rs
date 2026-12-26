@@ -533,7 +533,7 @@ fn cli_adr_revoke_parses_optional_superseded_by_flag_and_stays_agent_blocked() {
             .as_ref()
             .expect("parsed adr command")
             .init_policy(),
-        CommandInitPolicy::LazyStatefulAllowed
+        CommandInitPolicy::StatelessZeroDb
     );
     match parsed_with.command {
         Some(Commands::Adr(adr)) => match adr.action {
@@ -544,8 +544,8 @@ fn cli_adr_revoke_parses_optional_superseded_by_flag_and_stays_agent_blocked() {
                 json,
                 ..
             } => {
-                assert_eq!(uid, "ADR-OLD");
-                assert_eq!(reason, "replaced by newer contract");
+                assert_eq!(uid.as_deref(), Some("ADR-OLD"));
+                assert_eq!(reason.as_deref(), Some("replaced by newer contract"));
                 assert_eq!(superseded_by.as_deref(), Some("ADR-NEW"));
                 assert!(json);
             }
@@ -571,7 +571,7 @@ fn cli_adr_revoke_parses_optional_superseded_by_flag_and_stays_agent_blocked() {
                 json,
                 ..
             } => {
-                assert_eq!(uid, "ADR-OLD");
+                assert_eq!(uid.as_deref(), Some("ADR-OLD"));
                 assert_eq!(superseded_by, None);
                 assert!(!json);
             }
@@ -580,12 +580,13 @@ fn cli_adr_revoke_parses_optional_superseded_by_flag_and_stays_agent_blocked() {
         other => panic!("expected Commands::Adr, got {other:?}"),
     }
 
+    let bypass_reason = detect_forbidden_governance_shell_bypass(
+        "cortex adr revoke ADR-0001 --reason retire --superseded-by ADR-0002",
+    )
+    .expect("agent shells must stay blocked from invoking `cortex adr revoke --superseded-by`");
     assert!(
-        detect_forbidden_governance_shell_bypass(
-            "cortex adr revoke ADR-0001 --reason retire --superseded-by ADR-0002"
-        )
-        .is_some(),
-        "agent shells must stay blocked from invoking `cortex adr revoke --superseded-by`"
+        bypass_reason.contains("cortex adr review <UID> --deprecate"),
+        "remediation prose must point to canonical adr review --deprecate: {bypass_reason}"
     );
 
     // Binary invocation without a controlling `/dev/tty` must fail closed (`EXIT 78`) and leave
@@ -653,36 +654,67 @@ fn cli_adr_revoke_parses_optional_superseded_by_flag_and_stays_agent_blocked() {
         String::from_utf8_lossy(&subagent_out.stderr)
     );
 
-    // 2. Detached no-TTY invocation (`os.setsid()` inside `os.fork()`) must fail closed (`EXIT 78`)
-    // even when the outer test runner owns a PTY, leaving `ADR-OLD` untouched.
-    let out = std::process::Command::new("python3")
-        .args([
-            "-c",
-            "import os, subprocess, sys\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    os._exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL))\n_, st = os.waitpid(pid, 0)\nsys.exit(os.waitstatus_to_exitcode(st))\n",
-            env!("CARGO_BIN_EXE_cortex"),
-            "adr",
-            "revoke",
-            "ADR-OLD",
-            "--reason",
-            "headless attempt",
-            "--superseded-by",
-            "ADR-NEW",
-            "--workspace",
-        ])
-        .arg(&dir)
-        .arg("--db")
-        .arg(&db)
-        .env("CORTEX_HOME", &dir)
-        .env("CORTEX_EMBEDDER", "deterministic")
-        .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
-        .env_remove("CORTEX_ORIGIN_TRACE_ID")
-        .output()
-        .expect("spawn detached cortex");
+    // 2. Detached no-TTY invocation (`os.setsid()` inside `os.fork()`) must fail closed even when
+    // the outer test runner owns a PTY: canonical `adr review --deprecate --superseded-by` exits
+    // `78` (`TTY_REQUIRED`), while retired `adr revoke` exits `64` (`CLI_COMMAND_RETIRED` on clean
+    // host ancestry) or `78` (in unverified sandbox ancestry), both leaving `ADR-OLD` untouched.
+    let spawn_detached = |argv: &[&str]| {
+        std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, subprocess, sys\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    os._exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL))\n_, st = os.waitpid(pid, 0)\nsys.exit(os.waitstatus_to_exitcode(st))\n",
+                env!("CARGO_BIN_EXE_cortex"),
+            ])
+            .args(argv)
+            .arg("--workspace")
+            .arg(&dir)
+            .arg("--db")
+            .arg(&db)
+            .env("CORTEX_HOME", &dir)
+            .env("CORTEX_EMBEDDER", "deterministic")
+            .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
+            .env_remove("CORTEX_ORIGIN_TRACE_ID")
+            .output()
+            .expect("spawn detached cortex")
+    };
+
+    let detached_retired = spawn_detached(&[
+        "adr",
+        "revoke",
+        "ADR-OLD",
+        "--reason",
+        "headless attempt",
+        "--superseded-by",
+        "ADR-NEW",
+    ]);
+    let retired_code = detached_retired.status.code();
+    let retired_stderr = String::from_utf8_lossy(&detached_retired.stderr);
+    assert!(
+        matches!(retired_code, Some(64 | 78)),
+        "detached retired adr revoke must exit 64 or 78, got {retired_code:?}; stderr={retired_stderr}"
+    );
+    if retired_code == Some(64) {
+        assert!(
+            retired_stderr.contains("cortex adr review ADR-OLD --deprecate"),
+            "detached retired adr revoke must emit canonical migration hint: {retired_stderr}"
+        );
+    }
+
+    let detached_canonical = spawn_detached(&[
+        "adr",
+        "review",
+        "ADR-OLD",
+        "--deprecate",
+        "--reason",
+        "headless attempt",
+        "--superseded-by",
+        "ADR-NEW",
+    ]);
     assert_eq!(
-        out.status.code(),
+        detached_canonical.status.code(),
         Some(78),
-        "headless revoke --superseded-by must exit 78; stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+        "headless canonical adr review --deprecate --superseded-by must exit 78; stderr={}",
+        String::from_utf8_lossy(&detached_canonical.stderr)
     );
     let engine = CortexEngine::open(&db, None, None, None, 2).expect("reopen");
     let conn = engine.cortex_pool().acquire().expect("conn");

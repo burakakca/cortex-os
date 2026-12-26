@@ -1,23 +1,11 @@
-//! Atomic `cortex adr revoke [--superseded-by <UID>]` implementation preserving `ADR-0004`
-//! RBAC/quorum conjunction and `ADR-0009` zero-DDL atomic `SUPERSEDES` edge semantics.
+//! Atomic ADR deprecation & `SUPERSEDES` edge transaction helpers (`ADR-0004`, `ADR-20261224-10203A`)
+//! plus the hidden `StatelessZeroDb` migration stub for retired `cortex adr revoke`.
 
 #![forbid(unsafe_code)]
 
-use super::adr_cmd::{
-    lookup_ws_node_or_bola, node_scope_for_adr_governance, resolve_uid_or_md_path_deferred,
-    short_nonce_hex,
-};
-use super::common::{
-    open_local_cli_sqlite_only, resolve_workspace_namespace, resolve_workspace_or_cwd,
-};
-use super::governance::{
-    append_governance_audit_entry, ensure_registry_has_active_maintainers,
-    resolve_events_db_path_for_conn,
-};
-use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
-use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
-use crate::tty_challenge::verify_human_tty_presence_for_db;
-use crate::tui::sanitize::sanitize_terminal_text;
+use crate::cli::retired::{build_adr_revoke_migration_command, run_retired_command_stub};
+use crate::exit_codes::CanonicalExitCode;
+use crate::serve::monotonic_iso8601_after;
 use cortex_core::adr_lifecycle::AdrRevocationKind;
 use cortex_core::db::adr_epistemic_ops::{
     set_adr_revocation_kind_if_unset_in_tx,
@@ -33,11 +21,10 @@ use cortex_core::db::nodes::{
 use cortex_core::db::record_hitl_approval;
 use cortex_core::util::next_monotonic_iso;
 use cortex_core::{
-    EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction, MaintainersRegistry, NewEdge,
-    NodeRecord, NodeType, StageStatus, effective_quorum_floor, verify_policy_lock_nofollow,
+    EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction, NewEdge, NodeRecord, NodeType,
+    StageStatus,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde_json::json;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -49,15 +36,6 @@ fn usage_err(msg: impl Into<String>) -> RevokeErr {
 
 fn tamper_err(msg: impl Into<String>) -> RevokeErr {
     (CanonicalExitCode::PolicyTamperDetected, msg.into())
-}
-
-struct AdrRevokeParams {
-    uid_or_path: String,
-    reason: String,
-    superseded_by: Option<String>,
-    workspace: Option<PathBuf>,
-    explicit_db: Option<PathBuf>,
-    emit_json: bool,
 }
 
 pub(super) struct RevokeApproval<'a> {
@@ -79,30 +57,11 @@ pub(super) struct RevokeTxRequest<'a> {
 }
 
 pub(super) struct RevokeTxOutcome {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) updated_node: NodeRecord,
-    pub(super) superseded_by_uid: Option<String>,
-    pub(super) supersedes_edge_id: Option<String>,
     pub(super) inserted_edge: Option<EdgeRecord>,
     pub(super) apply_ts: String,
     pub(super) already_deprecated: bool,
-}
-
-fn validate_superseded_by_arg(raw: Option<&str>) -> Result<Option<String>, RevokeErr> {
-    let Some(val) = raw else {
-        return Ok(None);
-    };
-    if val.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(usage_err(
-            "SUPERSEDES_TARGET_INVALID: `--superseded-by` contains forbidden control characters",
-        ));
-    }
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return Err(usage_err(
-            "SUPERSEDES_TARGET_INVALID: `--superseded-by` must be a non-empty verified UID",
-        ));
-    }
-    Ok(Some(trimmed.to_string()))
 }
 
 pub(super) fn has_supersedes_path_in_namespace(
@@ -128,7 +87,7 @@ pub(super) fn has_supersedes_path_in_namespace(
     )
 }
 
-fn validate_superseding_replacement_in_tx(
+pub(super) fn validate_superseding_replacement_in_tx(
     conn: &Connection,
     namespace: &str,
     old_uid: &str,
@@ -249,7 +208,7 @@ pub(super) fn execute_atomic_revoke_tx(
         .map_err(|e| usage_err(format!("failed reading target ADR '{}': {e}", req.target_uid)))?
         .ok_or_else(|| {
             usage_err(format!(
-                "cortex adr revoke: target ADR '{}' not found in namespace '{}'",
+                "ADR deprecation: target ADR '{}' not found in namespace '{}'",
                 req.target_uid, req.namespace
             ))
         })?;
@@ -302,7 +261,7 @@ pub(super) fn execute_atomic_revoke_tx(
                 req.reason,
                 &apply_ts,
             )
-            .map_err(|e| usage_err(format!("cortex adr revoke failed staging HITL mutation: {e}")))?;
+            .map_err(|e| usage_err(format!("ADR deprecation failed staging HITL mutation: {e}")))?;
             for ap in req.approvals {
                 record_hitl_approval(
                     &tx,
@@ -313,14 +272,14 @@ pub(super) fn execute_atomic_revoke_tx(
                     &apply_ts,
                 )
                 .map_err(|e| {
-                    usage_err(format!("cortex adr revoke failed recording HITL approval: {e}"))
+                    usage_err(format!("ADR deprecation failed recording HITL approval: {e}"))
                 })?;
             }
             let approved = approve_hitl_mutation(&tx, req.mut_id, &apply_ts)
-                .map_err(|e| usage_err(format!("cortex adr revoke failed approving HITL mutation: {e}")))?;
+                .map_err(|e| usage_err(format!("ADR deprecation failed approving HITL mutation: {e}")))?;
             if approved != 1 {
                 return Err(usage_err(format!(
-                    "cortex adr revoke expected 1 approved HITL mutation row, got {approved}"
+                    "ADR deprecation expected 1 approved HITL mutation row, got {approved}"
                 )));
             }
         }
@@ -331,7 +290,7 @@ pub(super) fn execute_atomic_revoke_tx(
             &apply_ts,
             req.reason,
         )
-        .map_err(|e| usage_err(format!("cortex adr revoke failed: {e}")))?;
+        .map_err(|e| usage_err(format!("ADR deprecation failed: {e}")))?;
         let snapshot_epoch = read_cortex_meta(&tx).map(|m| m.snapshot_epoch).unwrap_or(0);
         log_pending_compaction_op(
             &tx,
@@ -342,7 +301,7 @@ pub(super) fn execute_atomic_revoke_tx(
             updated.wal_seq.max(0) as u64,
             &apply_ts,
         )
-        .map_err(|e| usage_err(format!("cortex adr revoke failed logging compaction tombstone: {e}")))?;
+        .map_err(|e| usage_err(format!("ADR deprecation failed logging compaction tombstone: {e}")))?;
         (updated, false)
     } else {
         (old_live, true)
@@ -352,34 +311,31 @@ pub(super) fn execute_atomic_revoke_tx(
         let _ = cortex_core::conflicts_ops::soft_deprecate_incident_epistemic_links_for_node_in_tx(
             &tx, &updated_node.namespace, &updated_node.uid, &apply_ts, req.reason,
         )
-        .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating links: {e}")))?;
+        .map_err(|e| usage_err(format!("ADR deprecation failed soft-deprecating links: {e}")))?;
     }
 
-    let (superseded_by_uid, supersedes_edge_id, inserted_edge) = if let Some(by_live) = by_live_opt
-    {
-        let (edge_id, inserted) =
+    let (has_superseder, inserted_edge) = if let Some(by_live) = by_live_opt {
+        let (_edge_id, inserted) =
             insert_supersedes_edge_in_tx(&tx, &by_live, &updated_node.uid, &apply_ts, req.mut_id)
-                .map_err(|e| usage_err(format!("cortex adr revoke failed writing SUPERSEDES edge: {e}")))?;
+                .map_err(|e| usage_err(format!("ADR deprecation failed writing SUPERSEDES edge: {e}")))?;
         let conflict_reason = format!("superseded_by:{}", by_live.uid);
         let _ = soft_deprecate_conflicting_amendment_in_tx(
             &tx, &by_live.namespace, &by_live.uid, &updated_node.uid, &apply_ts, &conflict_reason,
         )
-        .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating conflicting amendment: {e}")))?;
+        .map_err(|e| usage_err(format!("ADR deprecation failed soft-deprecating conflicting amendment: {e}")))?;
         let _ = cortex_core::conflicts_ops::soft_deprecate_conflicts_with_between_in_tx(
             &tx, &by_live.namespace, &by_live.uid, &updated_node.uid, &apply_ts, &conflict_reason,
         )
-        .map_err(|e| usage_err(format!("cortex adr revoke failed soft-deprecating conflicting CONFLICTS_WITH edge: {e}")))?;
-        (Some(by_live.uid), Some(edge_id), inserted)
+        .map_err(|e| usage_err(format!("ADR deprecation failed soft-deprecating conflicting CONFLICTS_WITH edge: {e}")))?;
+        (true, inserted)
     } else {
-        (None, None, None)
+        (false, None)
     };
 
-    let effective_revocation_kind = req.revocation_kind.unwrap_or_else(|| {
-        if superseded_by_uid.is_some() {
-            AdrRevocationKind::SupersededByEvolution
-        } else {
-            AdrRevocationKind::OutOfScope
-        }
+    let effective_revocation_kind = req.revocation_kind.unwrap_or(if has_superseder {
+        AdrRevocationKind::SupersededByEvolution
+    } else {
+        AdrRevocationKind::OutOfScope
     });
     let _ = set_adr_revocation_kind_if_unset_in_tx(
         &tx,
@@ -388,359 +344,46 @@ pub(super) fn execute_atomic_revoke_tx(
         effective_revocation_kind.as_str(),
         &apply_ts,
     )
-    .map_err(|e| usage_err(format!("cortex adr revoke failed recording revocation_kind: {e}")))?;
+    .map_err(|e| usage_err(format!("ADR deprecation failed recording revocation_kind: {e}")))?;
 
     tx.commit()
-        .map_err(|e| usage_err(format!("cortex adr revoke commit failed: {e}")))?;
+        .map_err(|e| usage_err(format!("ADR deprecation commit failed: {e}")))?;
 
     Ok(RevokeTxOutcome {
         updated_node,
-        superseded_by_uid,
-        supersedes_edge_id,
         inserted_edge,
         apply_ts,
         already_deprecated,
     })
 }
 
-/// Stage (never apply) a `PENDING` `DEPRECATE` HITL mutation for `cortex adr revoke` in a
-/// workspace governed by `_genesis/maintainers.toml`; maintainers complete it via
-/// `cortex approve --sig` until the M-of-N quorum is met.
-fn stage_pending_adr_revoke(
-    pool: &cortex_core::db::SqlitePool,
-    existing: &NodeRecord,
-    mut_id: &str,
-    reason: &str,
-    rev_ts: &str,
-    required_quorum: usize,
-    emit_json: bool,
-) -> Result<(), RevokeErr> {
-    let conn = pool
-        .acquire()
-        .map_err(|e| usage_err(format!("cortex adr revoke failed staging HITL mutation: {e}")))?;
-    request_hitl_mutation_for_namespace(
-        &conn,
-        mut_id,
-        &existing.namespace,
-        &existing.uid,
-        existing.rev_seq,
-        HitlAction::Deprecate,
-        "local_human_adr_revoke",
-        reason,
-        rev_ts,
-    )
-    .map_err(|e| usage_err(format!("cortex adr revoke failed staging HITL mutation: {e}")))?;
-    let events_db = resolve_events_db_path_for_conn(&conn);
-    append_governance_audit_entry(
-        events_db.as_deref(),
-        "local_human_adr_revoke",
-        "ADR_REVOKE_STAGED",
-        Some(&existing.uid),
-        &existing.namespace,
-        json!({ "mutation_id": mut_id, "reason": reason, "required_quorum": required_quorum }),
-        rev_ts,
-    )
-    .map_err(tamper_err)?;
-    if emit_json {
-        crate::fmt::print_json(&json!({
-            "status": "quorum_pending",
-            "uid": existing.uid,
-            "stage_status": existing.stage_status.as_str(),
-            "mutation_id": mut_id,
-            "required_quorum": required_quorum,
-        }));
-    } else {
-        println!(
-            "cortex adr revoke: staged {} for {} (quorum_pending, required_quorum={}); approve with `cortex approve {} --sig` and sync `_cortex/adr_lifecycle.json` via `cortex adr review {} --deprecate --kind out_of_scope --signer <ID> --sign-key <KEY>`",
-            mut_id, existing.uid, required_quorum, mut_id, existing.uid
-        );
-    }
-    Ok(())
-}
-
-/// CLI entrypoint for `cortex adr revoke <UID_OR_PATH> --reason <STR> [--superseded-by <UID>]`.
+/// Hidden `StatelessZeroDb` migration stub for retired `cortex adr revoke`.
+/// Never opens SQLite, never writes disk, and fails closed `EXIT 78` in agent/subagent shells.
 pub fn run_adr_revoke_cli(
-    uid_or_path: String,
-    reason: String,
+    uid: Option<String>,
+    reason: Option<String>,
     superseded_by: Option<String>,
     workspace: Option<PathBuf>,
     explicit_db: Option<PathBuf>,
     emit_json: bool,
 ) -> ExitCode {
-    let tty_target = match superseded_by.as_deref() {
-        Some(by) => format!(
-            "{} (superseded_by={})",
-            sanitize_terminal_text(uid_or_path.trim()),
-            sanitize_terminal_text(by.trim())
-        ),
-        None => sanitize_terminal_text(uid_or_path.trim()),
-    };
-    let db_for_tty = explicit_db.clone();
-    run_adr_revoke_inner(
-        AdrRevokeParams {
-            uid_or_path,
-            reason,
-            superseded_by,
-            workspace,
-            explicit_db,
-            emit_json,
-        },
-        move || {
-            verify_human_tty_presence_for_db(
-                "cortex adr revoke",
-                &tty_target,
-                db_for_tty.as_deref(),
-                false,
-            )
-        },
-    )
-}
-
-fn run_adr_revoke_inner<F>(params: AdrRevokeParams, verify_tty: F) -> ExitCode
-where
-    F: FnOnce() -> Result<String, String>,
-{
-    match run_adr_revoke_core(params, verify_tty) {
-        Ok(()) => ExitCode::from(EXIT_OK),
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            ExitCode::from(code)
-        }
-    }
-}
-
-fn run_adr_revoke_core<F>(params: AdrRevokeParams, verify_tty: F) -> Result<(), RevokeErr>
-where
-    F: FnOnce() -> Result<String, String>,
-{
-    let verified_channel = verify_tty().map_err(tamper_err)?;
-    let superseded_by_uid = validate_superseded_by_arg(params.superseded_by.as_deref())?;
-    let ws = resolve_workspace_or_cwd(params.workspace).map_err(usage_err)?;
-    let policy_lock_opt = verify_policy_lock_nofollow(&ws).map_err(tamper_err)?;
-    let reg_opt = MaintainersRegistry::load_from_workspace_nofollow(&ws)
-        .map_err(|e| tamper_err(format!("POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}")))?;
-    let now_iso = monotonic_iso8601_utc();
-    ensure_registry_has_active_maintainers(reg_opt.as_ref(), &now_iso).map_err(tamper_err)?;
-    if reg_opt.is_some()
-        && let Some(by_uid) = superseded_by_uid.as_deref()
-    {
-        let target_label = sanitize_terminal_text(params.uid_or_path.trim());
-        let by_label = sanitize_terminal_text(by_uid);
-        return Err(tamper_err(format!(
-            "POLICY_TAMPER_DETECTED: `cortex adr revoke --superseded-by` requires maintainer SSHSIG quorum under `_genesis/maintainers.toml`; run `cortex adr revoke {target_label} --reason ...` + `cortex approve <MUT_ID> --sig` and `cortex adr supersede {target_label} --by {by_label} --signer <ID> --sign-key <KEY>` (or `cortex approve <NEW_MUT_ID> --supersede {target_label} --sig`)"
-        )));
-    }
-    let ns = resolve_workspace_namespace(&ws, None);
-    let target_uid = resolve_uid_or_md_path_deferred(params.explicit_db.as_deref(), &ws, &ns, &params.uid_or_path, &now_iso)
-        .map_err(|e| usage_err(format!("cortex adr revoke failed: {e}")))?;
-    let db_handle = open_local_cli_sqlite_only(params.explicit_db).map_err(|e| {
-        if e.contains("POLICY_TAMPER_DETECTED") { tamper_err(e) } else { (CanonicalExitCode::SandboxUnavailable, e) }
-    })?;
-
-    let (existing, by_node_opt) = {
-        let conn = db_handle
-            .pool
-            .acquire()
-            .map_err(|e| tamper_err(format!("cortex adr revoke failed acquiring DB connection: {e}")))?;
-        let existing = lookup_ws_node_or_bola(&conn, &ws, &ns, &target_uid)
-            .map_err(tamper_err)?
-            .ok_or_else(|| {
-                usage_err(format!(
-                    "cortex adr revoke: target ADR '{target_uid}' not found in namespace '{ns}'"
-                ))
-            })?;
-        let by_node_opt = if let Some(by_uid) = superseded_by_uid.as_deref() {
-            if existing.epistemic_status == EpistemicStatus::Constitutional
-                || existing.node_type == NodeType::Axiom
-            {
-                return Err(tamper_err(format!(
-                    "CONSTITUTIONAL_SUPERSEDES_FORBIDDEN: cannot supersede CONSTITUTIONAL or AXIOM node '{}'",
-                    existing.uid
-                )));
-            }
-            if by_uid == existing.uid {
-                return Err(usage_err(format!(
-                    "SUPERSEDES_SELF_FORBIDDEN: '{}' cannot supersede itself",
-                    existing.uid
-                )));
-            }
-            lookup_ws_node_or_bola(&conn, &ws, &existing.namespace, by_uid)
-                .map_err(tamper_err)?
-                .ok_or_else(|| {
-                    usage_err(format!(
-                        "SUPERSEDES_TARGET_NOT_FOUND: replacement UID '{by_uid}' not found in namespace '{}'",
-                        existing.namespace
-                    ))
-                })?;
-            Some(validate_superseding_replacement_in_tx(
-                &conn,
-                &existing.namespace,
-                &existing.uid,
-                existing.node_type,
-                by_uid,
-            )?)
-        } else {
-            None
-        };
-        (existing, by_node_opt)
-    };
-
-    let rev_ts = monotonic_iso8601_after(&existing.valid_from);
-    let mut_id = format!("HITL-REV-{}", short_nonce_hex());
-    let old_scope = node_scope_for_adr_governance(&existing);
-    let old_floor = policy_lock_opt
-        .as_ref()
-        .map(|l| effective_quorum_floor(&l.effective_controls, old_scope.is_high_risk))
-        .unwrap_or(1);
-    let by_scope_and_floor = by_node_opt.as_ref().map(|by_node| {
-        let sc = node_scope_for_adr_governance(by_node);
-        let fl = policy_lock_opt
-            .as_ref()
-            .map(|l| effective_quorum_floor(&l.effective_controls, sc.is_high_risk))
-            .unwrap_or(1);
-        (sc, fl)
-    });
-
-    if let Some(reg) = reg_opt.as_ref() {
-        let old_eff = reg.evaluate_effective_policy(&old_scope.as_target(), old_floor, &now_iso);
-        if let Some(unsat) = old_eff.unsatisfiable_reason {
-            return Err(tamper_err(format!("POLICY_TAMPER_DETECTED: {unsat}")));
-        }
-        stage_pending_adr_revoke(&db_handle.pool, &existing, &mut_id, &params.reason, &rev_ts, old_eff.effective_min_quorum, params.emit_json)?;
-        db_handle.checkpoint_and_notify_daemon(&ws);
-        return Ok(());
-    }
-
-    let required_floor = by_scope_and_floor
-        .as_ref()
-        .map_or(old_floor, |(_, by_floor)| old_floor.max(*by_floor));
-    if required_floor > 1 {
-        return Err(tamper_err(format!(
-            "POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {required_floor} > 1 but `_genesis/maintainers.toml` is absent"
-        )));
-    }
-    super::adr_review_helpers::preflight_solo_deprecation_ledger_if_eligible(
-        &ws,
-        &existing.uid,
-        existing.sensitivity == cortex_core::Sensitivity::LocalOnly,
-        existing.epistemic_status == EpistemicStatus::Constitutional,
-        &now_iso,
-    )?;
-
-    let (outcome, events_db) = {
-        let mut conn = db_handle
-            .pool
-            .acquire()
-            .map_err(|e| usage_err(format!("cortex adr revoke failed acquiring DB connection: {e}")))?;
-        let approvals = [RevokeApproval {
-            reviewer_id: "local_human_cli",
-            channel: &verified_channel,
-            signature: None,
-        }];
-        let tx_req = RevokeTxRequest {
-            namespace: &existing.namespace,
-            target_uid: &existing.uid,
-            superseded_by_uid: superseded_by_uid.as_deref(),
-            mut_id: &mut_id,
-            actor: "local_human_adr_revoke",
-            reason: &params.reason,
-            approvals: &approvals,
-            forbid_constitutional_target: superseded_by_uid.is_some(),
-            revocation_kind: None,
-        };
-        let outcome = execute_atomic_revoke_tx(&mut conn, &tx_req)?;
-        (outcome, resolve_events_db_path_for_conn(&conn))
-    };
-
-    let edges_inserted = usize::from(outcome.inserted_edge.is_some());
-    db_handle.checkpoint_and_notify_daemon(&ws);
-    let rev_kind = if outcome.superseded_by_uid.is_some() {
-        AdrRevocationKind::SupersededByEvolution
-    } else {
-        AdrRevocationKind::OutOfScope
-    };
-    let sup_is_local_only = by_node_opt
-        .as_ref()
-        .is_some_and(|n| n.sensitivity == cortex_core::Sensitivity::LocalOnly);
-    let ledger_sync_res = super::adr_review_helpers::sync_solo_deprecation_to_ledger_if_eligible(
-        &ws,
-        &outcome.updated_node.uid,
-        outcome.updated_node.sensitivity == cortex_core::Sensitivity::LocalOnly,
-        outcome.updated_node.epistemic_status == EpistemicStatus::Constitutional,
-        rev_kind,
-        outcome.superseded_by_uid.as_deref(),
-        sup_is_local_only,
-        Some(&params.reason),
-        &outcome.apply_ts,
+    let canonical = build_adr_revoke_migration_command(
+        uid.as_deref(),
+        reason.as_deref(),
+        superseded_by.as_deref(),
+        workspace.as_deref(),
+        explicit_db.as_deref(),
+        emit_json,
     );
-    append_governance_audit_entry(
-        events_db.as_deref(),
-        "local_human_adr_revoke",
-        "ADR_REVOKE",
-        Some(&outcome.updated_node.uid),
-        &outcome.updated_node.namespace,
-        json!({
-            "mutation_id": mut_id,
-            "stage_status": outcome.updated_node.stage_status.as_str(),
-            "reason": params.reason,
-            "verification_channel": verified_channel,
-            "superseded_by": outcome.superseded_by_uid,
-            "supersedes_edge_id": outcome.supersedes_edge_id,
-            "edges_inserted": edges_inserted,
-            "already_deprecated": outcome.already_deprecated,
-        }),
-        &outcome.apply_ts,
-    )
-    .map_err(tamper_err)?;
-    let (_ledger_synced, ledger_note) = ledger_sync_res?;
-    if !params.emit_json
-        && let Some(note) = ledger_note
-    {
-        eprintln!("note: {note}");
-    }
-
-    emit_revoke_output(&outcome, &mut_id, edges_inserted, params.emit_json);
-    Ok(())
-}
-
-fn emit_revoke_output(
-    outcome: &RevokeTxOutcome,
-    mut_id: &str,
-    edges_inserted: usize,
-    emit_json: bool,
-) {
-    if emit_json {
-        crate::fmt::print_json(&json!({
-            "uid": outcome.updated_node.uid,
-            "stage_status": outcome.updated_node.stage_status.as_str(),
-            "mutation_id": mut_id,
-            "superseded_by": outcome.superseded_by_uid,
-            "supersedes_edge_id": outcome.supersedes_edge_id,
-            "edges_inserted": edges_inserted,
-            "idempotent": outcome.already_deprecated,
-        }));
-    } else if let Some(by_uid) = outcome.superseded_by_uid.as_deref() {
-        println!(
-            "cortex adr revoke: {} -> {} (superseded_by={}, edges_inserted={}, {})",
-            outcome.updated_node.uid,
-            outcome.updated_node.stage_status.as_str(),
-            by_uid,
-            edges_inserted,
-            mut_id
-        );
-    } else {
-        println!(
-            "cortex adr revoke: {} -> {} ({})",
-            outcome.updated_node.uid,
-            outcome.updated_node.stage_status.as_str(),
-            mut_id
-        );
-    }
+    run_retired_command_stub("cortex adr revoke", &canonical, None, emit_json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::adr_review_cmd::{AdrReviewParams, run_adr_review_verified};
+    use crate::commands::common::resolve_workspace_namespace;
+    use crate::exit_codes::EXIT_OK;
     use cortex_core::CortexEngine;
     use cortex_core::db::edges_ops::list_active_edges;
     use cortex_core::db::nodes::list_pending_hitl_mutations;
@@ -819,17 +462,86 @@ mod tests {
         reason: &str,
         superseded_by: Option<&str>,
     ) -> ExitCode {
-        run_adr_revoke_inner(
-            AdrRevokeParams {
-                uid_or_path: uid.to_string(),
-                reason: reason.to_string(),
+        run_review_deprecate(ws, db, uid, reason, superseded_by, None, None, || {
+            Ok("tty_pin_test".to_string())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_review_deprecate<F>(
+        ws: &Path,
+        db: &Path,
+        uid: &str,
+        reason: &str,
+        superseded_by: Option<&str>,
+        signer: Option<&str>,
+        sign_key: Option<PathBuf>,
+        confirm_tty: F,
+    ) -> ExitCode
+    where
+        F: FnOnce() -> Result<String, String>,
+    {
+        match run_adr_review_verified(
+            AdrReviewParams {
+                uid: Some(uid.to_string()),
+                reaffirm: false,
+                contest: false,
+                resolve_contest: false,
+                deprecate: true,
+                co_sign: false,
+                import_ledger: false,
+                reason: Some(reason.to_string()),
+                kind: None,
                 superseded_by: superseded_by.map(ToOwned::to_owned),
+                signer: signer.map(ToOwned::to_owned),
+                sign_key,
                 workspace: Some(ws.to_path_buf()),
                 explicit_db: Some(db.to_path_buf()),
                 emit_json: true,
+                cortex_home_override: Some(ws.join(".cortex-home-test")),
             },
-            || Ok("tty_pin_test".to_string()),
-        )
+            |_, _| confirm_tty(),
+        ) {
+            Ok(()) => ExitCode::from(EXIT_OK),
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                ExitCode::from(code)
+            }
+        }
+    }
+
+    #[test]
+    fn retired_adr_revoke_stub_is_zero_write_exits_64_for_human_and_78_for_subagent() {
+        let dir = fresh_dir("retired-stub");
+        let db = dir.join("never.sqlite");
+        let canonical = build_adr_revoke_migration_command(
+            Some("ADR-0001"),
+            Some("replaced"),
+            Some("ADR-0002"),
+            Some(&dir),
+            Some(&db),
+            true,
+        );
+        assert!(canonical.starts_with("cortex adr review ADR-0001 --deprecate --kind superseded_by_evolution --superseded-by ADR-0002"));
+        let human_code = crate::cli::retired::run_retired_command_stub_with_guard(
+            "cortex adr revoke",
+            &canonical,
+            None,
+            true,
+            |_| Ok(()),
+        );
+        assert_eq!(human_code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+        assert!(!db.exists(), "retired adr revoke stub must create ZERO SQLite files");
+
+        let sub_code = crate::cli::retired::run_retired_command_stub_with_guard(
+            "cortex adr revoke",
+            &canonical,
+            None,
+            true,
+            |cmd| Err(format!("POLICY_TAMPER_DETECTED: SelfCorroborationForbidden: subagent cannot invoke `{cmd}`")),
+        );
+        assert_eq!(sub_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -992,10 +704,9 @@ mod tests {
         assert!(ledger.verify_chain().expect("verify").ok);
         let entries = ledger.list_entries(10).expect("entries");
         assert!(entries.iter().any(|e| {
-            e.action == "ADR_REVOKE"
+            e.action == "ADR_REVIEW_DEPRECATE"
                 && e.target_uid.as_deref() == Some("ADR-OLD")
                 && e.detail_json.contains("\"superseded_by\":\"ADR-NEW\"")
-                && e.detail_json.contains("\"edges_inserted\":1")
         }));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1124,15 +835,14 @@ mod tests {
         assert_eq!(bola, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
 
         // Failed TTY verification fails closed (`EXIT 78`).
-        let no_tty = run_adr_revoke_inner(
-            AdrRevokeParams {
-                uid_or_path: "ADR-TARGET".to_string(),
-                reason: "no tty".to_string(),
-                superseded_by: Some("ADR-MID".to_string()),
-                workspace: Some(dir.clone()),
-                explicit_db: Some(db.clone()),
-                emit_json: false,
-            },
+        let no_tty = run_review_deprecate(
+            &dir,
+            &db,
+            "ADR-TARGET",
+            "no tty",
+            None,
+            None,
+            None,
             || Err("POLICY_TAMPER_DETECTED: headless".to_string()),
         );
         assert_eq!(no_tty, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
@@ -1212,7 +922,7 @@ mod tests {
         fs::remove_file(dir.join("policy.lock.json")).expect("rm lock");
 
         // 1. Omitted `--superseded-by` deprecates with 0 edges, then re-running WITH `--superseded-by`
-        //    idempotently attaches the edge without tripping SQLite HITL trigger.
+        //    attaches the initial `SUPERSEDES` link without tripping SQLite HITL trigger.
         assert_eq!(run_ok_tty(&dir, &db, "ADR-TWO-WAY", "retire first", None), ExitCode::from(EXIT_OK));
         {
             let engine = CortexEngine::open(&db, None, None, None, 2).expect("reopen");
@@ -1223,10 +933,10 @@ mod tests {
             run_ok_tty(&dir, &db, "ADR-TWO-WAY", "attach link", Some("ADR-ONE-WAY")),
             ExitCode::from(EXIT_OK)
         );
-        // 2. Re-running again with same `--superseded-by` is cleanly idempotent (still 1 edge).
+        // 2. Bare repeat `--deprecate` without `--superseded-by` is rejected (`EXIT 64`, post-deprecation immutability).
         assert_eq!(
-            run_ok_tty(&dir, &db, "ADR-TWO-WAY", "retry link", Some("ADR-ONE-WAY")),
-            ExitCode::from(EXIT_OK)
+            run_ok_tty(&dir, &db, "ADR-TWO-WAY", "repeat bare", None),
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         );
         {
             let engine = CortexEngine::open(&db, None, None, None, 2).expect("reopen");
@@ -1236,24 +946,43 @@ mod tests {
             assert_eq!(sup.get("ADR-TWO-WAY").map(String::as_str), Some("ADR-ONE-WAY"));
         }
 
-        // 3. Team mode (`_genesis/maintainers.toml` present): `--superseded-by` fails closed `EXIT 78`
-        //    with zero mutations, while omitted `--superseded-by` stages `PENDING` `DEPRECATE`.
+        // 3. Team mode (`_genesis/maintainers.toml` quorum=2): `--superseded-by` fails closed `EXIT 78`
+        //    with zero mutations, while omitted `--superseded-by` with valid signer stages `PENDING` `DEPRECATE`.
+        let key_dir = dir.join("keys");
+        fs::create_dir_all(&key_dir).expect("mkdir keys");
+        let gen_key = |name: &str| {
+            let kp = key_dir.join(format!("{name}_ed25519"));
+            assert!(
+                std::process::Command::new("ssh-keygen")
+                    .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                    .arg(&kp)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let pubk = fs::read_to_string(kp.with_extension("pub")).unwrap().trim().to_string();
+            (kp, pubk)
+        };
+        let (alice_kp, alice_pub) = gen_key("alice");
+        let (_bob_kp, bob_pub) = gen_key("bob");
         fs::create_dir_all(dir.join("_genesis")).expect("mkdir _genesis");
         fs::write(
             dir.join("_genesis/maintainers.toml"),
-            r#"version = 1
-quorum_two_way_door = 1
-quorum_one_way_door = 1
-
-[[maintainers]]
-id = "alice"
-role = "architect"
-pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForRevokeTest0000000000000000000"
-"#,
+            format!(
+                "version = 1\nquorum_two_way_door = 2\nquorum_one_way_door = 2\n\n[[maintainers]]\nid = \"alice\"\nrole = \"architect\"\npubkey = \"{alice_pub}\"\n\n[[maintainers]]\nid = \"bob\"\nrole = \"security\"\npubkey = \"{bob_pub}\"\n"
+            ),
         )
         .expect("write maintainers");
-        let team_blocked =
-            run_ok_tty(&dir, &db, "ADR-TWO-WAY-2", "team link", Some("ADR-ONE-WAY"));
+        let team_blocked = run_review_deprecate(
+            &dir,
+            &db,
+            "ADR-TWO-WAY-2",
+            "team link",
+            Some("ADR-ONE-WAY"),
+            Some("alice"),
+            Some(alice_kp.clone()),
+            || Ok("tty_pin_test".to_string()),
+        );
         assert_eq!(team_blocked, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
         {
             let engine = CortexEngine::open(&db, None, None, None, 2).expect("reopen");
@@ -1265,7 +994,16 @@ pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForRevokeTest000000000
             assert!(list_pending_hitl_mutations(&conn, 50).expect("hitl").is_empty());
         }
         assert_eq!(
-            run_ok_tty(&dir, &db, "ADR-TWO-WAY-2", "team revoke", None),
+            run_review_deprecate(
+                &dir,
+                &db,
+                "ADR-TWO-WAY-2",
+                "team revoke",
+                None,
+                Some("alice"),
+                Some(alice_kp),
+                || Ok("tty_pin_test".to_string()),
+            ),
             ExitCode::from(EXIT_OK)
         );
         {

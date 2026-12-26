@@ -4,42 +4,12 @@
 
 use crate::grants::BatchGrantRequirement;
 use crate::harnesses::guard_core::PreToolUseDecision;
-use super::patch_shell_scan::MUTATING_FORBIDDEN_CLI_PATHS;
 use cortex_core::grants::{GrantCapability, GrantTier, eq_path_ci};
 
 const MAX_MATCHED_TOKEN_CHARS: usize = 120;
-const HIDDEN_PLUMBING_SUBCOMMANDS: &[&str] = &[
-    "hook-agy",
-    "hook-gemini",
-    "hook-claude",
-    "hook-cursor",
-    "hook-opencode",
-    "hook-pi",
-    "mcp-stdio",
-    "ingest-hook",
-    "outbox",
-];
 
 fn human_callable_cortex_command(matched_token: Option<&str>) -> Option<String> {
-    let raw = matched_token?.trim();
-    let body = raw.strip_prefix("cortex ").unwrap_or(raw).trim();
-    let parts: Vec<&str> = body.split_ascii_whitespace().collect();
-    if parts.is_empty() {
-        return None;
-    }
-    if HIDDEN_PLUMBING_SUBCOMMANDS
-        .iter()
-        .any(|h| h.eq_ignore_ascii_case(parts[0]))
-    {
-        return None;
-    }
-    let matched = MUTATING_FORBIDDEN_CLI_PATHS.iter().find(|p| {
-        p.len() == parts.len()
-            && p.iter()
-                .zip(parts.iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })?;
-    Some(format!("cortex {}", matched.join(" ")))
+    crate::cli::retired::canonicalize_human_command_for_handoff(matched_token?)
 }
 
 pub(crate) fn truncate_token(tok: &str) -> String {
@@ -74,7 +44,13 @@ pub(crate) fn infer_pre_tool_handoff(
         || (reason.contains("TIER2_SENSITIVE_BREAK_GLASS")
             && !reason.contains("ACCESS_GRANT_REQUIRED")
             && !reason.contains("cortex_request_access"));
-    let (blocked_by, recommended) = if reason.contains("SelfCorroborationForbidden")
+    // `guard.shell.governance-bypass` is unconditionally a Tier-1 non-grantable `policy_tamper`
+    // denial whose canonical handoff comes strictly from `matched_token` — evaluate it BEFORE
+    // substring triggers on `reason` so untrusted argv tokens (e.g., `=TIER2_GRANTABLE` or
+    // `=policy.lock.json`) can never misclassify the denial or hijack `recommended_human_command`.
+    let (blocked_by, recommended) = if rule_id == Some("guard.shell.governance-bypass") {
+        ("policy_tamper", human_callable_cortex_command(matched_token))
+    } else if reason.contains("SelfCorroborationForbidden")
         || reason.contains("CORTEX_ORIGIN_TRACE_ID")
         || lower.contains("subagent session")
         || lower.contains("quarantined subagent")
@@ -98,8 +74,6 @@ pub(crate) fn infer_pre_tool_handoff(
         )
     } else if reason.contains("TIER0_MANAGED_TEMPLATE") {
         ("policy_tamper", Some("cortex upgrade".to_string()))
-    } else if rule_id == Some("guard.shell.governance-bypass") {
-        ("policy_tamper", human_callable_cortex_command(matched_token))
     } else if lower.contains("/dev/tty") && lower.contains("unavailable") {
         ("no_controlling_tty", None)
     } else {

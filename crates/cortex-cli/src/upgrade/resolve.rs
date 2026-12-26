@@ -205,7 +205,7 @@ pub fn resolve_merge_verified(
     }
     if is_workstation_local_git_hook_path(&rel_path) {
         return Err(UpgradeError::UsageOrIo(format!(
-            "`{rel_path}` is a workstation-local git hook excluded from `.cortex/managed.lock.json` (ADR-0023); run `cortex upgrade` to prune legacy manifest entries and upgrade managed hooks, or `cortex bootstrap --git-hooks` to install hooks"
+            "`{rel_path}` is a workstation-local git hook excluded from `.cortex/managed.lock.json` (ADR-0023); run `cortex upgrade` to prune legacy manifest entries and upgrade managed hooks, or `cortex init --target <harness> --git-hooks` to install hooks"
         )));
     }
 

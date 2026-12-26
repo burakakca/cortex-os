@@ -40,11 +40,21 @@ pub(crate) struct GovBypassHit {
 }
 
 pub(super) fn mutating_cortex_hit(sub_low: &str) -> GovBypassHit {
+    let retired_canonical = crate::cli::retired::canonical_replacement_for_retired(sub_low);
+    let display_sub = match retired_canonical {
+        Some(crate::cli::retired::CANONICAL_BOOTSTRAP_CMD) => "bootstrap",
+        Some(crate::cli::retired::CANONICAL_ADR_REVOKE_CMD) => "adr revoke",
+        Some(crate::cli::retired::CANONICAL_CRITIC_SYNTH_CMD) => "critic --synthesize-rule",
+        _ => sub_low,
+    };
+    let suggested = retired_canonical
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cortex {sub_low} ..."));
     GovBypassHit {
         rule_id: "guard.shell.governance-bypass",
-        matched_token: Some(format!("cortex {sub_low}")),
+        matched_token: Some(format!("cortex {display_sub}")),
         reason: format!(
-            "POLICY_TAMPER_DETECTED: agent shell invocation of `cortex {sub_low}` is forbidden (requires direct human `/dev/tty` execution). Do NOT attempt workarounds; ask the human user to run `cortex {sub_low} ...` in their terminal."
+            "POLICY_TAMPER_DETECTED: agent shell invocation of `cortex {display_sub}` is forbidden (requires direct human `/dev/tty` execution). Do NOT attempt workarounds; ask the human user to run `{suggested}` in their terminal."
         ),
     }
 }

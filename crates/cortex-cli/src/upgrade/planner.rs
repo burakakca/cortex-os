@@ -126,7 +126,7 @@ fn plan_local_git_hook_entry(
             entries.push(PlanEntry {
                 path: rel.to_string(),
                 classification: UpgradeClass::UserDataPreserved,
-                detail: "foreign custom git hook lacks `# CORTEX-OS MANAGED HOOK` marker; preserved untouched (pass `--force-git-hooks` with `cortex bootstrap --git-hooks` in /dev/tty to replace)".to_string(),
+                detail: "foreign custom git hook lacks `# CORTEX-OS MANAGED HOOK` marker; preserved untouched (pass `--force-git-hooks` with `cortex init --target <harness> --git-hooks` in /dev/tty to replace)".to_string(),
                 mode: None,
             });
         }

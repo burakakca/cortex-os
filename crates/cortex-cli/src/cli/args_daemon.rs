@@ -87,56 +87,56 @@ pub struct LintArgs {
 #[derive(Debug, Clone, Args)]
 pub struct ServeArgs {
     /// Explicit UDS socket path (defaults to `CORTEX_SOCKET_PATH` or `~/.cortex/run/daemon.sock`).
-    #[arg(long)]
+    #[arg(long, help_heading = "Daemon Runtime")]
     pub socket: Option<PathBuf>,
 
-    /// macOS `launchd` `Sockets` dictionary key (e.g. `Listeners`).
-    #[arg(long = "launchd-socket")]
-    pub launchd_socket: Option<String>,
-
-    /// Send `READY=1` to `NOTIFY_SOCKET` once the UDS listener is active.
-    #[arg(long = "systemd-notify")]
-    pub systemd_notify: bool,
-
     /// Path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
-    #[arg(long)]
+    #[arg(long, help_heading = "Daemon Runtime")]
     pub db: Option<PathBuf>,
 
     /// Path to `cortex_code.sqlite` (defaults to `$CORTEX_HOME/cortex_code.sqlite`).
-    #[arg(long = "code-db")]
+    #[arg(long = "code-db", help_heading = "Daemon Runtime")]
     pub code_db: Option<PathBuf>,
 
     /// Tokio async worker thread budget (`2 MiB` stack per thread, defaults to `2`).
-    #[arg(long)]
+    #[arg(long, help_heading = "Daemon Runtime")]
     pub workers: Option<usize>,
 
     /// Rayon compute thread budget for neural/index operations (defaults to `RAYON_NUM_THREADS` or host cores clamped to `1..=8`).
-    #[arg(long = "compute-threads")]
+    #[arg(long = "compute-threads", help_heading = "Daemon Runtime")]
     pub compute_threads: Option<usize>,
 
     /// Mark local LLM endpoint verified (allows `strictly_local` when requested; default false = fail-closed `cloud_llm`).
-    #[arg(long = "verify-local-endpoint")]
+    #[arg(long = "verify-local-endpoint", help_heading = "Daemon Runtime")]
     pub verify_local_endpoint: bool,
 
     /// Spawn `cortex serve` detached into a new POSIX session (`setsid`) with a scrubbed
     /// environment, `0700` dirs, and `0600` log files (human `/dev/tty` only; blocks agent shells
     /// with `EXIT 78`). Preserves interactive Terminal/IDE TCC lineage on macOS without `launchd`.
-    #[arg(long)]
+    #[arg(long, help_heading = "Detached Session (macOS TCC / Ad-Hoc)")]
     pub detach: bool,
 
     /// Gracefully stop a running standalone/detached `cortex serve` daemon listening on `--socket`
     /// (human `/dev/tty` only; refuses if an OS service unit is actively managing the socket).
-    #[arg(long)]
+    #[arg(long, help_heading = "Detached Session (macOS TCC / Ad-Hoc)")]
     pub stop: bool,
 
     /// Paired with `--detach`: gracefully stop any running standalone/detached daemon on `--socket`
     /// (including stale binaries returning `BUILD_HASH_MISMATCH`) before spawning the new binary.
-    #[arg(long)]
+    #[arg(long, help_heading = "Detached Session (macOS TCC / Ad-Hoc)")]
     pub replace: bool,
 
     /// Emit structured JSON output (valid only with `--detach` or `--stop`).
-    #[arg(long)]
+    #[arg(long, help_heading = "Detached Session (macOS TCC / Ad-Hoc)")]
     pub json: bool,
+
+    /// macOS `launchd` `Sockets` dictionary key (e.g. `Listeners`; use `cortex service` for persistent OS supervision).
+    #[arg(long = "launchd-socket", help_heading = "OS Service Activation")]
+    pub launchd_socket: Option<String>,
+
+    /// Send `READY=1` to `NOTIFY_SOCKET` once the UDS listener is active (used by `systemd --user`; prefer `cortex service`).
+    #[arg(long = "systemd-notify", help_heading = "OS Service Activation")]
+    pub systemd_notify: bool,
 }
 
 #[derive(Debug, Clone, Args)]

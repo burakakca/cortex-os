@@ -1,29 +1,29 @@
 //! Shared bootstrap preflight, execution, and `ADR-0018` profile-inheritance helpers
-//! used by both `cortex bootstrap` and `cortex init --target`.
+//! for `cortex init --target`, plus the retired `cortex bootstrap` migration stub.
 
 #![forbid(unsafe_code)]
 
-use super::common::{
-    open_local_cli_engine_in_cortex_home, resolve_cortex_home_dir, resolve_workspace_namespace,
-    resolve_workspace_or_cwd,
-};
+use super::common::resolve_cortex_home_dir;
 use crate::bootstrap::{
     BootstrapOptions, BootstrapReport, generate_bootstrap_packages_with_options_and_cortex_home,
 };
+use crate::cli::retired::{
+    BootstrapMigrationInput, build_bootstrap_migration_command, run_retired_command_stub,
+};
 use crate::cli::{BootstrapArgs, BootstrapProfile, BootstrapTarget};
-use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::exit_codes::CanonicalExitCode;
 use crate::harnesses::git_hooks::preflight_managed_git_hooks_nofollow;
 use crate::harnesses::io_safe::verify_dir_chain_nofollow;
-use crate::ipc::peer_process::ensure_human_non_subagent_process;
-use crate::serve::monotonic_iso8601_utc;
+#[cfg(test)]
 use cortex_core::policy_ratchet::{check_required_axioms, verify_policy_lock_nofollow};
+#[cfg(test)]
 use cortex_core::Constitution;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// Inputs collected from either `cortex bootstrap` or `cortex init --target`.
+/// Inputs collected from `cortex init --target <harness>`.
 #[derive(Debug, Clone)]
 pub(crate) struct BootstrapPlanInput {
     pub target: BootstrapTarget,
@@ -59,8 +59,9 @@ pub fn resolve_pin_bin_arg(raw: Option<PathBuf>) -> Result<Option<PathBuf>, Stri
     }
 }
 
-/// Verify `policy.lock.json` (`O_NOFOLLOW`, `BLAKE3`, `required_axiom_ids`) before `bootstrap --db`
-/// mutates workspace files or ingests workspace axioms/ADRs into SQLite.
+/// Verify `policy.lock.json` (`O_NOFOLLOW`, `BLAKE3`, `required_axiom_ids`) before workspace
+/// constitution/ADR SQLite ingestion.
+#[cfg(test)]
 pub(crate) fn verify_policy_lock_for_bootstrap_db(
     ws: &Path,
 ) -> Result<Option<cortex_core::PolicyLockfile>, (CanonicalExitCode, String)> {
@@ -337,153 +338,25 @@ pub(crate) fn execute_bootstrap_plan(
     Ok(report)
 }
 
-fn emit_bootstrap_err(emit_json: bool, code: CanonicalExitCode, msg: &str) -> ExitCode {
-    crate::fmt::emit_cli_error(emit_json, code, None, msg, true)
-}
-
-fn sync_bootstrap_db(
-    ws: &Path,
-    explicit_cortex_home: Option<&Path>,
-    db_path: PathBuf,
-    emit_json: bool,
-) -> Result<usize, ExitCode> {
-    if let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(ws) {
-        return Err(emit_bootstrap_err(emit_json, code, &msg));
-    }
-    let engine = open_local_cli_engine_in_cortex_home(explicit_cortex_home, Some(db_path), None)
-        .map_err(|e| {
-            emit_bootstrap_err(
-                emit_json,
-                CanonicalExitCode::SandboxUnavailable,
-                &format!("cortex bootstrap DB open failed: {e}"),
-            )
-        })?;
-    if let Err(e) = engine.reload_constitution_from_workspace(ws) {
-        let (code, msg) = if e.kind() == io::ErrorKind::PermissionDenied {
-            (
-                CanonicalExitCode::PolicyTamperDetected,
-                format!("POLICY_TAMPER_DETECTED: {e}"),
-            )
-        } else {
-            (
-                CanonicalExitCode::ShallowRepoOrUsage,
-                format!("cortex bootstrap failed reloading constitution: {e}"),
-            )
-        };
-        return Err(emit_bootstrap_err(emit_json, code, &msg));
-    }
-    let ns = resolve_workspace_namespace(ws, None);
-    let now_iso = monotonic_iso8601_utc();
-    let mut synced_nodes = 0usize;
-    if let Ok(n) = engine.sync_constitution_axioms(&ns, &now_iso) {
-        synced_nodes += n;
-    }
-    let fallback_ch = explicit_cortex_home
-        .is_none()
-        .then(|| super::common::try_resolve_cortex_home_dir().ok())
-        .flatten();
-    let effective_ch = explicit_cortex_home.or(fallback_ch.as_deref());
-    for adr_rel in ["_cortex/decisions", "docs/adr"] {
-        let dir = ws.join(adr_rel);
-        if dir.is_dir()
-            && let Ok(items) = engine.sync_markdown_dir_with_home(&dir, &ns, &now_iso, effective_ch)
-        {
-            synced_nodes += items.len();
-        }
-    }
-    let _ = engine.persist_snapshot();
-    Ok(synced_nodes)
-}
-
+/// Hidden `StatelessZeroDb` migration stub for retired `cortex bootstrap`.
+/// Never opens SQLite, never loads ML models, and never writes workspace or home files.
 pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
-    let emit_json = args.json;
-    if let Err(msg) = ensure_human_non_subagent_process("cortex bootstrap") {
-        return emit_bootstrap_err(emit_json, CanonicalExitCode::PolicyTamperDetected, &msg);
-    }
-
-    let ws = match resolve_workspace_or_cwd(args.workspace) {
-        Ok(w) => w,
-        Err(e) => return emit_bootstrap_err(emit_json, CanonicalExitCode::ShallowRepoOrUsage, &e),
-    };
-
-    if args.db.is_some()
-        && let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(&ws)
-    {
-        return emit_bootstrap_err(emit_json, code, &msg);
-    }
-
-    let explicit_cortex_home = args.cortex_home.clone();
-    let plan = match prepare_bootstrap_plan(
-        &ws,
-        BootstrapPlanInput {
-            target: args.target,
-            cortex_home: args.cortex_home,
-            profile: args.profile,
-            pin_bin: args.pin_bin,
-            no_pin_bin: args.no_pin_bin,
-            oss_contributor: args.oss_contributor,
-            no_oss_contributor: args.no_oss_contributor,
-            install_git_hooks: args.git_hooks,
-            force_git_hooks: args.force_git_hooks,
-            force: args.force,
-        },
-        "cortex bootstrap",
-    ) {
-        Ok(p) => p,
-        Err((code, msg)) => return emit_bootstrap_err(emit_json, code, &msg),
-    };
-
-    let report = match execute_bootstrap_plan(&ws, &plan, "cortex bootstrap") {
-        Ok(r) => r,
-        Err((code, msg)) => return emit_bootstrap_err(emit_json, code, &msg),
-    };
-
-    let db_synced = args.db.is_some();
-    let synced_nodes = if let Some(db_path) = args.db {
-        match sync_bootstrap_db(&ws, explicit_cortex_home.as_deref(), db_path, emit_json) {
-            Ok(n) => n,
-            Err(code) => return code,
-        }
-    } else {
-        0
-    };
-
-    if emit_json {
-        let written_files: Vec<String> = report
-            .written_files
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        let mut warnings = Vec::new();
-        if let Some(ref p) = plan.options.pin_bin {
-            warnings.push(format!(
-                "--pin-bin ({}) is workstation-scoped and embeds an absolute host path in generated harness configs",
-                p.display()
-            ));
-        }
-        crate::fmt::print_json(&serde_json::json!({
-            "ok": true,
-            "status": "ok",
-            "target": report.target.as_str(),
-            "files_written": written_files.len(),
-            "written_files": written_files,
-            "db_synced": db_synced,
-            "synced_nodes": synced_nodes,
-            "lean_profile": plan.options.lean_profile,
-            "oss_contributor": plan.options.oss_contributor,
-            "git_hooks_installed": plan.options.install_git_hooks,
-            "pin_bin": plan.options.pin_bin.as_ref().map(|p| p.display().to_string()),
-            "warnings": warnings,
-        }));
-    } else {
-        println!(
-            "cortex bootstrap: generated {} files for target {} (synced_nodes={})",
-            report.written_files.len(),
-            report.target.as_str(),
-            synced_nodes
-        );
-    }
-    ExitCode::from(EXIT_OK)
+    let (canonical, note) = build_bootstrap_migration_command(&BootstrapMigrationInput {
+        target: args.target,
+        profile: args.profile,
+        pin_bin: args.pin_bin.as_deref(),
+        no_pin_bin: args.no_pin_bin,
+        oss_contributor: args.oss_contributor,
+        no_oss_contributor: args.no_oss_contributor,
+        git_hooks: args.git_hooks,
+        force_git_hooks: args.force_git_hooks,
+        force: args.force,
+        workspace: args.workspace.as_deref(),
+        cortex_home: args.cortex_home.as_deref(),
+        db: args.db.as_deref(),
+        json: args.json,
+    });
+    run_retired_command_stub("cortex bootstrap", &canonical, note.as_deref(), args.json)
 }
 
 #[cfg(test)]
@@ -491,6 +364,7 @@ mod tests {
     use super::*;
     use crate::cli::{Cli, Commands, InitArgs};
     use crate::commands::init_cmd::run_init_with_template;
+    use crate::exit_codes::EXIT_OK;
     use clap::Parser;
     use cortex_core::policy_ratchet::{
         PolicyControls, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
@@ -1077,6 +951,58 @@ mod tests {
         )
         .expect_err("trailing-slash symlinked cortex_home must fail closed");
         assert_eq!(err_trailing.0, CanonicalExitCode::PolicyTamperDetected);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retired_bootstrap_stub_is_zero_write_exits_64_for_human_and_78_for_subagent() {
+        let base = scratch_dir("retired-boot");
+        let ws = base.join("ws");
+        let db = base.join("never.sqlite");
+        fs::create_dir_all(&ws).unwrap();
+
+        let (canonical, note) = build_bootstrap_migration_command(&BootstrapMigrationInput {
+            target: Some(BootstrapTarget::Claude),
+            profile: Some(BootstrapProfile::Lean),
+            pin_bin: Some(Path::new("auto")),
+            no_pin_bin: false,
+            oss_contributor: true,
+            no_oss_contributor: false,
+            git_hooks: true,
+            force_git_hooks: false,
+            force: true,
+            workspace: Some(&ws),
+            cortex_home: None,
+            db: Some(&db),
+            json: true,
+        });
+        assert!(canonical.contains("--graceful-hooks"));
+        assert!(canonical.contains("--pin-bin"));
+        assert!(!canonical.contains("--pin-bin auto"));
+        let note_str = note.expect("combined force + oss-contributor note");
+        assert!(note_str.contains("--graceful-hooks"));
+        assert!(note_str.contains("cortex upgrade --resolve"));
+
+        let human_code = crate::cli::retired::run_retired_command_stub_with_guard(
+            "cortex bootstrap",
+            &canonical,
+            Some(&note_str),
+            true,
+            |_| Ok(()),
+        );
+        assert_eq!(human_code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+        assert!(!db.exists(), "retired bootstrap stub must never create DB");
+        assert!(!ws.join(".claude").exists(), "retired bootstrap stub must write zero files");
+
+        let sub_code = crate::cli::retired::run_retired_command_stub_with_guard(
+            "cortex bootstrap",
+            &canonical,
+            Some(&note_str),
+            true,
+            |cmd| Err(format!("POLICY_TAMPER_DETECTED: SelfCorroborationForbidden: subagent session cannot invoke `{cmd}`")),
+        );
+        assert_eq!(sub_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
 
         let _ = fs::remove_dir_all(&base);
     }

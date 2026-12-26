@@ -404,8 +404,9 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
         .unwrap(),
     )
     .unwrap();
-    // `#36`: Subagent self-corroboration (`CORTEX_ORIGIN_TRACE_ID` set) MUST fail closed with EXIT 78!
-    let subagent_synth_out = Command::new(cortex_bin_path())
+    // Subagent self-corroboration (`CORTEX_ORIGIN_TRACE_ID` set) MUST fail closed with EXIT 78
+    // on BOTH retired `critic --synthesize-rule` and canonical `synthesize-rule --bundle`!
+    let subagent_retired_out = Command::new(cortex_bin_path())
         .env("CORTEX_ORIGIN_TRACE_ID", "subagent-trace-36")
         .args([
             "critic",
@@ -416,17 +417,38 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
             "--json",
         ])
         .output()
-        .expect("run cortex critic --synthesize-rule as subagent");
+        .expect("run retired cortex critic --synthesize-rule as subagent");
+    assert_eq!(
+        subagent_retired_out.status.code(),
+        Some(CanonicalExitCode::PolicyTamperDetected.code() as i32),
+        "subagent must be blocked from retired critic --synthesize-rule: stdout={} stderr={}",
+        String::from_utf8_lossy(&subagent_retired_out.stdout),
+        String::from_utf8_lossy(&subagent_retired_out.stderr)
+    );
+    let subagent_synth_out = Command::new(cortex_bin_path())
+        .env("CORTEX_ORIGIN_TRACE_ID", "subagent-trace-36")
+        .args([
+            "synthesize-rule",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run cortex synthesize-rule as subagent");
     assert_eq!(
         subagent_synth_out.status.code(),
         Some(CanonicalExitCode::PolicyTamperDetected.code() as i32),
-        "subagent must be blocked from critic --synthesize-rule (#36): stdout={} stderr={}",
+        "subagent must be blocked from synthesize-rule: stdout={} stderr={}",
         String::from_utf8_lossy(&subagent_synth_out.stdout),
         String::from_utf8_lossy(&subagent_synth_out.stderr)
     );
     assert!(!ws.join(".cortex/rules/forbid-unverified-tenant.yml").exists());
 
-    let synth_out = cortex_cmd_isolated()
+    // Verified human invoking retired `critic --synthesize-rule` exits `64` (`CLI_COMMAND_RETIRED`)
+    // with zero rule files staged and a canonical `cortex synthesize-rule --bundle` hint.
+    let retired_human_out = cortex_cmd_isolated()
         .env_remove("CORTEX_ORIGIN_TRACE_ID")
         .args([
             "critic",
@@ -437,8 +459,44 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
             "--json",
         ])
         .output()
-        .expect("run cortex critic --synthesize-rule");
-    assert!(synth_out.status.success());
+        .expect("run retired cortex critic --synthesize-rule");
+    assert_eq!(
+        retired_human_out.status.code(),
+        Some(CanonicalExitCode::ShallowRepoOrUsage.code() as i32),
+        "retired critic --synthesize-rule must exit 64 for verified humans: stdout={} stderr={}",
+        String::from_utf8_lossy(&retired_human_out.stdout),
+        String::from_utf8_lossy(&retired_human_out.stderr)
+    );
+    let retired_json: Value = serde_json::from_slice(&retired_human_out.stdout).expect("retired json");
+    assert_eq!(retired_json["error_code"], "CLI_COMMAND_RETIRED");
+    assert_eq!(retired_json["retired_command"], "cortex critic --synthesize-rule");
+    assert!(
+        retired_json["recommended_human_command"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("cortex synthesize-rule --bundle ")),
+        "expected canonical synthesize-rule hint: {retired_json}"
+    );
+    assert!(!ws.join(".cortex/rules/forbid-unverified-tenant.yml").exists());
+
+    // Canonical `cortex synthesize-rule --bundle` stages the validated rule cleanly.
+    let synth_out = cortex_cmd_isolated()
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .args([
+            "synthesize-rule",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run cortex synthesize-rule --bundle");
+    assert!(
+        synth_out.status.success(),
+        "cortex synthesize-rule --bundle failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&synth_out.stdout),
+        String::from_utf8_lossy(&synth_out.stderr)
+    );
     assert!(ws.join(".cortex/rules/forbid-unverified-tenant.yml").is_file());
 
     // Verify tampered `.pack` BLAKE3 digest fails closed with `POLICY_TAMPER_DETECTED` (`78`).

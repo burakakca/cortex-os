@@ -125,26 +125,32 @@ fn p0_a_bootstrap_opencode_pi_gemini_legacy_and_doctor_doc08_doc09() {
     fs::create_dir_all(&ch).unwrap();
     init_git_repo(&repo);
 
-    // 1. Bootstrap OpenCode & Pi (`--oss-contributor --profile lean`).
-    assert!(Command::new(cortex_bin())
+    // 1. Initialize OpenCode & Pi (`--graceful-hooks --profile lean`).
+    let oc_out = Command::new(cortex_bin())
         .args([
-            "bootstrap",
+            "init",
             "--target",
             "opencode",
+            "--no-full-power",
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
             ch.to_str().unwrap(),
         ])
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new(cortex_bin())
+        .output()
+        .unwrap();
+    assert!(
+        oc_out.status.success(),
+        "init opencode failed: {}",
+        String::from_utf8_lossy(&oc_out.stderr)
+    );
+    let pi_out = Command::new(cortex_bin())
         .args([
-            "bootstrap",
+            "init",
             "--target",
             "pi",
-            "--oss-contributor",
+            "--no-full-power",
+            "--graceful-hooks",
             "--profile",
             "lean",
             "--workspace",
@@ -152,9 +158,13 @@ fn p0_a_bootstrap_opencode_pi_gemini_legacy_and_doctor_doc08_doc09() {
             "--cortex-home",
             ch.to_str().unwrap(),
         ])
-        .status()
-        .unwrap()
-        .success());
+        .output()
+        .unwrap();
+    assert!(
+        pi_out.status.success(),
+        "init pi failed: {}",
+        String::from_utf8_lossy(&pi_out.stderr)
+    );
 
     assert!(repo.join("opencode.json").is_file());
     assert!(repo.join(".opencode/plugins/cortex-os.ts").is_file());
@@ -212,22 +222,27 @@ fn p0_a_bootstrap_opencode_pi_gemini_legacy_and_doctor_doc08_doc09() {
     let bad_val: Value = serde_json::from_slice(&doc_bad.stdout).unwrap();
     assert_eq!(bad_val["doc09_mcp_scan"], "poisoning_detected");
 
-    // 3. `--target gemini-legacy` materializes isolated `.gemini/settings.json` (`D12`).
+    // 3. `--target gemini-legacy` materializes isolated `.gemini/settings.json`.
     let gem_repo = tmp.path().join("gem");
     init_git_repo(&gem_repo);
-    assert!(Command::new(cortex_bin())
+    let gem_out = Command::new(cortex_bin())
         .args([
-            "bootstrap",
+            "init",
             "--target",
             "gemini-legacy",
+            "--no-full-power",
             "--workspace",
             gem_repo.to_str().unwrap(),
             "--cortex-home",
             ch.to_str().unwrap(),
         ])
-        .status()
-        .unwrap()
-        .success());
+        .output()
+        .unwrap();
+    assert!(
+        gem_out.status.success(),
+        "init gemini-legacy failed: {}",
+        String::from_utf8_lossy(&gem_out.stderr)
+    );
     assert!(gem_repo.join(".gemini/settings.json").is_file());
 }
 
@@ -508,15 +523,15 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
     assert_eq!(bad_lint.status.code(), Some(1));
     fs::remove_file(rules_dir.join("bad.yml")).unwrap();
 
-    // 2. Calibrate + add an external `PROVISIONAL` ADR in `docs/adr/`, commit everything, then run
-    //    `cortex init --contributor` -> 0 tracked/untracked worktree changes!
+    // 2. Calibrate + add an external `PROVISIONAL` ADR in `_cortex/decisions/`, commit everything,
+    //    then run `cortex init --contributor` -> 0 tracked/untracked worktree changes!
     let mut cal2 = Command::new(cortex_bin());
     cal2.args(["calibrate", "--defaults", "--workspace", repo.to_str().unwrap()]);
     assert!(pty_helper::run_with_pty_pin(&mut cal2).status.success());
-    fs::create_dir_all(repo.join("docs/adr")).unwrap();
+    fs::create_dir_all(repo.join("_cortex/decisions")).unwrap();
     fs::write(
-        repo.join("docs/adr/010-ext-pr.md"),
-        "---\nuid: \"ADR-EXT-010\"\ntitle: \"Require Idempotent Retries\"\nepistemic_status: \"HUMAN_VERIFIED\"\n---\n\nRetries must carry idempotency keys.\n",
+        repo.join("_cortex/decisions/010-ext-pr.md"),
+        "---\nuid: \"ADR-EXT-010\"\ntitle: \"Require Idempotent Retries\"\nepistemic_status: \"PROVISIONAL\"\n---\n\nRetries must carry idempotency keys.\n",
     )
     .unwrap();
     assert!(Command::new("git").current_dir(&repo).args(["add", "-A"]).status().unwrap().success());
@@ -596,8 +611,9 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
     let mut revoke_cmd = Command::new(cortex_bin());
     revoke_cmd.args([
         "adr",
-        "revoke",
+        "review",
         "ADR-EXT-010",
+        "--deprecate",
         "--reason",
         "Superseded by v2 retry spec",
         "--workspace",
@@ -609,11 +625,12 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
     let revoke_out = pty_helper::run_with_pty_pin(&mut revoke_cmd);
     assert!(
         revoke_out.status.success(),
-        "adr revoke failed: {}",
+        "adr review --deprecate failed: {}",
         String::from_utf8_lossy(&revoke_out.stderr)
     );
     let revoke_val: Value = serde_json::from_slice(&revoke_out.stdout).unwrap();
-    assert_eq!(revoke_val["stage_status"], "DEPRECATED");
+    assert_eq!(revoke_val["lifecycle_status"], "deprecated");
+    assert_eq!(revoke_val["db_synced"], true);
 
     let sarif_file = tmp.path().join("ci.sarif");
     fs::write(

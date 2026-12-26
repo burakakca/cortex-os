@@ -104,13 +104,33 @@ fn extract_recommended_human_command(blocked_by: &str, message: &str) -> Option<
             "cortex grant approve <REQUEST_ID>".to_string()
         });
     }
-    if let Some((_, rest)) = message.split_once("cannot invoke `")
-        && let Some((cmd, _)) = rest.split_once('`')
-    {
-        let trimmed = cmd.trim();
-        if trimmed.starts_with("cortex ") && trimmed.len() <= 96 && !trimmed.contains('\n') {
-            return Some(trimmed.to_string());
+    if blocked_by == "subagent_quarantine" {
+        // Strip optional outer `POLICY_TAMPER_DETECTED:` prefix and dispatch strictly via anchored
+        // prefixes so untrusted `CORTEX_ORIGIN_TRACE_ID` or ancestor metadata can never spoof
+        // another branch or fall through to substring heuristics.
+        let body = message
+            .trim()
+            .strip_prefix("POLICY_TAMPER_DETECTED:")
+            .map(str::trim)
+            .unwrap_or(message.trim());
+        for unverified_prefix in [
+            "SelfCorroborationForbidden: unable to verify non-subagent ancestry for `",
+            "SelfCorroborationForbidden: unable to verify clean process ancestry for `",
+        ] {
+            if let Some(rest) = body.strip_prefix(unverified_prefix)
+                && let Some((cmd, _)) = rest.split_once('`')
+            {
+                return crate::cli::retired::canonicalize_human_command_for_handoff(cmd);
+            }
         }
+        if body.starts_with("SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID=")
+            && let Some((_, rest)) = body.rsplit_once(") cannot invoke `")
+            && let Some((cmd, suffix)) = rest.split_once('`')
+            && matches!(suffix.trim(), "" | ".")
+        {
+            return crate::cli::retired::canonicalize_human_command_for_handoff(cmd);
+        }
+        return None;
     }
     if message.contains("TIER0_MANAGED_TEMPLATE") || message.contains("managed.lock.json") {
         return Some("cortex upgrade".to_string());
@@ -359,5 +379,102 @@ mod tests {
         );
         assert!(usage.get("blocked_by").is_none());
         assert!(usage.get("requires_human_tty").is_none());
+    }
+
+    #[test]
+    fn error_envelope_canonicalizes_retired_commands_and_blocks_trace_or_ancestry_spoofing() {
+        let trace_spoof = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "POLICY_TAMPER_DETECTED: SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID=t) cannot invoke `cortex approve` () cannot invoke `cortex bootstrap`.",
+            None,
+        );
+        assert_eq!(trace_spoof["blocked_by"], json!("subagent_quarantine"));
+        assert_eq!(
+            trace_spoof["recommended_human_command"],
+            json!("cortex init --target <harness>")
+        );
+
+        let unverified_spoof = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "POLICY_TAMPER_DETECTED: SelfCorroborationForbidden: unable to verify non-subagent ancestry for `cortex adr revoke` (comm=cannot invoke `cortex approve`).",
+            None,
+        );
+        assert_eq!(unverified_spoof["blocked_by"], json!("subagent_quarantine"));
+        assert_eq!(
+            unverified_spoof["recommended_human_command"],
+            json!("cortex adr review <UID> --deprecate")
+        );
+
+        let unverified_synth = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "POLICY_TAMPER_DETECTED: SelfCorroborationForbidden: unable to verify non-subagent ancestry for `cortex critic --synthesize-rule` (orphan).",
+            None,
+        );
+        assert_eq!(
+            unverified_synth["recommended_human_command"],
+            json!("cortex synthesize-rule --bundle <PATH>")
+        );
+
+        let arbitrary = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "POLICY_TAMPER_DETECTED: SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID=x) cannot invoke `cortex approve MUT-1 --evil`.",
+            None,
+        );
+        assert!(arbitrary.get("recommended_human_command").is_none());
+
+        // Cross-branch trace spoofing: `CORTEX_ORIGIN_TRACE_ID` embedding the `Unverified` marker
+        // or substring triggers (`policy.lock.json`, `TIER0_MANAGED_TEMPLATE`) must never hijack
+        // `recommended_human_command`.
+        let cross_branch_spoof = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID=unable to verify non-subagent ancestry for `cortex policy reseal`) cannot invoke `cortex bootstrap`.",
+            None,
+        );
+        assert_eq!(
+            cross_branch_spoof["blocked_by"],
+            json!("subagent_quarantine")
+        );
+        assert_eq!(
+            cross_branch_spoof["recommended_human_command"],
+            json!("cortex init --target <harness>")
+        );
+
+        let trace_substring_spoof = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID=policy.lock.json) cannot invoke `cortex hook-agy`.",
+            None,
+        );
+        assert!(trace_substring_spoof
+            .get("recommended_human_command")
+            .is_none());
+
+        // Tier-C `unable to verify clean process ancestry` must also stay anchored ahead of reason.
+        let clean_ancestry_spoof = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "SelfCorroborationForbidden: unable to verify clean process ancestry for `cortex bootstrap` (comm=) cannot invoke `cortex approve`).",
+            None,
+        );
+        assert_eq!(
+            clean_ancestry_spoof["recommended_human_command"],
+            json!("cortex init --target <harness>")
+        );
+
+        // Non-subagent `policy_tamper` messages reflecting untrusted text must never trigger
+        // subagent command extraction.
+        let non_subagent = build_cli_json_error_value(
+            CanonicalExitCode::PolicyTamperDetected,
+            Some("POLICY_TAMPER_DETECTED"),
+            "POLICY_TAMPER_DETECTED: invalid file name `) cannot invoke `cortex approve``",
+            None,
+        );
+        assert_eq!(non_subagent["blocked_by"], json!("policy_tamper"));
+        assert!(non_subagent.get("recommended_human_command").is_none());
     }
 }

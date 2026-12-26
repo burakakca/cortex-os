@@ -291,7 +291,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             governance::run_calibrate_cli_with_options(args, opts)
         }
         Commands::Bootstrap(args) => {
-            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            assert_gate_policy(heavy_gate, CommandInitPolicy::StatelessZeroDb);
             init_cmd::run_bootstrap_cli(args)
         }
         Commands::Decide(args) => {
@@ -447,7 +447,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             scip_eval::run_scip_cli(args)
         }
         Commands::Critic(args) => {
-            assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
+            assert_gate_policy(heavy_gate, if args.synthesize_rule.is_some() { CommandInitPolicy::StatelessZeroDb } else { CommandInitPolicy::SqliteOnlyZeroModel });
             scip_eval::run_critic_cli(args)
         }
         Commands::Orchestrate(args) => {

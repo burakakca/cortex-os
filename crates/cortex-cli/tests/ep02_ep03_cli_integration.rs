@@ -923,16 +923,17 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     let cortex_home = tmp.path().join("cortex-home");
     let boot_out = Command::new(cortex_bin())
         .args([
-            "bootstrap",
+            "init",
             "--target",
             "all",
+            "--no-full-power",
             "--workspace",
             repo_dir.to_str().unwrap(),
             "--cortex-home",
             cortex_home.to_str().unwrap(),
         ])
         .output()
-        .expect("run cortex bootstrap");
+        .expect("run cortex init --target all");
     assert!(
         boot_out.status.success(),
         "bootstrap failed: {}",
@@ -1009,19 +1010,25 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
     fs::create_dir_all(&fake_home).expect("mkdir fake home");
     init_git_repo(&repo_dir);
 
-    // Bootstrap Antigravity plugin inside temp repo so we can spawn `hook-agy` from `.agents/plugins/cortex-os`!
-    let _ = Command::new(cortex_bin())
+    // Initialize Antigravity plugin inside temp repo so we can spawn `hook-agy` from `.agents/plugins/cortex-os`!
+    let init_agy = Command::new(cortex_bin())
         .args([
-            "bootstrap",
+            "init",
             "--target",
             "antigravity",
+            "--no-full-power",
             "--workspace",
             repo_dir.to_str().unwrap(),
             "--cortex-home",
             fake_home.join(".cortex").to_str().unwrap(),
         ])
-        .status()
-        .expect("bootstrap agy");
+        .output()
+        .expect("init agy");
+    assert!(
+        init_agy.status.success(),
+        "init agy failed: {}",
+        String::from_utf8_lossy(&init_agy.stderr)
+    );
     let plugin_cwd = repo_dir.join(".agents/plugins/cortex-os");
 
     // 1. `--self-test`

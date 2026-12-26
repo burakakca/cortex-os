@@ -44,6 +44,12 @@ pub(crate) fn normalize_glob_segments(raw: &str) -> Option<Vec<&str>> {
     }
 }
 
+/// Returns `true` if a non-blank scope glob is malformed per `normalize_glob_segments`
+/// (e.g., `..`, `.`, `./`, backslashes, control chars, or empty after normalization).
+pub fn is_malformed_scope_glob(raw: &str) -> bool {
+    normalize_glob_segments(raw).is_none()
+}
+
 fn is_global_glob(raw: &str) -> bool {
     normalize_glob_segments(raw).is_some_and(|segs| segs.len() == 1 && segs[0] == "**")
 }

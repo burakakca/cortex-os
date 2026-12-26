@@ -1,5 +1,5 @@
-//! `cortex init` (including zero-friction `--contributor` / `--oss-contributor` read-only
-//! workspace pre-sync) and `cortex bootstrap` (`--pin-bin`, `--oss-contributor`, `--profile`).
+//! `cortex init` (including `--target <harness>` harness setup and zero-friction `--contributor` /
+//! `--oss-contributor` read-only workspace pre-sync) and the retired `cortex bootstrap` stub.
 
 #![forbid(unsafe_code)]
 

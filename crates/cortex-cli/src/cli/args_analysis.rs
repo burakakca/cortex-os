@@ -212,7 +212,8 @@ pub struct CriticArgs {
     pub packs_dir: Option<PathBuf>,
     #[arg(long = "candidates-json")]
     pub candidates_json: Option<String>,
-    #[arg(long = "synthesize-rule")]
+    /// Retired duplicate flag (use `cortex synthesize-rule --bundle <PATH>`).
+    #[arg(long = "synthesize-rule", hide = true)]
     pub synthesize_rule: Option<PathBuf>,
     #[arg(long)]
     pub workspace: Option<PathBuf>,

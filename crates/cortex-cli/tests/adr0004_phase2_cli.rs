@@ -2421,10 +2421,15 @@ Render session expiry banner.
     );
     let revoke_unsat = run_cortex_pty_output(&[
         "adr",
-        "revoke",
+        "review",
         "ADR-CRYPTO-VER",
+        "--deprecate",
         "--reason",
         "deprecate crypto",
+        "--signer",
+        "sec-lead",
+        "--sign-key",
+        &sec_k_str,
         "--workspace",
         &ws_str,
         "--db",
@@ -2433,7 +2438,7 @@ Render session expiry banner.
     assert_eq!(
         exit_of(&revoke_unsat),
         ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
-        "Defect #4: adr revoke must evaluate risk_tags policy unsatisfiability: {}",
+        "Defect #4: adr review --deprecate must evaluate risk_tags policy unsatisfiability: {}",
         String::from_utf8_lossy(&revoke_unsat.stderr)
     );
 
@@ -2505,8 +2510,9 @@ Render session expiry banner.
     );
     let revoke_ax = run_cortex_pty_output(&[
         "adr",
-        "revoke",
+        "review",
         "AX-TW-VER",
+        "--deprecate",
         "--reason",
         "revoke axiom",
         "--workspace",
@@ -2517,7 +2523,7 @@ Render session expiry banner.
     assert_eq!(
         exit_of(&revoke_ax),
         ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
-        "Defect #4: NodeType::Axiom must use high-risk lock_floor on adr revoke: {}",
+        "Defect #4: NodeType::Axiom must use high-risk lock_floor on adr review --deprecate: {}",
         String::from_utf8_lossy(&revoke_ax.stderr)
     );
 }

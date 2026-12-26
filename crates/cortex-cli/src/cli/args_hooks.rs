@@ -1,4 +1,4 @@
-//! 5-Harness + `GeminiLegacy` lifecycle hook and `cortex bootstrap` CLI argument structs (`D12`, `D13`).
+//! 5-Harness + `GeminiLegacy` lifecycle hook and hidden retired `cortex bootstrap` CLI argument structs (`D12`, `D13`).
 
 #![forbid(unsafe_code)]
 
@@ -187,10 +187,20 @@ pub enum BootstrapProfile {
     Lean,
 }
 
+impl BootstrapProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Lean => "lean",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct BootstrapArgs {
-    #[arg(long, value_enum, default_value_t = BootstrapTarget::Antigravity)]
-    pub target: BootstrapTarget,
+    /// Target AI harness (retired duplicate command; use `cortex init --target <harness>`).
+    #[arg(long, value_enum)]
+    pub target: Option<BootstrapTarget>,
     /// Pin absolute `/.../cortex` binary path in generated MCP and hook configs (workstation-scoped).
     /// Pass bare `--pin-bin` to auto-resolve the running `cortex` executable, or `--pin-bin <PATH>`.
     #[arg(

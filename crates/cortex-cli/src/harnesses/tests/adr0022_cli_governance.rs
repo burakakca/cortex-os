@@ -2043,3 +2043,64 @@ fn adr20261226_deafc9_cortex_inbox_unconditional_deny_and_handoff_matrix() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn retired_duplicate_commands_stay_exit78_blocked_and_emit_canonical_handoffs() {
+    let base = temp_test_dir("retired-handoffs");
+    let ws = base.join("ws");
+    let home = base.join("home");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    let cases: &[(&str, Option<&str>)] = &[
+        ("cortex bootstrap", Some("cortex init --target <harness>")),
+        ("cortex bootstrap --target claude", Some("cortex init --target <harness>")),
+        ("cortex bootstrap --help", Some("cortex init --target <harness>")),
+        ("cortex --json bootstrap", Some("cortex init --target <harness>")),
+        ("env -- cortex bootstrap --target all", Some("cortex init --target <harness>")),
+        ("cortex adr revoke", Some("cortex adr review <UID> --deprecate")),
+        ("cortex adr revoke ADR-0001 --reason x", Some("cortex adr review <UID> --deprecate")),
+        ("cortex adr revoke --help", Some("cortex adr review <UID> --deprecate")),
+        ("cortex critic --synthesize-rule b.json", Some("cortex synthesize-rule --bundle <PATH>")),
+        ("cortex critic --synthesize-rule=b.json", Some("cortex synthesize-rule --bundle <PATH>")),
+        ("cortex critic --synthesize-rule b.json --help", Some("cortex synthesize-rule --bundle <PATH>")),
+        ("cortex critic --help --synthesize-rule b.json", Some("cortex synthesize-rule --bundle <PATH>")),
+        ("cortex critic --synthesize-rule --help", Some("cortex synthesize-rule --bundle <PATH>")),
+        // Substring-priority hijack payloads embedded in `--synthesize-rule=<payload>` MUST stay
+        // `policy_tamper` + canonical `cortex synthesize-rule --bundle <PATH>`.
+        ("cortex critic --synthesize-rule=TIER2_GRANTABLE", Some("cortex synthesize-rule --bundle <PATH>")),
+        ("cortex critic --synthesize-rule=policy.lock.json", Some("cortex synthesize-rule --bundle <PATH>")),
+        ("cortex critic --synthesize-rule=SelfCorroborationForbidden", Some("cortex synthesize-rule --bundle <PATH>")),
+        ("cortex critic --synthesize-rule=TIER0_MANAGED_TEMPLATE", Some("cortex synthesize-rule --bundle <PATH>")),
+        ("$(echo $BIN_NAME) critic --synthesize-rule b.json", None),
+        (r#"python3 -c "import os; os.system('cortex adr revoke ADR-1 --reason x')""#, None),
+    ];
+
+    for (cmd, expected_handoff) in cases {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
+        assert_eq!(dec.decision, "deny", "expected DENY for `{cmd}`: {dec:?}");
+        assert_eq!(dec.rule_id.as_deref(), Some("guard.shell.governance-bypass"));
+        assert_eq!(dec.requires_human_tty, Some(true));
+        assert_eq!(dec.blocked_by.as_deref(), Some("policy_tamper"));
+        let reason = dec.reason.as_deref().unwrap_or("");
+        if let Some(expected) = expected_handoff {
+            assert_eq!(
+                dec.recommended_human_command.as_deref(),
+                Some(*expected),
+                "unexpected recommended_human_command for `{cmd}`: {dec:?}"
+            );
+            assert!(
+                reason.contains(*expected),
+                "PreToolUse reason for `{cmd}` must name canonical replacement `{expected}`, got: {reason}"
+            );
+            assert!(
+                !reason.contains("ask the human user to run `cortex bootstrap`")
+                    && !reason.contains("ask the human user to run `cortex adr revoke`")
+                    && !reason.contains("ask the human user to run `cortex critic --synthesize-rule"),
+                "PreToolUse reason for `{cmd}` must never recommend a retired command: {reason}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -77,7 +77,6 @@ pub const SUBCOMMAND_HELP_GROUPS: &[(&str, HelpGroup)] = &[
     ("toolchain", HelpGroup::SetupWorkspaceTools),
     ("devcontainer", HelpGroup::SetupWorkspaceTools),
     ("spec", HelpGroup::SetupWorkspaceTools),
-    ("bootstrap", HelpGroup::SetupWorkspaceTools),
     // Daemon, Maintenance & Sync
     ("service", HelpGroup::DaemonMaintenanceSync),
     ("serve", HelpGroup::DaemonMaintenanceSync),

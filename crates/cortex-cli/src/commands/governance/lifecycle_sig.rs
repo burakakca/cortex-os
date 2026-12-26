@@ -22,6 +22,7 @@ use std::path::Path;
 #[derive(Debug, Clone)]
 pub(crate) struct TeamLifecyclePreflight {
     pub(crate) projected_awaiting_co_signers: bool,
+    pub(crate) projected_stage_pending_deprecate: bool,
     pub(crate) projected_required_quorum: usize,
 }
 
@@ -37,6 +38,7 @@ pub(crate) fn preflight_team_lifecycle_signing(
     target_scope: &DecisionScopeTarget<'_>,
     git_target_vetoers: &BTreeSet<String>,
     eligible_for_git_ledger: bool,
+    allow_sqlite_pending_stage: bool,
     signer_id: &str,
     sign_key_path: &Path,
     now_iso: &str,
@@ -128,21 +130,28 @@ pub(crate) fn preflight_team_lifecycle_signing(
         ));
     }
     let projected_required_quorum = eff_policy.effective_min_quorum;
-    let projected_awaiting_co_signers = if projected_verdict.is_approved() {
-        false
-    } else if eligible_for_git_ledger {
-        true
-    } else {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: lifecycle review for `{uid}` did not meet required quorum ({}/{}): {}",
-            projected_approvers.len(),
-            projected_required_quorum,
-            projected_verdict.reason().unwrap_or("denied")
-        ));
-    };
+    let (projected_awaiting_co_signers, projected_stage_pending_deprecate) =
+        if projected_verdict.is_approved() {
+            (false, false)
+        } else if eligible_for_git_ledger {
+            (true, false)
+        } else if allow_sqlite_pending_stage
+            && projected_required_quorum > 1
+            && projected_approvers.len() < projected_required_quorum
+        {
+            (false, true)
+        } else {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: lifecycle review for `{uid}` did not meet required quorum ({}/{}): {}",
+                projected_approvers.len(),
+                projected_required_quorum,
+                projected_verdict.reason().unwrap_or("denied")
+            ));
+        };
 
     Ok(TeamLifecyclePreflight {
         projected_awaiting_co_signers,
+        projected_stage_pending_deprecate,
         projected_required_quorum,
     })
 }

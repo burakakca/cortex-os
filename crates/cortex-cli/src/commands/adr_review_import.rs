@@ -85,6 +85,7 @@ pub(super) fn read_ro_node_and_meta(
     explicit_db: Option<&Path>,
     ws_ns: &str,
     uid: &str,
+    check_foreign_bola: bool,
 ) -> Result<Option<RoNodeWithMeta>, (CanonicalExitCode, String)> {
     let db_path = resolve_cortex_db_path_no_create(explicit_db);
     if let Err(msg) = cortex_core::verify_no_symlink_chain_full(&db_path) {
@@ -111,10 +112,97 @@ pub(super) fn read_ro_node_and_meta(
     let Some(node) = get_node_by_namespace_and_uid(&conn, ws_ns, uid)
         .map_err(|e| usage_err(format!("SQLite lookup failed: {e}")))?
     else {
+        if check_foreign_bola
+            && let Some(foreign) = cortex_core::db::get_node_by_uid(&conn, uid)
+                .map_err(|e| usage_err(format!("SQLite lookup failed: {e}")))?
+            && !crate::ipc::is_namespace_within_boundary(ws_ns, &foreign.namespace)
+        {
+            return Err(tamper_err(format!(
+                "NAMESPACE_BOLA_DENIED: target namespace '{}' is outside workspace boundary '{ws_ns}'",
+                foreign.namespace
+            )));
+        }
         return Ok(None);
     };
     let meta = get_adr_epistemic_meta(&conn, ws_ns, &node.uid).ok().flatten();
     Ok(Some((node, meta)))
+}
+
+/// Strictly read-only pre-PIN validation of `--superseded-by <BY_UID>` against SQLite
+/// (foreign-namespace BOLA, existence, `ACTIVE` + `HUMAN_VERIFIED`/`CONSTITUTIONAL`,
+/// `Decision`/`Axiom` type constraint, and `SUPERSEDES` acyclicity).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_superseded_by_ro(
+    explicit_db: Option<&Path>,
+    ws_ns: &str,
+    target_uid: &str,
+    target_node_type: NodeType,
+    sup_uid: &str,
+    check_foreign_bola: bool,
+    require_in_db: bool,
+) -> Result<Option<NodeRecord>, (CanonicalExitCode, String)> {
+    let db_path = resolve_cortex_db_path_no_create(explicit_db);
+    if let Err(msg) = cortex_core::verify_no_symlink_chain_full(&db_path) {
+        return Err(tamper_err(msg));
+    }
+    let conn = match open_sqlite_readonly_wal_safe(&db_path, current_euid(), false) {
+        OpenRoOutcome::Opened(c) => c,
+        OpenRoOutcome::Absent => {
+            if require_in_db {
+                return Err(usage_err(format!(
+                    "SUPERSEDES_TARGET_NOT_FOUND: replacement UID '{sup_uid}' not found in namespace '{ws_ns}'"
+                )));
+            }
+            return Ok(None);
+        }
+        OpenRoOutcome::Tamper(msg) => return Err(tamper_err(msg)),
+        OpenRoOutcome::SandboxRestricted(msg) | OpenRoOutcome::Unreadable(msg) => {
+            return Err((CanonicalExitCode::SandboxUnavailable, msg));
+        }
+    };
+    let has_nodes: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_nodes {
+        if require_in_db {
+            return Err(usage_err(format!(
+                "SUPERSEDES_TARGET_NOT_FOUND: replacement UID '{sup_uid}' not found in namespace '{ws_ns}'"
+            )));
+        }
+        return Ok(None);
+    }
+    let in_ns = get_node_by_namespace_and_uid(&conn, ws_ns, sup_uid)
+        .map_err(|e| usage_err(format!("SQLite lookup failed: {e}")))?;
+    if in_ns.is_none() {
+        if check_foreign_bola
+            && let Some(foreign) = cortex_core::db::get_node_by_uid(&conn, sup_uid)
+                .map_err(|e| usage_err(format!("SQLite lookup failed: {e}")))?
+            && !crate::ipc::is_namespace_within_boundary(ws_ns, &foreign.namespace)
+        {
+            return Err(tamper_err(format!(
+                "NAMESPACE_BOLA_DENIED: replacement UID '{sup_uid}' belongs to namespace '{}' outside workspace boundary '{ws_ns}'",
+                foreign.namespace
+            )));
+        }
+        if require_in_db {
+            return Err(usage_err(format!(
+                "SUPERSEDES_TARGET_NOT_FOUND: replacement UID '{sup_uid}' not found in namespace '{ws_ns}'"
+            )));
+        }
+        return Ok(None);
+    }
+    let validated = super::adr_supersede_link::validate_superseding_replacement_in_tx(
+        &conn,
+        ws_ns,
+        target_uid,
+        target_node_type,
+        sup_uid,
+    )?;
+    Ok(Some(validated))
 }
 
 #[allow(clippy::too_many_arguments)]

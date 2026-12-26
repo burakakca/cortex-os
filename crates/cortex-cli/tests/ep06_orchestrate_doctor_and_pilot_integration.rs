@@ -1083,12 +1083,13 @@ fn doc01_to_doc08_doctor_matrix_readonly_permissions_and_tamper_gates() {
     assert_eq!(bad_run_doc.status.code(), Some(POLICY_TAMPER_DETECTED as i32));
     fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-    // 4. `DOC-08`: Bootstrap `.agents/plugins/cortex-os/` in temp `repo` -> `doc08_antigravity_plugin == "verified"`!
+    // 4. `DOC-08`: Initialize `.agents/plugins/cortex-os/` in temp `repo` -> `doc08_antigravity_plugin == "verified"`!
     let boot = Command::new(cortex_bin())
         .args([
-            "bootstrap",
+            "init",
             "--target",
             "antigravity",
+            "--no-full-power",
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",

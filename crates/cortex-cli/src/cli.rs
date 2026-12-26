@@ -1,7 +1,7 @@
 //! `clap` command-line surface for `cortex` (`serve`, `recall`, `status`, `mcp-stdio`,
-//! 5-harness + legacy hooks, `init`, `calibrate`, `bootstrap`, `decide`, `approve`, `adr`,
-//! `export-rule`, `rules lint`, `outbox`, `feedback`, `ingest-hook`, `eval`, `doctor`, `ci-check`,
-//! `scip`, `critic`, `synthesize-rule`, `orchestrate`, `toolchain`).
+//! 5-harness + legacy hooks, `init`, `calibrate`, `decide`, `approve`, `adr`, `lint`, `inbox`,
+//! `export-rule`, `rules`, `outbox`, `feedback`, `ingest-hook`, `eval`, `doctor`, `ci-check`,
+//! `scip`, `critic`, `synthesize-rule`, `orchestrate`, `toolchain`, and hidden retired stubs).
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +14,7 @@ pub mod args_policy;
 pub mod args_rules;
 pub mod args_upgrade;
 pub mod help;
+pub mod retired;
 
 pub use args_adr::*;
 pub use args_analysis::*;
@@ -92,7 +93,8 @@ pub enum Commands {
     Init(InitArgs),
     /// Interactive or deterministic 12-dilemma constitution calibration (`_genesis/constitution.yaml`).
     Calibrate(CalibrateArgs),
-    /// Legacy harness & workspace bootstrap (deprecated: prefer `cortex init --target <harness>`).
+    /// Retired duplicate command (use `cortex init --target <harness>`).
+    #[command(hide = true)]
     Bootstrap(BootstrapArgs),
     /// Record a direct local human architectural decision (`HUMAN_VERIFIED`).
     Decide(DecideArgs),
@@ -159,7 +161,8 @@ impl Commands {
     /// - `StatelessZeroDb`: strictly 0 `SqlitePool` opens AND 0 ML model loads (`ci-check`,
     ///   `synthesize-rule`, `doctor`, `calibrate`, `rules lint`, `rules pack list|verify|install|uninstall|sign`,
     ///   `toolchain`, `spec`, `devcontainer`, `service`, `serve --detach|--stop`,
-    ///   `adr lint`/`audit`/`add`/`stamp --no-db`, and all tool/prompt/`--self-test` hooks).
+    ///   `adr lint`/`audit`/`add`/`stamp --no-db`, hidden migration stubs `bootstrap`/`adr revoke`/`critic --synthesize-rule`,
+    ///   and all tool/prompt/`--self-test` hooks).
     /// - `SqliteOnlyZeroModel`: SQLite read/write allowed, strictly 0 ML model loads (`upgrade`,
     ///   `inbox`, `grant`, `audit`, `stats`, `tui --snapshot|--json`,
     ///   `consolidate --show-shadow|--dismiss-shadow`, `adr site`, `adr conflict`, `adr veto`,
@@ -167,7 +170,7 @@ impl Commands {
     ///   `sync push`, `mcp-stdio`).
     /// - `LazyStatefulAllowed`: full SQLite + lazy single-load neural embedding runtime (`serve`,
     ///   `eval`, `consolidate` other modes, `recall`, `status`, `export-rule`, `approve`,
-    ///   `adr stamp|adopt|revoke`, `sync pull|shred`, `decide`, etc.).
+    ///   `adr stamp|adopt`, `sync pull|shred`, `decide`, etc.).
     pub fn init_policy(&self) -> CommandInitPolicy {
         match self {
             Self::CiCheck(_)
@@ -177,7 +180,11 @@ impl Commands {
             | Self::Policy(_)
             | Self::Toolchain(_)
             | Self::Spec(_)
-            | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroDb,
+            | Self::Devcontainer(_)
+            | Self::Bootstrap(_) => CommandInitPolicy::StatelessZeroDb,
+            Self::Critic(args) if args.synthesize_rule.is_some() => {
+                CommandInitPolicy::StatelessZeroDb
+            }
             Self::Calibrate(a) if a.db.is_some() && !a.personal => {
                 CommandInitPolicy::LazyStatefulAllowed
             }
@@ -243,7 +250,6 @@ impl Commands {
             | Self::Recall(_)
             | Self::Status(_)
             | Self::Init(_)
-            | Self::Bootstrap(_)
             | Self::Decide(_)
             | Self::Approve(_)
             | Self::Tui(_)
@@ -280,7 +286,8 @@ impl Commands {
             | AdrSubcommand::NewId { .. }
             | AdrSubcommand::Health { .. }
             | AdrSubcommand::Lint { .. }
-            | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
+            | AdrSubcommand::Audit { .. }
+            | AdrSubcommand::Revoke { .. } => CommandInitPolicy::StatelessZeroDb,
             AdrSubcommand::Site { .. }
             | AdrSubcommand::Conflict(_)
             | AdrSubcommand::Review { .. }
@@ -289,7 +296,6 @@ impl Commands {
             | AdrSubcommand::Amend { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
             AdrSubcommand::Stamp { no_db: false, .. }
             | AdrSubcommand::Adopt { .. }
-            | AdrSubcommand::Revoke { .. }
             | AdrSubcommand::Update { .. } => CommandInitPolicy::LazyStatefulAllowed,
         }
     }
@@ -531,7 +537,7 @@ mod tests {
         ])
         .expect("parse bootstrap opencode");
         if let Some(Commands::Bootstrap(b)) = boot.command {
-            assert_eq!(b.target, BootstrapTarget::OpenCode);
+            assert_eq!(b.target, Some(BootstrapTarget::OpenCode));
             assert!(b.oss_contributor);
             assert_eq!(b.profile, Some(BootstrapProfile::Lean));
         } else {
@@ -1487,6 +1493,7 @@ mod tests {
         use clap::CommandFactory;
         let root = Cli::command();
         let expected_hidden = [
+            "bootstrap",
             "hook-agy",
             "hook-claude",
             "hook-cursor",
@@ -1505,12 +1512,67 @@ mod tests {
         actual_hidden.sort_unstable();
         assert_eq!(actual_hidden, expected_hidden);
 
-        for visible in ["init", "decide", "approve", "ci-check", "doctor", "serve", "eval"] {
+        // Verify nested retired duplicate leaves are also hidden with zero aliases, and all 11
+        // retained niche commands plus `serve`/`service` remain visible.
+        let adr_revoke = root
+            .find_subcommand("adr")
+            .expect("adr")
+            .find_subcommand("revoke")
+            .expect("adr revoke");
+        assert!(adr_revoke.is_hide_set(), "`adr revoke` must be hidden");
+        assert!(adr_revoke.get_all_aliases().next().is_none());
+
+        let critic_synth = root
+            .find_subcommand("critic")
+            .expect("critic")
+            .get_arguments()
+            .find(|a| a.get_long() == Some("synthesize-rule"))
+            .expect("critic --synthesize-rule");
+        assert!(critic_synth.is_hide_set(), "`critic --synthesize-rule` must be hidden");
+        assert!(critic_synth.get_all_aliases().is_none_or(|a| a.is_empty()));
+
+        for visible in [
+            "init",
+            "decide",
+            "approve",
+            "ci-check",
+            "doctor",
+            "serve",
+            "service",
+            "orchestrate",
+            "relay",
+            "sync",
+            "eval",
+            "gc",
+            "spec",
+            "devcontainer",
+            "feedback",
+            "toolchain",
+            "critic",
+            "export-rule",
+        ] {
             let sub = root
                 .get_subcommands()
                 .find(|s| s.get_name() == visible)
                 .unwrap_or_else(|| panic!("expected visible subcommand `{visible}`"));
             assert!(!sub.is_hide_set(), "subcommand `{visible}` must stay visible");
+        }
+
+        // Retired stubs must parse cleanly even when bare/partial and classify as `StatelessZeroDb`.
+        for argv in [
+            &["cortex", "bootstrap"][..],
+            &["cortex", "bootstrap", "--target", "claude", "--json"][..],
+            &["cortex", "adr", "revoke"][..],
+            &["cortex", "adr", "revoke", "ADR-0001", "--reason", "retired"][..],
+            &["cortex", "critic", "--synthesize-rule", "bundle.json"][..],
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("retired stub {argv:?} must parse cleanly: {e}"));
+            assert_eq!(
+                parsed.command.expect("cmd").init_policy(),
+                CommandInitPolicy::StatelessZeroDb,
+                "retired stub {argv:?} must be StatelessZeroDb"
+            );
         }
 
         // Hidden plumbing commands must still parse normally when invoked by harnesses/scripts.
@@ -1847,7 +1909,7 @@ mod tests {
         let boot = Cli::try_parse_from(["cortex", "bootstrap", "--target", "claude", "--json"])
             .expect("parse bootstrap --json");
         let boot_cmd = boot.command.expect("bootstrap cmd");
-        assert_eq!(boot_cmd.init_policy(), CommandInitPolicy::LazyStatefulAllowed);
+        assert_eq!(boot_cmd.init_policy(), CommandInitPolicy::StatelessZeroDb);
         match boot_cmd {
             Commands::Bootstrap(a) => assert!(a.json),
             other => panic!("expected Bootstrap, got {other:?}"),

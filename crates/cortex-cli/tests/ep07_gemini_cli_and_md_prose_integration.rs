@@ -156,7 +156,7 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
     // 1. `--target gemini` materializes all 5 Gemini CLI files (`[SERAPH-P6-02]`).
     let out_gem = cortex_cmd()
         .args([
-            "bootstrap",
+            "init",
             "--target",
             "gemini",
             "--workspace",
@@ -165,7 +165,7 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
             cortex_home.to_str().unwrap(),
         ])
         .output()
-        .expect("bootstrap gemini");
+        .expect("init gemini");
     assert!(
         out_gem.status.success(),
         "bootstrap gemini failed: {}",
@@ -199,16 +199,17 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
     //    plus universal root `AGENTS.md`, excluding retired consumer Gemini CLI (`D12`/`D13`).
     let out_all = cortex_cmd()
         .args([
-            "bootstrap",
+            "init",
             "--target",
             "all",
+            "--no-full-power",
             "--workspace",
             ws_all.to_str().unwrap(),
             "--cortex-home",
             cortex_home.to_str().unwrap(),
         ])
         .output()
-        .expect("bootstrap all");
+        .expect("init all");
     assert!(
         out_all.status.success(),
         "bootstrap all failed: {}",

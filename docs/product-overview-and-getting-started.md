@@ -248,7 +248,7 @@ You rarely type `cortex decide` manually. Your coding agent drafts **95% of the 
 Existing 10-year-old repositories are never blocked by pre-existing technical debt:
 1. **Zero Code Changes Needed:** Run `cortex calibrate` (or `cortex calibrate --personal` for individual developer ZPD overlays in `$CORTEX_HOME/profile.yaml` without touching `_genesis/constitution.yaml`) and `cortex init --target all` at the repo root.
 2. **Seal & Synchronize New or Updated ADRs:**
-   `cortex bootstrap` already indexes tracked `docs/adr/*.md` files read-only into local SQLite. To seal newly added or updated Markdown ADRs (with YAML frontmatter staged in Git) into `HUMAN_VERIFIED` state:
+   `cortex init --target <harness>` already indexes tracked `docs/adr/*.md` files read-only into local SQLite. To seal newly added or updated Markdown ADRs (with YAML frontmatter staged in Git) into `HUMAN_VERIFIED` state:
    ```bash
    git add docs/adr/<new-or-updated-adr>.md
    cortex adr stamp --staged
@@ -261,7 +261,7 @@ Existing 10-year-old repositories are never blocked by pre-existing technical de
 ### Zero-Friction OSS Contributor Setup
 External contributors forking your repository do not need team maintainer keys, embedding model downloads, or background daemons:
 - `cortex init --contributor` (alias: `cortex init --oss-contributor`) skips tracked repository governance writes (`_genesis/constitution.yaml`, `.cortex/managed.lock.json`) and hydrates local SQLite without requiring maintainer keys.
-- `cortex bootstrap --oss-contributor` wraps generated hook commands so contributors without `cortex` on `PATH` are not blocked (preserved automatically by future `cortex upgrade` runs; toggle explicitly with `--oss-contributor` or `--no-oss-contributor`; note: `--oss-contributor` is a flag on `init`, `bootstrap`, and `upgrade`, not on `cortex hook-*` subcommands).
+- `cortex init --target <harness> --graceful-hooks` wraps generated hook commands so contributors without `cortex` on `PATH` are not blocked (preserved automatically by future `cortex upgrade` runs; toggle explicitly with `--graceful-hooks` / `--no-graceful-hooks` on `init --target` or `--oss-contributor` / `--no-oss-contributor` on `upgrade`; note: `--oss-contributor` on `cortex init` selects zero-tracked-file contributor mode, and neither flag belongs on `cortex hook-*` subcommands).
 - Zero-download `DeterministicEmbedder` and `Stateless Read-Only` offline hook fallback are automatic runtime defaults whenever local neural weights or `cortex serve` are absent.
 - `git commit -s` attaches DCO `Signed-off-by:` trailers per [CONTRIBUTING.md](../CONTRIBUTING.md).
 

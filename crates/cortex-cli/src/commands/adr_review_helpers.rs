@@ -72,6 +72,77 @@ impl BackingAdrRecord {
     }
 }
 
+/// Return `true` when `rel_str` lies under normalized `_cortex/decisions/`.
+pub(crate) fn is_under_cortex_decisions(rel_str: &str) -> bool {
+    let norm = rel_str.replace('\\', "/");
+    let stripped = norm.trim_start_matches("./");
+    stripped.starts_with("_cortex/decisions/")
+}
+
+/// Fail closed (`EXIT 78`) when `_cortex/adr.lock` exists and either fails `O_NOFOLLOW` load,
+/// lacks an entry for `backing.uid`, mismatches its relative filename, or mismatches `BLAKE3`.
+pub(crate) fn verify_adopted_adr_lock_if_present(
+    ws: &Path,
+    backing: &BackingAdrRecord,
+) -> Result<(), (CanonicalExitCode, String)> {
+    match verify_dir_chain_nofollow(ws, &["_cortex"]) {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(msg) => return Err((CanonicalExitCode::PolicyTamperDetected, msg)),
+    }
+    let lock_path = ws.join("_cortex").join("adr.lock");
+    let Some(lock) = cortex_core::adr_registry::AdrLockfile::load_nofollow(&lock_path).map_err(
+        |e| {
+            (
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_TAMPER_DETECTED: failed verifying `_cortex/adr.lock`: {e}"),
+            )
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    let Some(entry) = lock.entries.get(&backing.uid) else {
+        return Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            format!(
+                "POLICY_TAMPER_DETECTED: adopted ADR `{}` (`{}`) is missing from `_cortex/adr.lock`",
+                backing.uid, backing.rel_str
+            ),
+        ));
+    };
+    let norm_backing_rel = backing.rel_str.replace('\\', "/");
+    let rel_under_decisions = norm_backing_rel
+        .trim_start_matches("./")
+        .strip_prefix("_cortex/decisions/")
+        .unwrap_or(&norm_backing_rel);
+    let norm_entry_name = entry.file_name.replace('\\', "/");
+    let entry_trimmed = norm_entry_name.trim_start_matches("./");
+    if rel_under_decisions != entry_trimmed {
+        return Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            format!(
+                "POLICY_TAMPER_DETECTED: `_cortex/adr.lock` path mismatch for `{}` (expected `{entry_trimmed}`, got `{rel_under_decisions}`)",
+                backing.uid
+            ),
+        ));
+    }
+    let expected_hex = entry.blake3_hex.trim().to_ascii_lowercase();
+    if !cortex_core::ipc_auth::constant_time_eq(
+        backing.raw_blake3.as_bytes(),
+        expected_hex.as_bytes(),
+    ) {
+        return Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            format!(
+                "POLICY_TAMPER_DETECTED: `_cortex/adr.lock` BLAKE3 mismatch for `{}` (`{}`)",
+                backing.uid, backing.rel_str
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Complete map of backing Markdown ADRs keyed by uppercase UID, failing closed on symlinks or
 /// duplicate UIDs (`ADR_DUPLICATE_UID`).
 #[derive(Debug, Default)]
@@ -425,8 +496,8 @@ pub(crate) fn resolve_cli_cortex_home() -> Option<PathBuf> {
 }
 
 /// Preflight solo ledger pin coherence, duplicate-UID hygiene, and `_cortex/` /
-/// `$CORTEX_HOME/lifecycle_pins/` writability BEFORE mutating SQLite in `cortex adr revoke` /
-/// `cortex adr supersede`, eliminating post-commit split-brain failures.
+/// `$CORTEX_HOME/lifecycle_pins/` writability BEFORE mutating SQLite in `cortex adr supersede`,
+/// eliminating post-commit split-brain failures.
 pub(crate) fn preflight_solo_deprecation_ledger_if_eligible(
     ws: &Path,
     target_uid: &str,
@@ -463,7 +534,7 @@ pub(crate) fn preflight_solo_deprecation_ledger_if_eligible(
     preflight_ledger_and_solo_pin(ws, false, cortex_home.as_deref())
 }
 
-/// Synchronize a solo-mode deprecation from legacy `cortex adr revoke` / DB-only `cortex adr supersede`
+/// Synchronize a solo-mode deprecation from DB-only `cortex adr supersede`
 /// into `_cortex/adr_lifecycle.json` + `<cortex_home>/lifecycle_pins/` strictly when the target
 /// (and any `superseded_by`) satisfies `H12` non-`local_only` + non-`CONSTITUTIONAL` + unique stamped
 /// Markdown ADR checks. Returns `Ok(true)` if the ledger was updated, `Ok(false)` if skipped

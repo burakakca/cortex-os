@@ -285,15 +285,15 @@ fn rt01_n1_manifest_compatibility_downgrade_refusal_and_partial_bootstrap_profil
         })
     );
 
-    // 6. Partial-target `cortex bootstrap --target cursor` without flags inherits `bootstrap_profile`.
+    // 6. Partial-target `cortex init --target cursor` without flags inherits `bootstrap_profile`.
     let out = Command::new(cortex_bin())
-        .args(["bootstrap", "--target", "cursor", "--workspace"])
+        .args(["init", "--target", "cursor", "--no-full-power", "--workspace"])
         .arg(&ws)
         .arg("--cortex-home")
         .arg(&ch)
         .env("CORTEX_HOME", &ch)
         .output()
-        .expect("run cortex bootstrap --target cursor");
+        .expect("run cortex init --target cursor");
     assert_eq!(
         out.status.code(),
         Some(EXIT_OK as i32),

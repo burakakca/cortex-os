@@ -83,11 +83,12 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Revoke (`DEPRECATE`) an active ADR (by UID or `.md` path) after human presence check.
+    /// Retired duplicate command (use `cortex adr review <UID> --deprecate`).
+    #[command(hide = true)]
     Revoke {
-        uid: String,
+        uid: Option<String>,
         #[arg(long)]
-        reason: String,
+        reason: Option<String>,
         /// Optional active `HUMAN_VERIFIED` or `CONSTITUTIONAL` replacement ADR/rule UID in the same namespace.
         #[arg(long = "superseded-by")]
         superseded_by: Option<String>,
