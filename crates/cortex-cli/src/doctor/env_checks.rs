@@ -93,7 +93,19 @@ fn has_mise_shims_segment(path: &Path) -> bool {
     false
 }
 
-fn is_mise_shims_dir(dir: &Path, mise_shims_roots: &[PathBuf]) -> bool {
+pub(crate) fn collect_mise_shims_roots(mise_data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut mise_shims_roots = Vec::new();
+    if let Some(mdata) = mise_data_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let shims = mdata.join("shims");
+        if let Ok(canon_shims) = fs::canonicalize(&shims) {
+            mise_shims_roots.push(canon_shims);
+        }
+        mise_shims_roots.push(shims);
+    }
+    mise_shims_roots
+}
+
+pub(crate) fn is_mise_shims_dir(dir: &Path, mise_shims_roots: &[PathBuf]) -> bool {
     let matches_roots = |p: &Path| {
         let p_norm = p.to_string_lossy();
         let pb = p_norm.trim_end_matches('/').as_bytes();
@@ -317,14 +329,7 @@ fn find_binary_in_sanitized_path_inner(
     if let Some(ref c) = canon_ws {
         ws_roots.push(c.as_path());
     }
-    let mut mise_shims_roots = Vec::new();
-    if let Some(mdata) = mise_data_dir.filter(|p| !p.as_os_str().is_empty()) {
-        let shims = mdata.join("shims");
-        if let Ok(canon_shims) = fs::canonicalize(&shims) {
-            mise_shims_roots.push(canon_shims);
-        }
-        mise_shims_roots.push(shims);
-    }
+    let mise_shims_roots = collect_mise_shims_roots(mise_data_dir);
     for dir in std::env::split_paths(path_os) {
         if dir.as_os_str().is_empty()
             || !dir.is_absolute()

@@ -466,9 +466,16 @@ pub fn run_doc11_path_shadowing_check_with_timeout(
     let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
     let mut distinct: Vec<PathBinaryEntry> = Vec::new();
 
+    let mise_data = std::env::var_os("MISE_DATA_DIR").map(PathBuf::from);
+    let mise_shims_roots =
+        crate::doctor::env_checks::collect_mise_shims_roots(mise_data.as_deref());
+
     if let Some(path_os) = path_os_opt {
         for dir in std::env::split_paths(path_os) {
-            if dir.as_os_str().is_empty() || distinct.len() >= MAX_DISTINCT_PATH_BINARIES {
+            if dir.as_os_str().is_empty()
+                || distinct.len() >= MAX_DISTINCT_PATH_BINARIES
+                || crate::doctor::env_checks::is_mise_shims_dir(&dir, &mise_shims_roots)
+            {
                 continue;
             }
             let candidate = dir.join("cortex");
@@ -479,6 +486,12 @@ pub fn run_doc11_path_shadowing_check_with_timeout(
                 continue;
             }
             let canonical_path = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if canonical_path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("mise"))
+            {
+                continue;
+            }
             if !seen_canonical.insert(canonical_path.clone()) {
                 continue;
             }
@@ -664,6 +677,54 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(slow_res.binaries.len(), 1);
         assert_eq!(slow_res.binaries[0].version_output, "timeout(>250ms)");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc11_ignores_mise_shim_proxies_while_catching_real_duplicate_binaries() {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-doc11-mise-{}", &nonce[..12]));
+        let mise_shims = root.join("share/mise/shims");
+        let mise_cellar = root.join("homebrew/bin");
+        let cargo_bin = root.join("cargo/bin");
+        let extra_bin = root.join("local/bin");
+        for d in [&mise_shims, &mise_cellar, &cargo_bin, &extra_bin] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+
+        // Fake `mise` binary symlinked into `mise/shims/cortex`.
+        let fake_mise = mise_cellar.join("mise");
+        fs::write(&fake_mise, "#!/bin/sh\necho '2026.11.8 macos-arm64'\n").unwrap();
+        fs::set_permissions(&fake_mise, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&fake_mise, mise_shims.join("cortex")).unwrap();
+
+        // Single real `cortex` binary (symlinked to current_exe for fast in-process probe).
+        let current_exe = std::env::current_exe().expect("current_exe");
+        std::os::unix::fs::symlink(&current_exe, cargo_bin.join("cortex")).unwrap();
+
+        let path_with_mise =
+            std::env::join_paths([&mise_shims, &cargo_bin]).expect("join PATH");
+        let res_ok = run_doc11_path_shadowing_check_with_timeout(
+            Some(path_with_mise.as_os_str()),
+            Duration::from_secs(1),
+        );
+        assert_eq!(res_ok.check.status, "ok", "mise shim must not trigger DOC-11: {:?}", res_ok.check);
+        assert_eq!(res_ok.binaries.len(), 1);
+
+        // Adding a genuine second `cortex` binary must still warn.
+        let dup_bin = extra_bin.join("cortex");
+        fs::write(&dup_bin, "#!/bin/sh\necho 'cortex 3.21.0'\n").unwrap();
+        fs::set_permissions(&dup_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_with_dup =
+            std::env::join_paths([&mise_shims, &cargo_bin, &extra_bin]).expect("join PATH");
+        let res_warn = run_doc11_path_shadowing_check_with_timeout(
+            Some(path_with_dup.as_os_str()),
+            Duration::from_secs(1),
+        );
+        assert_eq!(res_warn.check.status, "warn");
+        assert_eq!(res_warn.summary_label, "warn_shadowing");
+        assert_eq!(res_warn.binaries.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }
