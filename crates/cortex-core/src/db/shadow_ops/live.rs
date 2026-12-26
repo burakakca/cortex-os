@@ -242,6 +242,48 @@ pub fn prune_expired_shadow_candidates(
     }
 }
 
+/// Strictly read-only count of expired, prunable `shadow_rule_candidates` rows scoped to
+/// verified `namespace` (`expires_at <= canon_now`, excluding rows backed by a live `PENDING`
+/// promotion whose TTL would be refreshed rather than deleted).
+pub fn count_expired_shadow_candidates(
+    conn: &Connection,
+    namespace: &str,
+    now_iso: &str,
+) -> rusqlite::Result<usize> {
+    let ns = namespace.trim();
+    if ns.is_empty() {
+        return Err(msg_err_to_sqlite(
+            "NAMESPACE_BOLA_DENIED: count_expired_shadow_candidates requires verified non-empty namespace",
+        ));
+    }
+    let canon_now = canonicalize_shadow_utc_iso(now_iso)?;
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM shadow_rule_candidates
+         WHERE namespace = ?1
+           AND expires_at <= ?2
+           AND NOT (
+               promoted_mutation_id IS NOT NULL
+               AND EXISTS (
+                   SELECT 1
+                   FROM pending_hitl_mutations m
+                   JOIN nodes n
+                     ON n.namespace = m.target_namespace
+                    AND n.uid = m.target_uid
+                    AND n.rev_seq = m.target_rev_seq
+                   WHERE m.target_namespace = shadow_rule_candidates.namespace
+                     AND m.mutation_id = shadow_rule_candidates.promoted_mutation_id
+                     AND m.status = 'PENDING'
+                     AND n.stage_status = 'ACTIVE'
+                     AND n.epistemic_status = 'PROVISIONAL'
+               )
+           )",
+        params![ns, canon_now],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

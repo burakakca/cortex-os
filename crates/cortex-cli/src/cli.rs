@@ -58,6 +58,8 @@ pub enum Commands {
     CiCheck(CiCheckArgs),
     /// Preflight environment, socket, toolchain, 5-harness, MCP, template-drift, PATH, grants, policy-lock, and ADR-health audit (`DOC-01..14`).
     Doctor(DoctorArgs),
+    /// Unified read-only workspace linter for ADRs, AST rules, policy lockfile, ADR health, and local diffs.
+    Lint(LintArgs),
     /// Non-destructive workspace template & additive SQLite upgrade (`--dry-run`, `--adopt`, `--rollback`).
     Upgrade(UpgradeArgs),
     /// Manage background `cortex serve` OS service (`launchd` / `systemd --user`).
@@ -168,6 +170,7 @@ impl Commands {
             Self::CiCheck(_)
             | Self::SynthesizeRule(_)
             | Self::Doctor(_)
+            | Self::Lint(_)
             | Self::Policy(_)
             | Self::Toolchain(_)
             | Self::Spec(_)
@@ -216,7 +219,12 @@ impl Commands {
             },
             Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::SqliteOnlyZeroModel,
             Self::Consolidate(args)
-                if args.show_shadow.is_some() || !args.dismiss_shadow.is_empty() =>
+                if args.show_shadow.is_some()
+                    || !args.dismiss_shadow.is_empty()
+                    || (args.all_shadow
+                        && !args.stage
+                        && args.stage_shadow.is_empty()
+                        && args.threshold.is_none()) =>
             {
                 CommandInitPolicy::SqliteOnlyZeroModel
             }

@@ -221,8 +221,9 @@ cortex decide \
 git add .
 git commit -s -m 'chore: initialize CORTEX-OS constitution and 5-harness setup'
 
-# Read-only preflight audit (DOC-01..DOC-13)
+# Read-only preflight audit (DOC-01..DOC-14) and unified local linter (ADRs, rules, policy, diff)
 cortex doctor
+cortex lint --diff
 ```
 
 Open **`agy`**, **Claude Code**, **Cursor**, **OpenCode**, or **Pi**—your agent immediately sees the currency rule, protects `.env*` and governance paths, and exposes all **6 Exocortex MCP tools** (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`, `cortex_request_access`, and `cortex_adr_health`).

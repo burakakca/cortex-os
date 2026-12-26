@@ -299,11 +299,11 @@ pub(super) fn run_adr_stamp_cli(args: AdrStampCliArgs) -> ExitCode {
     {
         return emit_stamp_error(emit_json, CanonicalExitCode::PolicyTamperDetected, &msg, None);
     }
-    if !args.staged {
+    if !args.staged && args.no_db {
         return emit_stamp_error(
             emit_json,
             CanonicalExitCode::ShallowRepoOrUsage,
-            "cortex adr stamp requires `--staged` (`cortex adr stamp --staged`)",
+            "cortex adr stamp --no-db requires `--staged` (`cortex adr stamp --staged --no-db`)",
             None,
         );
     }

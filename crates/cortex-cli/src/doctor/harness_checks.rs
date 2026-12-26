@@ -59,9 +59,7 @@ fn eval_layout_result(
             if remediation.is_none() {
                 *remediation = Some(remediation_msg.to_string());
             }
-            if first_failure.is_none() {
-                *first_failure = Some((code, err));
-            }
+            crate::doctor::record_doctor_failure(first_failure, code, err);
             "invalid".to_string()
         }
     }
@@ -106,9 +104,7 @@ pub(crate) fn run_doc08_harness_checks(
     let mut parts = Vec::new();
     let mut remediation = None;
     let mut record = |code: CanonicalExitCode, msg: String| {
-        if first_failure.is_none() {
-            *first_failure = Some((code, msg));
-        }
+        crate::doctor::record_doctor_failure(first_failure, code, msg);
     };
 
     // 1. Check `cortex` binary presence in `PATH` (`GAP-01` advisory check preserving read-only & CI compatibility).

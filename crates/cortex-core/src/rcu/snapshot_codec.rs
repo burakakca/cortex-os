@@ -54,6 +54,37 @@ struct LegacySnapshotPayloadV33 {
     edges: Vec<IndexedEdge>,
 }
 
+/// Read an existing `0600` 256-bit (`32`-byte) BLAKE3 MAC key for `snapshot.bin` strictly
+/// read-only without creating any file or parent directory (`O_NOFOLLOW | O_NONBLOCK`).
+/// Returns `Ok(None)` when `key_path` does not exist.
+pub fn load_snapshot_key_readonly(key_path: &Path) -> io::Result<Option<[u8; 32]>> {
+    let euid = cortex_sys::uid::current_euid();
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut f = match opts.open(key_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "snapshot.key must be a 0600 regular file owned by current UID",
+        ));
+    }
+    if meta.len() != 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot.key must be exactly 32 bytes",
+        ));
+    }
+    let mut key = [0u8; 32];
+    f.read_exact(&mut key)?;
+    Ok(Some(key))
+}
+
 /// Load or generate a `0600` 256-bit (`32`-byte) BLAKE3 MAC key for `snapshot.bin`.
 pub fn load_or_create_snapshot_key(key_path: &Path) -> io::Result<[u8; 32]> {
     let euid = cortex_sys::uid::current_euid();
@@ -701,6 +732,54 @@ pub fn read_verified_snapshot(
     decode_cxsnap37_body(&body, expected_model_id)
 }
 
+/// Strictly read-only helper that loads `snapshot.key` via [`load_snapshot_key_readonly`] (never
+/// creating files) and verifies `snapshot.bin` via [`read_verified_snapshot`]. Returns `Ok(None)`
+/// if either file is absent.
+pub fn load_verified_snapshot_readonly(
+    snapshot_path: &Path,
+    key_path: &Path,
+    expected_model_id: &str,
+) -> io::Result<Option<ActiveSnapshot>> {
+    let Some(mac_key) = load_snapshot_key_readonly(key_path)? else {
+        return Ok(None);
+    };
+    match read_verified_snapshot(snapshot_path, &mac_key, expected_model_id) {
+        Ok(snap) => Ok(Some(snap)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Extract verified `(rowid_id, wal_seq) -> embedding` vectors for active live recallable nodes in
+/// `namespace` from an authenticated [`ActiveSnapshot`].
+pub fn extract_verified_embeddings_for_namespace(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+) -> HashMap<(i64, u64), Vec<f32>> {
+    let mut out = HashMap::new();
+    if snap.dim == 0 {
+        return out;
+    }
+    for (slot, node) in snap.nodes.iter().enumerate() {
+        if snap.is_slot_active(slot) && node.is_live_recallable() && node.namespace == namespace {
+            let start = slot.saturating_mul(snap.dim);
+            let end = start.saturating_add(snap.dim);
+            if let Some(slice) = snap.vectors.get(start..end) {
+                out.insert((node.rowid_id, node.wal_seq), slice.to_vec());
+            }
+        }
+    }
+    for entry in snap.delta.iter_active() {
+        if entry.node.is_live_recallable()
+            && entry.node.namespace == namespace
+            && entry.vector.len() == snap.dim
+        {
+            out.insert((entry.node.rowid_id, entry.node.wal_seq), entry.vector.to_vec());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,6 +970,86 @@ mod tests {
             .err()
             .expect("forged node_count must fail");
         assert_eq!(count_err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_snapshot_loader_never_creates_key_and_verifies_mac_permissions_and_model() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("cx_snap_ro_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let snap_path = dir.join("snapshot.bin");
+        let key_path = dir.join("snapshot.key");
+
+        // 1. Missing key returns Ok(None) and NEVER creates snapshot.key.
+        assert!(load_snapshot_key_readonly(&key_path).expect("missing key").is_none());
+        assert!(
+            load_verified_snapshot_readonly(&snap_path, &key_path, "m1")
+                .expect("missing snap")
+                .is_none()
+        );
+        assert!(!key_path.exists(), "readonly loader must never create snapshot.key");
+
+        // 2. Write valid key + CXSNAP37 snapshot and verify extraction.
+        let key = load_or_create_snapshot_key(&key_path).expect("create key");
+        let node = IndexedNode {
+            rowid_id: 42,
+            uid: "RULE-RO-1".to_string(),
+            namespace: "ws:test".to_string(),
+            node_type: NodeType::Rule,
+            title: "Readonly Snapshot Rule".to_string(),
+            body: "Always use parameterized queries.".to_string(),
+            reversibility: Reversibility::TwoWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Sensitivity::LocalOnly,
+            model_id: "m1".to_string(),
+            wal_seq: 17,
+            valid_from: "2026-12-01T00:00:00Z".to_string(),
+            review_horizon_days: 180,
+        };
+        let mut vec = vec![0.1f32; E5_HIDDEN_SIZE];
+        vec[0] = 0.9;
+        let snap = ActiveSnapshot::build(
+            1,
+            17,
+            "m1".to_string(),
+            E5_HIDDEN_SIZE,
+            vec![(node, vec.clone())],
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        write_verified_snapshot(&snap_path, &key, &snap).expect("write v37");
+
+        let loaded = load_verified_snapshot_readonly(&snap_path, &key_path, "m1")
+            .expect("load valid")
+            .expect("snapshot present");
+        let map = extract_verified_embeddings_for_namespace(&loaded, "ws:test");
+        assert_eq!(map.get(&(42, 17)), Some(&vec));
+        assert!(extract_verified_embeddings_for_namespace(&loaded, "ws:other").is_empty());
+
+        // 3. Model mismatch fails closed.
+        assert!(load_verified_snapshot_readonly(&snap_path, &key_path, "m2").is_err());
+
+        // 4. 1-bit tamper in snapshot.bin fails keyed BLAKE3 MAC.
+        let mut bytes = fs::read(&snap_path).expect("read snap");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        fs::write(&snap_path, &bytes).expect("write tampered");
+        assert!(load_verified_snapshot_readonly(&snap_path, &key_path, "m1").is_err());
+
+        // 5. Symlinked key and overly permissive 0644 key are rejected.
+        let link_key = dir.join("snapshot.key.link");
+        symlink(&key_path, &link_key).expect("symlink");
+        assert!(load_snapshot_key_readonly(&link_key).is_err());
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        assert_eq!(
+            load_snapshot_key_readonly(&key_path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

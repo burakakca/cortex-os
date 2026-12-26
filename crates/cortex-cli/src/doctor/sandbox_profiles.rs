@@ -383,9 +383,7 @@ pub(crate) fn run_doc07_isolation_check(
     let mut parts = Vec::new();
     let mut remediation = None;
     let mut record = |code: CanonicalExitCode, msg: String| {
-        if first_failure.is_none() {
-            *first_failure = Some((code, msg));
-        }
+        crate::doctor::record_doctor_failure(first_failure, code, msg);
     };
 
     let srt_profile_path = opts.workspace.join("profiles/.srt-settings.json");

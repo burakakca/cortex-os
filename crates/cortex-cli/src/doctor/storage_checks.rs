@@ -637,9 +637,7 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     first_failure: &mut Option<(CanonicalExitCode, String)>,
 ) {
     let mut record = |code: CanonicalExitCode, msg: String| {
-        if first_failure.is_none() {
-            *first_failure = Some((code, msg));
-        }
+        crate::doctor::record_doctor_failure(first_failure, code, msg);
     };
 
     // --- DOC-05: SCIP cache, Node >= 18 LTS, & toolchain SHA-256 ---

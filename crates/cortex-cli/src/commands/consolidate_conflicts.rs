@@ -102,16 +102,12 @@ struct PreparedPairwiseNode<'a> {
     unit_clauses: Vec<UnitBearingClause>,
 }
 
-/// Run `NodeType`-aware 3-tier pairwise contradiction & duplicate analysis over active verified
-/// nodes, skipping any pair present in `active_link_skip_set` (`adr_amendments`, `SUPERSEDES`,
-/// `CONFLICTS_WITH`), and returning `(candidates, pairwise_truncated)`.
-pub(crate) fn analyze_pairwise_conflicts_and_duplicates(
-    nodes: &[NodeRecord],
+fn prepare_pairwise_nodes<'a>(
+    nodes: &'a [NodeRecord],
     embedder: &dyn Embedder,
-    sim_threshold: f64,
-    active_link_skip_set: &HashSet<(String, String)>,
     exclude_globs_by_uid: &HashMap<String, Vec<String>>,
-) -> (Vec<ConsolidateCandidate>, bool) {
+    cached_embeddings: Option<&HashMap<(i64, u64), Vec<f32>>>,
+) -> (Vec<PreparedPairwiseNode<'a>>, bool) {
     let eligible: Vec<&NodeRecord> = nodes
         .iter()
         .filter(|n| {
@@ -123,14 +119,31 @@ pub(crate) fn analyze_pairwise_conflicts_and_duplicates(
         })
         .collect();
     let pairwise_truncated = eligible.len() > MAX_CONSOLIDATE_PAIRWISE_NODES;
-
-    let prepared: Vec<PreparedPairwiseNode<'_>> = eligible
+    let prepared = eligible
         .into_iter()
         .take(MAX_CONSOLIDATE_PAIRWISE_NODES)
         .map(|n| {
             let normative = extract_normative_text_for_node(n.node_type, &n.title, &n.body);
-            let distilled = truncate_utf8_to_token_budget(&normative, CONSOLIDATE_DISTILL_MAX_TOKENS);
-            let vec = embedder.embed_passage(&n.title, distilled);
+            // Reuse MAC-verified `snapshot.bin` embeddings strictly for non-`Decision` nodes with
+            // matching `E5_HIDDEN_SIZE` dimension; `NodeType::Decision` ADRs re-embed normatively
+            // via `extract_normative_text_for_node` so Context/Consequences prose cannot cause
+            // false-positive `semantic_overlap` (`ADR-20261223-63CB25`).
+            let vec = (n.node_type != cortex_core::NodeType::Decision)
+                .then(|| {
+                    cached_embeddings
+                        .and_then(|map| map.get(&(n.rowid_id, n.wal_seq.max(0) as u64)))
+                        .filter(|v| {
+                            v.len() == cortex_core::tensor::E5_HIDDEN_SIZE
+                                && v.iter().all(|x| x.is_finite())
+                        })
+                        .cloned()
+                })
+                .flatten()
+                .unwrap_or_else(|| {
+                    let distilled =
+                        truncate_utf8_to_token_budget(&normative, CONSOLIDATE_DISTILL_MAX_TOKENS);
+                    embedder.embed_passage(&n.title, distilled)
+                });
             let verbatim_key = canonical_verbatim_normative_key(&normative);
             let globs = extract_path_globs_from_text(&n.body);
             let norm_globs = normalize_glob_set(&globs);
@@ -155,6 +168,22 @@ pub(crate) fn analyze_pairwise_conflicts_and_duplicates(
             }
         })
         .collect();
+    (prepared, pairwise_truncated)
+}
+
+/// Same as [`analyze_pairwise_conflicts_and_duplicates`], optionally reusing MAC-verified
+/// `snapshot.bin` embeddings keyed by `(rowid_id, wal_seq)` when the snapshot `model_id` matches
+/// `embedder.model_id()`, re-embedding only newer or uncached nodes.
+pub(crate) fn analyze_pairwise_conflicts_and_duplicates_with_cache(
+    nodes: &[NodeRecord],
+    embedder: &dyn Embedder,
+    sim_threshold: f64,
+    active_link_skip_set: &HashSet<(String, String)>,
+    exclude_globs_by_uid: &HashMap<String, Vec<String>>,
+    cached_embeddings: Option<&HashMap<(i64, u64), Vec<f32>>>,
+) -> (Vec<ConsolidateCandidate>, bool) {
+    let (prepared, pairwise_truncated) =
+        prepare_pairwise_nodes(nodes, embedder, exclude_globs_by_uid, cached_embeddings);
 
     let unit_cos_floor = if embedder.is_neural_e5() {
         CONSOLIDATE_UNIT_NEURAL_COSINE_FLOOR

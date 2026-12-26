@@ -6,7 +6,10 @@ pub mod sanitize;
 pub mod term;
 pub mod views;
 
-pub use sanitize::{escape_for_terminal_review, reveal_invisible_chars, sanitize_terminal_text};
+pub use sanitize::{
+    escape_for_terminal_review, escape_multiline_for_terminal_review, reveal_invisible_chars,
+    sanitize_terminal_text,
+};
 
 use crate::commands::common::{open_local_cli_engine, resolve_workspace_namespace};
 use crate::commands::governance::approve::{format_approve_review_evidence, ApproveReviewEvidence};

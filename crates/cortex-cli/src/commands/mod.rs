@@ -40,6 +40,8 @@ pub(crate) mod hooks_stop;
 pub mod init_bootstrap;
 pub mod init_cmd;
 mod init_full_power;
+pub mod lint_cmd;
+mod lint_diff;
 pub mod memory;
 pub mod outbox_cmd;
 pub mod pack_cmd;
@@ -228,6 +230,7 @@ fn dispatch_relay_subcommand(action: RelaySubcommand) -> ExitCode {
 pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
     match command {
         Commands::Doctor(args) => daemon::run_doctor_cli(args, heavy_gate),
+        Commands::Lint(args) => lint_cmd::run_lint_cli(args, heavy_gate),
         Commands::Upgrade(args) => {
             assert_gate_policy(heavy_gate, CommandInitPolicy::SqliteOnlyZeroModel);
             upgrade_cmd::run_upgrade_cli(args)
@@ -264,16 +267,10 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         }
         Commands::Init(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
-            let template = args.template.clone();
-            let parent_policy = args.parent_policy.clone();
-            let write_lock = args.write_policy_lock;
+            let (template, parent_policy, write_lock) =
+                (args.template.clone(), args.parent_policy.clone(), args.write_policy_lock);
             init_cmd::run_init_with_template(
-                args,
-                template.as_deref(),
-                parent_policy.as_deref(),
-                write_lock,
-                None,
-                None,
+                args, template.as_deref(), parent_policy.as_deref(), write_lock, None, None,
             )
         }
         Commands::Calibrate(args) => {

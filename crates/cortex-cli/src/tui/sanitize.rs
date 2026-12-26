@@ -153,6 +153,120 @@ pub fn escape_for_terminal_review(raw: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Conservative terminal cell width for hard-wrapping untrusted review text so lines can never
+/// soft-wrap past `max_width` onto column 0 without the review gutter.
+///
+/// Counts printable ASCII and common single-cell scripts (`< U+1100`) as 1 cell and conservatively
+/// counts Hangul Jamo, East Asian Wide/Fullwidth, CJK, Emoji, and other higher-plane characters
+/// (`>= U+1100`) as 2 cells.
+fn conservative_char_display_width(ch: char) -> usize {
+    if (ch as u32) < 0x1100 { 1 } else { 2 }
+}
+
+fn push_wrapped_review_line(line: &str, max_width: usize, out: &mut Vec<String>) {
+    if line.is_empty() {
+        out.push(String::new());
+        return;
+    }
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    let mut last_space_byte: Option<usize> = None;
+    let mut just_wrapped = false;
+    let start_len = out.len();
+
+    for ch in line.chars() {
+        let ch_w = conservative_char_display_width(ch);
+        if current_width + ch_w > max_width && !current.is_empty() {
+            if let Some(sp) = last_space_byte {
+                let head = current[..sp].trim_end_matches(' ').to_string();
+                let tail = current[sp + 1..].to_string();
+                out.push(head);
+                current = tail;
+                current_width = current.chars().map(conservative_char_display_width).sum();
+                last_space_byte = current.rfind(' ');
+                just_wrapped = current.is_empty();
+                if current_width + ch_w > max_width && !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                    current_width = 0;
+                    last_space_byte = None;
+                    just_wrapped = true;
+                }
+            } else {
+                out.push(std::mem::take(&mut current));
+                current_width = 0;
+                just_wrapped = true;
+            }
+        }
+        if ch == ' ' {
+            if just_wrapped && current.is_empty() {
+                continue;
+            }
+            if !current.trim().is_empty() {
+                last_space_byte = Some(current.len());
+            }
+        } else {
+            just_wrapped = false;
+        }
+        current.push(ch);
+        current_width += ch_w;
+    }
+    if !current.is_empty() || out.len() == start_len {
+        out.push(current);
+    }
+}
+
+/// Lossless multi-line terminal review escaper for untrusted Markdown/body content rendered inside
+/// gutter-quoted review cards (`  │ `).
+///
+/// - Normalizes `\r\n` to `\n` (structural line breaks only).
+/// - Escapes lone `\r` (`<U+000D>`), `\u{0085}`, `\u{2028}`, `\u{2029}`, C0/DEL/C1 controls
+///   (including `\x1b`, `\u{009B}`, `\u{009F}`), Unicode bidi overrides/isolates, and invisible
+///   or tag code points losslessly as `<U+XXXX>` without skipping CSI/OSC/APC/DCS/PM/SOS payloads.
+/// - Expands `\t` to 4 ASCII spaces.
+/// - Hard-wraps every line to `max_width.max(16)` using conservative cell widths so untrusted text
+///   can never soft-wrap to column 0 without the gutter prefix.
+///
+/// Returns `(hard_wrapped_lines, control_or_invisible_count)`.
+pub fn escape_multiline_for_terminal_review(raw: &str, max_width: usize) -> (Vec<String>, usize) {
+    let effective_width = max_width.max(16);
+    let mut escaped = String::with_capacity(raw.len());
+    let mut count = 0usize;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    escaped.push('\n');
+                } else {
+                    count += 1;
+                    escaped.push_str("<U+000D>");
+                }
+            }
+            '\n' => escaped.push('\n'),
+            '\t' => escaped.push_str("    "),
+            ch if ch.is_control()
+                || is_bidi_or_line_break_unicode(ch)
+                || is_invisible_format_char(ch) =>
+            {
+                count += 1;
+                escaped.push_str(&format!("<U+{:04X}>", ch as u32));
+            }
+            ch => escaped.push(ch),
+        }
+    }
+
+    let mut lines = Vec::new();
+    for logical in escaped.split('\n') {
+        push_wrapped_review_line(logical, effective_width, &mut lines);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    (lines, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +326,32 @@ mod tests {
         let (esc_split, cnt_split) = escape_for_terminal_review(split);
         assert_eq!(cnt_split, 3);
         assert_eq!(esc_split, "<U+001B><U+200B>ok<U+2028>next line");
+    }
+
+    #[test]
+    fn multiline_review_escaper_preserves_crlf_escapes_lone_cr_and_hard_wraps_conservatively() {
+        let raw = "Line one\r\nLine\rtwo\u{0085}nel\u{2028}ls\u{2029}ps\n\x1b_APC\x07\u{202E}bidi\u{E0041}";
+        let (lines, count) = escape_multiline_for_terminal_review(raw, 40);
+        // lone \r, \u{0085}, \u{2028}, \u{2029}, \x1b, \x07, \u{202E}, \u{E0041} = 8
+        assert_eq!(count, 8, "lines={lines:?}");
+        assert_eq!(lines[0], "Line one");
+        let joined = lines.join("");
+        assert!(joined.contains("Line<U+000D>two<U+0085>nel<U+2028>ls<U+2029>ps"), "{lines:?}");
+        assert!(joined.contains("<U+001B>_APC<U+0007><U+202E>bidi<U+E0041>"), "{lines:?}");
+        for line in &lines {
+            assert!(!line.contains('\r') && !line.contains('\n') && !line.contains('\x1b'));
+            let w: usize = line.chars().map(conservative_char_display_width).sum();
+            assert!(w <= 40, "line exceeded max_width 40 (w={w}): {line:?}");
+        }
+
+        // Unbroken 90-char token and CJK wide characters must hard-wrap strictly <= max_width.
+        let wide = format!("{} {}", "A".repeat(50), "漢".repeat(15));
+        let (wrapped, wcount) = escape_multiline_for_terminal_review(&wide, 20);
+        assert_eq!(wcount, 0);
+        assert!(wrapped.len() >= 4, "expected hard wrap: {wrapped:?}");
+        for line in &wrapped {
+            let w: usize = line.chars().map(conservative_char_display_width).sum();
+            assert!(w <= 20, "wide line exceeded max_width 20 (w={w}): {line:?}");
+        }
     }
 }

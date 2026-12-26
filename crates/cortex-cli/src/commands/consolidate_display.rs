@@ -8,7 +8,8 @@ use super::common::{
 };
 use super::consolidate_cmd::{
     ConsolidateCandidate, ConsolidateReport, DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
-    execute_consolidate_for_workspace,
+    execute_consolidate_for_workspace, execute_list_all_shadow_readonly,
+    open_consolidate_readonly_conn,
 };
 use super::consolidate_shadow::{
     DismissShadowReport, ShadowCandidateView, execute_dismiss_shadow_for_workspace,
@@ -18,7 +19,6 @@ use crate::cli::ConsolidateArgs;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
 use crate::tui::escape_for_terminal_review;
-use cortex_core::db::SqlitePool;
 use cortex_core::db::shadow_ops::canonicalize_shadow_utc_iso;
 use serde_json::json;
 use std::fmt::Write as _;
@@ -183,22 +183,110 @@ pub(super) fn emit_consolidate_error(
     }
 }
 
-/// Format a grouped human-readable `cortex consolidate` summary separating Tier-1 consolidation
-/// findings from the Tier-2 shadow buffer, highlighting multi-hit (`hits >= 2`) shadow candidates
-/// first, collapsing single-hit (`hits == 1`) entries beyond [`DEFAULT_SHADOW_PREVIEW_LIMIT`]
-/// unless `all_shadow` is `true`, and passing every untrusted string through
-/// [`escape_for_terminal_review`].
+fn finding_category_label(kind: &str) -> &'static str {
+    match kind {
+        "unit_params_conflict" | "semantic_overlap" => "Conflict",
+        "duplicate_pair" => "Duplicate",
+        "expired_review_horizon" | "stale_provisional" => "Stale",
+        _ => "Other",
+    }
+}
+
+fn shadow_summary_excerpt(reason: &str) -> &str {
+    reason
+        .split_once("): ")
+        .map(|(_, summary)| summary)
+        .unwrap_or(reason)
+}
+
+fn format_shadow_buffer_rows(
+    out: &mut String,
+    rows: &[&ConsolidateCandidate],
+    mode: &crate::fmt::OutputMode,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let summary_cap = if mode.is_tty {
+        mode.width.saturating_sub(56).clamp(24, 96)
+    } else {
+        usize::MAX
+    };
+    let table_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|c| {
+            let hits = c.shadow_hits.unwrap_or(1);
+            let status = if hits >= 2 { "corroborated" } else { "single-hit" };
+            let source = match c.shadow_verified {
+                Some(true) => "source=verified",
+                Some(false) => "source=unverified",
+                None => "source=unknown",
+            };
+            let (uid_esc, _) = escape_for_terminal_review(&c.primary_uid);
+            let (mut sum_esc, _) = escape_for_terminal_review(shadow_summary_excerpt(&c.reason));
+            if sum_esc.chars().count() > summary_cap {
+                let prefix: String = sum_esc
+                    .chars()
+                    .take(summary_cap.saturating_sub(3))
+                    .collect();
+                sum_esc = format!("{prefix}...");
+            }
+            vec![
+                uid_esc,
+                hits.to_string(),
+                status.to_string(),
+                source.to_string(),
+                sum_esc,
+            ]
+        })
+        .collect();
+    let rendered = crate::fmt::render_aligned_table(
+        &["ID", "HITS", "STATUS", "SOURCE", "SUMMARY"],
+        &table_rows,
+        mode,
+    );
+    for line in rendered.lines() {
+        let _ = writeln!(out, "  {line}");
+    }
+}
+
+/// Format a grouped human-readable `cortex consolidate` summary separating KB Hygiene Findings
+/// (`Conflict`, `Duplicate`, `Stale`) from the Tier-2 shadow buffer aligned table, highlighting
+/// multi-hit (`hits >= 2`) shadow candidates first, collapsing single-hit (`hits == 1`) entries
+/// beyond [`DEFAULT_SHADOW_PREVIEW_LIMIT`] unless `all_shadow` is `true`, and passing every
+/// untrusted string through [`escape_for_terminal_review`].
+#[cfg(test)]
 pub(crate) fn format_consolidate_human_report(rep: &ConsolidateReport, all_shadow: bool) -> String {
+    format_consolidate_human_report_with_mode(rep, all_shadow, &crate::fmt::OutputMode::plain())
+}
+
+pub(crate) fn format_consolidate_human_report_with_mode(
+    rep: &ConsolidateReport,
+    all_shadow: bool,
+    mode: &crate::fmt::OutputMode,
+) -> String {
     let mut out = String::new();
-    let mode = if rep.dry_run { "dry-run" } else { "staged" };
     let (tier1, shadow): (Vec<&ConsolidateCandidate>, Vec<&ConsolidateCandidate>) = rep
         .candidates
         .iter()
         .partition(|c| c.kind != "shadow_candidate");
+    let shadow_only_view = rep.dry_run && all_shadow && rep.scanned_nodes == 0 && tier1.is_empty();
+    let run_mode = if shadow_only_view {
+        "dry-run, shadow-only"
+    } else if rep.dry_run {
+        "dry-run"
+    } else {
+        "staged"
+    };
 
+    let expired_part = if rep.shadow_expired > 0 {
+        format!(", shadow_expired={}", rep.shadow_expired)
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "cortex consolidate ({mode}): scanned {} active node(s), shadow_pruned={}, shadow_active={}, {} consolidation finding(s), {} unpromoted shadow candidate(s), {} staged HITL item(s)",
+        "cortex consolidate ({run_mode}): scanned {} active node(s), shadow_pruned={}{expired_part}, shadow_active={}, {} consolidation finding(s), {} unpromoted shadow candidate(s), {} staged HITL item(s)",
         rep.scanned_nodes,
         rep.shadow_pruned,
         rep.shadow_active,
@@ -209,15 +297,27 @@ pub(crate) fn format_consolidate_human_report(rep: &ConsolidateReport, all_shado
 
     if !tier1.is_empty() {
         let _ = writeln!(out, "Consolidation findings ({}):", tier1.len());
-        for c in &tier1 {
-            let (kind_esc, _) = escape_for_terminal_review(&c.kind);
-            let (uid_esc, _) = escape_for_terminal_review(&c.primary_uid);
-            let (reason_esc, _) = escape_for_terminal_review(&c.reason);
-            let _ = writeln!(out, "  - [{kind_esc}] {uid_esc} — {reason_esc}");
+        for category in ["Conflict", "Duplicate", "Stale", "Other"] {
+            let group: Vec<&ConsolidateCandidate> = tier1
+                .iter()
+                .copied()
+                .filter(|c| finding_category_label(&c.kind) == category)
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "  {} ({}):", mode.bold(category), group.len());
+            for c in group {
+                let (kind_esc, _) = escape_for_terminal_review(&c.kind);
+                let (uid_esc, _) = escape_for_terminal_review(&c.primary_uid);
+                let (reason_esc, _) = escape_for_terminal_review(&c.reason);
+                let _ = writeln!(out, "    - [{kind_esc}] {uid_esc} — {reason_esc}");
+            }
         }
     }
 
-    if !shadow.is_empty() {
+    let has_shadow = !shadow.is_empty();
+    if has_shadow {
         let (corroborated, single_hit): (Vec<&ConsolidateCandidate>, Vec<&ConsolidateCandidate>) =
             shadow
                 .into_iter()
@@ -229,21 +329,17 @@ pub(crate) fn format_consolidate_human_report(rep: &ConsolidateReport, all_shado
             corroborated.len(),
             single_hit.len()
         );
-        for c in &corroborated {
-            let (uid_esc, _) = escape_for_terminal_review(&c.primary_uid);
-            let (reason_esc, _) = escape_for_terminal_review(&c.reason);
-            let _ = writeln!(out, "  - [shadow_candidate] {uid_esc} — {reason_esc}");
-        }
         let show_count = if all_shadow || single_hit.len() <= DEFAULT_SHADOW_PREVIEW_LIMIT {
             single_hit.len()
         } else {
             DEFAULT_SHADOW_PREVIEW_LIMIT
         };
-        for c in single_hit.iter().take(show_count) {
-            let (uid_esc, _) = escape_for_terminal_review(&c.primary_uid);
-            let (reason_esc, _) = escape_for_terminal_review(&c.reason);
-            let _ = writeln!(out, "  - [shadow_candidate] {uid_esc} — {reason_esc}");
-        }
+        let mut visible: Vec<&ConsolidateCandidate> =
+            Vec::with_capacity(corroborated.len() + show_count);
+        visible.extend(corroborated.iter().copied());
+        visible.extend(single_hit.iter().take(show_count).copied());
+        format_shadow_buffer_rows(&mut out, &visible, mode);
+
         let omitted = single_hit.len().saturating_sub(show_count);
         if omitted > 0 {
             let remaining = &single_hit[show_count..];
@@ -262,6 +358,46 @@ pub(crate) fn format_consolidate_human_report(rep: &ConsolidateReport, all_shado
     if let Some(ref rec) = rep.shadow_review_outcomes.recommendation {
         let (rec_esc, _) = escape_for_terminal_review(rec);
         let _ = writeln!(out, "  recommendation: {rec_esc}");
+    }
+
+    let has_stageable_tier1 = tier1.iter().any(|c| {
+        matches!(
+            c.kind.as_str(),
+            "duplicate_pair" | "expired_review_horizon" | "stale_provisional"
+        )
+    });
+    if !rep.dry_run && !rep.staged_mutation_ids.is_empty() {
+        let _ = writeln!(out, "Staged HITL mutations ({}):", rep.staged_mutation_ids.len());
+        for mid in &rep.staged_mutation_ids {
+            let (mid_esc, _) = escape_for_terminal_review(mid);
+            let _ = writeln!(out, "  - {mid_esc}");
+        }
+        let _ = writeln!(out, "Next steps:");
+        if let Some(first_mid) = rep.staged_mutation_ids.first() {
+            let (first_esc, _) = escape_for_terminal_review(first_mid);
+            let _ = writeln!(
+                out,
+                "  - Approve via /dev/tty: cortex approve {first_esc} (or inspect all in `cortex tui`)"
+            );
+        }
+    } else if rep.dry_run && (has_stageable_tier1 || has_shadow || rep.shadow_expired > 0) {
+        let _ = writeln!(out, "Next steps:");
+        if has_stageable_tier1 {
+            let _ = writeln!(out, "  - Stage KB hygiene findings: cortex consolidate --stage");
+        }
+        if has_shadow {
+            let _ = writeln!(
+                out,
+                "  - Inspect / stage / dismiss shadow: cortex consolidate --show-shadow <ID> | --stage-shadow <ID> | --dismiss-shadow <ID>"
+            );
+        }
+        if rep.shadow_expired > 0 {
+            let _ = writeln!(
+                out,
+                "  - Prune {} expired shadow row(s): cortex gc",
+                rep.shadow_expired
+            );
+        }
     }
     out
 }
@@ -465,29 +601,9 @@ fn run_show_shadow_cli(
     }
 
     let namespace = compute_workspace_namespace_readonly(&ws);
-    let pool = match SqlitePool::open_cortex_readonly(&db_path, 1) {
-        Ok(p) => p,
-        Err(e) => {
-            emit_consolidate_error(
-                emit_json,
-                CanonicalExitCode::ShallowRepoOrUsage,
-                None,
-                &format!("cortex consolidate failed: {e}"),
-            );
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-    let conn = match pool.acquire() {
+    let conn = match open_consolidate_readonly_conn(&db_path) {
         Ok(c) => c,
-        Err(e) => {
-            emit_consolidate_error(
-                emit_json,
-                CanonicalExitCode::ShallowRepoOrUsage,
-                None,
-                &format!("cortex consolidate failed: {e}"),
-            );
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
+        Err(e) => return emit_consolidate_runtime_error(emit_json, &e),
     };
     match fetch_shadow_candidate_for_show(&conn, &namespace, trimmed_id, &canon_now) {
         Ok(view) => {
@@ -544,6 +660,54 @@ pub fn run_consolidate_cli_impl(
         origin_env.as_deref(),
         emit_json,
     )
+}
+
+fn resolve_consolidate_ws_and_db(
+    workspace_opt: Option<PathBuf>,
+    db_opt: Option<PathBuf>,
+    cortex_home_override: Option<&Path>,
+    emit_json: bool,
+) -> Result<(PathBuf, PathBuf), ExitCode> {
+    let ws = resolve_workspace_or_cwd(workspace_opt).map_err(|e| {
+        emit_consolidate_error(
+            emit_json,
+            CanonicalExitCode::ShallowRepoOrUsage,
+            None,
+            &format!("cortex consolidate error: {e}"),
+        );
+        ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+    })?;
+    let db_path = db_opt.unwrap_or_else(|| {
+        cortex_home_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(resolve_cortex_home_dir)
+            .join("cortex.sqlite")
+    });
+    if let Err((code, msg)) = check_db_path_safe(&db_path) {
+        let is_tamper = code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        let canon = if is_tamper {
+            CanonicalExitCode::PolicyTamperDetected
+        } else {
+            CanonicalExitCode::ShallowRepoOrUsage
+        };
+        let err_code = is_tamper.then_some("POLICY_TAMPER_DETECTED");
+        emit_consolidate_error(emit_json, canon, err_code, &msg);
+        return Err(code);
+    }
+    Ok((ws, db_path))
+}
+
+fn emit_consolidate_report(rep: &ConsolidateReport, all_shadow: bool, emit_json: bool) -> ExitCode {
+    if emit_json {
+        crate::fmt::print_json(rep);
+    } else {
+        let mode = crate::fmt::OutputMode::detect_stdout();
+        print!(
+            "{}",
+            format_consolidate_human_report_with_mode(rep, all_shadow, &mode)
+        );
+    }
+    ExitCode::from(EXIT_OK)
 }
 
 pub(super) fn run_consolidate_cli_args_with_context(
@@ -615,6 +779,28 @@ pub(super) fn run_consolidate_cli_args_with_context(
         );
     }
 
+    // Shadow-only `--all-shadow` (without `--stage`, `--stage-shadow`, or `--threshold`) runs
+    // strictly read-only under `SqliteOnlyZeroModel` with zero model load and zero pairwise scan.
+    if args.all_shadow
+        && !args.stage
+        && args.stage_shadow.is_empty()
+        && args.threshold.is_none()
+    {
+        let (ws, db_path) = match resolve_consolidate_ws_and_db(
+            args.workspace,
+            args.db,
+            ctx.cortex_home_override,
+            emit_json,
+        ) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+        return match execute_list_all_shadow_readonly(&ws, &db_path, ctx.now_iso) {
+            Ok(rep) => emit_consolidate_report(&rep, true, emit_json),
+            Err(e) => emit_consolidate_runtime_error(emit_json, &e),
+        };
+    }
+
     let threshold = args.threshold.unwrap_or(DEFAULT_CONSOLIDATE_SIM_THRESHOLD);
     if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
         let msg = format!("invalid similarity_threshold `{threshold}` (expected 0.0..=1.0)");
@@ -643,35 +829,15 @@ pub(super) fn run_consolidate_cli_args_with_context(
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
-    let ws = match resolve_workspace_or_cwd(args.workspace) {
-        Ok(w) => w,
-        Err(e) => {
-            emit_consolidate_error(
-                emit_json,
-                CanonicalExitCode::ShallowRepoOrUsage,
-                None,
-                &format!("cortex consolidate error: {e}"),
-            );
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
+    let (ws, db_path) = match resolve_consolidate_ws_and_db(
+        args.workspace,
+        args.db,
+        ctx.cortex_home_override,
+        emit_json,
+    ) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
-    let db_path = args.db.unwrap_or_else(|| {
-        ctx.cortex_home_override
-            .map(Path::to_path_buf)
-            .unwrap_or_else(resolve_cortex_home_dir)
-            .join("cortex.sqlite")
-    });
-    if let Err((code, msg)) = check_db_path_safe(&db_path) {
-        let is_tamper = code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        let canon = if is_tamper {
-            CanonicalExitCode::PolicyTamperDetected
-        } else {
-            CanonicalExitCode::ShallowRepoOrUsage
-        };
-        let err_code = is_tamper.then_some("POLICY_TAMPER_DETECTED");
-        emit_consolidate_error(emit_json, canon, err_code, &msg);
-        return code;
-    }
 
     match execute_consolidate_for_workspace(
         &ws,
@@ -682,14 +848,7 @@ pub(super) fn run_consolidate_cli_args_with_context(
         &validated_shadow_ids,
         ctx.now_iso,
     ) {
-        Ok(rep) => {
-            if emit_json {
-                crate::fmt::print_json(&rep);
-            } else {
-                print!("{}", format_consolidate_human_report(&rep, args.all_shadow));
-            }
-            ExitCode::from(EXIT_OK)
-        }
+        Ok(rep) => emit_consolidate_report(&rep, args.all_shadow, emit_json),
         Err(e) => emit_consolidate_runtime_error(emit_json, &e),
     }
 }

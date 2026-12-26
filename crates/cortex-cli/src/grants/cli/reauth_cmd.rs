@@ -22,10 +22,12 @@ use crate::ipc::current_euid;
 use crate::ipc::peer_process::{
     PeerAncestryInspection, PeerTraceInspection, inspect_peer_process_ancestry,
 };
-use crate::tty_challenge::verify_tty_pin_exchange;
+use crate::tty_challenge::{
+    generate_csprng_4digit_pin, verify_tty_pin_exchange_interactive,
+};
+use crate::tui::escape_for_terminal_review;
 use cortex_core::grants::{
     contains_forbidden_terminal_chars, format_unix_to_rfc3339_utc, parse_grant_duration_secs,
-    sanitize_grant_reason,
 };
 use serde_json::json;
 use std::io::{BufRead, Write};
@@ -174,21 +176,85 @@ pub fn confirm_reauth_session_on_tty_streams<R: BufRead, W: Write>(
                 .to_string(),
         );
     }
-    let safe_comm = sanitize_grant_reason(comm_opt.unwrap_or("(unknown)"));
-    let comm_display = if safe_comm.is_empty() {
+    let raw_comm = comm_opt.unwrap_or("(unknown)");
+    let (esc_comm, _) = escape_for_terminal_review(raw_comm);
+    let comm_display = if esc_comm.trim().is_empty() {
         "(unknown)"
     } else {
-        safe_comm.as_str()
+        esc_comm.trim()
     };
+    let pid_str = pid.to_string();
+    let start_str = start_time_token.to_string();
+    let ttl_str = format!("{ttl_secs}s");
+    let (card, _) = crate::fmt::build_simple_review_card(
+        "---- Orphan Reauth Session Review Card (cortex grant reauth-session) ----",
+        &[
+            ("pid", &pid_str),
+            ("comm", raw_comm),
+            ("exe", canonical_exe_path),
+            ("start_time_token", &start_str),
+            ("workspace_ns", workspace_ns),
+            ("ttl", &ttl_str),
+        ],
+    );
     let summary = format!(
         "pid={pid} comm={comm_display} exe={canonical_exe_path} start_time_token={start_time_token} workspace_ns={workspace_ns} ttl={ttl_secs}s"
     );
-    verify_tty_pin_exchange(
+    verify_tty_pin_exchange_interactive(
         reader,
         writer,
         "cortex grant reauth-session",
         &summary,
+        &card.render_lines(),
+        &[],
         expected_pin,
+        false,
+        || Ok(expected_pin.to_string()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_reauth_session_on_dev_tty_interactive<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    pid: u32,
+    comm_opt: Option<&str>,
+    canonical_exe_path: &str,
+    start_time_token: u64,
+    workspace_ns: &str,
+    ttl_secs: u64,
+    expected_pin: &str,
+) -> Result<String, String> {
+    let raw_comm = comm_opt.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("(unknown)");
+    let (esc_comm, _) = crate::tui::escape_for_terminal_review(raw_comm);
+    let comm_display = if esc_comm.trim().is_empty() { "(unknown)" } else { esc_comm.trim() };
+    let pid_str = pid.to_string();
+    let start_str = start_time_token.to_string();
+    let ttl_str = format!("{ttl_secs}s");
+    let (card, _) = crate::fmt::build_simple_review_card(
+        "---- Orphan Reauth Session Review Card (cortex grant reauth-session) ----",
+        &[
+            ("pid", &pid_str),
+            ("comm", raw_comm),
+            ("exe", canonical_exe_path),
+            ("start_time_token", &start_str),
+            ("workspace_ns", workspace_ns),
+            ("ttl", &ttl_str),
+        ],
+    );
+    let summary = format!(
+        "pid={pid} comm={comm_display} exe={canonical_exe_path} start_time_token={start_time_token} workspace_ns={workspace_ns} ttl={ttl_secs}s"
+    );
+    verify_tty_pin_exchange_interactive(
+        reader,
+        writer,
+        "cortex grant reauth-session",
+        &summary,
+        &card.render_lines(),
+        &[],
+        expected_pin,
+        true,
+        || generate_csprng_4digit_pin().map_err(|e| format!("CSPRNG `/dev/tty` PIN error: {e}")),
     )
 }
 
@@ -248,7 +314,7 @@ fn run_reauth_mint(
 
     let (mut reader, mut tty_writer, pin) = open_verified_dev_tty("grant_reauth_session")
         .map_err(|msg| (CanonicalExitCode::PolicyTamperDetected, msg))?;
-    confirm_reauth_session_on_tty_streams(
+    confirm_reauth_session_on_dev_tty_interactive(
         &mut reader,
         &mut tty_writer,
         pid,
@@ -301,6 +367,23 @@ fn run_reauth_revoke(
     revoke_all: bool,
     json_out: bool,
 ) -> Result<(), (CanonicalExitCode, String)> {
+    if let Some(att_id) = revoke_id {
+        let sessions =
+            load_verified_reauth_sessions(&ctx.grants_dir).map_err(map_reauth_store_err)?;
+        let exists_active = sessions.iter().any(|sess| {
+            sess.workspace_ns == ctx.ws_ns && sess.attestation_id.eq_ignore_ascii_case(att_id)
+        });
+        if !exists_active {
+            let (safe_id, _) = escape_for_terminal_review(att_id);
+            return Err((
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!(
+                    "reauth session `{safe_id}` not found or already revoked in workspace `{}`",
+                    ctx.ws_ns
+                ),
+            ));
+        }
+    }
     let target_label = if revoke_all {
         format!("ALL reauth sessions in {}", ctx.ws_ns)
     } else {

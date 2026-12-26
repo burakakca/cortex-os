@@ -42,6 +42,7 @@ pub enum AdrSubcommand {
     /// syncing `$CORTEX_HOME/cortex.sqlite` (or `--db <PATH>`) by default; pass `--no-db` for
     /// stateless Git-only / co-signing stamps (`StatelessZeroDb`).
     Stamp {
+        /// Stamp all Git-staged `docs/adr/*.md` files (default in interactive DB-sync mode; required with `--no-db`).
         #[arg(long)]
         staged: bool,
         /// Optional maintainer signer ID from `_genesis/maintainers.toml`.

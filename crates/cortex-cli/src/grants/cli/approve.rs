@@ -20,7 +20,8 @@ use crate::grants::store::{
 use cortex_core::db::grant_audit_action;
 use cortex_core::grants::{
     ActiveGrant, GRANT_STORE_SCHEMA_VERSION, GrantCapability, GrantDuration, GrantStatus,
-    GrantStoreSnapshot, GrantTarget, GrantTier, OperationKind, format_unix_to_rfc3339_utc,
+    GrantStoreSnapshot, GrantTarget, GrantTier, OperationKind, PendingGrantRequest,
+    format_unix_to_rfc3339_utc,
     parse_git_local_actions, sanitize_grant_reason, validate_canonical_target_scope,
     validate_grant_invariants,
 };
@@ -360,6 +361,103 @@ fn finalize_and_mint_grant(p: FinalizeMintParams<'_>) -> ExitCode {
     }
 }
 
+/// Resolve effective duration flags for `cortex grant approve`: when the human omits all four
+/// duration flags (`--once`, `--ttl`, `--session`, `--permanent`), default to
+/// `pending.suggested_duration` (still validated through `resolve_requested_duration_with_subagents`).
+pub(super) fn resolve_approve_duration_defaults<'a>(
+    once: bool,
+    ttl: Option<&'a str>,
+    session: Option<&'a str>,
+    permanent: bool,
+    suggested_duration: &'a str,
+    pending_session_id: Option<&'a str>,
+) -> (bool, Option<&'a str>, Option<&'a str>) {
+    if once || ttl.is_some() || session.is_some() || permanent {
+        return (once, ttl, session);
+    }
+    let suggested = suggested_duration.trim();
+    if suggested.eq_ignore_ascii_case("once") {
+        (true, None, None)
+    } else if suggested.eq_ignore_ascii_case("session") {
+        match pending_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => (false, None, Some(sid)),
+            None => (false, Some("1h"), None),
+        }
+    } else if !suggested.is_empty() && !suggested.eq_ignore_ascii_case("permanent") {
+        (false, Some(suggested), None)
+    } else {
+        (false, None, None)
+    }
+}
+
+fn reclassify_pending_path_target(
+    ctx: &GrantCliContext,
+    pending: &PendingGrantRequest,
+) -> Result<GrantTier, ExitCode> {
+    let mut effective_tier = pending.tier;
+    if let GrantTarget::Path {
+        ref canonical_path,
+        recursive,
+        ..
+    } = pending.target
+    {
+        let home_opt = resolve_home_dir_opt();
+        let cortex_home_opt = ctx.grants_dir.parent();
+        let policy = cortex_core::policy_ratchet::load_verified_repo_path_policy_fast(&ctx.ws)
+            .map_err(|msg| {
+                eprintln!("{msg}");
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            })?;
+        let classified = classify_target_for_workspace_with_policy_for_op(
+            canonical_path,
+            &ctx.ws,
+            home_opt.as_deref(),
+            cortex_home_opt,
+            &policy,
+            OperationKind::from_capability(pending.capability),
+        )
+        .map_err(|msg| {
+            eprintln!("{msg}");
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        })?;
+        if classified.saw_symlink || !classified.tier.is_grantable() {
+            eprintln!(
+                "{}: target `{}` cannot be approved (tier={}, symlink={})",
+                classified.tier.denial_code(),
+                classified.canonical_path,
+                classified.tier.as_str(),
+                classified.saw_symlink
+            );
+            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        }
+        if classified.tier == GrantTier::Tier2SensitiveBreakGlass
+            && (recursive || classified.is_existing_dir)
+        {
+            eprintln!(
+                "TIER2_SENSITIVE_BREAK_GLASS: directory/recursive grants are FORBIDDEN for Tier 2B"
+            );
+            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        }
+        let ws_canon = canonical_workspace_root_str(&ctx.ws);
+        let home_roots = collect_home_roots(home_opt.as_deref());
+        if let Err(msg) = validate_canonical_target_scope(
+            classified.tier,
+            &classified.canonical_path,
+            recursive,
+            &ws_canon,
+            &home_roots,
+        ) {
+            eprintln!("{msg}");
+            return Err(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        }
+        effective_tier = effective_tier.max_precedence(classified.tier);
+    }
+    Ok(effective_tier)
+}
+
 pub(super) fn run_grant_approve(opts: ApproveGrantOptions<'_>) -> ExitCode {
     let ctx =
         match resolve_grant_cli_context("cortex grant approve", opts.workspace_opt, true, true) {
@@ -384,69 +482,10 @@ pub(super) fn run_grant_approve(opts: ApproveGrantOptions<'_>) -> ExitCode {
         };
 
     // Re-classify path targets at approval time to defeat TOCTOU between request and approve (`TM-01`, `TM-07`).
-    let mut effective_tier = pending.tier;
-    if let GrantTarget::Path {
-        ref canonical_path,
-        recursive,
-        ..
-    } = pending.target
-    {
-        let home_opt = resolve_home_dir_opt();
-        let cortex_home_opt = ctx.grants_dir.parent();
-        let policy = match cortex_core::policy_ratchet::load_verified_repo_path_policy_fast(&ctx.ws)
-        {
-            Ok(p) => p,
-            Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        };
-        let classified = match classify_target_for_workspace_with_policy_for_op(
-            canonical_path,
-            &ctx.ws,
-            home_opt.as_deref(),
-            cortex_home_opt,
-            &policy,
-            OperationKind::from_capability(pending.capability),
-        ) {
-            Ok(c) => c,
-            Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-        };
-        if classified.saw_symlink || !classified.tier.is_grantable() {
-            eprintln!(
-                "{}: target `{}` cannot be approved (tier={}, symlink={})",
-                classified.tier.denial_code(),
-                classified.canonical_path,
-                classified.tier.as_str(),
-                classified.saw_symlink
-            );
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        if classified.tier == GrantTier::Tier2SensitiveBreakGlass
-            && (recursive || classified.is_existing_dir)
-        {
-            eprintln!(
-                "TIER2_SENSITIVE_BREAK_GLASS: directory/recursive grants are FORBIDDEN for Tier 2B"
-            );
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        let ws_canon = canonical_workspace_root_str(&ctx.ws);
-        let home_roots = collect_home_roots(home_opt.as_deref());
-        if let Err(msg) = validate_canonical_target_scope(
-            classified.tier,
-            &classified.canonical_path,
-            recursive,
-            &ws_canon,
-            &home_roots,
-        ) {
-            eprintln!("{msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        effective_tier = effective_tier.max_precedence(classified.tier);
-    }
+    let effective_tier = match reclassify_pending_path_target(&ctx, &pending) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
 
     if effective_tier == GrantTier::Tier2SensitiveBreakGlass && !opts.ack_secret_risk {
         eprintln!(
@@ -468,12 +507,21 @@ pub(super) fn run_grant_approve(opts: ApproveGrantOptions<'_>) -> ExitCode {
         return ExitCode::from(code);
     }
 
-    let (duration, exp_unix, exp_iso) = match resolve_requested_duration_with_subagents(
-        effective_tier,
-        pending.capability,
+    let (eff_once, eff_ttl, eff_session) = resolve_approve_duration_defaults(
         opts.once,
         opts.ttl,
         opts.session,
+        opts.permanent,
+        &pending.suggested_duration,
+        pending.session_id.as_deref(),
+    );
+
+    let (duration, exp_unix, exp_iso) = match resolve_requested_duration_with_subagents(
+        effective_tier,
+        pending.capability,
+        eff_once,
+        eff_ttl,
+        eff_session,
         pending.session_id.as_deref(),
         opts.permanent,
         opts.review_days,

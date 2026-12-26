@@ -5,7 +5,7 @@
 
 use super::adr_review_card::{
     ADR_WARN_OMITTED_SENSITIVITY, GovernanceDigestBinding, PreStampStagedEntry,
-    build_stamp_review_card_lines, verify_staged_adrs_and_governance_post_pin,
+    build_stamp_review_card_with_width, verify_staged_adrs_and_governance_post_pin,
 };
 use super::adr_stamp_cmd::{
     enforce_solo_db_verdict_quorum, preflight_stamp_db_and_events_nofollow,
@@ -516,7 +516,8 @@ pub(crate) fn run_stamp_preseal_gate(
 
     enforce_modified_sealed_lint(&entries, allow_restamp)?;
 
-    let (target_summary, review_card) = build_stamp_review_card_lines(
+    let review_width = human_tty.review_content_width();
+    let (target_summary, review_card) = build_stamp_review_card_with_width(
         ws,
         &target_db,
         &ro_ns,
@@ -524,9 +525,10 @@ pub(crate) fn run_stamp_preseal_gate(
         signer,
         allow_restamp,
         now_iso,
+        review_width,
     );
     let verified_channel = human_tty
-        .confirm_with_context("cortex adr stamp --staged", &target_summary, &review_card)
+        .confirm_with_card("cortex adr stamp --staged", &target_summary, &review_card)
         .map_err(|m| (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), m))?;
 
     let post_pin_items =

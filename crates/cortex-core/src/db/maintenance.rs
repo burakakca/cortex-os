@@ -7,16 +7,21 @@
 use crate::db::apply_connection_init_hook;
 use crate::db::events_store::{DEFAULT_EVENTS_RETENTION_DAYS, EventsStore};
 use crate::db::nodes::{ApprovalAttestation, insert_node_attested};
+use crate::db::shadow_ops::prune_expired_shadow_candidates;
 use crate::schema::{NewNode, NodeRecord};
+use crate::util::format_utc_iso8601_from_unix_secs;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Summary returned by [`run_cortex_gc`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcMaintenanceReport {
     pub retention_days: u32,
     pub events_pruned: usize,
+    #[serde(default)]
+    pub shadow_pruned: usize,
     pub events_vacuumed: bool,
     pub events_wal_checkpointed: bool,
     pub cortex_fts_optimized: bool,
@@ -102,6 +107,24 @@ pub fn run_cortex_gc(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     apply_connection_init_hook(&cortex_conn)?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let now_iso = format_utc_iso8601_from_unix_secs(now_unix);
+    let has_shadow_table: bool = cortex_conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shadow_rule_candidates')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let shadow_pruned = if has_shadow_table {
+        prune_expired_shadow_candidates(&cortex_conn, None, &now_iso)?
+    } else {
+        0
+    };
     cortex_conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES ('optimize')", [])?;
     let cortex_fts_optimized = true;
     let cortex_wal_checkpointed = wal_checkpoint_truncate(&cortex_conn)?;
@@ -116,6 +139,7 @@ pub fn run_cortex_gc(
     Ok(GcMaintenanceReport {
         retention_days: effective_days,
         events_pruned,
+        shadow_pruned,
         events_vacuumed,
         events_wal_checkpointed,
         cortex_fts_optimized,

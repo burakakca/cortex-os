@@ -647,9 +647,10 @@ pub fn run_gc_cli_impl(
                 }
             } else {
                 println!(
-                    "cortex gc complete (retention_days={}, events_pruned={}, events_wal_checkpointed={}, events_vacuumed={}, cortex_fts_optimized={}, cortex_wal_checkpointed={}, cortex_vacuumed={})",
+                    "cortex gc complete (retention_days={}, events_pruned={}, shadow_pruned={}, events_wal_checkpointed={}, events_vacuumed={}, cortex_fts_optimized={}, cortex_wal_checkpointed={}, cortex_vacuumed={})",
                     report.retention_days,
                     report.events_pruned,
+                    report.shadow_pruned,
                     report.events_wal_checkpointed,
                     report.events_vacuumed,
                     report.cortex_fts_optimized,

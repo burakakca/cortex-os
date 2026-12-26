@@ -10,6 +10,9 @@
 use super::adr_sync_guard::IncomingAdrSnapshot;
 use super::common::{resolve_cortex_db_path_no_create, try_resolve_cortex_home_dir};
 use crate::adr::{StagedAdrRawItem, collect_staged_adrs_raw_verified};
+use crate::fmt::{REVIEW_CLOSING_FENCE, ReviewCard};
+#[cfg(test)]
+use crate::fmt::{REVIEW_DEFAULT_TERMINAL_COLS, review_content_width};
 use crate::ipc::current_euid;
 use crate::tui::escape_for_terminal_review;
 use cortex_core::adr_health::review_support::{
@@ -30,8 +33,9 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const ADR_WARN_OMITTED_SENSITIVITY: &str = "ADR_OMITTED_SENSITIVITY";
 const STEELMAN_PROVENANCE_LOOKBACK_DAYS: i64 = 14;
-const MAX_SINGLE_ADR_BODY_REVIEW_CHARS: usize = 1600;
-const MAX_MULTI_ADR_BODY_REVIEW_CHARS: usize = 900;
+const MAX_SINGLE_ADR_BODY_REVIEW_LINES: usize = 32;
+const MAX_MULTI_ADR_BODY_REVIEW_LINES: usize = 16;
+const MAX_DECIDE_BODY_REVIEW_LINES: usize = 24;
 const MAX_META_FIELD_CHARS: usize = 160;
 
 const SQL_EVENTS_GOV_STEELMAN: &str = "SELECT created_at, rule_or_uid
@@ -328,10 +332,11 @@ fn append_steelman_provenance_line(
     }
 }
 
-/// Build lossless `<U+XXXX>`-escaped `/dev/tty` Pre-Seal Adversarial Review Card lines for
-/// `cortex adr stamp --staged`. Never writes to stdout/stderr or creates SQLite sidecars.
+/// Build lossless `<U+XXXX>`-escaped, gutter-quoted `/dev/tty` Pre-Seal Adversarial Review Card
+/// for `cortex adr stamp --staged` wrapped to `content_width`, supporting in-process `[f]`
+/// full-body expansion. Never writes to stdout/stderr or creates SQLite sidecars.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_stamp_review_card_lines(
+pub(crate) fn build_stamp_review_card_with_width(
     workspace: &Path,
     db_path: &Path,
     namespace: &str,
@@ -339,17 +344,18 @@ pub(crate) fn build_stamp_review_card_lines(
     signer: Option<&str>,
     allow_restamp: bool,
     now_iso: &str,
-) -> (String, Vec<String>) {
+    content_width: usize,
+) -> (String, ReviewCard) {
     let euid = current_euid();
     let (db_opt, code_db_opt, events_db_opt) = resolve_sibling_db_paths(Some(db_path));
-    let mut lines = vec![
-        "---- Pre-Seal Adversarial Review Card (cortex adr stamp --staged) ----".to_string(),
-    ];
+    let mut card = ReviewCard::new(
+        "---- Pre-Seal Adversarial Review Card (cortex adr stamp --staged) ----",
+    );
     let mut uid_summary = Vec::with_capacity(entries.len());
-    let body_cap = if entries.len() <= 1 {
-        MAX_SINGLE_ADR_BODY_REVIEW_CHARS
+    let body_line_cap = if entries.len() <= 1 {
+        MAX_SINGLE_ADR_BODY_REVIEW_LINES
     } else {
-        MAX_MULTI_ADR_BODY_REVIEW_CHARS
+        MAX_MULTI_ADR_BODY_REVIEW_LINES
     };
 
     for (idx, entry) in entries.iter().enumerate() {
@@ -380,6 +386,7 @@ pub(crate) fn build_stamp_review_card_lines(
             })
             .unwrap_or_else(|| "local_human_tty".to_string());
 
+        let mut lines = Vec::new();
         if entries.len() > 1 {
             lines.push(format!("  === Staged ADR {}/{} ===", idx + 1, entries.len()));
         }
@@ -452,7 +459,17 @@ pub(crate) fn build_stamp_review_card_lines(
             &mut meta_hidden,
         );
 
-        let (full_body_esc, body_hidden) = escape_for_terminal_review(&snap.parsed_body);
+        let block_label = if entries.len() > 1 {
+            format!("body [{uid_esc}] (quoted untrusted content)")
+        } else {
+            "body (quoted untrusted content)".to_string()
+        };
+        let body_hidden = card.push_quoted_multiline(
+            block_label,
+            &snap.parsed_body,
+            body_line_cap,
+            content_width,
+        );
         let (_, raw_hidden) = escape_for_terminal_review(&entry.raw_item.raw_md);
         let total_hidden = raw_hidden.max(body_hidden + meta_hidden);
         if total_hidden > 0 {
@@ -460,26 +477,42 @@ pub(crate) fn build_stamp_review_card_lines(
                 "  WARNING: {total_hidden} control/invisible character(s) found (shown as <U+XXXX>); verify no hidden instructions are present"
             ));
         }
-        let body_shown = truncate_utf8_word_boundary(&full_body_esc, body_cap);
-        let body_suffix = if body_shown.len() < full_body_esc.len() {
-            " [truncated]"
-        } else {
-            ""
-        };
-        lines.push(format!("  body: {body_shown}{body_suffix}"));
+        card.extend_meta(lines);
     }
 
-    lines.push(
-        "---------------------------------------------------------------------------".to_string(),
-    );
     let summary = format!("{} ADR(s): {}", uid_summary.len(), uid_summary.join(", "));
-    (summary, lines)
+    (summary, card)
 }
 
-/// Build lossless `<U+XXXX>`-escaped `/dev/tty` Pre-Seal Adversarial Review Card lines for
-/// `cortex decide`. Never writes to stdout/stderr or creates SQLite sidecars.
+/// Convenience wrapper returning pre-rendered review card lines at default 80-column width.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_decide_review_card_lines(
+pub(crate) fn build_stamp_review_card_lines(
+    workspace: &Path,
+    db_path: &Path,
+    namespace: &str,
+    entries: &[PreStampStagedEntry],
+    signer: Option<&str>,
+    allow_restamp: bool,
+    now_iso: &str,
+) -> (String, Vec<String>) {
+    let (summary, card) = build_stamp_review_card_with_width(
+        workspace,
+        db_path,
+        namespace,
+        entries,
+        signer,
+        allow_restamp,
+        now_iso,
+        review_content_width(REVIEW_DEFAULT_TERMINAL_COLS),
+    );
+    (summary, card.render_lines())
+}
+
+/// Build lossless `<U+XXXX>`-escaped, gutter-quoted `/dev/tty` Pre-Seal Adversarial Review Card
+/// for `cortex decide`. Never writes to stdout/stderr or creates SQLite sidecars.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_decide_review_card_with_width(
     workspace: &Path,
     explicit_db: Option<&Path>,
     namespace: &str,
@@ -490,7 +523,8 @@ pub(crate) fn build_decide_review_card_lines(
     sensitivity: Sensitivity,
     reviewer_label: &str,
     now_iso: &str,
-) -> (String, Vec<String>) {
+    content_width: usize,
+) -> (String, ReviewCard) {
     let euid = current_euid();
     let (db_opt, code_db_opt, events_db_opt) = resolve_sibling_db_paths(explicit_db);
     let uid_raw = explicit_uid.unwrap_or("(auto-generated DEC-<12HEX>)");
@@ -505,8 +539,8 @@ pub(crate) fn build_decide_review_card_lines(
         format!("{} (visible to cloud_llm harnesses)", sensitivity.as_str())
     };
 
+    let mut card = ReviewCard::new("---- Pre-Seal Adversarial Review Card (cortex decide) ----");
     let mut lines = vec![
-        "---- Pre-Seal Adversarial Review Card (cortex decide) ----".to_string(),
         format!(
             "  UID: {uid_esc} | namespace: {ns_esc} | reversibility: {} | reviewer: {rev_esc}",
             reversibility.as_str()
@@ -539,7 +573,12 @@ pub(crate) fn build_decide_review_card_lines(
     append_steelman_provenance_line(reversibility, &prov, None, &mut lines, &mut meta_hidden);
 
     let (title_esc, title_hidden) = escape_for_terminal_review(title);
-    let (body_esc, body_hidden) = escape_for_terminal_review(body);
+    let body_hidden = card.push_quoted_multiline(
+        "body (quoted untrusted content)",
+        body,
+        MAX_DECIDE_BODY_REVIEW_LINES,
+        content_width,
+    );
     let total_hidden = meta_hidden + title_hidden + body_hidden;
     if total_hidden > 0 {
         lines.push(format!(
@@ -547,11 +586,40 @@ pub(crate) fn build_decide_review_card_lines(
         ));
     }
     lines.push(format!("  title: {title_esc}"));
-    lines.push(format!("  body: {body_esc}"));
-    lines.push("----------------------------------------------------------".to_string());
+    card.extend_meta(lines);
 
     let target_summary = format!("{uid_esc} — {}", truncate_utf8_word_boundary(&title_esc, 96));
-    (target_summary, lines)
+    (target_summary, card)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_decide_review_card_lines(
+    workspace: &Path,
+    explicit_db: Option<&Path>,
+    namespace: &str,
+    explicit_uid: Option<&str>,
+    title: &str,
+    body: &str,
+    reversibility: Reversibility,
+    sensitivity: Sensitivity,
+    reviewer_label: &str,
+    now_iso: &str,
+) -> (String, Vec<String>) {
+    let (summary, card) = build_decide_review_card_with_width(
+        workspace,
+        explicit_db,
+        namespace,
+        explicit_uid,
+        title,
+        body,
+        reversibility,
+        sensitivity,
+        reviewer_label,
+        now_iso,
+        review_content_width(REVIEW_DEFAULT_TERMINAL_COLS),
+    );
+    (summary, card.render_lines())
 }
 
 /// Build lossless `<U+XXXX>`-escaped `/dev/tty` review card lines for `cortex adr amend`.
@@ -602,6 +670,7 @@ pub(crate) fn build_amend_review_card_lines(
             "  WARNING: {hidden} control/invisible character(s) found (shown as <U+XXXX>); verify no hidden instructions are present"
         ));
     }
+    lines.push(REVIEW_CLOSING_FENCE.to_string());
     lines.push("------------------------------------------------------".to_string());
     (format!("{by_esc} amends {old_esc}"), lines)
 }
@@ -659,6 +728,7 @@ pub(crate) fn build_conflict_review_card_lines(
             "  WARNING: {hidden} control/invisible character(s) found (shown as <U+XXXX>); verify no hidden instructions are present"
         ));
     }
+    lines.push(REVIEW_CLOSING_FENCE.to_string());
     lines.push("--------------------------------------------------------".to_string());
     (format!("{mode} conflict {src_esc} <-> {dst_esc}"), lines)
 }
@@ -1119,5 +1189,8 @@ mod tests {
         );
         assert!(card.contains("SCIP 1-hop blast radius: skipped (stale_skipped:"), "{card}");
         assert!(card.contains("ADR-20261222-UNI002"), "{card}");
+        assert!(card.contains(REVIEW_CLOSING_FENCE), "{card}");
+        assert!(card.contains(crate::fmt::REVIEW_GUTTER), "{card}");
+        assert!(!card.contains('\x1b'));
     }
 }

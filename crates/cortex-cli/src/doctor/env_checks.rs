@@ -6,7 +6,7 @@
 use crate::doctor::daemon_probe::{
     DaemonProbeOutcome, format_daemon_probe_outcome, probe_daemon_readonly,
 };
-use crate::doctor::sandbox_profiles::{read_regular_nofollow_bounded, run_doc07_isolation_check};
+use crate::doctor::sandbox_profiles::read_regular_nofollow_bounded;
 pub use crate::doctor::sandbox_profiles::{
     validate_container_use_env_json_str, validate_srt_settings_json_str,
 };
@@ -423,16 +423,13 @@ fn has_git_shallow_marker(workspace: &Path) -> bool {
     false
 }
 
-pub(crate) fn run_env_checks_doc01_to_doc07(
+fn run_doc01_to_doc03_checks(
     opts: &DoctorOptions,
-    euid: u32,
     checks: &mut Vec<DoctorCheckResult>,
     first_failure: &mut Option<(CanonicalExitCode, String)>,
 ) -> String {
     let mut record = |code: CanonicalExitCode, msg: String| {
-        if first_failure.is_none() {
-            *first_failure = Some((code, msg));
-        }
+        crate::doctor::record_doctor_failure(first_failure, code, msg);
     };
 
     // --- DOC-01: Git >= 2.38 & non-shallow repository ---
@@ -572,7 +569,18 @@ pub(crate) fn run_env_checks_doc01_to_doc07(
         });
     }
 
-    // --- DOC-04: macOS XNU Seatbelt & `0600` `daemon.sock` ---
+    ast_grep_label
+}
+
+fn run_doc04_seatbelt_and_uds_check(
+    opts: &DoctorOptions,
+    euid: u32,
+    checks: &mut Vec<DoctorCheckResult>,
+    first_failure: &mut Option<(CanonicalExitCode, String)>,
+) {
+    let mut record = |code: CanonicalExitCode, msg: String| {
+        crate::doctor::record_doctor_failure(first_failure, code, msg);
+    };
     let mut doc04_ok = true;
     let mut doc04_parts = Vec::new();
     let mut doc04_rem = None;
@@ -709,20 +717,17 @@ pub(crate) fn run_env_checks_doc01_to_doc07(
         detail: doc04_parts.join("; "),
         remediation: doc04_rem,
     });
+}
 
-    // --- DOC-05 & DOC-06 ---
+pub(crate) fn run_env_checks_doc01_to_doc06(
+    opts: &DoctorOptions,
+    euid: u32,
+    checks: &mut Vec<DoctorCheckResult>,
+    first_failure: &mut Option<(CanonicalExitCode, String)>,
+) -> String {
+    let ast_grep_label = run_doc01_to_doc03_checks(opts, checks, first_failure);
+    run_doc04_seatbelt_and_uds_check(opts, euid, checks, first_failure);
     run_storage_and_toolchain_checks_doc05_doc06(opts, euid, checks, first_failure);
-
-    // --- DOC-07: Subagent isolation profiles ---
-    let has_srt_bin = find_binary_in_path("srt").is_some();
-    let has_cu_bin = find_binary_in_path("container-use").is_some();
-    checks.push(run_doc07_isolation_check(
-        opts,
-        has_srt_bin,
-        has_cu_bin,
-        first_failure,
-    ));
-
     ast_grep_label
 }
 

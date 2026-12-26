@@ -38,7 +38,11 @@ use crate::commands::common::{resolve_workspace_namespace, resolve_workspace_or_
 use crate::exit_codes::CanonicalExitCode;
 use crate::grants::store::{resolve_strict_events_db_path, resolve_strict_grants_dir};
 use crate::ipc::constant_time_eq;
-use crate::tty_challenge::{generate_csprng_4digit_pin, verify_tty_pin_exchange};
+use crate::tty_challenge::{
+    BoundedTtyLine, generate_csprng_4digit_pin, read_bounded_tty_line,
+    verify_tty_pin_exchange_interactive,
+};
+use crate::tui::escape_for_terminal_review;
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::db::EventsStore;
 use cortex_core::grants::{
@@ -46,10 +50,10 @@ use cortex_core::grants::{
     SESSION_GRANT_HARD_CAP_SECS, STANDING_REVIEW_DEFAULT_DAYS, STANDING_REVIEW_MAX_DAYS,
     STANDING_REVIEW_MIN_DAYS, SUBAGENT_RO_TTL_MAX_SECS, TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS,
     TTL_GRANT_MIN_SECS, format_unix_to_rfc3339_utc, is_valid_harness_session_id,
-    parse_grant_duration_secs, sanitize_grant_reason,
+    parse_grant_duration_secs,
 };
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -197,6 +201,36 @@ pub fn confirm_grant_on_tty_streams<R: BufRead, W: Write>(
     )
 }
 
+fn format_grant_duration_for_review(duration: &GrantDuration) -> String {
+    match duration {
+        GrantDuration::Once { max_idle_secs } => {
+            format!("once (single use, <={}m idle)", max_idle_secs / 60)
+        }
+        GrantDuration::Ttl { ttl_secs } => {
+            if *ttl_secs % 3600 == 0 {
+                format!("ttl ({}h)", ttl_secs / 3600)
+            } else if *ttl_secs % 60 == 0 {
+                format!("ttl ({}m)", ttl_secs / 60)
+            } else {
+                format!("ttl ({ttl_secs}s)")
+            }
+        }
+        GrantDuration::Session {
+            session_id,
+            hard_cap_secs,
+        } => {
+            format!("session ({session_id}, <={}h cap)", hard_cap_secs / 3600)
+        }
+        GrantDuration::Standing {
+            review_horizon_days,
+            next_review_at,
+            ..
+        } => {
+            format!("permanent (review every {review_horizon_days}d; next {next_review_at})")
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn confirm_grant_on_tty_streams_with_options<R: BufRead, W: Write>(
     reader: &mut R,
@@ -210,13 +244,49 @@ pub fn confirm_grant_on_tty_streams_with_options<R: BufRead, W: Write>(
     expected_pin: &str,
     allow_subagents: bool,
 ) -> Result<String, String> {
+    confirm_grant_on_tty_streams_inner(
+        reader,
+        writer,
+        action_label,
+        tier,
+        capability,
+        target_display,
+        duration,
+        reason,
+        expected_pin,
+        allow_subagents,
+        false,
+        || Ok(expected_pin.to_string()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_grant_on_tty_streams_inner<
+    R: BufRead,
+    W: Write,
+    F: FnMut() -> Result<String, String>,
+>(
+    reader: &mut R,
+    writer: &mut W,
+    action_label: &str,
+    tier: GrantTier,
+    capability: GrantCapability,
+    target_display: &str,
+    duration: &GrantDuration,
+    reason: &str,
+    expected_pin: &str,
+    allow_subagents: bool,
+    allow_retry: bool,
+    next_pin: F,
+) -> Result<String, String> {
     if cortex_core::grants::contains_forbidden_terminal_chars(target_display) {
         return Err(
             "POLICY_TAMPER_DETECTED: target display contains forbidden control, ANSI, or Bidi characters"
                 .to_string(),
         );
     }
-    let safe_reason = sanitize_grant_reason(reason);
+    let (escaped_reason, _) = escape_for_terminal_review(reason);
+    let safe_reason = escaped_reason.trim();
     if tier == GrantTier::Tier2SensitiveBreakGlass {
         writeln!(
             writer,
@@ -257,19 +327,45 @@ pub fn confirm_grant_on_tty_streams_with_options<R: BufRead, W: Write>(
         .map_err(|e| format!("failed writing subagent read-only notice to /dev/tty: {e}"))?;
     }
 
+    let reason_label = if safe_reason.is_empty() {
+        "(none)"
+    } else {
+        safe_reason
+    };
+    let duration_desc = format_grant_duration_for_review(duration);
+    let mut rows: Vec<(&str, &str)> = vec![
+        ("tier", tier.as_str()),
+        ("capability", capability.as_str()),
+        ("duration", &duration_desc),
+        ("target", target_display),
+        ("reason", if reason.trim().is_empty() { "(none)" } else { reason }),
+    ];
+    if allow_subagents {
+        rows.push(("subagents", "enabled (Tier-2A FsRead only)"));
+    }
+    let (card, _) = crate::fmt::build_simple_review_card(
+        &format!("---- Access Grant Review Card ({action_label}) ----"),
+        &rows,
+    );
     let summary = format!(
         "tier={} cap={} mode={} target={} reason={}",
         tier.as_str(),
         capability.as_str(),
         duration.mode_str(),
         target_display,
-        if safe_reason.is_empty() {
-            "(none)"
-        } else {
-            safe_reason.as_str()
-        }
+        reason_label
     );
-    verify_tty_pin_exchange(reader, writer, action_label, &summary, expected_pin)?;
+    verify_tty_pin_exchange_interactive(
+        reader,
+        writer,
+        action_label,
+        &summary,
+        &card.render_lines(),
+        &[],
+        expected_pin,
+        allow_retry,
+        next_pin,
+    )?;
 
     let requires_verbatim_target = tier == GrantTier::Tier2SensitiveBreakGlass
         || matches!(duration, GrantDuration::Standing { .. });
@@ -280,12 +376,17 @@ pub fn confirm_grant_on_tty_streams_with_options<R: BufRead, W: Write>(
         )
         .and_then(|()| writer.flush())
         .map_err(|e| format!("failed writing target confirmation prompt to /dev/tty: {e}"))?;
-        let mut typed = String::new();
-        reader
-            .by_ref()
-            .take(1024)
-            .read_line(&mut typed)
-            .map_err(|e| format!("failed reading target confirmation from /dev/tty: {e}"))?;
+        let typed = match read_bounded_tty_line(reader, 1024)
+            .map_err(|e| format!("failed reading target confirmation from /dev/tty: {e}"))?
+        {
+            BoundedTtyLine::Line(s) => s,
+            BoundedTtyLine::Overlong { .. } | BoundedTtyLine::Eof => {
+                return Err(
+                    "verbatim canonical target path confirmation failed (mismatch or aborted)"
+                        .to_string(),
+                );
+            }
+        };
         if !constant_time_eq(typed.trim().as_bytes(), target_display.as_bytes()) {
             return Err(
                 "verbatim canonical target path confirmation failed (mismatch or aborted)"
@@ -365,7 +466,7 @@ pub(super) fn confirm_grant_on_dev_tty_with_options(
     allow_subagents: bool,
 ) -> Result<String, String> {
     let (mut reader, mut tty_writer, pin) = open_verified_dev_tty(action_label)?;
-    confirm_grant_on_tty_streams_with_options(
+    confirm_grant_on_tty_streams_inner(
         &mut reader,
         &mut tty_writer,
         action_label,
@@ -376,6 +477,8 @@ pub(super) fn confirm_grant_on_dev_tty_with_options(
         reason,
         &pin,
         allow_subagents,
+        true,
+        || generate_csprng_4digit_pin().map_err(|e| format!("CSPRNG `/dev/tty` PIN error: {e}")),
     )
 }
 
@@ -383,14 +486,12 @@ pub(super) fn confirm_simple_tty_pin(
     action_label: &str,
     target_summary: &str,
 ) -> Result<String, String> {
-    let (mut reader, mut tty_writer, pin) = open_verified_dev_tty(action_label)?;
-    verify_tty_pin_exchange(
-        &mut reader,
-        &mut tty_writer,
-        action_label,
-        target_summary,
-        &pin,
-    )
+    let (card, _) = crate::fmt::build_simple_review_card(
+        &format!("---- Access Grant Review Card ({action_label}) ----"),
+        &[("action", action_label), ("target", target_summary)],
+    );
+    let (safe_target, _) = escape_for_terminal_review(target_summary);
+    crate::tty_challenge::verify_human_pin_for_action_with_card(action_label, &safe_target, &card)
 }
 
 // ============================================================================

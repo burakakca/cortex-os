@@ -10,8 +10,7 @@ use crate::ci_check::policy_lock::{
 use crate::ci_check::{GitBatchBlobReader, GitTreeBlobOutcome};
 use crate::commands::governance::sig_verify::sign_sshsig_in_namespace;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
-use crate::ipc::peer_process::ensure_human_non_subagent_process;
-use crate::tty_challenge::{generate_csprng_4digit_pin, verify_tty_pin_exchange};
+use crate::tty_challenge::verify_human_pin_for_action_with_card;
 use cortex_core::fs_safe::{read_to_string_nofollow, write_atomic_nofollow_mode};
 use cortex_core::policy_ratchet::{
     MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, POLICY_LOCK_SCHEMA_VERSION, PolicyControls,
@@ -22,9 +21,8 @@ use cortex_core::policy_ratchet::{
 };
 use cortex_core::{Constitution, MaintainersRegistry, Reversibility};
 use serde_json::json;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufReader};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -67,34 +65,16 @@ pub(crate) fn verify_policy_weakening_tty_pin(
     action_label: &str,
     target_summary: &str,
 ) -> Result<(), String> {
-    ensure_human_non_subagent_process(action_label)?;
-    let mut tty_writer = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open("/dev/tty")
-        .map_err(|e| {
-            format!(
-                "controlling terminal `/dev/tty` unavailable ({e}); run `{action_label}` directly from an interactive human terminal"
-            )
-        })?;
-    if !tty_writer
-        .metadata()
-        .map_err(|e| format!("failed stating `/dev/tty`: {e}"))?
-        .file_type()
-        .is_char_device()
-    {
-        return Err("POLICY_TAMPER_DETECTED: `/dev/tty` is not a character device".to_string());
-    }
-    let mut reader = BufReader::new(
-        tty_writer
-            .try_clone()
-            .map_err(|e| format!("failed cloning `/dev/tty`: {e}"))?,
+    let (card, _) = crate::fmt::build_simple_review_card(
+        "---- Policy Weakening Review Card (cortex policy) ----",
+        &[
+            ("action", action_label),
+            ("target", target_summary),
+            ("effect", "weakens workspace policy.lock.json controls"),
+        ],
     );
-    let pin =
-        generate_csprng_4digit_pin().map_err(|e| format!("CSPRNG `/dev/tty` PIN error: {e}"))?;
-    verify_tty_pin_exchange(&mut reader, &mut tty_writer, action_label, target_summary, &pin)
-        .map(|_| ())
+    let (safe_target, _) = crate::tui::escape_for_terminal_review(target_summary);
+    verify_human_pin_for_action_with_card(action_label, &safe_target, &card).map(|_| ())
 }
 
 /// Load a canonically verified existing `policy.lock.json` via `O_NOFOLLOW` WITHOUT failing on

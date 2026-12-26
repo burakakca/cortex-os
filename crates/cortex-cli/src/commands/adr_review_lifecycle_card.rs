@@ -112,6 +112,7 @@ pub(crate) fn build_adr_review_card_lines(input: &AdrReviewCardInput<'_>) -> (St
             "  WARNING: {hidden} control/invisible character(s) found (shown as <U+XXXX>); verify no hidden instructions are present"
         ));
     }
+    lines.push(crate::fmt::REVIEW_CLOSING_FENCE.to_string());
     lines.push("-------------------------------------------------------".to_string());
     (format!("{mode_esc} {uid_esc}"), lines)
 }
@@ -188,6 +189,7 @@ pub(crate) fn build_import_ledger_review_card_lines(
             "  WARNING: {hidden} control/invisible character(s) found (shown as <U+XXXX>); verify no hidden instructions are present"
         ));
     }
+    lines.push(crate::fmt::REVIEW_CLOSING_FENCE.to_string());
     lines.push(
         "------------------------------------------------------------------------------".to_string(),
     );

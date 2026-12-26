@@ -319,6 +319,7 @@ pub(crate) fn format_approve_review_evidence(ev: &ApproveReviewEvidence<'_>) -> 
     }
     lines.push(format!("  title: {title_visible}"));
     lines.push(format!("  body: {body_visible}"));
+    lines.push(crate::fmt::REVIEW_CLOSING_FENCE.to_string());
     lines.push("---------------------------------".to_string());
     lines
 }

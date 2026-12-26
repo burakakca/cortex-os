@@ -184,32 +184,39 @@ pub(super) fn check_cortex_inline_subtokens(
     {
         return Some(mutating_cortex_hit(&format!("{} ({})", tail[0], tail[pi])));
     }
-    for (j, &t) in tail.iter().enumerate() {
-        if let Some(val) = t
-            .strip_prefix("--files=")
-            .or_else(|| (t == "--files").then(|| tail.get(j + 1).copied()).flatten())
-        {
-            if val
-                .split(',')
-                .any(|item| !item.trim().is_empty() && !is_inline_workspace_confined_rel_path(item))
+    let is_critic_cmd = tail
+        .iter()
+        .find(|t| !is_cli_flag(t))
+        .is_some_and(|t| *t == "critic");
+    if is_critic_cmd {
+        for (j, &t) in tail.iter().enumerate() {
+            if let Some(val) = t
+                .strip_prefix("--files=")
+                .or_else(|| (t == "--files").then(|| tail.get(j + 1).copied()).flatten())
             {
-                return Some(mutating_cortex_hit("critic --files"));
-            }
-        } else if let Some(val) = t
-            .strip_prefix("--diff=")
-            .or_else(|| (t == "--diff").then(|| tail.get(j + 1).copied()).flatten())
-        {
-            if !is_inline_workspace_confined_rel_path(val) {
-                return Some(mutating_cortex_hit("critic --diff"));
-            }
-        } else if let Some(val) = t.strip_prefix("--candidates-json=").or_else(|| {
-            (t == "--candidates-json")
-                .then(|| tail.get(j + 1).copied())
-                .flatten()
-        }) {
-            let trimmed = val.trim();
-            if !trimmed.starts_with(['[', '{']) && !is_inline_workspace_confined_rel_path(trimmed) {
-                return Some(mutating_cortex_hit("critic --candidates-json"));
+                if val.split(',').any(|item| {
+                    !item.trim().is_empty() && !is_inline_workspace_confined_rel_path(item)
+                }) {
+                    return Some(mutating_cortex_hit("critic --files"));
+                }
+            } else if let Some(val) = t
+                .strip_prefix("--diff=")
+                .or_else(|| (t == "--diff").then(|| tail.get(j + 1).copied()).flatten())
+            {
+                if !is_inline_workspace_confined_rel_path(val) {
+                    return Some(mutating_cortex_hit("critic --diff"));
+                }
+            } else if let Some(val) = t.strip_prefix("--candidates-json=").or_else(|| {
+                (t == "--candidates-json")
+                    .then(|| tail.get(j + 1).copied())
+                    .flatten()
+            }) {
+                let trimmed = val.trim();
+                if !trimmed.starts_with(['[', '{'])
+                    && !is_inline_workspace_confined_rel_path(trimmed)
+                {
+                    return Some(mutating_cortex_hit("critic --candidates-json"));
+                }
             }
         }
     }

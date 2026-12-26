@@ -25,9 +25,8 @@ pub use conflicts::{
 pub use counter::PagedAtomicCounter;
 pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
 pub use snapshot_codec::{
-    MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35,
-    SNAPSHOT_MAGIC_V36, SNAPSHOT_MAGIC_V37, load_or_create_snapshot_key, read_verified_snapshot,
-    write_snapshot_atomic, write_verified_snapshot,
+    MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35, SNAPSHOT_MAGIC_V36, SNAPSHOT_MAGIC_V37,
+    extract_verified_embeddings_for_namespace, load_or_create_snapshot_key, load_snapshot_key_readonly, load_verified_snapshot_readonly, read_verified_snapshot, write_snapshot_atomic, write_verified_snapshot,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot_codec::write_legacy_cxsnap33_snapshot;

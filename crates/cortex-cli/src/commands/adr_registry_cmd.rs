@@ -76,7 +76,7 @@ fn clone_shallow_repo(url: &str) -> Result<(ScopedCloneDir, String), AdrRegistry
     Ok((guard, commit))
 }
 
-fn collect_md_recursive_nofollow(
+pub(crate) fn collect_md_recursive_nofollow(
     base_dir: &Path,
     cur_dir: &Path,
     skip_plain_readme: bool,

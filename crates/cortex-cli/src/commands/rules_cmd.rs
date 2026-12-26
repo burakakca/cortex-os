@@ -241,6 +241,230 @@ fn lint_single_rule_mapping(
     true
 }
 
+/// Structured rule-lint finding preserving the exact workspace-relative YAML file path.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceRuleLintFinding {
+    pub(crate) rel_file: String,
+    pub(crate) message: String,
+}
+
+/// Result of linting workspace `.cortex/rules/**` against an already-verified `policy.lock.json`.
+pub(crate) struct WorkspaceRulesLintResult {
+    pub(crate) present: bool,
+    pub(crate) files_scanned: usize,
+    pub(crate) rules_checked: usize,
+    pub(crate) policy_tamper: bool,
+    pub(crate) errors: Vec<String>,
+    pub(crate) findings: Vec<WorkspaceRuleLintFinding>,
+}
+
+fn lint_rule_yaml_file(
+    file_path: &Path,
+    target_dir: &Path,
+    seen_ids: &mut HashMap<String, String>,
+    loaded_severities: &mut std::collections::BTreeMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Result<usize, (CanonicalExitCode, String)> {
+    let rel_label = file_path
+        .strip_prefix(target_dir)
+        .unwrap_or(file_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let label = if rel_label.is_empty() {
+        "rule.yml"
+    } else {
+        rel_label.as_str()
+    };
+    let raw = read_nofollow_utf8_with_tamper_code(file_path, MAX_POLICY_RULE_YAML_BYTES as u64)
+        .map_err(|(code, msg)| {
+            let canon = if code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected) {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::ShallowRepoOrUsage
+            };
+            (canon, msg)
+        })?;
+    let mut rules_checked = 0usize;
+    for doc_res in serde_yaml::Deserializer::from_str(&raw) {
+        let val: serde_yaml::Value = match serde::Deserialize::deserialize(doc_res) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{label}: YAML syntax error: {e}"));
+                break;
+            }
+        };
+        if val.is_null() {
+            continue;
+        }
+        let Some(map) = val.as_mapping() else {
+            errors.push(format!("{label}: top-level YAML document must be a mapping"));
+            continue;
+        };
+        if let Some(seq) = map
+            .get(serde_yaml::Value::String("rules".to_string()))
+            .and_then(serde_yaml::Value::as_sequence)
+        {
+            for item in seq {
+                if let Some(sub) = item.as_mapping() {
+                    rules_checked += 1;
+                    let _ = lint_single_rule_mapping(
+                        sub,
+                        label,
+                        seen_ids,
+                        loaded_severities,
+                        errors,
+                    );
+                } else {
+                    errors.push(format!("{label}: item inside `rules:` must be a mapping"));
+                }
+            }
+        } else {
+            rules_checked += 1;
+            let _ = lint_single_rule_mapping(map, label, seen_ids, loaded_severities, errors);
+        }
+    }
+    Ok(rules_checked)
+}
+
+/// Lint workspace `.cortex/rules/**` read-only using an already-verified `policy.lock.json`,
+/// preserving `O_NOFOLLOW` symlink rejection and locked rule-severity enforcement (`EXIT 78`).
+pub(crate) fn lint_workspace_rules_dir_with_lock(
+    ws: &Path,
+    policy_lock_opt: Option<&cortex_core::PolicyLockfile>,
+) -> Result<WorkspaceRulesLintResult, (CanonicalExitCode, String)> {
+    if let Err(err) = verify_in_process_ast_engine() {
+        return Err((
+            CanonicalExitCode::SandboxUnavailable,
+            format!("in-process AST engine error: {err}"),
+        ));
+    }
+    if let Ok(cmeta) = fs::symlink_metadata(ws.join(".cortex"))
+        && cmeta.file_type().is_symlink()
+    {
+        return Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            "POLICY_TAMPER_DETECTED: refusing symlinked `.cortex` directory".to_string(),
+        ));
+    }
+    let target_dir = ws.join(".cortex").join("rules");
+    match fs::symlink_metadata(&target_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let sev_errs = policy_lock_opt
+                .map(|lock| {
+                    cortex_core::check_rule_severities(
+                        &lock.effective_controls,
+                        &std::collections::BTreeMap::new(),
+                    )
+                })
+                .unwrap_or_default();
+            return Ok(WorkspaceRulesLintResult {
+                present: false,
+                files_scanned: 0,
+                rules_checked: 0,
+                policy_tamper: !sev_errs.is_empty(),
+                findings: sev_errs
+                    .iter()
+                    .map(|m| WorkspaceRuleLintFinding {
+                        rel_file: ".cortex/rules".to_string(),
+                        message: m.clone(),
+                    })
+                    .collect(),
+                errors: sev_errs,
+            });
+        }
+        Err(e) => {
+            return Err((
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!("failed inspecting {}: {e}", target_dir.display()),
+            ));
+        }
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err((
+                CanonicalExitCode::PolicyTamperDetected,
+                format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked rules directory {}",
+                    target_dir.display()
+                ),
+            ));
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err((
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!("{} is not a directory", target_dir.display()),
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let mut yaml_files: Vec<PathBuf> = Vec::new();
+    collect_rule_yaml_files_recursive(&target_dir, 0, &mut yaml_files).map_err(|(code, msg)| {
+        let canon = if code == ExitCode::from(CanonicalExitCode::PolicyTamperDetected) {
+            CanonicalExitCode::PolicyTamperDetected
+        } else {
+            CanonicalExitCode::ShallowRepoOrUsage
+        };
+        (canon, msg)
+    })?;
+    yaml_files.sort();
+
+    let mut seen_ids: HashMap<String, String> = HashMap::new();
+    let mut loaded_severities = std::collections::BTreeMap::new();
+    let mut errors = Vec::new();
+    let mut findings = Vec::new();
+    let mut rules_checked = 0usize;
+    for file_path in &yaml_files {
+        let rel = file_path
+            .strip_prefix(&target_dir)
+            .unwrap_or(file_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let ws_rel = if rel.is_empty() {
+            ".cortex/rules".to_string()
+        } else {
+            format!(".cortex/rules/{rel}")
+        };
+        let before = errors.len();
+        rules_checked += lint_rule_yaml_file(
+            file_path,
+            &target_dir,
+            &mut seen_ids,
+            &mut loaded_severities,
+            &mut errors,
+        )?;
+        for msg in &errors[before..] {
+            findings.push(WorkspaceRuleLintFinding {
+                rel_file: ws_rel.clone(),
+                message: msg.clone(),
+            });
+        }
+    }
+
+    let mut policy_tamper = false;
+    if let Some(lock) = policy_lock_opt {
+        let sev_errs =
+            cortex_core::check_rule_severities(&lock.effective_controls, &loaded_severities);
+        if !sev_errs.is_empty() {
+            policy_tamper = true;
+            for msg in &sev_errs {
+                findings.push(WorkspaceRuleLintFinding {
+                    rel_file: ".cortex/rules".to_string(),
+                    message: msg.clone(),
+                });
+            }
+            errors.extend(sev_errs);
+        }
+    }
+
+    Ok(WorkspaceRulesLintResult {
+        present: true,
+        files_scanned: yaml_files.len(),
+        rules_checked,
+        policy_tamper,
+        errors,
+        findings,
+    })
+}
+
 pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
     match args.action {
         RulesSubcommand::Lint {

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::cli::DecideArgs;
 use crate::commands::adr_review_card::{
-    GovernanceDigestBinding, build_decide_review_card_lines,
+    GovernanceDigestBinding, build_decide_review_card_with_width,
     verify_governance_and_db_unchanged_post_pin,
 };
 use crate::commands::common::{
@@ -298,20 +298,12 @@ pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptio
         }
     };
 
-    let (target_summary, review_card) = build_decide_review_card_lines(
-        &ws,
-        args.db.as_deref(),
-        &ns,
-        explicit_uid,
-        &args.title,
-        &args.body,
-        rev,
-        sens,
-        &auth.reviewer_id,
-        &trust_utc,
+    let (target_summary, review_card) = build_decide_review_card_with_width(
+        &ws, args.db.as_deref(), &ns, explicit_uid, &args.title, &args.body, rev, sens,
+        &auth.reviewer_id, &trust_utc, human_tty.review_content_width(),
     );
     let verified_channel =
-        match human_tty.confirm_with_context("cortex decide", &target_summary, &review_card) {
+        match human_tty.confirm_with_card("cortex decide", &target_summary, &review_card) {
             Ok(ch) => ch,
             Err(msg) => {
                 eprintln!("{msg}");

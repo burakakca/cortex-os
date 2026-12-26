@@ -2,8 +2,70 @@
 
 #![forbid(unsafe_code)]
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+/// Closed lowercase domain allowlist for `cortex lint --only` (`ADR-20261226-DFBCAB`, zero aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ValueEnum)]
+pub enum LintDomainArg {
+    #[value(name = "adr")]
+    Adr,
+    #[value(name = "rules")]
+    Rules,
+    #[value(name = "policy")]
+    Policy,
+    #[value(name = "health")]
+    Health,
+    #[value(name = "diff")]
+    Diff,
+}
+
+impl LintDomainArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adr => "adr",
+            Self::Rules => "rules",
+            Self::Policy => "policy",
+            Self::Health => "health",
+            Self::Diff => "diff",
+        }
+    }
+}
+
+/// Unified read-only workspace linter (defaults to `adr`, `rules`, and `policy`).
+#[derive(Debug, Clone, Args)]
+pub struct LintArgs {
+    /// Include read-only ADR reality-drift health audit (`cloud_llm` redacted, zero sidecars).
+    #[arg(long)]
+    pub health: bool,
+    /// Include local working-tree diff AST and inline-suppression lint (distinct from `--base` `ci-check`).
+    #[arg(long)]
+    pub diff: bool,
+    /// Run only selected comma-separated domain(s): `adr`, `rules`, `policy`, `health`, `diff` (max 8 items).
+    #[arg(
+        long = "only",
+        value_delimiter = ',',
+        num_args = 1,
+        ignore_case = false,
+        conflicts_with_all = ["all", "health", "diff"]
+    )]
+    pub only: Vec<LintDomainArg>,
+    /// Promote warnings to non-zero exit (`EXIT 1`) across all executed domains.
+    #[arg(long)]
+    pub strict: bool,
+    /// Run all five lint domains (`adr`, `rules`, `policy`, `health`, `diff`).
+    #[arg(long)]
+    pub all: bool,
+    /// Emit structured JSON output (compact when piped, pretty on TTY).
+    #[arg(long)]
+    pub json: bool,
+    /// Explicit workspace root override (human-only; forbidden in agent shells).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Explicit `cortex.sqlite` path for `--health` DB sync inspection (human-only; forbidden in agent shells).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone, Args)]
 pub struct ServeArgs {
@@ -109,14 +171,48 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
+/// Closed lowercase group allowlist for `cortex doctor --only` (`ADR-20261226-DFBCAB`, zero aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ValueEnum)]
+pub enum DoctorGroupArg {
+    #[value(name = "env")]
+    Env,
+    #[value(name = "harness")]
+    Harness,
+    #[value(name = "governance")]
+    Governance,
+    #[value(name = "adr")]
+    Adr,
+}
+
+impl DoctorGroupArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Harness => "harness",
+            Self::Governance => "governance",
+            Self::Adr => "adr",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct DoctorArgs {
+    /// Workspace directory override (defaults to current working directory; human-only).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    /// Override global `$CORTEX_HOME` directory (human-only).
     #[arg(long = "cortex-home")]
     pub cortex_home: Option<PathBuf>,
+    /// Explicit UDS daemon socket path override (human-only).
     #[arg(long)]
     pub socket: Option<PathBuf>,
+    /// Run only selected comma-separated check group(s): `env`, `harness`, `governance`, `adr` (max 8 items).
+    #[arg(long = "only", value_delimiter = ',', num_args = 1, ignore_case = false)]
+    pub only: Vec<DoctorGroupArg>,
+    /// Show full raw diagnostic detail fields on interactive terminals (never prints `local_only` or secret payloads).
+    #[arg(long)]
+    pub verbose: bool,
+    /// Emit structured JSON output (compact when piped, pretty on TTY).
     #[arg(long)]
     pub json: bool,
 }

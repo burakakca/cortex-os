@@ -1796,3 +1796,101 @@ fn adr20261222_2b1aed_adr_health_readonly_allowlist_and_6harness_parity() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn adr20261226_dfbcab_cortex_lint_allow_and_deny_matrix() {
+    let (base, ws, home) = make_ws("dfbcab-lint");
+
+    for allowed_cmd in [
+        "cortex lint",
+        "cortex lint --json",
+        "cortex lint --health",
+        "cortex lint --diff",
+        "cortex lint --diff --json",
+        "cortex lint --all --strict --json",
+        "cortex lint --only adr,rules",
+        "cortex lint --only=health",
+        "cortex lint --only adr --only rules --json",
+        "cortex lint --only adr,rules,policy,health,diff,adr,rules,policy",
+        "bash -c 'cortex lint --diff --json'",
+        "python3 -c \"import subprocess; subprocess.run(['cortex', 'lint', '--diff', '--json'])\"",
+    ] {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "command": allowed_cmd }));
+        assert_eq!(
+            dec.decision, "allow",
+            "expected ALLOW for `{allowed_cmd}`, got {dec:?}"
+        );
+    }
+
+    for denied_cmd in [
+        "cortex lint --workspace /tmp",
+        "cortex lint --db /tmp/cortex.sqlite",
+        "cortex lint --only ../bad",
+        "cortex lint --only adr,",
+        "cortex lint --only ,adr",
+        "cortex lint --only adr,,rules",
+        "cortex lint --only ADR",
+        "cortex lint --only adr,rules,policy,health,diff,adr,rules,policy,health",
+        "cortex lint --only adr --only rules --only policy --only health --only diff --only adr --only rules --only policy --only health",
+        "cortex lint --only adr --all",
+        "cortex lint --only adr --health",
+        "cortex lint --only adr --diff",
+        "cortex lint src/lib.rs",
+        "cortex lint --json > /tmp/out.json",
+        "cortex lint --only $DOMAIN",
+        "$(which cortex) lint --workspace /etc",
+    ] {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "command": denied_cmd }));
+        assert_eq!(
+            dec.decision, "deny",
+            "expected DENY for `{denied_cmd}`, got {dec:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn adr20261226_dfbcab_cortex_doctor_allow_and_deny_matrix() {
+    let (base, ws, home) = make_ws("dfbcab-doctor");
+
+    for allowed_cmd in [
+        "cortex doctor",
+        "cortex doctor --json",
+        "cortex doctor --verbose",
+        "cortex doctor --only env,governance",
+        "cortex doctor --only=adr --json",
+        "cortex doctor --only env --only harness --verbose",
+        "cortex doctor --only env,harness,governance,adr,env,harness,governance,adr",
+    ] {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "command": allowed_cmd }));
+        assert_eq!(
+            dec.decision, "allow",
+            "expected ALLOW for `{allowed_cmd}`, got {dec:?}"
+        );
+    }
+
+    for denied_cmd in [
+        "cortex doctor --only unknown",
+        "cortex doctor --only env,",
+        "cortex doctor --only ,env",
+        "cortex doctor --only env,,adr",
+        "cortex doctor --only ENV",
+        "cortex doctor --only env,harness,governance,adr,env,harness,governance,adr,env",
+        "cortex doctor --workspace /tmp",
+        "cortex doctor --cortex-home /tmp/ch",
+        "cortex doctor --socket /tmp/d.sock",
+        "cortex doctor extra-pos",
+        "cortex doctor --json > /tmp/out.json",
+    ] {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "command": denied_cmd }));
+        assert_eq!(
+            dec.decision, "deny",
+            "expected DENY for `{denied_cmd}`, got {dec:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

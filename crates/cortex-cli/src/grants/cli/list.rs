@@ -16,7 +16,7 @@ use crate::grants::store::{
 use cortex_core::db::grant_audit_action;
 use cortex_core::grants::{
     ActiveGrant, GrantDuration, GrantStatus, GrantTier, format_unix_to_rfc3339_utc,
-    is_grant_currently_valid, is_standing_grant_overdue, sanitize_grant_reason,
+    is_grant_currently_valid, is_standing_grant_overdue,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -393,7 +393,7 @@ pub(super) fn run_grant_list(
                     p.target.display_summary(),
                     p.suggested_duration,
                     p.expires_at,
-                    sanitize_grant_reason(&p.reason)
+                    crate::tui::escape_for_terminal_review(&p.reason).0
                 );
             }
         }
@@ -421,6 +421,29 @@ pub(super) fn run_grant_revoke(
         Ok(c) => c,
         Err(code) => return code,
     };
+    if let Some(gid) = grant_id_opt {
+        let target_id = gid.trim();
+        let snap = match load_verified_workspace_grants(&ctx.grants_dir, &ctx.ws_ns) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+        let exists_active = snap.as_ref().is_some_and(|s| {
+            s.grants
+                .iter()
+                .any(|g| g.grant_id.eq_ignore_ascii_case(target_id) && g.status != GrantStatus::Revoked)
+        });
+        if !exists_active {
+            let (safe_id, _) = crate::tui::escape_for_terminal_review(target_id);
+            eprintln!(
+                "grant `{safe_id}` not found or already revoked in workspace `{}`",
+                ctx.ws_ns
+            );
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    }
     let target_label = if all {
         format!("ALL grants and reauth sessions in {}", ctx.ws_ns)
     } else {

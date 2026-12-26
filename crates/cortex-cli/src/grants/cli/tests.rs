@@ -545,4 +545,76 @@ fn adr0027_reauth_cmd_mode_ttl_ancestry_and_tty_stream_checks() {
     assert!(rendered.contains("ttl=7200s"));
     assert!(!rendered.contains('\x1b'));
     assert!(!rendered.contains('\u{202e}'));
+    assert!(rendered.contains(crate::fmt::REVIEW_CLOSING_FENCE));
+}
+
+#[test]
+fn grant_approve_defaults_to_suggested_duration_and_review_card_escapes_losslessly() {
+    let now = 1_795_000_000u64;
+    let (once, ttl, sess) =
+        approve::resolve_approve_duration_defaults(false, None, None, false, "once", None);
+    assert!(once && ttl.is_none() && sess.is_none());
+
+    let (once2, ttl2, sess2) =
+        approve::resolve_approve_duration_defaults(false, None, None, false, "15m", None);
+    assert!(!once2 && ttl2 == Some("15m") && sess2.is_none());
+
+    let (once3, ttl3, sess3) = approve::resolve_approve_duration_defaults(
+        false,
+        None,
+        None,
+        false,
+        "session",
+        Some("sess-42"),
+    );
+    assert!(!once3 && ttl3.is_none() && sess3 == Some("sess-42"));
+
+    let (_, ttl4, sess4) =
+        approve::resolve_approve_duration_defaults(false, None, None, false, "session", None);
+    assert_eq!(ttl4, Some("1h"));
+    assert!(sess4.is_none());
+
+    // Tampered `"permanent"` suggested_duration is never auto-accepted.
+    let (once_p, ttl_p, sess_p) =
+        approve::resolve_approve_duration_defaults(false, None, None, false, "permanent", None);
+    assert!(!once_p && ttl_p.is_none() && sess_p.is_none());
+    assert!(
+        resolve_requested_duration_with_subagents(
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            once_p,
+            ttl_p,
+            sess_p,
+            None,
+            false,
+            None,
+            now,
+            false,
+        )
+        .is_err()
+    );
+
+    let mut out = Vec::new();
+    let dur = GrantDuration::Once {
+        max_idle_secs: 600,
+    };
+    let ch = confirm_grant_on_tty_streams_with_options(
+        &mut std::io::Cursor::new("2468\n"),
+        &mut out,
+        "cortex grant approve",
+        GrantTier::Tier2Grantable,
+        GrantCapability::FsWrite,
+        "/ws/.github/workflows/ci.yml",
+        &dur,
+        "Fix CI\x1b_APC_EVIL\u{202E}rlo",
+        "2468",
+        false,
+    )
+    .expect("grant tty confirm succeeds");
+    assert_eq!(ch, "human_tty_pin");
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("Access Grant Review Card"), "{rendered}");
+    assert!(rendered.contains("<U+001B>_APC_EVIL<U+202E>rlo"), "{rendered}");
+    assert!(rendered.contains(crate::fmt::REVIEW_CLOSING_FENCE), "{rendered}");
+    assert!(!rendered.contains('\x1b'), "no raw ESC on /dev/tty: {rendered:?}");
 }

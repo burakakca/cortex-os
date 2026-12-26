@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::doctor::{DoctorCheckResult, DoctorOptions};
+use crate::doctor::DoctorCheckResult;
 use crate::exit_codes::CanonicalExitCode;
 use crate::upgrade::{
     PendingProvisionalAdr, SemverDelta, UpgradeClass, UpgradeError, UpgradeOptions,
@@ -547,20 +547,6 @@ pub fn run_doc11_path_shadowing_check_with_timeout(
             binaries: distinct,
         }
     }
-}
-
-pub(crate) fn run_doc10_and_doc11(
-    opts: &DoctorOptions,
-    first_failure: &mut Option<(CanonicalExitCode, String)>,
-) -> (Doc10Result, Doc11Result) {
-    let doc10 = run_doc10_template_drift_check_with_cortex_home(
-        &opts.workspace,
-        Some(&opts.cortex_home),
-        None,
-        first_failure,
-    );
-    let doc11 = run_doc11_path_shadowing_check(None);
-    (doc10, doc11)
 }
 
 #[cfg(test)]

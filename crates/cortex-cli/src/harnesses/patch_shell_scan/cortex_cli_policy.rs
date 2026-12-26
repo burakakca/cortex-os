@@ -53,6 +53,49 @@ fn is_bare_help_tail(tail: &[&str]) -> bool {
     matches!(tail, ["-h"] | ["--help"])
 }
 
+const MAX_READONLY_ONLY_ITEMS: usize = 8;
+const LINT_ONLY_DOMAINS: &[&str] = &["adr", "rules", "policy", "health", "diff"];
+const DOCTOR_ONLY_GROUPS: &[&str] = &["env", "harness", "governance", "adr"];
+
+fn validate_only_csv(val: &str, allowed: &[&str], running_total: &mut usize) -> bool {
+    if val.is_empty() || val.starts_with('-') {
+        return false;
+    }
+    for item in val.split(',') {
+        if item.is_empty() || !allowed.contains(&item) {
+            return false;
+        }
+        *running_total += 1;
+        if *running_total > MAX_READONLY_ONLY_ITEMS {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_readonly_value_flag(
+    spec_path: &[&str],
+    flag: &str,
+    val: &str,
+    saw_builtin: &mut bool,
+    only_item_count: &mut usize,
+) -> bool {
+    if val.is_empty() || val.starts_with('-') {
+        return false;
+    }
+    if spec_path == ["rules", "pack", "verify"] && flag == "--builtin" {
+        if *saw_builtin || !cortex_core::is_valid_builtin_pack_slug(val) {
+            return false;
+        }
+        *saw_builtin = true;
+    } else if spec_path == ["lint"] && flag == "--only" {
+        return validate_only_csv(val, LINT_ONLY_DOMAINS, only_item_count);
+    } else if spec_path == ["doctor"] && flag == "--only" {
+        return validate_only_csv(val, DOCTOR_ONLY_GROUPS, only_item_count);
+    }
+    true
+}
+
 fn validate_readonly_leaf_args(
     spec: &ReadOnlyCliSpec,
     saw_pre_flag: bool,
@@ -64,6 +107,7 @@ fn validate_readonly_leaf_args(
         return CortexCliClass::UnknownOrAmbiguous(label());
     }
     let is_pack_verify = spec.path == ["rules", "pack", "verify"];
+    let is_lint = spec.path == ["lint"];
     let allow_dd = matches!(
         spec.positional,
         PositionalPolicy::MaxOne | PositionalPolicy::MaxOneWorkspaceConfined
@@ -75,8 +119,10 @@ fn validate_readonly_leaf_args(
         mut saw_builtin,
         mut saw_req_sig,
         mut saw_allow_unsigned,
+        mut only_item_count,
+        mut saw_lint_scope_flag,
         mut j,
-    ) = (false, 0usize, None, false, false, false, start_idx);
+    ) = (false, 0usize, None, false, false, false, 0usize, false, start_idx);
     while j < tokens.len() {
         let tok = tokens[j];
         if !after_dd {
@@ -95,18 +141,14 @@ fn validate_readonly_leaf_args(
             if is_cli_flag(tok) {
                 if let Some((flag, val)) = tok.split_once('=') {
                     if spec.allowed_value_flags.contains(&flag)
-                        && !val.is_empty()
-                        && !val.starts_with('-')
+                        && validate_readonly_value_flag(
+                            spec.path,
+                            flag,
+                            val,
+                            &mut saw_builtin,
+                            &mut only_item_count,
+                        )
                     {
-                        if is_pack_verify && flag == "--builtin" {
-                            if saw_builtin || !cortex_core::is_valid_builtin_pack_slug(val) {
-                                return CortexCliClass::UnknownOrAmbiguous(format!(
-                                    "{} ({tok})",
-                                    label()
-                                ));
-                            }
-                            saw_builtin = true;
-                        }
                         j += 1;
                         continue;
                     }
@@ -119,6 +161,8 @@ fn validate_readonly_leaf_args(
                         } else if tok == "--allow-unsigned" {
                             saw_allow_unsigned = true;
                         }
+                    } else if is_lint && matches!(tok, "--all" | "--health" | "--diff") {
+                        saw_lint_scope_flag = true;
                     }
                     j += 1;
                     continue;
@@ -127,17 +171,17 @@ fn validate_readonly_leaf_args(
                     let Some(&val) = tokens.get(j + 1) else {
                         return CortexCliClass::UnknownOrAmbiguous(format!("{} ({tok})", label()));
                     };
-                    if val.is_empty() || val.starts_with('-') {
-                        return CortexCliClass::UnknownOrAmbiguous(format!("{} ({tok})", label()));
-                    }
-                    if is_pack_verify && tok == "--builtin" {
-                        if saw_builtin || !cortex_core::is_valid_builtin_pack_slug(val) {
-                            return CortexCliClass::UnknownOrAmbiguous(format!(
-                                "{} ({tok} {val})",
-                                label()
-                            ));
-                        }
-                        saw_builtin = true;
+                    if !validate_readonly_value_flag(
+                        spec.path,
+                        tok,
+                        val,
+                        &mut saw_builtin,
+                        &mut only_item_count,
+                    ) {
+                        return CortexCliClass::UnknownOrAmbiguous(format!(
+                            "{} ({tok} {val})",
+                            label()
+                        ));
                     }
                     j += 2;
                     continue;
@@ -172,6 +216,9 @@ fn validate_readonly_leaf_args(
         && ((saw_req_sig && saw_allow_unsigned)
             || (saw_builtin && (pos_count > 0 || saw_req_sig || saw_allow_unsigned)))
     {
+        return CortexCliClass::UnknownOrAmbiguous(label());
+    }
+    if is_lint && only_item_count > 0 && saw_lint_scope_flag {
         return CortexCliClass::UnknownOrAmbiguous(label());
     }
     CortexCliClass::ReadOnlySafe {
@@ -345,7 +392,8 @@ pub(super) fn cortex_args_look_mutating(words: &[ShellWord], idx: usize) -> bool
         CortexCliClass::MutatingForbidden(_) => true,
         CortexCliClass::UnknownOrAmbiguous(_) => match top_low.as_deref() {
             Some(
-                "ci-check" | "scip" | "critic" | "recall" | "adr" | "rules" | "eval" | "doctor",
+                "ci-check" | "scip" | "critic" | "recall" | "adr" | "rules" | "eval" | "doctor"
+                | "lint",
             ) => true,
             Some("audit") => matches!(sub1_low.as_deref(), Some("verify" | "revisions")),
             Some("stats") => sub1_low.as_deref() == Some("quality"),

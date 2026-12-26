@@ -9,7 +9,8 @@ use super::common::{
 use crate::cli::{
     DoctorArgs, McpStdioArgs, RecallArgs, ServeArgs, StatusArgs, ToolchainArgs, ToolchainSubcommand,
 };
-use crate::doctor::{execute_doctor_checks, DoctorOptions};
+use crate::doctor::render::{render_doctor_plain, render_doctor_tty};
+use crate::doctor::{DoctorOptions, execute_doctor_checks_for_groups};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::grants::{audit_grants_store_readonly, current_unix_secs, list_pending_requests};
 use crate::ipc::{resolve_default_socket_path, ClientConnectOptions, IpcClient};
@@ -38,20 +39,45 @@ use std::time::Duration;
 
 pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
     debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+    if args.only.len() > 8 {
+        let msg = format!(
+            "cortex doctor: `--only` accepts at most 8 comma-separated group values (got {})",
+            args.only.len()
+        );
+        if args.json {
+            emit_cli_json_error(
+                CanonicalExitCode::ShallowRepoOrUsage,
+                Some("DOCTOR_ONLY_TOO_MANY_ITEMS"),
+                &msg,
+            );
+        }
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {
+            if args.json {
+                emit_cli_json_error(
+                    CanonicalExitCode::ShallowRepoOrUsage,
+                    Some("WORKSPACE_RESOLVE_ERROR"),
+                    &e,
+                );
+            }
             eprintln!("{e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
     let cortex_home = args.cortex_home.unwrap_or_else(resolve_cortex_home_dir);
-    let report = execute_doctor_checks(&DoctorOptions {
-        workspace: ws,
-        cortex_home,
-        socket_override: args.socket,
-        heavy_inits: heavy_gate.init_call_count(),
-    });
+    let report = execute_doctor_checks_for_groups(
+        &DoctorOptions {
+            workspace: ws,
+            cortex_home,
+            socket_override: args.socket,
+            heavy_inits: heavy_gate.init_call_count(),
+        },
+        &args.only,
+    );
     if args.json {
         crate::fmt::print_json(&report);
         if report.exit_code != EXIT_OK
@@ -60,16 +86,11 @@ pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>)
             eprintln!("{msg}");
         }
     } else {
-        for chk in &report.checks {
-            println!("[{}] {} ({}): {}", chk.id, chk.title, chk.status, chk.detail);
-            if let Some(ref rem) = chk.remediation {
-                eprintln!("  remediation: {rem}");
-            }
-        }
-        if report.exit_code == EXIT_OK {
-            println!("{}", report.format_ok_summary_line());
-        } else if let Some(ref msg) = report.error_message {
-            eprintln!("cortex doctor: FAILED — {msg}");
+        let mode = crate::fmt::OutputMode::detect_stdout();
+        if mode.is_tty {
+            render_doctor_tty(&report, args.verbose, mode);
+        } else {
+            render_doctor_plain(&report);
         }
     }
     ExitCode::from(report.exit_code)

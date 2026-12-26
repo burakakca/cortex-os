@@ -1249,6 +1249,10 @@ pub fn cmd_adr_supersede(
 ) -> ExitCode {
     let target_label = format!("{}->{}", by_uid.trim(), old_uid.trim());
     let db_for_tty = explicit_db.clone();
+    let old_for_card = old_uid.clone();
+    let by_for_card = by_uid.clone();
+    let file_for_card = file.as_ref().map(|p| p.display().to_string());
+    let signer_for_card = signer.clone();
     cmd_adr_supersede_inner(
         AdrSupersedeParams {
             old_uid,
@@ -1261,12 +1265,30 @@ pub fn cmd_adr_supersede(
             emit_json,
         },
         move || {
-            verify_human_tty_presence_for_db(
+            let tty = crate::tty_challenge::HumanTty::acquire_for_db(
                 "cortex adr supersede",
-                &target_label,
                 db_for_tty.as_deref(),
-                false,
-            )
+            )?;
+            let file_label = file_for_card
+                .as_deref()
+                .unwrap_or("(none — DB-only supersession)");
+            let signer_label = signer_for_card
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local_human_tty");
+            let (card, _) = crate::fmt::build_simple_review_card(
+                "---- ADR Supersession Review Card (cortex adr supersede) ----",
+                &[
+                    ("superseding ADR (--by)", by_for_card.trim()),
+                    ("superseded ADR", old_for_card.trim()),
+                    ("file", file_label),
+                    ("signer", signer_label),
+                    ("effect", "retires superseded ADR via SUPERSEDES edge"),
+                ],
+            );
+            let (safe_target, _) = crate::tui::escape_for_terminal_review(&target_label);
+            tty.confirm_with_card("cortex adr supersede", &safe_target, &card)
         },
     )
 }

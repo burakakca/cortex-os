@@ -1,16 +1,17 @@
 //! `cortex consolidate` (`F10`, `ADR-0009` §2): Memory Consolidation Analyzer, Shadow Buffer TTL
 //! Pruner & HITL Review Stager.
 //!
-//! - Always prunes expired Tier-2 `shadow_rule_candidates` (> 14-day TTL) scoped strictly to the
-//!   verified workspace `namespace` (`AX-002`) and reports `shadow_pruned` + `shadow_active`.
 //! - Dry-run by default (`!stage_hitl && stage_shadow_ids.is_empty()`):
-//!   performs zero `nodes`/`pending_hitl_mutations` writes and renders grouped human output
-//!   (Tier-1 findings first, Tier-2 shadow buffer summarized unless `--all-shadow`).
-//! - `--show-shadow <CANDIDATE_ID>` runs under `SqliteOnlyZeroModel` strictly read-only
-//!   (`open_cortex_readonly`, zero model load) to inspect one candidate's full text and provenance.
-//! - `--dismiss-shadow <CANDIDATE_ID>...` runs under `SqliteOnlyZeroModel` (fast SQLite-only tx,
-//!   zero model load, zero pairwise scan) to atomically delete up to `16` selected active
-//!   unpromoted (`promoted_mutation_id IS NULL`) shadow candidates in the verified namespace.
+//!   strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, zero `BEGIN IMMEDIATE`,
+//!   zero DB/WAL/key writes), reuses MAC-verified `snapshot.bin` embeddings by `(rowid_id, wal_seq)`
+//!   when `model_id` matches, reports `shadow_pruned: 0` + `shadow_expired` + `shadow_active`, and
+//!   renders grouped human output (KB Hygiene Findings first, Shadow Buffer table second).
+//! - Mutating modes (`--stage`, `--stage-shadow`, `--dismiss-shadow`) prune expired Tier-2
+//!   `shadow_rule_candidates` (> 14-day TTL) scoped strictly to verified workspace `namespace`
+//!   (`AX-002`).
+//! - `--show-shadow <CANDIDATE_ID>`, `--dismiss-shadow <CANDIDATE_ID>...`, and shadow-only
+//!   `--all-shadow` run under `SqliteOnlyZeroModel` (zero model load, zero pairwise scan);
+//!   `--stage-shadow` without `--stage` also skips pairwise Tier-1 node scans.
 //! - Every `cortex consolidate` CLI invocation fails closed (`EXIT 78`) in subagent sessions
 //!   (`CORTEX_ORIGIN_TRACE_ID`) and validates the full `--db` symlink chain + WAL/SHM sidecars.
 //! - Detects semantic duplicate pairs (`cosine >= sim_threshold`, default `0.85`), expired
@@ -24,7 +25,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{resolve_cortex_home_dir, resolve_workspace_namespace};
+use super::common::{
+    compute_workspace_namespace_readonly, resolve_cortex_home_dir, resolve_workspace_namespace,
+};
 pub use super::consolidate_display::{
     DEFAULT_SHADOW_PREVIEW_LIMIT, run_consolidate_cli_args, run_consolidate_cli_impl,
     run_consolidate_cli_with_origin,
@@ -42,14 +45,17 @@ pub use super::consolidate_shadow::{
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::db::adr_epistemic_ops::list_adr_epistemic_meta_for_namespace;
 use cortex_core::db::shadow_ops::{
-    ShadowCandidateRow, canonicalize_shadow_utc_iso, list_shadow_candidates,
-    prune_expired_shadow_candidates,
+    ShadowCandidateRow, canonicalize_shadow_utc_iso, count_expired_shadow_candidates,
+    list_shadow_candidates, prune_expired_shadow_candidates,
 };
 use cortex_core::db::{
     SqlitePool, get_node_by_namespace_and_uid, has_pending_hitl_mutation_for_namespace,
     request_hitl_mutation_for_namespace,
 };
 use cortex_core::is_unverified_shadow_session_id;
+use cortex_core::rcu::{
+    extract_verified_embeddings_for_namespace, load_verified_snapshot_readonly,
+};
 use cortex_core::retrieval::{
     effective_review_anchor_iso, is_review_horizon_due_with_last_reviewed,
 };
@@ -62,7 +68,7 @@ use cortex_core::{
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const DEFAULT_CONSOLIDATE_SIM_THRESHOLD: f64 = 0.85;
@@ -90,6 +96,8 @@ pub struct ConsolidateReport {
     #[serde(default)]
     pub pairwise_truncated: bool,
     pub shadow_pruned: usize,
+    #[serde(default)]
+    pub shadow_expired: usize,
     pub shadow_active: usize,
     #[serde(default)]
     pub shadow_review_outcomes: ShadowReviewOutcomes,
@@ -158,13 +166,37 @@ pub(crate) fn analyze_consolidation_candidates_with_context(
     now_iso: &str,
     sim_threshold: f64,
 ) -> (Vec<ConsolidateCandidate>, bool) {
+    analyze_consolidation_candidates_with_context_and_cache(
+        nodes,
+        last_reviewed_by_uid,
+        active_link_skip_set,
+        exclude_globs_by_uid,
+        embedder,
+        now_iso,
+        sim_threshold,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_consolidation_candidates_with_context_and_cache(
+    nodes: &[NodeRecord],
+    last_reviewed_by_uid: &std::collections::HashMap<String, String>,
+    active_link_skip_set: &HashSet<(String, String)>,
+    exclude_globs_by_uid: &std::collections::HashMap<String, Vec<String>>,
+    embedder: &dyn Embedder,
+    now_iso: &str,
+    sim_threshold: f64,
+    cached_embeddings: Option<&HashMap<(i64, u64), Vec<f32>>>,
+) -> (Vec<ConsolidateCandidate>, bool) {
     let (mut out, pairwise_truncated) =
-        super::consolidate_conflicts::analyze_pairwise_conflicts_and_duplicates(
+        super::consolidate_conflicts::analyze_pairwise_conflicts_and_duplicates_with_cache(
             nodes,
             embedder,
             sim_threshold,
             active_link_skip_set,
             exclude_globs_by_uid,
+            cached_embeddings,
         );
     let now_days_opt = parse_iso_epoch_days(now_iso);
 
@@ -312,6 +344,202 @@ pub fn execute_consolidate_for_workspace(
     )
 }
 
+fn load_cached_snapshot_embeddings_readonly(
+    db_path: &Path,
+    namespace: &str,
+    expected_model_id: &str,
+) -> HashMap<(i64, u64), Vec<f32>> {
+    let Some(parent) = db_path.parent() else {
+        return HashMap::new();
+    };
+    let snap_path = parent.join("snapshot.bin");
+    let key_path = parent.join("snapshot.key");
+    match load_verified_snapshot_readonly(&snap_path, &key_path, expected_model_id) {
+        Ok(Some(snap)) => extract_verified_embeddings_for_namespace(&snap, namespace),
+        Ok(None) | Err(_) => HashMap::new(),
+    }
+}
+
+fn load_and_analyze_tier1_nodes(
+    conn: &Connection,
+    db_path: &Path,
+    namespace: &str,
+    embedder: &dyn Embedder,
+    canon_now: &str,
+    threshold: f64,
+) -> Result<(usize, Vec<ConsolidateCandidate>, bool), String> {
+    let nodes = read_active_nodes_from_conn(conn, namespace).map_err(|e| e.to_string())?;
+    let ep_metas = list_adr_epistemic_meta_for_namespace(conn, namespace).unwrap_or_default();
+    let mut last_reviewed_by_uid: HashMap<String, String> = HashMap::new();
+    let mut exclude_globs_by_uid: HashMap<String, Vec<String>> = HashMap::new();
+    for m in ep_metas {
+        if let Some(lr) = m.last_reviewed_at {
+            last_reviewed_by_uid.insert(m.uid.clone(), lr);
+        }
+        if !m.exclude_path_globs.is_empty() {
+            exclude_globs_by_uid.insert(m.uid, m.exclude_path_globs);
+        }
+    }
+    let mut active_link_skip_set: HashSet<(String, String)> = HashSet::new();
+    for am in cortex_core::db::adr_epistemic_ops::list_active_adr_amendments_for_namespace(
+        conn, namespace,
+    )
+    .unwrap_or_default()
+    {
+        active_link_skip_set.insert(super::consolidate_conflicts::canonical_skip_pair_key(
+            &am.src_uid,
+            &am.dst_uid,
+        ));
+    }
+    for (s, d) in
+        cortex_core::conflicts_ops::list_active_supersedes_and_conflict_pairs_for_namespace(
+            conn, namespace,
+        )
+        .unwrap_or_default()
+    {
+        active_link_skip_set.insert(super::consolidate_conflicts::canonical_skip_pair_key(&s, &d));
+    }
+    let cached_embeddings =
+        load_cached_snapshot_embeddings_readonly(db_path, namespace, embedder.model_id());
+    let (candidates, pairwise_truncated) = analyze_consolidation_candidates_with_context_and_cache(
+        &nodes,
+        &last_reviewed_by_uid,
+        &active_link_skip_set,
+        &exclude_globs_by_uid,
+        embedder,
+        canon_now,
+        threshold,
+        (!cached_embeddings.is_empty()).then_some(&cached_embeddings),
+    );
+    Ok((nodes.len(), candidates, pairwise_truncated))
+}
+
+fn append_unpromoted_shadow_candidates(
+    candidates: &mut Vec<ConsolidateCandidate>,
+    unpromoted_shadow: &[ShadowCandidateRow],
+) {
+    for row in unpromoted_shadow {
+        let verified = !is_unverified_shadow_session_id(&row.first_session_id);
+        let source_label = if verified { "verified" } else { "unverified" };
+        candidates.push(ConsolidateCandidate {
+            kind: "shadow_candidate".to_string(),
+            primary_uid: row.candidate_id.clone(),
+            secondary_uid: None,
+            similarity: Some((row.decision_score * 10_000.0).round() / 10_000.0),
+            shadow_hits: Some(row.hit_count),
+            shadow_verified: Some(verified),
+            reason: format!(
+                "Unpromoted shadow candidate (hits={}, source={source_label}, score={:.2}, expires={}): {}",
+                row.hit_count,
+                row.decision_score,
+                row.expires_at,
+                truncate_utf8_word_boundary(&row.text, 96)
+            ),
+        });
+    }
+}
+
+/// Open `cortex.sqlite` strictly read-only without creating `-shm` sidecars on cold WAL DBs
+/// (`?mode=ro&immutable=1` when `-wal`/`-shm` are absent; `SQLITE_OPEN_READ_ONLY` + `query_only`
+/// when live WAL/SHM sidecars are present).
+pub(super) fn open_consolidate_readonly_conn(db_path: &Path) -> Result<Connection, String> {
+    use cortex_core::adr_health::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
+    match open_sqlite_readonly_wal_safe(db_path, crate::ipc::current_euid(), true) {
+        OpenRoOutcome::Opened(conn) => Ok(conn),
+        OpenRoOutcome::Absent => Err(format!("cortex.sqlite not found at `{}`", db_path.display())),
+        OpenRoOutcome::Tamper(msg) => Err(msg),
+        OpenRoOutcome::SandboxRestricted(msg) | OpenRoOutcome::Unreadable(msg) => Err(msg),
+    }
+}
+
+/// Strictly read-only, zero-model (`SqliteOnlyZeroModel`) shadow buffer listing for
+/// `cortex consolidate --all-shadow` (without `--stage`, `--stage-shadow`, or `--threshold`).
+pub(crate) fn execute_list_all_shadow_readonly(
+    workspace: &Path,
+    db_path: &Path,
+    raw_now: &str,
+) -> Result<ConsolidateReport, String> {
+    let canon_now = canonicalize_shadow_utc_iso(raw_now).map_err(|e| e.to_string())?;
+    let namespace = compute_workspace_namespace_readonly(workspace);
+    let conn = open_consolidate_readonly_conn(db_path)?;
+    let shadow_expired =
+        count_expired_shadow_candidates(&conn, &namespace, &canon_now).map_err(|e| e.to_string())?;
+    let active_shadow = list_shadow_candidates(
+        &conn,
+        &namespace,
+        Some(&canon_now),
+        SHADOW_MAX_ROWS_PER_NAMESPACE,
+    )
+    .map_err(|e| e.to_string())?;
+    let shadow_active = active_shadow.len();
+    let unpromoted_shadow: Vec<ShadowCandidateRow> = active_shadow
+        .into_iter()
+        .filter(|r| r.promoted_mutation_id.is_none())
+        .collect();
+    let shadow_review_outcomes = query_shadow_review_outcomes_30d(&conn, &namespace, &canon_now)?;
+    let mut candidates = Vec::with_capacity(unpromoted_shadow.len());
+    append_unpromoted_shadow_candidates(&mut candidates, &unpromoted_shadow);
+    Ok(ConsolidateReport {
+        ok: true,
+        dry_run: true,
+        similarity_threshold: DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+        scanned_nodes: 0,
+        pairwise_truncated: false,
+        shadow_pruned: 0,
+        shadow_expired,
+        shadow_active,
+        shadow_review_outcomes,
+        candidates,
+        staged_mutation_ids: Vec::new(),
+        now_iso: canon_now,
+    })
+}
+
+fn execute_consolidate_dry_run_readonly(
+    workspace: &Path,
+    db_path: &Path,
+    embedder: &dyn Embedder,
+    threshold: f64,
+    canon_now: String,
+) -> Result<ConsolidateReport, String> {
+    let namespace = compute_workspace_namespace_readonly(workspace);
+    let conn = open_consolidate_readonly_conn(db_path)?;
+
+    let (scanned_nodes, mut candidates, pairwise_truncated) =
+        load_and_analyze_tier1_nodes(&conn, db_path, &namespace, embedder, &canon_now, threshold)?;
+    let shadow_expired =
+        count_expired_shadow_candidates(&conn, &namespace, &canon_now).map_err(|e| e.to_string())?;
+    let active_shadow = list_shadow_candidates(
+        &conn,
+        &namespace,
+        Some(&canon_now),
+        SHADOW_MAX_ROWS_PER_NAMESPACE,
+    )
+    .map_err(|e| e.to_string())?;
+    let shadow_active = active_shadow.len();
+    let unpromoted_shadow: Vec<ShadowCandidateRow> = active_shadow
+        .into_iter()
+        .filter(|r| r.promoted_mutation_id.is_none())
+        .collect();
+    let shadow_review_outcomes = query_shadow_review_outcomes_30d(&conn, &namespace, &canon_now)?;
+    append_unpromoted_shadow_candidates(&mut candidates, &unpromoted_shadow);
+
+    Ok(ConsolidateReport {
+        ok: true,
+        dry_run: true,
+        similarity_threshold: threshold,
+        scanned_nodes,
+        pairwise_truncated,
+        shadow_pruned: 0,
+        shadow_expired,
+        shadow_active,
+        shadow_review_outcomes,
+        candidates,
+        staged_mutation_ids: Vec::new(),
+        now_iso: canon_now,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_consolidate_for_workspace_with_embedder(
     workspace: &Path,
@@ -324,57 +552,24 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
 ) -> Result<ConsolidateReport, String> {
     let requested_shadow_ids = validate_stage_shadow_ids(requested_shadow_ids)?;
     let canon_now = canonicalize_shadow_utc_iso(raw_now).map_err(|e| e.to_string())?;
+    if !stage_hitl && requested_shadow_ids.is_empty() {
+        return execute_consolidate_dry_run_readonly(
+            workspace, db_path, embedder, threshold, canon_now,
+        );
+    }
+
     let namespace = resolve_workspace_namespace(workspace, None);
     super::common::guard_default_db_migration_while_daemon_active(db_path)?;
     let pool = SqlitePool::open_cortex(db_path, 1).map_err(|e| e.to_string())?;
     let conn = pool.acquire().map_err(|e| e.to_string())?;
 
-    // Compute CPU-bound pairwise duplicate analysis and `--stage-shadow` prior-rejection neural
-    // scans strictly outside the SQLite write transaction (`BEGIN IMMEDIATE`).
-    let nodes = read_active_nodes_from_conn(&conn, &namespace).map_err(|e| e.to_string())?;
-    let ep_metas = list_adr_epistemic_meta_for_namespace(&conn, &namespace).unwrap_or_default();
-    let mut last_reviewed_by_uid: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut exclude_globs_by_uid: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    for m in ep_metas {
-        if let Some(lr) = m.last_reviewed_at {
-            last_reviewed_by_uid.insert(m.uid.clone(), lr);
-        }
-        if !m.exclude_path_globs.is_empty() {
-            exclude_globs_by_uid.insert(m.uid, m.exclude_path_globs);
-        }
-    }
-    let mut active_link_skip_set: HashSet<(String, String)> = HashSet::new();
-    for am in cortex_core::db::adr_epistemic_ops::list_active_adr_amendments_for_namespace(
-        &conn,
-        &namespace,
-    )
-    .unwrap_or_default()
-    {
-        active_link_skip_set.insert(super::consolidate_conflicts::canonical_skip_pair_key(
-            &am.src_uid,
-            &am.dst_uid,
-        ));
-    }
-    for (s, d) in
-        cortex_core::conflicts_ops::list_active_supersedes_and_conflict_pairs_for_namespace(
-            &conn,
-            &namespace,
-        )
-        .unwrap_or_default()
-    {
-        active_link_skip_set.insert(super::consolidate_conflicts::canonical_skip_pair_key(&s, &d));
-    }
-    let (mut candidates, pairwise_truncated) = analyze_consolidation_candidates_with_context(
-        &nodes,
-        &last_reviewed_by_uid,
-        &active_link_skip_set,
-        &exclude_globs_by_uid,
-        embedder,
-        &canon_now,
-        threshold,
-    );
+    // Compute CPU-bound pairwise duplicate analysis strictly outside `BEGIN IMMEDIATE` when
+    // `--stage` is requested; shadow-only `--stage-shadow` skips Tier-1 pairwise node scans.
+    let (scanned_nodes, mut candidates, pairwise_truncated) = if stage_hitl {
+        load_and_analyze_tier1_nodes(&conn, db_path, &namespace, embedder, &canon_now, threshold)?
+    } else {
+        (0, Vec::new(), false)
+    };
     let mut tx_output: Option<ConsolidateTxOutput> = None;
     for _attempt in 0..2 {
         let precomputed = precompute_stage_shadow_semantic_rejections_out_of_lock(
@@ -575,38 +770,18 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
             .to_string()
     })?;
 
-    for row in &unpromoted_shadow {
-        let verified = !is_unverified_shadow_session_id(&row.first_session_id);
-        let source_label = if verified { "verified" } else { "unverified" };
-        candidates.push(ConsolidateCandidate {
-            kind: "shadow_candidate".to_string(),
-            primary_uid: row.candidate_id.clone(),
-            secondary_uid: None,
-            similarity: Some((row.decision_score * 10_000.0).round() / 10_000.0),
-            shadow_hits: Some(row.hit_count),
-            shadow_verified: Some(verified),
-            reason: format!(
-                "Unpromoted shadow candidate (hits={}, source={source_label}, score={:.2}, expires={}): {}",
-                row.hit_count,
-                row.decision_score,
-                row.expires_at,
-                truncate_utf8_word_boundary(&row.text, 96)
-            ),
-        });
-    }
+    append_unpromoted_shadow_candidates(&mut candidates, &unpromoted_shadow);
 
-    let is_mutating = stage_hitl || !requested_shadow_ids.is_empty();
-    if is_mutating || shadow_pruned > 0 {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
 
     Ok(ConsolidateReport {
         ok: true,
-        dry_run: !is_mutating,
+        dry_run: false,
         similarity_threshold: threshold,
-        scanned_nodes: nodes.len(),
+        scanned_nodes,
         pairwise_truncated,
         shadow_pruned,
+        shadow_expired: 0,
         shadow_active,
         shadow_review_outcomes,
         candidates,
@@ -832,7 +1007,8 @@ mod shadow_consolidate_tests {
             (sql_id, tls_id)
         };
 
-        // Dry-run prunes expired shadow in `ns` only, reports counts in struct & JSON, 0 HITL writes.
+        // Dry-run is strictly read-only: performs zero DB/WAL writes, reports `shadow_pruned=0`
+        // and `shadow_expired=1` in struct & JSON, and lists 3 active local shadow candidates.
         let dry_rep = execute_consolidate_for_workspace(
             &ws,
             &db_path,
@@ -844,7 +1020,8 @@ mod shadow_consolidate_tests {
         )
         .expect("dry-run consolidate");
         assert!(dry_rep.dry_run);
-        assert_eq!(dry_rep.shadow_pruned, 1, "must prune exactly 1 expired local shadow row");
+        assert_eq!(dry_rep.shadow_pruned, 0, "dry-run must be strictly read-only (0 pruned)");
+        assert_eq!(dry_rep.shadow_expired, 1, "dry-run must report 1 expired local shadow row");
         assert_eq!(dry_rep.shadow_active, 3, "must report 3 active local shadow rows");
         assert!(dry_rep.staged_mutation_ids.is_empty());
         assert_eq!(
@@ -852,12 +1029,14 @@ mod shadow_consolidate_tests {
             3
         );
         let dry_json = serde_json::to_value(&dry_rep).expect("serialize report");
-        assert_eq!(dry_json["shadow_pruned"], 1);
+        assert_eq!(dry_json["shadow_pruned"], 0);
+        assert_eq!(dry_json["shadow_expired"], 1);
         assert_eq!(dry_json["shadow_active"], 3);
 
         {
             let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
             let conn = pool.acquire().unwrap();
+            assert_eq!(list_shadow_candidates(&conn, &ns, None, 10).unwrap().len(), 4);
             assert_eq!(list_shadow_candidates(&conn, foreign_ns, None, 10).unwrap().len(), 2);
             assert!(list_pending_hitl_mutations(&conn, 20).unwrap().is_empty());
         }
@@ -897,6 +1076,8 @@ mod shadow_consolidate_tests {
         )
         .expect("stage-only consolidate");
         assert!(!stage_only_rep.dry_run);
+        assert_eq!(stage_only_rep.shadow_pruned, 1, "--stage must prune the 1 expired local shadow row");
+        assert_eq!(stage_only_rep.shadow_expired, 0);
         assert_eq!(stage_only_rep.staged_mutation_ids.len(), 1);
         {
             let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
@@ -2876,6 +3057,7 @@ mod shadow_consolidate_tests {
             scanned_nodes: 0,
             pairwise_truncated: false,
             shadow_pruned: 0,
+            shadow_expired: 0,
             shadow_active: 0,
             shadow_review_outcomes: ShadowReviewOutcomes::default(),
             candidates: Vec::new(),
@@ -2996,7 +3178,8 @@ mod shadow_consolidate_tests {
             );
         }
 
-        // Valid zero-model `--dismiss-shadow` deletes 2 rows AND prunes the expired row without
+        // Valid zero-model `--dismiss-shadow` deletes 2 rows AND prunes both expired rows (the
+        // initial expired row preserved by strictly read-only dry-run + `SHAD-EXP-DISM`) without
         // loading any embedder or staging any Tier-1 HITL mutations; subsequent dry-run consolidate
         // leaves exact 5 single-hit rows (boundary: no `... and` collapse line).
         let dismiss_rep = execute_dismiss_shadow_for_workspace(
@@ -3007,7 +3190,7 @@ mod shadow_consolidate_tests {
         )
         .expect("valid zero-model --dismiss-shadow succeeds");
         assert!(!dismiss_rep.dry_run, "--dismiss-shadow must set dry_run=false");
-        assert_eq!(dismiss_rep.shadow_pruned, 1);
+        assert_eq!(dismiss_rep.shadow_pruned, 2);
         assert_eq!(dismiss_rep.shadow_active, 7); // 1 promoted + 1 multi-hit + 5 single-hit
         assert_eq!(dismiss_rep.shadow_unpromoted, 6);
         assert_eq!(
@@ -3106,6 +3289,281 @@ mod shadow_consolidate_tests {
             assert!(get_shadow_candidate_by_namespace_and_id(&conn, &ns, "SHAD-B16-00").unwrap().is_none());
             assert!(get_shadow_candidate_by_namespace_and_id(&conn, &ns, "SHAD-B16-15").unwrap().is_none());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_reuses_mac_verified_snapshot_never_creates_key_and_shadow_flags_skip_pairwise() {
+        use cortex_core::rcu::{
+            ActiveSnapshot, DeltaOverlay, IndexedNode, load_or_create_snapshot_key,
+            write_verified_snapshot,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingDetEmbedder {
+            inner: DeterministicEmbedder,
+            passage_calls: AtomicUsize,
+        }
+        impl Embedder for CountingDetEmbedder {
+            fn model_id(&self) -> &str {
+                self.inner.model_id()
+            }
+            fn embed_query(&self, query: &str) -> Vec<f32> {
+                self.inner.embed_query(query)
+            }
+            fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+                self.passage_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.embed_passage(title, body)
+            }
+        }
+
+        let (dir, ws, _ch, db_path, ns) = setup_workspace("ro-snapshot-reuse");
+        let now_iso = "2026-11-27T12:00:00Z";
+        let det = DeterministicEmbedder::default();
+        let test_att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "test-reviewer".to_string(),
+        };
+
+        let (rec1, rec2) = {
+            let pool = SqlitePool::open_cortex(&db_path, 1).expect("open db");
+            let conn = pool.acquire().expect("conn");
+            let r1 = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "RULE-SNAP-A".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "SQL Bind Rule A".to_string(),
+                    body: "Always use bound SQL parameters for auth queries.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some(det.model_id().to_string()),
+                    valid_from: "2026-11-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-01T00:00:00Z".to_string(),
+                },
+                &test_att,
+            )
+            .expect("seed rule A");
+            let r2 = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "RULE-SNAP-B".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Rule,
+                    title: "TLS Strict Rule B".to_string(),
+                    body: "Never disable TLS certificate validation on payment webhooks."
+                        .to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some(det.model_id().to_string()),
+                    valid_from: "2026-11-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-01T00:00:00Z".to_string(),
+                },
+                &test_att,
+            )
+            .expect("seed rule B");
+            let q8 = encode_embedding_q8(&basis_vec(4)).unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES ('SHAD-ACT-RO', ?1, 'h-act-ro', 'Keep error payloads sanitized.', 0.88, ?2,
+                           'verified-s1', 'verified-s2', 2, NULL,
+                           '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z', '2026-12-09T00:00:00Z')",
+                params![ns, q8],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES ('SHAD-EXP-RO', ?1, 'h-exp-ro', 'Old expired shadow.', 0.77, ?2,
+                           'verified-s1', 'verified-s1', 1, NULL,
+                           '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-15T00:00:00Z')",
+                params![ns, q8],
+            )
+            .unwrap();
+            (r1, r2)
+        };
+
+        let key_path = dir.join("snapshot.key");
+        let snap_path = dir.join("snapshot.bin");
+        assert!(!key_path.exists());
+
+        // 1. Dry-run without snapshot.bin never creates snapshot.key, reports shadow_expired=1,
+        //    shadow_pruned=0, and embeds both nodes via fallback.
+        let emb1 = CountingDetEmbedder {
+            inner: DeterministicEmbedder::default(),
+            passage_calls: AtomicUsize::new(0),
+        };
+        let rep1 = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &emb1,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("dry-run without snapshot");
+        assert!(!key_path.exists(), "dry-run must NEVER create snapshot.key");
+        assert_eq!(rep1.shadow_pruned, 0);
+        assert_eq!(rep1.shadow_expired, 1);
+        assert_eq!(emb1.passage_calls.load(Ordering::Relaxed), 2);
+
+        // 2. Write a MAC-verified CXSNAP37 snapshot covering rec1 & rec2 -> dry-run reuses both
+        //    vectors with ZERO `embed_passage` calls!
+        let key = load_or_create_snapshot_key(&key_path).expect("create key");
+        let v1 = det.embed_passage(&rec1.title, &rec1.body);
+        let v2 = det.embed_passage(&rec2.title, &rec2.body);
+        let snap = ActiveSnapshot::build(
+            1,
+            rec2.wal_seq.max(0) as u64,
+            det.model_id().to_string(),
+            v1.len(),
+            vec![
+                (IndexedNode::from_record(&rec1), v1.clone()),
+                (IndexedNode::from_record(&rec2), v2),
+            ],
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        write_verified_snapshot(&snap_path, &key, &snap).expect("write verified snapshot");
+
+        let emb2 = CountingDetEmbedder {
+            inner: DeterministicEmbedder::default(),
+            passage_calls: AtomicUsize::new(0),
+        };
+        let rep2 = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &emb2,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("dry-run with verified snapshot");
+        assert_eq!(
+            emb2.passage_calls.load(Ordering::Relaxed),
+            0,
+            "all nodes matched (rowid_id, wal_seq) in verified snapshot.bin -> 0 re-embeds"
+        );
+        assert_eq!(rep2.scanned_nodes, 2);
+
+        // 3. Stale wal_seq for rec2 (only rec1 matches snapshot) -> re-embeds ONLY rec2 (1 call).
+        let snap_partial = ActiveSnapshot::build(
+            2,
+            rec1.wal_seq.max(0) as u64,
+            det.model_id().to_string(),
+            v1.len(),
+            vec![(IndexedNode::from_record(&rec1), v1)],
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        write_verified_snapshot(&snap_path, &key, &snap_partial).expect("write partial snapshot");
+        let emb3 = CountingDetEmbedder {
+            inner: DeterministicEmbedder::default(),
+            passage_calls: AtomicUsize::new(0),
+        };
+        let _ = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &emb3,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("dry-run with partial snapshot");
+        assert_eq!(emb3.passage_calls.load(Ordering::Relaxed), 1);
+
+        // 4. Tampered snapshot.bin (1-bit flip) fails MAC verification and falls back to live embedding.
+        let mut raw = fs::read(&snap_path).expect("read snap");
+        let idx = raw.len() - 1;
+        raw[idx] ^= 0x01;
+        fs::write(&snap_path, &raw).expect("write tampered snap");
+        let emb4 = CountingDetEmbedder {
+            inner: DeterministicEmbedder::default(),
+            passage_calls: AtomicUsize::new(0),
+        };
+        let _ = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &emb4,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[],
+            now_iso,
+        )
+        .expect("dry-run fallback on tampered snapshot");
+        assert_eq!(emb4.passage_calls.load(Ordering::Relaxed), 2);
+
+        // 5. Shadow-only `--all-shadow` runs strictly `SqliteOnlyZeroModel` read-only with empty model home.
+        let empty_models_home = dir.join("empty-models-all-shadow");
+        fs::create_dir_all(&empty_models_home).unwrap();
+        let all_shadow_args = ConsolidateArgs {
+            workspace: Some(ws.clone()),
+            db: Some(db_path.clone()),
+            threshold: None,
+            stage: false,
+            stage_shadow: Vec::new(),
+            all_shadow: true,
+            show_shadow: None,
+            dismiss_shadow: Vec::new(),
+            json: true,
+        };
+        assert_eq!(
+            crate::cli::Commands::Consolidate(all_shadow_args.clone()).init_policy(),
+            crate::runtime_init::CommandInitPolicy::SqliteOnlyZeroModel
+        );
+        let all_shadow_code = {
+            let gate = crate::runtime_init::SubcommandLazyResource::<()>::new(
+                crate::runtime_init::CommandInitPolicy::SqliteOnlyZeroModel,
+            );
+            let _scoped = gate.enter_scoped_policy();
+            run_consolidate_cli_args_with_context(
+                all_shadow_args,
+                ConsolidateCliContext {
+                    cortex_home_override: Some(&empty_models_home),
+                    origin_trace_opt: None,
+                    now_iso,
+                    emit_json: true,
+                },
+            )
+        };
+        assert_eq!(all_shadow_code, ExitCode::from(EXIT_OK));
+
+        // 6. `--stage-shadow` without `--stage` skips Tier-1 pairwise node scans (`scanned_nodes=0`).
+        let emb5 = CountingDetEmbedder {
+            inner: DeterministicEmbedder::default(),
+            passage_calls: AtomicUsize::new(0),
+        };
+        let stage_shadow_rep = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &emb5,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &["SHAD-ACT-RO".to_string()],
+            now_iso,
+        )
+        .expect("--stage-shadow without --stage");
+        assert_eq!(stage_shadow_rep.scanned_nodes, 0);
+        assert_eq!(emb5.passage_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(stage_shadow_rep.shadow_pruned, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

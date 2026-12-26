@@ -8,12 +8,17 @@
 
 pub mod json;
 pub mod layout;
+pub mod review_card;
 
 pub use json::{
     build_cli_json_error_value, emit_cli_error, emit_cli_json_error,
     emit_cli_json_error_with_fields, format_json_for_mode, format_json_stdout, print_json,
 };
 pub use layout::{render_aligned_table, visible_len, wrap_prose};
+pub use review_card::{
+    REVIEW_CLOSING_FENCE, REVIEW_DEFAULT_TERMINAL_COLS, REVIEW_GUTTER, ReviewCard,
+    build_simple_review_card, query_tty_review_width, review_content_width,
+};
 
 use std::io::{self, IsTerminal};
 

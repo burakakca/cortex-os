@@ -31,7 +31,9 @@ pub use self::cooldown::{
     scan_semantic_rejected_matches_out_of_lock,
 };
 use self::live::is_shadow_promotion_live_pending;
-pub use self::live::{is_shadow_promotion_live, prune_expired_shadow_candidates};
+pub use self::live::{
+    count_expired_shadow_candidates, is_shadow_promotion_live, prune_expired_shadow_candidates,
+};
 use self::matching::{MatchedShadowCandidate, ShadowMatchQuery, find_exact_or_cosine_match};
 use self::promote::{PromoteMatchedParams, promote_matched_shadow_candidate_in_tx};
 pub use self::promote::stage_shadow_promotion;
