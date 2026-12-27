@@ -43,6 +43,20 @@ pub(crate) fn sanitize_for_queue(raw: &str, max_chars: usize) -> String {
     truncate_utf8_word_boundary(&escaped, max_chars)
 }
 
+pub(crate) fn format_rule_enforces_tag(enforces: &[String]) -> String {
+    let items: Vec<String> = enforces
+        .iter()
+        .map(|u| sanitize_terminal_text(u))
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(" enforces=[{}]", items.join(", "))
+    }
+}
+
 pub(crate) fn format_hitl_related_summary(related_candidates_json: Option<&str>) -> Option<String> {
     let raw = related_candidates_json
         .map(str::trim)
@@ -344,13 +358,15 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
         let _ = writeln!(out, "  (no .cortex/rules/*.yml found)");
     } else {
         for r in &payload.rules {
+            let enforces_tag = format_rule_enforces_tag(&r.enforces);
             let _ = writeln!(
                 out,
-                "  - {} [{} / {}] ({}) {}",
+                "  - {} [{} / {}] ({}){} {}",
                 sanitize_terminal_text(&r.id),
                 sanitize_terminal_text(&r.kind),
                 sanitize_terminal_text(&r.severity),
                 sanitize_terminal_text(&r.source_path),
+                enforces_tag,
                 sanitize_terminal_text(&r.summary),
             );
         }
@@ -584,6 +600,73 @@ mod tests {
         assert!(
             !frame.contains("\x1b[31m"),
             "untrusted title ANSI escape must be neutralized"
+        );
+    }
+
+    #[test]
+    fn tui_views_and_rules_tab_render_sanitized_enforces_links() {
+        let mut payload = sample_payload();
+        payload.overview.rules_count = 2;
+        payload.rules = vec![
+            AdminRuleItem {
+                id: "NO-RAW-SQL".into(),
+                kind: "ast".into(),
+                severity: "error".into(),
+                source_path: ".cortex/rules/sql.yml".into(),
+                summary: "Use parameterized SQL.".into(),
+                enforces: vec!["ADR-0003".into(), "ADR-20261223-80D037\x1b[31m".into()],
+            },
+            AdminRuleItem {
+                id: "PLAIN-HINT".into(),
+                kind: "ast".into(),
+                severity: "hint".into(),
+                source_path: ".cortex/rules/plain.yml".into(),
+                summary: "Advisory only.".into(),
+                enforces: Vec::new(),
+            },
+        ];
+
+        let ascii = render_snapshot_ascii(&payload);
+        assert!(
+            ascii.contains(
+                "  - NO-RAW-SQL [ast / error] (.cortex/rules/sql.yml) enforces=[ADR-0003, ADR-20261223-80D037] Use parameterized SQL."
+            ),
+            "{ascii}"
+        );
+        assert!(
+            ascii.contains(
+                "  - PLAIN-HINT [ast / hint] (.cortex/rules/plain.yml) Advisory only."
+            ),
+            "{ascii}"
+        );
+        assert!(!ascii.contains('\x1b'), "ascii snapshot must remain ANSI-free");
+
+        let state = TuiAppState {
+            active_tab: TuiTab::RulesAdrs,
+            selected_hitl_idx: 0,
+            status_banner: String::new(),
+            payload,
+        };
+        let view = TuiViewState {
+            detail_expanded: true,
+            ..TuiViewState::default()
+        };
+        let frame = render_interactive_frame_with_view(&state, &view, 120, 30);
+        assert!(
+            frame.contains("enforces=[ADR-0003, ADR-20261223-80D037]: Use parameterized SQL."),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("Enforces [WARNING: 1 control/invisible char(s) escaped]:"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("| ADR-0003, ADR-20261223-80D037<U+001B>[31m"),
+            "{frame}"
+        );
+        assert!(
+            !frame.contains("\x1b[31m"),
+            "enforces ANSI escape must be neutralized in both list and detail pane"
         );
     }
 }

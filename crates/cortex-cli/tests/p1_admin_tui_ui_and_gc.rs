@@ -1422,3 +1422,248 @@ fn http_overview_matches_scoped_rules_inventory_parity() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn solo_stamp_test_adr(uid: &str, title: &str, sensitivity: &str, body: &str) -> String {
+    let trimmed = body.trim_start_matches(['\r', '\n']);
+    let stamp = blake3::hash(trimmed.as_bytes()).to_hex().to_string();
+    let draft = format!(
+        "---\nuid: {uid}\ntitle: \"{title}\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: {sensitivity}\nvalid_from: 2026-12-27\nreview_horizon_days: 180\nstamped_blake3: {stamp}\n---\n\n{trimmed}"
+    );
+    let parsed = cortex_core::parse_markdown_adr(&draft).expect("parse draft");
+    let bound = cortex_core::adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp);
+    format!(
+        "---\nuid: {uid}\ntitle: \"{title}\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: HUMAN_VERIFIED\nsensitivity: {sensitivity}\nvalid_from: 2026-12-27\nreview_horizon_days: 180\nstamped_blake3: {stamp}\ncortex_bound_blake3: {bound}\n---\n\n{trimmed}"
+    )
+}
+
+#[test]
+fn admin_rules_and_adr_health_backend_expose_enforces_and_h12_scoped_badges() {
+    use cortex_core::adr_health::{
+        AdrHealthConfig, DEFAULT_CHURN_COMMIT_THRESHOLD, DEFAULT_CHURN_MIN_AGE_DAYS,
+        DEFAULT_MAX_GIT_LOG_COMMITS, evaluate_adr_health,
+    };
+
+    let root = make_temp_dir("admin_enforces_badges_ro");
+    let (ws, cortex_db, _engine) = setup_workspace_and_engine(&root);
+
+    let shareable_md = solo_stamp_test_adr(
+        "ADR-001",
+        "Use WAL SQLite",
+        "shareable",
+        "# ADR-001: Use WAL SQLite\n\n## Context\nWAL mode.\n\n## Decision\nAlways use WAL mode.\n",
+    );
+    fs::write(ws.join("docs/adr/001-arch.md"), shareable_md).unwrap();
+
+    let local_md = solo_stamp_test_adr(
+        "ADR-002",
+        "Internal Secret Flow",
+        "local_only",
+        "# ADR-002: Internal Secret Flow\n\n## Context\nInternal.\n\n## Decision\nKeep local.\n",
+    );
+    fs::write(ws.join("docs/adr/002-local.md"), local_md).unwrap();
+
+    fs::write(
+        ws.join(".cortex/rules/enforced_wal.yml"),
+        "id: ENFORCE-WAL\nlanguage: Rust\nseverity: error\nsensitivity: public\nepistemic_status: HUMAN_VERIFIED\nenforces:\n  - ADR-001\n  - ADR-002\nmessage: Enforce WAL SQLite\nrule:\n  pattern: bad_wal()\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/advisory_wal.yml"),
+        "id: ADVISORY-WAL\nlanguage: Rust\nseverity: warning\nsensitivity: public\nepistemic_status: HUMAN_VERIFIED\nenforces:\n  - ADR-001\nmessage: Advisory WAL check\nrule:\n  pattern: warn_wal()\n",
+    )
+    .unwrap();
+
+    let store = AdminReadStore::open(&cortex_db, None, Some(&ws)).expect("open AdminReadStore");
+    let cloud_rules = store.list_rules_scoped(false).expect("list scoped rules");
+    assert_eq!(cloud_rules.len(), 2);
+    let enforce_rule = cloud_rules
+        .iter()
+        .find(|r| r.id == "ENFORCE-WAL")
+        .expect("ENFORCE-WAL visible");
+    assert_eq!(
+        enforce_rule.enforces,
+        vec!["ADR-001".to_string(), "ADR-002".to_string()]
+    );
+
+    let cloud_report = evaluate_adr_health(&AdrHealthConfig {
+        workspace: ws.clone(),
+        namespace: "proj:test".to_string(),
+        db_path: Some(cortex_db.clone()),
+        code_db_path: None,
+        cortex_home: None,
+        effective_egress: "cloud_llm".to_string(),
+        now_iso: "2026-12-27T12:00:00Z".to_string(),
+        expected_euid: current_euid(),
+        strict: false,
+        allow_shm_create: false,
+        churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
+        churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
+        max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+        vanilla: false,
+        adr_dir_override: None,
+    })
+    .expect("evaluate cloud_llm adr health");
+    assert_eq!(cloud_report.summary.error_count, 0, "{cloud_report:?}");
+    assert_eq!(
+        cloud_report.summary.local_only_skipped_adrs, 1,
+        "{cloud_report:?}"
+    );
+    assert_eq!(
+        cloud_report.summary.enforced_in_ci_adrs, 1,
+        "{cloud_report:?}"
+    );
+    assert_eq!(cloud_report.enforcement_badges.len(), 1, "{cloud_report:?}");
+    assert_eq!(cloud_report.enforcement_badges[0].uid, "ADR-001");
+    assert_eq!(
+        cloud_report.enforcement_badges[0].badge,
+        "Enforced in CI"
+    );
+    assert_eq!(cloud_report.enforcement_badges[0].status, "enforced_in_ci");
+    assert_eq!(
+        cloud_report.enforcement_badges[0].enforcing_rules,
+        vec!["ENFORCE-WAL".to_string()]
+    );
+    assert_eq!(
+        cloud_report.enforcement_badges[0].advisory_rules,
+        vec!["ADVISORY-WAL".to_string()]
+    );
+
+    // Companion strictly_local check proves ADR-002 is validly sealed and gets its badge locally,
+    // confirming cloud_llm suppression above is strictly due to H12 isolation.
+    let local_report = evaluate_adr_health(&AdrHealthConfig {
+        workspace: ws.clone(),
+        namespace: "proj:test".to_string(),
+        db_path: Some(cortex_db.clone()),
+        code_db_path: None,
+        cortex_home: None,
+        effective_egress: "strictly_local".to_string(),
+        now_iso: "2026-12-27T12:00:00Z".to_string(),
+        expected_euid: current_euid(),
+        strict: false,
+        allow_shm_create: false,
+        churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
+        churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
+        max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+        vanilla: false,
+        adr_dir_override: None,
+    })
+    .expect("evaluate strictly_local adr health");
+    assert_eq!(local_report.summary.error_count, 0, "{local_report:?}");
+    assert_eq!(
+        local_report.summary.local_only_skipped_adrs, 0,
+        "{local_report:?}"
+    );
+    assert_eq!(
+        local_report.summary.enforced_in_ci_adrs, 2,
+        "{local_report:?}"
+    );
+    assert!(
+        local_report
+            .enforcement_badges
+            .iter()
+            .any(|b| b.uid == "ADR-002" && b.badge == "Enforced in CI"),
+        "{local_report:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn http_ui_exposes_enforces_and_h12_scoped_adr_enforcement_badges() {
+    use cortex_admin::AdminRuleItem;
+    use cortex_core::adr_health::AdrHealthReport;
+
+    let root = make_temp_dir("http_ui_enforces_badges");
+    let (ws, cortex_db, engine) = setup_workspace_and_engine(&root);
+
+    // Seed a shareable sealed ADR and a local_only sealed ADR plus a verified enforcing rule.
+    let shareable_md = solo_stamp_test_adr(
+        "ADR-001",
+        "Use WAL SQLite",
+        "shareable",
+        "# ADR-001: Use WAL SQLite\n\n## Context\nWAL mode.\n\n## Decision\nAlways use WAL mode.\n",
+    );
+    fs::write(ws.join("docs/adr/001-arch.md"), shareable_md).unwrap();
+
+    let local_md = solo_stamp_test_adr(
+        "ADR-002",
+        "Internal Secret Flow",
+        "local_only",
+        "# ADR-002: Internal Secret Flow\n\n## Context\nInternal.\n\n## Decision\nKeep local.\n",
+    );
+    fs::write(ws.join("docs/adr/002-local.md"), local_md).unwrap();
+
+    fs::write(
+        ws.join(".cortex/rules/enforced_wal.yml"),
+        "id: ENFORCE-WAL\nlanguage: Rust\nseverity: error\nsensitivity: public\nepistemic_status: HUMAN_VERIFIED\nenforces:\n  - ADR-001\n  - ADR-002\nmessage: Enforce WAL SQLite\nrule:\n  pattern: bad_wal()\n",
+    )
+    .unwrap();
+
+    let rt = build_tokio_runtime(2).expect("tokio rt");
+    let backend = Arc::new(CortexCoreBackend::new(Arc::clone(&engine)));
+
+    rt.block_on(async {
+        let handle = start_ui_server(
+            UiServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                cortex_db_path: cortex_db.clone(),
+                events_db_path: None,
+                workspace_root: ws.clone(),
+                webauthn_store_path: None,
+                authorized_namespace: Some("proj:test".to_string()),
+                local_endpoint_verified: false,
+            },
+            Some(Arc::clone(&backend)),
+        )
+        .await
+        .expect("start ui server");
+
+        let addr = handle.bound_addr;
+        let port = addr.port();
+        let csrf = handle.csrf_token.clone();
+
+        // /app.js serves DOM-safe enforcement rendering with zero innerHTML.
+        let js_req = format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let (st_js, _, body_js) = send_raw_http(addr, js_req.as_bytes()).await;
+        assert_eq!(st_js, 200);
+        assert!(body_js.contains("renderEnforcesCell"));
+        assert!(body_js.contains("Enforcement Badges"));
+        assert!(!body_js.contains("innerHTML"));
+
+        // /api/rules surfaces `enforces` on visible verified rules while hiding local_only/omitted ones.
+        let rules_req = format!(
+            "GET /api/rules HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+        );
+        let (st_r, _, body_r) = send_raw_http(addr, rules_req.as_bytes()).await;
+        assert_eq!(st_r, 200, "GET /api/rules failed: {body_r}");
+        let rules: Vec<AdminRuleItem> = serde_json::from_str(&body_r).expect("parse rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, "ENFORCE-WAL");
+        assert_eq!(rules[0].enforces, vec!["ADR-001".to_string(), "ADR-002".to_string()]);
+
+        // /api/adr-health returns enforcement badge for shareable ADR-001 and suppresses local_only ADR-002.
+        let ah_req = format!(
+            "GET /api/adr-health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+        );
+        let (st_ah, _, body_ah) = send_raw_http(addr, ah_req.as_bytes()).await;
+        assert_eq!(st_ah, 200, "GET /api/adr-health failed: {body_ah}");
+        let rep: AdrHealthReport = serde_json::from_str(&body_ah).expect("parse adr health");
+        assert_eq!(rep.summary.error_count, 0, "{rep:?}");
+        assert_eq!(rep.summary.local_only_skipped_adrs, 1, "{rep:?}");
+        assert_eq!(rep.summary.enforced_in_ci_adrs, 1, "{rep:?}");
+        assert_eq!(rep.enforcement_badges.len(), 1, "{rep:?}");
+        assert_eq!(rep.enforcement_badges[0].uid, "ADR-001");
+        assert_eq!(rep.enforcement_badges[0].badge, "Enforced in CI");
+        assert_eq!(rep.enforcement_badges[0].status, "enforced_in_ci");
+        assert_eq!(
+            rep.enforcement_badges[0].enforcing_rules,
+            vec!["ENFORCE-WAL".to_string()]
+        );
+
+        handle.signal_shutdown();
+        handle.wait().await;
+    });
+
+    let _ = fs::remove_dir_all(&root);
+}

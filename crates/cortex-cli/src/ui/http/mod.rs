@@ -494,6 +494,9 @@ mod tests {
         assert!(!js.contains("localStorage"), "APP_JS must not reference localStorage");
         assert!(js.contains("/api/auth/bootstrap"), "APP_JS must exchange #bootstrap= nonce");
         assert!(js.contains("navigator.credentials.get"), "APP_JS must wire WebAuthn passkeys");
+        assert!(js.contains("renderEnforcesCell"), "APP_JS must render rule enforces links");
+        assert!(js.contains("enforcement_badges"), "APP_JS must render ADR enforcement badges");
+        assert!(js.contains("enforced_in_ci_adrs"), "APP_JS must show enforced-in-CI ADR counts");
     }
 
     #[test]

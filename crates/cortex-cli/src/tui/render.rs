@@ -10,7 +10,7 @@ use super::sanitize::{
 use super::views::{
     TUI_BODY_PREVIEW_MAX_CHARS, TUI_ID_MAX_CHARS, TUI_REASON_MAX_CHARS,
     TUI_RELATED_TITLE_MAX_CHARS, TuiAppState, TuiTab, TuiViewState, format_hitl_related_summary,
-    sanitize_for_queue,
+    format_rule_enforces_tag, sanitize_for_queue,
 };
 use crate::commands::inbox_scan::shell_safe_arg;
 use std::fmt::Write as _;
@@ -181,12 +181,14 @@ fn build_rules_lines(state: &TuiAppState, selected_idx: usize) -> RenderedTabBod
         for (idx, r) in state.payload.rules.iter().enumerate() {
             let start = lines.len();
             let mark = if idx == selected_idx { ">" } else { " " };
+            let enforces_tag = format_rule_enforces_tag(&r.enforces);
             lines.push(format!(
-                "{mark} - {} [{} / {}] ({}): {}",
+                "{mark} - {} [{} / {}] ({}){}: {}",
                 sanitize_terminal_text(&r.id),
                 sanitize_terminal_text(&r.kind),
                 sanitize_terminal_text(&r.severity),
                 sanitize_terminal_text(&r.source_path),
+                enforces_tag,
                 sanitize_terminal_text(&r.summary),
             ));
             if idx == selected_idx {
@@ -475,6 +477,14 @@ fn build_detail_pane_lines(
                 ),
                 width,
             );
+            if !r.enforces.is_empty() {
+                push_escaped_multiline_block(
+                    &mut out,
+                    "Enforces",
+                    &r.enforces.join(", "),
+                    content_width,
+                );
+            }
             push_escaped_multiline_block(&mut out, "Source", &r.source_path, content_width);
             push_escaped_multiline_block(&mut out, "Summary", &r.summary, content_width);
             Some(out)

@@ -31,6 +31,27 @@ pub const APP_JS: &str = r##"(() => {
     return node;
   }
 
+  function renderEnforcesCell(enforces) {
+    const items = Array.isArray(enforces)
+      ? enforces.map((u) => String(u || "").trim()).filter(Boolean)
+      : [];
+    if (!items.length) return "-";
+    const wrap = el("span");
+    items.forEach((uid) => wrap.appendChild(el("span", uid, "pill")));
+    return wrap;
+  }
+
+  function renderEnforcementBadgePill(badge, status) {
+    const label = badge || status || "-";
+    const cls =
+      status === "enforced_in_ci"
+        ? "pill ok"
+        : status === "advisory"
+          ? "pill warn"
+          : "pill";
+    return el("span", label, cls);
+  }
+
   function makeTable(headers, rows, rowClickHandlers) {
     const tbl = document.createElement("table");
     const thead = document.createElement("thead");
@@ -684,8 +705,15 @@ pub const APP_JS: &str = r##"(() => {
         if (mySeq !== renderSeq) return;
         view.appendChild(
           makeTable(
-            ["ID", "Kind", "Severity", "Source", "Summary"],
-            rules.map((r) => [r.id, r.kind, r.severity, r.source_path, r.summary])
+            ["ID", "Kind", "Severity", "Enforces", "Source", "Summary"],
+            rules.map((r) => [
+              r.id,
+              r.kind,
+              r.severity,
+              renderEnforcesCell(r.enforces),
+              r.source_path,
+              r.summary,
+            ])
           )
         );
       } else if (activeTab === "grants") {
@@ -781,12 +809,16 @@ pub const APP_JS: &str = r##"(() => {
         const rep = await apiGet("/api/adr-health");
         if (mySeq !== renderSeq) return;
         const s = rep.summary || {};
+        const badges = rep.enforcement_badges || [];
+        const findings = rep.findings || [];
         const grid = el("div", null, "grid");
         [
           ["Status", rep.ok ? "OK" : "FAILED"],
           ["Total ADRs", s.total_files || 0],
           ["Active Sealed", s.active_sealed_adrs || 0],
           ["Provisional", s.provisional_adrs || 0],
+          ["Enforced in CI", s.enforced_in_ci_adrs || 0],
+          ["Advisory", s.advisory_enforced_adrs || 0],
           ["Errors", s.error_count || 0],
           ["Warnings", s.warning_count || 0],
           ["DB Sync", s.db_sync_status || "-"],
@@ -798,10 +830,25 @@ pub const APP_JS: &str = r##"(() => {
           grid.appendChild(c);
         });
         view.appendChild(grid);
+        if (badges.length) {
+          view.appendChild(el("h3", "Enforcement Badges (" + badges.length + ")"));
+          view.appendChild(
+            makeTable(
+              ["UID", "Badge", "Blocking Rules", "Advisory Rules"],
+              badges.map((b) => [
+                b.uid,
+                renderEnforcementBadgePill(b.badge, b.status),
+                (b.enforcing_rules || []).join(", ") || "-",
+                (b.advisory_rules || []).join(", ") || "-",
+              ])
+            )
+          );
+        }
+        view.appendChild(el("h3", "Findings (" + findings.length + ")"));
         view.appendChild(
           makeTable(
             ["Severity", "Code", "UID", "Path", "Message"],
-            (rep.findings || []).map((f) => [
+            findings.map((f) => [
               f.severity,
               f.code,
               f.uid || "-",
