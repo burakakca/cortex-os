@@ -1,4 +1,4 @@
-//! Bounded `CXSNAP37` binary sub-codec for active `adr_amendments` and all 8 fields of
+//! Bounded `CXSNAP38` binary sub-codec for active `adr_amendments` and all 8 fields of
 //! `adr_epistemic_meta` (`ADR-20261222-BD73E9`, `ADR-20261222-9807F7` §3.1).
 
 #![forbid(unsafe_code)]
@@ -90,7 +90,7 @@ fn read_opt_str_v37(buf: &[u8], cursor: &mut usize) -> io::Result<Option<String>
         1 => Ok(Some(read_str_v37(buf, cursor)?)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid Option<String> presence tag in CXSNAP37",
+            "invalid Option<String> presence tag in CXSNAP38",
         )),
     }
 }
@@ -117,7 +117,7 @@ fn read_str_vec_v37(buf: &[u8], cursor: &mut usize) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Deterministic `CXSNAP37` binary sub-encoder for active `adr_amendments` and all 8 fields of
+/// Deterministic `CXSNAP38` binary sub-encoder for active `adr_amendments` and all 8 fields of
 /// `adr_epistemic_meta`.
 pub(crate) fn encode_epistemic_state_v37(
     buf: &mut Vec<u8>,
@@ -169,7 +169,7 @@ pub(crate) fn encode_epistemic_state_v37(
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("invalid contest_status `{other}` in CXSNAP37"),
+                    format!("invalid contest_status `{other}` in CXSNAP38"),
                 ));
             }
         };
@@ -184,7 +184,7 @@ pub(crate) fn encode_epistemic_state_v37(
             Some(other) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("invalid revocation_kind `{other}` in CXSNAP37"),
+                    format!("invalid revocation_kind `{other}` in CXSNAP38"),
                 ));
             }
         };
@@ -194,7 +194,7 @@ pub(crate) fn encode_epistemic_state_v37(
     Ok(())
 }
 
-/// Bounded `CXSNAP37` binary sub-decoder for active `adr_amendments` and all 8 fields of
+/// Bounded `CXSNAP38` binary sub-decoder for active `adr_amendments` and all 8 fields of
 /// `adr_epistemic_meta` (`min_meta_bytes = 36`).
 pub(crate) fn decode_epistemic_state_v37(
     body: &[u8],
@@ -222,7 +222,7 @@ pub(crate) fn decode_epistemic_state_v37(
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid amendment origin tag in CXSNAP37",
+                    "invalid amendment origin tag in CXSNAP38",
                 ));
             }
         };
@@ -264,7 +264,7 @@ pub(crate) fn decode_epistemic_state_v37(
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid contest_status tag in CXSNAP37",
+                    "invalid contest_status tag in CXSNAP38",
                 ));
             }
         };
@@ -278,7 +278,7 @@ pub(crate) fn decode_epistemic_state_v37(
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid revocation_kind tag in CXSNAP37",
+                    "invalid revocation_kind tag in CXSNAP38",
                 ));
             }
         };

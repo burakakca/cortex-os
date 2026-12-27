@@ -282,6 +282,9 @@ impl GitBatchBlobReader {
         dir_rel: &str,
     ) -> Result<Vec<String>, (u8, String)> {
         let clean_dir = dir_rel.trim_matches('/');
+        if clean_dir.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut scope_specs = Vec::new();
         let mut anc_spec = String::new();
         for seg in clean_dir.split('/').filter(|s| !s.is_empty()) {
@@ -291,23 +294,82 @@ impl GitBatchBlobReader {
             anc_spec.push_str(seg);
             scope_specs.push(anc_spec.clone());
         }
+        if anc_spec.is_empty() {
+            return Ok(Vec::new());
+        }
         let scope_refs: Vec<&str> = scope_specs.iter().map(String::as_str).collect();
         self.ensure_index_for_paths(tree_or_commit, &scope_refs)?;
-        let prefix = format!("{clean_dir}/");
-        let mut out = Vec::new();
-        if let Some(cache) = self.tree_indices.get(tree_or_commit) {
-            for path in cache.entries.keys() {
-                if path.starts_with(&prefix)
-                    && path
-                        .rsplit('.')
-                        .next()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                {
-                    out.push(path.clone());
+        let prefix = format!("{anc_spec}/");
+        let Some(cached) = self.tree_indices.get(tree_or_commit) else {
+            return Ok(Vec::new());
+        };
+        let index = &cached.entries;
+
+        // Reject symlinked or non-directory ancestor segments (e.g. `docs` or `docs/adr`).
+        for anc in &scope_specs {
+            if let Some(meta) = index.get(anc) {
+                if meta.mode == "120000" {
+                    return Err((
+                        POLICY_TAMPER_DETECTED,
+                        format!(
+                            "POLICY_TAMPER_DETECTED: refusing symlinked markdown directory `{tree_or_commit}:{anc}`"
+                        ),
+                    ));
+                }
+                if meta.mode != "040000" {
+                    return Err((
+                        POLICY_TAMPER_DETECTED,
+                        format!(
+                            "POLICY_TAMPER_DETECTED: refusing non-directory markdown ancestor `{tree_or_commit}:{anc}` (mode `{}`)",
+                            meta.mode
+                        ),
+                    ));
                 }
             }
         }
-        out.sort();
+
+        let mut out = Vec::new();
+        for (path, meta) in index {
+            let Some(tail) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if meta.mode == "120000" {
+                return Err((
+                    POLICY_TAMPER_DETECTED,
+                    format!(
+                        "POLICY_TAMPER_DETECTED: refusing symlinked markdown entry `{tree_or_commit}:{path}`"
+                    ),
+                ));
+            }
+            if meta.mode != "100644" && meta.mode != "100755" && meta.mode != "040000" {
+                return Err((
+                    POLICY_TAMPER_DETECTED,
+                    format!(
+                        "POLICY_TAMPER_DETECTED: refusing non-regular markdown entry `{tree_or_commit}:{path}` (mode `{}`)",
+                        meta.mode
+                    ),
+                ));
+            }
+            if tail.bytes().filter(|&b| b == b'/').count() > MAX_POLICY_DIR_DEPTH {
+                return Err((
+                    POLICY_TAMPER_DETECTED,
+                    format!(
+                        "POLICY_TAMPER_DETECTED: markdown directory recursion depth exceeds max {MAX_POLICY_DIR_DEPTH} at `{tree_or_commit}:{path}`"
+                    ),
+                ));
+            }
+            if meta.mode != "040000" && tail.to_ascii_lowercase().ends_with(".md") {
+                if out.len() >= MAX_RULES_FILES_CAP {
+                    return Err((
+                        POLICY_TAMPER_DETECTED,
+                        format!(
+                            "POLICY_TAMPER_DETECTED: markdown file count exceeds {MAX_RULES_FILES_CAP} cap at `{tree_or_commit}:{path}`"
+                        ),
+                    ));
+                }
+                out.push(path.clone());
+            }
+        }
         Ok(out)
     }
 

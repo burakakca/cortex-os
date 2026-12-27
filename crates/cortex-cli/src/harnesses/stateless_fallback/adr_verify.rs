@@ -3,9 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::adr::split_markdown_frontmatter;
 use crate::harnesses::io_safe::{read_regular_utf8_nofollow, verify_dir_chain_nofollow};
-use crate::ipc::constant_time_eq;
 use crate::xml_envelope::{RecallNodeItem, RevokedDecisionItem};
 use cortex_core::adr_lifecycle::sigs::verify_adr_lifecycle_entry_against_policy;
 use cortex_core::adr_lifecycle::{
@@ -13,9 +11,9 @@ use cortex_core::adr_lifecycle::{
 };
 use cortex_core::retrieval::is_review_horizon_due_with_last_reviewed;
 use cortex_core::{
-    DecisionScopeTarget, EpistemicStatus, MaintainersRegistry, PolicyLockfile, Reversibility,
-    Sensitivity, adr_frontmatter_signing_digest, effective_quorum_floor,
-    extract_path_globs_from_text, parse_markdown_adr, verify_adr_signatures_against_policy,
+    DecisionScopeTarget, EpistemicStatus, MaintainersRegistry, PolicyLockfile, Sensitivity,
+    StampedAdrVerificationOutcome, StampedAdrVerifyContext, effective_quorum_floor,
+    parse_markdown_adr, verify_adr_stamp_and_bound, verify_stamped_adr_policy_with_stamp,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -63,6 +61,61 @@ enum ParsedOfflineAdr {
     Skipped,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_verified_offline_adr(
+    uid: String,
+    title: String,
+    body: String,
+    status: EpistemicStatus,
+    sens: Sensitivity,
+    fm: cortex_core::MarkdownFrontmatter,
+    verified_approvers: Vec<String>,
+    verified_vetoers: Vec<String>,
+    path_globs: Vec<String>,
+    is_high_risk: bool,
+    target_bound_digest: String,
+) -> VerifiedOfflineAdr {
+    let rev = fm
+        .reversibility
+        .map(|r| r.as_str().to_string())
+        .unwrap_or_else(|| "one_way_door".to_string());
+    let valid_from = fm
+        .valid_from
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| fm.stamped_at.filter(|s| !s.trim().is_empty()));
+    let review_horizon_days = fm.review_horizon_days.unwrap_or(180);
+
+    VerifiedOfflineAdr {
+        item: RecallNodeItem {
+            uid,
+            node_type: "Decision".to_string(),
+            title,
+            body,
+            epistemic_status: status.as_str().to_string(),
+            reversibility: rev,
+            sensitivity: sens.as_str().to_string(),
+            omitted_clauses: 0,
+            valid_from,
+            review_due: false,
+            amended_by: Vec::new(),
+            conflicts_with: Vec::new(),
+            last_reviewed_at: None,
+            contest_status: None,
+        },
+        verified_approvers,
+        verified_vetoers,
+        path_globs,
+        risk_tags: fm.risk_tags,
+        is_high_risk,
+        is_constitutional: false,
+        amends: fm.amends,
+        supersedes: fm.supersedes,
+        exclude_path_globs: fm.exclude_path_globs,
+        review_horizon_days,
+        target_bound_digest,
+    }
+}
+
 fn verify_stamped_adr_markdown_with_policy(
     reg: &MaintainersRegistry,
     policy_lock_opt: Option<&PolicyLockfile>,
@@ -70,52 +123,12 @@ fn verify_stamped_adr_markdown_with_policy(
     raw: &str,
     fallback_stem: &str,
 ) -> ParsedOfflineAdr {
-    let (_, raw_body_after_fm) = split_markdown_frontmatter(raw);
     let Ok(parsed) = parse_markdown_adr(raw) else {
         return ParsedOfflineAdr::Skipped;
     };
-    let sb = parsed
-        .frontmatter
-        .stamped_blake3
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cs = parsed
-        .frontmatter
-        .cortex_stamp
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let (Some(a), Some(b)) = (sb, cs)
-        && !constant_time_eq(
-            a.to_ascii_lowercase().as_bytes(),
-            b.to_ascii_lowercase().as_bytes(),
-        )
-    {
-        return ParsedOfflineAdr::Skipped;
-    }
-    let Some(stamp) = cs
-        .or(sb)
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    else {
+    let Ok(stamp) = verify_adr_stamp_and_bound(raw, &parsed.body, &parsed.frontmatter) else {
         return ParsedOfflineAdr::Skipped;
     };
-    let stamp_lower = stamp.to_ascii_lowercase();
-
-    let canonical_body = raw_body_after_fm.trim();
-    let hash_canonical = blake3::hash(canonical_body.as_bytes()).to_hex();
-    let hash_parsed = blake3::hash(parsed.body.trim().as_bytes()).to_hex();
-    let hash_trimmed_start =
-        blake3::hash(raw_body_after_fm.trim_start_matches(['\r', '\n']).as_bytes()).to_hex();
-    if !constant_time_eq(stamp_lower.as_bytes(), hash_canonical.as_str().as_bytes())
-        && !constant_time_eq(stamp_lower.as_bytes(), hash_parsed.as_str().as_bytes())
-        && !constant_time_eq(
-            stamp_lower.as_bytes(),
-            hash_trimmed_start.as_str().as_bytes(),
-        )
-    {
-        return ParsedOfflineAdr::Skipped;
-    }
 
     // Always reject `Constitutional` and `Provisional` in Markdown ADRs; axioms come strictly from `_genesis/constitution.yaml`.
     let Some(status) = parsed.frontmatter.epistemic_status else {
@@ -137,59 +150,33 @@ fn verify_stamped_adr_markdown_with_policy(
         return ParsedOfflineAdr::SkippedLocalOnly(uid);
     }
 
-    let frontmatter_globs = if !parsed.frontmatter.path_globs.is_empty() {
-        parsed.frontmatter.path_globs.clone()
-    } else {
-        parsed
-            .raw_frontmatter_yaml
-            .as_deref()
-            .map(extract_path_globs_from_text)
-            .unwrap_or_default()
-    };
-    let is_constitutional = parsed.frontmatter.epistemic_status
-        == Some(EpistemicStatus::Constitutional)
+    let is_constitutional = status == EpistemicStatus::Constitutional
         || parsed.frontmatter.node_type == Some(cortex_core::NodeType::Axiom)
         || parsed
             .frontmatter
             .risk_tags
             .iter()
             .any(|t| t.eq_ignore_ascii_case("constitutional"));
-    if is_constitutional {
+    if is_constitutional || status != EpistemicStatus::HumanVerified {
         return ParsedOfflineAdr::Skipped;
     }
-    let is_high_risk = parsed.frontmatter.node_type == Some(cortex_core::NodeType::Axiom)
-        || parsed
-            .frontmatter
-            .reversibility
-            .unwrap_or(Reversibility::OneWayDoor)
-            == Reversibility::OneWayDoor;
-    let lock_quorum_floor = policy_lock_opt
-        .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
-        .unwrap_or(1);
-    let target = DecisionScopeTarget {
-        path_globs: &frontmatter_globs,
-        risk_tags: &parsed.frontmatter.risk_tags,
-        is_high_risk,
-        is_constitutional: false,
-    };
-    let bound_digest = adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp_lower);
-    if let Some(claimed_bound) = parsed
-        .frontmatter
-        .cortex_bound_blake3
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !constant_time_eq(
-            claimed_bound.to_ascii_lowercase().as_bytes(),
-            bound_digest.as_bytes(),
-        )
-    {
-        return ParsedOfflineAdr::Skipped;
-    }
+
+    let outcome = verify_stamped_adr_policy_with_stamp(
+        &uid,
+        parsed.raw_frontmatter_yaml.as_deref(),
+        &parsed.frontmatter,
+        Ok(stamp),
+        &StampedAdrVerifyContext {
+            maintainers: Some(reg),
+            policy_lock: policy_lock_opt,
+            now_iso,
+        },
+    );
 
     let title = parsed
         .frontmatter
         .title
+        .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             parsed
@@ -199,100 +186,56 @@ fn verify_stamped_adr_markdown_with_policy(
                 .unwrap_or(&uid)
                 .to_string()
         });
-    let has_any_sig = parsed
-        .frontmatter
-        .cortex_sig
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || !parsed.frontmatter.cortex_sigs.is_empty();
+    let trimmed_body = parsed.body.trim().to_string();
 
-    if status != EpistemicStatus::HumanVerified {
-        return ParsedOfflineAdr::Skipped;
-    }
-    if !has_any_sig {
-        return ParsedOfflineAdr::NonActiveLookup(OfflineDeprecatedLookup {
+    match outcome {
+        StampedAdrVerificationOutcome::Approved {
+            stamp,
+            verified_approvers,
+            verified_vetoers,
+            path_globs,
+            is_high_risk,
+            ..
+        } => ParsedOfflineAdr::Active(Box::new(build_verified_offline_adr(
             uid,
             title,
-            body: parsed.body.trim().to_string(),
+            trimmed_body,
+            status,
+            sens,
+            parsed.frontmatter,
+            verified_approvers,
+            verified_vetoers,
+            path_globs,
+            is_high_risk,
+            stamp.bound_digest,
+        ))),
+        StampedAdrVerificationOutcome::Vetoed {
+            stamp,
+            path_globs,
+            is_high_risk,
+            ..
+        }
+        | StampedAdrVerificationOutcome::Denied {
+            verified_stamp: Some(stamp),
+            path_globs,
+            is_high_risk,
+            ..
+        } => ParsedOfflineAdr::NonActiveLookup(OfflineDeprecatedLookup {
+            uid,
+            title,
+            body: trimmed_body,
             sensitivity: sens.as_str().to_string(),
-            path_globs: frontmatter_globs,
+            path_globs,
             risk_tags: parsed.frontmatter.risk_tags,
             is_high_risk,
-            target_bound_digest: bound_digest,
-        });
+            target_bound_digest: stamp.bound_digest,
+        }),
+        StampedAdrVerificationOutcome::UnverifiedSolo { .. }
+        | StampedAdrVerificationOutcome::Denied {
+            verified_stamp: None,
+            ..
+        } => ParsedOfflineAdr::Skipped,
     }
-
-    let audit = verify_adr_signatures_against_policy(
-        reg,
-        &uid,
-        &bound_digest,
-        parsed.frontmatter.cortex_sig.as_deref(),
-        parsed.frontmatter.cortex_signer.as_deref(),
-        &parsed.frontmatter.cortex_sigs,
-        &target,
-        lock_quorum_floor,
-        now_iso,
-    );
-    if !audit.verdict.is_approved() {
-        return ParsedOfflineAdr::NonActiveLookup(OfflineDeprecatedLookup {
-            uid,
-            title,
-            body: parsed.body.trim().to_string(),
-            sensitivity: sens.as_str().to_string(),
-            path_globs: frontmatter_globs,
-            risk_tags: parsed.frontmatter.risk_tags,
-            is_high_risk,
-            target_bound_digest: bound_digest,
-        });
-    }
-
-    let rev = parsed
-        .frontmatter
-        .reversibility
-        .map(|r| r.as_str().to_string())
-        .unwrap_or_else(|| "one_way_door".to_string());
-
-    let valid_from = parsed
-        .frontmatter
-        .valid_from
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            parsed
-                .frontmatter
-                .stamped_at
-                .filter(|s| !s.trim().is_empty())
-        });
-    let review_horizon_days = parsed.frontmatter.review_horizon_days.unwrap_or(180);
-
-    ParsedOfflineAdr::Active(Box::new(VerifiedOfflineAdr {
-        item: RecallNodeItem {
-            uid,
-            node_type: "Decision".to_string(),
-            title,
-            body: parsed.body.trim().to_string(),
-            epistemic_status: status.as_str().to_string(),
-            reversibility: rev,
-            sensitivity: sens.as_str().to_string(),
-            omitted_clauses: 0,
-            valid_from,
-            review_due: false,
-            amended_by: Vec::new(),
-            conflicts_with: Vec::new(),
-            last_reviewed_at: None,
-            contest_status: None,
-        },
-        verified_approvers: audit.verified_approvers.into_iter().collect(),
-        verified_vetoers: audit.verified_vetoers.into_iter().collect(),
-        path_globs: frontmatter_globs,
-        risk_tags: parsed.frontmatter.risk_tags,
-        is_high_risk,
-        is_constitutional: false,
-        amends: parsed.frontmatter.amends,
-        supersedes: parsed.frontmatter.supersedes,
-        exclude_path_globs: parsed.frontmatter.exclude_path_globs,
-        review_horizon_days,
-        target_bound_digest: bound_digest,
-    }))
 }
 
 pub(super) struct OfflineAdrScanState {

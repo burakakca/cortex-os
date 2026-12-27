@@ -90,13 +90,7 @@ use tier2::{
 };
 
 pub(crate) fn severity_rank_fail_closed(raw: &str) -> u8 {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "error" | "block" | "critical" | "high" | "deny" => 3,
-        "warn" | "warning" => 2,
-        "info" | "note" | "hint" => 1,
-        "off" | "none" | "disabled" => 0,
-        _ => 0,
-    }
+    cortex_core::yaml_rule_severity::rule_enforcement_severity_rank(raw).unwrap_or(0)
 }
 
 pub(crate) fn record_rule_severity_fail_closed(

@@ -60,6 +60,8 @@ pub mod adr_lifecycle;
 pub mod adr_registry;
 pub mod adr_registry_local;
 pub use adr_registry_local::{LocalAdrLintContext, lint_local_adr_markdown};
+pub mod adr_verify;
+pub use adr_verify::{AdrStampDigestError, StampedAdrDenyReason, StampedAdrVerificationOutcome, StampedAdrVerifyContext, VerifiedAdrStamp, is_hex64 as is_adr_hex64_digest, resolve_adr_scope_path_globs, verify_adr_stamp_and_bound, verify_stamped_adr_policy_with_stamp, verify_stamped_adr_readonly};
 pub mod ast_synthesis;
 mod ast_synthesis_blind_gate;
 pub mod audit_ledger;

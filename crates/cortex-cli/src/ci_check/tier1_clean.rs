@@ -295,10 +295,25 @@ pub(crate) fn validate_clean_tree_rules_metadata_from_git(
                 continue;
             }
             if let Some(map) = val.as_mapping()
-                && let Some(seq) = map
-                    .get(serde_yaml::Value::String("rules".to_string()))
-                    .and_then(|v| v.as_sequence())
+                && cortex_core::yaml_rule_severity::is_hybrid_rules_wrapper_mapping(map)
             {
+                return Err((
+                    CORTEX_ERR_SHALLOW_REPO,
+                    format!(
+                        "ambiguous policy YAML `{hint}` cannot mix wrapper `rules:` with standalone `rule`/`language`/`type: scip_path_assertion` fields"
+                    ),
+                ));
+            }
+            if let Some(map) = val.as_mapping()
+                && let Some(rules_val) = map.get(serde_yaml::Value::String("rules".to_string()))
+                && !rules_val.is_null()
+            {
+                let Some(seq) = rules_val.as_sequence() else {
+                    return Err((
+                        CORTEX_ERR_SHALLOW_REPO,
+                        format!("`rules` in `{hint}` must be a YAML sequence"),
+                    ));
+                };
                 let wrapper_enforces =
                     cortex_core::yaml_rule_severity::parse_rule_enforces_field(map, &hint)
                         .map_err(|e| (CORTEX_ERR_SHALLOW_REPO, e))?;

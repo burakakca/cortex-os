@@ -139,6 +139,10 @@ struct RuleInheritCtx<'a> {
     rel_path: &'a str,
 }
 
+fn is_valid_ast_grep_yaml_severity(sev: &str) -> bool {
+    matches!(sev, "error" | "warning" | "info" | "hint" | "off")
+}
+
 fn push_inventory_rule_mapping(
     map: &serde_yaml::Mapping,
     ctx: &RuleInheritCtx<'_>,
@@ -156,6 +160,10 @@ fn push_inventory_rule_mapping(
         return;
     };
     let base_sev = effective_yaml_rule_severity(map);
+    let is_scip = crate::yaml_rule_severity::is_scip_path_assertion_mapping(map);
+    if !is_scip && !is_valid_ast_grep_yaml_severity(&base_sev) {
+        return;
+    }
     let effective_sev = effective_rule_severity_with_lock(&base_sev, id, ctx.policy_lock);
     if effective_sev == INVALID_YAML_RULE_SEVERITY {
         return;
@@ -339,6 +347,9 @@ pub fn scan_workspace_rule_inventory_nofollow(
             let Some(map) = val.as_mapping() else {
                 continue;
             };
+            if super::enforces::is_hybrid_rules_wrapper_mapping(map) {
+                continue;
+            }
             if let Some(rules_val) = map.get(serde_yaml::Value::String("rules".to_string()))
                 && !rules_val.is_null()
             {
@@ -406,4 +417,267 @@ pub fn scan_workspace_rule_inventory_nofollow_current_euid(
         strictly_local,
         policy_lock,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy_ratchet::{POLICY_LOCK_SCHEMA_VERSION, PolicyControls};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "cx_rule_inventory_{prefix}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_lock_with_severities(rule_severities: BTreeMap<String, String>) -> PolicyLockfile {
+        let controls = PolicyControls {
+            rule_severities,
+            ..PolicyControls::default()
+        };
+        PolicyLockfile {
+            schema_version: POLICY_LOCK_SCHEMA_VERSION.to_string(),
+            effective_controls: controls,
+            hierarchy: Vec::new(),
+            constitution_blake3: None,
+            rules_blake3: BTreeMap::new(),
+            maintainers_blake3: None,
+            packs_blake3: BTreeMap::new(),
+            parent_controls_floor: None,
+            lock_blake3: String::new(),
+        }
+    }
+
+    #[test]
+    fn inventory_rejects_scip_only_severities_on_tier1_ast_rules_and_accepts_valid_ast_and_scip() {
+        let tmp = TempDir::new("ast-vs-scip-sev");
+        let rules_dir = tmp.0.join(".cortex/rules");
+        fs::create_dir_all(&rules_dir).expect("create rules dir");
+
+        fs::write(
+            rules_dir.join("tier1-invalid-sevs.yml"),
+            r#"
+sensitivity: public
+epistemic_status: HUMAN_VERIFIED
+rules:
+  - id: AST-BLOCK
+    language: Rust
+    severity: block
+    enforces: [ADR-0001]
+    rule:
+      pattern: a()
+  - id: AST-CRITICAL
+    language: Rust
+    severity: critical
+    enforces: [ADR-0001]
+    rule:
+      pattern: b()
+  - id: AST-HIGH
+    language: Rust
+    severity: high
+    enforces: [ADR-0001]
+    rule:
+      pattern: c()
+  - id: AST-DENY
+    language: Rust
+    severity: deny
+    enforces: [ADR-0001]
+    rule:
+      pattern: d()
+  - id: AST-WARN
+    language: Rust
+    severity: warn
+    enforces: [ADR-0001]
+    rule:
+      pattern: e()
+  - id: AST-NOTE
+    language: Rust
+    severity: note
+    enforces: [ADR-0001]
+    rule:
+      pattern: f()
+  - id: AST-NONE
+    language: Rust
+    severity: none
+    enforces: [ADR-0001]
+    rule:
+      pattern: g()
+  - id: AST-DISABLED
+    language: Rust
+    severity: disabled
+    enforces: [ADR-0001]
+    rule:
+      pattern: h()
+"#,
+        )
+        .expect("write invalid ast rules");
+
+        fs::write(
+            rules_dir.join("tier1-valid-sevs.yml"),
+            r#"
+sensitivity: public
+epistemic_status: HUMAN_VERIFIED
+rules:
+  - id: AST-ERROR
+    language: Rust
+    severity: error
+    enforces: [ADR-0002]
+    rule:
+      pattern: e1()
+  - id: AST-WARNING
+    language: Rust
+    severity: warning
+    enforces: [ADR-0002]
+    rule:
+      pattern: e2()
+  - id: AST-WARNING-LOCKED
+    language: Rust
+    severity: warning
+    enforces: [ADR-0002]
+    rule:
+      pattern: e3()
+  - id: AST-INFO
+    language: Rust
+    severity: info
+    enforces: [ADR-0002]
+    rule:
+      pattern: e4()
+  - id: AST-HINT
+    language: Rust
+    severity: hint
+    enforces: [ADR-0002]
+    rule:
+      pattern: e5()
+  - id: AST-OFF
+    language: Rust
+    severity: off
+    enforces: [ADR-0002]
+    rule:
+      pattern: e6()
+  - id: AST-OMITTED
+    language: Rust
+    enforces: [ADR-0002]
+    rule:
+      pattern: e7()
+  - id: AST-NULL
+    language: Rust
+    severity: null
+    enforces: [ADR-0002]
+    rule:
+      pattern: e8()
+"#,
+        )
+        .expect("write valid ast rules");
+
+        fs::write(
+            rules_dir.join("tier2-scip-sevs.yml"),
+            r#"
+sensitivity: public
+epistemic_status: HUMAN_VERIFIED
+rules:
+  - id: SCIP-BLOCK
+    type: scip_path_assertion
+    severity: block
+    enforces: [ADR-0003]
+  - id: SCIP-CRITICAL
+    type: scip_path_assertion
+    severity: critical
+    enforces: [ADR-0003]
+  - id: SCIP-HIGH
+    type: scip_path_assertion
+    severity: high
+    enforces: [ADR-0003]
+  - id: SCIP-DENY
+    type: scip_path_assertion
+    severity: deny
+    enforces: [ADR-0003]
+  - id: SCIP-OMITTED
+    type: scip_path_assertion
+    enforces: [ADR-0003]
+"#,
+        )
+        .expect("write scip rules");
+
+        let lock = test_lock_with_severities(BTreeMap::from([
+            ("AST-BLOCK".to_string(), "error".to_string()),
+            ("AST-WARNING-LOCKED".to_string(), "error".to_string()),
+        ]));
+
+        let items = scan_workspace_rule_inventory_nofollow_current_euid(&tmp.0, false, Some(&lock))
+            .expect("scan inventory");
+        let by_id: BTreeMap<&str, &WorkspaceRuleItem> =
+            items.iter().map(|it| (it.id.as_str(), it)).collect();
+
+        for rejected in [
+            "AST-BLOCK",
+            "AST-CRITICAL",
+            "AST-HIGH",
+            "AST-DENY",
+            "AST-WARN",
+            "AST-NOTE",
+            "AST-NONE",
+            "AST-DISABLED",
+        ] {
+            assert!(
+                !by_id.contains_key(rejected),
+                "Tier-1 AST rule `{rejected}` with SCIP-only severity must be rejected from inventory"
+            );
+        }
+
+        assert_eq!(by_id["AST-ERROR"].severity, "error");
+        assert_eq!(by_id["AST-ERROR"].enforcement_tier, RuleEnforcementTier::Blocking);
+        assert_eq!(by_id["AST-WARNING"].severity, "warning");
+        assert_eq!(by_id["AST-WARNING"].enforcement_tier, RuleEnforcementTier::Advisory);
+        assert_eq!(by_id["AST-WARNING-LOCKED"].severity, "error");
+        assert_eq!(
+            by_id["AST-WARNING-LOCKED"].enforcement_tier,
+            RuleEnforcementTier::Blocking
+        );
+        assert_eq!(by_id["AST-INFO"].severity, "info");
+        assert_eq!(by_id["AST-INFO"].enforcement_tier, RuleEnforcementTier::Advisory);
+        assert_eq!(by_id["AST-HINT"].severity, "hint");
+        assert_eq!(by_id["AST-HINT"].enforcement_tier, RuleEnforcementTier::Advisory);
+        assert_eq!(by_id["AST-OFF"].severity, "off");
+        assert_eq!(by_id["AST-OFF"].enforcement_tier, RuleEnforcementTier::Off);
+        assert_eq!(by_id["AST-OMITTED"].severity, "hint");
+        assert_eq!(by_id["AST-OMITTED"].enforcement_tier, RuleEnforcementTier::Advisory);
+        assert_eq!(by_id["AST-NULL"].severity, "hint");
+        assert_eq!(by_id["AST-NULL"].enforcement_tier, RuleEnforcementTier::Advisory);
+
+        for scip_id in [
+            "SCIP-BLOCK",
+            "SCIP-CRITICAL",
+            "SCIP-HIGH",
+            "SCIP-DENY",
+            "SCIP-OMITTED",
+        ] {
+            let item = by_id
+                .get(scip_id)
+                .unwrap_or_else(|| panic!("Tier-2 SCIP rule `{scip_id}` must be accepted"));
+            assert_eq!(
+                item.enforcement_tier,
+                RuleEnforcementTier::Blocking,
+                "Tier-2 SCIP rule `{scip_id}` must be Blocking"
+            );
+        }
+    }
 }

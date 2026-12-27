@@ -8,6 +8,7 @@ use super::sentence::{
     is_decision_heading, is_markdown_table_or_rule, strip_node_metadata_headers,
 };
 use super::{estimate_bpe_tokens, truncate_utf8_to_token_budget};
+use crate::adr_frontmatter_lint::parse_atx_heading;
 use crate::schema::NodeType;
 use crate::tensor::Embedder;
 use std::borrow::Cow;
@@ -136,7 +137,7 @@ fn is_metadata_yaml_key(trimmed: &str) -> bool {
 }
 
 /// Walk every line of an ADR body tracking fenced code blocks, all 14 `is_decision_heading`
-/// variants, `## Steelman Coverage`, `path_globs:`/`risk_tags:` YAML header/trailer blocks, and
+/// variants, H2 Steelman sections, `path_globs:`/`risk_tags:` YAML header/trailer blocks, and
 /// multi-line non-decision boilerplate bullet blocks. Stops early when `visit` returns `false`.
 pub(crate) fn for_each_adr_body_line<'a>(
     body: &'a str,
@@ -158,9 +159,16 @@ pub(crate) fn for_each_adr_body_line<'a>(
         let mut is_metadata_yaml = false;
         let mut is_boilerplate = false;
         if !in_fence {
-            if let Some(h2) = trimmed.strip_prefix("## ") {
-                in_decision = is_decision_heading(trimmed);
-                in_steelman = h2.trim().eq_ignore_ascii_case("steelman coverage");
+            if let Some((hashes, heading)) =
+                crate::adr_frontmatter_lint::parse_atx_heading(trimmed)
+            {
+                if hashes == 1 {
+                    in_decision = false;
+                    in_steelman = false;
+                } else if hashes == 2 {
+                    in_decision = is_decision_heading(trimmed);
+                    in_steelman = heading.to_ascii_lowercase().contains("steelman");
+                }
                 in_meta_yaml = false;
                 skip_bullet_indent = None;
                 saw_blank_in_skip = false;
@@ -234,10 +242,10 @@ pub(crate) fn for_each_adr_body_line<'a>(
 }
 
 fn is_context_heading(trimmed: &str) -> bool {
-    let Some(h2) = trimmed.strip_prefix("## ") else {
+    let Some((2, heading)) = parse_atx_heading(trimmed) else {
         return false;
     };
-    let title = h2.trim().to_lowercase();
+    let title = heading.to_lowercase();
     title == "context"
         || title.starts_with("context ")
         || title.starts_with("context:")
@@ -392,14 +400,20 @@ pub fn build_node_passage_text<'a>(node_type: NodeType, body: &'a str) -> Cow<'a
         {
             return true;
         }
-        if trimmed.starts_with("## ") {
-            if meta.in_decision {
-                saw_decision_heading = true;
+        if let Some((hashes, _)) = parse_atx_heading(trimmed) {
+            if hashes == 1 {
                 in_context = false;
-            } else {
-                in_context = is_context_heading(trimmed);
+                return true;
             }
-            return true;
+            if hashes == 2 {
+                if meta.in_decision {
+                    saw_decision_heading = true;
+                    in_context = false;
+                } else {
+                    in_context = is_context_heading(trimmed);
+                }
+                return true;
+            }
         }
         if trimmed.is_empty() || is_markdown_table_or_rule(trimmed) || is_horizontal_rule(trimmed) {
             return true;
@@ -600,5 +614,80 @@ path_globs:\n  - crates/foo/**\n\n\
         assert!(!kept_joined.contains("Redis clusters"));
         assert!(!kept_joined.contains("Still part of scope boundary exclusion"));
         assert!(kept_joined.contains("Only SQLite snapshots are governed."));
+    }
+
+    #[test]
+    fn numbered_and_qualified_steelman_headings_excluded_and_h1_resets_section_state() {
+        let adr = "\
+## Decision\n\
+### Sub-clause\n\
+Keep parameterized queries everywhere.\n\n\
+## 5. Steelman Coverage\n\
+### Counter-thesis\n\
+Numbered steelman rebuttal should stay excluded.\n\n\
+## Steelman Review\n\
+Qualified steelman review prose should stay excluded.\n\n\
+# Follow-up Section\n\
+Post-H1 body line after steelman reset.\n\n\
+## Context\n\
+Concise architectural background.\n";
+
+        let passage = build_node_passage_text(NodeType::Decision, adr);
+        assert!(passage.contains("Keep parameterized queries everywhere."));
+        assert!(passage.contains("Concise architectural background."));
+        assert!(!passage.contains("Numbered steelman rebuttal"));
+        assert!(!passage.contains("Qualified steelman review prose"));
+
+        let mut sub_clause_meta = None;
+        let mut numbered_steelman_body_meta = None;
+        let mut qualified_steelman_body_meta = None;
+        let mut post_h1_meta = None;
+        for_each_adr_body_line(adr, |line, meta| {
+            let t = line.trim();
+            if t == "### Sub-clause" {
+                sub_clause_meta = Some(meta);
+            } else if t.contains("Numbered steelman rebuttal") {
+                numbered_steelman_body_meta = Some(meta);
+            } else if t.contains("Qualified steelman review prose") {
+                qualified_steelman_body_meta = Some(meta);
+            } else if t.contains("Post-H1 body line") {
+                post_h1_meta = Some(meta);
+            }
+            true
+        });
+
+        let sub = sub_clause_meta.expect("sub-clause line visited");
+        assert!(sub.in_decision);
+        assert!(sub.is_decision_h3);
+        assert!(!sub.in_steelman);
+
+        assert!(
+            numbered_steelman_body_meta
+                .expect("numbered steelman body")
+                .in_steelman
+        );
+        assert!(
+            qualified_steelman_body_meta
+                .expect("qualified steelman body")
+                .in_steelman
+        );
+        let after_h1 = post_h1_meta.expect("post-H1 line");
+        assert!(!after_h1.in_steelman, "H1 must reset in_steelman");
+        assert!(!after_h1.in_decision, "H1 must reset in_decision");
+
+        // H1 also resets `in_decision` and `in_context`, and ATX closing hashes / tabs work.
+        let decision_then_h1 = "## Decision ##\nClause one.\n##\tContext ##\nCtx keep.\n# New Root\nOutside context.\n";
+        let mut outside_meta = None;
+        for_each_adr_body_line(decision_then_h1, |line, meta| {
+            if line.trim() == "Outside context." {
+                outside_meta = Some(meta);
+            }
+            true
+        });
+        assert!(!outside_meta.expect("outside line").in_decision);
+        let p_h1 = build_node_passage_text(NodeType::Decision, decision_then_h1);
+        assert!(p_h1.contains("Clause one."), "{p_h1}");
+        assert!(p_h1.contains("Ctx keep."), "{p_h1}");
+        assert!(!p_h1.contains("Outside context."), "{p_h1}");
     }
 }

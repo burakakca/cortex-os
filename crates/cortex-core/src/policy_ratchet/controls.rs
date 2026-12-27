@@ -369,13 +369,7 @@ pub fn validate_policy_controls_paths(controls: &PolicyControls) -> Result<(), V
 }
 
 pub fn rule_severity_rank(sev: &str) -> Option<u8> {
-    match sev.trim().to_ascii_lowercase().as_str() {
-        "block" | "error" => Some(3),
-        "warn" | "warning" => Some(2),
-        "info" | "note" | "hint" => Some(1),
-        "off" | "none" | "disabled" => Some(0),
-        _ => None,
-    }
+    crate::yaml_rule_severity::rule_enforcement_severity_rank(sev)
 }
 
 pub fn egress_strictness_rank(mode: &str) -> Option<u8> {
@@ -781,5 +775,88 @@ mod tests {
                 "expected POLICY_TAMPER_DETECTED for `{invalid:?}`, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn rule_severity_rank_and_policy_ratchet_accept_scip_blocking_severities() {
+        for blocking in ["error", "block", "critical", "high", "deny", " CRITICAL ", "High"] {
+            assert_eq!(
+                rule_severity_rank(blocking),
+                Some(3),
+                "blocking severity `{blocking}` must rank Some(3)"
+            );
+        }
+        for advisory_warn in ["warn", "warning", " Warning "] {
+            assert_eq!(rule_severity_rank(advisory_warn), Some(2));
+        }
+        for advisory_info in ["info", "note", "hint"] {
+            assert_eq!(rule_severity_rank(advisory_info), Some(1));
+        }
+        for off in ["off", "none", "disabled"] {
+            assert_eq!(rule_severity_rank(off), Some(0));
+        }
+        for invalid in ["", "   ", "blocker", "unknown"] {
+            assert_eq!(rule_severity_rank(invalid), None);
+        }
+
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        controls.rule_severities = BTreeMap::from([
+            ("scip-crit".to_string(), "critical".to_string()),
+            ("scip-high".to_string(), "high".to_string()),
+            ("scip-deny".to_string(), "deny".to_string()),
+        ]);
+        let matching_loaded = BTreeMap::from([
+            ("scip-crit".to_string(), "critical".to_string()),
+            ("scip-high".to_string(), "block".to_string()),
+            ("scip-deny".to_string(), "error".to_string()),
+        ]);
+        assert!(
+            check_rule_severities(&controls, &matching_loaded).is_empty(),
+            "equivalent blocking severities must satisfy critical/high/deny locks"
+        );
+
+        let downgraded_loaded = BTreeMap::from([
+            ("scip-crit".to_string(), "warning".to_string()),
+            ("scip-high".to_string(), "high".to_string()),
+            ("scip-deny".to_string(), "deny".to_string()),
+        ]);
+        let violations = check_rule_severities(&controls, &downgraded_loaded);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("POLICY_RULE_DOWNGRADED") && v.contains("scip-crit")),
+            "downgrading a critical rule to warning must fail closed: {violations:?}"
+        );
+
+        let mut child_ok = controls.clone();
+        child_ok.rule_severities = BTreeMap::from([
+            ("scip-crit".to_string(), "deny".to_string()),
+            ("scip-high".to_string(), "critical".to_string()),
+            ("scip-deny".to_string(), "high".to_string()),
+            ("scip-extra".to_string(), "critical".to_string()),
+        ]);
+        let merged = merge_policy_ratchet(&controls, &child_ok)
+            .expect("equivalent or tighter critical/high/deny floors must merge");
+        assert_eq!(
+            merged.rule_severities.get("scip-crit").map(String::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            merged.rule_severities.get("scip-extra").map(String::as_str),
+            Some("critical")
+        );
+
+        let mut child_downgraded = controls.clone();
+        child_downgraded
+            .rule_severities
+            .insert("scip-deny".to_string(), "warning".to_string());
+        let merge_errs = merge_policy_ratchet(&controls, &child_downgraded)
+            .expect_err("downgrading deny to warning in child ratchet must fail closed");
+        assert!(
+            merge_errs
+                .iter()
+                .any(|e| e.contains("downgraded") && e.contains("scip-deny")),
+            "expected downgrade error for scip-deny: {merge_errs:?}"
+        );
     }
 }

@@ -361,7 +361,11 @@ fn serialized_adr_health_wire_len(resp: &AdrHealthResponse) -> usize {
 const MAX_MCP_ADR_HEALTH_BADGES: usize = 256;
 const MAX_BADGE_RULE_ID_BYTES: usize = 128;
 
-fn cap_and_bound_enforcement_badges(resp: &mut AdrHealthResponse, is_cloud_llm: bool, ctx: HostPathSanitizeCtx<'_>) {
+fn sanitize_and_cap_enforcement_badges(
+    resp: &mut AdrHealthResponse,
+    is_cloud_llm: bool,
+    ctx: HostPathSanitizeCtx<'_>,
+) {
     for badge in &mut resp.report.enforcement_badges {
         if is_cloud_llm {
             badge.uid = sanitize_host_paths_for_cloud_llm(&badge.uid, ctx);
@@ -386,6 +390,9 @@ fn cap_and_bound_enforcement_badges(resp: &mut AdrHealthResponse, is_cloud_llm: 
     if resp.report.enforcement_badges.len() > MAX_MCP_ADR_HEALTH_BADGES {
         resp.report.enforcement_badges.truncate(MAX_MCP_ADR_HEALTH_BADGES);
     }
+}
+
+fn truncate_enforcement_badges_to_wire_budget(resp: &mut AdrHealthResponse) {
     if !resp.report.enforcement_badges.is_empty()
         && serialized_adr_health_wire_len(resp) > MAX_ADR_HEALTH_PAYLOAD_BYTES
     {
@@ -471,7 +478,7 @@ pub(crate) fn finalize_adr_health_response(
     }
     resp.findings_truncated = resp.report.findings.len() < original_len;
 
-    cap_and_bound_enforcement_badges(&mut resp, is_cloud_llm, ctx);
+    sanitize_and_cap_enforcement_badges(&mut resp, is_cloud_llm, ctx);
 
     if resp.report.findings.len() > 1
         && serialized_adr_health_wire_len(&resp) > MAX_ADR_HEALTH_PAYLOAD_BYTES
@@ -479,7 +486,7 @@ pub(crate) fn finalize_adr_health_response(
         let full_findings = std::mem::take(&mut resp.report.findings);
         resp.findings_truncated = true;
         let mut lo = 1usize;
-        let mut hi = full_findings.len();
+        let mut hi = full_findings.len() - 1;
         let mut best = 1usize;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
@@ -496,6 +503,8 @@ pub(crate) fn finalize_adr_health_response(
         }
         resp.report.findings = full_findings[..best].to_vec();
     }
+
+    truncate_enforcement_badges_to_wire_budget(&mut resp);
 
     if !resp.report.findings.is_empty()
         && serialized_adr_health_wire_len(&resp) > MAX_ADR_HEALTH_PAYLOAD_BYTES
@@ -1047,5 +1056,88 @@ mod tests {
         assert!(b.enforcing_rules[0].contains("$CORTEX_HOME"), "{}", b.enforcing_rules[0]);
         assert!(!b.advisory_rules[0].contains("/Users/bob"), "{}", b.advisory_rules[0]);
         assert!(b.advisory_rules[0].contains("$WORKSPACE"), "{}", b.advisory_rules[0]);
+    }
+
+    #[test]
+    fn finalize_truncates_findings_before_enforcement_badges_under_wire_budget() {
+        let findings: Vec<AdrHealthFinding> = (0..128)
+            .map(|i| AdrHealthFinding {
+                code: "ADR_DEAD_PATH_GLOBS".to_string(),
+                severity: AdrHealthSeverity::Warning,
+                uid: Some(format!("ADR-{i:04}")),
+                related_uid: None,
+                path: Some(format!("docs/adr/ADR-{i:04}.md")),
+                message: format!("finding {i:04}: {}", "m".repeat(2000)),
+            })
+            .collect();
+        let badges: Vec<cortex_core::adr_health::AdrEnforcementBadge> = (0..10)
+            .map(|i| cortex_core::adr_health::AdrEnforcementBadge {
+                uid: format!("ADR-BADGE-{i:02}"),
+                badge: "Enforced in CI".to_string(),
+                status: "enforced_in_ci".to_string(),
+                enforcing_rules: vec![format!("RULE-{i:02}")],
+                advisory_rules: Vec::new(),
+            })
+            .collect();
+        let resp = AdrHealthResponse {
+            report: AdrHealthReport {
+                ok: false,
+                strict: false,
+                summary: AdrHealthSummary {
+                    docs_adr_present: true,
+                    total_files: 128,
+                    active_sealed_adrs: 128,
+                    provisional_adrs: 0,
+                    superseded_or_deprecated_adrs: 0,
+                    local_only_skipped_adrs: 0,
+                    enforced_in_ci_adrs: 10,
+                    advisory_enforced_adrs: 0,
+                    error_count: 0,
+                    warning_count: 128,
+                    info_count: 0,
+                    db_sync_status: DbSyncStatus::Checked,
+                    scip_status: ScipHealthStatus::Fresh,
+                    git_log_truncated: false,
+                    shallow_repo: false,
+                    scip_detail: None,
+                    scip_timed_out: false,
+                    scip_timeout_cause: None,
+                    db_detail: None,
+                },
+                findings,
+                enforcement_badges: badges,
+            },
+            effective_egress_mode: "cloud_llm".to_string(),
+            bound_namespace: "ws:test".to_string(),
+            findings_truncated: false,
+            total_findings_before_cap: 0,
+            offline_stateless: false,
+            offline_advisory: None,
+            total_latency_us: 100,
+        };
+        assert!(
+            serialized_adr_health_wire_len(&resp) > MAX_ADR_HEALTH_PAYLOAD_BYTES,
+            "fixture must exceed 256 KiB before finalization"
+        );
+
+        let out = finalize_adr_health_response(resp, true, HostPathSanitizeCtx::default());
+        assert!(out.findings_truncated, "findings must be truncated first");
+        assert!(
+            !out.report.findings.is_empty() && out.report.findings.len() < 128,
+            "expected findings count in 1..128, got {}",
+            out.report.findings.len()
+        );
+        assert_eq!(
+            out.report.enforcement_badges.len(),
+            10,
+            "all 10 compact enforcement badges must be preserved when findings truncation satisfies wire cap"
+        );
+        for (i, badge) in out.report.enforcement_badges.iter().enumerate().take(10) {
+            assert_eq!(badge.uid, format!("ADR-BADGE-{i:02}"));
+        }
+        assert!(
+            serialized_adr_health_wire_len(&out) <= MAX_ADR_HEALTH_PAYLOAD_BYTES,
+            "final wire frame must stay <= 256 KiB"
+        );
     }
 }

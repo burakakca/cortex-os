@@ -9,66 +9,26 @@
 #![forbid(unsafe_code)]
 
 use crate::adr_frontmatter_lint::{
-    collect_adr_hygiene_warnings, has_any_epistemic_frontmatter_field,
-    validate_epistemic_frontmatter_invariants,
+    collect_adr_hygiene_warnings, validate_epistemic_frontmatter_invariants,
 };
 use crate::adr_registry::{
     AdrLintFinding, AdrLintReport, AdrLintSeverity, MAX_ADR_FILE_BYTES, PROMPT_INJECTION_PATTERNS,
     is_forbidden_bidi_or_zw_char, is_valid_adr_uid,
 };
-use crate::ipc_auth::constant_time_eq;
-use crate::maintainers::{
-    DecisionScopeTarget, MaintainersRegistry, verify_adr_signatures_against_policy,
+use crate::adr_verify::{
+    AdrStampDigestError, StampedAdrVerificationOutcome, StampedAdrVerifyContext,
+    verify_stamped_adr_readonly,
 };
-use crate::md_sync::{
-    MarkdownFrontmatter, adr_frontmatter_signing_digest, parse_markdown_adr,
-};
-use crate::path_globs::extract_path_globs_from_text;
-use crate::policy_ratchet::{PolicyLockfile, effective_quorum_floor};
-use crate::schema::{EpistemicStatus, NodeType, Reversibility};
+use crate::maintainers::MaintainersRegistry;
+use crate::md_sync::{MarkdownFrontmatter, parse_markdown_adr};
+use crate::policy_ratchet::PolicyLockfile;
+use crate::schema::EpistemicStatus;
 
 /// Verification context for local workspace ADRs residing inside `docs/adr/`.
 pub struct LocalAdrLintContext<'a> {
     pub maintainers: Option<&'a MaintainersRegistry>,
     pub policy_lock: Option<&'a PolicyLockfile>,
     pub now_iso: &'a str,
-}
-
-fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn raw_body_after_frontmatter(raw_md: &str) -> &str {
-    let normalized = raw_md.strip_prefix('\u{feff}').unwrap_or(raw_md);
-    let mut lines = normalized.split_inclusive('\n');
-    let Some(first) = lines.next() else {
-        return normalized;
-    };
-    if first.trim() != "---" {
-        return normalized;
-    }
-    let mut offset = first.len();
-    for line in lines {
-        offset += line.len();
-        let t = line.trim();
-        if t == "---" || t == "..." {
-            return &normalized[offset..];
-        }
-    }
-    normalized
-}
-
-fn verify_body_blake3_variants(raw_md: &str, parsed_body: &str, expected_lower: &str) -> bool {
-    let raw_body = raw_body_after_frontmatter(raw_md);
-    let variants = [
-        raw_body.trim_start_matches(['\r', '\n']),
-        raw_body.trim_matches(['\r', '\n']),
-        parsed_body.trim(),
-    ];
-    variants.iter().any(|candidate| {
-        let actual = blake3::hash(candidate.as_bytes()).to_hex().to_string();
-        constant_time_eq(actual.as_bytes(), expected_lower.as_bytes())
-    })
 }
 
 fn verify_local_human_verified_adr(
@@ -79,118 +39,36 @@ fn verify_local_human_verified_adr(
     uid: &str,
     ctx: &LocalAdrLintContext<'_>,
 ) -> Result<(), String> {
-    let sb = fm.stamped_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let cs = fm.cortex_stamp.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    if let (Some(a), Some(b)) = (sb, cs)
-        && !constant_time_eq(a.to_ascii_lowercase().as_bytes(), b.to_ascii_lowercase().as_bytes())
-    {
-        return Err("conflicting `stamped_blake3` and `cortex_stamp` digests".to_string());
-    }
-    let Some(stamp_raw) = sb.or(cs) else {
-        return Err("`HUMAN_VERIFIED` ADR is missing `stamped_blake3` / `cortex_stamp`".to_string());
+    let verify_ctx = StampedAdrVerifyContext {
+        maintainers: ctx.maintainers,
+        policy_lock: ctx.policy_lock,
+        now_iso: ctx.now_iso,
     };
-    if !is_hex64(stamp_raw) {
-        return Err("`stamped_blake3` is not a valid 64-hex BLAKE3 digest".to_string());
+    match verify_stamped_adr_readonly(
+        raw,
+        uid,
+        parsed_body,
+        raw_frontmatter_yaml,
+        fm,
+        &verify_ctx,
+    ) {
+        StampedAdrVerificationOutcome::Approved { .. }
+        | StampedAdrVerificationOutcome::UnverifiedSolo { stamp: Some(_), .. } => Ok(()),
+        StampedAdrVerificationOutcome::UnverifiedSolo { stamp: None, .. } => {
+            Err(AdrStampDigestError::MissingStamp.to_string())
+        }
+        StampedAdrVerificationOutcome::Vetoed {
+            verified_vetoers,
+            verified_approvers,
+            required_quorum,
+            ..
+        } => Err(format!(
+            "maintainer signature policy rejected sealed ADR: vetoed by {} ({}/{required_quorum} approvers)",
+            verified_vetoers.join(", "),
+            verified_approvers.len()
+        )),
+        StampedAdrVerificationOutcome::Denied { reason, .. } => Err(reason.to_string()),
     }
-    let stamp_lower = stamp_raw.to_ascii_lowercase();
-    if !verify_body_blake3_variants(raw, parsed_body, &stamp_lower) {
-        return Err("`stamped_blake3` does not match ADR body content".to_string());
-    }
-
-    let bound_digest = adr_frontmatter_signing_digest(fm, &stamp_lower);
-    let claimed_bound_opt = fm
-        .cortex_bound_blake3
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(claimed_bound) = claimed_bound_opt {
-        if !is_hex64(claimed_bound) {
-            return Err("`cortex_bound_blake3` is not a valid 64-hex BLAKE3 digest".to_string());
-        }
-        let claimed_lower = claimed_bound.to_ascii_lowercase();
-        if !constant_time_eq(claimed_lower.as_bytes(), bound_digest.as_bytes()) {
-            return Err("`cortex_bound_blake3` does not match bound frontmatter metadata".to_string());
-        }
-    } else if ctx.maintainers.is_none() && has_any_epistemic_frontmatter_field(fm) {
-        return Err(
-            "`HUMAN_VERIFIED` ADR declaring epistemic frontmatter fields requires verified `cortex_bound_blake3`"
-                .to_string(),
-        );
-    }
-
-    let is_constitutional = fm.node_type == Some(NodeType::Axiom)
-        || fm
-            .risk_tags
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case("constitutional"));
-    let is_high_risk = fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
-        == Reversibility::OneWayDoor
-        || is_constitutional;
-    let lock_quorum_floor = ctx
-        .policy_lock
-        .map(|lock| effective_quorum_floor(&lock.effective_controls, is_high_risk))
-        .unwrap_or(1);
-    let has_any_sig = fm
-        .cortex_sig
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-        || !fm.cortex_sigs.is_empty();
-
-    if let Some(reg) = ctx.maintainers {
-        if reg.active_count(ctx.now_iso) == 0 {
-            return Err(
-                "`_genesis/maintainers.toml` has no active maintainers at current timestamp"
-                    .to_string(),
-            );
-        }
-        if !has_any_sig {
-            return Err(
-                "`HUMAN_VERIFIED` ADR is unsigned while `_genesis/maintainers.toml` is active"
-                    .to_string(),
-            );
-        }
-        let mut path_globs = fm.path_globs.clone();
-        if path_globs.is_empty()
-            && let Some(raw_fm) = raw_frontmatter_yaml
-        {
-            path_globs = extract_path_globs_from_text(raw_fm);
-        }
-        let target = DecisionScopeTarget {
-            path_globs: &path_globs,
-            risk_tags: &fm.risk_tags,
-            is_high_risk,
-            is_constitutional,
-        };
-        let audit = verify_adr_signatures_against_policy(
-            reg,
-            uid,
-            &bound_digest,
-            fm.cortex_sig.as_deref(),
-            fm.cortex_signer.as_deref(),
-            &fm.cortex_sigs,
-            &target,
-            lock_quorum_floor,
-            ctx.now_iso,
-        );
-        if !audit.verdict.is_approved() {
-            return Err(format!(
-                "maintainer signature policy rejected sealed ADR: {:?}",
-                audit.verdict
-            ));
-        }
-    } else if lock_quorum_floor > 1 {
-        return Err(format!(
-            "`policy.lock.json` requires quorum >= {lock_quorum_floor} without `_genesis/maintainers.toml`"
-        ));
-    } else if has_any_sig {
-        return Err(
-            "ADR carries `cortex_sig`/`cortex_sigs` without `_genesis/maintainers.toml` to verify them"
-                .to_string(),
-        );
-    }
-
-    Ok(())
 }
 
 fn collect_pre_parse_lint_findings(
@@ -388,8 +266,9 @@ mod tests {
         ApprovalPolicy, MaintainerEntry, MaintainersRegistry, format_test_ring_pubkey,
         sign_adr_test_ring, sign_adr_veto_test_ring,
     };
-    use crate::md_sync::compute_adr_body_blake3;
+    use crate::md_sync::{adr_frontmatter_signing_digest, compute_adr_body_blake3};
     use crate::policy_ratchet::{PolicyControls, PolicyLockfile};
+    use crate::schema::{NodeType, Reversibility};
     use std::collections::{BTreeMap, BTreeSet};
 
     fn solo_ctx() -> LocalAdrLintContext<'static> {

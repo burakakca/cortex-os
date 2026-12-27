@@ -632,6 +632,17 @@ fn sync_pass2_edges_and_lifecycle(
                 )
                 .unwrap_or_else(|e| panic!("sync amends for `{}`: {e}", item.uid));
             }
+            if !item.frontmatter.depends_on.is_empty() {
+                cortex_core::md_sync_depends::sync_adr_depends_on_authorized(
+                    &conn,
+                    engine.rcu(),
+                    &item.record,
+                    &item.frontmatter.depends_on,
+                    &item.frontmatter.supersedes,
+                    &auth,
+                )
+                .unwrap_or_else(|e| panic!("sync depends_on for `{}`: {e}", item.uid));
+            }
             sync_adr_epistemic_meta_for_node(
                 &conn,
                 engine.rcu(),

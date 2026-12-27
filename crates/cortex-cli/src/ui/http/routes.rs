@@ -148,7 +148,7 @@ pub(crate) async fn handle_get_route(stream: &mut TcpStream, path: &str, shared:
     let redact_local = !shared.config.local_endpoint_verified;
     let json_res: anyhow::Result<Vec<u8>> = match path {
         "/api/overview" => store
-            .overview_for_namespace(ns)
+            .overview_for_namespace_scoped(ns, shared.config.local_endpoint_verified)
             .and_then(|v| Ok(serde_json::to_vec(&v)?)),
         "/api/hitl" => store
             .list_pending_hitl_for_namespace(ns, 200)

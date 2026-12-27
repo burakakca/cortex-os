@@ -406,3 +406,98 @@ fn v390_list_pending_hitl_exposes_supersedes_uid_and_related_candidates_json() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn overview_for_namespace_scoped_filters_local_and_provisional_rules_and_propagates_tamper() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!(
+        "cx_admin_overview_scoped_rules_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    fs::create_dir_all(ws.join(".cortex/rules")).expect("mkdir rules");
+    let cortex_db = base.join("cortex.sqlite");
+    {
+        let _engine = CortexEngine::open(&cortex_db, None, None, None, 2).expect("open engine");
+    }
+
+    fs::write(
+        ws.join(".cortex/rules/public_verified.yml"),
+        "id: PUBLIC-VERIFIED\nsensitivity: public\nepistemic_status: HUMAN_VERIFIED\nmessage: public\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/shareable_verified.yml"),
+        "id: SHAREABLE-VERIFIED\nsensitivity: shareable\nepistemic_status: HUMAN_VERIFIED\nmessage: shareable\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/local_verified.yml"),
+        "id: LOCAL-VERIFIED\nsensitivity: local_only\nepistemic_status: HUMAN_VERIFIED\nmessage: local\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/shareable_provisional.yml"),
+        "id: SHAREABLE-PROVISIONAL\nsensitivity: shareable\nepistemic_status: PROVISIONAL\nmessage: draft\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/omitted_meta.yml"),
+        "id: OMITTED-META\nmessage: implicit local_only\n",
+    )
+    .unwrap();
+
+    let store = AdminReadStore::open(&cortex_db, None, Some(&ws)).expect("open store");
+    let ns = Some("ws:scoped_rules");
+
+    let cloud_rules = store.list_rules_scoped(false).expect("list_rules_scoped(false)");
+    assert_eq!(cloud_rules.len(), 2);
+    let cloud_overview = store
+        .overview_for_namespace_scoped(ns, false)
+        .expect("overview_for_namespace_scoped(false)");
+    assert_eq!(cloud_overview.rules_count, cloud_rules.len());
+
+    let local_rules = store.list_rules_scoped(true).expect("list_rules_scoped(true)");
+    assert_eq!(local_rules.len(), 5);
+    let local_overview = store
+        .overview_for_namespace_scoped(ns, true)
+        .expect("overview_for_namespace_scoped(true)");
+    assert_eq!(local_overview.rules_count, local_rules.len());
+
+    let compat_overview = store
+        .overview_for_namespace(ns)
+        .expect("overview_for_namespace backward compatibility");
+    assert_eq!(compat_overview.rules_count, local_rules.len());
+
+    // Symlinked `.cortex/rules` must propagate POLICY_TAMPER_DETECTED in both scoping modes.
+    let outside_rules = base.join("outside_rules");
+    fs::create_dir_all(&outside_rules).unwrap();
+    fs::write(
+        outside_rules.join("evil.yml"),
+        "id: EVIL-RULE\nsensitivity: public\nepistemic_status: HUMAN_VERIFIED\nmessage: exfil\n",
+    )
+    .unwrap();
+    let ws_sym = base.join("ws_sym");
+    fs::create_dir_all(ws_sym.join(".cortex")).unwrap();
+    symlink(&outside_rules, ws_sym.join(".cortex/rules")).unwrap();
+
+    let sym_store = AdminReadStore::open(&cortex_db, None, Some(&ws_sym)).expect("open sym store");
+    let err_cloud = sym_store
+        .overview_for_namespace_scoped(ns, false)
+        .expect_err("symlinked .cortex/rules must fail when scoped to shareable/verified");
+    assert!(
+        err_cloud.to_string().contains("POLICY_TAMPER_DETECTED"),
+        "unexpected error: {err_cloud}"
+    );
+    let err_local = sym_store
+        .overview_for_namespace_scoped(ns, true)
+        .expect_err("symlinked .cortex/rules must fail when scoped to local");
+    assert!(
+        err_local.to_string().contains("POLICY_TAMPER_DETECTED"),
+        "unexpected error: {err_local}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

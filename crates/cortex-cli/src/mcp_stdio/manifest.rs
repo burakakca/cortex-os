@@ -91,7 +91,7 @@ pub fn mcp_tools_manifest() -> Value {
             },
             {
                 "name": "cortex_adr_health",
-                "description": "Run a read-only daemon-backed ADR reality-drift audit (dead path_globs, broken citations, SQLite sync/supersession drift, active CONFLICTS_WITH edges, verified lifecycle ledger & solo pins, and DOC-05 fresh SCIP symbol drift) with fail-closed H12 cloud_llm isolation and zero filesystem writes.",
+                "description": "Run a read-only daemon-backed ADR reality-drift and rule-enforcement audit (dead path_globs, broken citations, depends_on: links/cycles, rule enforces: links, enforcement_badges, enforcement drift codes RULE_DANGLING_ADR_LINK, RULE_ENFORCES_RETIRED_ADR, RULE_ENFORCES_PROVISIONAL_ADR, and ADR_VERIFIED_BY_MISMATCH, SQLite sync/supersession drift, active CONFLICTS_WITH edges, verified lifecycle ledger & solo pins, and DOC-05 fresh SCIP symbol drift) with fail-closed cloud_llm local_only isolation and zero filesystem writes.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

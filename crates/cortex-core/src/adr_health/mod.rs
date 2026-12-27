@@ -678,6 +678,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     links::check_dangling_links(
         &parsed_adrs,
         &visible_docs_adr_uids,
+        &superseded_on_disk,
         &lc_outcome.ledger_deprecated_visible_meta,
         &lc_outcome.ledger_superseded_by,
         &ws_ctx,

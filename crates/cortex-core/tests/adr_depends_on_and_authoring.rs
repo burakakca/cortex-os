@@ -497,3 +497,207 @@ fn adr_health_checks_depends_on_dangling_axiom_and_h12_cycle_isolation() {
         rep_local.findings
     );
 }
+
+#[test]
+fn adr_health_depends_on_flags_unadopted_pack_and_on_disk_superseded_with_zero_local_only_oracle() {
+    let tmp = TempDir::new("pack-and-superseded");
+    let ws = tmp.path().join("ws");
+    let db_path = tmp.path().join("cortex.sqlite");
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("_cortex/decisions")).unwrap();
+
+    let body = "## Context\nCtx.\n\n## Decision\nContract.\n\n## Alternatives Considered\nNone.\n\n## Consequences\nOk.\n\n## Steelman Coverage\nOk.";
+
+    // Unadopted PROVISIONAL pack ADR and adopted pack ADR (present in SQLite as verified Decision).
+    let pack_unadopted = format!(
+        "---\nuid: ADR-PACK-UNADOPTED\ntitle: \"Unadopted Pack\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: public\nvalid_from: 2026-12-26\n---\n\n{body}\n"
+    );
+    let pack_adopted = format!(
+        "---\nuid: ADR-PACK-ADOPTED\ntitle: \"Adopted Pack\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: public\nvalid_from: 2026-12-26\n---\n\n{body}\n"
+    );
+    fs::write(ws.join("_cortex/decisions/ADR-PACK-UNADOPTED.md"), pack_unadopted).unwrap();
+    fs::write(ws.join("_cortex/decisions/ADR-PACK-ADOPTED.md"), pack_adopted).unwrap();
+
+    // Sealed visible ADR superseded purely on disk (no ledger or DB deprecation), plus a hidden
+    // `local_only` ADR superseded by the same public ADR to verify zero cloud_llm oracle leakage.
+    fs::write(
+        ws.join("docs/adr/ADR-OLD-PUB.md"),
+        solo_stamp_doc(
+            "ADR-OLD-PUB",
+            "Old Public",
+            "public",
+            "depends_on:\n  - ADR-PACK-UNADOPTED\n",
+            body,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("docs/adr/ADR-OLD-LOC.md"),
+        solo_stamp_doc("ADR-OLD-LOC", "Old Local", "local_only", "", body),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("docs/adr/ADR-NEW-PUB.md"),
+        solo_stamp_doc(
+            "ADR-NEW-PUB",
+            "New Public",
+            "public",
+            "supersedes:\n  - ADR-OLD-PUB\n  - ADR-OLD-LOC\n",
+            body,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("docs/adr/ADR-CONSUMER.md"),
+        solo_stamp_doc(
+            "ADR-CONSUMER",
+            "Consumer",
+            "public",
+            "depends_on:\n  - ADR-PACK-UNADOPTED\n  - ADR-PACK-ADOPTED\n  - ADR-OLD-PUB\n  - ADR-OLD-LOC\n  - ADR-GHOST\n",
+            body,
+        ),
+    )
+    .unwrap();
+    git_init_and_commit(&ws);
+
+    let ns = "ws:depends-pack-sup";
+    {
+        let engine = CortexEngine::open(&db_path, None, None, None, 16).expect("open sqlite db");
+        let conn = engine.cortex_pool().acquire().expect("conn");
+        cortex_core::db::insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "ADR-PACK-ADOPTED".into(),
+                namespace: ns.into(),
+                node_type: NodeType::Decision,
+                title: "Adopted Pack".into(),
+                body: body.into(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                sensitivity: Some(Sensitivity::Public),
+                stage_status: StageStatus::Active,
+                valid_from: "2026-12-26T00:00:00Z".into(),
+                review_horizon_days: Some(365),
+                model_id: Some(engine.embedder().model_id().to_string()),
+                origin_trace_id: None,
+                created_at: "2026-12-26T00:00:00Z".into(),
+            },
+            &ApprovalAttestation::TtyPin {
+                reviewer_id: "solo-human".into(),
+                pin_nonce_hash: "a".repeat(64),
+            },
+        )
+        .expect("insert adopted pack ADR");
+    }
+
+    let cfg_cloud = AdrHealthConfig {
+        workspace: ws.clone(),
+        db_path: Some(db_path),
+        code_db_path: None,
+        cortex_home: None,
+        namespace: ns.into(),
+        effective_egress: "cloud_llm".into(),
+        now_iso: "2026-12-26T12:00:00Z".into(),
+        expected_euid: cortex_sys::uid::current_euid(),
+        strict: false,
+        allow_shm_create: false,
+        churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
+        churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
+        max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+    };
+    let rep_cloud = evaluate_adr_health(&cfg_cloud).expect("health cloud");
+
+    let unadopted = rep_cloud
+        .findings
+        .iter()
+        .find(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some("ADR-CONSUMER")
+                && f.related_uid.as_deref() == Some("ADR-PACK-UNADOPTED")
+        })
+        .expect("unadopted _cortex/decisions pack ADR must be flagged");
+    assert!(
+        unadopted
+            .message
+            .contains("is unsealed PROVISIONAL or has a broken stamp"),
+        "unexpected unadopted message: {}",
+        unadopted.message
+    );
+
+    assert!(
+        !rep_cloud.findings.iter().any(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some("ADR-CONSUMER")
+                && f.related_uid.as_deref() == Some("ADR-PACK-ADOPTED")
+        }),
+        "adopted pack ADR present in SQLite must satisfy depends_on: {:?}",
+        rep_cloud.findings
+    );
+
+    assert!(
+        !rep_cloud.findings.iter().any(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some("ADR-OLD-PUB")
+                && f.related_uid.as_deref() == Some("ADR-PACK-UNADOPTED")
+        }),
+        "retired ADR depending on an external pack ADR must not emit false-positive ADR_DANGLING_LINK: {:?}",
+        rep_cloud.findings
+    );
+
+    let old_pub = rep_cloud
+        .findings
+        .iter()
+        .find(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some("ADR-CONSUMER")
+                && f.related_uid.as_deref() == Some("ADR-OLD-PUB")
+        })
+        .expect("on-disk superseded visible ADR must be flagged");
+    assert!(
+        old_pub.message.contains("is deprecated or archived"),
+        "unexpected superseded message: {}",
+        old_pub.message
+    );
+
+    let old_loc = rep_cloud
+        .findings
+        .iter()
+        .find(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some("ADR-CONSUMER")
+                && f.related_uid.as_deref() == Some("ADR-OLD-LOC")
+        })
+        .expect("hidden local_only target must emit generic unresolved finding under cloud_llm");
+    let ghost = rep_cloud
+        .findings
+        .iter()
+        .find(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some("ADR-CONSUMER")
+                && f.related_uid.as_deref() == Some("ADR-GHOST")
+        })
+        .expect("nonexistent target finding");
+    assert_eq!(
+        old_loc.message.replace("ADR-OLD-LOC", "<UID>"),
+        ghost.message.replace("ADR-GHOST", "<UID>"),
+        "cloud_llm must not leak superseded status for hidden local_only ADRs"
+    );
+
+    let mut cfg_local = cfg_cloud;
+    cfg_local.effective_egress = "strictly_local".into();
+    let rep_local = evaluate_adr_health(&cfg_local).expect("health strictly_local");
+    let old_loc_local = rep_local
+        .findings
+        .iter()
+        .find(|f| {
+            f.code == CODE_ADR_DANGLING_LINK
+                && f.uid.as_deref() == Some("ADR-CONSUMER")
+                && f.related_uid.as_deref() == Some("ADR-OLD-LOC")
+        })
+        .expect("on-disk superseded local_only ADR must be flagged under strictly_local");
+    assert!(
+        old_loc_local.message.contains("is deprecated or archived"),
+        "expected deprecated/archived message under strictly_local: {}",
+        old_loc_local.message
+    );
+}

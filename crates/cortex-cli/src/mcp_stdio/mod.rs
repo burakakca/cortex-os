@@ -40,13 +40,13 @@ pub const JSONRPC_PERMISSION_DENIED: i64 = -32001;
 /// Maximum number of constitution axioms included in MCP `cortex_steelman_challenge` responses (`D4`).
 pub const MAX_STEELMAN_MCP_AXIOMS: usize = 5;
 
-/// Standard 6-line English MCP `"instructions"` governance protocol returned in `initialize` (`D4`, `D8`, `H21`).
+/// Standard 6-line English MCP `"instructions"` governance protocol returned in `initialize`.
 pub const MCP_SERVER_INSTRUCTIONS: &str = concat!(
     "1. Call `recall_context` before modifying architecture, security boundaries, or persistence schemas.\n",
     "2. Call `cortex_steelman_challenge` (with optional `draft_adr_path`) before any irreversible (`one_way_door`) architectural, schema, or auth choice.\n",
     "3. Call `cortex_teach_rule` for persistent user rules or conventions (stages as PROVISIONAL for human approval).\n",
-    "4. Call `cortex_socratic_explain` for unfamiliar or `active_growth` domains; use `cortex_request_access` to request scoped Tier-2 access grants.\n",
-    "5. Never self-approve `HUMAN_VERIFIED` decisions or invoke `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` from agent shells.\n",
+    "4. Call `cortex_socratic_explain` for unfamiliar or `active_growth` domains, `cortex_adr_health` for read-only ADR drift and enforcement audits, and `cortex_request_access` to request scoped Tier-2 access grants.\n",
+    "5. Never self-approve `HUMAN_VERIFIED` decisions or invoke mutating `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` from agent shells (read-only `adr new-id|lint|audit|health`, `rules lint`, and `lint` are allowed).\n",
     "6. Never attempt shell, symlink, or inline-suppression (`",
     "cortex",
     "-ignore` / `",
@@ -518,6 +518,39 @@ mod tests {
     }
 
     #[test]
+    fn mcp_manifest_cortex_adr_health_covers_enforcement_fields_without_internal_tags() {
+        let manifest = mcp_tools_manifest();
+        let tools = manifest["tools"].as_array().expect("tools array");
+        let health_tool = tools
+            .iter()
+            .find(|t| t["name"] == "cortex_adr_health")
+            .expect("cortex_adr_health tool");
+        let desc = health_tool["description"]
+            .as_str()
+            .expect("cortex_adr_health description");
+        for expected in [
+            "depends_on:",
+            "enforces:",
+            "enforcement_badges",
+            "RULE_DANGLING_ADR_LINK",
+            "RULE_ENFORCES_RETIRED_ADR",
+            "RULE_ENFORCES_PROVISIONAL_ADR",
+            "ADR_VERIFIED_BY_MISMATCH",
+            "cloud_llm",
+            "local_only",
+        ] {
+            assert!(
+                desc.contains(expected),
+                "cortex_adr_health description must mention `{expected}`: {desc}"
+            );
+        }
+        assert!(
+            !desc.contains("H12"),
+            "cortex_adr_health description must not contain internal tag `H12`: {desc}"
+        );
+    }
+
+    #[test]
     fn mcp_request_access_rejects_subagents_tier1_tier0_and_ansi_targets() {
         let rt = crate::runtime_init::build_tokio_runtime(1).expect("build test runtime");
 
@@ -713,7 +746,11 @@ mod tests {
         let instructions = init["result"]["instructions"].as_str().unwrap();
         assert_eq!(instructions.lines().count(), 6);
         assert!(instructions.contains("cortex_steelman_challenge"));
+        assert!(instructions.contains("cortex_adr_health"));
         assert!(instructions.contains("cortex_request_access"));
+        assert!(instructions.contains("adr new-id|lint|audit|health"));
+        assert!(instructions.contains("rules lint"));
+        assert!(instructions.contains("`lint`"));
         for forbidden_cli in [
             "approve",
             "decide",

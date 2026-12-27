@@ -115,7 +115,10 @@ pub fn handle_admin_overview(
     session: &AuthenticatedSession,
 ) -> Result<AdminOverviewSnapshot, (String, String)> {
     open_store(state, session)?
-        .overview_for_namespace(Some(&session.bound_namespace))
+        .overview_for_namespace_scoped(
+            Some(&session.bound_namespace),
+            session.effective_egress_mode == "strictly_local",
+        )
         .map_err(|e| ("ADMIN_QUERY_ERROR".to_string(), e.to_string()))
 }
 

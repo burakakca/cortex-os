@@ -114,6 +114,14 @@ impl AdminReadStore {
         &self,
         namespace: Option<&str>,
     ) -> anyhow::Result<AdminOverviewSnapshot> {
+        self.overview_for_namespace_scoped(namespace, true)
+    }
+
+    pub fn overview_for_namespace_scoped(
+        &self,
+        namespace: Option<&str>,
+        include_local_and_provisional_rules: bool,
+    ) -> anyhow::Result<AdminOverviewSnapshot> {
         let conn = self.cortex_conn();
         let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
         let (schema_version, model_id, next_wal_seq, snapshot_epoch): (String, String, i64, i64) =
@@ -179,7 +187,7 @@ impl AdminReadStore {
         };
         drop(conn);
 
-        let rules_count = match self.list_rules() {
+        let rules_count = match self.list_rules_scoped(include_local_and_provisional_rules) {
             Ok(r) => r.len(),
             Err(e) if e.to_string().contains("POLICY_TAMPER_DETECTED") => return Err(e),
             Err(_) => 0,

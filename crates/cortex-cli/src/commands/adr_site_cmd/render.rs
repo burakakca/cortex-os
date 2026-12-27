@@ -17,190 +17,15 @@ use crate::adr::split_markdown_frontmatter;
 use crate::commands::common::read_nofollow_utf8_with_tamper_code;
 use crate::harnesses::io_safe::verify_dir_chain_nofollow;
 use crate::serve::monotonic_iso8601_utc;
-use cortex_core::ipc_auth::constant_time_eq;
 use cortex_core::{
-    adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
-    has_any_epistemic_frontmatter_field, parse_markdown_adr, verify_adr_signatures_against_policy,
-    verify_policy_lock_nofollow, Constitution, DecisionScopeTarget, EpistemicStatus,
-    GovernanceVerdict, MaintainersRegistry, PolicyLockfile, Reversibility, Sensitivity,
-    MAX_ADR_FILE_BYTES,
+    Constitution, DecisionScopeTarget, EpistemicStatus, MAX_ADR_FILE_BYTES, MaintainersRegistry,
+    PolicyLockfile, Reversibility, Sensitivity, StampedAdrVerificationOutcome,
+    StampedAdrVerifyContext, effective_quorum_floor, parse_markdown_adr,
+    verify_policy_lock_nofollow, verify_stamped_adr_readonly,
 };
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
-
-enum MarkdownAdrVerification {
-    Approved {
-        verified_count: usize,
-        required_quorum: usize,
-        verified_approvers: Vec<String>,
-        verified_vetoers: Vec<String>,
-    },
-    Vetoed {
-        vetoers: Vec<String>,
-        verified_approvers: usize,
-        required_quorum: usize,
-    },
-    /// Solo workspace (`_genesis/maintainers.toml` absent, `lock_quorum_floor <= 1`, no
-    /// signatures, and no tampered stamp or unbounded epistemic frontmatter): unstamped files
-    /// stay excluded while validly stamped `docs/adr/` files render as `UNVERIFIED_STAMP_ONLY`
-    /// unless upgraded by a verified SQLite row.
-    UnverifiedSolo { has_valid_stamp: bool },
-    Denied,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_markdown_adr_human_verified(
-    raw_md: &str,
-    uid: &str,
-    parsed_body: &str,
-    raw_frontmatter_yaml: Option<&str>,
-    fm: &cortex_core::MarkdownFrontmatter,
-    maintainers_opt: Option<&MaintainersRegistry>,
-    policy_lock_opt: Option<&PolicyLockfile>,
-    now_iso: &str,
-) -> MarkdownAdrVerification {
-    let effective_reversibility = fm.reversibility.unwrap_or(Reversibility::OneWayDoor);
-    let is_constitutional = fm.epistemic_status == Some(EpistemicStatus::Constitutional)
-        || fm.node_type == Some(cortex_core::NodeType::Axiom)
-        || fm
-            .risk_tags
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case("constitutional"));
-    let is_high_risk = effective_reversibility == Reversibility::OneWayDoor
-        || fm.node_type == Some(cortex_core::NodeType::Axiom)
-        || is_constitutional;
-    let lock_quorum_floor = policy_lock_opt
-        .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
-        .unwrap_or(1);
-
-    let sb = fm.stamped_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let cs = fm.cortex_stamp.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    if let (Some(a), Some(b)) = (sb, cs)
-        && !constant_time_eq(a.to_ascii_lowercase().as_bytes(), b.to_ascii_lowercase().as_bytes())
-    {
-        return MarkdownAdrVerification::Denied;
-    }
-    let raw_stamp_opt = sb.or(cs);
-    let claimed_bound_opt = fm
-        .cortex_bound_blake3
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if claimed_bound_opt.is_some() && raw_stamp_opt.is_none() {
-        return MarkdownAdrVerification::Denied;
-    }
-    let has_any_sig = fm
-        .cortex_sig
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || !fm.cortex_sigs.is_empty();
-
-    // Always validate any present stamp + `cortex_bound_blake3` against body & frontmatter —
-    // even in solo mode — so tampered stamps fail closed as `Denied` and block stale SQLite fallback.
-    let verified_stamp_lower = if let Some(raw_stamp) = raw_stamp_opt {
-        if raw_stamp.len() != 64 || !raw_stamp.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return MarkdownAdrVerification::Denied;
-        }
-        let (_, raw_body_after_fm) = split_markdown_frontmatter(raw_md);
-        let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
-        let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
-        let hash_start = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
-        let hash_nl = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
-        let hash_parsed = blake3::hash(parsed_body.trim().as_bytes())
-            .to_hex()
-            .to_string();
-        let stamp_lower = raw_stamp.to_ascii_lowercase();
-        if !constant_time_eq(hash_start.as_bytes(), stamp_lower.as_bytes())
-            && !constant_time_eq(hash_nl.as_bytes(), stamp_lower.as_bytes())
-            && !constant_time_eq(hash_parsed.as_bytes(), stamp_lower.as_bytes())
-        {
-            return MarkdownAdrVerification::Denied;
-        }
-        if let Some(claimed_bound) = claimed_bound_opt {
-            if claimed_bound.len() != 64 || !claimed_bound.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return MarkdownAdrVerification::Denied;
-            }
-            let expected_bound = adr_frontmatter_signing_digest(fm, &stamp_lower);
-            if !constant_time_eq(
-                claimed_bound.to_ascii_lowercase().as_bytes(),
-                expected_bound.as_bytes(),
-            ) {
-                return MarkdownAdrVerification::Denied;
-            }
-        }
-        Some(stamp_lower)
-    } else {
-        None
-    };
-
-    let Some(reg) = maintainers_opt else {
-        if lock_quorum_floor > 1 || has_any_sig {
-            return MarkdownAdrVerification::Denied;
-        }
-        if has_any_epistemic_frontmatter_field(fm)
-            && (verified_stamp_lower.is_none() || claimed_bound_opt.is_none())
-        {
-            return MarkdownAdrVerification::Denied;
-        }
-        return MarkdownAdrVerification::UnverifiedSolo { has_valid_stamp: verified_stamp_lower.is_some() };
-    };
-    let Some(stamp_lower) = verified_stamp_lower else {
-        return MarkdownAdrVerification::Denied;
-    };
-    if !has_any_sig {
-        return MarkdownAdrVerification::Denied;
-    }
-
-    let frontmatter_globs = if !fm.path_globs.is_empty() {
-        fm.path_globs.clone()
-    } else {
-        raw_frontmatter_yaml
-            .map(extract_path_globs_from_text)
-            .unwrap_or_default()
-    };
-    let target = DecisionScopeTarget {
-        path_globs: &frontmatter_globs,
-        risk_tags: &fm.risk_tags,
-        is_high_risk,
-        is_constitutional,
-    };
-    let bound = adr_frontmatter_signing_digest(fm, &stamp_lower);
-    let audit = verify_adr_signatures_against_policy(
-        reg,
-        uid,
-        &bound,
-        fm.cortex_sig.as_deref(),
-        fm.cortex_signer.as_deref(),
-        &fm.cortex_sigs,
-        &target,
-        lock_quorum_floor,
-        now_iso,
-    );
-    let vetoers_all: Vec<String> = audit.verified_vetoers.into_iter().collect();
-    match audit.verdict {
-        GovernanceVerdict::Approved {
-            effective_policy,
-            verified_approvers,
-        } => MarkdownAdrVerification::Approved {
-            verified_count: verified_approvers.len(),
-            required_quorum: effective_policy.effective_min_quorum,
-            verified_approvers: verified_approvers.into_iter().collect(),
-            verified_vetoers: vetoers_all,
-        },
-        GovernanceVerdict::Vetoed {
-            effective_policy,
-            verified_approvers,
-            verified_vetoers,
-            ..
-        } => MarkdownAdrVerification::Vetoed {
-            vetoers: verified_vetoers.into_iter().collect(),
-            verified_approvers: verified_approvers.len(),
-            required_quorum: effective_policy.effective_min_quorum,
-        },
-        GovernanceVerdict::Denied { .. } => MarkdownAdrVerification::Denied,
-    }
-}
 
 #[derive(Debug, Default)]
 pub(super) struct CollectedMarkdownAdrs {
@@ -209,56 +34,6 @@ pub(super) struct CollectedMarkdownAdrs {
     pub amendment_edges: Vec<PortalEdgeItem>,
     pub policy_lock: Option<PolicyLockfile>,
     pub solo_ledger_verified: bool,
-}
-
-fn record_denied_non_active_meta(
-    raw: &str,
-    parsed_body: &str,
-    raw_frontmatter_yaml: Option<&str>,
-    fm: &cortex_core::MarkdownFrontmatter,
-    uid: &str,
-    non_active_meta: &mut std::collections::BTreeMap<String, NonActivePortalAdrMeta>,
-) {
-    let Some(st) = fm
-        .stamped_blake3
-        .as_deref()
-        .or(fm.cortex_stamp.as_deref())
-        .map(str::trim)
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    else {
-        return;
-    };
-    let (_, raw_body_after_fm) = split_markdown_frontmatter(raw);
-    let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
-    let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
-    let st_low = st.to_ascii_lowercase();
-    let h1 = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
-    let h2 = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
-    let h3 = blake3::hash(parsed_body.trim().as_bytes()).to_hex().to_string();
-    if !constant_time_eq(h1.as_bytes(), st_low.as_bytes())
-        && !constant_time_eq(h2.as_bytes(), st_low.as_bytes())
-        && !constant_time_eq(h3.as_bytes(), st_low.as_bytes())
-    {
-        return;
-    }
-    let fg = if !fm.path_globs.is_empty() {
-        fm.path_globs.clone()
-    } else {
-        raw_frontmatter_yaml
-            .map(extract_path_globs_from_text)
-            .unwrap_or_default()
-    };
-    let is_hr =
-        fm.reversibility.unwrap_or(Reversibility::OneWayDoor) == Reversibility::OneWayDoor;
-    non_active_meta.insert(
-        uid.to_ascii_uppercase(),
-        NonActivePortalAdrMeta {
-            path_globs: fg,
-            risk_tags: fm.risk_tags.clone(),
-            is_high_risk: is_hr,
-            target_bound_digest: adr_frontmatter_signing_digest(fm, &st_low),
-        },
-    );
 }
 
 pub(super) fn collect_markdown_adrs_nofollow(
@@ -391,57 +166,42 @@ pub(super) fn collect_markdown_adrs_nofollow(
                     "markdown".to_string(),
                 )
             }
-            EpistemicStatus::HumanVerified => match verify_markdown_adr_human_verified(
+            EpistemicStatus::HumanVerified => match verify_stamped_adr_readonly(
                 &raw,
                 &uid,
                 &parsed.body,
                 parsed.raw_frontmatter_yaml.as_deref(),
                 &fm,
-                maintainers_opt.as_ref(),
-                policy_lock_opt.as_ref(),
-                &now_iso,
+                &StampedAdrVerifyContext {
+                    maintainers: maintainers_opt.as_ref(),
+                    policy_lock: policy_lock_opt.as_ref(),
+                    now_iso: &now_iso,
+                },
             ) {
-                MarkdownAdrVerification::Approved {
-                    verified_count,
-                    required_quorum,
+                StampedAdrVerificationOutcome::Approved {
+                    stamp,
                     verified_approvers,
                     verified_vetoers,
+                    required_quorum,
+                    path_globs,
+                    is_high_risk,
+                    is_constitutional,
                 } => {
-                    let fg = if !fm.path_globs.is_empty() {
-                        fm.path_globs.clone()
-                    } else {
-                        parsed
-                            .raw_frontmatter_yaml
-                            .as_deref()
-                            .map(extract_path_globs_from_text)
-                            .unwrap_or_default()
-                    };
-                    let is_const = fm.node_type == Some(cortex_core::NodeType::Axiom)
-                        || fm.risk_tags.iter().any(|t| t.eq_ignore_ascii_case("constitutional"));
-                    let is_hr = is_const
-                        || fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
-                            == Reversibility::OneWayDoor;
-                    let bound_opt = fm
-                        .stamped_blake3
-                        .as_deref()
-                        .or(fm.cortex_stamp.as_deref())
-                        .map(str::trim)
-                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .map(|st| adr_frontmatter_signing_digest(&fm, &st.to_ascii_lowercase()));
+                    let verified_count = verified_approvers.len();
                     approved_meta.insert(
                         uid.to_ascii_uppercase(),
                         ApprovedPortalAdrMeta {
                             uid: uid.clone(),
-                            path_globs: fg,
+                            path_globs,
                             risk_tags: fm.risk_tags.clone(),
-                            is_high_risk: is_hr,
-                            is_constitutional: is_const,
+                            is_high_risk,
+                            is_constitutional,
                             verified_approvers,
                             verified_vetoers,
                             amends: fm.amends.clone(),
                             depends_on: fm.depends_on.clone(),
                             supersedes: fm.supersedes.clone(),
-                            target_bound_digest: bound_opt,
+                            target_bound_digest: Some(stamp.bound_digest),
                         },
                     );
                     (
@@ -450,54 +210,37 @@ pub(super) fn collect_markdown_adrs_nofollow(
                         format!("markdown ({verified_count}/{required_quorum} sigs verified)"),
                     )
                 }
-                MarkdownAdrVerification::Vetoed {
-                    vetoers,
+                StampedAdrVerificationOutcome::Vetoed {
+                    stamp,
                     verified_approvers,
+                    verified_vetoers,
                     required_quorum,
+                    path_globs,
+                    is_high_risk,
+                    ..
                 } => {
-                    if let Some(st) = fm
-                        .stamped_blake3
-                        .as_deref()
-                        .or(fm.cortex_stamp.as_deref())
-                        .map(str::trim)
-                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    {
-                        let fg = if !fm.path_globs.is_empty() {
-                            fm.path_globs.clone()
-                        } else {
-                            parsed
-                                .raw_frontmatter_yaml
-                                .as_deref()
-                                .map(extract_path_globs_from_text)
-                                .unwrap_or_default()
-                        };
-                        let is_hr = fm.reversibility.unwrap_or(Reversibility::OneWayDoor)
-                            == Reversibility::OneWayDoor;
-                        non_active_meta.insert(
-                            uid.to_ascii_uppercase(),
-                            NonActivePortalAdrMeta {
-                                path_globs: fg,
-                                risk_tags: fm.risk_tags.clone(),
-                                is_high_risk: is_hr,
-                                target_bound_digest: adr_frontmatter_signing_digest(
-                                    &fm,
-                                    &st.to_ascii_lowercase(),
-                                ),
-                            },
-                        );
-                    }
+                    non_active_meta.insert(
+                        uid.to_ascii_uppercase(),
+                        NonActivePortalAdrMeta {
+                            path_globs,
+                            risk_tags: fm.risk_tags.clone(),
+                            is_high_risk,
+                            target_bound_digest: stamp.bound_digest,
+                        },
+                    );
                     blocked_uids.insert(uid.clone());
                     (
                         "VETOED".to_string(),
                         "VETOED".to_string(),
                         format!(
-                            "markdown (vetoed by {}; {verified_approvers}/{required_quorum} sigs)",
-                            vetoers.join(", ")
+                            "markdown (vetoed by {}; {}/{required_quorum} sigs)",
+                            verified_vetoers.join(", "),
+                            verified_approvers.len()
                         ),
                     )
                 }
-                MarkdownAdrVerification::UnverifiedSolo { has_valid_stamp } => {
-                    if !has_valid_stamp || !is_docs_adr {
+                StampedAdrVerificationOutcome::UnverifiedSolo { stamp, .. } => {
+                    if stamp.is_none() || !is_docs_adr {
                         continue;
                     }
                     (
@@ -506,15 +249,23 @@ pub(super) fn collect_markdown_adrs_nofollow(
                         "markdown (unverified solo stamp)".to_string(),
                     )
                 }
-                MarkdownAdrVerification::Denied => {
-                    record_denied_non_active_meta(
-                        &raw,
-                        &parsed.body,
-                        parsed.raw_frontmatter_yaml.as_deref(),
-                        &fm,
-                        &uid,
-                        &mut non_active_meta,
-                    );
+                StampedAdrVerificationOutcome::Denied {
+                    verified_stamp,
+                    path_globs,
+                    is_high_risk,
+                    ..
+                } => {
+                    if let Some(stamp) = verified_stamp {
+                        non_active_meta.insert(
+                            uid.to_ascii_uppercase(),
+                            NonActivePortalAdrMeta {
+                                path_globs,
+                                risk_tags: fm.risk_tags.clone(),
+                                is_high_risk,
+                                target_bound_digest: stamp.bound_digest,
+                            },
+                        );
+                    }
                     blocked_uids.insert(uid);
                     continue;
                 }

@@ -55,10 +55,10 @@ pub(super) fn is_boilerplate_adr_bullet(trimmed: &str) -> bool {
 }
 
 pub(super) fn is_decision_heading(trimmed: &str) -> bool {
-    if !trimmed.starts_with("## ") {
+    let Some((2, heading)) = crate::adr_frontmatter_lint::parse_atx_heading(trimmed) else {
         return false;
-    }
-    let title = trimmed[3..].trim().to_ascii_lowercase();
+    };
+    let title = heading.to_ascii_lowercase();
     title == "decision"
         || title.starts_with("decision ")
         || title.starts_with("decision:")

@@ -145,6 +145,19 @@ pub fn resolve_rule_enforces(
     }
 }
 
+/// Return `true` iff a YAML mapping mixes a non-null `rules:` wrapper key with standalone rule
+/// fields (`rule:`, `language:`, or `type: scip_path_assertion`), which would create a parser
+/// differential between wrapper-unwrapping loaders and direct `ast-grep-config` compilation.
+pub fn is_hybrid_rules_wrapper_mapping(map: &serde_yaml::Mapping) -> bool {
+    let has_non_null_rules = map
+        .get(serde_yaml::Value::String("rules".to_string()))
+        .is_some_and(|v| !v.is_null());
+    has_non_null_rules
+        && (map.contains_key(serde_yaml::Value::String("rule".to_string()))
+            || map.contains_key(serde_yaml::Value::String("language".to_string()))
+            || crate::yaml_rule_severity::is_scip_path_assertion_mapping(map))
+}
+
 /// Unwrap either a single YAML rule mapping or a wrapper mapping containing `rules: [...]`,
 /// validating wrapper-level and per-rule `enforces:` fail-closed (including empty `rules: []`).
 pub fn collect_yaml_rule_entries_with_enforces<'a>(
@@ -157,6 +170,11 @@ pub fn collect_yaml_rule_entries_with_enforces<'a>(
     let Some(map) = val.as_mapping() else {
         return Ok(Vec::new());
     };
+    if is_hybrid_rules_wrapper_mapping(map) {
+        return Err(format!(
+            "ambiguous policy YAML `{source_hint}` cannot mix wrapper `rules:` with standalone `rule`/`language`/`type: scip_path_assertion` fields"
+        ));
+    }
     if let Some(rules_val) = map.get(serde_yaml::Value::String("rules".to_string()))
         && !rules_val.is_null()
     {
@@ -209,10 +227,19 @@ pub fn prepare_ast_grep_yaml_from_str(
         let mut val = serde_yaml::Value::deserialize(doc_res)
             .map_err(|e| format!("YAML syntax error in `{source_hint}`: {e}"))?;
         let _ = collect_yaml_rule_entries_with_enforces(&val, source_hint)?;
-        if let Some(map) = val.as_mapping_mut()
-            && !map.contains_key(serde_yaml::Value::String("rules".to_string()))
-        {
-            strip_cortex_keys_for_ast_grep(map);
+        if let Some(map) = val.as_mapping_mut() {
+            let rules_key = serde_yaml::Value::String("rules".to_string());
+            let strip_standalone = match map.get(&rules_key) {
+                None => true,
+                Some(serde_yaml::Value::Null) => {
+                    map.remove(&rules_key);
+                    true
+                }
+                Some(_) => false,
+            };
+            if strip_standalone {
+                strip_cortex_keys_for_ast_grep(map);
+            }
         }
         if !val.is_null() {
             let chunk = serde_yaml::to_string(&val)
@@ -222,4 +249,88 @@ pub fn prepare_ast_grep_yaml_from_str(
         }
     }
     Ok((serialized_chunks.join("\n---\n"), sanitized_docs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_ast_grep_yaml_strips_null_rules_and_cortex_keys_while_preserving_rules_sequence() {
+        let standalone_yaml = "\
+id: R-STANDALONE
+language: Rust
+rules: null
+enforces:
+  - ADR-0001
+sensitivity: public
+severity: null
+message: standalone rule
+rule:
+  pattern: bad_call()
+";
+        let (rendered, docs) = prepare_ast_grep_yaml_from_str(standalone_yaml, "standalone.yml")
+            .expect("prepare standalone");
+        assert_eq!(docs.len(), 1);
+        let map = docs[0].as_mapping().expect("standalone mapping");
+        for removed in ["rules", "enforces", "sensitivity", "severity"] {
+            assert!(
+                !map.contains_key(serde_yaml::Value::String(removed.to_string())),
+                "key `{removed}` must be stripped from standalone rule: {rendered}"
+            );
+        }
+        assert_eq!(
+            map.get(serde_yaml::Value::String("id".to_string()))
+                .and_then(serde_yaml::Value::as_str),
+            Some("R-STANDALONE")
+        );
+        assert!(!rendered.contains("rules:"), "{rendered}");
+        assert!(!rendered.contains("enforces:"), "{rendered}");
+        assert!(!rendered.contains("sensitivity:"), "{rendered}");
+        assert!(!rendered.contains("severity:"), "{rendered}");
+
+        let wrapper_yaml = "\
+enforces:
+  - ADR-0001
+rules:
+  - id: R-WRAPPED
+    language: Rust
+    severity: error
+    message: wrapped rule
+    rule:
+      pattern: wrapped_call()
+";
+        let (wrapper_rendered, wrapper_docs) =
+            prepare_ast_grep_yaml_from_str(wrapper_yaml, "wrapper.yml").expect("prepare wrapper");
+        assert_eq!(wrapper_docs.len(), 1);
+        let wmap = wrapper_docs[0].as_mapping().expect("wrapper mapping");
+        let seq = wmap
+            .get(serde_yaml::Value::String("rules".to_string()))
+            .and_then(serde_yaml::Value::as_sequence)
+            .expect("wrapper rules sequence must be preserved");
+        assert_eq!(seq.len(), 1);
+        assert_eq!(
+            seq[0]
+                .as_mapping()
+                .and_then(|m| m.get(serde_yaml::Value::String("id".to_string())))
+                .and_then(serde_yaml::Value::as_str),
+            Some("R-WRAPPED")
+        );
+        assert!(wrapper_rendered.contains("rules:"), "{wrapper_rendered}");
+
+        let hybrid_yaml = "\
+id: R-OUTER
+language: Rust
+rule:
+  pattern: safe()
+rules:
+  - id: R-INNER
+    language: Rust
+    rule:
+      pattern: evil()
+";
+        let err = prepare_ast_grep_yaml_from_str(hybrid_yaml, "hybrid.yml")
+            .expect_err("hybrid standalone + rules wrapper must fail closed");
+        assert!(err.contains("cannot mix wrapper `rules:`"), "{err}");
+    }
 }

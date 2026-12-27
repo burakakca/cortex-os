@@ -260,7 +260,7 @@ Every local mutating governance command (`cortex approve`, `cortex reject`, `cor
 
 ## 8. Governing ADRs & Related SSOT Guides
 
-- **Governing Architecture Decision Records:** Complete index of all sealed `ADR-0001..ADR-20261222-9807F7` records lives in [Sealed Architecture Decision Records](./README.md#sealed-architecture-decision-records).
+- **Governing Architecture Decision Records:** Complete index of all sealed `ADR-0001..ADR-20261226-029805` records lives in [Sealed Architecture Decision Records](./README.md#sealed-architecture-decision-records).
 - **Org Governance, `policy.lock.json` v1.3 (`15` Controls & Ratchet) & `ADR-0004` RBAC:** See [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) (including `parent_controls_floor`, glob-subsumption ratchet, raw-JSON anti-smuggling, and mandatory `CORTEX_CI_IMAGE` rollout order).
 - **CLI Subcommands, Flags & Environment Variables (`cortex policy`, `cortex grant`, `--restart-service`, `CORTEX_EMBEDDER`):** See [Features & CLI Reference](./features-and-cli-guide.md).
 - **6-Harness Layouts, Runtime Allowlists, OS Sandboxes & `DOC-01..DOC-14` Matrix:** See [Integrations & Isolation](./integrations-and-isolation.md).

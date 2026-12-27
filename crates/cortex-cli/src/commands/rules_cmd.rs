@@ -307,10 +307,19 @@ fn lint_rule_yaml_file(
             errors.push(format!("{label}: top-level YAML document must be a mapping"));
             continue;
         };
-        if let Some(seq) = map
-            .get(serde_yaml::Value::String("rules".to_string()))
-            .and_then(serde_yaml::Value::as_sequence)
+        if cortex_core::yaml_rule_severity::is_hybrid_rules_wrapper_mapping(map) {
+            errors.push(format!(
+                "{label}: ambiguous policy YAML cannot mix wrapper `rules:` with standalone `rule`/`language`/`type: scip_path_assertion` fields"
+            ));
+            continue;
+        }
+        if let Some(rules_val) = map.get(serde_yaml::Value::String("rules".to_string()))
+            && !rules_val.is_null()
         {
+            let Some(seq) = rules_val.as_sequence() else {
+                errors.push(format!("{label}: `rules` must be a YAML sequence"));
+                continue;
+            };
             let wrapper_enforces =
                 match cortex_core::yaml_rule_severity::parse_rule_enforces_field(map, label) {
                     Ok(v) => v,

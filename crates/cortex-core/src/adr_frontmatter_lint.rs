@@ -558,7 +558,7 @@ fn fence_marker(trimmed: &str) -> Option<(u8, usize)> {
     Some((first, len))
 }
 
-fn parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
+pub(crate) fn parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
         return None;

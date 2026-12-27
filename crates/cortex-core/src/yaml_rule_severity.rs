@@ -10,8 +10,8 @@ pub mod inventory;
 pub use enforces::{
     MAX_RULE_ENFORCES_UIDS, RuleEnforcementTier, classify_rule_enforcement_tier,
     collect_yaml_rule_entries_with_enforces, effective_rule_severity_with_lock,
-    parse_rule_enforces_field, prepare_ast_grep_yaml_from_str, resolve_rule_enforces,
-    rule_enforcement_severity_rank, strip_cortex_keys_for_ast_grep,
+    is_hybrid_rules_wrapper_mapping, parse_rule_enforces_field, prepare_ast_grep_yaml_from_str,
+    resolve_rule_enforces, rule_enforcement_severity_rank, strip_cortex_keys_for_ast_grep,
 };
 pub use inventory::{
     MAX_RULE_INVENTORY_FILE_BYTES, MAX_RULE_INVENTORY_FILES_CAP, MAX_RULE_INVENTORY_WALK_DEPTH,
@@ -58,7 +58,8 @@ pub fn effective_yaml_rule_severity(map: &serde_yaml::Mapping) -> String {
     }
 }
 
-/// Unwrap either a single YAML rule mapping or a wrapper mapping containing `rules: [...]`.
+/// Unwrap either a single YAML rule mapping or a wrapper mapping containing `rules: [...]`,
+/// failing closed on hybrid wrapper/standalone mappings or non-sequence non-null `rules:`.
 pub fn collect_yaml_rule_mappings<'a>(
     val: &'a serde_yaml::Value,
     source_hint: &str,
@@ -69,10 +70,19 @@ pub fn collect_yaml_rule_mappings<'a>(
     let Some(map) = val.as_mapping() else {
         return Ok(Vec::new());
     };
-    if let Some(seq) = map
-        .get(serde_yaml::Value::String("rules".to_string()))
-        .and_then(serde_yaml::Value::as_sequence)
+    if is_hybrid_rules_wrapper_mapping(map) {
+        return Err(format!(
+            "ambiguous policy YAML `{source_hint}` cannot mix wrapper `rules:` with standalone `rule`/`language`/`type: scip_path_assertion` fields"
+        ));
+    }
+    if let Some(rules_val) = map.get(serde_yaml::Value::String("rules".to_string()))
+        && !rules_val.is_null()
     {
+        let Some(seq) = rules_val.as_sequence() else {
+            return Err(format!(
+                "`rules` in `{source_hint}` must be a YAML sequence"
+            ));
+        };
         let mut out = Vec::with_capacity(seq.len());
         for item in seq {
             let Some(sub) = item.as_mapping() else {
@@ -211,5 +221,11 @@ severity: Warning
                 ("R-AST-2".to_string(), "warning".to_string()),
             ]
         );
+
+        let hybrid = "id: OUTER\nlanguage: Rust\nrule:\n  pattern: a()\nrules:\n  - id: INNER\n    language: Rust\n";
+        assert!(extract_yaml_rule_severities_from_str(hybrid, "hybrid.yml").is_err());
+
+        let bad_rules = "id: BAD\nrules: not_a_seq\n";
+        assert!(extract_yaml_rule_severities_from_str(bad_rules, "bad.yml").is_err());
     }
 }

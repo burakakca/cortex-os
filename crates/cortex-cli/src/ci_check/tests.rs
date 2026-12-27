@@ -1883,3 +1883,245 @@ fn df314_46_pr_diff_head_tree_and_policy_dir_keep_strict_base_rule_isolation() {
 
     let _ = fs::remove_dir_all(&base_tmp);
 }
+
+fn init_git_batch_md_test_repo(tag: &str) -> std::path::PathBuf {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir().join(format!(
+        "cortex-git-batch-md-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "ci-test@cortex.local"][..],
+        &["config", "user.name", "CI Test"][..],
+    ] {
+        let out = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    dir
+}
+
+fn run_git_batch_md_cmd(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn commit_git_batch_md_all(dir: &Path) {
+    run_git_batch_md_cmd(dir, &["add", "-A"]);
+    run_git_batch_md_cmd(dir, &["commit", "-q", "-m", "snap"]);
+}
+
+fn assert_markdown_dir_tamper_in_both_modes(dir: &Path, context: &str) {
+    use crate::exit_codes::POLICY_TAMPER_DETECTED;
+
+    for scoped in [false, true] {
+        let mut reader = if scoped {
+            GitBatchBlobReader::new_scoped(dir)
+        } else {
+            GitBatchBlobReader::new(dir)
+        };
+        let (code, msg) = reader
+            .list_markdown_files_in_dir("HEAD", "docs/adr")
+            .expect_err(context);
+        assert_eq!(code, POLICY_TAMPER_DETECTED);
+        assert!(msg.contains("POLICY_TAMPER_DETECTED"), "{msg}");
+    }
+}
+
+#[test]
+fn git_batch_list_markdown_files_hardens_ancestors_entries_and_extension() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Empty dir_rel returns Ok(empty) without error, and dotless `docs/adr/md` is skipped.
+    {
+        let dir = init_git_batch_md_test_repo("ext");
+        fs::create_dir_all(dir.join("docs/adr/nested")).unwrap();
+        fs::write(dir.join("docs/adr/0001-arch.md"), "# ADR 1\n").unwrap();
+        fs::write(dir.join("docs/adr/0002-UPPER.MD"), "# ADR 2\n").unwrap();
+        fs::write(dir.join("docs/adr/md"), "not markdown\n").unwrap();
+        fs::write(dir.join("docs/adr/nested/md"), "still not markdown\n").unwrap();
+        fs::write(dir.join("docs/adr/README.txt"), "text\n").unwrap();
+        commit_git_batch_md_all(&dir);
+
+        for scoped in [false, true] {
+            let mut reader = if scoped {
+                GitBatchBlobReader::new_scoped(&dir)
+            } else {
+                GitBatchBlobReader::new(&dir)
+            };
+            assert!(reader.list_markdown_files_in_dir("HEAD", "").unwrap().is_empty());
+            assert!(reader.list_markdown_files_in_dir("HEAD", "///").unwrap().is_empty());
+            let listed = reader
+                .list_markdown_files_in_dir("HEAD", "docs/adr")
+                .expect("valid markdown dir must succeed");
+            assert_eq!(
+                listed,
+                vec![
+                    "docs/adr/0001-arch.md".to_string(),
+                    "docs/adr/0002-UPPER.MD".to_string(),
+                ]
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Ancestor `120000` symlink at `docs` and at `docs/adr` both fail closed.
+    {
+        let dir = init_git_batch_md_test_repo("anc-sym-docs");
+        fs::create_dir_all(dir.join("outside/adr")).unwrap();
+        fs::write(dir.join("outside/adr/0001.md"), "# outside\n").unwrap();
+        symlink("outside", dir.join("docs")).unwrap();
+        commit_git_batch_md_all(&dir);
+        assert_markdown_dir_tamper_in_both_modes(&dir, "symlinked docs ancestor must fail closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    {
+        let dir = init_git_batch_md_test_repo("anc-sym-adr");
+        fs::create_dir_all(dir.join("outside")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("outside/0001.md"), "# outside\n").unwrap();
+        symlink("../outside", dir.join("docs/adr")).unwrap();
+        commit_git_batch_md_all(&dir);
+        assert_markdown_dir_tamper_in_both_modes(&dir, "symlinked docs/adr ancestor must fail closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 3. Non-directory ancestor (`100644` regular file and `160000` gitlink) fails closed.
+    {
+        let dir = init_git_batch_md_test_repo("anc-file");
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/adr"), "regular file occupying dir path\n").unwrap();
+        commit_git_batch_md_all(&dir);
+        assert_markdown_dir_tamper_in_both_modes(&dir, "regular file occupying docs/adr must fail closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    {
+        let dir = init_git_batch_md_test_repo("anc-gitlink");
+        fs::write(dir.join("README.md"), "# root\n").unwrap();
+        commit_git_batch_md_all(&dir);
+        let head_oid = run_git_batch_md_cmd(&dir, &["rev-parse", "HEAD"]);
+        run_git_batch_md_cmd(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head_oid},docs/adr"),
+            ],
+        );
+        run_git_batch_md_cmd(&dir, &["commit", "-q", "-m", "add ancestor gitlink"]);
+        assert_markdown_dir_tamper_in_both_modes(&dir, "gitlink ancestor at docs/adr must fail closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 4. Entry `120000` symlink and `160000` gitlink inside `docs/adr` fail closed.
+    {
+        let dir = init_git_batch_md_test_repo("entry-sym");
+        fs::create_dir_all(dir.join("docs/adr")).unwrap();
+        fs::write(dir.join("outside.md"), "# outside\n").unwrap();
+        symlink("../../outside.md", dir.join("docs/adr/linked.md")).unwrap();
+        commit_git_batch_md_all(&dir);
+        assert_markdown_dir_tamper_in_both_modes(&dir, "symlinked entry under docs/adr must fail closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    {
+        let dir = init_git_batch_md_test_repo("entry-gitlink");
+        fs::create_dir_all(dir.join("docs/adr")).unwrap();
+        fs::write(dir.join("docs/adr/0001.md"), "# ADR 1\n").unwrap();
+        commit_git_batch_md_all(&dir);
+        let head_oid = run_git_batch_md_cmd(&dir, &["rev-parse", "HEAD"]);
+        run_git_batch_md_cmd(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head_oid},docs/adr/submod"),
+            ],
+        );
+        run_git_batch_md_cmd(&dir, &["commit", "-q", "-m", "add child gitlink"]);
+        assert_markdown_dir_tamper_in_both_modes(&dir, "gitlink entry under docs/adr must fail closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn git_batch_list_markdown_files_enforces_depth_and_entry_caps() {
+    use crate::exit_codes::POLICY_TAMPER_DETECTED;
+    use cortex_core::ast_synthesis::{MAX_POLICY_DIR_DEPTH, MAX_RULES_FILES_CAP};
+
+    // 1. Recursion depth == MAX_POLICY_DIR_DEPTH passes; MAX_POLICY_DIR_DEPTH + 1 fails closed.
+    {
+        let dir = init_git_batch_md_test_repo("depth");
+        let mut d_ok = dir.join("docs/adr");
+        for i in 1..=MAX_POLICY_DIR_DEPTH {
+            d_ok.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&d_ok).unwrap();
+        fs::write(d_ok.join("ok.md"), "# ok\n").unwrap();
+        commit_git_batch_md_all(&dir);
+
+        let mut reader = GitBatchBlobReader::new(&dir);
+        let listed = reader
+            .list_markdown_files_in_dir("HEAD", "docs/adr")
+            .expect("depth == MAX_POLICY_DIR_DEPTH must succeed");
+        assert_eq!(listed.len(), 1);
+
+        let d_too_deep = d_ok.join("d_extra");
+        fs::create_dir_all(&d_too_deep).unwrap();
+        fs::write(d_too_deep.join("too_deep.md"), "# deep\n").unwrap();
+        commit_git_batch_md_all(&dir);
+
+        let mut reader2 = GitBatchBlobReader::new(&dir);
+        let (code, msg) = reader2
+            .list_markdown_files_in_dir("HEAD", "docs/adr")
+            .expect_err("depth == MAX_POLICY_DIR_DEPTH + 1 must fail closed");
+        assert_eq!(code, POLICY_TAMPER_DETECTED);
+        assert!(msg.contains("POLICY_TAMPER_DETECTED"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Entry cap == MAX_RULES_FILES_CAP passes; MAX_RULES_FILES_CAP + 1 fails closed.
+    {
+        let dir = init_git_batch_md_test_repo("cap512");
+        let adr_dir = dir.join("docs/adr");
+        fs::create_dir_all(&adr_dir).unwrap();
+        for i in 0..MAX_RULES_FILES_CAP {
+            fs::write(adr_dir.join(format!("adr_{i:04}.md")), format!("# ADR {i}\n")).unwrap();
+        }
+        commit_git_batch_md_all(&dir);
+
+        let mut reader = GitBatchBlobReader::new(&dir);
+        let listed = reader
+            .list_markdown_files_in_dir("HEAD", "docs/adr")
+            .expect("MAX_RULES_FILES_CAP markdown files must succeed");
+        assert_eq!(listed.len(), MAX_RULES_FILES_CAP);
+
+        fs::write(adr_dir.join("adr_overflow.md"), "# overflow\n").unwrap();
+        commit_git_batch_md_all(&dir);
+
+        let mut reader2 = GitBatchBlobReader::new(&dir);
+        let (code, msg) = reader2
+            .list_markdown_files_in_dir("HEAD", "docs/adr")
+            .expect_err("MAX_RULES_FILES_CAP + 1 markdown files must fail closed");
+        assert_eq!(code, POLICY_TAMPER_DETECTED);
+        assert!(msg.contains("POLICY_TAMPER_DETECTED"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

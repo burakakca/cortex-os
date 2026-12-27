@@ -149,6 +149,7 @@ fn is_historical_amendment_to_evolved_target(
 pub(crate) fn check_dangling_links(
     parsed_adrs: &[ParsedLocalAdr],
     visible_docs_adr_uids: &HashSet<String>,
+    superseded_on_disk: &HashSet<String>,
     ledger_deprecated_visible_meta: &HashMap<String, LedgerDeprecatedMeta>,
     ledger_superseded_by: &[(String, String, String)],
     ws_ctx: &WorkspaceContext,
@@ -338,7 +339,9 @@ pub(crate) fn check_dangling_links(
     check_depends_on_links_and_cycles(
         parsed_adrs,
         visible_docs_adr_uids,
+        &sealed_visible_docs_uids,
         &unsealed_or_broken_docs_uids,
+        superseded_on_disk,
         ledger_deprecated_visible_meta,
         ws_ctx,
         db_outcome,
@@ -358,7 +361,9 @@ pub(crate) fn check_dangling_links(
 fn check_depends_on_links_and_cycles(
     parsed_adrs: &[ParsedLocalAdr],
     visible_docs_adr_uids: &HashSet<String>,
+    sealed_visible_docs_uids: &HashSet<String>,
     unsealed_or_broken_docs_uids: &HashSet<String>,
+    superseded_on_disk: &HashSet<String>,
     ledger_deprecated_visible_meta: &HashMap<String, LedgerDeprecatedMeta>,
     ws_ctx: &WorkspaceContext,
     db_outcome: &DbSyncOutcome,
@@ -417,10 +422,12 @@ fn check_depends_on_links_and_cycles(
                 });
                 continue;
             }
-            if !adr.is_retired
-                && (ledger_deprecated_visible_meta.contains_key(&target_up)
-                    || db_outcome.deprecated_or_archived_uids.contains(&target_up))
-            {
+            let is_visible_retired = ledger_deprecated_visible_meta.contains_key(&target_up)
+                || db_outcome.deprecated_or_archived_uids.contains(&target_up)
+                || (superseded_on_disk.contains(&target_up)
+                    && (visible_docs_adr_uids.contains(&target_up)
+                        || db_outcome.known_db_uids.contains(&target_up)));
+            if !adr.is_retired && is_visible_retired {
                 findings.push(AdrHealthFinding {
                     code: CODE_ADR_DANGLING_LINK.to_string(),
                     severity: AdrHealthSeverity::Warning,
@@ -431,7 +438,12 @@ fn check_depends_on_links_and_cycles(
                 });
                 continue;
             }
-            if !adr.is_retired && unsealed_or_broken_docs_uids.contains(&target_up) {
+            let is_unadopted_pack = ws_ctx.external_decision_uids.contains(&target_up)
+                && !sealed_visible_docs_uids.contains(&target_up)
+                && !db_outcome.eligible_depends_on_db_uids.contains(&target_up);
+            if !adr.is_retired
+                && (unsealed_or_broken_docs_uids.contains(&target_up) || is_unadopted_pack)
+            {
                 findings.push(AdrHealthFinding {
                     code: CODE_ADR_DANGLING_LINK.to_string(),
                     severity: AdrHealthSeverity::Warning,
@@ -445,9 +457,11 @@ fn check_depends_on_links_and_cycles(
                 continue;
             }
             let exists = visible_docs_adr_uids.contains(&target_up)
-                || ws_ctx.external_decision_uids.contains(&target_up)
                 || ws_ctx.constitution_axiom_ids.contains(&target_up)
-                || db_outcome.eligible_depends_on_db_uids.contains(&target_up);
+                || db_outcome.eligible_depends_on_db_uids.contains(&target_up)
+                || (adr.is_retired
+                    && (ws_ctx.external_decision_uids.contains(&target_up)
+                        || db_outcome.known_db_uids.contains(&target_up)));
             if !exists {
                 if db_outcome.known_db_uids.contains(&target_up) {
                     findings.push(AdrHealthFinding {

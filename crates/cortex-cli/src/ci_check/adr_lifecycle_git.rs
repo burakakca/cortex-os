@@ -9,13 +9,9 @@ use cortex_core::adr_lifecycle::{
     ADR_LIFECYCLE_LEDGER_REL_PATH, AdrLifecycleLedger, MAX_ADR_LIFECYCLE_LEDGER_BYTES,
     parse_and_validate_adr_lifecycle_ledger,
 };
-use cortex_core::ipc_auth::constant_time_eq;
+use cortex_core::adr_verify::{resolve_adr_scope_path_globs, verify_adr_stamp_and_bound};
 use cortex_core::maintainers::{MaintainersRegistry, SignatureDecision, verify_adr_veto_sshsig};
-use cortex_core::md_sync::{
-    MarkdownFrontmatter, adr_frontmatter_signing_digest, parse_markdown_adr,
-    raw_body_after_frontmatter,
-};
-use cortex_core::path_globs::extract_path_globs_from_text;
+use cortex_core::md_sync::{MarkdownFrontmatter, parse_markdown_adr};
 use cortex_core::schema::{EpistemicStatus, NodeType, Reversibility};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -53,77 +49,11 @@ fn parse_ci_target_adr(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| derive_canonical_adr_fallback_uid(Path::new(rel_path)));
-    let path_globs = if !fm.path_globs.is_empty() {
-        fm.path_globs.clone()
-    } else {
-        parsed
-            .raw_frontmatter_yaml
-            .as_deref()
-            .map(extract_path_globs_from_text)
-            .unwrap_or_default()
-    };
-
-    let sb = fm
-        .stamped_blake3
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cs = fm
-        .cortex_stamp
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let conflict = matches!(
-        (sb, cs),
-        (Some(a), Some(b))
-            if !constant_time_eq(
-                a.to_ascii_lowercase().as_bytes(),
-                b.to_ascii_lowercase().as_bytes()
-            )
-    );
-    let bound_digest = if conflict {
-        None
-    } else if let Some(stamp_hex) = sb.or(cs) {
-        if stamp_hex.len() == 64 && stamp_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let stamp_lower = stamp_hex.to_ascii_lowercase();
-            let raw_after = raw_body_after_frontmatter(raw).trim_start_matches(['\r', '\n']);
-            let raw_stripped = raw_after.trim_end_matches(['\r', '\n']);
-            let ok = [
-                blake3::hash(raw_after.as_bytes()).to_hex().to_string(),
-                blake3::hash(raw_stripped.as_bytes()).to_hex().to_string(),
-                blake3::hash(parsed.body.trim().as_bytes())
-                    .to_hex()
-                    .to_string(),
-            ]
-            .iter()
-            .any(|h| constant_time_eq(h.as_bytes(), stamp_lower.as_bytes()));
-            if ok {
-                let expected = adr_frontmatter_signing_digest(&fm, &stamp_lower);
-                if let Some(claimed) = fm
-                    .cortex_bound_blake3
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    (claimed.len() == 64
-                        && claimed.bytes().all(|b| b.is_ascii_hexdigit())
-                        && constant_time_eq(
-                            claimed.to_ascii_lowercase().as_bytes(),
-                            expected.as_bytes(),
-                        ))
-                    .then_some(expected)
-                } else {
-                    Some(expected)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let path_globs =
+        resolve_adr_scope_path_globs(&fm, parsed.raw_frontmatter_yaml.as_deref());
+    let bound_digest = verify_adr_stamp_and_bound(raw, &parsed.body, &fm)
+        .ok()
+        .map(|v| v.bound_digest);
 
     let up = uid.to_ascii_uppercase();
     let is_constitutional = fm.epistemic_status == Some(EpistemicStatus::Constitutional)

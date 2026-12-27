@@ -1239,3 +1239,186 @@ fn stats_tokens_and_gc_cli_impl_work() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn uds_overview_matches_scoped_rules_inventory_parity() {
+    let root = make_temp_dir("uds_overview_rules_parity");
+    let (ws, _cortex_db, engine) = setup_workspace_and_engine(&root);
+    let _events = EventsStore::open(&root.join("events.sqlite")).expect("open temp events.sqlite");
+
+    // Seed mixed-visibility rules alongside `no_eval.yml` (which omits metadata and defaults local_only).
+    fs::write(
+        ws.join(".cortex/rules/shareable_verified.yml"),
+        "id: SHAREABLE-VERIFIED\nsensitivity: shareable\nepistemic_status: HUMAN_VERIFIED\nmessage: shareable verified\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/local_verified.yml"),
+        "id: LOCAL-VERIFIED\nsensitivity: local_only\nepistemic_status: HUMAN_VERIFIED\nmessage: local only\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/shareable_provisional.yml"),
+        "id: SHAREABLE-PROVISIONAL\nsensitivity: shareable\nepistemic_status: PROVISIONAL\nmessage: provisional\n",
+    )
+    .unwrap();
+
+    // Daemon UDS `handle_admin_overview` matches `handle_admin_rules` for both egress modes.
+    let daemon_state = DaemonState::with_cortex_engine(DaemonConfig::default(), Arc::clone(&engine));
+    let self_pid = Some(std::process::id());
+    let cloud_session = AuthenticatedSession {
+        canonical_workspace_root: ws.clone(),
+        bound_namespace: "proj:test".to_string(),
+        effective_egress_mode: "cloud_llm",
+        origin_trace_id: None,
+        peer_pid: self_pid,
+        peer_privilege_verified: true,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
+    };
+    let local_session = AuthenticatedSession {
+        canonical_workspace_root: ws.clone(),
+        bound_namespace: "proj:test".to_string(),
+        effective_egress_mode: "strictly_local",
+        origin_trace_id: None,
+        peer_pid: self_pid,
+        peer_privilege_verified: true,
+        peer_tier: cortex_cli::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
+    };
+
+    let uds_cloud_rules = handle_admin_rules(&daemon_state, &cloud_session).expect("uds cloud rules");
+    let uds_cloud_ov =
+        handle_admin_overview(&daemon_state, &cloud_session).expect("uds cloud overview");
+    assert_eq!(uds_cloud_rules.len(), 1);
+    assert_eq!(uds_cloud_rules[0].id, "SHAREABLE-VERIFIED");
+    assert_eq!(uds_cloud_ov.rules_count, uds_cloud_rules.len());
+
+    let uds_local_rules = handle_admin_rules(&daemon_state, &local_session).expect("uds local rules");
+    let uds_local_ov =
+        handle_admin_overview(&daemon_state, &local_session).expect("uds local overview");
+    assert_eq!(uds_local_rules.len(), 4);
+    assert_eq!(uds_local_ov.rules_count, uds_local_rules.len());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn http_overview_matches_scoped_rules_inventory_parity() {
+    use cortex_admin::{AdminOverviewSnapshot, AdminRuleItem};
+    use std::os::unix::fs::symlink;
+
+    let root = make_temp_dir("http_overview_rules_parity");
+    let (ws, cortex_db, engine) = setup_workspace_and_engine(&root);
+
+    // Seed mixed-visibility rules alongside `no_eval.yml` (which omits metadata and defaults local_only).
+    fs::write(
+        ws.join(".cortex/rules/shareable_verified.yml"),
+        "id: SHAREABLE-VERIFIED\nsensitivity: shareable\nepistemic_status: HUMAN_VERIFIED\nmessage: shareable verified\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/local_verified.yml"),
+        "id: LOCAL-VERIFIED\nsensitivity: local_only\nepistemic_status: HUMAN_VERIFIED\nmessage: local only\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cortex/rules/shareable_provisional.yml"),
+        "id: SHAREABLE-PROVISIONAL\nsensitivity: shareable\nepistemic_status: PROVISIONAL\nmessage: provisional\n",
+    )
+    .unwrap();
+
+    // HTTP `GET /api/overview` matches `GET /api/rules` for both `local_endpoint_verified` modes.
+    let rt = build_tokio_runtime(2).expect("tokio rt");
+    let backend = Arc::new(CortexCoreBackend::new(Arc::clone(&engine)));
+
+    rt.block_on(async {
+        for (local_verified, expected_count) in [(false, 1usize), (true, 4usize)] {
+            let handle = start_ui_server(
+                UiServerConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                    cortex_db_path: cortex_db.clone(),
+                    events_db_path: None,
+                    workspace_root: ws.clone(),
+                    webauthn_store_path: None,
+                    authorized_namespace: Some("proj:test".to_string()),
+                    local_endpoint_verified: local_verified,
+                },
+                Some(Arc::clone(&backend)),
+            )
+            .await
+            .expect("start ui server");
+
+            let addr = handle.bound_addr;
+            let port = addr.port();
+            let csrf = handle.csrf_token.clone();
+
+            let ov_req = format!(
+                "GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+            );
+            let (st_ov, _, body_ov) = send_raw_http(addr, ov_req.as_bytes()).await;
+            assert_eq!(st_ov, 200, "GET /api/overview failed: {body_ov}");
+            let ov: AdminOverviewSnapshot =
+                serde_json::from_str(&body_ov).expect("parse overview json");
+
+            let rules_req = format!(
+                "GET /api/rules HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+            );
+            let (st_r, _, body_r) = send_raw_http(addr, rules_req.as_bytes()).await;
+            assert_eq!(st_r, 200, "GET /api/rules failed: {body_r}");
+            let rules: Vec<AdminRuleItem> =
+                serde_json::from_str(&body_r).expect("parse rules json");
+
+            assert_eq!(rules.len(), expected_count);
+            assert_eq!(ov.rules_count, rules.len());
+            if !local_verified {
+                assert_eq!(rules[0].id, "SHAREABLE-VERIFIED");
+            }
+
+            handle.signal_shutdown();
+            handle.wait().await;
+        }
+
+        // 3. Symlinked `.cortex/rules` fails closed with HTTP 403 POLICY_TAMPER_DETECTED on `/api/overview`.
+        let ws_sym = root.join("repo_sym");
+        fs::create_dir_all(ws_sym.join(".cortex")).unwrap();
+        let outside = root.join("outside_rules");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            outside.join("evil.yml"),
+            "id: EVIL\nsensitivity: public\nepistemic_status: HUMAN_VERIFIED\nmessage: evil\n",
+        )
+        .unwrap();
+        symlink(&outside, ws_sym.join(".cortex/rules")).unwrap();
+
+        let handle_sym = start_ui_server(
+            UiServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                cortex_db_path: cortex_db.clone(),
+                events_db_path: None,
+                workspace_root: ws_sym,
+                webauthn_store_path: None,
+                authorized_namespace: Some("proj:test".to_string()),
+                local_endpoint_verified: false,
+            },
+            Some(Arc::clone(&backend)),
+        )
+        .await
+        .expect("start tamper ui server");
+
+        let addr = handle_sym.bound_addr;
+        let port = addr.port();
+        let csrf = handle_sym.csrf_token.clone();
+        let ov_req = format!(
+            "GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+        );
+        let (st_tamper, _, body_tamper) = send_raw_http(addr, ov_req.as_bytes()).await;
+        assert_eq!(st_tamper, 403, "tampered /api/overview must return 403: {body_tamper}");
+        assert!(body_tamper.contains("POLICY_TAMPER_DETECTED"), "{body_tamper}");
+
+        handle_sym.signal_shutdown();
+        handle_sym.wait().await;
+    });
+
+    let _ = fs::remove_dir_all(&root);
+}
