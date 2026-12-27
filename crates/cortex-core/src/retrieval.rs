@@ -5,11 +5,13 @@
 #![forbid(unsafe_code)]
 
 mod cache;
+mod clause_split;
 mod fts_conjunction;
 pub(crate) mod fts_filter;
 pub(crate) mod fts_match;
 pub(crate) mod fts_tokens;
 mod graph;
+pub(crate) mod multi_clause;
 pub(crate) mod normative_rescue;
 pub mod standing_rules;
 pub mod types;
@@ -549,172 +551,14 @@ fn build_recall_cache_key(
     (key, workspace_head_sha)
 }
 
-fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-    cortex_pool: &SqlitePool,
-    rcu: &RcuIndex,
-    embedder: &dyn Embedder,
-    cache: &QueryLruCache,
+fn build_recall_candidates_from_fused(
+    fused: Vec<(String, f64)>,
+    node_lookup: &HashMap<String, IndexedNode>,
+    snap: &ActiveSnapshot,
     req: &RecallRequest<'_>,
-    opts: &RecallExecutionOptions<'_>,
-) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
-    let started = Instant::now();
-    let effective_egress = normalize_retrieval_egress(req.egress_mode);
-    let top_k = req.top_k.max(1);
-    let candidate_k = (top_k * 4).clamp(16, 64);
-
-    let pre_stamp_started =
-        (opts.preacquired_code_conn.is_some() || opts.code_pool.is_some()).then(Instant::now);
-    let (code_db_stamp, pre_stamp_cause) =
-        crate::db::code_search_paths::query_code_db_cache_stamp_opt(
-            opts.preacquired_code_conn, opts.code_pool, req.namespace, opts.code_db_budget,
-        )?;
-    let pre_stamp_us = pre_stamp_started
-        .map(|s| s.elapsed().as_micros() as u64)
-        .unwrap_or(0);
-
-    let snap = rcu.load_snapshot();
-    let cache_gen = cache.recall_generation();
-    let (mut cache_key, workspace_head_sha) = build_recall_cache_key(
-        req,
-        effective_egress,
-        &snap,
-        top_k,
-        code_db_stamp,
-        embedder,
-        opts,
-    );
-
-    if pre_stamp_cause.is_none() && let Some(mut cached) = cache.get(&cache_key) {
-        cached.cache_hit = true;
-        cached.code_db_latency_micros = 0;
-        cached.code_db_timed_out = false;
-        cached.code_db_timeout_cause = None;
-        cached.code_db_stats_complete = None;
-        cached.code_db_path_stats_state = None;
-        cached.total_latency_micros = started.elapsed().as_micros() as u64;
-        let cached_qvec = cache.get_cached_query_vec(req.namespace, req.query, embedder);
-        return Ok((cached, cached_qvec));
-    }
-
-    let query_vec = cache.get_or_embed_query(req.namespace, req.query, embedder);
-    // Confident neural-E5 pure conversational chatter skips SCIP symbol lookup only (`ADR-0029`);
-    // active and revoked governance records remain governed solely by calibrated cosine/FTS floors.
-    let is_confident_chatter = should_skip_scip_for_chatter_opt(
-        embedder,
-        opts.decision_head,
-        req.query,
-        &query_vec,
-        opts.active_paths,
-    );
-
-    let has_active_paths = crate::path_globs::has_meaningful_active_paths(opts.active_paths);
-    let strict_path_filter =
-        opts.path_scope_mode == crate::path_globs::PathGlobScopeMode::StrictFilter
-            && has_active_paths;
-    let AcyclicRecallStageResult {
-        vec_hits,
-        fts_out,
-        raw_revoked_rows,
-        superseded_by_map,
-        revocation_kind_map,
-    } = run_acyclic_fts_and_vector_stages(
-        cortex_pool,
-        &snap,
-        req,
-        effective_egress,
-        embedder.is_neural_e5(),
-        &query_vec,
-        candidate_k,
-        strict_path_filter,
-        opts.include_revoked,
-    )?;
-    let fts_hits = fts_out.hits;
-    let revoked_rows: Vec<NodeRecord> = if opts.include_revoked {
-        filter_revoked_rows_by_semantics(
-            req.query,
-            embedder,
-            &query_vec,
-            raw_revoked_rows
-                .into_iter()
-                .filter(|r| {
-                    !strict_path_filter
-                        || crate::path_globs::evaluate_node_path_scope_with_excludes(
-                            &r.body,
-                            snap.exclude_path_globs_for(req.namespace, &r.uid),
-                            opts.active_paths,
-                        )
-                        .match_kind
-                            != PathGlobMatch::Excluded
-                        || query_explicitly_mentions_uid(req.query, &r.uid)
-                })
-                .collect(),
-            Some(cache),
-        )
-    } else {
-        Vec::new()
-    };
-
-    let mut node_lookup: HashMap<String, IndexedNode> = HashMap::new();
-    let vec_ranked: Vec<String> = vec_hits
-        .into_iter()
-        .map(|(n, _)| {
-            let u = n.uid.clone();
-            node_lookup.insert(u.clone(), n);
-            u
-        })
-        .collect();
-    let fts_ranked: Vec<String> = fts_hits
-        .into_iter()
-        .map(|h| {
-            let u = h.node.uid.clone();
-            node_lookup.insert(u.clone(), h.node);
-            u
-        })
-        .collect();
-    let vec_ranked_set: HashSet<&str> = vec_ranked.iter().map(String::as_str).collect();
-    let fts_ranked_set: HashSet<&str> = fts_ranked.iter().map(String::as_str).collect();
-
-    let mut seeds: Vec<String> = Vec::new();
-    for u in vec_ranked.iter().take(8).chain(fts_ranked.iter().take(8)) {
-        if !seeds.contains(u) {
-            seeds.push(u.clone());
-        }
-    }
-
-    let graph_nodes = expand_2hop_neighbors(
-        &snap,
-        &seeds,
-        req.namespace,
-        effective_egress,
-        MAX_GRAPH_DEGREE,
-    );
-    let mut graph_ranked: Vec<String> = graph_nodes
-        .into_iter()
-        .map(|n| {
-            let u = n.uid.clone();
-            node_lookup.entry(u.clone()).or_insert(n);
-            u
-        })
-        .collect();
-    graph::append_revoked_successor_nodes(&snap, req.namespace, effective_egress, &revoked_rows, &superseded_by_map, &mut node_lookup, &mut graph_ranked);
-    graph::append_amending_source_nodes(&snap, req.namespace, effective_egress, &seeds, &mut node_lookup, &mut graph_ranked);
-    let mut conflict_ranked: Vec<String> = Vec::new();
-    graph::append_conflicting_peer_nodes(&snap, req.namespace, effective_egress, &seeds, &mut node_lookup, &mut conflict_ranked);
-
-    let weighted_lists: Vec<(&[String], f64)> = vec![
-        (&vec_ranked, 1.0),
-        (&fts_ranked, 1.0),
-        (&graph_ranked, GRAPH_RRF_WEIGHT),
-        (&conflict_ranked, graph::CONFLICT_RRF_WEIGHT),
-    ];
-    let mut fused = vector_standout::apply_normative_rare_code_and_uid_rrf_bonus(
-        rrf_fuse_weighted_ranked_lists(&weighted_lists, RRF_K),
-        req.query,
-        &fts_out.normative_rare_code_counts,
-    );
-    graph::sort_fused_hits_by_score_and_recency(&mut fused, &node_lookup);
-
-    let mut candidates = Vec::new();
+    effective_egress: &str,
+) -> Vec<RecallNodeHit> {
+    let mut candidates = Vec::with_capacity(fused.len());
     for (uid, score) in fused {
         let Some(node) = node_lookup.get(&uid) else {
             continue;
@@ -751,27 +595,31 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             contest_status: lc.contest_status,
             omitted_clauses: 0,
             total_clauses: 0,
-            matched_bullet_flags: Vec::new(), bullet_source_indices: Vec::new(),
-            bullet_uncondensed_flags: Vec::new(), stage1_incomplete: false,
+            matched_bullet_flags: Vec::new(),
+            bullet_source_indices: Vec::new(),
+            bullet_uncondensed_flags: Vec::new(),
+            stage1_incomplete: false,
             amended_by: snap.resolve_amended_by_for(req.namespace, &node.uid, effective_egress),
-            conflicts_with: snap.resolve_conflicts_with_for(req.namespace, &node.uid, effective_egress),
+            conflicts_with: snap.resolve_conflicts_with_for(
+                req.namespace,
+                &node.uid,
+                effective_egress,
+            ),
         });
     }
+    candidates
+}
 
-    let filtered = normative_rescue::scope_recall_candidates(
-        candidates,
-        opts.active_paths,
-        opts.path_scope_mode,
-        &snap,
-        req.namespace,
-        effective_egress,
-        req.query,
-        &query_vec,
-        embedder.is_neural_e5(),
-        &vec_ranked_set,
-        &fts_ranked_set,
-    );
-    let token_budget = req.token_budget.max(1);
+fn distill_and_budget_active_hits<'a, F>(
+    filtered: Vec<RecallNodeHit>,
+    top_k: usize,
+    raw_token_budget: usize,
+    mut distill_query_for: F,
+) -> Vec<RecallNodeHit>
+where
+    F: FnMut(&str) -> std::borrow::Cow<'a, str>,
+{
+    let token_budget = raw_token_budget.max(1);
     let mut used_tokens = 0usize;
     let mut active_hits = Vec::new();
     let candidates: Vec<(RecallNodeHit, usize, String, bool, usize)> = filtered
@@ -812,8 +660,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     let total_candidates = candidates.len();
     let cand_demands: Vec<usize> = candidates.iter().map(|c| c.4).collect();
     // Order-independent max-min water-filling slot budgeting: preserves exact `1 / planned_slots`
-    // baseline fairness (zero `(2/3)^k` decay; `P0.1`) while redistributing slack from compact
-    // axioms/rules evenly to large ADRs regardless of rank order.
+    // baseline fairness while redistributing slack from compact axioms/rules evenly to large ADRs.
     let max_distilled_slots = (token_budget / 380).clamp(2, 5);
     let planned_slots = total_candidates.clamp(1, max_distilled_slots);
     let baseline_slot_tokens = (token_budget / planned_slots).max(120);
@@ -862,11 +709,14 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
                     .saturating_sub(header_tokens)
                     .min(remaining_tokens.saturating_sub(header_tokens))
                     .max(32);
+                let dist_q = distill_query_for(&hit.uid);
                 let clause_q =
-                    crate::bpe_budget::strip_self_uid_from_clause_query(req.query, &hit.uid);
+                    crate::bpe_budget::strip_self_uid_from_clause_query(dist_q.as_ref(), &hit.uid);
                 let distilled =
                     crate::bpe_budget::distill_decision_body_to_token_budget_detailed_for_query(
-                        &hit.body, capped_body_budget, &clause_q,
+                        &hit.body,
+                        capped_body_budget,
+                        &clause_q,
                     );
                 hit.apply_stage1_distilled(distilled);
                 used_tokens = used_tokens.saturating_add(
@@ -882,11 +732,14 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         }
         if est_tokens > remaining_tokens {
             let body_budget = remaining_tokens.saturating_sub(header_tokens).max(1);
+            let dist_q = distill_query_for(&hit.uid);
             let clause_q =
-                crate::bpe_budget::strip_self_uid_from_clause_query(req.query, &hit.uid);
+                crate::bpe_budget::strip_self_uid_from_clause_query(dist_q.as_ref(), &hit.uid);
             let distilled =
                 crate::bpe_budget::distill_decision_body_to_token_budget_detailed_for_query(
-                    &hit.body, body_budget, &clause_q,
+                    &hit.body,
+                    body_budget,
+                    &clause_q,
                 );
             hit.apply_stage1_distilled(distilled);
             used_tokens = used_tokens.saturating_add(
@@ -898,6 +751,282 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         }
         active_hits.push(hit);
     }
+    active_hits
+}
+
+fn expand_graph_and_conflicts(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    seeds: &[String],
+    revoked_rows: &[NodeRecord],
+    superseded_by_map: &HashMap<String, String>,
+    node_lookup: &mut HashMap<String, IndexedNode>,
+) -> (Vec<String>, Vec<String>) {
+    let graph_nodes =
+        expand_2hop_neighbors(snap, seeds, namespace, effective_egress, MAX_GRAPH_DEGREE);
+    let mut graph_ranked: Vec<String> = graph_nodes
+        .into_iter()
+        .map(|n| {
+            let u = n.uid.clone();
+            node_lookup.entry(u.clone()).or_insert(n);
+            u
+        })
+        .collect();
+    graph::append_revoked_successor_nodes(
+        snap,
+        namespace,
+        effective_egress,
+        revoked_rows,
+        superseded_by_map,
+        node_lookup,
+        &mut graph_ranked,
+    );
+    graph::append_amending_source_nodes(
+        snap,
+        namespace,
+        effective_egress,
+        seeds,
+        node_lookup,
+        &mut graph_ranked,
+    );
+    let mut conflict_ranked: Vec<String> = Vec::new();
+    graph::append_conflicting_peer_nodes(
+        snap,
+        namespace,
+        effective_egress,
+        seeds,
+        node_lookup,
+        &mut conflict_ranked,
+    );
+    (graph_ranked, conflict_ranked)
+}
+
+fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    cache: &QueryLruCache,
+    req: &RecallRequest<'_>,
+    opts: &RecallExecutionOptions<'_>,
+) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
+    let started = Instant::now();
+    let effective_egress = normalize_retrieval_egress(req.egress_mode);
+    let top_k = req.top_k.max(1);
+    let candidate_k = (top_k * 4).clamp(16, 64);
+
+    let pre_stamp_started =
+        (opts.preacquired_code_conn.is_some() || opts.code_pool.is_some()).then(Instant::now);
+    let (code_db_stamp, pre_stamp_cause) =
+        crate::db::code_search_paths::query_code_db_cache_stamp_opt(
+            opts.preacquired_code_conn, opts.code_pool, req.namespace, opts.code_db_budget,
+        )?;
+    let pre_stamp_us = pre_stamp_started
+        .map(|s| s.elapsed().as_micros() as u64)
+        .unwrap_or(0);
+
+    let snap = rcu.load_snapshot();
+    let cache_gen = cache.recall_generation();
+    let (mut cache_key, workspace_head_sha) = build_recall_cache_key(
+        req,
+        effective_egress,
+        &snap,
+        top_k,
+        code_db_stamp,
+        embedder,
+        opts,
+    );
+
+    if pre_stamp_cause.is_none() && let Some(mut cached) = cache.get(&cache_key) {
+        cached.cache_hit = true;
+        cached.code_db_latency_micros = 0;
+        cached.code_db_timed_out = false;
+        cached.code_db_timeout_cause = None;
+        cached.code_db_stats_complete = None;
+        cached.code_db_path_stats_state = None;
+        cached.total_latency_micros = started.elapsed().as_micros() as u64;
+        let cached_qvec = cache.get_cached_query_vec(req.namespace, req.query, embedder);
+        return Ok((cached, cached_qvec));
+    }
+
+    let has_active_paths = crate::path_globs::has_meaningful_active_paths(opts.active_paths);
+    let strict_path_filter =
+        opts.path_scope_mode == crate::path_globs::PathGlobScopeMode::StrictFilter
+            && has_active_paths;
+    let decomposed_clauses = if opts.allow_multi_clause {
+        multi_clause::split_recall_clauses(req.query)
+    } else {
+        Vec::new()
+    };
+
+    let (
+        active_hits,
+        revoked_rows,
+        superseded_by_map,
+        revocation_kind_map,
+        is_confident_chatter,
+        scip_query_text,
+        returned_qvec,
+    ) = if decomposed_clauses.len() >= 2 {
+        let out = multi_clause::execute_multi_clause_pipeline(
+            cortex_pool,
+            &snap,
+            embedder,
+            cache,
+            req,
+            opts,
+            decomposed_clauses,
+            effective_egress,
+            top_k,
+            candidate_k,
+            has_active_paths,
+            strict_path_filter,
+        )?;
+        (
+            out.active_hits,
+            out.revoked_rows,
+            out.superseded_by_map,
+            out.revocation_kind_map,
+            out.is_confident_chatter,
+            out.scip_query_text,
+            None,
+        )
+    } else {
+        let query_vec = cache.get_or_embed_query(req.namespace, req.query, embedder);
+        // Confident neural-E5 pure conversational chatter skips SCIP symbol lookup only (`ADR-0029`);
+        // active and revoked governance records remain governed solely by calibrated cosine/FTS floors.
+        let is_confident_chatter = should_skip_scip_for_chatter_opt(
+            embedder,
+            opts.decision_head,
+            req.query,
+            &query_vec,
+            opts.active_paths,
+        );
+        let AcyclicRecallStageResult {
+            vec_hits,
+            fts_out,
+            raw_revoked_rows,
+            superseded_by_map,
+            revocation_kind_map,
+        } = run_acyclic_fts_and_vector_stages(
+            cortex_pool,
+            &snap,
+            req,
+            effective_egress,
+            embedder.is_neural_e5(),
+            &query_vec,
+            candidate_k,
+            strict_path_filter,
+            opts.include_revoked,
+        )?;
+        let fts_hits = fts_out.hits;
+        let revoked_rows: Vec<NodeRecord> = if opts.include_revoked {
+            filter_revoked_rows_by_semantics(
+                req.query,
+                embedder,
+                &query_vec,
+                raw_revoked_rows
+                    .into_iter()
+                    .filter(|r| {
+                        !strict_path_filter
+                            || crate::path_globs::evaluate_node_path_scope_with_excludes(
+                                &r.body,
+                                snap.exclude_path_globs_for(req.namespace, &r.uid),
+                                opts.active_paths,
+                            )
+                            .match_kind
+                                != PathGlobMatch::Excluded
+                            || query_explicitly_mentions_uid(req.query, &r.uid)
+                    })
+                    .collect(),
+                Some(cache),
+            )
+        } else {
+            Vec::new()
+        };
+
+        let mut node_lookup: HashMap<String, IndexedNode> = HashMap::new();
+        let vec_ranked: Vec<String> = vec_hits
+            .into_iter()
+            .map(|(n, _)| {
+                let u = n.uid.clone();
+                node_lookup.insert(u.clone(), n);
+                u
+            })
+            .collect();
+        let fts_ranked: Vec<String> = fts_hits
+            .into_iter()
+            .map(|h| {
+                let u = h.node.uid.clone();
+                node_lookup.insert(u.clone(), h.node);
+                u
+            })
+            .collect();
+        let vec_ranked_set: HashSet<&str> = vec_ranked.iter().map(String::as_str).collect();
+        let fts_ranked_set: HashSet<&str> = fts_ranked.iter().map(String::as_str).collect();
+
+        let mut seeds: Vec<String> = Vec::new();
+        for u in vec_ranked.iter().take(8).chain(fts_ranked.iter().take(8)) {
+            if !seeds.contains(u) {
+                seeds.push(u.clone());
+            }
+        }
+        let (graph_ranked, conflict_ranked) = expand_graph_and_conflicts(
+            &snap,
+            req.namespace,
+            effective_egress,
+            &seeds,
+            &revoked_rows,
+            &superseded_by_map,
+            &mut node_lookup,
+        );
+        let weighted_lists: Vec<(&[String], f64)> = vec![
+            (&vec_ranked, 1.0),
+            (&fts_ranked, 1.0),
+            (&graph_ranked, GRAPH_RRF_WEIGHT),
+            (&conflict_ranked, graph::CONFLICT_RRF_WEIGHT),
+        ];
+        let mut fused = vector_standout::apply_normative_rare_code_and_uid_rrf_bonus(
+            rrf_fuse_weighted_ranked_lists(&weighted_lists, RRF_K),
+            req.query,
+            &fts_out.normative_rare_code_counts,
+        );
+        graph::sort_fused_hits_by_score_and_recency(&mut fused, &node_lookup);
+        let candidates =
+            build_recall_candidates_from_fused(fused, &node_lookup, &snap, req, effective_egress);
+        let single_evidence = [normative_rescue::ClauseScopeEvidence {
+            query: req.query,
+            query_vec: &query_vec,
+            vec_ranked_set: &vec_ranked_set,
+            fts_ranked_set: &fts_ranked_set,
+        }];
+        let filtered: Vec<RecallNodeHit> = normative_rescue::scope_recall_candidates(
+            candidates,
+            opts.active_paths,
+            opts.path_scope_mode,
+            &snap,
+            req.namespace,
+            effective_egress,
+            req.query,
+            embedder.is_neural_e5(),
+            &single_evidence,
+        )
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect();
+        let active_hits = distill_and_budget_active_hits(filtered, top_k, req.token_budget, |_| {
+            std::borrow::Cow::Borrowed(req.query)
+        });
+        (
+            active_hits,
+            revoked_rows,
+            superseded_by_map,
+            revocation_kind_map,
+            is_confident_chatter,
+            req.query.to_string(),
+            Some(query_vec),
+        )
+    };
 
     let revoked_decisions: Vec<RevokedDecisionHit> = revoked_rows
         .into_iter()
@@ -921,7 +1050,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     let code_started = (!scip_skipped).then(Instant::now);
     // Prose-inferred `BoostOnly` paths boost ADR `path_globs` only; pass `&[]` to SCIP so
     // casual path mentions never activate open-IDE-tab fallback symbol injection (explicit
-    // file mentions in `req.query` are handled directly by SCIP path target matching).
+    // file mentions in `scip_query_text` are handled directly by SCIP path target matching).
     let scip_active_paths: &[String] =
         if opts.path_scope_mode == crate::path_globs::PathGlobScopeMode::BoostOnly {
             &[]
@@ -943,7 +1072,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
                 crate::db::code_search::CodeSearchQueryOpts {
                     namespace: req.namespace,
                     effective_egress,
-                    raw_query: req.query,
+                    raw_query: &scip_query_text,
                     active_paths: scip_active_paths,
                     limit: 8,
                     workspace_head_sha: workspace_head_sha.as_deref(),
@@ -996,7 +1125,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     {
         cache.insert_if_generation(cache_key, response.clone(), cache_gen);
     }
-    Ok((response, Some(query_vec)))
+    Ok((response, returned_qvec))
 }
 
 #[cfg(test)]

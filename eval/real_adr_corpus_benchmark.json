@@ -28,7 +28,7 @@
       "min_single_topic_dense_mrr_at_5": 0.70,
       "min_legacy_ood_abstention_rate": 0.85,
       "min_conversational_ood_abstention_rate": 1.00,
-      "min_compound_min_expected_hit_rate": 0.50,
+      "min_compound_min_expected_hit_rate": 0.75,
       "min_mixed_strict_target_hit_rate": 0.85
     }
   },
@@ -1145,10 +1145,9 @@
       "min_expected_hits": 2,
       "target_max_rank": 5,
       "neural_enforced_max_rank": 5,
-      "neural_enforced_min_expected_hits": 1,
+      "neural_enforced_min_expected_hits": 2,
       "deterministic_enforced_max_rank": 5,
-      "deterministic_enforced_min_expected_hits": 2,
-      "baseline_note": "Single-query neural recall retrieves only RULE-BENCH-NO-UNBOUNDED-CHANNEL at #1 and drops ADR-0006."
+      "deterministic_enforced_min_expected_hits": 2
     },
     {
       "id": "CMP-TR-03",
@@ -1162,10 +1161,9 @@
       "min_expected_hits": 2,
       "target_max_rank": 5,
       "neural_enforced_max_rank": 5,
-      "neural_enforced_min_expected_hits": 1,
+      "neural_enforced_min_expected_hits": 2,
       "deterministic_enforced_max_rank": 5,
-      "deterministic_enforced_min_expected_hits": 2,
-      "baseline_note": "Single-query neural recall retrieves ADR-0022 at #2 and misses RULE-BENCH-NO-RAW-SQL despite RULE-BENCH-NO-RAW-SQL ranking #1 dense (cos=0.8469)."
+      "deterministic_enforced_min_expected_hits": 2
     },
     {
       "id": "CMP-DE-01",
@@ -1211,10 +1209,9 @@
       "min_expected_hits": 2,
       "target_max_rank": 5,
       "neural_enforced_max_rank": 5,
-      "neural_enforced_min_expected_hits": 1,
+      "neural_enforced_min_expected_hits": 2,
       "deterministic_enforced_max_rank": 5,
-      "deterministic_enforced_min_expected_hits": 1,
-      "baseline_note": "Single-query recall retrieves only RULE-BENCH-NO-UNBOUNDED-CHANNEL at #1 and drops ADR-0004 on fullwidth-question Japanese compound input."
+      "deterministic_enforced_min_expected_hits": 1
     },
     {
       "id": "MIX-EN-01",
@@ -1336,10 +1333,9 @@
       "target_max_rank": 1,
       "max_active_hits": 4,
       "neural_enforced_max_rank": 1,
-      "neural_enforced_max_active_hits": 5,
+      "neural_enforced_max_active_hits": 4,
       "deterministic_enforced_max_rank": 2,
-      "deterministic_enforced_max_active_hits": 5,
-      "baseline_note": "Single-query recall ranks ADR-20261226-64B33E #1 on neural while filling all 5 active slots."
+      "deterministic_enforced_max_active_hits": 5
     },
     {
       "id": "ANAPH-EN-02",

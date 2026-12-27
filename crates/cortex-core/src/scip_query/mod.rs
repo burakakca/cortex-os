@@ -32,7 +32,7 @@ pub(crate) const MAX_SCIP_QUERY_TOKENS: usize = 16;
 /// Minimum whitespace word count above which a prompt is treated as a long prose essay where
 /// bare unpunctuated `CamelCase` words (e.g. `OpenCode`, `GitHub`) do not bypass multi-token
 /// coherence (`DF-314-03a`, language-agnostic per `ADR-0008`).
-pub(super) const LONG_PROSE_ESSAY_MIN_WORDS: usize = 32;
+pub(crate) const LONG_PROSE_ESSAY_MIN_WORDS: usize = 32;
 
 /// Parsed language-agnostic SCIP search query specification (`ADR-0008`: zero static lexicons).
 pub(crate) struct CodeSearchQuerySpec {

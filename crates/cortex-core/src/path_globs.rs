@@ -386,14 +386,41 @@ pub fn apply_path_globs_filter_and_boost_with_excludes_and_rescue<'a, E, F>(
     active_paths: &[String],
     max_rescued: usize,
     excludes_for_hit: E,
-    mut classify_excluded: F,
+    classify_excluded: F,
 ) -> Vec<RecallNodeHit>
 where
     E: Fn(&RecallNodeHit) -> &'a [String],
     F: FnMut(&RecallNodeHit, bool) -> ExcludedRescueDecision,
 {
+    apply_path_globs_filter_and_boost_with_excludes_rescue_and_tiers(
+        hits,
+        active_paths,
+        max_rescued,
+        excludes_for_hit,
+        classify_excluded,
+    )
+    .into_iter()
+    .map(|(hit, _)| hit)
+    .collect()
+}
+
+/// Same as [`apply_path_globs_filter_and_boost_with_excludes_and_rescue`], also returning each
+/// surviving hit's strict tier (`0 = Matched` or unscoped passthrough when `active_paths` has no
+/// meaningful paths, `1 = RescueExplicitUid`, `2 = Unscoped` or `RescuePierced`) so downstream
+/// ranking preserves strict tier precedence without re-parsing `path_globs`.
+pub(crate) fn apply_path_globs_filter_and_boost_with_excludes_rescue_and_tiers<'a, E, F>(
+    hits: Vec<RecallNodeHit>,
+    active_paths: &[String],
+    max_rescued: usize,
+    excludes_for_hit: E,
+    mut classify_excluded: F,
+) -> Vec<(RecallNodeHit, u8)>
+where
+    E: Fn(&RecallNodeHit) -> &'a [String],
+    F: FnMut(&RecallNodeHit, bool) -> ExcludedRescueDecision,
+{
     if !has_meaningful_active_paths(active_paths) {
-        return hits;
+        return hits.into_iter().map(|hit| (hit, 0u8)).collect();
     }
 
     let mut matched: Vec<RecallNodeHit> = Vec::new();
@@ -467,8 +494,12 @@ where
     });
 
     let mut out = Vec::with_capacity(matched.len() + tier2.len());
-    out.extend(matched);
-    out.extend(tier2.into_iter().map(|(_, _, h)| h));
+    out.extend(matched.into_iter().map(|h| (h, 0u8)));
+    out.extend(
+        tier2
+            .into_iter()
+            .map(|(is_explicit_uid, _, h)| (h, if is_explicit_uid { 1u8 } else { 2u8 })),
+    );
     out
 }
 
