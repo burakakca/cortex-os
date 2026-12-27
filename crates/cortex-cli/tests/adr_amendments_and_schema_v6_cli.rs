@@ -428,7 +428,15 @@ fn offline_stateless_fallback_and_adr_site_enforce_h12_rbac_and_dedup_invalidati
         ),
     )
     .unwrap();
-    let lock = compute_policy_lock(&ws, &PolicyControls::from_template(PolicyTemplateKind::Startup), &[]).unwrap();
+    let lock = compute_policy_lock(
+        &ws,
+        &PolicyControls::from_template_and_preset(
+            PolicyTemplateKind::Startup,
+            Some(cortex_core::policy_ratchet::ConstitutionPreset::Minimal),
+        ),
+        &[],
+    )
+    .unwrap();
     write_policy_lock_nofollow(&ws, &lock).unwrap();
 
     // Base shareable ADR.
@@ -677,7 +685,15 @@ fn negative_matrix_tags_reverse_supersedes_admin_h12_dst_missing_and_site_solo_g
         format!("version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 1\n[[maintainers]]\nid = \"lead\"\nrole = \"lead\"\npubkey = \"{k_pub}\"\n"),
     )
     .unwrap();
-    let lock = compute_policy_lock(&ws, &PolicyControls::from_template(PolicyTemplateKind::Startup), &[]).unwrap();
+    let lock = compute_policy_lock(
+        &ws,
+        &PolicyControls::from_template_and_preset(
+            PolicyTemplateKind::Startup,
+            Some(cortex_core::policy_ratchet::ConstitutionPreset::Minimal),
+        ),
+        &[],
+    )
+    .unwrap();
     write_policy_lock_nofollow(&ws, &lock).unwrap();
 
     // `ADR-9201` declares `amends: [ADR-9202]`, while `ADR-9202` declares `supersedes: [ADR-9201]`!
