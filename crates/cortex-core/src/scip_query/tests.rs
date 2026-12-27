@@ -1032,3 +1032,47 @@ fn scip_coherence_blocks_cross_field_stitching_and_allows_compound_member_calls(
         "inflected majority match (`rendering` -> `render`, `envelope`) must pass"
     );
 }
+
+#[test]
+fn strong_non_hyphen_code_token_distinguishes_code_syntax_from_prose_hyphens_decimals_and_slashes()
+{
+    for code_query in [
+        "check --no-verify flag",
+        "check `--no-verify`.",
+        "pass (--vanilla) in CI",
+        "pass (--vanilla).",
+        "run with --config=foo.toml",
+        "scan --dir=docs/adr.",
+        "inspect sha256_verify helper",
+        "call std::env::set_var",
+        "edit crates/cortex-core/src/retrieval.rs",
+        "check /dev/tty sealing",
+        "read docs/adr/ directory",
+        "inspect fs_safe.rs",
+        "enforce ADR-0001 boundary",
+        "verify RcuIndex snapshot",
+        "check HTTP/2 framing",
+    ] {
+        assert!(
+            query_has_strong_non_hyphen_code_token(code_query),
+            "expected strong non-hyphen code token in `{code_query}`"
+        );
+    }
+
+    for prose_query in [
+        "make a step-by-step plan",
+        "follow-up checklist for read-only review",
+        "format pi to 3.14 digits",
+        "wait...what happened there",
+        "support read/write and/or yes/no modes",
+        "compare option A / option B or // or ___ or ::",
+        "use -- or --- as separator or --1 or --flag- or --flag=",
+        "guten Morgen, können wir starten?",
+        "OK thanks sounds good",
+    ] {
+        assert!(
+            !query_has_strong_non_hyphen_code_token(prose_query),
+            "prose query `{prose_query}` must NOT trigger strong non-hyphen code token"
+        );
+    }
+}

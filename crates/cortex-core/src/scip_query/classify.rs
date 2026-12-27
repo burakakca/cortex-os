@@ -122,6 +122,101 @@ pub(crate) fn query_has_code_shaped_token(raw_query: &str) -> bool {
     raw_query.split_whitespace().any(is_code_shaped_raw_word)
 }
 
+fn is_cli_long_flag_raw_word(raw_word: &str) -> bool {
+    let mut s = raw_word;
+    loop {
+        let next = s
+            .trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '(' | ')' | '[' | ']' | '{' | '}' | '`' | '"' | '\'' | ',' | ';' | '?' | '!'
+                        | ':'
+                )
+            })
+            .trim_end_matches('.');
+        if next.len() == s.len() {
+            break;
+        }
+        s = next;
+    }
+    let Some(rest) = s.strip_prefix("--") else {
+        return false;
+    };
+    let (flag_name, val_opt) = match rest.split_once('=') {
+        Some((name, val)) => (name, Some(val)),
+        None => (rest, None),
+    };
+    let mut chars = flag_name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_name = first.is_ascii_alphabetic()
+        && flag_name.chars().count() >= 2
+        && !flag_name.contains("--")
+        && !flag_name.ends_with('-')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'));
+    if !valid_name {
+        return false;
+    }
+    match val_opt {
+        None => true,
+        Some(val) => {
+            !val.is_empty()
+                && val.chars().any(char::is_alphanumeric)
+                && val.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric()
+                        || matches!(ch, '-' | '_' | '.' | '/' | ':' | '@' | '+' | '~')
+                })
+        }
+    }
+}
+
+fn is_strong_slash_path_core(core: &str) -> bool {
+    core.contains('/')
+        && (core.matches('/').count() >= 2
+            || core.contains('.')
+            || core.contains('_')
+            || core.chars().any(|ch| ch.is_ascii_digit())
+            || core.starts_with('/')
+            || core.ends_with('/'))
+}
+
+/// Returns `true` when `raw_word` carries strong non-hyphen code syntax (`_`, `::`, file paths,
+/// CLI `--flag`s, alphanumeric+digit identifiers, alphabetic dotted code tokens without `..`, or
+/// mixed-case `CamelCase`), excluding pure-alphabetic hyphenated prose (`step-by-step`,
+/// `follow-up`), bare numeric decimals (`3.14`), bare punctuation (`/` / `_` / `::`), and prose
+/// slash pairs (`and/or`).
+pub(crate) fn is_strong_non_hyphen_code_word(raw_word: &str) -> bool {
+    if is_cli_long_flag_raw_word(raw_word) {
+        return true;
+    }
+    let core = trim_code_word_core(raw_word);
+    if core.is_empty() || !core.chars().any(char::is_alphanumeric) {
+        return false;
+    }
+    if core.contains('_')
+        || core.contains("::")
+        || is_strong_slash_path_core(core)
+        || is_backslash_path_core(core)
+        || (core.chars().any(|ch| ch.is_ascii_digit())
+            && core.chars().any(|ch| ch.is_ascii_alphabetic()))
+        || (is_dotted_code_core(core)
+            && core.chars().any(char::is_alphabetic)
+            && !core.contains(".."))
+    {
+        return true;
+    }
+    core.chars().any(char::is_lowercase) && core.chars().skip(1).any(char::is_uppercase)
+}
+
+/// Returns `true` when any whitespace-delimited token in `raw_query` satisfies
+/// [`is_strong_non_hyphen_code_word`].
+pub(crate) fn query_has_strong_non_hyphen_code_token(raw_query: &str) -> bool {
+    raw_query
+        .split_whitespace()
+        .any(is_strong_non_hyphen_code_word)
+}
+
 fn is_test_segment(seg: &str) -> bool {
     matches!(seg, "tests" | "test" | "__tests__")
         || seg.ends_with("_tests")

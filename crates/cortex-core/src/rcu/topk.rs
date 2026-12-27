@@ -148,6 +148,25 @@ pub fn search_snapshot_cosine_top_k_with_floor(
     .0
 }
 
+/// Maximum body length (bytes) classifying a live node into the short-node background stratum
+/// (constitutional axioms and concise standing rules).
+pub const SHORT_NODE_MAX_BODY_BYTES: usize = 600;
+
+/// Minimum body length (bytes) classifying a live node as a long architectural document when
+/// detecting mixed short-rule and long-ADR corpora.
+pub const SHORT_NODE_MIXED_CORPUS_LONG_MIN_BYTES: usize = 1500;
+
+/// Minimum count of long architectural documents activating stratified short-node hubness
+/// calibration.
+pub const SHORT_NODE_MIXED_CORPUS_MIN_LONG_NODES: usize = 6;
+
+/// Minimum short-node stratum size required to compute [`VectorBgStats::short_median`].
+pub const SHORT_NODE_MIN_MEDIAN_COUNT: usize = 4;
+
+/// Minimum short-node stratum size required to compute [`VectorBgStats::short_q75`], preventing
+/// quartile collapse when two relevant short rules appear in a tiny stratum.
+pub const SHORT_NODE_MIN_Q75_COUNT: usize = 8;
+
 /// Robust background similarity distribution statistics computed over all live recallable
 /// egress-allowed nodes in a workspace (`count >= 6`, non-IVF) for language-agnostic hubness
 /// and cross-lingual standout calibration.
@@ -157,6 +176,104 @@ pub struct VectorBgStats {
     pub median: f32,
     pub mad: f32,
     pub q75: f32,
+    pub long_node_count: usize,
+    pub short_count: usize,
+    pub short_median: Option<f32>,
+    pub short_q75: Option<f32>,
+}
+
+struct BgStatsAccumulator {
+    enabled: bool,
+    scored_sims: Vec<f32>,
+    short_sims: Vec<f32>,
+    long_node_count: usize,
+}
+
+impl BgStatsAccumulator {
+    fn new(enabled: bool, capacity_hint: usize) -> Self {
+        Self {
+            enabled,
+            scored_sims: if enabled {
+                Vec::with_capacity(capacity_hint.min(512))
+            } else {
+                Vec::new()
+            },
+            short_sims: if enabled {
+                Vec::with_capacity(capacity_hint.min(64))
+            } else {
+                Vec::new()
+            },
+            long_node_count: 0,
+        }
+    }
+
+    #[inline]
+    fn observe(&mut self, body_len: usize, sim: f32) {
+        if !self.enabled || !sim.is_finite() {
+            return;
+        }
+        self.scored_sims.push(sim);
+        if body_len >= SHORT_NODE_MIXED_CORPUS_LONG_MIN_BYTES {
+            self.long_node_count += 1;
+        } else if body_len <= SHORT_NODE_MAX_BODY_BYTES {
+            self.short_sims.push(sim);
+        }
+    }
+
+    fn finish(mut self) -> Option<VectorBgStats> {
+        if !self.enabled || self.scored_sims.len() < 6 {
+            return None;
+        }
+        let n = self.scored_sims.len();
+        let mid = (n - 1) / 2;
+        let median = {
+            let (_, med_ref, _) = self
+                .scored_sims
+                .select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            *med_ref
+        };
+        let q75_idx = ((n - 1) * 3) / 4;
+        let q75 = {
+            let (_, q75_ref, _) = self
+                .scored_sims
+                .select_nth_unstable_by(q75_idx, |a, b| a.total_cmp(b));
+            *q75_ref
+        };
+        let mut abs_devs: Vec<f32> = self.scored_sims.iter().map(|&s| (s - median).abs()).collect();
+        let mad = {
+            let (_, mad_ref, _) = abs_devs.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            *mad_ref
+        };
+        let short_count = self.short_sims.len();
+        let short_median = if short_count >= SHORT_NODE_MIN_MEDIAN_COUNT {
+            let smid = (short_count - 1) / 2;
+            let (_, smed_ref, _) = self
+                .short_sims
+                .select_nth_unstable_by(smid, |a, b| a.total_cmp(b));
+            Some(*smed_ref)
+        } else {
+            None
+        };
+        let short_q75 = if short_count >= SHORT_NODE_MIN_Q75_COUNT {
+            let sq75_idx = ((short_count - 1) * 3) / 4;
+            let (_, sq75_ref, _) = self
+                .short_sims
+                .select_nth_unstable_by(sq75_idx, |a, b| a.total_cmp(b));
+            Some(*sq75_ref)
+        } else {
+            None
+        };
+        Some(VectorBgStats {
+            count: n,
+            median,
+            mad,
+            q75,
+            long_node_count: self.long_node_count,
+            short_count,
+            short_median,
+            short_q75,
+        })
+    }
 }
 
 /// Same as [`search_snapshot_cosine_top_k_with_floor_and_stats`], returning only the lower-median.
@@ -326,16 +443,10 @@ fn search_snapshot_cosine_top_k_inner(
 
     let mut heap: BinaryHeap<WorstFirstCandidate<'_>> =
         BinaryHeap::with_capacity(top_k.min(256) + 1);
-    let mut scored_sims: Vec<f32> = if compute_stats {
-        Vec::with_capacity(
-            snap.nodes
-                .len()
-                .saturating_add(delta_latest_by_uid.len())
-                .min(512),
-        )
-    } else {
-        Vec::new()
-    };
+    let mut bg_acc = BgStatsAccumulator::new(
+        compute_stats,
+        snap.nodes.len().saturating_add(delta_latest_by_uid.len()),
+    );
 
     if use_constitutional_slots || use_decision_protected_slots {
         let slot_index = if use_constitutional_slots {
@@ -391,9 +502,7 @@ fn search_snapshot_cosine_top_k_inner(
                     {
                         let vec_slice = &snap.vectors[slot * snap.dim..(slot + 1) * snap.dim];
                         let sim = sanitize_score(cosine_similarity(query_vec, vec_slice));
-                        if compute_stats && sim.is_finite() {
-                            scored_sims.push(sim);
-                        }
+                        bg_acc.observe(node.body.len(), sim);
                         if sim >= min_score {
                             push_bounded(
                                 &mut heap,
@@ -417,9 +526,7 @@ fn search_snapshot_cosine_top_k_inner(
     }
 
     for (&uid, &(node, sim)) in &delta_latest_by_uid {
-        if compute_stats && sim.is_finite() {
-            scored_sims.push(sim);
-        }
+        bg_acc.observe(node.body.len(), sim);
         if sim >= min_score {
             push_bounded(
                 &mut heap,
@@ -435,33 +542,7 @@ fn search_snapshot_cosine_top_k_inner(
         }
     }
 
-    let bg_stats = if compute_stats && scored_sims.len() >= 6 {
-        let n = scored_sims.len();
-        let mid = (n - 1) / 2;
-        let median = {
-            let (_, med_ref, _) = scored_sims.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-            *med_ref
-        };
-        let q75_idx = ((n - 1) * 3) / 4;
-        let q75 = {
-            let (_, q75_ref, _) =
-                scored_sims.select_nth_unstable_by(q75_idx, |a, b| a.total_cmp(b));
-            *q75_ref
-        };
-        let mut abs_devs: Vec<f32> = scored_sims.iter().map(|&s| (s - median).abs()).collect();
-        let mad = {
-            let (_, mad_ref, _) = abs_devs.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-            *mad_ref
-        };
-        Some(VectorBgStats {
-            count: n,
-            median,
-            mad,
-            q75,
-        })
-    } else {
-        None
-    };
+    let bg_stats = bg_acc.finish();
 
     let mut winners = heap.into_vec();
     winners.sort();
@@ -1232,5 +1313,133 @@ mod tests {
             edit_snap.find_live_exact_body_duplicate("ns", &new_hex, &new_norm),
             Some("RULE-EDIT-1".to_string())
         );
+    }
+
+    #[test]
+    fn vector_bg_stats_tracks_stratified_short_and_long_counts_across_base_and_delta_overrides() {
+        use crate::rcu::DeltaOverlay;
+        use crate::schema::{EpistemicStatus, Reversibility, Sensitivity, StageStatus};
+        use std::sync::Arc;
+
+        let mk_vec = |cos: f32| -> Vec<f32> {
+            let mut v = vec![0.0f32; 4];
+            v[0] = cos;
+            v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+            v
+        };
+        let mk_node = |id: i64, uid: &str, body_len: usize, stage: StageStatus| IndexedNode {
+            rowid_id: id,
+            uid: uid.to_string(),
+            namespace: "ns".to_string(),
+            node_type: if body_len >= SHORT_NODE_MIXED_CORPUS_LONG_MIN_BYTES {
+                NodeType::Decision
+            } else {
+                NodeType::Rule
+            },
+            title: uid.to_string(),
+            body: "x".repeat(body_len),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: stage,
+            sensitivity: Sensitivity::Public,
+            valid_from: "2026-12-27".to_string(),
+            review_horizon_days: 180,
+            wal_seq: id as u64,
+            model_id: "test-model".to_string(),
+        };
+
+        // 6 long base ADRs (`2000 B`, cos 0.70..0.75) + 4 short base rules (`200 B`, cos 0.80..0.83)
+        // + 1 mid-size ADR (`1000 B`, neither short nor long).
+        let mut base = Vec::new();
+        for i in 0..6 {
+            base.push((
+                mk_node(i + 1, &format!("ADR-L{i}"), 2000, StageStatus::Active),
+                mk_vec(0.70 + (i as f32) * 0.01),
+            ));
+        }
+        for i in 0..4 {
+            base.push((
+                mk_node(20 + i, &format!("RULE-S{i}"), 200, StageStatus::Active),
+                mk_vec(0.80 + (i as f32) * 0.01),
+            ));
+        }
+        base.push((mk_node(40, "ADR-MID", 1000, StageStatus::Active), mk_vec(0.76)));
+
+        let snap_small_short = ActiveSnapshot::build(
+            1,
+            40,
+            "test-model".to_string(),
+            4,
+            base.clone(),
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        let qv = mk_vec(1.0);
+        let (_, st_opt) = search_snapshot_cosine_top_k_with_floor_and_stats(
+            &snap_small_short,
+            &qv,
+            "ns",
+            "cloud_llm",
+            5,
+            0.0,
+        );
+        let st = st_opt.expect("stats present for 11 nodes");
+        assert_eq!(st.count, 11);
+        assert_eq!(st.long_node_count, 6);
+        assert_eq!(st.short_count, 4);
+        assert!(st.short_median.is_some(), "short_median populated at short_count >= 4");
+        assert!(st.short_q75.is_none(), "short_q75 omitted until short_count >= 8");
+        assert!((st.short_median.unwrap() - 0.81).abs() < 1e-4);
+
+        // DeltaOverlay + base deactivation overrides:
+        // - ADR-L0 (long 2000B -> short 150B at 0.84): long_node_count 6 -> 5, short_count +1
+        // - RULE-S0 (short 200B -> LocalOnly in delta): masked under cloud_llm egress (short -1)
+        // - RULE-S1 (short 200B -> deactivated base slot): masked via bitset (short -1)
+        // - 6 new short rules via delta (0.85..0.90): total short_count = 4 + 1 - 1 - 1 + 6 = 9 (>= 8!)
+        let delta = Arc::new(DeltaOverlay::new());
+        assert!(delta
+            .insert(mk_node(100, "ADR-L0", 150, StageStatus::Active), mk_vec(0.84))
+            .unwrap());
+        let mut local_rule = mk_node(101, "RULE-S0", 200, StageStatus::Active);
+        local_rule.sensitivity = Sensitivity::LocalOnly;
+        assert!(delta.insert(local_rule, mk_vec(0.80)).unwrap());
+        for i in 0..6 {
+            assert!(delta
+                .insert(
+                    mk_node(110 + i, &format!("RULE-D{i}"), 180, StageStatus::Active),
+                    mk_vec(0.85 + (i as f32) * 0.01),
+                )
+                .unwrap());
+        }
+        let snap_delta = ActiveSnapshot::build(
+            2,
+            120,
+            "test-model".to_string(),
+            4,
+            base,
+            Vec::new(),
+            delta,
+        );
+        assert!(snap_delta.deactivate_ns_uid("ns", "RULE-S1"));
+        let (_, st2_opt) = search_snapshot_cosine_top_k_with_floor_and_stats(
+            &snap_delta,
+            &qv,
+            "ns",
+            "cloud_llm",
+            5,
+            0.0,
+        );
+        let st2 = st2_opt.expect("stats present with delta");
+        assert_eq!(st2.count, 15);
+        assert_eq!(
+            st2.long_node_count, 5,
+            "delta long->short override must decrement long_node_count"
+        );
+        assert_eq!(
+            st2.short_count, 9,
+            "delta LocalOnly masking and base deactivation must exclude masked short nodes"
+        );
+        assert!((st2.short_median.expect("short_median") - 0.86).abs() < 1e-4);
+        assert!((st2.short_q75.expect("short_q75 at >= 8") - 0.88).abs() < 1e-4);
     }
 }

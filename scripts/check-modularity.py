@@ -81,7 +81,6 @@ LEGACY_FN_BASELINES: dict[str, int] = {
     "crates/cortex-cli/src/grants/cli/request.rs::stage_access_request_for_workspace": 352,
     "crates/cortex-core/src/ci_ast_diff.rs::reconcile_tier1_ast_diff_lazy_base": 345,
     "crates/cortex-cli/src/commands/scip_critic_cmd.rs::run_scip_cli": 328,
-    "crates/cortex-core/src/retrieval/fts_filter.rs::filter_fts_hits_with_rare_code_metadata": 328,
     "crates/cortex-cli/src/commands/outbox_cmd.rs::run_outbox_resolve": 327,
     "crates/cortex-cli/src/upgrade/stage.rs::stage_upgrade_plan_entries": 327,
     "crates/cortex-cli/src/commands/adr_review_import.rs::run_import_ledger_mode": 325,

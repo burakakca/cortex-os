@@ -27,7 +27,7 @@
       "min_single_topic_hybrid_mrr_at_5": 0.78,
       "min_single_topic_dense_mrr_at_5": 0.70,
       "min_legacy_ood_abstention_rate": 0.85,
-      "min_conversational_ood_abstention_rate": 0.85,
+      "min_conversational_ood_abstention_rate": 1.00,
       "min_compound_min_expected_hit_rate": 0.50,
       "min_mixed_strict_target_hit_rate": 0.85
     }
@@ -837,9 +837,8 @@
       "active_paths": [],
       "expected_uids": [],
       "expect_abstain": true,
-      "neural_enforced_abstain": false,
-      "deterministic_enforced_abstain": false,
-      "baseline_note": "Observed neural OOD false positive on sub-3-char acknowledgement under empty-token FTS passthrough (5 active hits at top_cos=0.8184)."
+      "neural_enforced_abstain": true,
+      "deterministic_enforced_abstain": false
     },
     {
       "id": "OOD-CONV-EN-02",
@@ -890,9 +889,8 @@
       "active_paths": [],
       "expected_uids": [],
       "expect_abstain": true,
-      "neural_enforced_abstain": false,
-      "deterministic_enforced_abstain": false,
-      "baseline_note": "Observed neural OOD false positive on multi-word sub-3-char acknowledgement under empty-token FTS passthrough (5 active hits at top_cos=0.7899)."
+      "neural_enforced_abstain": true,
+      "deterministic_enforced_abstain": false
     },
     {
       "id": "OOD-CONV-EN-06",

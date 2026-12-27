@@ -42,13 +42,16 @@ use crate::db::adr_epistemic_ops::resolve_revocation_kind_map;
 use crate::db::revoked::resolve_superseded_by_map;
 use crate::db::SqlitePool;
 use crate::path_globs::PathGlobMatch;
-use crate::rcu::{IndexedNode, RcuIndex};
+use crate::rcu::{ActiveSnapshot, IndexedNode, RcuIndex};
 use crate::schema::{
     EpistemicStatus, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
 };
 use crate::tensor::Embedder;
 use cache::CacheKey;
-use fts_filter::{filter_fts_hits_with_rare_code_metadata, filter_revoked_rows_by_semantics};
+use fts_filter::{
+    FtsFilterOutput, FtsStage1Input, classify_fts_hits_stage1, filter_revoked_rows_by_semantics,
+    finalize_fts_hits_stage3,
+};
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -287,6 +290,104 @@ pub(crate) fn execute_hybrid_recall_active_only_with_qvec_with_head(
     )
 }
 
+struct AcyclicRecallStageResult {
+    vec_hits: Vec<(IndexedNode, f32)>,
+    fts_out: FtsFilterOutput,
+    raw_revoked_rows: Vec<NodeRecord>,
+    superseded_by_map: HashMap<String, String>,
+    revocation_kind_map: HashMap<String, String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_acyclic_fts_and_vector_stages(
+    cortex_pool: &SqlitePool,
+    snap: &ActiveSnapshot,
+    req: &RecallRequest<'_>,
+    effective_egress: &str,
+    is_neural_e5: bool,
+    query_vec: &[f32],
+    candidate_k: usize,
+    strict_path_filter: bool,
+    include_revoked: bool,
+) -> rusqlite::Result<AcyclicRecallStageResult> {
+    let min_cosine = vector_standout::candidate_vector_prefilter_floor(is_neural_e5);
+    let (raw_vec_hits, vec_bg_stats) =
+        crate::rcu::topk::search_snapshot_cosine_top_k_with_floor_and_stats(
+            snap,
+            query_vec,
+            req.namespace,
+            effective_egress,
+            candidate_k,
+            min_cosine,
+        );
+    let vec_bg_median = vec_bg_stats.map(|s| s.median);
+
+    // Stage 1: lexical classification + revoked lookup inside one bounded SQLite borrow,
+    // releasing `conn` before Stage-2 vector filtering and Stage-3 FTS finalization.
+    let (fts_stage1, raw_revoked_rows, superseded_by_map, revocation_kind_map) = {
+        let conn = cortex_pool.acquire()?;
+        let raw_fts_hits =
+            fts5_joined_search(&conn, req.namespace, req.query, effective_egress, candidate_k)?;
+        let fts_stage1 = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap,
+                namespace: req.namespace,
+                effective_egress,
+                raw_query: req.query,
+                is_neural_e5,
+                query_vec,
+                vec_bg_median,
+            },
+            raw_fts_hits,
+        );
+        if include_revoked {
+            let revoked = crate::db::revoked::search_revoked_decisions_strict_with_snapshot_and_df(
+                &conn,
+                req.namespace,
+                req.query,
+                effective_egress,
+                8,
+                Some(snap),
+                fts_stage1.active_corpus_df.as_ref(),
+            )?;
+            let rev_uids: Vec<String> = revoked.iter().map(|r| r.uid.clone()).collect();
+            let sup_map = resolve_superseded_by_map(&conn, req.namespace, &rev_uids)?;
+            let kind_map = resolve_revocation_kind_map(&conn, req.namespace, &revoked)?;
+            (fts_stage1, revoked, sup_map, kind_map)
+        } else {
+            (fts_stage1, Vec::new(), HashMap::new(), HashMap::new())
+        }
+    };
+
+    // Stage 2: vector hubness & standout gating corroborated strictly by Strong FTS hits.
+    let vec_hits = {
+        let strong_fts_uids = fts_stage1.strong_uid_set();
+        vector_standout::filter_vector_candidates(
+            raw_vec_hits,
+            is_neural_e5,
+            req.query,
+            &strong_fts_uids,
+            strict_path_filter,
+            vec_bg_stats,
+        )
+    };
+
+    // Stage 3: neural WeakProse survival check + post-drop tail pruning & blended re-ranking.
+    let fts_out = {
+        let surviving_vec_uids: HashSet<&str> =
+            vec_hits.iter().map(|(n, _)| n.uid.as_str()).collect();
+        finalize_fts_hits_stage3(fts_stage1, is_neural_e5, &surviving_vec_uids)
+    };
+
+    Ok(AcyclicRecallStageResult {
+        vec_hits,
+        fts_out,
+        raw_revoked_rows,
+        superseded_by_map,
+        revocation_kind_map,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
@@ -368,52 +469,27 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         active_paths,
     );
 
-    let min_cosine = vector_standout::candidate_vector_prefilter_floor(embedder.is_neural_e5());
-    let (raw_vec_hits, vec_bg_stats) =
-        crate::rcu::topk::search_snapshot_cosine_top_k_with_floor_and_stats(
-            &snap,
-            &query_vec,
-            req.namespace,
-            effective_egress,
-            candidate_k,
-            min_cosine,
-        );
-    let vec_bg_median = vec_bg_stats.map(|s| s.median);
-
-    let vec_uid_set = vector_standout::primary_vec_uid_set(&raw_vec_hits, embedder.is_neural_e5());
-    let (fts_out, raw_revoked_rows, superseded_by_map, revocation_kind_map) = {
-        let conn = cortex_pool.acquire()?;
-        let raw_fts_hits =
-            fts5_joined_search(&conn, req.namespace, req.query, effective_egress, candidate_k)?;
-        let fts_out = filter_fts_hits_with_rare_code_metadata(
-            &snap, req.namespace, effective_egress, req.query, embedder.is_neural_e5(),
-            &query_vec, vec_bg_median, &vec_uid_set, raw_fts_hits,
-        );
-        if include_revoked {
-            let revoked = crate::db::revoked::search_revoked_decisions_strict_with_snapshot_and_df(
-                &conn, req.namespace, req.query, effective_egress, 8, Some(&snap),
-                fts_out.active_corpus_df.as_ref(),
-            )?;
-            let rev_uids: Vec<String> = revoked.iter().map(|r| r.uid.clone()).collect();
-            let sup_map = resolve_superseded_by_map(&conn, req.namespace, &rev_uids)?;
-            let kind_map = resolve_revocation_kind_map(&conn, req.namespace, &revoked)?;
-            (fts_out, revoked, sup_map, kind_map)
-        } else {
-            (fts_out, Vec::new(), HashMap::new(), HashMap::new())
-        }
-    };
-    let fts_hits = fts_out.hits;
-    let fts_uid_set: HashSet<&str> = fts_hits.iter().map(|h| h.node.uid.as_str()).collect();
-    let vec_hits = vector_standout::filter_vector_candidates(
-        raw_vec_hits,
-        embedder.is_neural_e5(),
-        req.query,
-        &fts_uid_set,
-        vec_bg_stats,
-    );
     let has_active_paths = crate::path_globs::has_meaningful_active_paths(active_paths);
     let strict_path_filter =
         path_scope_mode == crate::path_globs::PathGlobScopeMode::StrictFilter && has_active_paths;
+    let AcyclicRecallStageResult {
+        vec_hits,
+        fts_out,
+        raw_revoked_rows,
+        superseded_by_map,
+        revocation_kind_map,
+    } = run_acyclic_fts_and_vector_stages(
+        cortex_pool,
+        &snap,
+        req,
+        effective_egress,
+        embedder.is_neural_e5(),
+        &query_vec,
+        candidate_k,
+        strict_path_filter,
+        include_revoked,
+    )?;
+    let fts_hits = fts_out.hits;
     let revoked_rows: Vec<NodeRecord> = if include_revoked {
         filter_revoked_rows_by_semantics(
             req.query,
@@ -5199,8 +5275,6 @@ echo ok\n\
             Vec::new(),
             std::sync::Arc::new(crate::rcu::DeltaOverlay::new()),
         );
-        let empty_vec_uids = HashSet::new();
-
         for query in [
             "verifySession cookie fallback",
             "verifySession SQL route guard",
@@ -5220,15 +5294,16 @@ echo ok\n\
             .expect("direct snapshot revoked search");
             let raw_fts =
                 fts5_joined_search(&conn, ns, query, "cloud_llm", 16).expect("fts search");
-            let fts_out = filter_fts_hits_with_rare_code_metadata(
-                &snap,
-                ns,
-                "cloud_llm",
-                query,
-                false,
-                &[1.0, 0.0, 0.0, 0.0],
-                None,
-                &empty_vec_uids,
+            let fts_stage1 = classify_fts_hits_stage1(
+                FtsStage1Input {
+                    snap: &snap,
+                    namespace: ns,
+                    effective_egress: "cloud_llm",
+                    raw_query: query,
+                    is_neural_e5: false,
+                    query_vec: &[1.0, 0.0, 0.0, 0.0],
+                    vec_bg_median: None,
+                },
                 raw_fts,
             );
             let reused =
@@ -5239,7 +5314,7 @@ echo ok\n\
                     "cloud_llm",
                     8,
                     Some(&snap),
-                    fts_out.active_corpus_df.as_ref(),
+                    fts_stage1.active_corpus_df.as_ref(),
                 )
                 .expect("precomputed DF revoked search");
             let direct_uids: Vec<&str> = direct.iter().map(|r| r.uid.as_str()).collect();
@@ -5247,7 +5322,7 @@ echo ok\n\
             assert_eq!(direct_uids, reused_uids, "parity mismatch on query `{query}`");
 
             // Verify BOLA, egress, and snapshot-epoch binding reject mismatched scope reuse.
-            if let Some(ref pre) = fts_out.active_corpus_df {
+            if let Some(ref pre) = fts_stage1.active_corpus_df {
                 let eval = fts_match::FtsQueryMatcher::from_raw_tokens(
                     fts_match::collect_query_raw_tokens(query, true),
                 );
