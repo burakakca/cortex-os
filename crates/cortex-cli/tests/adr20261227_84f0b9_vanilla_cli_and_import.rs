@@ -51,6 +51,7 @@ fn run_cortex(cwd: &Path, cortex_home: &Path, args: &[&str], extra_env: &[(&str,
     let mut cmd = Command::new(cortex_bin());
     cmd.current_dir(cwd)
         .env("CORTEX_HOME", cortex_home)
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
         .env_remove("CORTEX_SUBAGENT")
         .env_remove("CLAUDECODE")
         .env_remove("ANTIGRAVITY_AGENT")
@@ -259,12 +260,19 @@ fn adr_import_binary_enforces_subagent_quarantine_and_zero_writes() {
         &ws,
         &ch,
         &["adr", "import", "--sensitivity", "shareable", "--json"],
-        &[("CORTEX_SUBAGENT", "1")],
+        &[("CORTEX_ORIGIN_TRACE_ID", "trace-subagent-import-quarantine")],
     );
     assert_eq!(sub.status.code(), Some(78));
     let val: serde_json::Value = serde_json::from_slice(&sub.stdout).unwrap();
     assert_eq!(val["error_code"], "POLICY_TAMPER_DETECTED");
     assert_eq!(val["blocked_by"], "subagent_quarantine");
+    assert!(
+        val["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CORTEX_ORIGIN_TRACE_ID"),
+        "expected subagent trace reason in message, got {val}"
+    );
     assert!(!ws.join("docs/adr").exists());
 }
 

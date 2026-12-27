@@ -964,8 +964,10 @@ fn stamp_batch_duplicates_invalid_uid_and_lock_guard_fail_closed_before_db_creat
     let _ = fs::remove_file(&f1);
     let _ = fs::remove_file(&f2);
 
-    // 2. Unified omitted-uid fallback derivation collides cleanly with explicit uid (no double `ADR-ADR-` prefix)
-    //    and fails closed when a derived fallback UID exceeds 64 chars or an explicit UID is invalid.
+    // 2. Unified omitted-uid fallback derivation collides cleanly with explicit uid (no double
+    //    `ADR-ADR-` prefix), hash-truncates `> 64`-char filename stems into valid `<= 64`-char
+    //    fallback UIDs (which still collide cleanly with a matching explicit UID), and fails
+    //    closed on explicit `> 64`-char or malformed UIDs before `/dev/tty` or DB creation.
     let fb_explicit = ws.join("docs/adr/explicit.md");
     let fb_implicit = ws.join("docs/adr/ADR-20261215-BBBBBB.md");
     let fb_raw_e = "---\nuid: ADR-20261215-BBBBBB\ntitle: Explicit\nepistemic_status: PROVISIONAL\n---\nOne.\n";
@@ -991,34 +993,97 @@ fn stamp_batch_duplicates_invalid_uid_and_lock_guard_fail_closed_before_db_creat
     let _ = fs::remove_file(&fb_explicit);
     let _ = fs::remove_file(&fb_implicit);
 
+    // Overlong omitted-uid filename deterministically hash-truncates to a valid `<= 64`-char UID
+    // (`ADR-20261227-84F0B9`) and collides cleanly with a matching explicit UID before `/dev/tty`.
     let overlong_rel = "docs/adr/ADR-20261215-CCCCCC-this-filename-stem-is-intentionally-longer-than-64-characters.md";
     let overlong_abs = ws.join(overlong_rel);
+    let truncated_uid = cortex_core::adr_id::derive_canonical_adr_fallback_uid(Path::new(overlong_rel));
+    assert!(
+        truncated_uid.len() <= 64 && is_valid_adr_uid(&truncated_uid),
+        "expected valid <=64-char hash-truncated fallback UID, got `{truncated_uid}`"
+    );
     let overlong_raw = "---\ntitle: Overlong Fallback\nepistemic_status: PROVISIONAL\n---\nBody.\n";
+    let trunc_explicit = ws.join("docs/adr/explicit-truncated.md");
+    let trunc_explicit_raw = format!(
+        "---\nuid: {truncated_uid}\ntitle: Explicit Truncated\nepistemic_status: PROVISIONAL\n---\nBody.\n"
+    );
     fs::write(&overlong_abs, overlong_raw).unwrap();
-    run_git(&ws, &["add", overlong_rel]);
-    let overlong_out = run_cortex_cmd(&["adr", "stamp", "--staged", "--workspace", &ws_str], &home);
+    fs::write(&trunc_explicit, &trunc_explicit_raw).unwrap();
+    run_git(&ws, &["add", overlong_rel, "docs/adr/explicit-truncated.md"]);
+    let db_trunc = tmp.path().join("never-created-trunc.sqlite");
+    let db_trunc_str = db_trunc.to_string_lossy().into_owned();
+    let overlong_out = run_cortex_cmd(
+        &["adr", "stamp", "--staged", "--workspace", &ws_str, "--db", &db_trunc_str],
+        &home,
+    );
     assert_eq!(
         exit_of(&overlong_out),
         ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
         "stderr={}",
         String::from_utf8_lossy(&overlong_out.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&overlong_out.stderr).contains("ADR_UID_COLLISION:"),
+        "stderr={}",
+        String::from_utf8_lossy(&overlong_out.stderr)
+    );
     assert_eq!(fs::read_to_string(&overlong_abs).unwrap(), overlong_raw);
+    assert_eq!(fs::read_to_string(&trunc_explicit).unwrap(), trunc_explicit_raw);
+    assert!(!db_trunc.exists(), "DB must not be created on hash-truncated fallback collision");
     run_git(&ws, &["reset", "-q"]);
     let _ = fs::remove_file(&overlong_abs);
+    let _ = fs::remove_file(&trunc_explicit);
+
+    // Explicit `> 64`-char frontmatter UID fails closed in preflight with `INVALID_ADR_UID`.
+    let overlong_uid = ws.join("docs/adr/overlong-explicit-uid.md");
+    let overlong_uid_raw = "---\nuid: ADR-20261215-CCCCCC-THIS-EXPLICIT-UID-IS-INTENTIONALLY-LONGER-THAN-64-CHARACTERS\ntitle: Overlong Explicit UID\nepistemic_status: PROVISIONAL\n---\nBody.\n";
+    fs::write(&overlong_uid, overlong_uid_raw).unwrap();
+    run_git(&ws, &["add", "docs/adr/overlong-explicit-uid.md"]);
+    let db_overlong_uid = tmp.path().join("never-created-overlong-uid.sqlite");
+    let db_overlong_uid_str = db_overlong_uid.to_string_lossy().into_owned();
+    let overlong_uid_out = run_cortex_cmd(
+        &["adr", "stamp", "--staged", "--workspace", &ws_str, "--db", &db_overlong_uid_str],
+        &home,
+    );
+    assert_eq!(
+        exit_of(&overlong_uid_out),
+        ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
+        "stderr={}",
+        String::from_utf8_lossy(&overlong_uid_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&overlong_uid_out.stderr).contains("INVALID_ADR_UID"),
+        "stderr={}",
+        String::from_utf8_lossy(&overlong_uid_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&overlong_uid).unwrap(), overlong_uid_raw);
+    assert!(!db_overlong_uid.exists(), "DB must not be created on explicit >64-char UID");
+    run_git(&ws, &["reset", "-q"]);
+    let _ = fs::remove_file(&overlong_uid);
 
     let bad = ws.join("docs/adr/bad-uid.md");
     let bad_raw = "---\nuid: adr-lowercase\ntitle: Bad UID\nepistemic_status: PROVISIONAL\n---\nBody.\n";
     fs::write(&bad, bad_raw).unwrap();
     run_git(&ws, &["add", "docs/adr/bad-uid.md"]);
-    let bad_out = run_cortex_cmd(&["adr", "stamp", "--staged", "--workspace", &ws_str], &home);
+    let db_bad = tmp.path().join("never-created-bad-uid.sqlite");
+    let db_bad_str = db_bad.to_string_lossy().into_owned();
+    let bad_out = run_cortex_cmd(
+        &["adr", "stamp", "--staged", "--workspace", &ws_str, "--db", &db_bad_str],
+        &home,
+    );
     assert_eq!(
         exit_of(&bad_out),
         ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
         "stderr={}",
         String::from_utf8_lossy(&bad_out.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("INVALID_ADR_UID"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
     assert_eq!(fs::read_to_string(&bad).unwrap(), bad_raw);
+    assert!(!db_bad.exists(), "DB must not be created on malformed explicit UID");
     run_git(&ws, &["reset", "-q"]);
     let _ = fs::remove_file(&bad);
 
