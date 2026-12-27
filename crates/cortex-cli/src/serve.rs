@@ -8,6 +8,7 @@ mod backend_ops;
 mod backend_ops_policy;
 mod backend_ops_scip;
 mod bootstrap_recall;
+pub(crate) mod git_head_cache;
 mod ingest_queue;
 pub(crate) mod ingest_worker;
 pub mod lifecycle;
@@ -121,6 +122,7 @@ pub struct BackendRecallParams {
     pub code_db_budget: Duration,
     pub active_paths: Vec<String>,
     pub path_scope_mode: cortex_core::PathGlobScopeMode,
+    pub workspace_head_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -286,6 +288,7 @@ pub struct CortexCoreBackend {
     pub(crate) policy_cache: Mutex<HashMap<(PathBuf, PathBuf), CachedWorkspacePolicyBundle>>,
     pub(crate) adr_uid_cache: Mutex<HashMap<PathBuf, CachedWorkspaceAdrUids>>,
     pub(crate) git_files_cache: Mutex<HashMap<PathBuf, steelman_ops::CachedGitTrackedFiles>>,
+    pub(crate) git_head_cache: Mutex<HashMap<PathBuf, git_head_cache::CachedGitHead>>,
     pub(crate) synced_constitution_digests: Mutex<HashMap<String, String>>,
     pub(crate) now_iso_override: Option<String>,
     pub(crate) home_dir_override: Option<PathBuf>,
@@ -314,6 +317,7 @@ impl CortexCoreBackend {
             policy_cache: Mutex::new(HashMap::new()),
             adr_uid_cache: Mutex::new(HashMap::new()),
             git_files_cache: Mutex::new(HashMap::new()),
+            git_head_cache: Mutex::new(HashMap::new()),
             synced_constitution_digests: Mutex::new(HashMap::new()),
             now_iso_override: None,
             home_dir_override: None,

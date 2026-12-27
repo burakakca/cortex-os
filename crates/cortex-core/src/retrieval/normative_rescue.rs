@@ -122,34 +122,39 @@ pub(super) fn should_skip_scip_for_chatter_opt(
 }
 
 pub(super) struct NormativeRescueCorpusCtx {
-    pub(super) word_groups: Vec<Vec<(String, bool, bool)>>,
+    pub(super) per_clause_word_groups: Vec<Vec<Vec<(String, bool, bool)>>>,
     pub(super) corpus_df: HashMap<String, usize>,
     pub(super) heading_df: HashMap<String, usize>,
     pub(super) total_docs: usize,
 }
 
 /// Lazily compute workspace-corpus normative document frequency (`corpus_df` over `title + ### +
-/// ## Decision`, and `heading_df` over `title + ###` headings) for `raw_query`'s distinct word
-/// token groups strictly across live recallable nodes (`Step 4`). Zero static stop-words (`ADR-0008`).
-pub(super) fn build_normative_rescue_corpus_df(
+/// ## Decision`, and `heading_df` over `title + ###` headings) across the union of per-clause
+/// word token groups strictly over live recallable nodes (`ADR-20261223-DC0E2E`: zero static
+/// stop-words).
+pub(super) fn build_normative_rescue_corpus_df_for_clauses(
     snap: &ActiveSnapshot,
     namespace: &str,
     effective_egress: &str,
-    raw_query: &str,
+    clauses: &[&str],
 ) -> NormativeRescueCorpusCtx {
-    let word_groups = crate::bpe_budget::extract_query_word_token_groups(raw_query);
-    if word_groups.is_empty() {
+    let per_clause_word_groups: Vec<Vec<Vec<(String, bool, bool)>>> = clauses
+        .iter()
+        .map(|clause| crate::bpe_budget::extract_query_word_token_groups(clause))
+        .collect();
+    let query_tok_set: HashSet<&str> = per_clause_word_groups
+        .iter()
+        .flat_map(|groups| groups.iter())
+        .flat_map(|g| g.iter().map(|(t, _, _)| t.as_str()))
+        .collect();
+    if query_tok_set.is_empty() {
         return NormativeRescueCorpusCtx {
-            word_groups,
+            per_clause_word_groups,
             corpus_df: HashMap::new(),
             heading_df: HashMap::new(),
             total_docs: 0,
         };
     }
-    let query_tok_set: HashSet<&str> = word_groups
-        .iter()
-        .flat_map(|g| g.iter().map(|(t, _, _)| t.as_str()))
-        .collect();
 
     let live_nodes = super::collect_live_namespace_nodes(snap, namespace, effective_egress);
 
@@ -184,11 +189,21 @@ pub(super) fn build_normative_rescue_corpus_df(
         }
     }
     NormativeRescueCorpusCtx {
-        word_groups,
+        per_clause_word_groups,
         corpus_df,
         heading_df,
         total_docs,
     }
+}
+
+#[cfg(test)]
+pub(super) fn build_normative_rescue_corpus_df(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    raw_query: &str,
+) -> NormativeRescueCorpusCtx {
+    build_normative_rescue_corpus_df_for_clauses(snap, namespace, effective_egress, &[raw_query])
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -392,8 +407,67 @@ pub(super) fn count_normative_piercing_matches(
     out
 }
 
-/// Apply either strict `path_globs` filtering + normative piercing rescue (`StrictFilter`) or
-/// non-destructive `1.25x` boosting (`BoostOnly`) to fused recall candidates.
+/// Per-clause lexical and semantic evidence used to evaluate out-of-scope normative piercing
+/// without cross-clause word stitching or cosine bleed.
+pub(super) struct ClauseScopeEvidence<'a> {
+    pub(super) query: &'a str,
+    pub(super) query_vec: &'a [f32],
+    pub(super) vec_ranked_set: &'a HashSet<&'a str>,
+    pub(super) fts_ranked_set: &'a HashSet<&'a str>,
+}
+
+fn clause_pierces_excluded_hit(
+    hit: &RecallNodeHit,
+    ev: &ClauseScopeEvidence<'_>,
+    word_groups: &[Vec<(String, bool, bool)>],
+    ctx: &NormativeRescueCorpusCtx,
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    is_neural: bool,
+) -> bool {
+    const RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE: f32 = 0.825;
+    if !ev.fts_ranked_set.contains(hit.uid.as_str()) {
+        return false;
+    }
+    let in_vec = ev.vec_ranked_set.contains(hit.uid.as_str());
+    let m = count_normative_piercing_matches(
+        hit,
+        word_groups,
+        &ctx.corpus_df,
+        &ctx.heading_df,
+        ctx.total_docs,
+    );
+    // Ultra-rare exact code identifiers in a document's normative decision body bypass the neural
+    // cosine floor and single-group guard because long ADR clauses past the 512-token passage
+    // encoder window are invisible to neural embeddings.
+    if m.matched_ultra_rare_code >= 1 {
+        return true;
+    }
+    if !in_vec
+        && is_neural
+        && crate::rcu::topk::snapshot_cosine_for_uid(snap, ev.query_vec, namespace, &hit.uid)
+            .is_none_or(|sim| !sim.is_finite() || sim < RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE)
+    {
+        return false;
+    }
+    if word_groups.len() < 2 {
+        return false;
+    }
+    if ctx.total_docs < 4 {
+        (m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2
+    } else if in_vec {
+        m.matched_words >= 2 || (m.matched_rare_heading >= 1 && m.matched_moderate_code >= 1)
+    } else {
+        ((m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2)
+            || m.matched_words >= 3
+            || (m.matched_rare_heading >= 1 && m.matched_moderate_code >= 1)
+    }
+}
+
+/// Apply either strict `path_globs` filtering + per-clause normative piercing rescue
+/// (`StrictFilter`) or non-destructive `1.25x` boosting (`BoostOnly`) to fused recall candidates,
+/// returning `(hit, strict_tier)` (`0 = Matched` / non-strict, `1 = RescueExplicitUid`,
+/// `2 = Unscoped` or `RescuePierced`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scope_recall_candidates(
     candidates: Vec<RecallNodeHit>,
@@ -403,21 +477,22 @@ pub(super) fn scope_recall_candidates(
     namespace: &str,
     effective_egress: &str,
     raw_query: &str,
-    query_vec: &[f32],
     is_neural: bool,
-    vec_ranked_set: &HashSet<&str>,
-    fts_ranked_set: &HashSet<&str>,
-) -> Vec<RecallNodeHit> {
+    clause_evidences: &[ClauseScopeEvidence<'_>],
+) -> Vec<(RecallNodeHit, u8)> {
     if path_scope_mode == crate::path_globs::PathGlobScopeMode::BoostOnly {
         return crate::path_globs::apply_path_globs_boost_only_with_excludes(
             candidates,
             active_paths,
             |hit| snap.exclude_path_globs_for(namespace, &hit.uid),
-        );
+        )
+        .into_iter()
+        .map(|hit| (hit, 0u8))
+        .collect();
     }
-    const RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE: f32 = 0.825;
     let mut rescue_corpus_ctx: Option<NormativeRescueCorpusCtx> = None;
-    crate::path_globs::apply_path_globs_filter_and_boost_with_excludes_and_rescue(
+    let clause_texts: Vec<&str> = clause_evidences.iter().map(|ev| ev.query).collect();
+    crate::path_globs::apply_path_globs_filter_and_boost_with_excludes_rescue_and_tiers(
         candidates,
         active_paths,
         crate::path_globs::MAX_RESCUED_EXCLUDED_HITS,
@@ -429,51 +504,36 @@ pub(super) fn scope_recall_candidates(
             if explicitly_excluded {
                 return crate::path_globs::ExcludedRescueDecision::Exclude;
             }
-            if !fts_ranked_set.contains(hit.uid.as_str()) {
-                return crate::path_globs::ExcludedRescueDecision::Exclude;
-            }
-            let in_vec = vec_ranked_set.contains(hit.uid.as_str());
-            let ctx = rescue_corpus_ctx.get_or_insert_with(|| {
-                build_normative_rescue_corpus_df(snap, namespace, effective_egress, raw_query)
-            });
-            let m = count_normative_piercing_matches(
-                hit,
-                &ctx.word_groups,
-                &ctx.corpus_df,
-                &ctx.heading_df,
-                ctx.total_docs,
-            );
-            // Ultra-rare exact code identifiers in a document's normative decision body bypass the
-            // neural cosine floor and single-group guard because long ADR clauses past the 512-token
-            // passage encoder window are invisible to neural embeddings.
-            if m.matched_ultra_rare_code >= 1 {
-                return crate::path_globs::ExcludedRescueDecision::RescuePierced;
-            }
-            if !in_vec
-                && is_neural
-                && crate::rcu::topk::snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.uid)
-                    .is_none_or(|sim| sim < RECALL_NEURAL_EXCLUDED_FTS_RESCUE_COSINE)
+            if !clause_evidences
+                .iter()
+                .any(|ev| ev.fts_ranked_set.contains(hit.uid.as_str()))
             {
                 return crate::path_globs::ExcludedRescueDecision::Exclude;
             }
-            if ctx.word_groups.len() < 2 {
-                return crate::path_globs::ExcludedRescueDecision::Exclude;
+            let ctx = rescue_corpus_ctx.get_or_insert_with(|| {
+                build_normative_rescue_corpus_df_for_clauses(
+                    snap,
+                    namespace,
+                    effective_egress,
+                    &clause_texts,
+                )
+            });
+            for (idx, ev) in clause_evidences.iter().enumerate() {
+                if let Some(word_groups) = ctx.per_clause_word_groups.get(idx)
+                    && clause_pierces_excluded_hit(
+                        hit,
+                        ev,
+                        word_groups,
+                        ctx,
+                        snap,
+                        namespace,
+                        is_neural,
+                    )
+                {
+                    return crate::path_globs::ExcludedRescueDecision::RescuePierced;
+                }
             }
-            let pierced = if ctx.total_docs < 4 {
-                (m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2
-            } else if in_vec {
-                m.matched_words >= 2
-                    || (m.matched_rare_heading >= 1 && m.matched_moderate_code >= 1)
-            } else {
-                ((m.matched_code >= 1 || m.matched_heading >= 1) && m.matched_words >= 2)
-                    || m.matched_words >= 3
-                    || (m.matched_rare_heading >= 1 && m.matched_moderate_code >= 1)
-            };
-            if pierced {
-                crate::path_globs::ExcludedRescueDecision::RescuePierced
-            } else {
-                crate::path_globs::ExcludedRescueDecision::Exclude
-            }
+            crate::path_globs::ExcludedRescueDecision::Exclude
         },
     )
 }

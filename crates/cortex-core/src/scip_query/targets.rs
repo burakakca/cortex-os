@@ -122,6 +122,14 @@ fn normalize_symbol_leaf(symbol: &str) -> (String, String) {
     (sym_clean, sym_leaf)
 }
 
+fn impl_type_prefix_contains(name_lower: &str, parent: &str) -> bool {
+    name_lower
+        .strip_prefix("impl#[")
+        .or_else(|| name_lower.strip_prefix('['))
+        .and_then(|rest| rest.split_once(']'))
+        .is_some_and(|(ty, _)| ty.contains(parent))
+}
+
 fn is_all_caps_non_path_word(core: &str) -> bool {
     core.len() >= 3
         && !core.contains('/')
@@ -151,22 +159,40 @@ impl CodeSearchQuerySpec {
     }
 
     /// Returns `true` ONLY when `raw_query` explicitly names `(symbol, display_name)` via exact
-    /// query match, explicit code identifier (`_`, `::`, alnum+digit), `CamelCase` identifier, or
-    /// case-sensitive ALL-CAPS non-path word (`len >= 3`). Never treats a bare file-path stem
-    /// (e.g. `scip_query.rs` or `opencode.rs`) as explicitly naming a `Module` (`DF-317-04`).
+    /// query match, explicit code identifier (`_`, `::`, alnum+digit), `CamelCase` identifier,
+    /// trailing compound dotted member call (`obj.verify_policy_lock`, `svc.settleInvoice`), or
+    /// case-sensitive ALL-CAPS non-path word (`len >= 3`), matching both raw and `[Type]`-stripped
+    /// inherent-impl display names. Never treats a bare file-path stem as naming a `Module`.
     pub(crate) fn explicitly_names_symbol(&self, symbol: &str, display_name: &str) -> bool {
         let disp_trimmed = display_name.trim();
         if disp_trimmed.is_empty() {
             return false;
         }
+        let disp_leaf_trimmed = strip_impl_type_prefix(disp_trimmed);
         let disp_lower = crate::util::lower_token(disp_trimmed);
-        if disp_lower == crate::util::lower_token(&self.raw_trimmed) {
+        let disp_leaf_lower = strip_impl_type_prefix(&disp_lower);
+        let raw_lower = crate::util::lower_token(&self.raw_trimmed);
+        if disp_lower == raw_lower || disp_leaf_lower == raw_lower {
             return true;
         }
         let (sym_clean, sym_leaf) = normalize_symbol_leaf(symbol);
+        let sym_leaf_clean = strip_impl_type_prefix(&sym_leaf);
+        let exact_leaf_matches = |needle: &str| {
+            disp_lower == needle
+                || disp_leaf_lower == needle
+                || sym_leaf == needle
+                || sym_leaf_clean == needle
+        };
 
         for ident in &self.explicit_code_idents {
             if ident.contains("::") {
+                if disp_lower == *ident
+                    || disp_lower
+                        .strip_suffix(ident.as_str())
+                        .is_some_and(|prefix| prefix.ends_with("::"))
+                {
+                    return true;
+                }
                 let sym_colon = sym_clean.replace(['/', '#'], "::");
                 if sym_colon == *ident
                     || sym_colon
@@ -175,18 +201,21 @@ impl CodeSearchQuerySpec {
                 {
                     return true;
                 }
+                let sym_parent_prefix = sym_colon.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
                 if let Some((prefix, last)) = ident.rsplit_once("::")
                     && !last.is_empty()
-                    && (disp_lower == last || sym_leaf == last)
-                    && prefix
-                        .rsplit("::")
-                        .next()
-                        .is_some_and(|parent| parent.len() >= 2 && sym_colon.contains(parent))
+                    && exact_leaf_matches(last)
+                    && prefix.rsplit("::").next().is_some_and(|parent| {
+                        parent.len() >= 2
+                            && (sym_parent_prefix.contains(parent)
+                                || impl_type_prefix_contains(&disp_lower, parent)
+                                || impl_type_prefix_contains(&sym_leaf, parent))
+                    })
                 {
                     return true;
                 }
             } else if !self.is_only_double_colon_segment(ident, false)
-                && (disp_lower == *ident || sym_leaf == ident.as_str())
+                && exact_leaf_matches(ident.as_str())
             {
                 return true;
             }
@@ -195,15 +224,93 @@ impl CodeSearchQuerySpec {
         if self
             .camel_code_idents
             .iter()
-            .any(|ident| disp_lower == *ident || sym_leaf == ident.as_str())
+            .any(|ident| exact_leaf_matches(ident.as_str()))
         {
             return true;
         }
 
+        for core in &self.path_cores {
+            if !core.contains('/')
+                && !core.contains('\\')
+                && let Some((_, last)) = core.rsplit_once('.')
+            {
+                let is_compound = (last.contains('_') && last.chars().count() >= 6)
+                    || self.camel_dotted_members.contains(core);
+                if is_compound && exact_leaf_matches(last) {
+                    return true;
+                }
+            }
+        }
+
         self.raw_trimmed.split_whitespace().any(|raw_word| {
             let core = trim_code_word_core(raw_word);
-            is_all_caps_non_path_word(core) && core == disp_trimmed
+            is_all_caps_non_path_word(core)
+                && (core == disp_trimmed || core == disp_leaf_trimmed)
         })
+    }
+
+    /// Extract deduplicated `(parent, leaf)` segment pairs from `::`-qualified identifiers so
+    /// FTS5 can run tight `("parent") AND ("leaf")` queries without drowning in unrelated leaves.
+    pub(crate) fn double_colon_parent_leaf_pairs(&self) -> Vec<(&str, &str)> {
+        let mut out = Vec::new();
+        for ident in &self.explicit_code_idents {
+            if let Some((prefix, last)) = ident.rsplit_once("::") {
+                let parent = prefix.rsplit("::").next().unwrap_or("");
+                if parent.chars().count() >= 2
+                    && last.chars().count() >= 2
+                    && parent.chars().any(char::is_alphanumeric)
+                    && last.chars().any(char::is_alphanumeric)
+                    && !out.contains(&(parent, last))
+                {
+                    out.push((parent, last));
+                }
+            }
+        }
+        out
+    }
+
+    /// Collect extra exact-symbol FTS tokens not in `primary_code_tokens` for strict explicit
+    /// symbol lookups: `::`-qualified leaves (e.g. `db::acquire`, `Pool::acquire`), case-sensitive
+    /// ALL-CAPS non-path constants (e.g. `TIMEOUT`), and trailing compound dotted member calls
+    /// (e.g. `obj.verify_policy_lock`, `svc.settleInvoice`).
+    pub(crate) fn extra_explicit_symbol_tokens(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for ident in &self.explicit_code_idents {
+            if let Some((_, last)) = ident.rsplit_once("::")
+                && last.chars().count() >= 2
+                && last.chars().any(char::is_alphanumeric)
+            {
+                let lower = last.to_string();
+                if !self.primary_code_tokens.contains(&lower) && !out.contains(&lower) {
+                    out.push(lower);
+                }
+            }
+        }
+        for raw_word in self.raw_trimmed.split_whitespace() {
+            let core = trim_code_word_core(raw_word);
+            if is_all_caps_non_path_word(core) {
+                let lower = crate::util::lower_token(core);
+                if !self.primary_code_tokens.contains(&lower) && !out.contains(&lower) {
+                    out.push(lower);
+                }
+            }
+        }
+        for core in &self.path_cores {
+            if !core.contains('/')
+                && !core.contains('\\')
+                && let Some((_, last)) = core.rsplit_once('.')
+            {
+                let is_compound = (last.contains('_') && last.chars().count() >= 6)
+                    || self.camel_dotted_members.contains(core);
+                if is_compound {
+                    let lower = crate::util::lower_token(last);
+                    if !self.primary_code_tokens.contains(&lower) && !out.contains(&lower) {
+                        out.push(lower);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Resolve explicit `path_cores` from the query against the corpus's `indexed_paths_lower`

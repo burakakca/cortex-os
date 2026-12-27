@@ -149,20 +149,7 @@ pub(super) enum ScipMetaError {
     Other(String),
 }
 
-pub(super) fn is_ascii_hex(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-pub(super) fn commit_shas_match(indexed_sha: &str, head_sha: &str) -> bool {
-    let a = indexed_sha.trim();
-    let b = head_sha.trim();
-    if !is_ascii_hex(a) || !is_ascii_hex(b) {
-        return false;
-    }
-    let shared = a.len().min(b.len());
-    (a.len() == b.len() || shared >= 7)
-        && a.as_bytes()[..shared].eq_ignore_ascii_case(&b.as_bytes()[..shared])
-}
+pub(super) use crate::util::{commit_shas_match, is_ascii_hex};
 
 pub(super) fn query_scip_meta(
     conn: &Connection,

@@ -361,6 +361,9 @@ pub(super) fn apply_multi_subtoken_competition(
         .iter()
         .enumerate()
         .map(|(i, cand)| {
+            if cand.dominated_single_sub {
+                return false;
+            }
             let Some(sub_idx) = cand.sole_synthetic_sub else {
                 return false;
             };

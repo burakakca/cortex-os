@@ -553,6 +553,38 @@ pub fn is_http_tchar(b: u8) -> bool {
         )
 }
 
+/// Return `true` when `value` is non-empty and consists strictly of ASCII hexadecimal digits.
+#[inline]
+pub fn is_ascii_hex(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Compare two Git commit SHAs strictly as case-insensitive ASCII hex digests (`7..=64` hex
+/// characters), permitting abbreviated prefixes of at least `7` hex characters. Non-hex sentinels
+/// (such as `"working-tree"`) or out-of-range lengths always return `false`.
+pub fn commit_shas_match(indexed_sha: &str, head_sha: &str) -> bool {
+    let indexed = indexed_sha.trim();
+    let head = head_sha.trim();
+    if !(7..=64).contains(&indexed.len())
+        || !(7..=64).contains(&head.len())
+        || !is_ascii_hex(indexed)
+        || !is_ascii_hex(head)
+    {
+        return false;
+    }
+    let shared_len = indexed.len().min(head.len());
+    indexed.as_bytes()[..shared_len].eq_ignore_ascii_case(&head.as_bytes()[..shared_len])
+}
+
+/// Normalize an optional workspace `HEAD` commit SHA into canonical lowercase ASCII hex
+/// (`7..=64` hex digits). Empty, whitespace-only, out-of-range, or non-hex values normalize to
+/// `None` so cache keys and SCIP freshness checks stay strictly coherent and fail open.
+pub(crate) fn normalize_workspace_head_sha(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    ((7..=64).contains(&trimmed.len()) && is_ascii_hex(trimmed))
+        .then(|| trimmed.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,5 +741,41 @@ mod tests {
         assert_eq!(parse_canonical_utc_sort_key("2026-12-15T10:00:00+03:00"), None);
         assert_eq!(parse_canonical_utc_sort_key("2026-12-15T10:00:00.Z"), None);
         assert_eq!(parse_canonical_utc_sort_key("2026-02-30T10:00:00Z"), None);
+    }
+
+    #[test]
+    fn commit_shas_match_and_normalize_workspace_head_sha_enforce_strict_hex_rules() {
+        let sha1_a = "A1B2C3D4E5F60718293a4b5c6d7e8f9012345678";
+        let sha1_b = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let sha256_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(commit_shas_match(sha1_a, sha1_b));
+        assert!(commit_shas_match("a1b2c3d", sha1_a));
+        assert!(commit_shas_match(sha1_a, "A1B2C3D"));
+        assert!(commit_shas_match(sha256_a, &sha256_a.to_ascii_uppercase()));
+        assert!(!commit_shas_match("a1b2c3", sha1_a));
+        assert!(!commit_shas_match("a", "a"));
+        assert!(!commit_shas_match("deadbe", "deadbe"));
+        let over_64 = "a".repeat(65);
+        assert!(!commit_shas_match(&over_64, &over_64));
+        assert!(!commit_shas_match(&over_64, sha1_a));
+        assert!(!commit_shas_match("working-tree", sha1_a));
+        assert!(!commit_shas_match("working-tree", "working-tree"));
+        assert!(!commit_shas_match("", sha1_a));
+        assert!(!commit_shas_match("not-hex-value", sha1_a));
+
+        assert_eq!(
+            normalize_workspace_head_sha(Some(&format!("  {sha1_a}  "))),
+            Some(sha1_b.to_string())
+        );
+        assert_eq!(
+            normalize_workspace_head_sha(Some("A1B2C3D")),
+            Some("a1b2c3d".to_string())
+        );
+        assert_eq!(normalize_workspace_head_sha(None), None);
+        assert_eq!(normalize_workspace_head_sha(Some("   ")), None);
+        assert_eq!(normalize_workspace_head_sha(Some("a1b2c3")), None);
+        assert_eq!(normalize_workspace_head_sha(Some(&over_64)), None);
+        assert_eq!(normalize_workspace_head_sha(Some("working-tree")), None);
+        assert_eq!(normalize_workspace_head_sha(Some("zzzzzzz")), None);
     }
 }

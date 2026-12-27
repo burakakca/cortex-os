@@ -40,12 +40,30 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 const NEURAL_E5_MIN_COSINE_FLOOR: f32 = 0.84;
 const STANDOUT_MAD_SCALE: f32 = 1.4826;
 const STANDOUT_SIGMA_FLOOR: f32 = 0.008;
+const SHORT_RULE_BODY_MAX_BYTES: usize = 400;
+
+const BUCKET_COMPOUND_MULTI_TOPIC: &str = "compound_multi_topic";
+const BUCKET_MIXED_TASK_CHATTY: &str = "mixed_task_chatty";
+const BUCKET_ANAPHORIC_SINGLE_TOPIC: &str = "anaphoric_single_topic";
+const BUCKET_SHORT_RULE_COEXISTENCE: &str = "short_rule_coexistence";
+const BUCKET_OOD_LEGACY: &str = "ood_abstention";
+const BUCKET_OOD_SHORT_CONVERSATIONAL: &str = "ood_short_conversational";
+
+fn is_compound_or_mixed_bucket(bucket: &str) -> bool {
+    matches!(bucket, BUCKET_COMPOUND_MULTI_TOPIC | BUCKET_MIXED_TASK_CHATTY)
+}
+
+fn is_ood_bucket(bucket: &str) -> bool {
+    matches!(bucket, BUCKET_OOD_LEGACY | BUCKET_OOD_SHORT_CONVERSATIONAL)
+}
 
 #[derive(Debug, Deserialize)]
 struct BenchmarkFixture {
@@ -78,10 +96,16 @@ struct ModeFloors {
 
 #[derive(Debug, Deserialize)]
 struct MetricFloors {
-    min_overall_hybrid_recall_at_5: f64,
-    min_overall_hybrid_mrr_at_5: f64,
-    min_overall_dense_mrr_at_5: f64,
-    min_ood_abstention_rate: f64,
+    min_single_topic_hybrid_recall_at_5: f64,
+    min_single_topic_hybrid_mrr_at_5: f64,
+    min_single_topic_dense_mrr_at_5: f64,
+    min_legacy_ood_abstention_rate: f64,
+    #[serde(default)]
+    min_conversational_ood_abstention_rate: Option<f64>,
+    #[serde(default)]
+    min_compound_min_expected_hit_rate: Option<f64>,
+    #[serde(default)]
+    min_mixed_strict_target_hit_rate: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +152,18 @@ struct BenchmarkQuery {
     #[serde(default)]
     require_all_expected_in_top_k: bool,
     #[serde(default)]
+    min_expected_hits: Option<usize>,
+    #[serde(default)]
+    neural_enforced_min_expected_hits: Option<usize>,
+    #[serde(default)]
+    deterministic_enforced_min_expected_hits: Option<usize>,
+    #[serde(default)]
+    max_active_hits: Option<usize>,
+    #[serde(default)]
+    neural_enforced_max_active_hits: Option<usize>,
+    #[serde(default)]
+    deterministic_enforced_max_active_hits: Option<usize>,
+    #[serde(default)]
     expect_abstain: bool,
     #[serde(default)]
     neural_enforced_abstain: Option<bool>,
@@ -170,6 +206,11 @@ struct QueryTelemetry {
     active_paths: Vec<String>,
     expected_uids: Vec<String>,
     expect_abstain: bool,
+    min_expected_hits: Option<usize>,
+    max_active_hits: Option<usize>,
+    matched_expected_count: usize,
+    active_hit_count: usize,
+    recall_elapsed_ms: f64,
     hybrid_rank: Option<usize>,
     hybrid_hit_target: bool,
     hybrid_mrr_at_5: f64,
@@ -180,6 +221,8 @@ struct QueryTelemetry {
     dense_expected_cos: Option<f32>,
     dense_top_uid: Option<String>,
     dense_top_cos: Option<f32>,
+    dense_top_body_bytes: Option<usize>,
+    dense_top_node_type: Option<String>,
     dense_top5: Vec<ScoredUid>,
     bg_count: Option<usize>,
     bg_median: Option<f32>,
@@ -229,6 +272,50 @@ struct OodMarginSummary {
 }
 
 #[derive(Debug, Serialize)]
+struct SingleTopicSummary {
+    query_count: usize,
+    hybrid_recall_at_1: f64,
+    hybrid_recall_at_5: f64,
+    hybrid_mrr_at_5: f64,
+    hybrid_strict_target_hit_rate: f64,
+    dense_recall_at_1: f64,
+    dense_recall_at_5: f64,
+    dense_mrr_at_5: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct CompoundMixedSummary {
+    query_count: usize,
+    compound_query_count: usize,
+    mixed_query_count: usize,
+    any_expected_hit_rate: f64,
+    compound_min_expected_hits_rate: f64,
+    mixed_strict_target_hit_rate: f64,
+    hybrid_recall_at_1: f64,
+    hybrid_recall_at_5: f64,
+    hybrid_mrr_at_5: f64,
+    hybrid_strict_target_hit_rate: f64,
+    dense_mrr_at_5: f64,
+    mean_active_hit_count: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct LatencyStats {
+    samples: usize,
+    p50_ms: f64,
+    p95_ms: f64,
+    max_ms: f64,
+    mean_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ClauseEmbedLatencySummary {
+    one_clause: LatencyStats,
+    two_clauses: LatencyStats,
+    three_clauses: LatencyStats,
+}
+
+#[derive(Debug, Serialize)]
 struct BenchmarkReport {
     schema_version: String,
     corpus_id: String,
@@ -252,7 +339,13 @@ struct BenchmarkReport {
     overall_dense_recall_at_1: f64,
     overall_dense_recall_at_5: f64,
     overall_dense_mrr_at_5: f64,
+    single_topic_summary: SingleTopicSummary,
+    compound_mixed_summary: CompoundMixedSummary,
     ood_margins: OodMarginSummary,
+    ood_legacy_margins: OodMarginSummary,
+    ood_conversational_margins: OodMarginSummary,
+    recall_latency_ms: LatencyStats,
+    clause_embed_latency_ms: ClauseEmbedLatencySummary,
     buckets: BTreeMap<String, BucketSummary>,
     queries: Vec<QueryTelemetry>,
 }
@@ -351,16 +444,175 @@ fn collect_query_referenced_uids(q: &BenchmarkQuery) -> Vec<&str> {
         .collect()
 }
 
+fn assert_no_duplicate_uids(query_id: &str, field: &str, uids: &[String]) {
+    let mut seen = HashSet::new();
+    for uid in uids {
+        assert!(
+            seen.insert(uid.as_str()),
+            "query `{query_id}` has duplicate UID `{uid}` in `{field}`"
+        );
+    }
+}
+
+fn validate_query_bounds(fixture: &BenchmarkFixture, q: &BenchmarkQuery) {
+    assert_no_duplicate_uids(&q.id, "expected_uids", &q.expected_uids);
+    assert_no_duplicate_uids(&q.id, "forbidden_top_uids", &q.forbidden_top_uids);
+    assert_no_duplicate_uids(&q.id, "forbidden_any_uids", &q.forbidden_any_uids);
+    assert_no_duplicate_uids(&q.id, "expected_revoked_uids", &q.expected_revoked_uids);
+    assert!(
+        !(q.require_all_expected_in_top_k && q.min_expected_hits.is_some()),
+        "query `{}` must not combine require_all_expected_in_top_k with min_expected_hits",
+        q.id
+    );
+    if q.require_all_expected_in_top_k {
+        assert!(
+            q.neural_enforced_min_expected_hits.is_none()
+                && q.deterministic_enforced_min_expected_hits.is_none(),
+            "query `{}` with require_all_expected_in_top_k must not set *_enforced_min_expected_hits",
+            q.id
+        );
+    }
+    if q.expect_abstain {
+        assert!(
+            q.expected_uids.is_empty()
+                && q.min_expected_hits.is_none()
+                && q.neural_enforced_min_expected_hits.is_none()
+                && q.deterministic_enforced_min_expected_hits.is_none()
+                && q.target_max_rank.is_none()
+                && q.neural_enforced_max_rank.is_none()
+                && q.deterministic_enforced_max_rank.is_none(),
+            "abstaining query `{}` must not specify expected_uids, min_expected_hits, or *_max_rank",
+            q.id
+        );
+    }
+    if !q.active_paths.is_empty() && !q.expect_abstain {
+        assert!(
+            q.verify_strict_path_filter,
+            "non-abstaining query `{}` with active_paths must enable verify_strict_path_filter",
+            q.id
+        );
+    }
+    validate_query_rank_and_cap_bounds(fixture.top_k, q);
+}
+
+fn validate_query_rank_and_cap_bounds(top_k: usize, q: &BenchmarkQuery) {
+    if let Some(min_hits) = q.min_expected_hits {
+        assert!(
+            min_hits >= 1 && min_hits <= q.expected_uids.len(),
+            "query `{}` min_expected_hits ({min_hits}) must be in 1..={}",
+            q.id,
+            q.expected_uids.len()
+        );
+    }
+    for (label, enforced_min) in [
+        ("neural_enforced_min_expected_hits", q.neural_enforced_min_expected_hits),
+        (
+            "deterministic_enforced_min_expected_hits",
+            q.deterministic_enforced_min_expected_hits,
+        ),
+    ] {
+        if let Some(m) = enforced_min {
+            assert!(
+                m >= 1 && m <= q.expected_uids.len(),
+                "query `{}` {label} ({m}) must be in 1..={} (use null to relax)",
+                q.id,
+                q.expected_uids.len()
+            );
+        }
+    }
+    for (label, rank) in [
+        ("target_max_rank", q.target_max_rank),
+        ("neural_enforced_max_rank", q.neural_enforced_max_rank),
+        ("deterministic_enforced_max_rank", q.deterministic_enforced_max_rank),
+    ] {
+        if let Some(r) = rank {
+            assert!(
+                r >= 1 && r <= top_k,
+                "query `{}` {label} ({r}) must be in 1..={top_k}",
+                q.id
+            );
+            if q.require_all_expected_in_top_k {
+                assert!(
+                    r >= q.expected_uids.len(),
+                    "query `{}` {label} ({r}) < expected_uids.len() ({}) under require_all_expected_in_top_k",
+                    q.id,
+                    q.expected_uids.len()
+                );
+            }
+        }
+    }
+    for (rank_label, rank, min_label, min_hits) in [
+        ("target_max_rank", q.target_max_rank, "min_expected_hits", q.min_expected_hits),
+        (
+            "neural_enforced_max_rank",
+            q.neural_enforced_max_rank,
+            "neural_enforced_min_expected_hits",
+            q.neural_enforced_min_expected_hits,
+        ),
+        (
+            "deterministic_enforced_max_rank",
+            q.deterministic_enforced_max_rank,
+            "deterministic_enforced_min_expected_hits",
+            q.deterministic_enforced_min_expected_hits,
+        ),
+    ] {
+        if let (Some(r), Some(m)) = (rank, min_hits) {
+            assert!(r >= m, "query `{}` {rank_label} ({r}) < {min_label} ({m})", q.id);
+        }
+    }
+    for (label, cap) in [
+        ("max_active_hits", q.max_active_hits),
+        ("neural_enforced_max_active_hits", q.neural_enforced_max_active_hits),
+        ("deterministic_enforced_max_active_hits", q.deterministic_enforced_max_active_hits),
+    ] {
+        if let Some(c) = cap {
+            assert!(c <= top_k, "query `{}` {label} ({c}) exceeds top_k ({top_k})", q.id);
+            assert!(
+                q.expect_abstain || c >= 1,
+                "non-abstaining query `{}` {label} must be >= 1",
+                q.id
+            );
+            if q.require_all_expected_in_top_k {
+                assert!(
+                    c >= q.expected_uids.len(),
+                    "query `{}` {label} ({c}) < expected_uids.len() ({})",
+                    q.id,
+                    q.expected_uids.len()
+                );
+            }
+        }
+    }
+    for (cap_label, cap, min_label, min_hits) in [
+        ("max_active_hits", q.max_active_hits, "min_expected_hits", q.min_expected_hits),
+        (
+            "neural max_active_hits",
+            q.neural_enforced_max_active_hits.or(q.max_active_hits),
+            "neural_enforced_min_expected_hits",
+            q.neural_enforced_min_expected_hits,
+        ),
+        (
+            "deterministic max_active_hits",
+            q.deterministic_enforced_max_active_hits.or(q.max_active_hits),
+            "deterministic_enforced_min_expected_hits",
+            q.deterministic_enforced_min_expected_hits,
+        ),
+    ] {
+        if let (Some(c), Some(m)) = (cap, min_hits) {
+            assert!(c >= m, "query `{}` {cap_label} ({c}) < {min_label} ({m})", q.id);
+        }
+    }
+}
+
 fn validate_fixture_composition(fixture: &BenchmarkFixture) {
     let required_adr_uids: HashSet<&str> = fixture
         .required_adr_states
         .iter()
         .map(|s| s.uid.as_str())
         .collect();
-    let rule_uids: HashSet<&str> = fixture
+    let rule_by_uid: HashMap<&str, &SyntheticRuleSeed> = fixture
         .synthetic_rules
         .iter()
-        .map(|r| r.uid.as_str())
+        .map(|r| (r.uid.as_str(), r))
         .collect();
 
     let mut seen_ids = HashSet::new();
@@ -370,6 +622,7 @@ fn validate_fixture_composition(fixture: &BenchmarkFixture) {
             "duplicate query id `{}` in benchmark fixture",
             q.id
         );
+        validate_query_bounds(fixture, q);
         let has_executable_assertion = !q.expected_uids.is_empty()
             || q.expect_abstain
             || !q.forbidden_any_uids.is_empty()
@@ -381,12 +634,22 @@ fn validate_fixture_composition(fixture: &BenchmarkFixture) {
         );
         for uid in collect_query_referenced_uids(q) {
             assert!(
-                rule_uids.contains(uid) || required_adr_uids.contains(uid),
+                rule_by_uid.contains_key(uid) || required_adr_uids.contains(uid),
                 "query `{}` references ADR `{uid}` that is missing from required_adr_states",
                 q.id
             );
         }
-        let neural_relaxed = (!q.expected_uids.is_empty() && q.neural_enforced_max_rank.is_none())
+        let neural_relaxed = (!q.expected_uids.is_empty()
+            && q.neural_enforced_max_rank.is_none()
+            && q.neural_enforced_min_expected_hits.is_none())
+            || q.min_expected_hits.is_some_and(|target| {
+                q.neural_enforced_min_expected_hits
+                    .is_none_or(|enforced| enforced < target)
+            })
+            || q.max_active_hits.is_some_and(|target| {
+                q.neural_enforced_max_active_hits
+                    .is_some_and(|enforced| enforced > target)
+            })
             || (q.expect_abstain && q.neural_enforced_abstain == Some(false));
         if neural_relaxed {
             let has_note = q
@@ -401,6 +664,13 @@ fn validate_fixture_composition(fixture: &BenchmarkFixture) {
         }
     }
 
+    validate_bucket_coverage(fixture, &rule_by_uid);
+}
+
+fn validate_bucket_coverage(
+    fixture: &BenchmarkFixture,
+    rule_by_uid: &HashMap<&str, &SyntheticRuleSeed>,
+) {
     for tail_bucket in ["en_decision_tail", "tr_decision_tail"] {
         let bucket_queries: Vec<&BenchmarkQuery> = fixture
             .queries
@@ -420,6 +690,118 @@ fn validate_fixture_composition(fixture: &BenchmarkFixture) {
             "tail bucket `{tail_bucket}` must have at least 50% conceptual_paraphrase queries ({conceptual_count}/{})",
             bucket_queries.len()
         );
+    }
+
+    let short_ood: Vec<&BenchmarkQuery> = fixture
+        .queries
+        .iter()
+        .filter(|q| q.bucket == BUCKET_OOD_SHORT_CONVERSATIONAL)
+        .collect();
+    assert!(
+        short_ood.len() >= 12,
+        "{BUCKET_OOD_SHORT_CONVERSATIONAL} must have >= 12 queries, got {}",
+        short_ood.len()
+    );
+    let short_ood_langs: HashSet<&str> = short_ood.iter().map(|q| q.language.as_str()).collect();
+    for lang in ["en", "tr", "de", "fr", "ja"] {
+        assert!(
+            short_ood_langs.contains(lang),
+            "{BUCKET_OOD_SHORT_CONVERSATIONAL} must include language `{lang}`"
+        );
+    }
+    assert!(
+        short_ood.iter().all(|q| q.expect_abstain),
+        "all {BUCKET_OOD_SHORT_CONVERSATIONAL} queries must set expect_abstain=true"
+    );
+
+    let compound: Vec<&BenchmarkQuery> = fixture
+        .queries
+        .iter()
+        .filter(|q| q.bucket == BUCKET_COMPOUND_MULTI_TOPIC)
+        .collect();
+    assert!(
+        compound.len() >= 8,
+        "{BUCKET_COMPOUND_MULTI_TOPIC} must have >= 8 queries, got {}",
+        compound.len()
+    );
+    let compound_langs: HashSet<&str> = compound.iter().map(|q| q.language.as_str()).collect();
+    assert!(
+        compound_langs.contains("en") && compound_langs.contains("tr"),
+        "{BUCKET_COMPOUND_MULTI_TOPIC} must cover EN and TR"
+    );
+    assert!(
+        compound_langs.contains("de")
+            || compound_langs.contains("fr")
+            || compound_langs.contains("ja"),
+        "{BUCKET_COMPOUND_MULTI_TOPIC} must cover at least one unseen non-EN/TR language (DE/FR/JA)"
+    );
+    for q in &compound {
+        assert!(
+            q.expected_uids.len() >= 2 && q.min_expected_hits.is_some_and(|m| m >= 2),
+            "compound query `{}` must define >= 2 expected_uids and min_expected_hits >= 2",
+            q.id
+        );
+    }
+
+    let mixed: Vec<&BenchmarkQuery> = fixture
+        .queries
+        .iter()
+        .filter(|q| q.bucket == BUCKET_MIXED_TASK_CHATTY)
+        .collect();
+    assert!(
+        mixed.len() >= 8,
+        "{BUCKET_MIXED_TASK_CHATTY} must have >= 8 queries, got {}",
+        mixed.len()
+    );
+    assert!(
+        mixed.iter().all(|q| !q.expected_uids.is_empty()),
+        "all {BUCKET_MIXED_TASK_CHATTY} queries must specify expected_uids"
+    );
+
+    let anaphoric: Vec<&BenchmarkQuery> = fixture
+        .queries
+        .iter()
+        .filter(|q| q.bucket == BUCKET_ANAPHORIC_SINGLE_TOPIC)
+        .collect();
+    assert!(
+        anaphoric.len() >= 4,
+        "{BUCKET_ANAPHORIC_SINGLE_TOPIC} must have >= 4 queries, got {}",
+        anaphoric.len()
+    );
+    assert!(
+        anaphoric.iter().all(|q| q.expected_uids.len() == 1),
+        "all {BUCKET_ANAPHORIC_SINGLE_TOPIC} queries must target a single expected UID"
+    );
+
+    let short_rules: Vec<&BenchmarkQuery> = fixture
+        .queries
+        .iter()
+        .filter(|q| q.bucket == BUCKET_SHORT_RULE_COEXISTENCE)
+        .collect();
+    assert!(
+        short_rules.len() >= 2,
+        "{BUCKET_SHORT_RULE_COEXISTENCE} must have >= 2 queries, got {}",
+        short_rules.len()
+    );
+    for q in &short_rules {
+        assert!(
+            !q.expected_uids.is_empty(),
+            "short-rule query `{}` must specify expected_uids",
+            q.id
+        );
+        for uid in &q.expected_uids {
+            let seed = rule_by_uid.get(uid.as_str()).unwrap_or_else(|| {
+                panic!(
+                    "short-rule query `{}` expected UID `{uid}` must reference a synthetic NodeType::Rule",
+                    q.id
+                )
+            });
+            assert!(
+                seed.body.len() <= SHORT_RULE_BODY_MAX_BYTES,
+                "short-rule `{uid}` body length {} exceeds {SHORT_RULE_BODY_MAX_BYTES} B",
+                seed.body.len()
+            );
+        }
     }
 }
 
@@ -1214,10 +1596,17 @@ fn evaluate_single_query(
             .map(|(_, s)| *s)
             .reduce(f32::max)
     };
-    let (dense_top_uid, dense_top_cos) = dense_ranked
+    let (dense_top_uid, dense_top_cos, dense_top_body_bytes, dense_top_node_type) = dense_ranked
         .first()
-        .map(|(n, s)| (Some(n.uid.clone()), Some(*s)))
-        .unwrap_or((None, None));
+        .map(|(n, s)| {
+            (
+                Some(n.uid.clone()),
+                Some(*s),
+                Some(n.body.len()),
+                Some(format!("{:?}", n.node_type)),
+            )
+        })
+        .unwrap_or((None, None, None, None));
     let dense_top5: Vec<ScoredUid> = dense_ranked
         .iter()
         .take(5)
@@ -1260,12 +1649,15 @@ fn evaluate_single_query(
         token_budget: fixture.token_budget,
         now_iso_opt: Some(&fixture.now_iso),
     };
+    let recall_started = Instant::now();
     let resp = corpus
         .engine
         .recall_context_for_paths(&req, &q.active_paths)
         .unwrap_or_else(|e| panic!("recall failed for `{}`: {e}", q.id));
+    let recall_elapsed_ms = recall_started.elapsed().as_secs_f64() * 1000.0;
 
     let active_uids: Vec<String> = resp.active_hits.iter().map(|h| h.uid.clone()).collect();
+    let active_hit_count = active_uids.len();
     let recalled_active: Vec<ScoredUid> = resp
         .active_hits
         .iter()
@@ -1324,21 +1716,32 @@ fn evaluate_single_query(
         .unwrap_or(0.0);
     let hybrid_ndcg_at_3 = compute_ndcg_at_3(&active_uids, &q.expected_uids);
 
-    let satisfies_rank = |limit: usize| -> bool {
+    let matched_expected_within = |limit: usize| -> usize {
+        let top_set: HashSet<&str> = active_uids.iter().take(limit).map(String::as_str).collect();
+        q.expected_uids
+            .iter()
+            .filter(|uid| top_set.contains(uid.as_str()))
+            .count()
+    };
+    let matched_expected_count = matched_expected_within(fixture.top_k);
+
+    let satisfies_target_rank = |limit: usize| -> bool {
         if q.require_all_expected_in_top_k {
-            q.expected_uids
-                .iter()
-                .all(|uid| active_uids.iter().take(limit).any(|hit| hit == uid))
+            matched_expected_within(limit) == q.expected_uids.len()
+        } else if let Some(min_hits) = q.min_expected_hits {
+            matched_expected_within(limit) >= min_hits
         } else {
             hybrid_rank.is_some_and(|r| r <= limit)
         }
     };
+    let target_max_active_ok = q.max_active_hits.is_none_or(|cap| active_hit_count <= cap);
     let hybrid_hit_target = if q.expect_abstain {
-        abstained
-    } else if let Some(target_limit) = q.target_max_rank {
-        satisfies_rank(target_limit)
+        abstained && target_max_active_ok
+    } else if !q.expected_uids.is_empty() {
+        let target_limit = q.target_max_rank.unwrap_or(fixture.top_k);
+        satisfies_target_rank(target_limit) && target_max_active_ok
     } else {
-        true
+        target_max_active_ok
     };
 
     let enforced_limit = if is_neural {
@@ -1346,12 +1749,52 @@ fn evaluate_single_query(
     } else {
         q.deterministic_enforced_max_rank
     };
-    if let Some(limit) = enforced_limit
-        && !satisfies_rank(limit)
+    let enforced_min_hits = if is_neural {
+        q.neural_enforced_min_expected_hits
+    } else {
+        q.deterministic_enforced_min_expected_hits
+    };
+    let enforced_max_active = if is_neural {
+        q.neural_enforced_max_active_hits.or(q.max_active_hits)
+    } else {
+        q.deterministic_enforced_max_active_hits.or(q.max_active_hits)
+    };
+
+    if q.require_all_expected_in_top_k {
+        if let Some(limit) = enforced_limit
+            && matched_expected_within(limit) != q.expected_uids.len()
+        {
+            counters.failures.push(format!(
+                "{}: expected all {:?} within top-{limit}, got active={active_uids:?} (dense_rank={dense_rank:?}, dense_expected_cos={dense_expected_cos:?}, dense_top={dense_top_uid:?}:{dense_top_cos:?})",
+                q.id, q.expected_uids
+            ));
+        }
+    } else if let Some(min_hits) = enforced_min_hits {
+        let limit = enforced_limit.or(q.target_max_rank).unwrap_or(fixture.top_k);
+        let matched = matched_expected_within(limit);
+        if matched < min_hits {
+            counters.failures.push(format!(
+                "{}: expected >= {min_hits}/{} of {:?} within top-{limit}, matched {matched} in active={active_uids:?} (dense_rank={dense_rank:?}, dense_expected_cos={dense_expected_cos:?})",
+                q.id,
+                q.expected_uids.len(),
+                q.expected_uids
+            ));
+        }
+    } else if let Some(limit) = enforced_limit
+        && !hybrid_rank.is_some_and(|r| r <= limit)
     {
         counters.failures.push(format!(
-            "{}: expected {:?} within top-{limit} (all_required={}), got active={active_uids:?} (dense_rank={dense_rank:?}, dense_expected_cos={dense_expected_cos:?}, dense_top={dense_top_uid:?}:{dense_top_cos:?})",
-            q.id, q.expected_uids, q.require_all_expected_in_top_k
+            "{}: expected {:?} within top-{limit}, got active={active_uids:?} (dense_rank={dense_rank:?}, dense_expected_cos={dense_expected_cos:?}, dense_top={dense_top_uid:?}:{dense_top_cos:?})",
+            q.id, q.expected_uids
+        ));
+    }
+
+    if let Some(cap) = enforced_max_active
+        && active_hit_count > cap
+    {
+        counters.failures.push(format!(
+            "{}: active_hit_count {active_hit_count} exceeded enforced max_active_hits {cap} (active={active_uids:?})",
+            q.id
         ));
     }
 
@@ -1364,6 +1807,11 @@ fn evaluate_single_query(
         active_paths: q.active_paths.clone(),
         expected_uids: q.expected_uids.clone(),
         expect_abstain: q.expect_abstain,
+        min_expected_hits: q.min_expected_hits,
+        max_active_hits: q.max_active_hits,
+        matched_expected_count,
+        active_hit_count,
+        recall_elapsed_ms,
         hybrid_rank,
         hybrid_hit_target,
         hybrid_mrr_at_5,
@@ -1374,6 +1822,8 @@ fn evaluate_single_query(
         dense_expected_cos,
         dense_top_uid,
         dense_top_cos,
+        dense_top_body_bytes,
+        dense_top_node_type,
         dense_top5,
         bg_count: bg_stats.map(|s| s.count),
         bg_median: bg_stats.map(|s| s.median),
@@ -1423,29 +1873,146 @@ fn check_mode_floors(
     floors: &MetricFloors,
     failures: &mut Vec<String>,
 ) {
-    if report.overall_hybrid_recall_at_5 < floors.min_overall_hybrid_recall_at_5 {
+    if report.single_topic_summary.hybrid_recall_at_5 < floors.min_single_topic_hybrid_recall_at_5 {
         failures.push(format!(
-            "overall_hybrid_recall_at_5 {:.4} < floor {:.4}",
-            report.overall_hybrid_recall_at_5, floors.min_overall_hybrid_recall_at_5
+            "single_topic_hybrid_recall_at_5 {:.4} < floor {:.4}",
+            report.single_topic_summary.hybrid_recall_at_5,
+            floors.min_single_topic_hybrid_recall_at_5
         ));
     }
-    if report.overall_hybrid_mrr_at_5 < floors.min_overall_hybrid_mrr_at_5 {
+    if report.single_topic_summary.hybrid_mrr_at_5 < floors.min_single_topic_hybrid_mrr_at_5 {
         failures.push(format!(
-            "overall_hybrid_mrr_at_5 {:.4} < floor {:.4}",
-            report.overall_hybrid_mrr_at_5, floors.min_overall_hybrid_mrr_at_5
+            "single_topic_hybrid_mrr_at_5 {:.4} < floor {:.4}",
+            report.single_topic_summary.hybrid_mrr_at_5, floors.min_single_topic_hybrid_mrr_at_5
         ));
     }
-    if report.overall_dense_mrr_at_5 < floors.min_overall_dense_mrr_at_5 {
+    if report.single_topic_summary.dense_mrr_at_5 < floors.min_single_topic_dense_mrr_at_5 {
         failures.push(format!(
-            "overall_dense_mrr_at_5 {:.4} < floor {:.4}",
-            report.overall_dense_mrr_at_5, floors.min_overall_dense_mrr_at_5
+            "single_topic_dense_mrr_at_5 {:.4} < floor {:.4}",
+            report.single_topic_summary.dense_mrr_at_5, floors.min_single_topic_dense_mrr_at_5
         ));
     }
-    if report.ood_margins.abstention_rate < floors.min_ood_abstention_rate {
+    if report.ood_legacy_margins.abstention_rate < floors.min_legacy_ood_abstention_rate {
         failures.push(format!(
-            "ood_abstention_rate {:.4} < floor {:.4}",
-            report.ood_margins.abstention_rate, floors.min_ood_abstention_rate
+            "ood_legacy_abstention_rate {:.4} < floor {:.4}",
+            report.ood_legacy_margins.abstention_rate, floors.min_legacy_ood_abstention_rate
         ));
+    }
+    if let Some(min_conv_ood) = floors.min_conversational_ood_abstention_rate
+        && report.ood_conversational_margins.abstention_rate < min_conv_ood
+    {
+        failures.push(format!(
+            "ood_conversational_abstention_rate {:.4} < floor {:.4}",
+            report.ood_conversational_margins.abstention_rate, min_conv_ood
+        ));
+    }
+    if let Some(min_compound_hits) = floors.min_compound_min_expected_hit_rate
+        && report.compound_mixed_summary.compound_min_expected_hits_rate < min_compound_hits
+    {
+        failures.push(format!(
+            "compound_min_expected_hits_rate {:.4} < floor {:.4}",
+            report.compound_mixed_summary.compound_min_expected_hits_rate, min_compound_hits
+        ));
+    }
+    if let Some(min_mixed_target) = floors.min_mixed_strict_target_hit_rate
+        && report.compound_mixed_summary.mixed_strict_target_hit_rate < min_mixed_target
+    {
+        failures.push(format!(
+            "mixed_strict_target_hit_rate {:.4} < floor {:.4}",
+            report.compound_mixed_summary.mixed_strict_target_hit_rate, min_mixed_target
+        ));
+    }
+}
+
+fn summarize_latency(samples: &[f64]) -> LatencyStats {
+    if samples.is_empty() {
+        return LatencyStats {
+            samples: 0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+            mean_ms: 0.0,
+        };
+    }
+    let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return LatencyStats {
+            samples: 0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+            mean_ms: 0.0,
+        };
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let pct = |p: f64| -> f64 {
+        let idx = ((p * (n as f64)).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1);
+        sorted[idx]
+    };
+    let mean_ms = sorted.iter().copied().sum::<f64>() / (n as f64);
+    LatencyStats {
+        samples: n,
+        p50_ms: pct(0.50),
+        p95_ms: pct(0.95),
+        max_ms: sorted[n - 1],
+        mean_ms,
+    }
+}
+
+fn measure_clause_embed_latency(embedder: &dyn Embedder) -> ClauseEmbedLatencySummary {
+    const CLAUSE_SAMPLES: [&str; 12] = [
+        "How many failed verification tries permanently invalidate the one-time browser login token?",
+        "Which SQLite PRAGMA foreign_keys and recursive_triggers settings must run on every pool checkout?",
+        "How does ci-check resolve governing ADRs lazily from effective base objects?",
+        "Why is tokio::sync::mpsc::unbounded_channel banned in async worker pipelines?",
+        "Yerel Git yazma izni açıkken --no-verify komutları engellenmeye devam eder mi?",
+        "Üretim değişikliği için doğrulanmış geri alma adımı ve sağlık kontrolü nasıl hazırlanır?",
+        "İndirilen model arşivi açılırken dizin dışına taşma saldırıları nasıl önlenir?",
+        "exclude_path_globs alanı yetki kapsamını daraltır mı?",
+        "Wie sind domainbezogene Maintainer-Rollen und Quorum-Regeln in maintainers.toml konfiguriert?",
+        "Comment la vérification SHA-256 en Rust pur évite-t-elle les blocs unsafe?",
+        "ローカル専用の機密ルールがクラウドLLMに漏洩しない仕組みはどうなっていますか？",
+        "How does direct-snapshot rejected-option scanning avoid StrictFilter blind spots?",
+    ];
+
+    // Warm-up passes before timing sequential 1-, 2-, and 3-clause query embeddings.
+    for sample in CLAUSE_SAMPLES.iter().take(2) {
+        black_box(embedder.embed_query(sample));
+    }
+
+    let n = CLAUSE_SAMPLES.len();
+    let mut one_ms = Vec::with_capacity(n);
+    let mut two_ms = Vec::with_capacity(n);
+    let mut three_ms = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let c1 = CLAUSE_SAMPLES[i];
+        let c2 = CLAUSE_SAMPLES[(i + 4) % n];
+        let c3 = CLAUSE_SAMPLES[(i + 8) % n];
+
+        let t1 = Instant::now();
+        black_box(embedder.embed_query(c1));
+        one_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+        let t2 = Instant::now();
+        black_box(embedder.embed_query(c1));
+        black_box(embedder.embed_query(c2));
+        two_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+
+        let t3 = Instant::now();
+        black_box(embedder.embed_query(c1));
+        black_box(embedder.embed_query(c2));
+        black_box(embedder.embed_query(c3));
+        three_ms.push(t3.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    ClauseEmbedLatencySummary {
+        one_clause: summarize_latency(&one_ms),
+        two_clauses: summarize_latency(&two_ms),
+        three_clauses: summarize_latency(&three_ms),
     }
 }
 
@@ -1477,6 +2044,8 @@ fn run_benchmark(embedder: Arc<dyn Embedder>, mode_label: &str) -> BenchmarkRepo
         })
         .collect();
 
+    let clause_embed_latency_ms = measure_clause_embed_latency(corpus.engine.embedder().as_ref());
+
     let report = build_report(
         &fixture,
         mode_label,
@@ -1485,6 +2054,7 @@ fn run_benchmark(embedder: Arc<dyn Embedder>, mode_label: &str) -> BenchmarkRepo
         &corpus,
         &counters,
         query_reports,
+        clause_embed_latency_ms,
     );
 
     print_summary_table(&report);
@@ -1507,6 +2077,7 @@ fn run_benchmark(embedder: Arc<dyn Embedder>, mode_label: &str) -> BenchmarkRepo
     report
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_report(
     fixture: &BenchmarkFixture,
     mode_label: &str,
@@ -1515,6 +2086,7 @@ fn build_report(
     corpus: &HydratedCorpus,
     counters: &ViolationCounters,
     query_reports: Vec<QueryTelemetry>,
+    clause_embed_latency_ms: ClauseEmbedLatencySummary,
 ) -> BenchmarkReport {
     let mut bucket_groups: BTreeMap<String, Vec<&QueryTelemetry>> = BTreeMap::new();
     for qr in &query_reports {
@@ -1530,6 +2102,17 @@ fn build_report(
         .iter()
         .filter(|q| !q.expected_uids.is_empty())
         .collect();
+    let ranked_single: Vec<&QueryTelemetry> = ranked_all
+        .iter()
+        .copied()
+        .filter(|q| !is_compound_or_mixed_bucket(&q.bucket))
+        .collect();
+    let ranked_compound_mixed: Vec<&QueryTelemetry> = ranked_all
+        .iter()
+        .copied()
+        .filter(|q| is_compound_or_mixed_bucket(&q.bucket))
+        .collect();
+
     let ranked_denom = ranked_all.len().max(1) as f64;
     let overall_hybrid_recall_at_1 = ranked_all
         .iter()
@@ -1566,7 +2149,18 @@ fn build_report(
             .unwrap_or(0.0)
     }) / ranked_denom;
 
-    let ood_margins = summarize_ood_margins(&query_reports, &ranked_all);
+    let single_topic_summary = summarize_single_topic(&ranked_single);
+    let compound_mixed_summary = summarize_compound_mixed(&ranked_compound_mixed);
+    let ood_margins = summarize_ood_margins_for(&query_reports, &ranked_all, is_ood_bucket);
+    let ood_legacy_margins =
+        summarize_ood_margins_for(&query_reports, &ranked_all, |b| b == BUCKET_OOD_LEGACY);
+    let ood_conversational_margins = summarize_ood_margins_for(
+        &query_reports,
+        &ranked_all,
+        |b| b == BUCKET_OOD_SHORT_CONVERSATIONAL,
+    );
+    let recall_samples: Vec<f64> = query_reports.iter().map(|q| q.recall_elapsed_ms).collect();
+    let recall_latency_ms = summarize_latency(&recall_samples);
 
     BenchmarkReport {
         schema_version: fixture.schema_version.clone(),
@@ -1591,9 +2185,151 @@ fn build_report(
         overall_dense_recall_at_1,
         overall_dense_recall_at_5,
         overall_dense_mrr_at_5,
+        single_topic_summary,
+        compound_mixed_summary,
         ood_margins,
+        ood_legacy_margins,
+        ood_conversational_margins,
+        recall_latency_ms,
+        clause_embed_latency_ms,
         buckets,
         queries: query_reports,
+    }
+}
+
+fn summarize_single_topic(ranked_single: &[&QueryTelemetry]) -> SingleTopicSummary {
+    let n = ranked_single.len();
+    let denom = n.max(1) as f64;
+    let hybrid_recall_at_1 = ranked_single
+        .iter()
+        .filter(|q| q.hybrid_rank == Some(1))
+        .count() as f64
+        / denom;
+    let hybrid_recall_at_5 = ranked_single
+        .iter()
+        .filter(|q| q.hybrid_rank.is_some_and(|r| r <= 5))
+        .count() as f64
+        / denom;
+    let hybrid_mrr_at_5 = ranked_single
+        .iter()
+        .fold(0.0_f64, |a, q| a + q.hybrid_mrr_at_5)
+        / denom;
+    let hybrid_strict_target_hit_rate = ranked_single
+        .iter()
+        .filter(|q| q.hybrid_hit_target)
+        .count() as f64
+        / denom;
+    let dense_recall_at_1 = ranked_single
+        .iter()
+        .filter(|q| q.dense_rank == Some(1))
+        .count() as f64
+        / denom;
+    let dense_recall_at_5 = ranked_single
+        .iter()
+        .filter(|q| q.dense_rank.is_some_and(|r| r <= 5))
+        .count() as f64
+        / denom;
+    let dense_mrr_at_5 = ranked_single.iter().fold(0.0_f64, |acc, q| {
+        acc + q
+            .dense_rank
+            .filter(|&r| r <= 5)
+            .map(|r| 1.0 / (r as f64))
+            .unwrap_or(0.0)
+    }) / denom;
+    SingleTopicSummary {
+        query_count: n,
+        hybrid_recall_at_1: if n > 0 { hybrid_recall_at_1 } else { 0.0 },
+        hybrid_recall_at_5: if n > 0 { hybrid_recall_at_5 } else { 0.0 },
+        hybrid_mrr_at_5: if n > 0 { hybrid_mrr_at_5 } else { 0.0 },
+        hybrid_strict_target_hit_rate: if n > 0 {
+            hybrid_strict_target_hit_rate
+        } else {
+            0.0
+        },
+        dense_recall_at_1: if n > 0 { dense_recall_at_1 } else { 0.0 },
+        dense_recall_at_5: if n > 0 { dense_recall_at_5 } else { 0.0 },
+        dense_mrr_at_5: if n > 0 { dense_mrr_at_5 } else { 0.0 },
+    }
+}
+
+fn summarize_compound_mixed(items: &[&QueryTelemetry]) -> CompoundMixedSummary {
+    let n = items.len();
+    let denom = n.max(1) as f64;
+    let compound_items: Vec<&&QueryTelemetry> = items
+        .iter()
+        .filter(|q| q.bucket == BUCKET_COMPOUND_MULTI_TOPIC)
+        .collect();
+    let mixed_items: Vec<&&QueryTelemetry> = items
+        .iter()
+        .filter(|q| q.bucket == BUCKET_MIXED_TASK_CHATTY)
+        .collect();
+    let compound_query_count = compound_items.len();
+    let mixed_query_count = mixed_items.len();
+    let any_expected_hit_rate = items
+        .iter()
+        .filter(|q| q.matched_expected_count >= 1)
+        .count() as f64
+        / denom;
+    let compound_min_expected_hits_rate = if compound_query_count > 0 {
+        compound_items
+            .iter()
+            .filter(|q| q.matched_expected_count >= q.min_expected_hits.unwrap_or(2))
+            .count() as f64
+            / (compound_query_count as f64)
+    } else {
+        0.0
+    };
+    let mixed_strict_target_hit_rate = if mixed_query_count > 0 {
+        mixed_items.iter().filter(|q| q.hybrid_hit_target).count() as f64
+            / (mixed_query_count as f64)
+    } else {
+        0.0
+    };
+    let hybrid_recall_at_1 = items
+        .iter()
+        .filter(|q| q.hybrid_rank == Some(1))
+        .count() as f64
+        / denom;
+    let hybrid_recall_at_5 = items
+        .iter()
+        .filter(|q| q.hybrid_rank.is_some_and(|r| r <= 5))
+        .count() as f64
+        / denom;
+    let hybrid_mrr_at_5 = items.iter().fold(0.0_f64, |a, q| a + q.hybrid_mrr_at_5) / denom;
+    let hybrid_strict_target_hit_rate = items
+        .iter()
+        .filter(|q| q.hybrid_hit_target)
+        .count() as f64
+        / denom;
+    let dense_mrr_at_5 = items.iter().fold(0.0_f64, |acc, q| {
+        acc + q
+            .dense_rank
+            .filter(|&r| r <= 5)
+            .map(|r| 1.0 / (r as f64))
+            .unwrap_or(0.0)
+    }) / denom;
+    let mean_active_hit_count = items
+        .iter()
+        .fold(0.0_f64, |acc, q| acc + (q.active_hit_count as f64))
+        / denom;
+
+    CompoundMixedSummary {
+        query_count: n,
+        compound_query_count,
+        mixed_query_count,
+        any_expected_hit_rate: if n > 0 { any_expected_hit_rate } else { 0.0 },
+        compound_min_expected_hits_rate,
+        mixed_strict_target_hit_rate,
+        hybrid_recall_at_1: if n > 0 { hybrid_recall_at_1 } else { 0.0 },
+        hybrid_recall_at_5: if n > 0 { hybrid_recall_at_5 } else { 0.0 },
+        hybrid_mrr_at_5: if n > 0 { hybrid_mrr_at_5 } else { 0.0 },
+        hybrid_strict_target_hit_rate: if n > 0 {
+            hybrid_strict_target_hit_rate
+        } else {
+            0.0
+        },
+        dense_mrr_at_5: if n > 0 { dense_mrr_at_5 } else { 0.0 },
+        mean_active_hit_count: if n > 0 { mean_active_hit_count } else { 0.0 },
     }
 }
 
@@ -1672,13 +2408,17 @@ fn summarize_bucket(items: &[&QueryTelemetry]) -> BucketSummary {
     }
 }
 
-fn summarize_ood_margins(
+fn summarize_ood_margins_for<F>(
     query_reports: &[QueryTelemetry],
-    ranked_all: &[&QueryTelemetry],
-) -> OodMarginSummary {
+    ranked_in_domain: &[&QueryTelemetry],
+    bucket_filter: F,
+) -> OodMarginSummary
+where
+    F: Fn(&str) -> bool,
+{
     let ood_items: Vec<&QueryTelemetry> = query_reports
         .iter()
-        .filter(|q| q.bucket == "ood_abstention")
+        .filter(|q| bucket_filter(&q.bucket))
         .collect();
     let abstained_count = ood_items.iter().filter(|q| q.abstained).count();
     let mut max_top_cos = f32::NEG_INFINITY;
@@ -1714,7 +2454,7 @@ fn summarize_ood_margins(
     if !max_d_q75.is_finite() {
         max_d_q75 = 0.0;
     }
-    let in_domain_min_top_cos = ranked_all
+    let in_domain_min_top_cos = ranked_in_domain
         .iter()
         .filter_map(|q| q.dense_top_cos)
         .reduce(f32::min);
@@ -1783,20 +2523,56 @@ fn print_summary_table(report: &BenchmarkReport) {
         );
     }
     eprintln!(
-        "OVERALL: hybrid R@1={:.3} R@5={:.3} MRR@5={:.3} target={:.3} | dense R@1={:.3} R@5={:.3} MRR@5={:.3} | OOD abst={}/{} max_cos={:.4} (margin={:+.4}, max_z={:+.2}, max_dq75={:+.4})",
-        report.overall_hybrid_recall_at_1,
-        report.overall_hybrid_recall_at_5,
-        report.overall_hybrid_mrr_at_5,
-        report.overall_hybrid_strict_target_hit_rate,
-        report.overall_dense_recall_at_1,
-        report.overall_dense_recall_at_5,
-        report.overall_dense_mrr_at_5,
+        "SINGLE-TOPIC (n={}): hybrid R@1={:.3} R@5={:.3} MRR@5={:.3} target={:.3} | dense R@1={:.3} R@5={:.3} MRR@5={:.3}",
+        report.single_topic_summary.query_count,
+        report.single_topic_summary.hybrid_recall_at_1,
+        report.single_topic_summary.hybrid_recall_at_5,
+        report.single_topic_summary.hybrid_mrr_at_5,
+        report.single_topic_summary.hybrid_strict_target_hit_rate,
+        report.single_topic_summary.dense_recall_at_1,
+        report.single_topic_summary.dense_recall_at_5,
+        report.single_topic_summary.dense_mrr_at_5
+    );
+    eprintln!(
+        "COMPOUND+MIXED (n={}, cmp={}, mix={}): any_hit={:.3} cmp_min_exp={:.3} mix_target={:.3} R@1={:.3} R@5={:.3} MRR@5={:.3} target={:.3} mean_hits={:.2}",
+        report.compound_mixed_summary.query_count,
+        report.compound_mixed_summary.compound_query_count,
+        report.compound_mixed_summary.mixed_query_count,
+        report.compound_mixed_summary.any_expected_hit_rate,
+        report.compound_mixed_summary.compound_min_expected_hits_rate,
+        report.compound_mixed_summary.mixed_strict_target_hit_rate,
+        report.compound_mixed_summary.hybrid_recall_at_1,
+        report.compound_mixed_summary.hybrid_recall_at_5,
+        report.compound_mixed_summary.hybrid_mrr_at_5,
+        report.compound_mixed_summary.hybrid_strict_target_hit_rate,
+        report.compound_mixed_summary.mean_active_hit_count
+    );
+    eprintln!(
+        "OOD: all={}/{} (max_cos={:.4}, margin={:+.4}, max_z={:+.2}, max_dq75={:+.4}) | legacy={}/{} (max_cos={:.4}) | conv={}/{} (max_cos={:.4})",
         report.ood_margins.abstained_count,
         report.ood_margins.total_ood_queries,
         report.ood_margins.max_top_cos,
         report.ood_margins.min_margin_to_0_84,
         report.ood_margins.max_z_score,
-        report.ood_margins.max_d_q75
+        report.ood_margins.max_d_q75,
+        report.ood_legacy_margins.abstained_count,
+        report.ood_legacy_margins.total_ood_queries,
+        report.ood_legacy_margins.max_top_cos,
+        report.ood_conversational_margins.abstained_count,
+        report.ood_conversational_margins.total_ood_queries,
+        report.ood_conversational_margins.max_top_cos
+    );
+    eprintln!(
+        "LATENCY: recall p50={:.2}ms p95={:.2}ms max={:.2}ms | clause_embed 1c={:.2}/{:.2}ms 2c={:.2}/{:.2}ms 3c={:.2}/{:.2}ms (p50/p95)",
+        report.recall_latency_ms.p50_ms,
+        report.recall_latency_ms.p95_ms,
+        report.recall_latency_ms.max_ms,
+        report.clause_embed_latency_ms.one_clause.p50_ms,
+        report.clause_embed_latency_ms.one_clause.p95_ms,
+        report.clause_embed_latency_ms.two_clauses.p50_ms,
+        report.clause_embed_latency_ms.two_clauses.p95_ms,
+        report.clause_embed_latency_ms.three_clauses.p50_ms,
+        report.clause_embed_latency_ms.three_clauses.p95_ms
     );
 }
 

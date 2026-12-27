@@ -156,6 +156,20 @@ pub struct CodeDbCacheStamp {
     pub write_epoch: u64,
     pub conn_total_changes: i64,
     pub mem_counts: Option<(i64, i64, i64)>,
+    pub mem_meta_hash: Option<u64>,
+}
+
+fn query_in_memory_scip_meta_hash(
+    conn: &Connection,
+    namespace: &str,
+) -> rusqlite::Result<Option<u64>> {
+    let sha_opt = super::code_search_stats::load_indexed_commit_sha_fail_open(conn, namespace)?;
+    Ok(sha_opt.map(|sha| {
+        let digest = blake3::hash(sha.as_bytes());
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&digest.as_bytes()[..8]);
+        u64::from_le_bytes(bytes)
+    }))
 }
 
 fn query_code_db_counts(conn: &Connection, namespace: &str) -> rusqlite::Result<(i64, i64, i64)> {
@@ -187,10 +201,13 @@ pub fn query_code_db_cache_stamp_for_pool(
     let schema_version: i64 = conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
     let write_epoch = conn.pool_write_epoch();
     let conn_total_changes: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
-    let mem_counts = if conn.is_in_memory() {
-        Some(query_code_db_counts(conn, namespace)?)
+    let (mem_counts, mem_meta_hash) = if conn.is_in_memory() {
+        (
+            Some(query_code_db_counts(conn, namespace)?),
+            query_in_memory_scip_meta_hash(conn, namespace)?,
+        )
     } else {
-        None
+        (None, None)
     };
     Ok(CodeDbCacheStamp {
         conn_id: conn.conn_id(),
@@ -199,6 +216,7 @@ pub fn query_code_db_cache_stamp_for_pool(
         write_epoch,
         conn_total_changes,
         mem_counts,
+        mem_meta_hash,
     })
 }
 
@@ -212,6 +230,7 @@ pub fn query_code_db_cache_stamp(
     let write_epoch = CODE_DB_WRITE_EPOCH.load(Ordering::Acquire);
     let conn_total_changes: i64 = conn.query_row("SELECT total_changes();", [], |r| r.get(0))?;
     let mem_counts = Some(query_code_db_counts(conn, namespace)?);
+    let mem_meta_hash = query_in_memory_scip_meta_hash(conn, namespace)?;
     Ok(CodeDbCacheStamp {
         conn_id: 0,
         data_version,
@@ -219,6 +238,7 @@ pub fn query_code_db_cache_stamp(
         write_epoch,
         conn_total_changes,
         mem_counts,
+        mem_meta_hash,
     })
 }
 
@@ -929,6 +949,7 @@ mod tests {
                 symbol_df_ready: ready,
                 has_fts: true,
                 exceeds_small_cap: false,
+                indexed_commit_sha: None,
             })
         };
         let key_v1 = PathStatsCacheKey {

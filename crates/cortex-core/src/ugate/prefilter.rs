@@ -46,7 +46,7 @@ pub fn provisional_sentence_dedup_hash(namespace: &str, text: &str) -> String {
     exact_dedup_hash(namespace, text)
 }
 
-fn is_cjk_kana_hangul(c: char) -> bool {
+pub(crate) fn is_cjk_kana_hangul(c: char) -> bool {
     matches!(
         c as u32,
         0x1100..=0x11FF
@@ -61,7 +61,7 @@ fn is_cjk_kana_hangul(c: char) -> bool {
 
 /// Non-space-delimited abugida scripts (Thai, Lao, Tibetan, Myanmar, Khmer) exempt from the
 /// whitespace word-count check while still enforcing `>= 20` graphemes and `>= 12` alnum chars.
-fn is_non_space_abugida(c: char) -> bool {
+pub(crate) fn is_non_space_abugida(c: char) -> bool {
     matches!(
         c as u32,
         0x0E00..=0x0E7F
@@ -251,7 +251,7 @@ fn is_abbreviation_dot(cur: &str) -> bool {
 }
 
 #[inline]
-fn is_single_quoted_char_literal(chars: &[char], i: usize) -> bool {
+pub(crate) fn is_single_quoted_char_literal(chars: &[char], i: usize) -> bool {
     i > 0 && chars[i - 1] == '\'' && i + 1 < chars.len() && chars[i + 1] == '\''
 }
 
@@ -335,7 +335,7 @@ fn ascii_terminator_trailing_extra(chars: &[char], i: usize, allow_right_bracket
     None
 }
 
-fn is_rust_macro_bang(chars: &[char], i: usize) -> bool {
+pub(crate) fn is_rust_macro_bang(chars: &[char], i: usize) -> bool {
     let mut next_non_ws = i + 1;
     while next_non_ws < chars.len() && chars[next_non_ws].is_whitespace() {
         next_non_ws += 1;

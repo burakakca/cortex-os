@@ -19,7 +19,8 @@ pub(crate) use analyze::extract_code_search_tokens;
 pub(crate) use classify::extract_display_name_tokens_for_df;
 pub(crate) use classify::{
     extract_path_segments_for_df, for_each_display_name_token_for_df, is_code_shaped_raw_word,
-    is_test_scip_symbol, query_has_code_shaped_token, trim_code_word_core,
+    is_test_scip_symbol, query_has_code_shaped_token, query_has_strong_non_hyphen_code_token,
+    trim_code_word_core,
 };
 #[cfg(test)]
 pub(crate) use coherence::count_distinct_matched_query_tokens_with_ubiquitous;
@@ -31,7 +32,7 @@ pub(crate) const MAX_SCIP_QUERY_TOKENS: usize = 16;
 /// Minimum whitespace word count above which a prompt is treated as a long prose essay where
 /// bare unpunctuated `CamelCase` words (e.g. `OpenCode`, `GitHub`) do not bypass multi-token
 /// coherence (`DF-314-03a`, language-agnostic per `ADR-0008`).
-pub(super) const LONG_PROSE_ESSAY_MIN_WORDS: usize = 32;
+pub(crate) const LONG_PROSE_ESSAY_MIN_WORDS: usize = 32;
 
 /// Parsed language-agnostic SCIP search query specification (`ADR-0008`: zero static lexicons).
 pub(crate) struct CodeSearchQuerySpec {
@@ -40,6 +41,7 @@ pub(crate) struct CodeSearchQuerySpec {
     pub(crate) allow_prefix: bool,
     pub(crate) is_multiword_non_code_prose: bool,
     pub(crate) is_mixed_long_prompt: bool,
+    pub(crate) has_structural_code_ident: bool,
     pub(crate) allow_test_symbols: bool,
     pub(crate) ws_word_count: usize,
     pub(super) raw_trimmed: String,

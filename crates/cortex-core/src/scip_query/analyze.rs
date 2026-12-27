@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use super::classify::{
-    is_backslash_path_core, is_dotted_code_core, is_hyphen_code_core, normalize_path_core,
-    query_mentions_test_intent,
+    is_backslash_path_core, is_dotted_code_core, is_hyphen_code_core, is_structural_camel_ident,
+    is_structural_double_colon_ident, normalize_path_core, query_mentions_test_intent,
 };
 use super::{
     CodeSearchQuerySpec, LONG_PROSE_ESSAY_MIN_WORDS, MAX_SCIP_QUERY_TOKENS,
@@ -16,6 +16,115 @@ use std::collections::HashSet;
 fn push_unique_str(out: &mut Vec<String>, val: String) {
     if !val.is_empty() && !out.contains(&val) {
         out.push(val);
+    }
+}
+
+struct WordCodeShape {
+    word_is_code: bool,
+    is_code_core: bool,
+    is_double_colon: bool,
+    is_slash_path: bool,
+    is_path_like: bool,
+    is_multi_dot_path: bool,
+    is_hyphen_only: bool,
+}
+
+fn classify_word_code_shape(raw_word: &str, core: &str, core_lower: &str) -> WordCodeShape {
+    let word_is_code = is_code_shaped_raw_word(raw_word);
+    let is_code_core = word_is_code && !core.is_empty();
+    let is_double_colon = is_code_core && core.contains("::");
+    let is_slash_path =
+        is_code_core && !is_double_colon && (core.contains('/') || is_backslash_path_core(core));
+    let is_path_like =
+        is_slash_path || (is_code_core && !is_double_colon && is_dotted_code_core(core));
+    // Multi-dot non-slash tokens with an alphabetic final segment (`policy.lock.json`,
+    // `POLICY.LOCK.JSON`, `self.pool.exec` — excluding pure numeric versions like `v3.19.10`):
+    // keep only the leading stem in `non_slash_path_tokens` so shared filename tails never
+    // leak into prose coherence or secondary-prose expansion while remaining searchable in FTS.
+    let is_multi_dot_path = is_path_like
+        && !is_slash_path
+        && core_lower.trim_start_matches('.').matches('.').count() >= 2
+        && core_lower
+            .rsplit_once('.')
+            .is_some_and(|(_, tail)| tail.bytes().any(|b| b.is_ascii_alphabetic()));
+    let is_hyphen_only = is_code_core
+        && !is_double_colon
+        && !is_path_like
+        && !core.contains('_')
+        && is_hyphen_code_core(core);
+    WordCodeShape {
+        word_is_code,
+        is_code_core,
+        is_double_colon,
+        is_slash_path,
+        is_path_like,
+        is_multi_dot_path,
+        is_hyphen_only,
+    }
+}
+
+struct SubTokenClassification {
+    tier: u8,
+    rev_len: usize,
+    is_explicit_ident: bool,
+    is_camel_ident: bool,
+    is_structural_ident: bool,
+}
+
+fn classify_sub_token(
+    raw: &str,
+    lower: &str,
+    shape: &WordCodeShape,
+    is_long_prose_essay: bool,
+) -> SubTokenClassification {
+    let has_underscore = raw.contains('_');
+    let has_alpha_digit = raw.chars().any(|ch| ch.is_ascii_digit())
+        && raw.chars().any(|ch| ch.is_ascii_alphabetic());
+    let is_camel =
+        raw.chars().any(char::is_lowercase) && raw.chars().skip(1).any(char::is_uppercase);
+    let is_explicit_ident = !shape.is_path_like && (has_underscore || has_alpha_digit);
+    let is_camel_ident = !shape.is_path_like
+        && !is_explicit_ident
+        && is_camel
+        && !shape.is_double_colon
+        && !shape.is_hyphen_only
+        && !is_long_prose_essay;
+    let is_structural_camel = !shape.is_path_like
+        && !shape.is_double_colon
+        && !shape.is_hyphen_only
+        && !is_long_prose_essay
+        && is_camel
+        && is_structural_camel_ident(raw);
+    let is_structural_ident = !shape.is_path_like
+        && ((has_underscore && raw.chars().any(char::is_alphabetic)) || is_structural_camel);
+    let is_direct_code = !shape.is_path_like
+        && (has_underscore
+            || has_alpha_digit
+            || (is_camel && (!is_long_prose_essay || shape.is_double_colon)));
+    let is_demoted_essay_camel = is_long_prose_essay
+        && is_camel
+        && !shape.is_double_colon
+        && !shape.is_path_like
+        && !shape.is_hyphen_only;
+    let char_len = lower.chars().count();
+    let (tier, rev_len) = if is_direct_code {
+        (0u8, 0usize)
+    } else if shape.word_is_code && !is_demoted_essay_camel && char_len >= 3 {
+        (1u8, 0usize)
+    } else {
+        match char_len {
+            6.. => (2u8, 12usize.saturating_sub(char_len.min(12))),
+            5 => (3u8, 0usize),
+            4 => (4u8, 0usize),
+            _ => (5u8, 0usize),
+        }
+    };
+    SubTokenClassification {
+        tier,
+        rev_len,
+        is_explicit_ident,
+        is_camel_ident,
+        is_structural_ident,
     }
 }
 
@@ -30,6 +139,7 @@ pub(crate) fn analyze_code_search_query(
     let is_long_prose_essay = ws_word_count >= LONG_PROSE_ESSAY_MIN_WORDS;
 
     let mut has_code_shaped_word = false;
+    let mut has_structural_code_ident = false;
     let mut code_shaped_cores = Vec::new();
     let mut explicit_code_idents = Vec::new();
     let mut camel_code_idents = Vec::new();
@@ -44,51 +154,28 @@ pub(crate) fn analyze_code_search_query(
     let mut tok_idx = 0usize;
 
     for raw_word in ws_words {
-        let word_is_code = is_code_shaped_raw_word(raw_word);
         let core = trim_code_word_core(raw_word);
         let core_lower = crate::util::lower_token(core);
-        let is_code_core = word_is_code && !core.is_empty();
-        let is_double_colon = is_code_core && core.contains("::");
-        let is_slash_path =
-            is_code_core && !is_double_colon && (core.contains('/') || is_backslash_path_core(core));
-        let is_path_like =
-            is_slash_path || (is_code_core && !is_double_colon && is_dotted_code_core(core));
-        // Multi-dot non-slash tokens with an alphabetic final segment (`policy.lock.json`,
-        // `POLICY.LOCK.JSON`, `self.pool.exec` — excluding pure numeric versions like `v3.19.10`):
-        // keep only the leading stem in `non_slash_path_tokens` so shared filename tails never
-        // leak into prose coherence or secondary-prose expansion while remaining searchable in FTS.
-        let is_multi_dot_path = is_path_like
-            && !is_slash_path
-            && core_lower.trim_start_matches('.').matches('.').count() >= 2
-            && core_lower
-                .rsplit_once('.')
-                .is_some_and(|(_, tail)| tail.bytes().any(|b| b.is_ascii_alphabetic()));
-        let is_hyphen_only = is_code_core
-            && !is_double_colon
-            && !is_path_like
-            && !core.contains('_')
-            && is_hyphen_code_core(core);
+        let shape = classify_word_code_shape(raw_word, core, &core_lower);
 
-        if is_code_core {
+        if shape.is_code_core {
             has_code_shaped_word = true;
             code_shaped_cores.push(core_lower.clone());
-            if is_double_colon {
+            if shape.is_double_colon {
                 push_unique_str(&mut explicit_code_idents, core_lower.clone());
-            } else if is_path_like {
+                has_structural_code_ident |= is_structural_double_colon_ident(core);
+            } else if shape.is_path_like {
                 push_unique_str(&mut path_cores, core_lower.clone());
-                has_multidot_path |= is_multi_dot_path;
-                if !is_slash_path
+                has_multidot_path |= shape.is_multi_dot_path;
+                if !shape.is_slash_path
                     && let Some((_, last_raw)) = core.rsplit_once('.')
                     && last_raw.chars().count() >= 6
-                    && last_raw
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_lowercase())
+                    && last_raw.chars().next().is_some_and(|c| c.is_ascii_lowercase())
                     && last_raw.chars().any(|c| c.is_ascii_uppercase())
                 {
                     camel_dotted_members.insert(core_lower.clone());
                 }
-            } else if is_hyphen_only {
+            } else if shape.is_hyphen_only {
                 let parts: Vec<String> = core_lower
                     .split('-')
                     .filter(|part| part.chars().count() >= 2)
@@ -112,52 +199,24 @@ pub(crate) fn analyze_code_search_query(
             if lower.chars().count() < 2 {
                 continue;
             }
-            if is_slash_path {
+            if shape.is_slash_path {
                 slash_word_tokens.push(lower.clone());
-            } else if !is_multi_dot_path || cur_seg_pos == 0 {
+            } else if !shape.is_multi_dot_path || cur_seg_pos == 0 {
                 non_slash_path_tokens.insert(lower.clone());
             }
-            let has_underscore = raw.contains('_');
-            let has_alpha_digit = raw.chars().any(|ch| ch.is_ascii_digit())
-                && raw.chars().any(|ch| ch.is_ascii_alphabetic());
-            let is_camel =
-                raw.chars().any(char::is_lowercase) && raw.chars().skip(1).any(char::is_uppercase);
-            if !is_path_like {
-                if has_underscore || has_alpha_digit {
-                    push_unique_str(&mut explicit_code_idents, lower.clone());
-                } else if is_camel && !is_double_colon && !is_hyphen_only && !is_long_prose_essay {
-                    push_unique_str(&mut camel_code_idents, lower.clone());
-                }
+            let cls = classify_sub_token(raw, &lower, &shape, is_long_prose_essay);
+            if cls.is_explicit_ident {
+                push_unique_str(&mut explicit_code_idents, lower.clone());
+            } else if cls.is_camel_ident {
+                push_unique_str(&mut camel_code_idents, lower.clone());
             }
-            if !seen.insert(lower.clone()) {
-                continue;
+            has_structural_code_ident |= cls.is_structural_ident;
+            if seen.insert(lower.clone()) {
+                ranked.push((cls.tier, cls.rev_len, idx, lower));
             }
-            let is_direct_code = !is_path_like
-                && (has_underscore
-                    || has_alpha_digit
-                    || (is_camel && (!is_long_prose_essay || is_double_colon)));
-            let is_demoted_essay_camel = is_long_prose_essay
-                && is_camel
-                && !is_double_colon
-                && !is_path_like
-                && !is_hyphen_only;
-            let char_len = lower.chars().count();
-            let (tier, rev_len) = if is_direct_code {
-                (0u8, 0usize)
-            } else if word_is_code && !is_demoted_essay_camel && char_len >= 3 {
-                (1u8, 0usize)
-            } else {
-                match char_len {
-                    6.. => (2u8, 12usize.saturating_sub(char_len.min(12))),
-                    5 => (3u8, 0usize),
-                    4 => (4u8, 0usize),
-                    _ => (5u8, 0usize),
-                }
-            };
-            ranked.push((tier, rev_len, idx, lower));
         }
 
-        if is_slash_path && !slash_word_tokens.is_empty() {
+        if shape.is_slash_path && !slash_word_tokens.is_empty() {
             slash_path_token_groups.push((normalize_path_core(core), slash_word_tokens));
         }
     }
@@ -204,6 +263,7 @@ pub(crate) fn analyze_code_search_query(
             && !has_code_shaped_word
             && norm_active_paths.is_empty(),
         is_mixed_long_prompt: ws_word_count >= 4 && has_code_shaped_word,
+        has_structural_code_ident,
         allow_test_symbols,
         ws_word_count,
         raw_trimmed: raw_query.trim().to_string(),

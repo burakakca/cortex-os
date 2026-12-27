@@ -14,6 +14,7 @@ use crate::model_install::{
 use crate::neural_embed::artifacts::is_valid_pinned_sha256;
 use cortex_core::fs_safe::{open_read_nofollow, verify_no_symlink_chain_full};
 use cortex_core::policy_ratchet::{egress_strictness_rank_exact, policy_lock_egress_strictly_local};
+use cortex_core::util::{commit_shas_match, is_ascii_hex};
 use cortex_core::{
     Constitution, Sensitivity, effective_repo_scip_ceiling, verify_policy_lock_nofollow,
 };
@@ -151,21 +152,6 @@ pub(crate) fn find_active_target_lockfile_placeholders(
         }
     }
     unpinned_entries
-}
-
-fn is_ascii_hex(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn commit_shas_match(indexed_sha: &str, head_sha: &str) -> bool {
-    let indexed = indexed_sha.trim();
-    let head = head_sha.trim();
-    if !is_ascii_hex(indexed) || !is_ascii_hex(head) {
-        return false;
-    }
-    let shared_len = indexed.len().min(head.len());
-    (indexed.len() == head.len() || shared_len >= 7)
-        && indexed.as_bytes()[..shared_len].eq_ignore_ascii_case(&head.as_bytes()[..shared_len])
 }
 
 fn resolve_git_head_sha_readonly(workspace: &Path) -> Option<String> {

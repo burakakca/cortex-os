@@ -1032,3 +1032,154 @@ fn scip_coherence_blocks_cross_field_stitching_and_allows_compound_member_calls(
         "inflected majority match (`rendering` -> `render`, `envelope`) must pass"
     );
 }
+
+#[test]
+fn strong_non_hyphen_code_token_distinguishes_code_syntax_from_prose_hyphens_decimals_and_slashes()
+{
+    for code_query in [
+        "check --no-verify flag",
+        "check `--no-verify`.",
+        "pass (--vanilla) in CI",
+        "pass (--vanilla).",
+        "run with --config=foo.toml",
+        "scan --dir=docs/adr.",
+        "inspect sha256_verify helper",
+        "call std::env::set_var",
+        "edit crates/cortex-core/src/retrieval.rs",
+        "check /dev/tty sealing",
+        "read docs/adr/ directory",
+        "inspect fs_safe.rs",
+        "enforce ADR-0001 boundary",
+        "verify RcuIndex snapshot",
+        "check HTTP/2 framing",
+    ] {
+        assert!(
+            query_has_strong_non_hyphen_code_token(code_query),
+            "expected strong non-hyphen code token in `{code_query}`"
+        );
+    }
+
+    for prose_query in [
+        "make a step-by-step plan",
+        "follow-up checklist for read-only review",
+        "format pi to 3.14 digits",
+        "wait...what happened there",
+        "support read/write and/or yes/no modes",
+        "compare option A / option B or // or ___ or ::",
+        "use -- or --- as separator or --1 or --flag- or --flag=",
+        "guten Morgen, können wir starten?",
+        "OK thanks sounds good",
+    ] {
+        assert!(
+            !query_has_strong_non_hyphen_code_token(prose_query),
+            "prose query `{prose_query}` must NOT trigger strong non-hyphen code token"
+        );
+    }
+}
+
+#[test]
+fn structural_code_ident_and_explicit_symbol_rules_distinguish_identifiers_from_brands_and_paths() {
+    for structural_query in [
+        "enum MaintainersLookup",
+        "inspect PreInvocation hooks",
+        "check PolicyLockVerifier behavior",
+        "check PolicyLockV2Verifier behavior",
+        "enum Sha256Verifier",
+        "inspect Ed25519Keypair signing",
+        "configure OAuth2Provider client",
+        "check Fts5QueryBuilder escaping",
+        "inspect Base64Decoder padding",
+        "call settleInvoice directly",
+        "inspect duplicate_dropped field",
+        "what is MAX_SCIP_QUERY_TOKENS",
+        "call SqlitePool::acquire",
+        "check ÖdemeİşlemYöneticisi handler",
+        "check i\u{0307}AbcDefGhiJkl handler",
+    ] {
+        let spec = analyze_code_search_query(structural_query, &[]);
+        assert!(
+            spec.has_structural_code_ident,
+            "expected structural code identifier in `{structural_query}`"
+        );
+    }
+
+    for non_structural_query in [
+        "how does GitHub webhook verification work",
+        "check SQLite write ahead logging",
+        "inspect OpenCode harness plugin",
+        "migrate TypeScript and PostgreSQL configs",
+        "verify OAuth and OAuth2 token on macOS",
+        "how does H12 v2 f16 parity work",
+        "check cortex-os step-by-step flow",
+        "inspect crates/cortex-core/src/scip_query.rs",
+        "check policy.lock.json verification gate",
+        "call c.verify_policy_lock_nofollow directly",
+        "call svc.settleInvoice directly",
+        "bare :: punctuation and ___ underscores",
+        // Combining marks must not inflate an 11-base-char single-hump word to >= 12.
+        "check i\u{0307}Abcdefghij handler",
+    ] {
+        let spec = analyze_code_search_query(non_structural_query, &[]);
+        assert!(
+            !spec.has_structural_code_ident,
+            "query `{non_structural_query}` must NOT set has_structural_code_ident"
+        );
+    }
+
+    // Impl-prefixed inherent methods, qualified `::` parent scoping, and compound dotted members.
+    let impl_spec = analyze_code_search_query("check o_nofollow enforcement", &[]);
+    assert!(impl_spec.explicitly_names_symbol(
+        "rust-analyzer cargo app 1.0 fs/impl#[FsGuard]o_nofollow().",
+        "[FsGuard]o_nofollow",
+    ));
+    let cfg_spec = analyze_code_search_query("inspect Config::config", &[]);
+    assert!(cfg_spec.explicitly_names_symbol(
+        "rust-analyzer cargo cfg 1.0 config/config().",
+        "config",
+    ));
+    assert!(!cfg_spec.explicitly_names_symbol(
+        "rust-analyzer cargo cfg 1.0 other/config().",
+        "config",
+    ));
+    assert!(
+        cfg_spec
+            .extra_explicit_symbol_tokens()
+            .contains(&"config".to_string())
+    );
+    let pool_spec = analyze_code_search_query("call SqlitePool::acquire", &[]);
+    assert!(pool_spec.explicitly_names_symbol(
+        "rust-analyzer cargo db 1.0 pool/impl#[SqlitePool]acquire().",
+        "[SqlitePool]acquire",
+    ));
+    assert_eq!(
+        pool_spec.double_colon_parent_leaf_pairs(),
+        vec![("sqlitepool", "acquire")]
+    );
+    let dotted_snake = analyze_code_search_query("call c.verify_policy_lock_nofollow", &[]);
+    assert!(dotted_snake.explicitly_names_symbol(
+        "rust-analyzer cargo cortex-core 1.0 policy/verify_policy_lock_nofollow().",
+        "verify_policy_lock_nofollow",
+    ));
+    assert!(
+        dotted_snake
+            .extra_explicit_symbol_tokens()
+            .contains(&"verify_policy_lock_nofollow".to_string())
+    );
+    let dotted_camel = analyze_code_search_query("call svc.settleInvoice", &[]);
+    assert!(dotted_camel.explicitly_names_symbol(
+        "scip-typescript npm pay 1.0 src/`ledger.ts`/settleInvoice().",
+        "settleInvoice",
+    ));
+    assert!(
+        dotted_camel
+            .extra_explicit_symbol_tokens()
+            .contains(&"settleinvoice".to_string())
+    );
+    let all_caps = analyze_code_search_query("what is TIMEOUT in config", &[]);
+    assert!(
+        all_caps
+            .extra_explicit_symbol_tokens()
+            .contains(&"timeout".to_string())
+    );
+    assert!(all_caps.explicitly_names_symbol("app/config/TIMEOUT.", "TIMEOUT"));
+}

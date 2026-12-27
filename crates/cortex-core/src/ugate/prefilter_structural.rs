@@ -377,7 +377,7 @@ pub(crate) fn detect_yaml_frontmatter_end(lines: &[&str], start: usize) -> Optio
     None
 }
 
-fn strip_unordered_bullet(s: &str) -> Option<&str> {
+pub(crate) fn strip_unordered_bullet(s: &str) -> Option<&str> {
     let mut chars = s.chars();
     let first = chars.next()?;
     if !matches!(first, '-' | '*' | '+' | '•' | '◦' | '▪' | '▸') {
@@ -395,7 +395,7 @@ fn strip_unordered_bullet(s: &str) -> Option<&str> {
     Some(after_checkbox.unwrap_or(trimmed))
 }
 
-fn strip_ordered_list_marker(s: &str) -> Option<&str> {
+pub(crate) fn strip_ordered_list_marker(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
     let digits = bytes.iter().take_while(|&&b| b.is_ascii_digit()).count();
     if !(1..=3).contains(&digits) {

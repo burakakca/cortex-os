@@ -168,6 +168,7 @@ fn h12_local_only_wall_across_daemon_wal_sync_bootstrap_and_admin_audit_revision
             code_db_budget: Duration::from_millis(200),
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
+            workspace_head_sha: None,
         })
         .unwrap();
 
@@ -210,6 +211,7 @@ fn h12_local_only_wall_across_daemon_wal_sync_bootstrap_and_admin_audit_revision
             code_db_budget: Duration::from_millis(200),
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
+            workspace_head_sha: None,
         })
         .unwrap();
     let base_cloud = cloud_out
@@ -250,6 +252,7 @@ fn h12_local_only_wall_across_daemon_wal_sync_bootstrap_and_admin_audit_revision
             code_db_budget: Duration::from_millis(200),
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
+            workspace_head_sha: None,
         })
         .unwrap();
     let base_local = local_out
@@ -425,7 +428,15 @@ fn offline_stateless_fallback_and_adr_site_enforce_h12_rbac_and_dedup_invalidati
         ),
     )
     .unwrap();
-    let lock = compute_policy_lock(&ws, &PolicyControls::from_template(PolicyTemplateKind::Startup), &[]).unwrap();
+    let lock = compute_policy_lock(
+        &ws,
+        &PolicyControls::from_template_and_preset(
+            PolicyTemplateKind::Startup,
+            Some(cortex_core::policy_ratchet::ConstitutionPreset::Minimal),
+        ),
+        &[],
+    )
+    .unwrap();
     write_policy_lock_nofollow(&ws, &lock).unwrap();
 
     // Base shareable ADR.
@@ -674,7 +685,15 @@ fn negative_matrix_tags_reverse_supersedes_admin_h12_dst_missing_and_site_solo_g
         format!("version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 1\n[[maintainers]]\nid = \"lead\"\nrole = \"lead\"\npubkey = \"{k_pub}\"\n"),
     )
     .unwrap();
-    let lock = compute_policy_lock(&ws, &PolicyControls::from_template(PolicyTemplateKind::Startup), &[]).unwrap();
+    let lock = compute_policy_lock(
+        &ws,
+        &PolicyControls::from_template_and_preset(
+            PolicyTemplateKind::Startup,
+            Some(cortex_core::policy_ratchet::ConstitutionPreset::Minimal),
+        ),
+        &[],
+    )
+    .unwrap();
     write_policy_lock_nofollow(&ws, &lock).unwrap();
 
     // `ADR-9201` declares `amends: [ADR-9202]`, while `ADR-9202` declares `supersedes: [ADR-9201]`!

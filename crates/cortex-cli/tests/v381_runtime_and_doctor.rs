@@ -443,73 +443,76 @@ fn eval_embedder_neural_exit_codes_74_78_64_and_cwd_lockfile_rejected() {
         "missing actionable install command in stderr: {absent_stderr}"
     );
 
-    // 2. Untrusted CWD `./toolchains.lock.json` MUST NOT be used -> EXIT 74 (missing trusted lockfile).
-    let weights_name = target_weights_filename();
-    let weights_bytes = b"synthetic-weights-cwd-test";
-    let tok_bytes = b"synthetic-tok-cwd-test";
-    let cortex_home = tmp.path.join("cortex-home");
-    let model_dir = seed_valid_model_dir(
-        &cortex_home,
-        DEFAULT_MODEL_SUBDIR,
-        &[
-            (weights_name, weights_name, weights_bytes),
-            (TOKENIZER_FILE_PRIMARY, TOKENIZER_FILE_PRIMARY, tok_bytes),
-        ],
-    );
-    let cwd_dir = tmp.path.join("untrusted-cwd");
-    mkdir_0700(&cwd_dir);
-    let saved_lock = fs::read(model_dir.join("toolchains.lock.json")).expect("read lock");
-    write_0600(&cwd_dir.join("toolchains.lock.json"), &saved_lock);
-    fs::remove_file(model_dir.join("toolchains.lock.json")).expect("remove model lock");
+    #[cfg(feature = "embed-runtime")]
+    {
+        // 2. Untrusted CWD `./toolchains.lock.json` MUST NOT be used -> EXIT 74 (missing trusted lockfile).
+        let weights_name = target_weights_filename();
+        let weights_bytes = b"synthetic-weights-cwd-test";
+        let tok_bytes = b"synthetic-tok-cwd-test";
+        let cortex_home = tmp.path.join("cortex-home");
+        let model_dir = seed_valid_model_dir(
+            &cortex_home,
+            DEFAULT_MODEL_SUBDIR,
+            &[
+                (weights_name, weights_name, weights_bytes),
+                (TOKENIZER_FILE_PRIMARY, TOKENIZER_FILE_PRIMARY, tok_bytes),
+            ],
+        );
+        let cwd_dir = tmp.path.join("untrusted-cwd");
+        mkdir_0700(&cwd_dir);
+        let saved_lock = fs::read(model_dir.join("toolchains.lock.json")).expect("read lock");
+        write_0600(&cwd_dir.join("toolchains.lock.json"), &saved_lock);
+        fs::remove_file(model_dir.join("toolchains.lock.json")).expect("remove model lock");
 
-    let cwd_out = run_eval(&cortex_home, &cwd_dir);
-    assert_eq!(
-        cwd_out.status.code(),
-        Some(CORTEX_ERR_CHECKSUM_MISMATCH as i32),
-        "CWD ./toolchains.lock.json must be ignored and fail closed with EXIT 74; stderr={}",
-        String::from_utf8_lossy(&cwd_out.stderr)
-    );
+        let cwd_out = run_eval(&cortex_home, &cwd_dir);
+        assert_eq!(
+            cwd_out.status.code(),
+            Some(CORTEX_ERR_CHECKSUM_MISMATCH as i32),
+            "CWD ./toolchains.lock.json must be ignored and fail closed with EXIT 74; stderr={}",
+            String::from_utf8_lossy(&cwd_out.stderr)
+        );
 
-    // Restore model-scoped lockfile for tamper/checksum checks.
-    write_0600(&model_dir.join("toolchains.lock.json"), &saved_lock);
+        // Restore model-scoped lockfile for tamper/checksum checks.
+        write_0600(&model_dir.join("toolchains.lock.json"), &saved_lock);
 
-    // 3. 1-byte corrupted weight -> EXIT 74 (CORTEX_ERR_CHECKSUM_MISMATCH).
-    let mut bad_w = weights_bytes.to_vec();
-    bad_w[0] ^= 0xFF;
-    write_0600(&model_dir.join(weights_name), &bad_w);
-    let corrupt_out = run_eval(&cortex_home, &tmp.path);
-    assert_eq!(
-        corrupt_out.status.code(),
-        Some(CORTEX_ERR_CHECKSUM_MISMATCH as i32),
-        "checksum mismatch must map to EXIT 74; stderr={}",
-        String::from_utf8_lossy(&corrupt_out.stderr)
-    );
-    write_0600(&model_dir.join(weights_name), weights_bytes);
+        // 3. 1-byte corrupted weight -> EXIT 74 (CORTEX_ERR_CHECKSUM_MISMATCH).
+        let mut bad_w = weights_bytes.to_vec();
+        bad_w[0] ^= 0xFF;
+        write_0600(&model_dir.join(weights_name), &bad_w);
+        let corrupt_out = run_eval(&cortex_home, &tmp.path);
+        assert_eq!(
+            corrupt_out.status.code(),
+            Some(CORTEX_ERR_CHECKSUM_MISMATCH as i32),
+            "checksum mismatch must map to EXIT 74; stderr={}",
+            String::from_utf8_lossy(&corrupt_out.stderr)
+        );
+        write_0600(&model_dir.join(weights_name), weights_bytes);
 
-    // 4. Symlinked weight -> EXIT 78 (POLICY_TAMPER_DETECTED).
-    let external = tmp.path.join("external_weights");
-    write_0600(&external, weights_bytes);
-    fs::remove_file(model_dir.join(weights_name)).expect("rm weights");
-    symlink(&external, model_dir.join(weights_name)).expect("symlink weights");
-    let sym_out = run_eval(&cortex_home, &tmp.path);
-    assert_eq!(
-        sym_out.status.code(),
-        Some(POLICY_TAMPER_DETECTED as i32),
-        "symlink tamper must map to EXIT 78; stderr={}",
-        String::from_utf8_lossy(&sym_out.stderr)
-    );
-    fs::remove_file(model_dir.join(weights_name)).expect("rm symlink");
-    write_0600(&model_dir.join(weights_name), weights_bytes);
+        // 4. Symlinked weight -> EXIT 78 (POLICY_TAMPER_DETECTED).
+        let external = tmp.path.join("external_weights");
+        write_0600(&external, weights_bytes);
+        fs::remove_file(model_dir.join(weights_name)).expect("rm weights");
+        symlink(&external, model_dir.join(weights_name)).expect("symlink weights");
+        let sym_out = run_eval(&cortex_home, &tmp.path);
+        assert_eq!(
+            sym_out.status.code(),
+            Some(POLICY_TAMPER_DETECTED as i32),
+            "symlink tamper must map to EXIT 78; stderr={}",
+            String::from_utf8_lossy(&sym_out.stderr)
+        );
+        fs::remove_file(model_dir.join(weights_name)).expect("rm symlink");
+        write_0600(&model_dir.join(weights_name), weights_bytes);
 
-    // 5. Bad permissions (`0644`) -> EXIT 78 (POLICY_TAMPER_DETECTED).
-    fs::set_permissions(model_dir.join(weights_name), fs::Permissions::from_mode(0o644)).unwrap();
-    let perm_out = run_eval(&cortex_home, &tmp.path);
-    assert_eq!(
-        perm_out.status.code(),
-        Some(POLICY_TAMPER_DETECTED as i32),
-        "bad permissions must map to EXIT 78; stderr={}",
-        String::from_utf8_lossy(&perm_out.stderr)
-    );
+        // 5. Bad permissions (`0644`) -> EXIT 78 (POLICY_TAMPER_DETECTED).
+        fs::set_permissions(model_dir.join(weights_name), fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_out = run_eval(&cortex_home, &tmp.path);
+        assert_eq!(
+            perm_out.status.code(),
+            Some(POLICY_TAMPER_DETECTED as i32),
+            "bad permissions must map to EXIT 78; stderr={}",
+            String::from_utf8_lossy(&perm_out.stderr)
+        );
+    }
 }
 
 #[test]

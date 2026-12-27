@@ -139,6 +139,7 @@ pub(super) fn filter_revoked_rows_by_semantics(
 
 pub(super) struct ScoredFtsHit {
     pub(super) hit: FtsSearchHit,
+    pub(super) is_strong: bool,
     pub(super) explicit_uid: bool,
     pub(super) homogeneous_majority: bool,
     pub(super) selective_code_conjunction: bool,
@@ -156,24 +157,87 @@ pub(super) struct ScoredFtsHit {
     pub(super) weighted_idf_score: f64,
 }
 
-pub(super) struct FtsFilterOutput {
-    pub(super) hits: Vec<FtsSearchHit>,
-    pub(super) normative_rare_code_counts: HashMap<String, usize>,
+pub(super) struct FtsStage1Input<'a> {
+    pub(super) snap: &'a ActiveSnapshot,
+    pub(super) namespace: &'a str,
+    pub(super) effective_egress: &'a str,
+    pub(super) raw_query: &'a str,
+    pub(super) is_neural_e5: bool,
+    pub(super) query_vec: &'a [f32],
+    pub(super) vec_bg_median: Option<f32>,
+}
+
+pub(super) enum FtsStage1Payload {
+    EarlyPassthrough {
+        hits: Vec<(FtsSearchHit, bool)>,
+        normative_rare_code_counts: HashMap<String, usize>,
+    },
+    Scored {
+        scored: Vec<ScoredFtsHit>,
+        total_docs: usize,
+    },
+}
+
+pub(super) struct FtsStage1Output {
+    pub(super) payload: FtsStage1Payload,
     pub(super) active_corpus_df: Option<PrecomputedActiveCorpusDf>,
 }
 
-impl FtsFilterOutput {
+impl FtsStage1Output {
     #[inline]
-    fn passthrough(
-        hits: Vec<FtsSearchHit>,
-        active_corpus_df: Option<PrecomputedActiveCorpusDf>,
-    ) -> Self {
+    fn empty(active_corpus_df: Option<PrecomputedActiveCorpusDf>) -> Self {
         Self {
-            hits,
-            normative_rare_code_counts: HashMap::new(),
+            payload: FtsStage1Payload::EarlyPassthrough {
+                hits: Vec::new(),
+                normative_rare_code_counts: HashMap::new(),
+            },
             active_corpus_df,
         }
     }
+
+    fn early_passthrough(
+        hits: Vec<FtsSearchHit>,
+        raw_query: &str,
+        single_code_strong: bool,
+        normative_rare_code_counts: HashMap<String, usize>,
+        active_corpus_df: Option<PrecomputedActiveCorpusDf>,
+    ) -> Self {
+        let tagged = hits
+            .into_iter()
+            .map(|hit| {
+                let is_strong = single_code_strong
+                    || query_explicitly_mentions_uid(raw_query, &hit.node.uid);
+                (hit, is_strong)
+            })
+            .collect();
+        Self {
+            payload: FtsStage1Payload::EarlyPassthrough {
+                hits: tagged,
+                normative_rare_code_counts,
+            },
+            active_corpus_df,
+        }
+    }
+
+    pub(super) fn strong_uid_set(&self) -> HashSet<&str> {
+        match &self.payload {
+            FtsStage1Payload::EarlyPassthrough { hits, .. } => hits
+                .iter()
+                .filter(|(_, is_strong)| *is_strong)
+                .map(|(h, _)| h.node.uid.as_str())
+                .collect(),
+            FtsStage1Payload::Scored { scored, .. } => scored
+                .iter()
+                .filter(|s| s.is_strong)
+                .map(|s| s.hit.node.uid.as_str())
+                .collect(),
+        }
+    }
+}
+
+pub(super) struct FtsFilterOutput {
+    pub(super) hits: Vec<FtsSearchHit>,
+    pub(super) normative_rare_code_counts: HashMap<String, usize>,
 }
 
 #[inline]
@@ -197,21 +261,22 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     is_neural_e5: bool,
     query_vec: &[f32],
     vec_bg_median: Option<f32>,
-    vec_uid_set: &HashSet<&str>,
+    surviving_vec_uids: &HashSet<&str>,
     fts_hits: Vec<FtsSearchHit>,
 ) -> Vec<FtsSearchHit> {
-    filter_fts_hits_with_rare_code_metadata(
-        snap,
-        namespace,
-        effective_egress,
-        raw_query,
-        is_neural_e5,
-        query_vec,
-        vec_bg_median,
-        vec_uid_set,
+    let stage1 = classify_fts_hits_stage1(
+        FtsStage1Input {
+            snap,
+            namespace,
+            effective_egress,
+            raw_query,
+            is_neural_e5,
+            query_vec,
+            vec_bg_median,
+        },
         fts_hits,
-    )
-    .hits
+    );
+    finalize_fts_hits_stage3(stage1, is_neural_e5, surviving_vec_uids).hits
 }
 
 fn compute_single_token_rare_code_counts(
@@ -558,28 +623,317 @@ fn tally_hit_token_features(
     t
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn filter_fts_hits_with_rare_code_metadata(
-    snap: &ActiveSnapshot,
-    namespace: &str,
-    effective_egress: &str,
-    raw_query: &str,
-    is_neural_e5: bool,
-    query_vec: &[f32],
-    vec_bg_median: Option<f32>,
-    vec_uid_set: &HashSet<&str>,
+struct MultiTokenHitCtx<'a> {
+    input: &'a FtsStage1Input<'a>,
+    matcher: &'a FtsQueryMatcher,
+    conj_state: &'a CorpusConjunctionState,
+    profile: &'a QueryDiscriminativeProfile,
+    total_docs: usize,
+    active_num_tokens: usize,
+    single_active_parent_mode: bool,
+    single_active_parent_is_code: bool,
+    long_prose_query: bool,
+    track_compound_dominance: bool,
+}
+
+fn check_homogeneous_majority_match(
+    ctx: &MultiTokenHitCtx<'_>,
+    scratch: &HitScanScratch,
+) -> bool {
+    let total_len4_query = ctx.profile.len4_indices.len();
+    if ctx.profile.has_any_disc || ctx.conj_state.has_unseen_code_token || total_len4_query < 2 {
+        return false;
+    }
+    let entries = ctx.matcher.entries();
+    let len4_matches = ctx
+        .profile
+        .len4_indices
+        .iter()
+        .filter(|&&idx| {
+            scratch.exact_matched[idx]
+                && (scratch.title_matched[idx] || scratch.body_matched[idx] > 0)
+        })
+        .count();
+    let len4_title_matches = ctx
+        .profile
+        .len4_indices
+        .iter()
+        .filter(|&&idx| scratch.exact_matched[idx] && scratch.title_matched[idx])
+        .count();
+    let has_long_or_code_match = ctx.profile.len4_indices.iter().any(|&idx| {
+        scratch.exact_matched[idx]
+            && (entries[idx].char_len >= 7 || entries[idx].is_code)
+            && (scratch.title_matched[idx] || scratch.body_matched[idx] > 0)
+    });
+    len4_matches >= 2
+        && len4_matches * 2 >= total_len4_query
+        && has_long_or_code_match
+        && (len4_title_matches >= 2
+            || (len4_title_matches >= 1 && len4_matches == total_len4_query))
+}
+
+struct HitEvalFlags {
+    explicit_uid: bool,
+    homogeneous_majority_match: bool,
+    selective_code_conjunction: bool,
+    ultra_rare_same_line_pair: bool,
+    sole_synthetic_sub: Option<usize>,
+}
+
+fn evaluate_multi_token_admission_and_strength(
+    ctx: &MultiTokenHitCtx<'_>,
+    scratch: &HitScanScratch,
+    tally: &HitFeatureTally,
+    flags: &HitEvalFlags,
+) -> Option<bool> {
+    let matched_len4 = if ctx.total_docs < 4 {
+        ctx.profile
+            .len4_indices
+            .iter()
+            .filter(|&&idx| {
+                (scratch.exact_matched[idx] || ctx.conj_state.df[idx] <= 1)
+                    && (scratch.title_matched[idx]
+                        || scratch.h3_matched[idx]
+                        || scratch.body_matched[idx] > 0)
+            })
+            .count()
+    } else {
+        0
+    };
+    let admitted = if flags.explicit_uid
+        || flags.homogeneous_majority_match
+        || flags.selective_code_conjunction
+    {
+        true
+    } else if ctx.single_active_parent_mode {
+        tally.matched_active_non_steelman
+    } else if ctx.active_num_tokens == 2 {
+        tally.disc_matches >= 2 || tally.disc_title_matches >= 1 || tally.rare_code_matches >= 1
+    } else if ctx.long_prose_query {
+        tally.rare_code_matches >= 1
+            || (tally.disc_matches >= 3
+                && (ctx.total_docs < 6 || tally.has_rare_disc_match || tally.disc_matches >= 4))
+            || (tally.specific_title_disc_matches >= 1 && tally.disc_matches >= 2)
+            || tally.dominant_heading_disc_matches >= 1
+            || tally.long_title_disc_matches >= 1
+            || flags.ultra_rare_same_line_pair
+    } else if ctx.total_docs < 4 {
+        tally.rare_code_matches >= 1 || tally.disc_title_matches >= 1 || matched_len4 >= 2
+    } else if ctx.total_docs >= 6 {
+        tally.rare_code_matches >= 1
+            || tally.disc_title_matches >= 1
+            || tally.disc_matches >= 2
+            || (tally.disc_matches >= 1 && tally.has_rare_disc_match)
+    } else {
+        tally.disc_matches >= 1
+    };
+    if !admitted {
+        return None;
+    }
+
+    let is_strong = flags.explicit_uid
+        || tally.rare_code_matches > 0
+        || flags.selective_code_conjunction
+        || flags.homogeneous_majority_match
+        || flags.ultra_rare_same_line_pair
+        || tally.has_ultra_rare_dominant_heading
+        || tally.compound_sibling_matches.len() >= 2
+        || (flags.sole_synthetic_sub.is_some() && tally.has_ultra_rare_disc_match)
+        || tally.disc_matches >= 2
+        || (ctx.total_docs < 4 && matched_len4 >= 2)
+        || (ctx.single_active_parent_mode
+            && ctx.single_active_parent_is_code
+            && tally.matched_active_non_steelman);
+    Some(is_strong)
+}
+
+fn passes_strong_neural_secondary_cosine(
+    ctx: &MultiTokenHitCtx<'_>,
+    tally: &HitFeatureTally,
+    flags: &HitEvalFlags,
+    sim_opt: Option<f32>,
+) -> bool {
+    if !ctx.input.is_neural_e5 || flags.explicit_uid || tally.rare_code_matches > 0 {
+        return true;
+    }
+    let Some(sim) = sim_opt else {
+        return true;
+    };
+    if sim >= RECALL_NEURAL_FTS_SECONDARY_COSINE {
+        return true;
+    }
+    let has_strong_lexical_rescue = ctx.total_docs >= 6
+        && (flags.ultra_rare_same_line_pair
+            || (tally.specific_title_disc_matches >= 2 && tally.has_rare_specific_title)
+            || tally.has_ultra_rare_dominant_heading
+            || flags.selective_code_conjunction);
+    has_strong_lexical_rescue
+        && sim >= RECALL_NEURAL_FTS_STRONG_LEXICAL_FLOOR
+        && ctx.input.vec_bg_median.is_some_and(|med| {
+            med.is_finite() && (sim - med) >= RECALL_NEURAL_FTS_STRONG_LEXICAL_MEDIAN_MARGIN
+        })
+}
+
+fn score_and_classify_multi_token_hit(
+    ctx: &MultiTokenHitCtx<'_>,
+    scratch: &mut HitScanScratch,
+    hit: FtsSearchHit,
+) -> Option<ScoredFtsHit> {
+    let input = ctx.input;
+    let explicit_uid = query_explicitly_mentions_uid(input.raw_query, &hit.node.uid);
+    let (has_decision_section, ultra_rare_same_line_pair) =
+        scratch.scan_hit(&hit, ctx.matcher, ctx.profile);
+    let mut tally = tally_hit_token_features(
+        ctx.matcher,
+        ctx.conj_state,
+        ctx.profile,
+        scratch,
+        ctx.total_docs,
+        has_decision_section,
+        ctx.track_compound_dominance,
+    );
+
+    let sim_opt = if input.is_neural_e5 {
+        snapshot_cosine_for_uid(input.snap, input.query_vec, input.namespace, &hit.node.uid)
+    } else {
+        None
+    };
+    let (selective_code_conjunction, conj_bonus_idf) = evaluate_selective_code_conjunction(
+        ctx.conj_state,
+        ctx.matcher,
+        &ctx.profile.discriminative,
+        &scratch.title_matched,
+        &scratch.h3_matched,
+        &scratch.body_matched,
+        &scratch.exact_matched,
+        ctx.total_docs,
+        input.is_neural_e5,
+        explicit_uid,
+        tally.rare_code_matches,
+        sim_opt,
+        input.vec_bg_median,
+    );
+    let sole_synthetic_sub = if ctx.track_compound_dominance
+        && !explicit_uid
+        && !tally.matched_direct_strong
+        && tally.compound_sibling_matches.len() == 1
+        && ctx.matcher.is_synthetic_subtoken(tally.compound_sibling_matches[0])
+    {
+        Some(tally.compound_sibling_matches[0])
+    } else {
+        None
+    };
+    let disc_idf_score = tally.weighted_idf_score;
+    if selective_code_conjunction {
+        tally.weighted_idf_score += conj_bonus_idf;
+    }
+
+    let homogeneous_majority_match = check_homogeneous_majority_match(ctx, scratch);
+    let flags = HitEvalFlags {
+        explicit_uid,
+        homogeneous_majority_match,
+        selective_code_conjunction,
+        ultra_rare_same_line_pair,
+        sole_synthetic_sub,
+    };
+    let is_strong = evaluate_multi_token_admission_and_strength(ctx, scratch, &tally, &flags)?;
+
+    // Apply the secondary neural cosine floor strictly to Strong hits in Stage 1; WeakProse hits
+    // defer neural semantic gating uniformly to Stage 3 (surviving Stage-2 vector candidates).
+    if is_strong && !passes_strong_neural_secondary_cosine(ctx, &tally, &flags, sim_opt) {
+        return None;
+    }
+
+    Some(ScoredFtsHit {
+        hit,
+        is_strong,
+        explicit_uid,
+        homogeneous_majority: homogeneous_majority_match,
+        selective_code_conjunction,
+        ultra_rare_same_line_pair,
+        sole_synthetic_sub,
+        compound_sibling_matches: tally.compound_sibling_matches,
+        dominated_single_sub: false,
+        rare_code_matches: tally.rare_code_matches,
+        normative_rare_code_count: tally.normative_rare_code_count,
+        disc_title_matches: tally.disc_title_matches,
+        dominant_heading_disc_matches: tally.dominant_heading_disc_matches,
+        disc_matches: tally.disc_matches,
+        has_ultra_rare_disc_match: tally.has_ultra_rare_disc_match,
+        disc_idf_score,
+        weighted_idf_score: tally.weighted_idf_score,
+    })
+}
+
+#[inline]
+fn passes_relative_idf_tail_floor(s: &ScoredFtsHit, floor: f64) -> bool {
+    s.explicit_uid
+        || s.homogeneous_majority
+        || s.selective_code_conjunction
+        || s.ultra_rare_same_line_pair
+        || s.rare_code_matches > 0
+        || s.disc_title_matches > 0
+        || s.dominant_heading_disc_matches > 0
+        || (s.has_ultra_rare_disc_match && s.disc_matches >= 2)
+        || s.weighted_idf_score >= floor
+}
+
+/// Prune low-IDF `Strong` tail hits against `Strong`-only maxima before exporting Stage 1's
+/// `strong_uid_set()` into Stage 2. Runs strictly *after* [`apply_multi_subtoken_competition`] so
+/// dominated single-subtoken decoys are already dropped or `0.40x`-demoted; because adding
+/// surviving `WeakProse` hits in Stage 3 can only increase or preserve the maxima, any `Strong`
+/// hit below the `Strong`-only floor is guaranteed to fail Stage 3 tail pruning and must not
+/// falsely corroborate Stage-2 vector candidates.
+fn prune_tail_strong_candidates_stage1(scored: &mut Vec<ScoredFtsHit>, total_docs: usize) {
+    if total_docs < 6 {
+        return;
+    }
+    let strong_count = scored.iter().filter(|s| s.is_strong).count();
+    if strong_count < 2 {
+        return;
+    }
+    let best_idf_score = scored
+        .iter()
+        .filter(|s| s.is_strong)
+        .map(|s| s.disc_idf_score)
+        .fold(0.0f64, f64::max);
+    let best_rare_code = scored
+        .iter()
+        .filter(|s| s.is_strong)
+        .map(|s| s.rare_code_matches)
+        .max()
+        .unwrap_or(0);
+    if best_idf_score >= 1.50 || best_rare_code > 0 {
+        let floor = (best_idf_score * 0.35).min(1.60);
+        scored.retain(|s| !s.is_strong || passes_relative_idf_tail_floor(s, floor));
+    }
+}
+
+/// Stage 1 of the acyclic FTS/vector recall flow: classifies lexical candidates into `Strong`
+/// vs. `WeakProse` using lock-free snapshot DF statistics and `vec_bg_median` only (zero
+/// dependency on `filter_vector_candidates`), while exporting `active_corpus_df` for revoked
+/// lookup inside the same SQLite pool borrow.
+pub(super) fn classify_fts_hits_stage1(
+    input: FtsStage1Input<'_>,
     fts_hits: Vec<FtsSearchHit>,
-) -> FtsFilterOutput {
+) -> FtsStage1Output {
     if fts_hits.is_empty() {
-        return FtsFilterOutput::passthrough(fts_hits, None);
+        return FtsStage1Output::empty(None);
     }
 
-    let mut raw_tokens = collect_query_raw_tokens(raw_query, false);
+    let mut raw_tokens = collect_query_raw_tokens(input.raw_query, false);
     if raw_tokens.is_empty() {
-        return FtsFilterOutput::passthrough(fts_hits, None);
+        return FtsStage1Output::early_passthrough(
+            fts_hits,
+            input.raw_query,
+            false,
+            HashMap::new(),
+            None,
+        );
     }
 
-    let live_nodes = super::collect_live_namespace_nodes(snap, namespace, effective_egress);
+    let live_nodes =
+        super::collect_live_namespace_nodes(input.snap, input.namespace, input.effective_egress);
     let total_docs = live_nodes.len();
     if total_docs < 6 {
         raw_tokens.retain(|rt| !(rt.is_pure_num && rt.raw_lower.chars().count() < 4));
@@ -587,224 +941,109 @@ pub(super) fn filter_fts_hits_with_rare_code_metadata(
     let matcher = FtsQueryMatcher::from_raw_tokens(raw_tokens);
     let num_tokens = matcher.len();
     if num_tokens == 0 {
-        return FtsFilterOutput::passthrough(fts_hits, None);
+        return FtsStage1Output::early_passthrough(
+            fts_hits,
+            input.raw_query,
+            false,
+            HashMap::new(),
+            None,
+        );
     }
 
     let conj_state = build_corpus_conjunction_state(&live_nodes, &matcher);
     let df = &conj_state.df;
     let parent_df = &conj_state.non_steelman_df;
     let active_corpus_df = Some(PrecomputedActiveCorpusDf::from_snapshot_matcher_df(
-        snap,
-        namespace,
-        super::normalize_retrieval_egress(effective_egress),
+        input.snap,
+        input.namespace,
+        super::normalize_retrieval_egress(input.effective_egress),
         total_docs,
         &matcher,
         df,
     ));
 
     if num_tokens < 2 {
+        let single_is_code = matcher.entries()[0].is_code;
         let normative_rare_code_counts =
             compute_single_token_rare_code_counts(&matcher, &conj_state, total_docs, &fts_hits);
-        return FtsFilterOutput {
-            hits: fts_hits,
+        return FtsStage1Output::early_passthrough(
+            fts_hits,
+            input.raw_query,
+            single_is_code,
             normative_rare_code_counts,
             active_corpus_df,
-        };
+        );
     }
 
     let active_num_tokens = matcher.active_len(parent_df);
     if active_num_tokens == 0 {
-        return FtsFilterOutput::passthrough(fts_hits, active_corpus_df);
+        return FtsStage1Output::early_passthrough(
+            fts_hits,
+            input.raw_query,
+            false,
+            HashMap::new(),
+            active_corpus_df,
+        );
     }
     let single_active_parent_mode = active_num_tokens == 1 && num_tokens > active_num_tokens;
-    if active_num_tokens < 2 && !single_active_parent_mode {
-        return FtsFilterOutput::passthrough(fts_hits, active_corpus_df);
-    }
+    let single_active_parent_is_code = single_active_parent_mode
+        && matcher.entries().iter().enumerate().any(|(idx, entry)| {
+            !matcher.is_suppressed_by_seen_parent(idx, parent_df)
+                && !matcher.is_synthetic_subtoken(idx)
+                && entry.is_code
+        });
 
-    let entries = matcher.entries();
     let profile = build_query_discriminative_profile(&matcher, df, parent_df, total_docs);
-    let total_len4_query = profile.len4_indices.len();
-
     if !single_active_parent_mode
         && !profile.has_any_disc
-        && total_len4_query < 2
+        && profile.len4_indices.len() < 2
         && !conj_state.can_form_conjunction
         && !fts_hits
             .iter()
-            .any(|h| query_explicitly_mentions_uid(raw_query, &h.node.uid))
+            .any(|h| query_explicitly_mentions_uid(input.raw_query, &h.node.uid))
     {
-        return FtsFilterOutput::passthrough(Vec::new(), active_corpus_df);
+        return FtsStage1Output::empty(active_corpus_df);
     }
 
-    let long_prose_query = active_num_tokens >= 6;
-    let track_compound_dominance = total_docs >= 6 && matcher.has_unseen_compound_parent(parent_df);
+    let ctx = MultiTokenHitCtx {
+        input: &input,
+        matcher: &matcher,
+        conj_state: &conj_state,
+        profile: &profile,
+        total_docs,
+        active_num_tokens,
+        single_active_parent_mode,
+        single_active_parent_is_code,
+        long_prose_query: active_num_tokens >= 6,
+        track_compound_dominance: total_docs >= 6 && matcher.has_unseen_compound_parent(parent_df),
+    };
     let mut scratch = HitScanScratch::new(num_tokens, profile.ultra_rare_long_count);
-
-    let mut scored: Vec<ScoredFtsHit> = Vec::with_capacity(fts_hits.len());
+    let mut scored = Vec::with_capacity(fts_hits.len());
     for hit in fts_hits {
-        let explicit_uid = query_explicitly_mentions_uid(raw_query, &hit.node.uid);
-        let (has_decision_section, ultra_rare_same_line_pair) =
-            scratch.scan_hit(&hit, &matcher, &profile);
-        let mut tally = tally_hit_token_features(
-            &matcher,
-            &conj_state,
-            &profile,
-            &scratch,
-            total_docs,
-            has_decision_section,
-            track_compound_dominance,
-        );
-
-        let sim_opt = if is_neural_e5 {
-            snapshot_cosine_for_uid(snap, query_vec, namespace, &hit.node.uid)
-        } else {
-            None
-        };
-        let (selective_code_conjunction, conj_bonus_idf) = evaluate_selective_code_conjunction(
-            &conj_state,
-            &matcher,
-            &profile.discriminative,
-            &scratch.title_matched,
-            &scratch.h3_matched,
-            &scratch.body_matched,
-            &scratch.exact_matched,
-            total_docs,
-            is_neural_e5,
-            explicit_uid,
-            tally.rare_code_matches,
-            sim_opt,
-            vec_bg_median,
-        );
-        let sole_synthetic_sub = if track_compound_dominance
-            && !explicit_uid
-            && !tally.matched_direct_strong
-            && tally.compound_sibling_matches.len() == 1
-            && matcher.is_synthetic_subtoken(tally.compound_sibling_matches[0])
-        {
-            Some(tally.compound_sibling_matches[0])
-        } else {
-            None
-        };
-        let disc_idf_score = tally.weighted_idf_score;
-        if selective_code_conjunction {
-            tally.weighted_idf_score += conj_bonus_idf;
-        }
-
-        let has_strong_lexical_rescue = total_docs >= 6
-            && (ultra_rare_same_line_pair
-                || (tally.specific_title_disc_matches >= 2 && tally.has_rare_specific_title)
-                || tally.has_ultra_rare_dominant_heading
-                || selective_code_conjunction);
-        if is_neural_e5
-            && !explicit_uid
-            && tally.rare_code_matches == 0
-            && let Some(sim) = sim_opt
-        {
-            let in_vec = vec_uid_set.contains(hit.node.uid.as_str());
-            if !in_vec && sim < RECALL_NEURAL_FTS_SECONDARY_COSINE {
-                let rescued = has_strong_lexical_rescue
-                    && sim >= RECALL_NEURAL_FTS_STRONG_LEXICAL_FLOOR
-                    && vec_bg_median.is_some_and(|med| {
-                        med.is_finite()
-                            && (sim - med) >= RECALL_NEURAL_FTS_STRONG_LEXICAL_MEDIAN_MARGIN
-                    });
-                if !rescued {
-                    continue;
-                }
-            }
-        }
-
-        let homogeneous_majority_match =
-            if !profile.has_any_disc && !conj_state.has_unseen_code_token && total_len4_query >= 2 {
-                let len4_matches = profile
-                    .len4_indices
-                    .iter()
-                    .filter(|&&idx| {
-                        scratch.exact_matched[idx]
-                            && (scratch.title_matched[idx] || scratch.body_matched[idx] > 0)
-                    })
-                    .count();
-                let len4_title_matches = profile
-                    .len4_indices
-                    .iter()
-                    .filter(|&&idx| scratch.exact_matched[idx] && scratch.title_matched[idx])
-                    .count();
-                let has_long_or_code_match = profile.len4_indices.iter().any(|&idx| {
-                    scratch.exact_matched[idx]
-                        && (entries[idx].char_len >= 7 || entries[idx].is_code)
-                        && (scratch.title_matched[idx] || scratch.body_matched[idx] > 0)
-                });
-                len4_matches >= 2
-                    && len4_matches * 2 >= total_len4_query
-                    && has_long_or_code_match
-                    && (len4_title_matches >= 2
-                        || (len4_title_matches >= 1 && len4_matches == total_len4_query))
-            } else {
-                false
-            };
-        let admitted = if explicit_uid || homogeneous_majority_match || selective_code_conjunction {
-            true
-        } else if single_active_parent_mode {
-            tally.matched_active_non_steelman
-        } else if active_num_tokens == 2 {
-            tally.disc_matches >= 2
-                || tally.disc_title_matches >= 1
-                || tally.rare_code_matches >= 1
-        } else if long_prose_query {
-            tally.rare_code_matches >= 1
-                || (tally.disc_matches >= 3
-                    && (total_docs < 6 || tally.has_rare_disc_match || tally.disc_matches >= 4))
-                || (tally.specific_title_disc_matches >= 1 && tally.disc_matches >= 2)
-                || tally.dominant_heading_disc_matches >= 1
-                || tally.long_title_disc_matches >= 1
-                || ultra_rare_same_line_pair
-        } else if total_docs < 4 {
-            let matched_len4 = profile
-                .len4_indices
-                .iter()
-                .filter(|&&idx| {
-                    (scratch.exact_matched[idx] || df[idx] <= 1)
-                        && (scratch.title_matched[idx]
-                            || scratch.h3_matched[idx]
-                            || scratch.body_matched[idx] > 0)
-                })
-                .count();
-            tally.rare_code_matches >= 1 || tally.disc_title_matches >= 1 || matched_len4 >= 2
-        } else if total_docs >= 6 {
-            tally.rare_code_matches >= 1
-                || tally.disc_title_matches >= 1
-                || tally.disc_matches >= 2
-                || (tally.disc_matches >= 1 && tally.has_rare_disc_match)
-        } else {
-            tally.disc_matches >= 1
-        };
-        if admitted {
-            scored.push(ScoredFtsHit {
-                hit,
-                explicit_uid,
-                homogeneous_majority: homogeneous_majority_match,
-                selective_code_conjunction,
-                ultra_rare_same_line_pair,
-                sole_synthetic_sub,
-                compound_sibling_matches: tally.compound_sibling_matches,
-                dominated_single_sub: false,
-                rare_code_matches: tally.rare_code_matches,
-                normative_rare_code_count: tally.normative_rare_code_count,
-                disc_title_matches: tally.disc_title_matches,
-                dominant_heading_disc_matches: tally.dominant_heading_disc_matches,
-                disc_matches: tally.disc_matches,
-                has_ultra_rare_disc_match: tally.has_ultra_rare_disc_match,
-                disc_idf_score,
-                weighted_idf_score: tally.weighted_idf_score,
-            });
+        if let Some(entry) = score_and_classify_multi_token_hit(&ctx, &mut scratch, hit) {
+            scored.push(entry);
         }
     }
-
-    // Post-admission per-parent sub-token dominance, relative-to-top-hit corpus-IDF tail pruning,
-    // and blended IDF/BM25 re-ranking.
+    // Run per-parent sub-token dominance before Stage-1 tail pruning and `strong_uid_set()` export:
+    // every dominating peer matches >= 2 compound siblings (`is_strong == true`), so WeakProse
+    // survival in Stage 3 cannot add or remove dominating peers.
     if total_docs >= 6 && scored.len() >= 2 {
         apply_multi_subtoken_competition(&mut scored, &matcher, parent_df);
     }
+    prune_tail_strong_candidates_stage1(&mut scored, total_docs);
+    FtsStage1Output {
+        payload: FtsStage1Payload::Scored { scored, total_docs },
+        active_corpus_df,
+    }
+}
+
+fn prune_and_rank_scored_fts_hits(
+    mut scored: Vec<ScoredFtsHit>,
+    total_docs: usize,
+) -> FtsFilterOutput {
+    // Relative-to-top-hit corpus-IDF tail pruning and blended IDF/BM25 re-ranking — executed
+    // strictly after rejected WeakProse hits are dropped (per-parent sub-token competition already
+    // completed monotonically in Stage 1).
     if total_docs >= 6 && scored.len() >= 2 {
         let best_idf_score = scored
             .iter()
@@ -817,17 +1056,7 @@ pub(super) fn filter_fts_hits_with_rare_code_metadata(
             .unwrap_or(0);
         if best_idf_score >= 1.50 || best_rare_code > 0 {
             let floor = (best_idf_score * 0.35).min(1.60);
-            scored.retain(|s| {
-                s.explicit_uid
-                    || s.homogeneous_majority
-                    || s.selective_code_conjunction
-                    || s.ultra_rare_same_line_pair
-                    || s.rare_code_matches > 0
-                    || s.disc_title_matches > 0
-                    || s.dominant_heading_disc_matches > 0
-                    || (s.has_ultra_rare_disc_match && s.disc_matches >= 2)
-                    || s.weighted_idf_score >= floor
-            });
+            scored.retain(|s| passes_relative_idf_tail_floor(s, floor));
         }
         let best_idf = scored
             .iter()
@@ -876,7 +1105,48 @@ pub(super) fn filter_fts_hits_with_rare_code_metadata(
     FtsFilterOutput {
         hits,
         normative_rare_code_counts,
-        active_corpus_df,
+    }
+}
+
+/// Stage 3 of the acyclic FTS/vector recall flow: strictly under `is_neural_e5 == true`, drops
+/// `WeakProse` hits that did not survive Stage-2 vector filtering (`surviving_vec_uids`), then
+/// runs relative-IDF tail pruning and blended re-ranking over surviving scored hits (per-parent
+/// sub-token competition already completed monotonically in Stage 1). Deterministic
+/// (`!is_neural_e5`) mode retains `WeakProse` hits unchanged.
+pub(super) fn finalize_fts_hits_stage3(
+    stage1: FtsStage1Output,
+    is_neural_e5: bool,
+    surviving_vec_uids: &HashSet<&str>,
+) -> FtsFilterOutput {
+    match stage1.payload {
+        FtsStage1Payload::EarlyPassthrough {
+            mut hits,
+            mut normative_rare_code_counts,
+        } => {
+            if is_neural_e5 {
+                hits.retain(|(hit, is_strong)| {
+                    *is_strong || surviving_vec_uids.contains(hit.node.uid.as_str())
+                });
+            }
+            let surviving_uids: HashSet<String> =
+                hits.iter().map(|(h, _)| h.node.uid.clone()).collect();
+            normative_rare_code_counts.retain(|uid, _| surviving_uids.contains(uid));
+            FtsFilterOutput {
+                hits: hits.into_iter().map(|(h, _)| h).collect(),
+                normative_rare_code_counts,
+            }
+        }
+        FtsStage1Payload::Scored {
+            mut scored,
+            total_docs,
+        } => {
+            if is_neural_e5 {
+                scored.retain(|s| {
+                    s.is_strong || surviving_vec_uids.contains(s.hit.node.uid.as_str())
+                });
+            }
+            prune_and_rank_scored_fts_hits(scored, total_docs)
+        }
     }
 }
 
@@ -3952,24 +4222,29 @@ mod tests {
             .map(|node| FtsSearchHit { node, bm25_score: -1.0 })
             .collect();
 
-        let out = filter_fts_hits_with_rare_code_metadata(
-            &snap,
-            ns,
-            "cloud_llm",
-            "How are oauth_token_vault and vault_seal_nonce protected?",
-            false,
-            &[0.0; 4],
-            None,
-            &HashSet::new(),
+        let mut stage1 = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap: &snap,
+                namespace: ns,
+                effective_egress: "cloud_llm",
+                raw_query: "How are oauth_token_vault and vault_seal_nonce protected?",
+                is_neural_e5: false,
+                query_vec: &[0.0; 4],
+                vec_bg_median: None,
+            },
             all_hits,
         );
+        let pre = stage1
+            .active_corpus_df
+            .take()
+            .expect("precomputed active DF");
+        let out = finalize_fts_hits_stage3(stage1, false, &HashSet::new());
         let kept_uids: Vec<&str> = out.hits.iter().map(|h| h.node.uid.as_str()).collect();
         assert_eq!(
             kept_uids,
             vec!["ADR-OWNER-01"],
             "non-decision Scope boundary/Verification contract boilerplate must be excluded before DF while in-decision clause survives"
         );
-        let pre = out.active_corpus_df.expect("precomputed active DF");
         let eval = FtsQueryMatcher::from_raw_tokens(collect_query_raw_tokens(
             "oauth_token_vault vault_seal_nonce",
             true,
@@ -3989,6 +4264,342 @@ mod tests {
             direct_dfs,
             vec![("oauth_token_vault", 1), ("vault_seal_nonce", 1)],
             "DF of oauth_token_vault and vault_seal_nonce must be 1 (only ADR-OWNER-01), not 8"
+        );
+    }
+
+    #[test]
+    fn acyclic_two_stage_fts_closes_weak_prose_passthroughs_under_neural_while_preserving_det() {
+        let ns = "ws:acyclic-stage";
+        let qv = unit_vec_with_cos(1.0);
+        let rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        let nodes = [
+            mk_indexed_node(1, "ADR-01", ns, "O_NOFOLLOW File Safety", "Always pass O_NOFOLLOW on opens."),
+            mk_indexed_node(2, "ADR-02", ns, "Calendar Formatting", "Format UTC calendar timestamps consistently."),
+            mk_indexed_node(3, "ADR-03", ns, "Worker Backpressure", "Use bounded worker channels everywhere."),
+            mk_indexed_node(4, "ADR-04", ns, "TLS Rotation", "Rotate TLS certificates on schedule."),
+            mk_indexed_node(5, "ADR-05", ns, "SQLite WAL Mode", "Keep WAL busy timeouts explicit."),
+            mk_indexed_node(6, "ADR-06", ns, "Audit Ledger Hash", "Chain BLAKE3 audit ledger records."),
+            mk_indexed_node(7, "ADR-07", ns, "Grant Scope Rules", "Bind workspace grants to session."),
+            mk_indexed_node(8, "ADR-08", ns, "Portal Export", "Render static ADR portal safely."),
+        ];
+        for (idx, n) in nodes.iter().enumerate() {
+            let cos = if idx == 1 { 0.82 } else { 0.75 };
+            rcu.upsert_node(None, n.clone(), unit_vec_with_cos(cos), "2026-12-27T00:00:00Z")
+                .unwrap();
+        }
+        let snap = rcu.load_snapshot();
+        let hit1 = FtsSearchHit { node: nodes[0].clone(), bm25_score: -5.0 };
+        let hit2 = FtsSearchHit { node: nodes[1].clone(), bm25_score: -4.0 };
+        let empty = HashSet::new();
+
+        // 1. `raw_tokens.is_empty()` (`"ok"`, `"no, go on"`): WeakProse under neural (dropped when
+        //    absent from surviving_vec_uids), preserved under deterministic mode.
+        for short_ack in ["ok", "no, go on"] {
+            let s1 = classify_fts_hits_stage1(
+                FtsStage1Input {
+                    snap: &snap,
+                    namespace: ns,
+                    effective_egress: "cloud_llm",
+                    raw_query: short_ack,
+                    is_neural_e5: true,
+                    query_vec: &qv,
+                    vec_bg_median: Some(0.75),
+                },
+                vec![hit1.clone(), hit2.clone()],
+            );
+            assert!(s1.strong_uid_set().is_empty());
+            assert!(finalize_fts_hits_stage3(s1, true, &empty).hits.is_empty());
+
+            let det_kept = filter_fts_hits_by_corpus_idf_and_semantics(
+                &snap, ns, "cloud_llm", short_ack, false, &qv, None, &empty, vec![hit1.clone()],
+            );
+            assert_eq!(det_kept.len(), 1);
+        }
+
+        // 2. Single-token non-code (`"calendar"`) -> WeakProse under neural unless vec survives;
+        //    single-token code (`"O_NOFOLLOW"`) -> Strong under neural even with empty vec set.
+        let s1_prose = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap: &snap,
+                namespace: ns,
+                effective_egress: "cloud_llm",
+                raw_query: "calendar",
+                is_neural_e5: true,
+                query_vec: &qv,
+                vec_bg_median: Some(0.75),
+            },
+            vec![hit2.clone()],
+        );
+        assert!(s1_prose.strong_uid_set().is_empty());
+        assert!(finalize_fts_hits_stage3(s1_prose, true, &empty).hits.is_empty());
+
+        let s1_prose_surv = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap: &snap,
+                namespace: ns,
+                effective_egress: "cloud_llm",
+                raw_query: "calendar",
+                is_neural_e5: true,
+                query_vec: &qv,
+                vec_bg_median: Some(0.75),
+            },
+            vec![hit2.clone()],
+        );
+        let surv_adr2 = HashSet::from(["ADR-02"]);
+        assert_eq!(finalize_fts_hits_stage3(s1_prose_surv, true, &surv_adr2).hits.len(), 1);
+
+        let s1_code = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap: &snap,
+                namespace: ns,
+                effective_egress: "cloud_llm",
+                raw_query: "O_NOFOLLOW",
+                is_neural_e5: true,
+                query_vec: &qv,
+                vec_bg_median: Some(0.75),
+            },
+            vec![hit1.clone()],
+        );
+        assert!(s1_code.strong_uid_set().contains("ADR-01"));
+        assert_eq!(finalize_fts_hits_stage3(s1_code, true, &empty).hits.len(), 1);
+
+        // 3. Multi-token single-hit title match (`disc_title_matches == 1 && disc_matches == 1`)
+        //    is WeakProse: does not enter strong_uid_set, dropped in Stage 3 without vec survival,
+        //    kept when surviving_vec_uids includes it or under deterministic mode.
+        let s1_title = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap: &snap,
+                namespace: ns,
+                effective_egress: "cloud_llm",
+                raw_query: "check calendar today",
+                is_neural_e5: true,
+                query_vec: &qv,
+                vec_bg_median: Some(0.75),
+            },
+            vec![hit2.clone()],
+        );
+        assert!(s1_title.strong_uid_set().is_empty());
+        assert!(finalize_fts_hits_stage3(s1_title, true, &empty).hits.is_empty());
+
+        let s1_title_vec = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap: &snap,
+                namespace: ns,
+                effective_egress: "cloud_llm",
+                raw_query: "check calendar today",
+                is_neural_e5: true,
+                query_vec: &qv,
+                vec_bg_median: Some(0.75),
+            },
+            vec![hit2.clone()],
+        );
+        assert_eq!(finalize_fts_hits_stage3(s1_title_vec, true, &surv_adr2).hits.len(), 1);
+
+        let det_title = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap, ns, "cloud_llm", "check calendar today", false, &qv, None, &empty, vec![hit2],
+        );
+        assert_eq!(det_title.len(), 1);
+
+        // 4. Small-corpus (< 6 docs) explicit UID (`"ADR-01"`) stays Strong even when short numeric
+        //    subtoken `"01"` is dropped leaving single token `"adr"`.
+        let small_rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+        for n in nodes.iter().take(2) {
+            small_rcu
+                .upsert_node(None, n.clone(), unit_vec_with_cos(0.70), "2026-12-27T00:00:00Z")
+                .unwrap();
+        }
+        let small_snap = small_rcu.load_snapshot();
+        let s1_uid = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap: &small_snap,
+                namespace: ns,
+                effective_egress: "cloud_llm",
+                raw_query: "ADR-01",
+                is_neural_e5: true,
+                query_vec: &qv,
+                vec_bg_median: None,
+            },
+            vec![hit1],
+        );
+        assert!(s1_uid.strong_uid_set().contains("ADR-01"));
+        assert_eq!(finalize_fts_hits_stage3(s1_uid, true, &empty).hits.len(), 1);
+    }
+
+    #[test]
+    fn stage1_compound_subtoken_competition_drops_body_decoys_and_demotes_title_before_tail_prune()
+    {
+        let ns = "ws:stage1-comp";
+        let qv = unit_vec_with_cos(1.0);
+        let rcu = crate::rcu::RcuIndex::new("stub-neural-e5");
+
+        let dom = mk_indexed_node(
+            1,
+            "ADR-DOM",
+            ns,
+            "Settlement Policy",
+            "Reconcile stripe and refund ledger entries atomically.",
+        );
+        let body_decoy = mk_indexed_node(
+            2,
+            "DEC-BODY-DECOY",
+            ns,
+            "General Operations",
+            "Legacy note mentioning stripe once in prose.",
+        );
+        let title_decoy = mk_indexed_node(
+            3,
+            "DEC-TITLE-DECOY",
+            ns,
+            "Stripe Integration Guide",
+            &"stripe ".repeat(24),
+        );
+        let audit_peer = mk_indexed_node(
+            4,
+            "ADR-AUDIT-01",
+            ns,
+            "Ledger Verification",
+            "Perform audit and billing reconciliation across entries.",
+        );
+        for n in [&dom, &body_decoy, &title_decoy, &audit_peer] {
+            rcu.upsert_node(None, n.clone(), unit_vec_with_cos(0.84), "2026-12-27T00:00:00Z")
+                .unwrap();
+        }
+        // Populate 18 moderate-DF background docs mentioning audit + billing (`df = 19 / 80`,
+        // discriminative at `<= 25%` with low per-token IDF) plus 58 unrelated filler docs so
+        // `title_decoy`'s un-demoted `disc_idf_score >= 1.50` would falsely tail-prune `ADR-AUDIT-01`
+        // if competition did not run before Stage-1 tail pruning.
+        for i in 5..=22 {
+            let n = mk_indexed_node(
+                i,
+                &format!("ADR-BG-{i:02}"),
+                ns,
+                &format!("Background Audit {i}"),
+                "Routine audit and billing summary record.",
+            );
+            rcu.upsert_node(None, n, unit_vec_with_cos(0.75), "2026-12-27T00:00:00Z")
+                .unwrap();
+        }
+        for i in 23..=28 {
+            let n = mk_indexed_node(
+                i,
+                &format!("ADR-REFUND-BG-{i:02}"),
+                ns,
+                &format!("Subsystem Rule {i}"),
+                "Standard refund timeline guideline.",
+            );
+            rcu.upsert_node(None, n, unit_vec_with_cos(0.74), "2026-12-27T00:00:00Z")
+                .unwrap();
+        }
+        for i in 29..=80 {
+            let n = mk_indexed_node(
+                i,
+                &format!("ADR-FILL-{i:02}"),
+                ns,
+                &format!("Subsystem Rule {i}"),
+                "Unrelated architecture invariant.",
+            );
+            rcu.upsert_node(None, n, unit_vec_with_cos(0.74), "2026-12-27T00:00:00Z")
+                .unwrap();
+        }
+        let snap = rcu.load_snapshot();
+        let hits = vec![
+            FtsSearchHit { node: dom, bm25_score: -5.0 },
+            FtsSearchHit { node: body_decoy, bm25_score: -4.5 },
+            FtsSearchHit { node: title_decoy, bm25_score: -6.0 },
+            FtsSearchHit { node: audit_peer, bm25_score: -4.0 },
+        ];
+        let query = "my_stripe_refund audit billing";
+        let s1 = classify_fts_hits_stage1(
+            FtsStage1Input {
+                snap: &snap,
+                namespace: ns,
+                effective_egress: "cloud_llm",
+                raw_query: query,
+                is_neural_e5: true,
+                query_vec: &qv,
+                vec_bg_median: Some(0.75),
+            },
+            hits,
+        );
+        let strong_uids = s1.strong_uid_set();
+        assert!(
+            !strong_uids.contains("DEC-BODY-DECOY"),
+            "dominated body-only Strong decoy must be dropped before strong_uid_set() export: {strong_uids:?}"
+        );
+        assert!(
+            strong_uids.contains("ADR-DOM"),
+            "dominating compound peer must stay Strong: {strong_uids:?}"
+        );
+        assert!(
+            strong_uids.contains("ADR-AUDIT-01"),
+            "post-demotion Stage-1 tail prune must not falsely drop Strong peer ADR-AUDIT-01: {strong_uids:?}"
+        );
+
+        // Verify title decoy was demoted exactly once (`0.40x`) and `apply_multi_subtoken_competition`
+        // is idempotent when invoked again.
+        if let FtsStage1Payload::Scored { ref scored, .. } = s1.payload {
+            let td = scored
+                .iter()
+                .find(|s| s.hit.node.uid == "DEC-TITLE-DECOY")
+                .expect("dominated title decoy preserved with 0.40x weight");
+            assert!(td.dominated_single_sub);
+            assert!(
+                td.disc_idf_score >= 0.60 && td.disc_idf_score < 1.0,
+                "title decoy must be 0.40x-demoted from >= 1.50 into [0.60, 1.0), got {}",
+                td.disc_idf_score
+            );
+            let raw_tokens = collect_query_raw_tokens(query, false);
+            let matcher = FtsQueryMatcher::from_raw_tokens(raw_tokens);
+            let live_nodes =
+                crate::retrieval::collect_live_namespace_nodes(&snap, ns, "cloud_llm");
+            let conj = build_corpus_conjunction_state(&live_nodes, &matcher);
+            let before_idf = td.disc_idf_score;
+            let mut cloned_scored: Vec<ScoredFtsHit> = scored
+                .iter()
+                .map(|s| ScoredFtsHit {
+                    hit: s.hit.clone(),
+                    is_strong: s.is_strong,
+                    explicit_uid: s.explicit_uid,
+                    homogeneous_majority: s.homogeneous_majority,
+                    selective_code_conjunction: s.selective_code_conjunction,
+                    ultra_rare_same_line_pair: s.ultra_rare_same_line_pair,
+                    sole_synthetic_sub: s.sole_synthetic_sub,
+                    compound_sibling_matches: s.compound_sibling_matches.clone(),
+                    dominated_single_sub: s.dominated_single_sub,
+                    rare_code_matches: s.rare_code_matches,
+                    normative_rare_code_count: s.normative_rare_code_count,
+                    disc_title_matches: s.disc_title_matches,
+                    dominant_heading_disc_matches: s.dominant_heading_disc_matches,
+                    disc_matches: s.disc_matches,
+                    has_ultra_rare_disc_match: s.has_ultra_rare_disc_match,
+                    disc_idf_score: s.disc_idf_score,
+                    weighted_idf_score: s.weighted_idf_score,
+                })
+                .collect();
+            apply_multi_subtoken_competition(&mut cloned_scored, &matcher, &conj.non_steelman_df);
+            let after_idf = cloned_scored
+                .iter()
+                .find(|s| s.hit.node.uid == "DEC-TITLE-DECOY")
+                .unwrap()
+                .disc_idf_score;
+            assert!(
+                (before_idf - after_idf).abs() < 1e-9,
+                "re-running competition must be idempotent (before={before_idf}, after={after_idf})"
+            );
+        } else {
+            panic!("expected Scored payload");
+        }
+
+        let out = finalize_fts_hits_stage3(s1, true, &HashSet::new());
+        let uids: Vec<&str> = out.hits.iter().map(|h| h.node.uid.as_str()).collect();
+        assert!(!uids.contains(&"DEC-BODY-DECOY"));
+        assert!(uids.contains(&"ADR-DOM") && uids.contains(&"ADR-AUDIT-01"));
+        let title_pos = uids.iter().position(|&u| u == "DEC-TITLE-DECOY").unwrap();
+        let dom_pos = uids.iter().position(|&u| u == "ADR-DOM").unwrap();
+        let audit_pos = uids.iter().position(|&u| u == "ADR-AUDIT-01").unwrap();
+        assert!(
+            dom_pos < title_pos && audit_pos < title_pos,
+            "dominated title decoy must rank behind ADR-DOM and ADR-AUDIT-01: {uids:?}"
         );
     }
 }

@@ -334,6 +334,7 @@ fn daemon_wal_sync_replays_external_conflict_mutations_and_busts_recall_cache() 
         code_db_budget: Duration::from_millis(200),
         active_paths: Vec::new(),
         path_scope_mode: PathGlobScopeMode::BoostOnly,
+        workspace_head_sha: None,
     };
     let r1 = backend.recall(&req_params()).expect("initial recall");
     let h1 = r1

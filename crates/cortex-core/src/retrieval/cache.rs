@@ -27,10 +27,12 @@ pub(super) struct CacheKey {
     pub(super) token_budget: usize,
     pub(super) now_iso_opt: Option<String>,
     pub(super) code_db_stamp: Option<CodeDbCacheStamp>,
+    pub(super) workspace_head_sha: Option<String>,
     pub(super) active_paths: Vec<String>,
     pub(super) path_scope_mode: crate::path_globs::PathGlobScopeMode,
     pub(super) decision_head_fingerprint: Option<u64>,
     pub(super) include_revoked: bool,
+    pub(super) allow_multi_clause: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -84,10 +86,11 @@ struct QueryEmbedKey {
 }
 
 fn compute_query_embed_hash(query: &str) -> [u8; 32] {
+    let trimmed = query.trim();
     let mut h = blake3::Hasher::new();
     h.update(b"cortex-query-embed-v1\0");
-    h.update(&(query.len() as u64).to_le_bytes());
-    h.update(query.as_bytes());
+    h.update(&(trimmed.len() as u64).to_le_bytes());
+    h.update(trimmed.as_bytes());
     *h.finalize().as_bytes()
 }
 
@@ -359,19 +362,20 @@ impl QueryLruCache {
         query: &str,
         embedder: &dyn Embedder,
     ) -> Vec<f32> {
+        let trimmed = query.trim();
         let expected_dim = embedder.dim();
         if !embedder.is_neural_e5() || expected_dim == 0 {
-            return embedder.embed_query(query);
+            return embedder.embed_query(trimmed);
         }
-        if let Some(cached) = self.get_cached_query_vec(namespace, query, embedder) {
+        if let Some(cached) = self.get_cached_query_vec(namespace, trimmed, embedder) {
             return cached;
         }
-        let computed = embedder.embed_query(query);
+        let computed = embedder.embed_query(trimmed);
         if computed.len() == expected_dim && computed.iter().all(|v| v.is_finite()) {
             let key = QueryEmbedKey {
                 namespace: namespace.to_string(),
                 model_id: embedder.model_id().to_string(),
-                query_hash: compute_query_embed_hash(query),
+                query_hash: compute_query_embed_hash(trimmed),
             };
             let stored: Arc<[f32]> = Arc::from(computed.as_slice());
             let mut guard = self.query_embeds.lock().unwrap_or_else(|e| e.into_inner());

@@ -247,6 +247,51 @@ impl CandidateCollector {
     }
 }
 
+fn build_single_fts5_token_clause(
+    tok: &str,
+    allow_prefix: bool,
+    norm_buf: &mut String,
+) -> Option<String> {
+    crate::util::lower_token_into(tok, norm_buf);
+    let parts: Vec<&str> = norm_buf
+        .split('_')
+        .filter(|part| {
+            !part.is_empty()
+                && part.chars().any(char::is_alphanumeric)
+                && part
+                    .chars()
+                    .all(|ch| crate::util::is_unicode_token_char(ch, false))
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let format_part = |p: &str| {
+        let escaped = p.replace('"', "\"\"");
+        if allow_prefix && p.chars().count() >= 4 {
+            format!("\"{escaped}\"*")
+        } else {
+            format!("\"{escaped}\"")
+        }
+    };
+    let part_clauses: Vec<String> = parts
+        .iter()
+        .map(|&part| {
+            if part.contains('\u{0131}') {
+                let folded = part.replace('\u{0131}', "i");
+                format!("({} OR {})", format_part(part), format_part(&folded))
+            } else {
+                format_part(part)
+            }
+        })
+        .collect();
+    if part_clauses.len() == 1 {
+        part_clauses.into_iter().next()
+    } else {
+        Some(format!("({})", part_clauses.join(" AND ")))
+    }
+}
+
 /// Build an FTS5 `MATCH` expression joining `tokens` with `OR` (and `AND` within snake_case parts).
 /// Cleans Turkish dotted-`i` (`i\u{0307}` -> `i`), preserves non-precomposable Unicode combining marks,
 /// and emits an `'i'`-folded companion when a part contains Turkish dotless `'ı'` (`U+0131`) so
@@ -258,50 +303,29 @@ pub(crate) fn build_combined_fts5_query(
     let mut token_clauses = Vec::with_capacity(tokens.len());
     let mut norm_buf = String::with_capacity(32);
     for tok in tokens {
-        crate::util::lower_token_into(tok, &mut norm_buf);
-        let parts: Vec<&str> = norm_buf
-            .split('_')
-            .filter(|part| {
-                !part.is_empty()
-                    && part.chars().any(char::is_alphanumeric)
-                    && part
-                        .chars()
-                        .all(|ch| crate::util::is_unicode_token_char(ch, false))
-            })
-            .collect();
-        if parts.is_empty() {
-            continue;
-        }
-        let tok_prefix = allow_prefix_for(tok);
-        let format_part = |p: &str| {
-            let escaped = p.replace('"', "\"\"");
-            if tok_prefix && p.chars().count() >= 4 {
-                format!("\"{escaped}\"*")
-            } else {
-                format!("\"{escaped}\"")
-            }
-        };
-        let part_clauses: Vec<String> = parts
-            .iter()
-            .map(|&part| {
-                if part.contains('\u{0131}') {
-                    let folded = part.replace('\u{0131}', "i");
-                    format!("({} OR {})", format_part(part), format_part(&folded))
-                } else {
-                    format_part(part)
-                }
-            })
-            .collect();
-        if part_clauses.len() == 1 {
-            token_clauses.push(part_clauses.into_iter().next().unwrap_or_default());
-        } else {
-            token_clauses.push(format!("({})", part_clauses.join(" AND ")));
+        if let Some(clause) =
+            build_single_fts5_token_clause(tok, allow_prefix_for(tok), &mut norm_buf)
+        {
+            token_clauses.push(clause);
         }
     }
     if token_clauses.is_empty() {
         None
     } else {
         Some(token_clauses.join(" OR "))
+    }
+}
+
+/// Build a non-prefix FTS5 `AND` expression matching both `parent` and `leaf` for `::`-qualified
+/// identifiers (e.g. `SqlitePool::acquire`, `db::acquire`), preserving Turkish dotless-`ı` parity.
+pub(crate) fn build_fts5_and_pair_query(parent: &str, leaf: &str) -> Option<String> {
+    let mut norm_buf = String::with_capacity(32);
+    let parent_clause = build_single_fts5_token_clause(parent, false, &mut norm_buf)?;
+    let leaf_clause = build_single_fts5_token_clause(leaf, false, &mut norm_buf)?;
+    if parent_clause == leaf_clause {
+        Some(leaf_clause)
+    } else {
+        Some(format!("({parent_clause}) AND ({leaf_clause})"))
     }
 }
 
