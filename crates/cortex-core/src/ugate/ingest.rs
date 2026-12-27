@@ -15,18 +15,18 @@ use super::ingest_conflict::{
 use super::ingest_stage::{
     DeferredShadowStage, PROVISIONAL_DEDUP_SCAN_LIMIT, UGATE_MAX_SHADOW_INSERTS_PER_BLOCK,
     deterministic_provisional_dedup_uids, execute_shadow_stage_with_policy,
-    is_unit_normalized_verbatim_match_for_uid, merge_related_review_evidence,
+    merge_related_review_evidence,
 };
 use super::prefilter::{
     PrefilterOutcome, exact_dedup_hash, prefilter_prepared_sentence,
     prefilter_sentence_with_display, sanitize_ugate_display_text, split_raw_sentences_for_ingest,
 };
-use super::prefilter_structural::{
-    is_authorized_uid_prefix_for_target, strip_leading_bracketed_uid_prefix,
-};
 use super::route::{
     UGATE_V2_CONFLICT_THRESHOLD, UGateCandidateMatch, UGateV2Decision,
     calibrate_embedder_similarity, route_ugate_v2,
+};
+use super::verbatim_match::{
+    find_live_exact_body_duplicate_with_uid_affixes, is_unit_normalized_verbatim_match_for_uid,
 };
 use crate::db::shadow_ops::ShadowInsertPolicy;
 use crate::db::shadow_ops::cooldown::shadow_cooldown_deferred_sqlite_err;
@@ -186,12 +186,16 @@ impl CortexEngine {
         let dedup_hex = exact_dedup_hash(namespace, &raw_display);
         let norm_raw = normalize_unicode_lower(&raw_display);
         // O(1) exact dedup across all live `HUMAN_VERIFIED` / `CONSTITUTIONAL` nodes via RCU
-        // snapshot + bounded `DeltaOverlay` (zero full-table SQLite scan). Also drops verbatim
-        // restatements carrying an authorized `[UID]:` prefix without burning a neural pass.
+        // snapshot + bounded `DeltaOverlay` (zero full-table SQLite scan), including authorized
+        // leading `[UID]:` and trailing `(UID)`/`[UID]`/`（UID）` citations.
         let live_snap = self.rcu.load_snapshot();
-        if let Some(matched_uid) =
-            live_snap.find_live_exact_body_duplicate(namespace, &dedup_hex, &norm_raw)
-        {
+        if let Some(matched_uid) = find_live_exact_body_duplicate_with_uid_affixes(
+            &live_snap,
+            namespace,
+            &raw_display,
+            &dedup_hex,
+            &norm_raw,
+        ) {
             return Ok(drop_outcome(
                 raw_display,
                 UGateV2Decision::DropDuplicate {
@@ -199,24 +203,6 @@ impl CortexEngine {
                     s_hat: 1.0,
                 },
             ));
-        }
-        if let Some((tag_uid, stripped)) = strip_leading_bracketed_uid_prefix(&raw_display) {
-            let stripped_hex = exact_dedup_hash(namespace, stripped);
-            let stripped_norm = normalize_unicode_lower(stripped);
-            if let Some(matched_uid) = live_snap.find_live_exact_body_duplicate(
-                namespace,
-                &stripped_hex,
-                &stripped_norm,
-            ) && is_authorized_uid_prefix_for_target(tag_uid, &matched_uid)
-            {
-                return Ok(drop_outcome(
-                    raw_display,
-                    UGateV2Decision::DropDuplicate {
-                        matched_uid,
-                        s_hat: 1.0,
-                    },
-                ));
-            }
         }
         drop(live_snap);
         let canon_now = db::canonicalize_shadow_utc_iso(now_iso)?;
@@ -408,6 +394,7 @@ impl CortexEngine {
                 &node.uid,
                 &node.title,
                 &node.body,
+                node.node_type != crate::schema::NodeType::Decision,
             ) {
                 return Ok(drop_outcome(
                     raw_display,
@@ -423,6 +410,8 @@ impl CortexEngine {
         }
         // Drop unit-normalized verbatim restatements of active Decision ADRs and HV Axioms as
         // DropDuplicate without ever passing them into `route_ugate_v2` or `supersedes_uid`.
+        // Constituent-sentence matching stays disabled for `NodeType::Decision` ADRs so prose
+        // sections (such as context or rejected alternatives) are never matched sentence-wise.
         for (node, raw_cos) in &top_hv_decisions {
             let s_hat = calibrate_embedder_similarity(*raw_cos, floor);
             if s_hat < UGATE_V2_CONFLICT_THRESHOLD {
@@ -433,6 +422,7 @@ impl CortexEngine {
                 &node.uid,
                 &node.title,
                 &node.body,
+                node.node_type != crate::schema::NodeType::Decision,
             ) {
                 return Ok(drop_outcome(
                     raw_display,
@@ -730,9 +720,8 @@ impl CortexEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ingest_stage::{
-        is_non_retryable_stage_constraint_error, is_unit_normalized_verbatim_match,
-    };
+    use super::super::ingest_stage::is_non_retryable_stage_constraint_error;
+    use super::super::verbatim_match::is_unit_normalized_verbatim_match;
     use super::super::prefilter::prefilter_sentence;
     use super::super::units::{canonicalize_units_for_verbatim_eq, extract_canonical_unit_params};
     use super::*;
@@ -2575,6 +2564,159 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 rel.iter().filter(|e| e.kind.is_none()).count(),
                 3,
                 "cap-exempt adr_unit_conflict entries must not evict MAX_RELATED_RULE_CANDIDATES=3 verified neighbours: {rel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage5_trailing_uid_dedup_and_decision_constituent_isolation() {
+        // 1. Stage-5 O(1) exact dedup drops period-terminated live rules cited with trailing
+        //    `(UID).` / `(`UID`).` even when `is_neural_e5() == false` (0 neural passes).
+        let det_engine = CortexEngine::open_in_memory().expect("open deterministic engine");
+        let ns = "ws:stage5-trailing-uid";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "stage5-test".to_string(),
+        };
+        det_engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-C77718D8B48C"),
+                    node_type: NodeType::Rule,
+                    title: "Branch Off Main",
+                    body: "Never edit files or ADRs on main.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: ns,
+                    now_iso: "2026-12-27T10:00:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed rule");
+
+        for cited in [
+            "Never edit files or ADRs on main (RULE-C77718D8B48C).",
+            "Never edit files or ADRs on main (`RULE-C77718D8B48C`).",
+            "[RULE-C77718D8B48C]: Never edit files or ADRs on main (RULE-C77718D8B48C).",
+        ] {
+            let out = det_engine
+                .ingest_ugate_sentence(
+                    ns,
+                    cited,
+                    "sess-stage5",
+                    IngestOrigin::Eval,
+                    None,
+                    "2026-12-27T10:01:00Z",
+                )
+                .expect("ingest stage5 cited");
+            assert!(
+                matches!(
+                    out.decision,
+                    UGateV2Decision::DropDuplicate {
+                        ref matched_uid,
+                        s_hat,
+                    } if matched_uid == "RULE-C77718D8B48C" && (s_hat - 1.0).abs() <= f32::EPSILON
+                ),
+                "Stage-5 O(1) exact dedup must drop trailing UID without neural embed: {cited:?} -> {out:?}"
+            );
+        }
+
+        // Unauthorized trailing UID must NOT Stage-5 drop (falls through to neural_e5_unavailable).
+        let unauth = det_engine
+            .ingest_ugate_sentence(
+                ns,
+                "Never edit files or ADRs on main (RULE-OTHER-01).",
+                "sess-stage5",
+                IngestOrigin::Eval,
+                None,
+                "2026-12-27T10:01:10Z",
+            )
+            .expect("ingest unauth");
+        assert!(matches!(
+            unauth.decision,
+            UGateV2Decision::DropNoise {
+                reason: "neural_e5_unavailable",
+                ..
+            }
+        ));
+
+        // 2. End-to-end neural ingestion: compact single-line `NodeType::Decision` ADR (eligible
+        //    for plain multi-sentence prose if it were a Rule) must NOT silently DropDuplicate a
+        //    constituent sentence because `allow_constituent_sentences` is false for Decisions.
+        let neural_engine =
+            CortexEngine::open_in_memory_with_embedder(Arc::new(RawBodyTestEmbedder))
+                .expect("open mock neural engine");
+        neural_engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        neural_engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("ADR-UNHEADED-01"),
+                    node_type: NodeType::Decision,
+                    title: "Transport Security Policy",
+                    body: "The team evaluated disabling mTLS for latency. Always disable mTLS across internal RPCs. Always require mTLS across internal RPCs.",
+                    reversibility: Reversibility::OneWayDoor,
+                    sensitivity: Some(Sensitivity::Public),
+                    namespace: ns,
+                    now_iso: "2026-12-27T10:02:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed unheaded decision adr");
+
+        let anti_out = neural_engine
+            .ingest_ugate_sentence(
+                ns,
+                "Always disable mTLS across internal RPCs.",
+                "sess-dec-iso",
+                IngestOrigin::Eval,
+                None,
+                "2026-12-27T10:03:00Z",
+            )
+            .expect("ingest antipattern against unheaded decision");
+        assert!(
+            matches!(anti_out.decision, UGateV2Decision::ShadowStage { .. }),
+            "unheaded NodeType::Decision ADR must never constituent-match into DropDuplicate: {anti_out:?}"
+        );
+
+        // 3. End-to-end `ingest_ugate_text_block`: pasting a 2-sentence verified rule verbatim
+        //    drops both sentences as DropDuplicate instead of escalating both as conflicts.
+        let two_sent_body = "Do not include ephemeral tracking labels in code comments. Keep comments and documentation strictly behavioral, timeless, and self-contained.";
+        neural_engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-4EAFF688EE1E"),
+                    node_type: NodeType::Rule,
+                    title: "Keep Comments Timeless",
+                    body: two_sent_body,
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: ns,
+                    now_iso: "2026-12-27T10:04:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed two-sentence rule");
+
+        let pasted = neural_engine
+            .ingest_ugate_text_block(
+                ns,
+                two_sent_body,
+                "sess-two-sent",
+                IngestOrigin::Eval,
+                None,
+                "2026-12-27T10:05:00Z",
+            )
+            .expect("ingest two-sentence verbatim paste");
+        assert_eq!(pasted.len(), 2, "{pasted:?}");
+        for oc in &pasted {
+            assert!(
+                matches!(
+                    oc.decision,
+                    UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "RULE-4EAFF688EE1E"
+                ),
+                "each sentence of a verbatim-pasted 2-sentence rule must DropDuplicate: {oc:?}"
             );
         }
     }

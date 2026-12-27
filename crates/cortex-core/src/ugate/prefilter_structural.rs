@@ -1,12 +1,16 @@
-//! Language-agnostic structural line filtering, YAML frontmatter detection, Markdown list-marker
-//! stripping, and authorized bracketed UID prefix matching for U-Gate v2 (`ADR-0008` §1,
-//! `ADR-0015` §1, `ADR-0030` §2; zero static natural-language lexicons).
+//! Language-agnostic structural line filtering, YAML frontmatter detection, and Markdown
+//! list-marker stripping for U-Gate v2 (`ADR-0008` §1, `ADR-0015` §1, `ADR-0030` §2; zero static
+//! natural-language lexicons).
 
 #![forbid(unsafe_code)]
 
+use super::prefilter_telemetry::{
+    has_interior_camel_transition, is_cli_telemetry_stats_line, is_path_line_diagnostic_line,
+    is_path_line_diagnostic_token, is_valid_telemetry_label_key,
+};
+
 const MAX_YAML_FRONTMATTER_LINES: usize = 128;
-const MAX_METADATA_KEY_BYTES: usize = 48;
-const MAX_UID_TOKEN_BYTES: usize = 64;
+pub(super) const MAX_METADATA_KEY_BYTES: usize = 48;
 
 /// Return `true` when `trimmed` is a CommonMark ATX Markdown heading (`#{1,6}` followed by ASCII
 /// space or tab), leaving Rust attributes (`#![...]`), numbered references (`#1`), and hashtags
@@ -35,7 +39,7 @@ pub(crate) fn is_colon_terminated_label(trimmed: &str) -> bool {
     !s.is_empty() && (s.ends_with(':') || s.ends_with('：'))
 }
 
-fn is_valid_metadata_key(key: &str, lowercase_only: bool) -> bool {
+pub(super) fn is_valid_metadata_key(key: &str, lowercase_only: bool) -> bool {
     let bytes = key.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_METADATA_KEY_BYTES {
         return false;
@@ -57,7 +61,7 @@ fn is_valid_metadata_key(key: &str, lowercase_only: bool) -> bool {
             })
 }
 
-fn is_structured_ascii_scalar(raw_tok: &str) -> bool {
+pub(super) fn is_structured_ascii_scalar(raw_tok: &str) -> bool {
     let tok = raw_tok.trim_matches(|c: char| matches!(c, '"' | '\''));
     if tok.is_empty() || !tok.is_ascii() {
         return false;
@@ -93,7 +97,7 @@ fn is_structured_ascii_scalar(raw_tok: &str) -> bool {
     has_underscore || (has_upper && (has_digit || (has_hyphen && !has_lower)))
 }
 
-fn is_structured_ascii_token(raw_tok: &str) -> bool {
+pub(super) fn is_structured_ascii_token(raw_tok: &str) -> bool {
     if is_structured_ascii_scalar(raw_tok) {
         return true;
     }
@@ -181,7 +185,7 @@ pub(crate) fn is_structural_banner_line(trimmed: &str) -> bool {
     lead >= 3 && trail >= 3 && lead + trail < bytes.len()
 }
 
-fn is_bare_kv_assignment(tok: &str) -> bool {
+pub(super) fn is_bare_kv_assignment(tok: &str) -> bool {
     let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
     if cleaned.contains('`') {
         return false;
@@ -192,11 +196,41 @@ fn is_bare_kv_assignment(tok: &str) -> bool {
     !v.is_empty() && !v.starts_with('=') && !v.starts_with('>') && is_valid_metadata_key(k, false)
 }
 
+fn col_after_telemetry_label_has_kv_majority(col: &str) -> bool {
+    let Some((raw_key, rest)) = col.split_once(':') else {
+        return false;
+    };
+    if rest.starts_with(':') || rest.starts_with("//") || !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    let key = raw_key.trim();
+    let is_padded = raw_key.ends_with("  ")
+        || raw_key.ends_with('\t')
+        || rest.starts_with("  ")
+        || rest.starts_with('\t');
+    let label_ok = (is_padded && is_valid_telemetry_label_key(key, false))
+        || (is_valid_metadata_key(key, false)
+            && (key.contains('-') || key.contains('_') || has_interior_camel_transition(key)));
+    if !label_ok {
+        return false;
+    }
+    let (mut toks, mut kv) = (0usize, 0usize);
+    for tok in rest.split_whitespace() {
+        toks += 1;
+        if is_bare_kv_assignment(tok) {
+            kv += 1;
+        }
+    }
+    kv >= 2 && kv.saturating_mul(2) >= toks
+}
+
 /// Return `true` when `trimmed` is a pipe-delimited CLI telemetry or table row: `>= 3` `" | "`
-/// columns with `>= 2` column-leading `key=value` fields or structured metadata columns, or
-/// `>= 2` `" | "` columns with a KV-dominated column (leading KV, `>= 3` KV tokens, `>= 50%` KV).
-/// Preserves prose rules mentioning bitwise OR (`O_NOFOLLOW | O_NONBLOCK`) or `staging | prod`
-/// enums alongside inline `key=value` parameters in any language.
+/// columns with `>= 2` column-leading `key=value` fields or structured metadata columns, `>= 2`
+/// `" | "` columns with a KV-dominated column (leading KV, `>= 3` KV tokens, `>= 50%` KV), or a
+/// pure-ASCII non-sentence `>= 3`-column telemetry row where every column is KV-majority (allowing
+/// an optional padded or machine-identifier telemetry label on column 0). Preserves prose rules
+/// mentioning bitwise OR (`O_NOFOLLOW | O_NONBLOCK`), `staging | prod` enums, and prose-led
+/// multi-environment rules in any language.
 pub(crate) fn is_pipe_kv_telemetry_line(trimmed: &str) -> bool {
     if !trimmed.contains(" | ") {
         return false;
@@ -204,9 +238,11 @@ pub(crate) fn is_pipe_kv_telemetry_line(trimmed: &str) -> bool {
     let mut col_count = 0usize;
     let mut cols_leading_kv = 0usize;
     let mut cols_structured_meta = 0usize;
+    let mut cols_kv_majority = 0usize;
     let mut has_kv_dominated_col = false;
     for raw_col in trimmed.split(" | ") {
         let col = raw_col.trim();
+        let is_first_col = col_count == 0;
         col_count += 1;
         if is_structured_metadata_line(col) {
             cols_structured_meta += 1;
@@ -227,12 +263,21 @@ pub(crate) fn is_pipe_kv_telemetry_line(trimmed: &str) -> bool {
                 col_kv += 1;
             }
         }
+        if (col_kv >= 2 && col_kv.saturating_mul(2) >= col_tokens)
+            || (is_first_col && col_after_telemetry_label_has_kv_majority(col))
+        {
+            cols_kv_majority += 1;
+        }
         if first_is_kv && col_kv >= 3 && col_kv.saturating_mul(2) >= col_tokens {
             has_kv_dominated_col = true;
         }
     }
     (col_count >= 3 && (cols_leading_kv >= 2 || cols_structured_meta >= 2))
         || (col_count >= 2 && has_kv_dominated_col)
+        || (trimmed.is_ascii()
+            && !trimmed.ends_with(['.', '!', '?'])
+            && col_count >= 3
+            && cols_kv_majority == col_count)
 }
 
 fn is_uppercase_structured_id(raw_tok: &str) -> bool {
@@ -262,10 +307,12 @@ fn is_uppercase_structured_id(raw_tok: &str) -> bool {
     }
 }
 
-/// Return `true` when `trimmed` is a CLI diagnostic dump line prefixed with a lowercase
-/// hyphen/underscore category tag followed by a structured uppercase ID AND an explicit structural
-/// record delimiter (`:` on the ID or a following `—`/`–`/`--`/`|`/`:` separator), preserving
-/// `[AX-001]: ...`, `[scope] O_NOFOLLOW/UTF-8/SHA-256 ...`, and `[tag1] [tag2] ...` rules.
+/// Return `true` when `trimmed` is a CLI diagnostic dump line prefixed with a lowercase tag
+/// followed by a structured uppercase ID (for hyphen/underscore tags) or a `path:line` diagnostic
+/// location with an explicit structural delimiter (`:` on the token or a following `—`/`–`/`--`/
+/// `|`/`:`), or a multi-segment `[tool-name]` prefix wrapping structured telemetry/diagnostics.
+/// Preserves `[AX-001]: ...`, `[scope] O_NOFOLLOW/UTF-8/SHA-256 ...`, `[security] src/a.rs:1:2
+/// must ...`, and `[tag1] [tag2] ...` standing rules.
 pub(crate) fn is_diagnostic_tag_id_dump_line(trimmed: &str) -> bool {
     let Some(after_open) = trimmed.strip_prefix('[') else {
         return false;
@@ -273,33 +320,46 @@ pub(crate) fn is_diagnostic_tag_id_dump_line(trimmed: &str) -> bool {
     let Some((tag, rest)) = after_open.split_once(']') else {
         return false;
     };
-    if tag.len() < 2 || tag.len() > 32 || (!tag.contains('_') && !tag.contains('-')) {
+    if tag.len() < 2 || tag.len() > 32 || !is_valid_metadata_key(tag, true) {
         return false;
     }
-    if !is_valid_metadata_key(tag, true) || !rest.starts_with([' ', '\t']) {
+    if !rest.starts_with([' ', '\t']) {
         return false;
     }
-    let mut words = rest.split_whitespace();
+    let has_sep = tag.contains('_') || tag.contains('-');
+    let rest_trimmed = rest.trim_start();
+    if has_sep
+        && (is_structured_metadata_line(rest_trimmed)
+            || is_cli_telemetry_stats_line(rest_trimmed)
+            || is_path_line_diagnostic_line(rest_trimmed))
+    {
+        return true;
+    }
+    let mut words = rest_trimmed.split_whitespace();
     let Some(id_tok) = words.next() else {
         return false;
     };
-    if !is_uppercase_structured_id(id_tok) {
-        return false;
-    }
-    id_tok.ends_with(':')
+    let has_delim = id_tok.ends_with(':')
         || words
             .next()
-            .is_some_and(|sep| matches!(sep, "—" | "–" | "--" | "|" | ":"))
+            .is_some_and(|sep| matches!(sep, "—" | "–" | "--" | "|" | ":"));
+    if !has_delim {
+        return false;
+    }
+    (has_sep && is_uppercase_structured_id(id_tok)) || is_path_line_diagnostic_token(id_tok)
 }
 
 /// Return `true` when `trimmed` is structural non-prose (Markdown ATX heading, colon-terminated
-/// label/header, structured ASCII metadata line, decoration banner/divider, pipe-delimited
-/// `key=value` telemetry row, or diagnostic `[category_tag] ID` CLI dump line).
+/// label/header, structured ASCII metadata line, CLI telemetry stats line, standalone `path:line:`
+/// diagnostic line, decoration banner/divider, pipe-delimited `key=value` telemetry row, or
+/// diagnostic `[category_tag]` CLI dump line).
 pub(crate) fn is_structural_non_prose_line(trimmed: &str) -> bool {
     !trimmed.is_empty()
         && (is_markdown_atx_heading(trimmed)
             || is_colon_terminated_label(trimmed)
             || is_structured_metadata_line(trimmed)
+            || is_cli_telemetry_stats_line(trimmed)
+            || is_path_line_diagnostic_line(trimmed)
             || is_structural_banner_line(trimmed)
             || is_pipe_kv_telemetry_line(trimmed)
             || is_diagnostic_tag_id_dump_line(trimmed))
@@ -434,67 +494,3 @@ pub(crate) fn strip_leading_markdown_prefix(line: &str) -> (&str, bool) {
     (s, had_blockquote)
 }
 
-fn is_bracketed_uid_token(tok: &str) -> bool {
-    let bytes = tok.as_bytes();
-    (2..=MAX_UID_TOKEN_BYTES).contains(&bytes.len())
-        && bytes[0].is_ascii_alphabetic()
-        && bytes.contains(&b'-')
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-/// Parse an optional leading bracketed governance UID prefix (`[AX-001]: ...`, `[AX-001] ...`,
-/// `[AX-001]：...`, `**[AX-001]:** ...`, `**[AX-001]**: ...`, `**[AX-001]：**...`, or
-/// `**[AX-001]** ...`, optionally preceded by a Markdown list/blockquote prefix). Returns
-/// `Some((uid_token, remainder))` when syntax matches and `remainder` is non-empty.
-pub(crate) fn strip_leading_bracketed_uid_prefix(text: &str) -> Option<(&str, &str)> {
-    let (s, _) = strip_leading_markdown_prefix(text.trim_start());
-    let (has_open_bold, after_bold) = match s.strip_prefix("**") {
-        Some(rest) => (true, rest),
-        None => (false, s),
-    };
-    let after_open = after_bold.strip_prefix('[')?;
-    let close_idx = after_open.find(']')?;
-    let uid_tok = &after_open[..close_idx];
-    if !is_bracketed_uid_token(uid_tok) {
-        return None;
-    }
-    let after_close = &after_open[close_idx + 1..];
-    let (after_delim, require_ws) = if has_open_bold {
-        if let Some(rest) = after_close
-            .strip_prefix("：**")
-            .or_else(|| after_close.strip_prefix("**："))
-        {
-            (rest, false)
-        } else {
-            let rest = after_close
-                .strip_prefix(":**")
-                .or_else(|| after_close.strip_prefix("**:"))
-                .or_else(|| after_close.strip_prefix("**"))?;
-            (rest, true)
-        }
-    } else if let Some(rest) = after_close.strip_prefix('：') {
-        (rest, false)
-    } else if let Some(rest) = after_close.strip_prefix(':') {
-        (rest, true)
-    } else {
-        (after_close, true)
-    };
-    if require_ws && !after_delim.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let remainder = after_delim.trim();
-    (!remainder.is_empty()).then_some((uid_tok, remainder))
-}
-
-/// Authorize a parsed bracketed UID tag strictly against `target_uid` (`ADR-0015` §1):
-/// accepts only an exact case-insensitive match to the live candidate's `uid` (covering numbered
-/// UIDs like `AX-001`, hex UIDs like `RULE-C77718D8B48C` and `ADR-20261219-BF757B`, and digitless
-/// custom UIDs like `RULE-PROD-HANDLERS`), while unconditionally rejecting unrelated semantic,
-/// negation, scope, or unit tags (`[anti-pattern]:`, `[anti-pattern-1]:`, `[timeout-5s]:`,
-/// `[non-prod]:`, `[v1-only]:`, `[not-v2]:`).
-#[inline]
-pub(crate) fn is_authorized_uid_prefix_for_target(tag_uid: &str, target_uid: &str) -> bool {
-    tag_uid.eq_ignore_ascii_case(target_uid)
-}

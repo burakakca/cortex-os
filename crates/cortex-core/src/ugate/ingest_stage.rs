@@ -1,17 +1,10 @@
-//! Conflict escalation staging, deterministic `PROVISIONAL` dedup UID enumeration, unit-normalized
-//! verbatim matching, and related review-evidence merging helpers for passive U-Gate v2 ingestion.
+//! Conflict escalation staging, deterministic `PROVISIONAL` dedup UID enumeration, and related
+//! review-evidence merging helpers for passive U-Gate v2 ingestion.
 
 #![forbid(unsafe_code)]
 
 use super::IngestOrigin;
-use super::prefilter_structural::{
-    is_authorized_uid_prefix_for_target, strip_leading_bracketed_uid_prefix,
-};
 use super::route::UGateV2Decision;
-use super::units::{
-    CanonicalUnitParam, canonicalize_units_for_verbatim_eq, extract_canonical_unit_params,
-    unit_params_conflict,
-};
 use crate::db::shadow_ops::ShadowInsertPolicy;
 use crate::db::shadow_ops::cooldown::shadow_cooldown_deferred_sqlite_err;
 use crate::db::{
@@ -61,69 +54,6 @@ pub(super) fn is_non_retryable_stage_constraint_error(err: &rusqlite::Error) -> 
         && !msg.contains("SHADOW_COOLDOWN_SCAN_DEFERRED")
 }
 
-pub(crate) fn is_unit_normalized_verbatim_match(
-    canonical_sentence: &str,
-    event_units: &[CanonicalUnitParam],
-    title: &str,
-    body: &str,
-) -> bool {
-    let title = title.trim();
-    let body = body.trim();
-    let combined = if !title.is_empty() && !body.is_empty() {
-        let clean_title = if title.ends_with('.') && !title.ends_with("..") {
-            title.strip_suffix('.').unwrap_or(title).trim_end()
-        } else {
-            title
-        };
-        Some(format!("{clean_title}. {body}"))
-    } else {
-        None
-    };
-    let cand_text: &str = match (&combined, body.is_empty(), title.is_empty()) {
-        (Some(c), _, _) => c.as_str(),
-        (None, false, _) => body,
-        (None, true, false) => title,
-        (None, true, true) => return false,
-    };
-    // Enforce candidate-wide unit parity (title + body) matching `route_ugate_v2` so a unit
-    // constraint in `title` can never be silently dropped on a `body`-only match (`ADR-0015` §1).
-    if unit_params_conflict(event_units, &extract_canonical_unit_params(cand_text)) {
-        return false;
-    }
-    if !body.is_empty() {
-        canonical_sentence == canonicalize_units_for_verbatim_eq(body)
-            || combined
-                .as_deref()
-                .is_some_and(|c| canonical_sentence == canonicalize_units_for_verbatim_eq(c))
-    } else {
-        canonical_sentence == canonicalize_units_for_verbatim_eq(title)
-    }
-}
-
-/// Evaluate canonical unit-normalized verbatim equivalence against a live node (`cand_uid`,
-/// `title`, `body`), also matching inputs prefixed with an authorized bracketed UID tag (such as
-/// `[AX-001]: <body>` or `[RULE-C77718D8B48C]: <body>`) without stripping semantic/negation tags
-/// or weakening `ADR-0015` §1 unit and polarity checks.
-pub(crate) fn is_unit_normalized_verbatim_match_for_uid(
-    sentence: &str,
-    cand_uid: &str,
-    title: &str,
-    body: &str,
-) -> bool {
-    let raw_units = extract_canonical_unit_params(sentence);
-    let raw_canon = canonicalize_units_for_verbatim_eq(sentence);
-    if is_unit_normalized_verbatim_match(&raw_canon, &raw_units, title, body) {
-        return true;
-    }
-    if let Some((tag_uid, stripped)) = strip_leading_bracketed_uid_prefix(sentence)
-        && is_authorized_uid_prefix_for_target(tag_uid, cand_uid)
-    {
-        let stripped_units = extract_canonical_unit_params(stripped);
-        let stripped_canon = canonicalize_units_for_verbatim_eq(stripped);
-        return is_unit_normalized_verbatim_match(&stripped_canon, &stripped_units, title, body);
-    }
-    false
-}
 
 pub(super) fn merge_related_review_evidence(
     top_hv: &[(IndexedNode, f32)],

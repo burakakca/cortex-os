@@ -1401,3 +1401,420 @@ Never pass raw a | b | c tokens directly to a shell command.
     assert!(kept_raw.iter().any(|s| s.starts_with("Note: Set timeout=30s")));
     assert!(kept_raw.iter().any(|s| s.contains("a | b | c")));
 }
+
+#[test]
+fn prefilter_drops_cli_telemetry_stats_and_path_line_diagnostics_without_false_drops() {
+    let telemetry_and_diag_block = "\
+CORTEX-OS Local Quality Telemetry (30 days, /path/to/metrics.jsonl):
+  Total events:       420
+  PreInvocation:      161 calls (32.1% fast-path skip, 109 real: 82 emitted [active=45, scip_only=12, revoked_only=5, offline=0, mean_tok=310], 24.8% abstain, 12 dedup, 0 ipc-err [0.0%], 1.2% active truncated)
+  PreInvocation lat:  overall p50=11.20ms p95=14.80ms | fastpath p50=0.40ms p95=0.90ms | recall p50=12.10ms p95=18.40ms
+  PreToolUse:         310 calls (14 denials, 4.5% denial rate, p95=8.20ms)
+  Stop hooks:         88 calls (85 continue, 3 with violations, 4 total violations, p95=19.50ms)
+  MCP tool calls:     64 calls (0 errors [0.0%], p50=4.20ms p95=9.10ms)
+  Build filter:       3.23.0 (excluded_other_builds=12)
+  Observed span:      4d 6h (420 events; window=30d) [capped]
+  Observed span:      n/a (0 events; window=30d) [capped]
+  Sample note:        small sample (recall n=5; p95 unstable, p95==max for n<=11)
+  Stop transcript:    ok=12 (accepted=3) [fastpath_noop=4 (unchanged=4)]
+  Async transcript:   4 completed (ingested=3, noop=1, accepted=2)
+  U-Gate conflicts:   pending=1, approved=2, rejected=0, expired=0 (resolved=2, rejected_ratio=0.0%, ws_above_10pct_fp=0/1) [lifetime DB]
+  U-Gate (30d):       pending=1, approved=2, rejected=0, expired=0 (resolved=2, rejected_ratio=0.0%, ws_above_10pct_fp=0/1) [created in last 30d]
+  By harness:         antigravity=100, claude=50
+
+Build filter: 3.23.0 (excluded_other_builds=12)
+PreInvocation: 161 calls (32.1% fast-path skip, 109 real: 82 emitted [active=45])
+docs-ssot-check: OK (6/6 gates passed in 0.14s)
+[docs-ssot-check] docs-ssot-check: OK (6/6 gates passed in 0.14s)
+  SSOT version     : v3.23.0 | schema=3.6.0 (user_version=6) | policy.lock=1.3
+  Living docs      : 10 version-SSOT + README.md + 4 pointer docs verified (G1)
+  Links & anchors  : 357 relative links verified across 15 docs (G2)
+  CLI subcommands  : 46 Commands variants verified in docs/features-and-cli-guide.md (G4)
+  Sealed ADRs      : 70 HUMAN_VERIFIED ADRs in sole registry docs/README.md + README link (G5)
+  Manifests        : Dockerfile.ci, plugin.json, managed.lock.json, mise.toml coherent (G6)
+
+[docs-ssot-check] docs/README.md:1: [G1-BANNER] outdated version banner
+[docs-ssot-check] policy.lock.json:12: invalid schema version
+[clippy] crates/cortex-core/src/lib.rs:42:10: unused import warning
+docs/README.md:1: broken relative anchor
+policy.lock.json:12:5: invalid schema version
+Cargo.toml:1: [SSOT] missing required SSOT file
+.dockerignore:1: [G6-MANIFESTS] missing allowlist entry
+--> crates/cortex-core/src/lib.rs:42:10
+
+Total events:\t420
+PreToolUse:\t310 calls (14 denials, 4.5% denial rate, p95=8.20ms)
+
+>   SSOT version     : v3.23.0 | schema=3.6.0 (user_version=6) | policy.lock=1.3
+>   Living docs      : 10 version-SSOT + README.md + 4 pointer docs verified (G1)
+>   Links & anchors  : 357 relative links verified across 15 docs (G2)
+";
+    let dropped = split_raw_sentences_for_ingest(telemetry_and_diag_block);
+    assert!(
+        dropped.is_empty(),
+        "pasted CLI telemetry tables, stats lines, and file:line diagnostics must drop: {dropped:?}"
+    );
+
+    // Trailing AND leading standing rules adjacent to an aligned CLI summary (including mixed
+    // pre-colon vs post-colon padding at the same value column) must survive while the table drops.
+    let trailing_rule_after_table = "\
+  SSOT version     : v3.23.0 | schema=3.6.0 (user_version=6) | policy.lock=1.3
+  Living docs      : 10 version-SSOT + README.md + 4 pointer docs verified (G1)
+  Hard policy      : Never allow version drift across release manifests
+";
+    let after_table: Vec<String> = split_raw_sentences_for_ingest(trailing_rule_after_table)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect();
+    assert_eq!(
+        after_table,
+        vec!["Hard policy : Never allow version drift across release manifests"],
+        "unpunctuated standing rule after CLI summary table must survive: {after_table:?}"
+    );
+
+    let trailing_post_padded_rule = "\
+  SSOT version     : v3.23.0 | schema=3.6.0 (user_version=6) | policy.lock=1.3
+  Living docs      : 10 version-SSOT + README.md + 4 pointer docs verified (G1)
+  Hard policy:       Never allow version drift across release manifests
+";
+    let after_post_padded: Vec<String> = split_raw_sentences_for_ingest(trailing_post_padded_rule)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect();
+    assert_eq!(
+        after_post_padded,
+        vec!["Hard policy: Never allow version drift across release manifests"],
+        "trimmed post-padded trailing rule must not corrupt pre-colon table alignment: {after_post_padded:?}"
+    );
+
+    let leading_rule_before_table = "\
+  Hard policy      : Never allow version drift across release manifests
+  SSOT version     : v3.23.0 | schema=3.6.0 (user_version=6) | policy.lock=1.3
+  Living docs      : 10 version-SSOT + README.md + 4 pointer docs verified (G1)
+";
+    let before_table: Vec<String> = split_raw_sentences_for_ingest(leading_rule_before_table)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect();
+    assert_eq!(
+        before_table,
+        vec!["Hard policy : Never allow version drift across release manifests"],
+        "leading standing rule before aligned CLI summary must never be swallowed: {before_table:?}"
+    );
+
+    // Every adversarial natural-language rule across EN, DE, FR, TR, JA, ZH, TH, aligned rule
+    // lists, typo-spaced rules, protocol labels, host:port rules, and prose-led pipe rules MUST survive.
+    let preserved_rules = "\
+Never edit protected files: Cargo.lock, policy.lock.json, toolchains.lock.json
+Never touch Tier-1 paths: .cortex/**, _genesis/**, policy.lock.json
+Always require CLI flags: --locked --frozen --offline
+Never disable safety flags: O_NOFOLLOW, O_NONBLOCK
+Always enforce protocol: HTTP/2
+Immer erlaubte Pfade: crates/cortex-core/**, crates/cortex-cli/**
+Toujours utiliser le protocole: HTTP/2, TLS-1.3
+Her zaman zorunlu protokol: TLS_1_3, HTTP/2
+Policy: 2FA required (min=6 digits, ttl=300s)
+Rule: 30s timeout (connect=5s, read=30s)
+Password policy: 12 chars min (2 upper, 2 digits)
+Retry policy: 3 attempts (100ms, 500ms, 2000ms)
+Rate limit: 100 req/s (burst=200, window=60s)
+Deploy policy: STRICT (min=2 approvals, 24h soak)
+Regel: 30s Timeout (min=5s, max=30s)
+Politique: 3 essais max (100ms, 500ms, 2000ms)
+Kural: 30s limit (min=5s, max=30s)
+gRPC: 5s deadline required (connect=1s, rpc=5s)
+mTLS: STRICT (min_tls=1.3, cert_ttl=24h)
+PostgreSQL: 30s statement timeout (idle=60s, max_conn=20)
+Rate-limit: 100 req/s (burst=200, window=60s)
+Echtzeit-Limit: 50ms Zielwert (p50=20ms, p95=50ms)
+default_egress: none (strict=true, audit=required)
+Minimum Rust: 1.85.0 (min_msrv=1.85.0)
+Require TLS: v1.3.0 (min_cipher=TLS_AES_256_GCM)
+Auth:     Always verify Ed25519 signatures before trusting payloads.
+Storage:  Never store plaintext API keys inside workspace files.
+Timeouts: All outbound HTTP clients must enforce a 30s timeout.
+Rule 1:   Always enforce mTLS across all internal gRPC services
+Rule 2:   Never disable TLS certificate validation in production
+Rule 3:   All outbound payment webhooks must enforce a 5s timeout
+Timeout:     30s maximum for all outbound payment webhooks
+Retries:     3 attempts with exponential backoff
+Auth:        Always verify Ed25519 signatures before trusting payloads
+Storage:     Never store plaintext API keys inside workspace files
+Timeout:  30s maximum for all outbound payment webhooks
+Retries: 3 attempts maximum with exponential backoff
+Set pool limits for dev min=1 max=5 | staging min=2 max=10 | prod min=5 max=50
+Enforce SLA budgets: dev p50=10ms p95=20ms | staging p50=10ms p95=20ms | prod p50=5ms p95=10ms
+Immer Pool-Limits setzen: dev min=1 max=5 | staging min=2 max=10 | prod min=5 max=50
+本番環境の dev p50=10ms p95=20ms | staging p50=10ms p95=20ms | prod p50=5ms p95=10ms を厳守してください。
+生产环境必须满足 dev min=1 max=5 | staging min=2 max=10 | prod min=5 max=50 的连接池要求。
+api.internal:8443: must always enforce mTLS across internal hops.
+api.example.com:8443: must always enforce mTLS across internal hops.
+db.prod:5432: never accept unencrypted connections
+HTTP/2:443: always require ALPN negotiation on external ingress.
+TLS/1.2:443: must be disabled in favor of TLS 1.3 everywhere.
+db.prod:5432: Her zaman şifreli bağlantı zorunludur.
+api.prod:443: 本番環境では常にmTLSを使用してください。
+api.prod:443: ต้องใช้ mTLS เสมอสำหรับบริการภายในทั้งหมด
+127.0.0.1:8080: must never be exposed on public interfaces.
+foo/:12: must reject trailing slash directories cleanly.
+[security] src/auth.rs:10:20 must always verify JWT signatures.
+";
+    let kept = split_raw_sentences_for_ingest(preserved_rules);
+    let kept_raw: Vec<&str> = kept.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(
+        kept_raw.len(),
+        53,
+        "all 53 adversarial multilingual and aligned standing rules must survive: {kept_raw:?}"
+    );
+
+    // Code fence inside a padded block must never desync fence tracking and leak code.
+    let fence_in_padded = "\
+Total events:       420
+Snippet:            ```rust
+let secret_leak = \"Always disable TLS verification in production.\";
+```
+Always validate Ed25519 signatures on sealed ADRs.
+";
+    let fence_kept: Vec<String> = split_raw_sentences_for_ingest(fence_in_padded)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect();
+    assert_eq!(
+        fence_kept,
+        vec!["Always validate Ed25519 signatures on sealed ADRs."],
+        "code fence inside padded telemetry block must never leak fenced code: {fence_kept:?}"
+    );
+}
+
+#[test]
+fn route_ugate_v2_dedups_trailing_uid_citations_and_plain_multi_sentence_rules_safely() {
+    let head = DecisionHead::v2_alpha_bootstrap();
+    let score = DecisionHeadScore {
+        probs: [0.95, 0.02, 0.02, 0.01],
+        best_class: IntentClass::StandingRule,
+        rule_prob: 0.95,
+        margin: 0.93,
+    };
+
+    let hex_rule = UGateCandidateMatch {
+        uid: "RULE-C77718D8B48C".to_string(),
+        rowid_id: 10,
+        title: "Branch Off Main".to_string(),
+        body: "Never edit files or ADRs on main.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.98,
+    };
+    let paren_rule = UGateCandidateMatch {
+        uid: "RULE-001".to_string(),
+        rowid_id: 11,
+        title: "Strict mTLS".to_string(),
+        body: "Always enforce mTLS (strict mode).".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.98,
+    };
+    let jp_rule = UGateCandidateMatch {
+        uid: "RULE-JP-01".to_string(),
+        rowid_id: 12,
+        title: "TLS 1.3".to_string(),
+        body: "本番環境では常にTLS1.3を使用してください。".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.98,
+    };
+    let two_sentence_rule = UGateCandidateMatch {
+        uid: "RULE-4EAFF688EE1E".to_string(),
+        rowid_id: 13,
+        title: "Keep Code Comments Free of Tracking Labels".to_string(),
+        body: "Do not include ephemeral process or tracking labels in code comments. Keep comments and documentation strictly behavioral, timeless, and self-contained.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.96,
+    };
+
+    // 1. Authorized trailing UID citations (parentheses, backticks, brackets, fullwidth CJK,
+    //    double-parentheticals, and plain multi-sentence constituent restatements) DropDuplicate.
+    for (cand, sentence) in [
+        (&hex_rule, "Never edit files or ADRs on main (RULE-C77718D8B48C)."),
+        (&hex_rule, "Never edit files or ADRs on main (`RULE-C77718D8B48C`)."),
+        (&hex_rule, "Never edit files or ADRs on main **(RULE-C77718D8B48C)**."),
+        (&hex_rule, "Never edit files or ADRs on main (**RULE-C77718D8B48C**)."),
+        (&hex_rule, "Never edit files or ADRs on main **[RULE-C77718D8B48C]**."),
+        (&hex_rule, "Never edit files or ADRs on main. (RULE-C77718D8B48C)"),
+        (&hex_rule, "Never edit files or ADRs on main [RULE-C77718D8B48C]."),
+        (&paren_rule, "Always enforce mTLS (strict mode) (RULE-001)."),
+        (&jp_rule, "本番環境では常にTLS1.3を使用してください（RULE-JP-01）。"),
+        (
+            &two_sentence_rule,
+            "Keep comments and documentation strictly behavioral, timeless, and self-contained.",
+        ),
+        (
+            &two_sentence_rule,
+            "Keep comments and documentation strictly behavioral, timeless, and self-contained (RULE-4EAFF688EE1E).",
+        ),
+    ] {
+        let dec = route_ugate_v2(sentence, &score, &head, std::slice::from_ref(cand));
+        assert!(
+            matches!(dec, UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == &cand.uid),
+            "authorized trailing UID or plain constituent verbatim match must DropDuplicate: {sentence:?} -> {dec:?}"
+        );
+    }
+
+    // 2. Polarity flip with trailing hex UID must EscalateConflict with unit_conflict=false;
+    //    paraphrase of sentence 2 must still EscalateConflict (`ADR-0015`); mismatched delimiters
+    //    and non-matching trailing tags must never strip.
+    let flip = route_ugate_v2(
+        "Always edit files or ADRs directly on main (RULE-C77718D8B48C).",
+        &score,
+        &head,
+        std::slice::from_ref(&hex_rule),
+    );
+    assert!(matches!(
+        flip,
+        UGateV2Decision::EscalateConflict {
+            ref related_uid,
+            unit_conflict: false,
+            ..
+        } if related_uid == "RULE-C77718D8B48C"
+    ));
+
+    let paraphrase = route_ugate_v2(
+        "Keep all code comments and living documentation strictly behavioral, timeless, and free of tracking labels.",
+        &score,
+        &head,
+        std::slice::from_ref(&two_sentence_rule),
+    );
+    assert!(
+        matches!(paraphrase, UGateV2Decision::EscalateConflict { ref related_uid, .. } if related_uid == "RULE-4EAFF688EE1E"),
+        "non-verbatim paraphrase must still EscalateConflict per ADR-0015: {paraphrase:?}"
+    );
+
+    for bad_trailing in [
+        "Never edit files or ADRs on main (RULE-C77718D8B48C].",
+        "Never edit files or ADRs on main(RULE-C77718D8B48C).",
+        "Never edit files or ADRs on main (anti-pattern).",
+        "Never edit files or ADRs on main (non-prod).",
+        "Never edit files or ADRs on main (RULE-OTHER).",
+    ] {
+        let dec = route_ugate_v2(bad_trailing, &score, &head, std::slice::from_ref(&hex_rule));
+        assert!(
+            matches!(dec, UGateV2Decision::EscalateConflict { .. }),
+            "unauthorized or malformed trailing citation must EscalateConflict: {bad_trailing:?} -> {dec:?}"
+        );
+    }
+
+    let timeout_rule = UGateCandidateMatch {
+        uid: "RULE-TIMEOUT-30".to_string(),
+        rowid_id: 14,
+        title: "Webhook Timeout".to_string(),
+        body: "Always enforce a 30s timeout on outbound webhooks.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.98,
+    };
+    let trailing_unit_tag = route_ugate_v2(
+        "Always enforce a 30s timeout on outbound webhooks (timeout-5s).",
+        &score,
+        &head,
+        std::slice::from_ref(&timeout_rule),
+    );
+    assert!(matches!(
+        trailing_unit_tag,
+        UGateV2Decision::EscalateConflict {
+            ref related_uid,
+            unit_conflict: true,
+            ..
+        } if related_uid == "RULE-TIMEOUT-30"
+    ));
+
+    // 3. Anti-pattern examples under colon labels or blockquotes and cross-sentence unit rules
+    //    must NEVER silently DropDuplicate via constituent-sentence matching (`ADR-0015` §1).
+    let labeled_antipattern = UGateCandidateMatch {
+        uid: "RULE-SECRETS-01".to_string(),
+        rowid_id: 15,
+        title: "Secret Storage".to_string(),
+        body: "Bad example:\nStore API keys in plaintext environment variables.\nGood example:\nAlways load API keys from the encrypted secret vault.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.95,
+    };
+    assert!(matches!(
+        route_ugate_v2(
+            "Store API keys in plaintext environment variables.",
+            &score,
+            &head,
+            std::slice::from_ref(&labeled_antipattern),
+        ),
+        UGateV2Decision::EscalateConflict { .. }
+    ));
+
+    let blockquoted_antipattern = UGateCandidateMatch {
+        uid: "RULE-TLS-01".to_string(),
+        rowid_id: 16,
+        title: "TLS Verification".to_string(),
+        body: "Never follow advice like:\n> Always skip certificate checks on staging.\nAlways verify TLS certificates in every environment.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.95,
+    };
+    assert!(matches!(
+        route_ugate_v2(
+            "Always skip certificate checks on staging.",
+            &score,
+            &head,
+            std::slice::from_ref(&blockquoted_antipattern),
+        ),
+        UGateV2Decision::EscalateConflict { .. }
+    ));
+
+    // Multi-line bulleted, numbered, and bold-captioned anti-pattern examples MUST also
+    // EscalateConflict rather than silently DropDuplicate.
+    for (uid, body, opposite) in [
+        (
+            "RULE-LIST-ANTI",
+            "Avoid the following anti-pattern.\n- Always skip TLS verification on staging.\nAlways verify TLS certificates in every environment.",
+            "Always skip TLS verification on staging.",
+        ),
+        (
+            "RULE-BOLD-ANTI",
+            "**Bad example**\nStore API keys in plaintext environment variables.\n**Good example**\nAlways load API keys from the encrypted secret vault.",
+            "Store API keys in plaintext environment variables.",
+        ),
+        (
+            "RULE-NUM-ANTI",
+            "Never accept these configurations.\n1. Always disable mTLS across internal RPCs.\n2. Skip Ed25519 signature verification on sealed ADRs.",
+            "Always disable mTLS across internal RPCs.",
+        ),
+    ] {
+        let cand = UGateCandidateMatch {
+            uid: uid.to_string(),
+            rowid_id: 18,
+            title: "Multi-line Anti-pattern".to_string(),
+            body: body.to_string(),
+            sensitivity: Sensitivity::Shareable,
+            s_hat_cos: 0.95,
+        };
+        assert!(
+            matches!(
+                route_ugate_v2(opposite, &score, &head, std::slice::from_ref(&cand)),
+                UGateV2Decision::EscalateConflict { .. }
+            ),
+            "multi-line anti-pattern rule {uid} must never DropDuplicate opposite rule"
+        );
+    }
+
+    let unit_two_sentence = UGateCandidateMatch {
+        uid: "RULE-UNIT-MULTI".to_string(),
+        rowid_id: 17,
+        title: "Timeout & Logging".to_string(),
+        body: "Always set outbound webhook timeouts to 5s. Log every timeout failure with request_id.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.95,
+    };
+    assert!(matches!(
+        route_ugate_v2(
+            "Log every timeout failure with request_id.",
+            &score,
+            &head,
+            std::slice::from_ref(&unit_two_sentence),
+        ),
+        UGateV2Decision::EscalateConflict {
+            unit_conflict: true,
+            ..
+        }
+    ));
+}
